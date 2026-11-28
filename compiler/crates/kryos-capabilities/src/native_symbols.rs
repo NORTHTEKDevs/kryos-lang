@@ -65,6 +65,8 @@ pub const CAPABILITY_NATIVES: &[(&str, Capability)] = &[
     ("arc_ref_count", Capability::Ffi),
     ("arc_release", Capability::Ffi),
     ("arc_release_i64", Capability::Ffi),
+    // drop_call invokes a caller-supplied fn pointer on a caller-supplied address (deep-drop trampoline)
+    ("drop_call", Capability::Ffi),
     ("arc_retain", Capability::Ffi),
     ("arc_retain_i64", Capability::Ffi),
     ("arc_set_drop", Capability::Ffi),
@@ -353,7 +355,7 @@ pub const AMBIENT_NATIVES: &[&str] = &[
     "math_tan", "saturating_add_i64", "saturating_mul_i64", "saturating_sub_i64",
     "wrapping_add_i64", "wrapping_mul_i64", "wrapping_sub_i64",
     // process: exit and own argv (args() is ambient)
-    "builtin_args", "builtin_exit", "env_args_count", "env_platform", "process_argc",
+    "builtin_abort", "builtin_args", "builtin_exit", "env_args_count", "env_platform", "process_argc",
     "process_argv", "process_exit",
     // exceptions, panics, tracing, diagnostics, runtime init
     "builtin_assert", "builtin_assert_eq", "builtin_panic", "dbg_line", "diag_site",

@@ -33,6 +33,25 @@ want_pass() {
   fi
 }
 
+# want_output <name> <expected-stdout> <source> : correct program MUST be accepted
+# and print exactly <expected-stdout> on JIT and on LLVM AOT (a raw pointer or
+# an erased payload is a hole, a rejection is a break).
+want_output() {
+  local name="$1" want="$2" src="$3" f="$TMP/$1.kry" out
+  printf '%s' "$src" > "$f"
+  out="$(timeout 60 "$KRYOS" run "$f" 2>&1)"
+  if [ "$out" != "$want" ]; then
+    echo "  HOLE  $name -- JIT printed [$out], want [$want]"; fail=$((fail+1)); return
+  fi
+  if ! timeout 240 "$KRYOS" build --release "$f" -o "$TMP/$1.exe" >/dev/null 2>&1; then
+    echo "  BREAK $name -- AOT build failed"; fail=$((fail+1)); return
+  fi
+  out="$(timeout 60 "$TMP/$1.exe" 2>&1)"
+  if [ "$out" != "$want" ]; then
+    echo "  HOLE  $name -- AOT printed [$out], want [$want]"; fail=$((fail+1))
+  fi
+}
+
 # want_reject_e0110_clean <name> <source> : must reject with E0110 (dyn-in-
 # container) and must NOT ALSO emit a confusing E0100 from the array
 # literal's own element-unification fighting the (already-rejected)
@@ -1574,25 +1593,25 @@ fn main() { let m: map<i64, i64> = {1: 2}
 # backends. Every position where nothing binds it is E0110 now; the forms
 # something DOES bind (an annotation, a typed parameter) and `len` (which never
 # observes the element) stay accepted.
-want_reject_e0110 to_array_index_in_println '
+want_output to_array_index_in_println 'hi' '
 use std::result::{Result, Ok, to_array}
 fn main() {
     let r: Result<str, str> = Ok("hi")
     println(to_array(r)[0])
 }'
-want_reject_e0110 to_array_for_loop '
+want_output to_array_for_loop 'hi' '
 use std::result::{Result, Ok, to_array}
 fn main() {
     let r: Result<str, str> = Ok("hi")
     for x in to_array(r) { println(x) }
 }'
-want_reject_e0110 to_array_interpolated_index '
+want_output to_array_interpolated_index 'hi' '
 use std::result::{Result, Ok, to_array}
 fn main() {
     let r: Result<str, str> = Ok("hi")
     println("{to_array(r)[0]}")
 }'
-want_reject_e0110 to_array_qualified_index '
+want_output to_array_qualified_index 'hi' '
 use std::result::{Result, Ok, to_array}
 fn main() {
     let r: Result<str, str> = Ok("hi")
