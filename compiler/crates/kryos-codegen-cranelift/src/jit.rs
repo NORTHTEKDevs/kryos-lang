@@ -1673,12 +1673,9 @@ impl JitCompiler {
         jit_builder.symbol("kryos_realloc", kryos_rt::alloc::kryos_realloc as *const u8);
         jit_builder.symbol("kryos_regex_capture", kryos_stdlib_native::re::kryos_regex_capture as *const u8);
         jit_builder.symbol("kryos_regex_capture_at", kryos_stdlib_native::re::kryos_regex_capture_at as *const u8);
-        jit_builder.symbol("kryos_regex_capture_at_valid", kryos_stdlib_native::re::kryos_regex_capture_at_valid as *const u8);
-        jit_builder.symbol("kryos_regex_check_text", kryos_stdlib_native::re::kryos_regex_check_text as *const u8);
         jit_builder.symbol("kryos_regex_capture_count", kryos_stdlib_native::re::kryos_regex_capture_count as *const u8);
         jit_builder.symbol("kryos_regex_find", kryos_stdlib_native::re::kryos_regex_find as *const u8);
         jit_builder.symbol("kryos_regex_find_at", kryos_stdlib_native::re::kryos_regex_find_at as *const u8);
-        jit_builder.symbol("kryos_regex_find_at_valid", kryos_stdlib_native::re::kryos_regex_find_at_valid as *const u8);
         jit_builder.symbol("kryos_regex_replace_all", kryos_stdlib_native::re::kryos_regex_replace_all as *const u8);
         jit_builder.symbol("kryos_rt_init", kryos_rt::stack_guard::kryos_rt_init as *const u8);
         jit_builder.symbol("kryos_saturating_add_i64", kryos_rt::builtins::kryos_saturating_add_i64 as *const u8);

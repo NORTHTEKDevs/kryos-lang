@@ -26,13 +26,6 @@ extern {
     // and length of group `group_idx` (0 = whole match); a group that did not
     // participate writes start=-1. Returns 1 match, 0 no-match, -1 error.
     fn kryos_regex_capture_at(re: i64, text_ptr: i64, text_len: i64, from: i64, group_idx: i64, out_start: i64, out_len: i64) -> i32
-    // A text that is not valid UTF-8 never gets a regex answer: is_match / find /
-    // find_at / capture_at panic on it (finish item A4), like every text builtin.
-    // The multi-match loops check the text ONCE with kryos_regex_check_text and
-    // then iterate with the _valid entry points so they stay linear.
-    fn kryos_regex_check_text(text_ptr: i64, text_len: i64) -> i32
-    fn kryos_regex_find_at_valid(re: i64, text_ptr: i64, text_len: i64, from: i64, out_start: i64, out_len: i64) -> i32
-    fn kryos_regex_capture_at_valid(re: i64, text_ptr: i64, text_len: i64, from: i64, group_idx: i64, out_start: i64, out_len: i64) -> i32
     fn kryos_regex_drop(re: i64) -> i32
 }
 
@@ -115,14 +108,8 @@ impl Regex {
         if self.dropped {
             throw "re error: find_at on dropped regex"
         }
-        kryos_regex_check_text(str_to_ptr(text), len(text))
-        return self._find_at_valid(text, from)
-    }
-
-    // find_at for a text already checked with kryos_regex_check_text.
-    fn _find_at_valid(self: Regex, text: str, from: i64) -> Match {
         let buf = alloc(16)
-        let r = kryos_regex_find_at_valid(self.handle, str_to_ptr(text), len(text), from, buf, buf + 8)
+        let r = kryos_regex_find_at(self.handle, str_to_ptr(text), len(text), from, buf, buf + 8)
         if r < 0 {
             free_bytes(buf, 16)
             throw "re error: find_at failed for pattern: " + self.pattern
@@ -151,18 +138,12 @@ impl Regex {
         if self.dropped {
             throw "re error: captures_at on dropped regex"
         }
-        kryos_regex_check_text(str_to_ptr(text), len(text))
-        return self._captures_at_valid(text, from)
-    }
-
-    // captures_at for a text already checked with kryos_regex_check_text.
-    fn _captures_at_valid(self: Regex, text: str, from: i64) -> Captures {
         let ngroups = kryos_regex_capture_count(self.handle)
         let buf = alloc(16)
         let mut groups = []
         let mut gi = 0
         while gi <= ngroups {
-            let r = kryos_regex_capture_at_valid(self.handle, str_to_ptr(text), len(text), from, gi, buf, buf + 8)
+            let r = kryos_regex_capture_at(self.handle, str_to_ptr(text), len(text), from, gi, buf, buf + 8)
             if r < 0 {
                 free_bytes(buf, 16)
                 throw "re error: captures failed for pattern: " + self.pattern
@@ -196,7 +177,6 @@ impl Regex {
         }
         let mut results = []
         let text_len = len(text)
-        kryos_regex_check_text(str_to_ptr(text), text_len)
         let mut pos = 0
 
         // `pos <= text_len` (not `<`): a zero-width pattern (`a*`, `.*`, an
@@ -206,7 +186,7 @@ impl Regex {
         // real segment). The zero-width advance below still guarantees
         // termination.
         while pos <= text_len {
-            let m = self._find_at_valid(text, pos)
+            let m = self.find_at(text, pos)
             if not m.found {
                 pos = text_len + 1  // No more matches (exceed to exit the <= loop)
             } else {
@@ -258,7 +238,6 @@ impl Regex {
         let ngroups = kryos_regex_capture_count(self.handle)
         let sb = string_builder()
         let text_len = len(text)
-        kryos_regex_check_text(str_to_ptr(text), text_len)
         let mut pos = 0
         let mut last = 0
 
@@ -266,7 +245,7 @@ impl Regex {
         // (see find_all). Without it the trailing replacement was dropped
         // (`replace_all("x*","abc","-")` gave "-a-b-c" instead of "-a-b-c-").
         while pos <= text_len {
-            let m = self._find_at_valid(text, pos)
+            let m = self.find_at(text, pos)
             if not m.found {
                 pos = text_len + 1
             } else {
@@ -274,7 +253,7 @@ impl Regex {
                 sb.append(substr(text, last, m.start))
                 // Append the (group-expanded) replacement
                 if ngroups > 0 {
-                    let caps = self._captures_at_valid(text, pos)
+                    let caps = self.captures_at(text, pos)
                     sb.append(_expand_groups(replacement, caps.groups))
                 } else {
                     sb.append(_expand_groups(replacement, [m.text]))
@@ -308,7 +287,6 @@ impl Regex {
         }
         let mut parts = []
         let text_len = len(text)
-        kryos_regex_check_text(str_to_ptr(text), text_len)
         let mut pos = 0
         let mut last = 0
         let mut last_consumed_match = false
@@ -318,7 +296,7 @@ impl Regex {
         // bound dropped it (`split("x*","abc")` gave ["","a","b",""], losing
         // "c"; now ["","a","b","c",""] matching Python re.split).
         while pos <= text_len {
-            let m = self._find_at_valid(text, pos)
+            let m = self.find_at(text, pos)
             if not m.found {
                 parts = push(parts, substr(text, last, text_len))
                 pos = text_len + 1

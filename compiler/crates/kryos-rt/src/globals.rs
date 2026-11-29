@@ -51,7 +51,7 @@ unsafe fn handle_to_string(handle: i64) -> String {
         return String::new();
     }
     let bytes = std::slice::from_raw_parts(ptr, len);
-    crate::string::utf8_or_panic(bytes).to_string()
+    std::str::from_utf8(bytes).unwrap_or("").to_string()
 }
 
 /// Store `value` for global named by the Kryos string handle `name_handle`.

@@ -59,7 +59,10 @@ pub extern "C" fn kryos_ws_accept_key_ks(key_handle: i64) -> i64 {
         return 0;
     }
     let key_bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-    let key_str = kryos_rt::string::utf8_or_panic(key_bytes);
+    let key_str = match std::str::from_utf8(key_bytes) {
+        Ok(s) => s,
+        Err(_) => return 0,
+    };
     let mut concat = String::new();
     concat.push_str(key_str.trim());
     concat.push_str(GUID);

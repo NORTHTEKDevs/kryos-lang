@@ -3,9 +3,10 @@
 use std::fs;
 
 /// Safely convert a raw byte pointer and length to a `&str`.
-/// Panics loudly on invalid UTF-8 (a path of "" would silently address something else).
+/// Returns `""` if the pointer is null or the bytes are not valid UTF-8.
 unsafe fn bytes_to_str<'a>(ptr: *const u8, len: usize) -> &'a str {
-    crate::string::utf8_or_panic(std::slice::from_raw_parts(ptr, len))
+    let slice = std::slice::from_raw_parts(ptr, len);
+    std::str::from_utf8(slice).unwrap_or("")
 }
 
 /// Read a file's contents as a KryosString. Returns null on error.

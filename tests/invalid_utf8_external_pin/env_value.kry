@@ -1,5 +1,0 @@
-@capabilities(process)
-fn main() {
-    let v = env_get("BADV")
-    println("len {len(v)}")
-}

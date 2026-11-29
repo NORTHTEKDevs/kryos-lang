@@ -67,7 +67,10 @@ pub extern "C" fn kryos_tcp_connect(host_ptr: *const u8, host_len: usize, port: 
         return -1;
     }
     let host = unsafe { std::slice::from_raw_parts(host_ptr, host_len) };
-    let host = kryos_rt::string::utf8_or_panic(host);
+    let host = match std::str::from_utf8(host) {
+        Ok(s) => s,
+        Err(_) => return -1,
+    };
 
     let addr = format!("{host}:{port}");
     // On a coop task, connect off the baton so sibling async tasks run while
@@ -87,7 +90,10 @@ pub extern "C" fn kryos_tcp_bind(host_ptr: *const u8, host_len: usize, port: u16
         return -1;
     }
     let host = unsafe { std::slice::from_raw_parts(host_ptr, host_len) };
-    let host = kryos_rt::string::utf8_or_panic(host);
+    let host = match std::str::from_utf8(host) {
+        Ok(s) => s,
+        Err(_) => return -1,
+    };
 
     let addr = format!("{host}:{port}");
     match TcpListener::bind(&addr) {

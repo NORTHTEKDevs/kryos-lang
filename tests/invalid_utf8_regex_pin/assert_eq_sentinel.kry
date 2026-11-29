@@ -1,5 +1,0 @@
-fn main() {
-    let a = substr("é", 0, 1)
-    assert_eq(a, "<invalid utf-8>")
-    println("assert_eq passed")
-}

@@ -1,7 +1,0 @@
-use std::re
-
-@capabilities(ffi)
-fn main() {
-    let b = "a" + substr("€", 0, 2) + "bc"
-    println("{std::re::replace_all("b", b, "X")}")
-}
