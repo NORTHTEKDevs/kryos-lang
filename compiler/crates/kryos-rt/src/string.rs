@@ -84,14 +84,58 @@ fn empty_data() -> *mut u8 {
 /// (`file_read`'s missing-file panic, `kryos_string_slice`'s OOB panic)
 /// instead of adding a new, silent failure mode.
 unsafe fn bytes_to_str<'a>(ptr: *const u8, len: usize) -> &'a str {
-    let slice = std::slice::from_raw_parts(ptr, len);
-    match std::str::from_utf8(slice) {
+    utf8_or_panic(std::slice::from_raw_parts(ptr, len))
+}
+
+/// THE rule for text builtins (finish item A4): a runtime function that reads a
+/// Kryos string as TEXT and decides or emits data from it either uses the exact
+/// bytes (digests, base64_encode, ed25519 ... read the raw slice) or PANICS here.
+/// It never substitutes "", U+FFFD, a "<invalid utf-8>" sentinel, an error code
+/// or "does not exist" for the string: each of those answers for different bytes
+/// (regex_match("^$", bad) = true, assert_eq(a, b) of two different bad strings
+/// passing, file_exists(bad) = 0). The only tolerated lossy decode is the text of
+/// a diagnostic for a program that is already failing. Bytes that come from
+/// outside the program (stdin lines, environment values, file names, child
+/// output, http bodies) are stored EXACTLY in the Kryos string (`os_str_bytes`
+/// for OS strings), never rewritten; a later text operation on them panics here.
+/// Every reader in kryos-rt and kryos-stdlib-native goes through this function,
+/// `panic_invalid_utf8` or `os_str_bytes`.
+pub fn utf8_or_panic(bytes: &[u8]) -> &str {
+    match std::str::from_utf8(bytes) {
         Ok(s) => s,
-        Err(_) => {
-            let msg = b"string operation requires valid UTF-8, but the string contains invalid byte sequences (a substr()/byte_at() call likely split a multibyte character mid-codepoint) -- use std::utf8::is_valid(s) to check first";
-            crate::panic::kryos_panic(msg.as_ptr(), msg.len());
+        Err(_) => panic_invalid_utf8(),
+    }
+}
+
+/// Loud failure for a string holding invalid UTF-8 (see `utf8_or_panic`).
+pub fn panic_invalid_utf8() -> ! {
+    let msg = b"string operation requires valid UTF-8, but the string contains invalid byte sequences (a substr()/byte_at() call likely split a multibyte character mid-codepoint) -- use std::utf8::is_valid(s) to check first";
+    crate::panic::kryos_panic(msg.as_ptr(), msg.len())
+}
+
+/// Exact bytes of an operating-system string (file name, environment value,
+/// working directory) for a Kryos string. On Unix the bytes are the OS bytes,
+/// untouched. Elsewhere the name must be valid Unicode; a name that is not
+/// panics loudly instead of being rewritten with U+FFFD.
+pub fn os_str_bytes(s: &std::ffi::OsStr) -> std::borrow::Cow<'_, [u8]> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::borrow::Cow::Borrowed(s.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        match s.to_str() {
+            Some(t) => std::borrow::Cow::Borrowed(t.as_bytes()),
+            None => panic_invalid_os_str(),
         }
     }
+}
+
+/// Loud failure for an operating-system string that cannot be held exactly.
+pub fn panic_invalid_os_str() -> ! {
+    let msg = b"operating-system string (file name, environment value or directory) is not valid Unicode and cannot be held exactly in a Kryos string on this platform";
+    crate::panic::kryos_panic(msg.as_ptr(), msg.len())
 }
 
 /// Create a new KryosString by copying `len` bytes from `ptr`.

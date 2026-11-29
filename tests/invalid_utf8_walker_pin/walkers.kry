@@ -1,0 +1,26 @@
+use std::string::{chars, char_at, reverse, split}
+
+// A broken multibyte sequence must not swallow the valid character after it:
+// every walker partitions invalid text byte by byte, never by lead byte alone.
+fn show(label: str, parts: [str]) {
+    let mut out = label + " " + to_string(len(parts)) + ":"
+    let mut i = 0
+    while i < len(parts) {
+        out = out + " " + to_string(len(parts[i]))
+        i = i + 1
+    }
+    println(out)
+}
+
+fn main() {
+    let bad = "a" + substr("€", 0, 2) + "b"
+    show("chars", chars(bad))
+    show("split", split(bad, ""))
+    println("char_at2 {len(char_at(bad, 2))} char_at3 {len(char_at(bad, 3))}")
+    let r = reverse(bad)
+    println("rev {len(r)} {len(substr(r, 0, 1))} {char_code(substr(r, 0, 1))} {char_code(substr(r, 3, 4))}")
+    let lone = substr("é", 0, 1)
+    show("lone", chars("x" + lone))
+    show("ctl", chars("café€"))
+    println("ctlrev {len(reverse("café"))} {reverse("café") == "éfac"}")
+}

@@ -96,7 +96,28 @@ fn step_at(s: str, bytepos: i64) -> i64 {
     }
     let remaining = slen - bytepos
     if step > remaining {
-        step = remaining
+        // Truncated tail: the sequence is incomplete, so the byte stands alone.
+        step = 1
+    }
+    // A lead byte only starts a unit when every continuation byte is really
+    // there and in 0x80..0xBF (and the lead is a legal one, below 0xF8).
+    // Otherwise the byte stands alone. Grouping by the lead byte alone made
+    // chars / reverse / char_at / split(s, "") swallow the valid character
+    // after a broken sequence (a, E2 82, b -> "a", [E2 82 b]) and return a
+    // wrong partition of invalid text instead of the bytes one by one.
+    if step > 1 {
+        if b >= 248 or b < 194 {
+            step = 1
+        } else {
+            let mut j = 1
+            while j < step {
+                let cb = char_code(substr(s, bytepos + j, bytepos + j + 1))
+                if cb < 128 or cb >= 192 {
+                    step = 1
+                }
+                j = j + 1
+            }
+        }
     }
     return step
 }
