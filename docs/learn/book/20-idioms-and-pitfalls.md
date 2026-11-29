@@ -194,7 +194,7 @@ the index, not a replacement for reading the worked example there.
 | Trap | The one-line rule | Taught in |
 |---|---|---|
 | `push` aliasing | `push(arr, v)` mutates the shared buffer in place; always reassign `arr = push(arr, v)`, never read a pre-push alias | [Ch 7](07-collections.md) |
-| `any` type erasure | `any` has no runtime type tag; `to_string`/`format` on a `str`/`f64` routed through a direct `any` slot mis-renders it (a container `any` slot is a clean compile error instead) | [Ch 7](07-collections.md), [Ch 9](09-generics-and-traits.md) |
+| `any` type erasure | `any` has no runtime type tag, so storing a `str`/`bool`/`f64`/`f32` in any `any` slot (parameter, return, field, `let mut`, container, generic body instantiated with one) is a clean `E0110` compile error; an immutable `let x: any = "hi"` keeps its type and prints correctly | [Ch 7](07-collections.md), [Ch 9](09-generics-and-traits.md) |
 | Struct-argument leak | Passing a struct with heap fields across a call boundary leaks ~85 bytes/call -- read fields directly in a hot loop instead | [Ch 6](06-structs-and-enums.md), [Ch 10](10-ownership-and-arc.md) |
 | Capability precision cost | 41 of 75 enumerated pure-closure-through-container shapes need `@capabilities(all)` under the fail-closed design -- deliberate, not a bug | [Ch 11](11-capabilities.md) |
 | `Result`/`Option` erasure | A bare, unannotated `Result`/`Option` signature erases the payload to `i64` -- always annotate `Result<T, E>`/`Option<T>` | [Ch 12](12-error-handling.md) |

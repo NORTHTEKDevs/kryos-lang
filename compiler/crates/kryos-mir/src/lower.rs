@@ -6809,7 +6809,25 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
             span: let_span,
             ..
         } => {
-            let mir_ty = if let Some(t) = ty {
+            // LEDGER item 6: an immutable `let x: any = <str>` takes the `str`
+            // type the checker proved and recorded (`resolved_let_types`) for its
+            // slot instead of the erased i64: `any` carries no tag, so an i64 slot
+            // holding a string handle prints as a raw pointer on the JIT and fails
+            // the AOT build (`ptr` vs `i64`).
+            let any_refined = match ty {
+                Some(ast::TypeExpr::Simple { name: tn, .. })
+                    if (tn == "any" || tn == "Any") && !*mutable && pattern.is_none() =>
+                {
+                    ctx.let_types
+                        .get(let_span)
+                        .filter(|te| matches!(te, ast::TypeExpr::Simple { name, .. } if name == "str"))
+                        .cloned()
+                }
+                _ => None,
+            };
+            let mir_ty = if let Some(te) = any_refined {
+                ctx.resolve_type(&te)
+            } else if let Some(t) = ty {
                 // A generic function body monomorphized for concrete type args
                 // still carries the RAW generic annotation on its locals
                 // (`let inner: T` / `let inner: Box<T>`) -- resolve_type would

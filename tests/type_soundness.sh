@@ -105,6 +105,38 @@ want_reject_e0110() {
   fi
 }
 
+# want_reject_any <name> <source> : an `any`-slot flow (LEDGER item 6) must be rejected
+# with E0110 by `check`, by `run` (the Cranelift JIT) AND by `build --release` (the LLVM
+# AOT). The rule lives in the checker, which every path runs first, so the program one
+# backend would have rendered as a raw pointer (and the other failed to build) never
+# reaches either of them.
+want_reject_any() {
+  local name="$1" src="$2" f="$TMP/$1.kry" out how
+  printf '%s' "$src" > "$f"
+  for how in check run build; do
+    case "$how" in
+      build) out="$(timeout 240 "$KRYOS" build --release "$f" -o "$TMP/$1.exe" 2>&1)" ;;
+      *) out="$(timeout 60 "$KRYOS" "$how" "$f" 2>&1)" ;;
+    esac
+    if ! grep -q '\[E0110\]' <<<"$out"; then
+      echo "  HOLE  $name -- \`kryos $how\` did not reject with E0110:"
+      sed 's/^/         /' <<<"$out" | head -5
+      fail=$((fail+1)); return
+    fi
+  done
+}
+
+# want_jit_output <name> <expected-stdout> <source> : like want_output on the JIT alone
+# (the AOT half is pinned by the want_output rows; this keeps the section fast).
+want_jit_output() {
+  local name="$1" want="$2" src="$3" f="$TMP/$1.kry" out
+  printf '%s' "$src" > "$f"
+  out="$(timeout 60 "$KRYOS" run "$f" 2>&1)"
+  if [ "$out" != "$want" ]; then
+    echo "  HOLE  $name -- JIT printed [$out], want [$want]"; fail=$((fail+1))
+  fi
+}
+
 # --- #13/#19: Result/Option annotated payloads must be checked -------------
 
 want_reject result_err_payload '
@@ -1690,6 +1722,1163 @@ fn main() {
         Err(e) => println(e),
     }
 }'
+
+# --- LEDGER item 6: no `str`/`bool`/`f64`/`f32` enters a slot that is, or contains, `any` ----------------
+# `any` is erased to a bare i64 with NO runtime tag (a tagged `any` is not on the table): a `str` handle is
+# i64-shaped, so it survives the erasure but prints as a raw pointer when read back; bool/f64/f32 are
+# reinterpreted. Items 24/40/40b closed three shapes at the one point a concrete type still existed;
+# item 6 is the rest. ONE rule: every store into a declared slot (call argument, return value and
+# implicit tail, `let`, assignment, struct field, variant payload, closure return, array concatenation)
+# is recorded and judged by one structural walk at the end of the check; a store whose value type is a
+# GENERIC parameter of the enclosing declaration stays pending and is judged again under each
+# instantiation (the post-monomorphization check: every call, method call on a generic receiver, static
+# method and trait method reached through a bound), reported at the instantiating call with the store's
+# own span attached. The earlier passes enumerated slot shapes one by one and each left new ones
+# uncovered (a generic `T` into an array literal in an `[any]` slot, a tuple element, a container
+# return, a method of a generic impl, static/trait method sinks, fn-typed positions); every one of
+# those shapes is a row below. An immutable `let x: any = <str>` keeps its `str` type (its only value
+# is statically known), which is the working shape the oracle row `6` pins; i64 and handle values stay
+# legal in every `any` slot.
+# --- a generic body storing its type parameter in an `any` slot (rejected at the instantiating call, E0110) ---
+want_reject_any any6_g_let_mut '
+fn show<T>(s: T) {
+    let mut x: any = s
+    println(to_string(x))
+}
+fn main() { show("hi") }
+'
+want_reject_e0110 any6_g_let_imm '
+fn show<T>(s: T) {
+    let x: any = s
+    println(to_string(x))
+}
+fn main() { show("hi") }
+'
+want_reject_any any6_g_arr_literal '
+fn arr<T>(s: T) {
+    let a: [any] = [s]
+    println(to_string(a[0]))
+}
+fn main() { arr("hi") }
+'
+want_reject_any any6_g_tuple_elem '
+fn tup<T>(s: T) {
+    let t: (any, i64) = (s, 1)
+    println(to_string(t.0))
+}
+fn main() { tup("hi") }
+'
+want_reject_any any6_g_container_return '
+fn first<T>(s: T) -> [any] { return [s] }
+fn main() {
+    let a = first("hi")
+    println(to_string(a[0]))
+}
+'
+want_reject_any any6_g_container_return_tail '
+fn first<T>(s: T) -> [any] { [s] }
+fn main() {
+    let a = first("hi")
+    println(to_string(a[0]))
+}
+'
+want_reject_any any6_g_impl_method '
+struct Wrap<T> { v: T }
+impl<T> Wrap<T> {
+    fn show(self) {
+        let mut x: any = self.v
+        println(to_string(x))
+    }
+}
+fn main() {
+    let w = Wrap { v: "hi" }
+    w.show()
+}
+'
+want_reject_any any6_g_impl_method_annot_self '
+struct Wrap<T> { v: T }
+impl<T> Wrap<T> {
+    fn show(self: Wrap<T>) {
+        let mut x: any = self.v
+        println(to_string(x))
+    }
+}
+fn main() {
+    let w = Wrap { v: "hi" }
+    w.show()
+}
+'
+want_reject_any any6_g_static_method '
+struct Wrap<T> { v: T }
+impl<T> Wrap<T> {
+    fn make(v: T) -> Wrap<T> {
+        let mut x: any = v
+        println(to_string(x))
+        return Wrap { v: v }
+    }
+}
+fn main() {
+    let w = Wrap::make("hi")
+}
+'
+want_reject_any any6_g_trait_impl_method '
+trait Show { fn show(self) }
+struct Wrap<T> { v: T }
+impl<T> Show for Wrap<T> {
+    fn show(self) {
+        let mut x: any = self.v
+        println(to_string(x))
+    }
+}
+fn main() {
+    let w = Wrap { v: "hi" }
+    w.show()
+}
+'
+want_reject_any any6_g_chain '
+fn inner<U>(y: U) {
+    let mut z: any = y
+    println(to_string(z))
+}
+fn outer<T>(x: T) { inner(x) }
+fn main() { outer("hi") }
+'
+want_reject_e0110 any6_g_chain_wrapped '
+fn inner<U>(y: [U]) {
+    let mut z: any = y[0]
+    println(to_string(z))
+}
+fn outer<T>(x: T) { inner([x]) }
+fn main() { outer("hi") }
+'
+want_reject_e0110 any6_g_field_into_any_param '
+struct Wrap<T> { v: T }
+fn takes(a: any) { println(to_string(a)) }
+fn f<T>(w: Wrap<T>) { takes(w.v) }
+fn main() { f(Wrap { v: "hi" }) }
+'
+want_reject_any any6_g_closure_capture '
+fn f<T>(s: T) {
+    let g = fn() {
+        let mut x: any = s
+        println(to_string(x))
+    }
+    g()
+}
+fn main() { f("hi") }
+'
+want_reject_e0110 any6_g_elem_of_arr '
+fn f<T>(xs: [T]) {
+    let mut x: any = xs[0]
+    println(to_string(x))
+}
+fn main() { f(["hi"]) }
+'
+want_reject_any any6_g_variant_payload '
+enum E { A(any) }
+fn mk<T>(s: T) -> E { return E.A(s) }
+fn main() { let e = mk("hi") }
+'
+want_reject_any any6_g_struct_field '
+struct H { v: any }
+fn mk<T>(s: T) -> H { return H { v: s } }
+fn main() { let h = mk("hi") }
+'
+want_reject_any any6_g_any_param '
+fn takes(a: any) { println(to_string(a)) }
+fn f<T>(s: T) { takes(s) }
+fn main() { f("hi") }
+'
+want_reject_any any6_g_generic_container_any '
+struct W<T> { v: T }
+fn f<T>(s: T) {
+    let w: W<any> = W { v: s }
+}
+fn main() { f("hi") }
+'
+want_reject_any any6_g_option_any '
+use std::option::{Option, Some}
+fn f<T>(s: T) {
+    let o: Option<any> = Some(s)
+}
+fn main() { f("hi") }
+'
+want_reject_any any6_g_assign '
+fn f<T>(s: T) {
+    let mut x: any = 0
+    x = s
+    println(to_string(x))
+}
+fn main() { f("hi") }
+'
+want_reject_any any6_g_map_value '
+fn f<T>(s: T) {
+    let m: map<str, any> = {"k": s}
+}
+fn main() { f("hi") }
+'
+want_reject_e0110 any6_g_f64_let_mut '
+fn show<T>(s: T) {
+    let mut x: any = s
+    println(to_string(x))
+}
+fn main() { show(1.5) }
+'
+want_reject_e0110 any6_g_bool_param '
+fn takes(a: any) { println(to_string(a)) }
+fn f<T>(s: T) { takes(s) }
+fn main() { f(true) }
+'
+want_reject_any any6_g_fn_param_call '
+fn run<T>(f: fn(any), s: T) { f(s) }
+fn pr(a: any) { println(to_string(a)) }
+fn main() { run(pr, "hi") }
+'
+want_reject_any any6_g_closure_ret_any '
+fn mk<T>(s: T) -> fn() -> any { return fn() { s } }
+fn main() { let f = mk("hi") }
+'
+want_reject_e0110 any6_g_fn_value '
+fn show<T>(s: T) {
+    let mut x: any = s
+    println(to_string(x))
+}
+fn main() {
+    let f = show
+    f("hi")
+}
+'
+want_reject_e0110 any6_g_bound '
+trait Name { fn name(self) -> str }
+struct P {}
+impl Name for P { fn name(self) -> str { return "p" } }
+fn f<T: Name>(x: T, s: str) {
+    let mut y: any = s
+}
+fn main() { f(P {}, "hi") }
+'
+want_pass any6_g_recursive_ok '
+fn rec<T>(x: T, n: i64) {
+    if n > 0 { rec(x, n - 1) }
+}
+fn main() { rec("hi", 3) }
+'
+want_reject_e0110 any6_g_recursive_sink '
+fn rec<T>(x: T, n: i64) {
+    let mut y: any = x
+    if n > 0 { rec(x, n - 1) }
+}
+fn main() { rec("hi", 3) }
+'
+want_reject_e0110 any6_g_mutual_recursion_sink '
+fn a<T>(x: T, n: i64) {
+    if n > 0 { b(x, n - 1) }
+}
+fn b<U>(y: U, n: i64) {
+    let mut z: any = y
+    if n > 0 { a(y, n - 1) }
+}
+fn main() { a("hi", 3) }
+'
+want_reject_e0110 any6_g_two_params '
+fn pick<A, B>(a: A, b: B) {
+    let mut x: any = b
+}
+fn main() { pick(1, "hi") }
+'
+want_pass any6_g_two_params_ok '
+fn pick<A, B>(a: A, b: B) {
+    let mut x: any = a
+}
+fn main() { pick(1, "hi") }
+'
+want_reject_e0110 any6_g_enum_method '
+enum Maybe<T> { Has(T), Nope }
+impl<T> Maybe<T> {
+    fn sink(self: Maybe<T>, v: T) {
+        let mut x: any = v
+    }
+}
+fn main() {
+    let m: Maybe<str> = Maybe.Nope
+    m.sink("hi")
+}
+'
+want_reject_e0110 any6_g_struct_method_two_sites '
+struct Wrap<T> { v: T }
+impl<T> Wrap<T> {
+    fn sink(self: Wrap<T>) { let mut x: any = self.v }
+}
+fn main() {
+    let a = Wrap { v: 1 }
+    a.sink()
+    let b = Wrap { v: "s" }
+    b.sink()
+}
+'
+want_pass any6_g_struct_method_i64_only '
+struct Wrap<T> { v: T }
+impl<T> Wrap<T> {
+    fn sink(self: Wrap<T>) { let mut x: any = self.v }
+}
+fn main() {
+    let a = Wrap { v: 1 }
+    a.sink()
+}
+'
+want_reject_e0110 any6_g_method_calls_sibling '
+struct Wrap<T> { v: T }
+impl<T> Wrap<T> {
+    fn inner(self: Wrap<T>) { let mut x: any = self.v }
+    fn outer(self: Wrap<T>) { self.inner() }
+}
+fn main() {
+    let b = Wrap { v: "s" }
+    b.outer()
+}
+'
+want_reject_e0110 any6_g_unannotated_self_sibling '
+struct Wrap<T> { v: T }
+impl<T> Wrap<T> {
+    fn inner(self) { let mut x: any = self.v }
+    fn outer(self) { self.inner() }
+}
+fn main() {
+    let b = Wrap { v: "s" }
+    b.outer()
+}
+'
+
+# --- generic declarations that must keep working (an i64 sink, no sink, another instantiation) ---
+want_output any6_c_g_i64_let_mut '5' '
+fn show<T>(s: T) {
+    let mut x: any = s
+    println(to_string(x))
+}
+fn main() { show(5) }
+'
+want_jit_output any6_c_g_i64_arr '7' '
+fn arr<T>(s: T) {
+    let a: [any] = [s]
+    println(to_string(a[0]))
+}
+fn main() { arr(7) }
+'
+want_output any6_c_g_i64_impl '9' '
+struct Wrap<T> { v: T }
+impl<T> Wrap<T> {
+    fn show(self: Wrap<T>) {
+        let mut x: any = self.v
+        println(to_string(x))
+    }
+}
+fn main() {
+    let w = Wrap { v: 9 }
+    w.show()
+}
+'
+want_reject_e0110 any6_c_g_two_inst_one_ok '
+fn show<T>(s: T) {
+    let mut x: any = s
+    println(to_string(x))
+}
+fn main() {
+    show(5)
+    show("hi")
+}
+'
+want_jit_output any6_c_g_no_sink 'hi' '
+fn show<T>(s: T) { println(to_string(s)) }
+fn main() { show("hi") }
+'
+want_jit_output any6_c_g_to_string_f64 '1.5' '
+fn show<T>(s: T) { println(to_string(s)) }
+fn main() { show(1.5) }
+'
+want_jit_output any6_c_g_array_param 'hi' '
+fn first<T>(xs: [T]) -> T { return xs[0] }
+fn main() { println(first(["hi"])) }
+'
+want_jit_output any6_c_g_struct_arr '2' '
+struct P { n: i64 }
+fn f<T>(xs: [T]) {
+    let mut x: any = xs
+    println(to_string(len(xs)))
+}
+fn main() { f([P { n: 1 }, P { n: 2 }]) }
+'
+want_jit_output any6_c_g_wrap_no_any 'hi' '
+struct Wrap<T> { v: T }
+impl<T> Wrap<T> {
+    fn get(self: Wrap<T>) -> T { return self.v }
+}
+fn main() {
+    let w = Wrap { v: "hi" }
+    println(w.get())
+}
+'
+want_jit_output any6_c_g_other_method_ok 'hi' '
+struct Wrap<T> { v: T }
+impl<T> Wrap<T> {
+    fn get(self: Wrap<T>) -> T { return self.v }
+    fn sink(self: Wrap<T>) { let mut x: any = self.v }
+}
+fn main() {
+    let w = Wrap { v: "hi" }
+    println(w.get())
+}
+'
+
+# --- non-generic slots: parameters, returns, lets, assignments, fields, variants, containers, fn-typed positions ---
+want_reject_any any6_s_param_str '
+fn show(a: any) { println(to_string(a)) }
+fn main() { show("hi") }
+'
+want_reject_e0110 any6_s_param_f64 '
+fn show(a: any) { println(to_string(a)) }
+fn main() { show(1.5) }
+'
+want_reject_e0110 any6_s_param_bool '
+fn show(a: any) { println(to_string(a)) }
+fn main() { show(true) }
+'
+want_output any6_s_param_i64 '42' '
+fn show(a: any) { println(to_string(a)) }
+fn main() { show(42) }
+'
+want_reject_any any6_s_ret_explicit '
+fn pick() -> any { return "hi" }
+fn main() { println(to_string(pick())) }
+'
+want_reject_any any6_s_ret_tail '
+fn pick() -> any { "hi" }
+fn main() { println(to_string(pick())) }
+'
+want_reject_e0110 any6_s_ret_tail_if '
+fn pick(b: bool) -> any {
+    if b { "hi" } else { "yo" }
+}
+fn main() { println(to_string(pick(true))) }
+'
+want_reject_e0110 any6_s_ret_bool '
+fn pick(b: bool) -> any { return b }
+fn main() { println(to_string(pick(true))) }
+'
+want_jit_output any6_s_ret_i64 '3' '
+fn pick() -> any { return 3 }
+fn main() { println(to_string(pick())) }
+'
+want_reject_any any6_s_let_mut_str '
+fn main() {
+    let mut m: any = "s"
+    println(to_string(m))
+}
+'
+want_reject_e0110 any6_s_assign_str '
+fn main() {
+    let mut m: any = 1
+    m = "s"
+    println(to_string(m))
+}
+'
+want_jit_output any6_s_assign_i64 '2' '
+fn main() {
+    let mut m: any = 1
+    m = 2
+    println(to_string(m))
+}
+'
+want_reject_e0110 any6_s_field_str '
+struct H { v: any }
+fn main() {
+    let h = H { v: "s" }
+}
+'
+want_reject_e0110 any6_s_field_assign_str '
+struct H { v: any }
+fn main() {
+    let mut h = H { v: 1 }
+    h.v = "s"
+}
+'
+want_jit_output any6_s_field_i64 '4' '
+struct H { v: any }
+fn main() {
+    let h = H { v: 4 }
+    println(to_string(h.v))
+}
+'
+want_reject_e0110 any6_s_variant_str '
+enum E { A(any) }
+fn main() { let e = E.A("s") }
+'
+want_reject_e0110 any6_s_variant_static_str '
+enum E { A(any) }
+fn main() { let e = E::A("s") }
+'
+want_reject_e0110 any6_s_variant_bare_str '
+enum E { A(any) }
+fn main() { let e = A("s") }
+'
+want_pass any6_s_variant_i64 '
+enum E { A(any) }
+fn main() { let e = E.A(3) }
+'
+want_reject_e0110 any6_s_let_arr_str '
+fn main() {
+    let a: [any] = ["hi"]
+    println(to_string(a[0]))
+}
+'
+want_pass any6_s_let_arr_f64_legacy '
+fn main() {
+    let anyf: [any] = [1.5, 2.5]
+    let fx: f64 = anyf[1]
+    println(to_string(fx))
+}
+'
+want_reject_e0110 any6_s_let_tuple_str '
+fn main() {
+    let t: (any, i64) = ("hi", 1)
+}
+'
+want_reject_e0110 any6_s_let_map_str '
+fn main() {
+    let m: map<str, any> = {"k": "hi"}
+}
+'
+want_reject_e0110 any6_s_let_option_str '
+use std::option::{Option, Some}
+fn main() {
+    let o: Option<any> = Some("hi")
+}
+'
+want_reject_e0110 any6_s_let_wrap_str '
+struct W<T> { v: T }
+fn main() {
+    let w: W<any> = W { v: "hi" }
+}
+'
+want_reject_any any6_s_let_fn_ret_any '
+fn main() {
+    let f: fn() -> any = fn() { "hi" }
+    let x: any = f()
+}
+'
+want_reject_any any6_s_fn_param_ret_any '
+fn run(f: fn() -> any) { let x: any = f() }
+fn main() { run(fn() { "hi" }) }
+'
+want_reject_any any6_s_fn_param_any '
+fn run(f: fn(any)) { f("hi") }
+fn pr(a: any) { println(to_string(a)) }
+fn main() { run(pr) }
+'
+want_reject_any any6_s_fn_field_any '
+struct H { f: fn(any) }
+fn pr(a: any) { println(to_string(a)) }
+fn main() {
+    let h = H { f: pr }
+    h.f("yo")
+}
+'
+want_reject_any any6_s_fn_returned '
+fn mk() -> fn(any) {
+    return fn(a: any) { println(to_string(a)) }
+}
+fn main() { mk()("yo") }
+'
+want_reject_any any6_s_closure_local '
+fn main() {
+    let f = fn(a: any) { println(to_string(a)) }
+    f("yo")
+}
+'
+want_jit_output any6_s_closure_local_i64 '3' '
+fn main() {
+    let f = fn(a: any) { println(to_string(a)) }
+    f(3)
+}
+'
+want_reject_any any6_s_static_param_str '
+struct L {}
+impl L {
+    fn log(v: any) { println(to_string(v)) }
+}
+fn main() { L::log("hi") }
+'
+want_reject_e0110 any6_s_static_param_dot_str '
+struct L {}
+impl L {
+    fn log(v: any) { println(to_string(v)) }
+}
+fn main() { L.log("hi") }
+'
+want_reject_any any6_s_method_param_str '
+struct L {}
+impl L {
+    fn log(self, v: any) { println(to_string(v)) }
+}
+fn main() {
+    let l = L {}
+    l.log("hi")
+}
+'
+want_reject_any any6_s_trait_param_str '
+trait Sink { fn put(self, v: any) }
+struct S {}
+impl Sink for S { fn put(self, v: any) { println(to_string(v)) } }
+fn main() {
+    let s = S {}
+    s.put("hi")
+}
+'
+want_reject_any any6_s_trait_dyn_param_str '
+trait Sink { fn put(self, v: any) }
+struct S {}
+impl Sink for S { fn put(self, v: any) { println(to_string(v)) } }
+fn feed(s: dyn Sink) { s.put("hi") }
+fn main() { feed(S {}) }
+'
+want_reject_any any6_s_trait_bound_param_str '
+trait Sink { fn put(self, v: any) }
+struct S {}
+impl Sink for S { fn put(self, v: any) { println(to_string(v)) } }
+fn feed<X: Sink>(s: X) { s.put("hi") }
+fn main() { feed(S {}) }
+'
+want_reject_e0110 any6_s_param_nested_arr_str '
+fn log_event(args: [any]) { println(to_string(args[0])) }
+fn main() { log_event(["hello"]) }
+'
+want_jit_output any6_s_param_nested_arr_i64 '42' '
+fn log_event(args: [any]) { println(to_string(args[0])) }
+fn main() { log_event([42]) }
+'
+
+# --- a type variable bound to `any` through a container argument (`put(any_array, "hi")`) ---
+want_reject_any any6_w_push_stmt '
+fn main() {
+    let mut a: [any] = [1]
+    push(a, "hi")
+    println(to_string(a[1]))
+}
+'
+want_reject_e0110 any6_w_push_assign '
+fn main() {
+    let mut a: [any] = [1]
+    a = push(a, "hi")
+}
+'
+want_output any6_w_push_i64 '2' '
+fn main() {
+    let mut a: [any] = [1]
+    a = push(a, 2)
+    println(to_string(a[1]))
+}
+'
+want_pass any6_w_push_str_array_any_value '
+use std::result::{Result, Ok, unwrap}
+fn main() {
+    let mut names: [str] = []
+    let r: Result<str, str> = Ok("x")
+    names = push(names, unwrap(r))
+}
+'
+want_reject_any any6_w_user_generic_put '
+fn put<T>(xs: [T], v: T) { println("put") }
+fn main() {
+    let a: [any] = [1]
+    put(a, "hi")
+}
+'
+want_pass any6_w_user_generic_put_i64 '
+fn put<T>(xs: [T], v: T) { println("put") }
+fn main() {
+    let a: [any] = [1]
+    put(a, 2)
+}
+'
+want_pass any6_w_user_generic_put_str_arr '
+fn put<T>(xs: [T], v: T) { println("put") }
+fn main() {
+    let a: [str] = ["a"]
+    put(a, "hi")
+}
+'
+want_reject_e0110 any6_w_wrap_any_put '
+struct W<T> { v: T }
+fn put<T>(w: W<T>, x: T) { println("put") }
+fn main() {
+    let w: W<any> = W { v: 1 }
+    put(w, "hi")
+}
+'
+want_reject_e0110 any6_w_generic_chain '
+fn put<T>(xs: [T], v: T) { println("put") }
+fn outer<U>(a: [any], u: U) { put(a, u) }
+fn main() {
+    let a: [any] = [1]
+    outer(a, "hi")
+}
+'
+
+# --- a method call on a bounded generic parameter reaches the trait's impl for the instantiation ---
+want_reject_any any6_d_bound_generic_impl '
+trait Sink { fn put(self) }
+struct W<T> { v: T }
+impl<T> Sink for W<T> {
+    fn put(self: W<T>) {
+        let mut x: any = self.v
+        println(to_string(x))
+    }
+}
+fn go<S: Sink>(s: S) { s.put() }
+fn main() { go(W { v: "hi" }) }
+'
+want_reject_e0110 any6_d_bound_generic_impl_unannotated_self '
+trait Sink { fn put(self) }
+struct W<T> { v: T }
+impl<T> Sink for W<T> {
+    fn put(self) {
+        let mut x: any = self.v
+        println(to_string(x))
+    }
+}
+fn go<S: Sink>(s: S) { s.put() }
+fn main() { go(W { v: "hi" }) }
+'
+want_output any6_d_bound_generic_impl_i64 '5' '
+trait Sink { fn put(self) }
+struct W<T> { v: T }
+impl<T> Sink for W<T> {
+    fn put(self: W<T>) {
+        let mut x: any = self.v
+        println(to_string(x))
+    }
+}
+fn go<S: Sink>(s: S) { s.put() }
+fn main() { go(W { v: 5 }) }
+'
+want_reject_any any6_d_bound_two_level '
+trait Sink { fn put(self) }
+struct W<T> { v: T }
+impl<T> Sink for W<T> {
+    fn put(self: W<T>) {
+        let mut x: any = self.v
+        println(to_string(x))
+    }
+}
+fn go<S: Sink>(s: S) { s.put() }
+fn outer<U>(u: U) { go(W { v: u }) }
+fn main() { outer("hi") }
+'
+want_jit_output any6_d_bound_two_level_i64 '6' '
+trait Sink { fn put(self) }
+struct W<T> { v: T }
+impl<T> Sink for W<T> {
+    fn put(self: W<T>) {
+        let mut x: any = self.v
+        println(to_string(x))
+    }
+}
+fn go<S: Sink>(s: S) { s.put() }
+fn outer<U>(u: U) { go(W { v: u }) }
+fn main() { outer(6) }
+'
+want_jit_output any6_d_bound_no_sink_impl 'hi' '
+trait Sink { fn put(self) }
+struct W<T> { v: T }
+impl<T> Sink for W<T> {
+    fn put(self: W<T>) { println(to_string(self.v)) }
+}
+fn go<S: Sink>(s: S) { s.put() }
+fn main() { go(W { v: "hi" }) }
+'
+want_reject_e0110 any6_d_bound_concrete_impl_sink '
+trait Sink { fn put(self) }
+struct P { name: str }
+impl Sink for P {
+    fn put(self) {
+        let mut x: any = self.name
+        println(to_string(x))
+    }
+}
+fn go<S: Sink>(s: S) { s.put() }
+fn main() { go(P { name: "hi" }) }
+'
+
+# --- stores the first passes did not see: receivers, array concatenation, compound assignment ---
+want_reject_any any6_x_receiver_bound_to_any '
+struct W<T> { v: T }
+impl<T> W<T> {
+    fn set(self: W<T>, x: T) { println("set") }
+}
+fn main() {
+    let w: W<any> = W { v: 1 }
+    w.set("hi")
+}
+'
+want_jit_output any6_x_receiver_bound_to_any_i64 'set' '
+struct W<T> { v: T }
+impl<T> W<T> {
+    fn set(self: W<T>, x: T) { println("set") }
+}
+fn main() {
+    let w: W<any> = W { v: 1 }
+    w.set(2)
+}
+'
+want_reject_any any6_x_array_concat '
+fn main() {
+    let mut a: [any] = [1]
+    a = a + ["hi"]
+}
+'
+want_pass any6_x_array_concat_i64 '
+fn main() {
+    let mut a: [any] = [1]
+    a = a + [2]
+}
+'
+want_pass any6_x_array_concat_into_str '
+fn main() {
+    let a: [any] = [1]
+    let mut b: [str] = ["x"]
+    b = b + ["y"]
+}
+'
+want_reject_e0110 any6_x_array_compound '
+fn main() {
+    let mut a: [any] = [1]
+    a += ["hi"]
+}
+'
+want_reject_e0110 any6_x_generic_concat '
+fn f<T>(s: T) {
+    let mut a: [any] = [1]
+    a = a + [s]
+}
+fn main() { f("hi") }
+'
+want_reject_e0110 any6_x_enum_generic_any '
+enum Maybe<T> { Has(T), Nope }
+fn main() {
+    let m: Maybe<any> = Maybe.Has("hi")
+}
+'
+want_reject_e0110 any6_x_destructure_any '
+fn main() {
+    let (a, b): (any, any) = ("x", 1)
+}
+'
+
+# --- classification edge cases: aliases, module-qualified bridge calls, name collisions, module-level lets ---
+want_pass any6_e_modqual_bridge '
+use std::result::{Result, Ok, Err}
+use std::result
+fn main() {
+    let r: Result<str, str> = Err("bad")
+    let s: str = result::unwrap_or(r, "default")
+    println(s)
+}
+'
+want_reject_e0110 any6_e_alias_any_f64 '
+type Anything = any
+fn main() {
+    let x: Anything = 1.5
+}
+'
+want_reject_e0110 any6_e_alias_any_str '
+type Anything = any
+fn main() {
+    let x: Anything = "hi"
+}
+'
+want_pass any6_e_alias_any_i64 '
+type Anything = any
+fn main() {
+    let x: Anything = 3
+}
+'
+want_reject_e0110 any6_e_user_method_named_like_stdlib '
+use std::iter::{map}
+struct H {}
+impl H {
+    fn map(self) { let mut x: any = "s" }
+}
+fn main() {
+    let h = H {}
+    h.map()
+}
+'
+want_reject_e0110 any6_e_global_let_any_str '
+let G: any = "hi"
+fn main() { println("x") }
+'
+want_pass any6_e_global_let_any_i64 '
+let G: any = 4
+fn main() { println(to_string(G)) }
+'
+want_reject_e0110 any6_e_return_tuple '
+fn f<T>(s: T) -> (any, i64) { return (s, 1) }
+fn main() { let t = f("hi") }
+'
+want_reject_e0110 any6_e_return_option '
+use std::option::{Option, Some}
+fn f<T>(s: T) -> Option<any> { return Some(s) }
+fn main() { let t = f("hi") }
+'
+want_reject_e0110 any6_e_nested_closure_generic '
+fn f<T>(s: T) {
+    let g = fn() {
+        let h = fn() { let mut x: any = s }
+        h()
+    }
+    g()
+}
+fn main() { f("hi") }
+'
+want_reject_e0110 any6_e_generic_two_sites_second_bad '
+fn show<T>(s: T) {
+    let mut x: any = s
+    println(to_string(x))
+}
+fn main() {
+    show(1)
+    show(2)
+    show(true)
+}
+'
+want_output any6_e_immutable_str_in_closure 'hi' '
+fn main() {
+    let x: any = "hi"
+    let f = fn() { println(to_string(x)) }
+    f()
+}
+'
+want_jit_output any6_e_immutable_str_in_generic_ok 'hi' '
+fn show<T>(n: T) {
+    let x: any = "hi"
+    println(to_string(x))
+}
+fn main() { show(1) }
+'
+want_jit_output any6_e_immutable_computed 'abc' '
+fn main() {
+    let d: any = "a" + "bc"
+    println(to_string(d))
+}
+'
+want_jit_output any6_e_immutable_from_call 'hi' '
+fn id<T>(x: T) -> T { return x }
+fn main() {
+    let d: any = id("hi")
+    println(to_string(d))
+}
+'
+
+# --- the shapes an earlier verifier round found covered or uncovered, kept as rows ---
+want_reject_e0110 any6_v_option_field '
+use std::option::{Option, Some}
+struct S { o: Option<any> }
+fn main() {
+    let s = S { o: Some("hi") }
+}
+'
+want_pass any6_v_option_field_i64 '
+use std::option::{Option, Some}
+struct S { o: Option<any> }
+fn main() {
+    let s = S { o: Some(3) }
+}
+'
+want_reject_e0110 any6_v_arr_tail_nongeneric '
+fn pick() -> [any] { ["hi"] }
+fn main() { println(to_string(pick()[0])) }
+'
+want_reject_e0110 any6_v_arr_return_nongeneric '
+fn pick() -> [any] { return ["hi"] }
+fn main() { println(to_string(pick()[0])) }
+'
+want_reject_e0110 any6_v_lambda_expected_any '
+fn main() {
+    let f: fn() -> any = fn() { "hi" }
+    let x: any = f()
+    println(to_string(x))
+}
+'
+want_reject_e0110 any6_v_wrap_field_into_any_param '
+struct Wrap<T> { v: T }
+fn takes(a: any) { println(to_string(a)) }
+fn f<T>(w: Wrap<T>) { takes(w.v) }
+fn main() { f(Wrap { v: "hi" }) }
+'
+
+# --- controls and the working shapes the oracle pins ---
+want_output any6_k_row6 'hi' '
+fn main() {
+    let x: any = "hi"
+    println(to_string(x))
+}
+'
+want_jit_output any6_k_row6_ctl 'hi' '
+fn main() {
+    let x: str = "hi"
+    println(to_string(x))
+}
+'
+want_pass any6_k_diag_gate '
+fn main() {
+    let a: any = 42
+    let b: any = "hello"
+    println(to_string(a))
+}
+'
+want_reject_any any6_k_imm_then_param '
+fn takes(a: any) { println(to_string(a)) }
+fn main() {
+    let x: any = "hi"
+    takes(x)
+}
+'
+want_reject_e0110 any6_k_imm_then_ret '
+fn pick() -> any {
+    let x: any = "hi"
+    return x
+}
+fn main() { println(to_string(pick())) }
+'
+want_output any6_k_imm_concat 'hi!' '
+fn main() {
+    let x: any = "hi"
+    println(x + "!")
+}
+'
+want_reject_e0110 any6_k_imm_f64 '
+fn main() {
+    let x: any = 1.5
+}
+'
+want_reject_e0110 any6_k_imm_bool '
+fn main() {
+    let x: any = true
+}
+'
+want_pass any6_k_poly_builtins '
+fn main() {
+    println(to_string(true))
+    println(to_string(1.5))
+    println(to_string("s"))
+    println(len("abc"))
+}
+'
+want_pass any6_k_contains_any_str '
+fn has(a: any, v: str) -> bool { return contains(a, v) }
+fn main() { if not has("axb", "x") { exit(1) } }
+'
+want_pass any6_k_contains_any_arr '
+fn has(a: any, v: str) -> bool { return contains(a, v) }
+fn main() {
+    let a = ["x", "y"]
+    if not (has(a, "y") and not has(a, "z") and has("axb", "x")) { exit(1) }
+}
+'
+want_reject_e0110 any6_k_contains_plus_other_use '
+fn has(a: any, v: str) -> bool {
+    println(to_string(a))
+    return contains(a, v)
+}
+fn main() { if not has("axb", "x") { exit(1) } }
+'
+want_pass any6_k_result_ok_str '
+use std::result::{Result, Ok, Err}
+fn f() -> Result<str, str> { return Ok("hi") }
+fn main() {
+    match f() {
+        Ok(v) => println(v),
+        Err(e) => println(e),
+    }
+}
+'
+want_pass any6_k_result_unwrap_or_str '
+use std::result::{Result, Ok, Err, unwrap_or}
+fn f() -> Result<str, str> { return Err("bad") }
+fn main() {
+    let r: Result<str, str> = f()
+    let s: str = unwrap_or(r, "default")
+    println(s)
+}
+'
+want_pass any6_k_option_some_str '
+use std::option::{Option, Some, None}
+fn f() -> Option<str> { return Some("hi") }
+fn main() {
+    match f() {
+        Some(v) => println(v),
+        None() => println("none"),
+    }
+}
+'
+want_pass any6_k_bare_fn_callback_str '
+use std::result::{Result, Ok, Err, unwrap_or_else}
+fn main() {
+    let r: Result<str, str> = Err("bad")
+    let s: str = unwrap_or_else(r, || "default")
+    println(s)
+}
+'
+want_pass any6_k_bare_fn_param_user '
+fn apply(f: fn) { f(1) }
+fn main() { apply(fn(x: i64) { println(to_string(x)) }) }
+'
+want_pass any6_k_bare_fn_ret_closure_str '
+fn mk() -> fn { return |x| "s" }
+fn main() { println("ok") }
+'
+want_pass any6_k_iter_map_str '
+use std::iter::{map}
+fn main() {
+    let xs = ["a", "b"]
+    let ys = map(xs, |x| x + "!")
+    println(ys[0])
+}
+'
+want_pass any6_k_struct_any_i64 '
+struct H { v: any }
+fn main() { let h = H { v: 4 } }
+'
+want_jit_output any6_k_generic_struct_str 'hi' '
+struct Box2<T> { v: T }
+fn main() {
+    let b = Box2 { v: "hi" }
+    println(b.v)
+}
+'
+want_output any6_k_generic_fn_str_ret 'hi' '
+fn id<T>(x: T) -> T { return x }
+fn main() { println(id("hi")) }
+'
+want_pass any6_k_user_enum_str_payload '
+enum E { A(str), B(i64) }
+fn main() { let e = E.A("s") }
+'
+
+# --- the stdlib bridge and the polymorphic builtins stay untouched ---
+want_pass any6_n_stdlib_unwrap_or_user '
+use std::result::{Result, Ok, Err, unwrap_or}
+fn pick(r: Result<str, str>) -> str { return unwrap_or(r, "fallback") }
+fn main() { println(pick(Err("bad"))) }
+'
+want_pass any6_n_generic_main_only '
+fn id<T>(x: T) -> T { return x }
+fn main() {
+    let a = id(5)
+    let b = id("s")
+    let c = id(1.5)
+    println(to_string(a))
+}
+'
 
 if [ "$fail" -eq 0 ]; then
   echo "type-soundness: all probes correct (unsound rejected, correct accepted)"
