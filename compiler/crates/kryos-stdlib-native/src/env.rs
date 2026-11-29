@@ -15,11 +15,11 @@ pub extern "C" fn kryos_env_set(key: *const u8, val: *const u8) -> i32 {
     unsafe {
         let key_str = match CStr::from_ptr(key as *const c_char).to_str() {
             Ok(s) => s,
-            Err(_) => return -1,
+            Err(_) => crate::panic_invalid_utf8(),
         };
         let val_str = match CStr::from_ptr(val as *const c_char).to_str() {
             Ok(s) => s,
-            Err(_) => return -1,
+            Err(_) => crate::panic_invalid_utf8(),
         };
         std::env::set_var(key_str, val_str);
         0
@@ -36,7 +36,7 @@ pub extern "C" fn kryos_env_unset(key: *const u8) -> i32 {
     unsafe {
         let key_str = match CStr::from_ptr(key as *const c_char).to_str() {
             Ok(s) => s,
-            Err(_) => return -1,
+            Err(_) => crate::panic_invalid_utf8(),
         };
         std::env::remove_var(key_str);
         0
@@ -48,7 +48,7 @@ pub extern "C" fn kryos_env_unset(key: *const u8) -> i32 {
 #[no_mangle]
 pub extern "C" fn kryos_env_cwd() -> *mut u8 {
     match std::env::current_dir() {
-        Ok(path) => match CString::new(path.to_string_lossy().into_owned()) {
+        Ok(path) => match CString::new(kryos_rt::string::os_str_bytes(path.as_os_str()).into_owned()) {
             Ok(cstr) => cstr.into_raw() as *mut u8,
             Err(_) => std::ptr::null_mut(),
         },
@@ -67,7 +67,7 @@ pub extern "C" fn kryos_env_cwd() -> *mut u8 {
 #[no_mangle]
 pub extern "C" fn kryos_env_home() -> *mut u8 {
     fn return_cstring(s: std::ffi::OsString) -> *mut u8 {
-        let owned = s.to_string_lossy().into_owned();
+        let owned = kryos_rt::string::os_str_bytes(&s).into_owned();
         match CString::new(owned) {
             Ok(cstr) => cstr.into_raw() as *mut u8,
             Err(_) => std::ptr::null_mut(),

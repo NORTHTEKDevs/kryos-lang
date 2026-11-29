@@ -280,7 +280,9 @@ fn split_status_headers_body(buf: &[u8]) -> (i64, String, Vec<u8>) {
         .position(|w| w == b"\r\n\r\n")
         .map(|i| i + 4)
         .unwrap_or(buf.len());
-    let head = std::str::from_utf8(&buf[..hdr_end.saturating_sub(4).min(hdr_end)]).unwrap_or("");
+    // Header and body text go into a JSON string, which must be valid UTF-8:
+    // a response that is not fails loudly (never U+FFFD, never an empty head).
+    let head = kryos_rt::string::utf8_or_panic(&buf[..hdr_end.saturating_sub(4).min(hdr_end)]);
     let mut lines = head.split("\r\n");
     let status_line = lines.next().unwrap_or("");
     // "HTTP/1.x NNN msg" -> parse NNN.
@@ -397,7 +399,7 @@ pub extern "C" fn kryos_http_request_ks(
     };
 
     let (status, hdrs, body_bytes) = split_status_headers_body(&buf);
-    let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
+    let body_str = kryos_rt::string::utf8_or_panic(&body_bytes).to_owned();
 
     // Build JSON: { status: int, headers: str, body: str }
     let status_node = crate::json::kryos_json_number(status as f64);

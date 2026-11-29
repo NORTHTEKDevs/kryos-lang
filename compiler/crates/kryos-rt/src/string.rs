@@ -94,9 +94,12 @@ unsafe fn bytes_to_str<'a>(ptr: *const u8, len: usize) -> &'a str {
 /// or "does not exist" for the string: each of those answers for different bytes
 /// (regex_match("^$", bad) = true, assert_eq(a, b) of two different bad strings
 /// passing, file_exists(bad) = 0). The only tolerated lossy decode is the text of
-/// a diagnostic for a program that is already failing, or bytes that came from
-/// outside the program (child output, http wire bytes). Every reader in kryos-rt
-/// and kryos-stdlib-native goes through this function or `panic_invalid_utf8`.
+/// a diagnostic for a program that is already failing. Bytes that come from
+/// outside the program (stdin lines, environment values, file names, child
+/// output, http bodies) are stored EXACTLY in the Kryos string (`os_str_bytes`
+/// for OS strings), never rewritten; a later text operation on them panics here.
+/// Every reader in kryos-rt and kryos-stdlib-native goes through this function,
+/// `panic_invalid_utf8` or `os_str_bytes`.
 pub fn utf8_or_panic(bytes: &[u8]) -> &str {
     match std::str::from_utf8(bytes) {
         Ok(s) => s,
@@ -107,6 +110,31 @@ pub fn utf8_or_panic(bytes: &[u8]) -> &str {
 /// Loud failure for a string holding invalid UTF-8 (see `utf8_or_panic`).
 pub fn panic_invalid_utf8() -> ! {
     let msg = b"string operation requires valid UTF-8, but the string contains invalid byte sequences (a substr()/byte_at() call likely split a multibyte character mid-codepoint) -- use std::utf8::is_valid(s) to check first";
+    crate::panic::kryos_panic(msg.as_ptr(), msg.len())
+}
+
+/// Exact bytes of an operating-system string (file name, environment value,
+/// working directory) for a Kryos string. On Unix the bytes are the OS bytes,
+/// untouched. Elsewhere the name must be valid Unicode; a name that is not
+/// panics loudly instead of being rewritten with U+FFFD.
+pub fn os_str_bytes(s: &std::ffi::OsStr) -> std::borrow::Cow<'_, [u8]> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::borrow::Cow::Borrowed(s.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        match s.to_str() {
+            Some(t) => std::borrow::Cow::Borrowed(t.as_bytes()),
+            None => panic_invalid_os_str(),
+        }
+    }
+}
+
+/// Loud failure for an operating-system string that cannot be held exactly.
+pub fn panic_invalid_os_str() -> ! {
+    let msg = b"operating-system string (file name, environment value or directory) is not valid Unicode and cannot be held exactly in a Kryos string on this platform";
     crate::panic::kryos_panic(msg.as_ptr(), msg.len())
 }
 

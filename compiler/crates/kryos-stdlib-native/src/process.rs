@@ -35,9 +35,9 @@ pub extern "C" fn kryos_env_get(
         Err(_) => crate::panic_invalid_utf8(),
     };
 
-    match std::env::var(key) {
-        Ok(val) => {
-            let val_bytes = val.as_bytes();
+    match std::env::var_os(key) {
+        Some(val) => {
+            let val_bytes = kryos_rt::string::os_str_bytes(&val);
             let copy_len = val_bytes.len().min(val_buf_len);
             if !val_buf.is_null() && copy_len > 0 {
                 let out = unsafe { std::slice::from_raw_parts_mut(val_buf, copy_len) };
@@ -45,7 +45,7 @@ pub extern "C" fn kryos_env_get(
             }
             val_bytes.len() as i64
         }
-        Err(_) => -1,
+        None => -1,
     }
 }
 
@@ -108,13 +108,12 @@ pub extern "C" fn kryos_process_exec(
         Ok(output) => {
             let exit_code = output.status.code().unwrap_or(-1) as i64;
 
-            let stdout_str = String::from_utf8_lossy(&output.stdout);
-            let stderr_str = String::from_utf8_lossy(&output.stderr);
-
+            // The child's bytes are stored exactly (never rewritten with
+            // U+FFFD); a later text operation on invalid bytes panics.
             let stdout_handle =
-                unsafe { kryos_string_new(stdout_str.as_ptr(), stdout_str.len() as i64) } as i64;
+                unsafe { kryos_string_new(output.stdout.as_ptr(), output.stdout.len() as i64) } as i64;
             let stderr_handle =
-                unsafe { kryos_string_new(stderr_str.as_ptr(), stderr_str.len() as i64) } as i64;
+                unsafe { kryos_string_new(output.stderr.as_ptr(), output.stderr.len() as i64) } as i64;
 
             // Allocate a 3-slot result: [exit_code, stdout, stderr]
             let result = Box::into_raw(Box::new([exit_code, stdout_handle, stderr_handle]));
@@ -208,10 +207,10 @@ pub extern "C" fn kryos_dir_list(
 
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let name_str = name.to_string_lossy();
+        let name_bytes = kryos_rt::string::os_str_bytes(&name);
         if count < max && !out_array.is_null() {
             let handle =
-                unsafe { kryos_string_new(name_str.as_ptr(), name_str.len() as i64) } as i64;
+                unsafe { kryos_string_new(name_bytes.as_ptr(), name_bytes.len() as i64) } as i64;
             unsafe {
                 *out_array.add(count) = handle;
             }
@@ -247,10 +246,10 @@ pub extern "C" fn kryos_dir_walk(
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let path_str = path.to_string_lossy();
+            let path_bytes = kryos_rt::string::os_str_bytes(path.as_os_str());
             if *count < max && !out_array.is_null() {
                 let handle =
-                    unsafe { kryos_string_new(path_str.as_ptr(), path_str.len() as i64) } as i64;
+                    unsafe { kryos_string_new(path_bytes.as_ptr(), path_bytes.len() as i64) } as i64;
                 unsafe {
                     *out_array.add(*count) = handle;
                 }

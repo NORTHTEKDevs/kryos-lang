@@ -476,8 +476,8 @@ pub extern "C" fn kryos_builtin_file_write(path_handle: i64, content_handle: i64
 /// Returns a KryosString handle with the value, or an empty string if not found.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_env_get(key_handle: i64) -> i64 {
-    let value = if key_handle == 0 {
-        String::new()
+    let value: Vec<u8> = if key_handle == 0 {
+        Vec::new()
     } else {
         let ks = key_handle as *const crate::string::KryosString;
         let key_str = unsafe {
@@ -489,10 +489,12 @@ pub extern "C" fn kryos_builtin_env_get(key_handle: i64) -> i64 {
                 bytes_to_str(data, len)
             }
         };
-        std::env::var(key_str).unwrap_or_default()
+        match std::env::var_os(key_str) {
+            Some(v) => crate::string::os_str_bytes(&v).into_owned(),
+            None => Vec::new(),
+        }
     };
-    let bytes = value.as_bytes();
-    unsafe { kryos_string_new(bytes.as_ptr(), bytes.len() as i64) as i64 }
+    unsafe { kryos_string_new(value.as_ptr(), value.len() as i64) as i64 }
 }
 
 /// Return the current Unix timestamp in seconds.
@@ -1405,25 +1407,26 @@ pub unsafe extern "C" fn kryos_builtin_args() -> i64 {
 // ── Stdin read ────────────────────────────────────────────────────
 
 /// Read one line from stdin (blocking). Strips the trailing `\n` (and `\r\n`).
-/// Returns a KryosString handle. Returns an empty string on EOF or error.
+/// Returns a KryosString handle holding the line's EXACT bytes (a line that is
+/// not valid UTF-8 is not rewritten or dropped; a later text operation on it
+/// panics). Returns an empty string on EOF or a stdin I/O error.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_read_line() -> i64 {
     use std::io::BufRead;
     let stdin = std::io::stdin();
-    let mut line = String::new();
-    match stdin.lock().read_line(&mut line) {
-        Ok(0) | Err(_) => {}
+    let mut line: Vec<u8> = Vec::new();
+    match stdin.lock().read_until(b'\n', &mut line) {
+        Ok(0) | Err(_) => line.clear(),
         Ok(_) => {
-            if line.ends_with('\n') {
+            if line.last() == Some(&b'\n') {
                 line.pop();
-                if line.ends_with('\r') {
+                if line.last() == Some(&b'\r') {
                     line.pop();
                 }
             }
         }
     }
-    let bytes = line.as_bytes();
-    unsafe { kryos_string_new(bytes.as_ptr(), bytes.len() as i64) as i64 }
+    unsafe { kryos_string_new(line.as_ptr(), line.len() as i64) as i64 }
 }
 
 // ── Filesystem helpers ────────────────────────────────────────────
@@ -1687,12 +1690,11 @@ pub extern "C" fn kryos_builtin_http_get(url_handle: i64) -> i64 {
     // Off the coop baton: on an async task, sibling tasks run while the HTTP
     // round-trip (connect + request + response) blocks.
     let body = crate::executor::io_offload(|| http_get_impl(&url_str)).unwrap_or_default();
-    let bytes = body.as_bytes();
-    unsafe { kryos_string_new(bytes.as_ptr(), bytes.len() as i64) as i64 }
+    unsafe { kryos_string_new(body.as_ptr(), body.len() as i64) as i64 }
 }
 
 /// Minimal HTTP/1.0 GET over TCP. No TLS, no redirects.
-fn http_get_impl(url: &str) -> Option<String> {
+fn http_get_impl(url: &str) -> Option<Vec<u8>> {
     use std::io::{Read, Write};
 
     // Strip "http://" prefix if present.
@@ -1734,7 +1736,7 @@ fn http_get_impl(url: &str) -> Option<String> {
         .map(|i| i + 4)
         .unwrap_or(0);
 
-    String::from_utf8(response[body_start..].to_vec()).ok()
+    Some(response[body_start..].to_vec())
 }
 
 // ---------------------------------------------------------------------------
