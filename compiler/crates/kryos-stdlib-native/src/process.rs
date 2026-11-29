@@ -18,7 +18,7 @@ use std::process::Command;
 ///
 /// Returns the length of the value on success (may exceed `val_buf_len` if the
 /// buffer is too small — in that case, only `val_buf_len` bytes are written).
-/// Returns -1 if the variable is not found or the key is invalid UTF-8.
+/// Returns -1 if the variable is not found; a key holding invalid UTF-8 panics loudly (finish item A4).
 #[no_mangle]
 pub extern "C" fn kryos_env_get(
     key_ptr: *const u8,
@@ -32,7 +32,7 @@ pub extern "C" fn kryos_env_get(
     let key = unsafe { std::slice::from_raw_parts(key_ptr, key_len) };
     let key = match std::str::from_utf8(key) {
         Ok(s) => s,
-        Err(_) => return -1,
+        Err(_) => crate::panic_invalid_utf8(),
     };
 
     match std::env::var(key) {
@@ -79,10 +79,7 @@ pub extern "C" fn kryos_process_exec(
         return -1;
     } else {
         let slice = unsafe { std::slice::from_raw_parts(cmd_ptr, cmd_len as usize) };
-        match std::str::from_utf8(slice) {
-            Ok(s) => s.to_string(),
-            Err(_) => return -1,
-        }
+        kryos_rt::string::utf8_or_panic(slice).to_string()
     };
 
     let mut command = Command::new(&cmd);
@@ -97,7 +94,10 @@ pub extern "C" fn kryos_process_exec(
                     let data = (*ks).data;
                     let len = (*ks).len as usize;
                     let slice = std::slice::from_raw_parts(data, len);
-                    std::str::from_utf8(slice).unwrap_or("")
+                    match std::str::from_utf8(slice) {
+                        Ok(s) => s,
+                        Err(_) => crate::panic_invalid_utf8(),
+                    }
                 };
                 command.arg(s);
             }
@@ -132,10 +132,7 @@ pub extern "C" fn kryos_process_exec_simple(cmd_ptr: *const u8, cmd_len: i64) ->
         return -1;
     }
     let cmd = unsafe { std::slice::from_raw_parts(cmd_ptr, cmd_len as usize) };
-    let cmd = match std::str::from_utf8(cmd) {
-        Ok(s) => s,
-        Err(_) => return -1,
-    };
+    let cmd = kryos_rt::string::utf8_or_panic(cmd);
 
     // Split command on spaces for simple execution.
     let parts: Vec<&str> = cmd.split_whitespace().collect();
@@ -199,10 +196,7 @@ pub extern "C" fn kryos_dir_list(
         return -1;
     }
     let path = unsafe { std::slice::from_raw_parts(path_ptr, path_len as usize) };
-    let path = match std::str::from_utf8(path) {
-        Ok(s) => s,
-        Err(_) => return -1,
-    };
+    let path = kryos_rt::string::utf8_or_panic(path);
 
     let entries = match std::fs::read_dir(path) {
         Ok(rd) => rd,
@@ -241,10 +235,7 @@ pub extern "C" fn kryos_dir_walk(
         return -1;
     }
     let path = unsafe { std::slice::from_raw_parts(path_ptr, path_len as usize) };
-    let path = match std::str::from_utf8(path) {
-        Ok(s) => s,
-        Err(_) => return -1,
-    };
+    let path = kryos_rt::string::utf8_or_panic(path);
 
     let max = max_entries as usize;
     let mut count: usize = 0;

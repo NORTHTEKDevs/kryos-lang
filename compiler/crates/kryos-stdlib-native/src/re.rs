@@ -14,10 +14,7 @@ pub extern "C" fn kryos_regex_new(pattern_ptr: *const u8, pattern_len: usize) ->
         return std::ptr::null_mut();
     }
     let pattern = unsafe { std::slice::from_raw_parts(pattern_ptr, pattern_len) };
-    let pattern = match std::str::from_utf8(pattern) {
-        Ok(s) => s,
-        Err(_) => return std::ptr::null_mut(),
-    };
+    let pattern = kryos_rt::string::utf8_or_panic(pattern);
     match Regex::new(pattern) {
         Ok(re) => {
             let boxed = Box::new(re);
@@ -217,10 +214,7 @@ pub extern "C" fn kryos_regex_replace_all(
     // total. from_utf8_unchecked makes each call O(1) validation.
     let text = unsafe { std::str::from_utf8_unchecked(text) };
     let repl = unsafe { std::slice::from_raw_parts(repl_ptr, repl_len) };
-    let repl = match std::str::from_utf8(repl) {
-        Ok(s) => s,
-        Err(_) => return -1,
-    };
+    let repl = kryos_rt::string::utf8_or_panic(repl);
     let result = re.replace_all(text, repl);
     let bytes = result.as_bytes();
     if !needed.is_null() {

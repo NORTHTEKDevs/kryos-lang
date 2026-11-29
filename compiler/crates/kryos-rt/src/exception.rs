@@ -180,9 +180,7 @@ pub extern "C" fn kryos_actor_report_exception(label: i64, exc_val: i64) -> i64 
             let data = (*s).data;
             if !data.is_null() {
                 let slice = std::slice::from_raw_parts(data, len);
-                std::str::from_utf8(slice)
-                    .unwrap_or("<invalid utf-8>")
-                    .to_string()
+                String::from_utf8_lossy(slice).into_owned()
             } else {
                 "<actor>".to_string()
             }

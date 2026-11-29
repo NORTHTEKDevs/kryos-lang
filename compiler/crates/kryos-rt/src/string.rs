@@ -84,14 +84,30 @@ fn empty_data() -> *mut u8 {
 /// (`file_read`'s missing-file panic, `kryos_string_slice`'s OOB panic)
 /// instead of adding a new, silent failure mode.
 unsafe fn bytes_to_str<'a>(ptr: *const u8, len: usize) -> &'a str {
-    let slice = std::slice::from_raw_parts(ptr, len);
-    match std::str::from_utf8(slice) {
+    utf8_or_panic(std::slice::from_raw_parts(ptr, len))
+}
+
+/// THE rule for text builtins (finish item A4): a runtime function that reads a
+/// Kryos string as TEXT and decides or emits data from it either uses the exact
+/// bytes (digests, base64_encode, ed25519 ... read the raw slice) or PANICS here.
+/// It never substitutes "", U+FFFD, a "<invalid utf-8>" sentinel, an error code
+/// or "does not exist" for the string: each of those answers for different bytes
+/// (regex_match("^$", bad) = true, assert_eq(a, b) of two different bad strings
+/// passing, file_exists(bad) = 0). The only tolerated lossy decode is the text of
+/// a diagnostic for a program that is already failing, or bytes that came from
+/// outside the program (child output, http wire bytes). Every reader in kryos-rt
+/// and kryos-stdlib-native goes through this function or `panic_invalid_utf8`.
+pub fn utf8_or_panic(bytes: &[u8]) -> &str {
+    match std::str::from_utf8(bytes) {
         Ok(s) => s,
-        Err(_) => {
-            let msg = b"string operation requires valid UTF-8, but the string contains invalid byte sequences (a substr()/byte_at() call likely split a multibyte character mid-codepoint) -- use std::utf8::is_valid(s) to check first";
-            crate::panic::kryos_panic(msg.as_ptr(), msg.len());
-        }
+        Err(_) => panic_invalid_utf8(),
     }
+}
+
+/// Loud failure for a string holding invalid UTF-8 (see `utf8_or_panic`).
+pub fn panic_invalid_utf8() -> ! {
+    let msg = b"string operation requires valid UTF-8, but the string contains invalid byte sequences (a substr()/byte_at() call likely split a multibyte character mid-codepoint) -- use std::utf8::is_valid(s) to check first";
+    crate::panic::kryos_panic(msg.as_ptr(), msg.len())
 }
 
 /// Create a new KryosString by copying `len` bytes from `ptr`.

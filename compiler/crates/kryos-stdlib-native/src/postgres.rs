@@ -35,7 +35,7 @@ unsafe fn ptr_to_str<'a>(ptr: *const u8, len: usize) -> Option<&'a str> {
         return None;
     }
     let bytes = std::slice::from_raw_parts(ptr, len);
-    std::str::from_utf8(bytes).ok()
+    Some(kryos_rt::string::utf8_or_panic(bytes))
 }
 
 /// Detect whether the connection string requests no TLS.
