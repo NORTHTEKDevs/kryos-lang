@@ -4094,7 +4094,7 @@ pub fn lower_function(
         &ctx.borrowed_locals,
         &ctx.owned_tuple_old_reads,
     );
-    type_array_releases(&mut blocks, &locals);
+    type_array_releases(&mut blocks, &locals, &ctx.copy_structs);
 
     MirFunction {
         name: name.to_string(),
@@ -6289,14 +6289,67 @@ fn destructure_tuple_let(
 /// returned, or bound from a container read -- keeps the old never-freed
 /// behavior: its Drops become Nops (and it is reported back so the
 /// exception-cleanup path skips it too). Returns those locals.
+/// `xs = xs + ys` lowers to `old = xs; xs = kryos_array_concat(xs, ys);
+/// kryos_array_release_if_ne(old, xs)`: the concatenation took the old
+/// array's elements over (MIR treats `+` as moving its operands; `let c = a + b`
+/// drops only `c`). Its release must then free the old header and buffer
+/// only. The element-aware rewrite below freed the elements the new array
+/// holds: `xs = xs + [..]` read freed strings over `[str]` (master) and freed
+/// struct boxes over `[Struct]` once A10 typed that release, which broke the
+/// self-host bootstrap (stage-1 rc=139 on elf.kry / coff.kry).
+fn released_array_moved_into_concat(insts: &[Instruction], i: usize) -> bool {
+    let Instruction::Assign { value: RValue::Call { func, args }, .. } = &insts[i] else {
+        return false;
+    };
+    if func != "kryos_array_release_if_ne" || args.len() != 2 {
+        return false;
+    }
+    let (Operand::Local(old), Operand::Local(new)) = (&args[0], &args[1]) else {
+        return false;
+    };
+    // The locals that hold the old array: `old` itself and whatever it was
+    // copied from (`old = xs` before the overwrite).
+    let mut sources = vec![*old];
+    for inst in &insts[..i] {
+        if let Instruction::Assign { dest, value: RValue::Use(Operand::Local(src)) } = inst {
+            if dest == old {
+                sources.push(*src);
+            }
+        }
+    }
+    insts[..i].iter().rev().find_map(|inst| match inst {
+        Instruction::Assign { dest, value } if dest == new => Some(matches!(
+            value,
+            RValue::Call { func, args }
+                if func == "kryos_array_concat"
+                    && args.iter().any(|a| matches!(a, Operand::Local(l) if sources.contains(l)))
+        )),
+        _ => None,
+    }) == Some(true)
+}
+
 /// An overwritten `[str]`/`[[T]]`/`[map]` value (`xs = [..]`, `xs[i] = [..]`,
 /// `m[k] = [..]`, a field or global) is released by `kryos_array_release_if_ne`,
 /// which frees the buffer but not the elements -- one leaked element per
 /// overwrite. Rewrite those calls to the element-aware release. Runs last, so
 /// every pass that matches the `_release_if_ne` suffix sees the same shape.
-fn type_array_releases(blocks: &mut [BasicBlock], locals: &[MirLocal]) {
+/// Whether an array element type is, or nests, a `@copy` struct.
+fn holds_copy_struct(elem: &MirType, copy_structs: &HashSet<String>) -> bool {
+    match elem {
+        MirType::Struct(n) => copy_structs.contains(n.as_str()),
+        MirType::Array(inner, _) => holds_copy_struct(inner, copy_structs),
+        MirType::Tuple(es) => es.iter().any(|e| holds_copy_struct(e, copy_structs)),
+        _ => false,
+    }
+}
+
+fn type_array_releases(blocks: &mut [BasicBlock], locals: &[MirLocal], copy_structs: &HashSet<String>) {
     for block in blocks.iter_mut() {
-        for inst in block.instructions.iter_mut() {
+        for i in 0..block.instructions.len() {
+            if released_array_moved_into_concat(&block.instructions, i) {
+                continue;
+            }
+            let inst = &mut block.instructions[i];
             let Instruction::Assign { value: RValue::Call { func, args }, .. } = inst else {
                 continue;
             };
@@ -6308,7 +6361,15 @@ fn type_array_releases(blocks: &mut [BasicBlock], locals: &[MirLocal]) {
             // both backends, so the backend's type-directed drop releases the
             // old array (and the tuples it holds) unless it is the new handle.
             if let Some(ty @ MirType::Array(elem, _)) = locals.iter().find(|l| l.id == *old).map(|l| &l.ty) {
-                if array_overwrite_elem_releasable(elem) {
+                // `@copy` structs keep the no-op drop model: their values
+                // are copied on read and stored without an owner count
+                // (`push(active, interval)` of a `@copy` param, a shifted
+                // `a[k] = a[k - 1]`), so one box can sit in several slots.
+                // Releasing such elements on overwrite freed boxes still in
+                // use: the self-host `ra_linear_scan_with_calls`
+                // (`active = new_active` over `[LiveInterval]`) crashed
+                // stage-1 on elf.kry / coff.kry (rc=139).
+                if array_overwrite_elem_releasable(elem) && !holds_copy_struct(elem, copy_structs) {
                     let new_op = args[1].clone();
                     let (old, ty) = (*old, ty.clone());
                     *inst = Instruction::DropIfNe {

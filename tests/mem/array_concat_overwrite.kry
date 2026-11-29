@@ -1,0 +1,49 @@
+// `xs = xs + ys` moves the old array's elements into the new one; the
+// overwrite release must free the old header only, not those elements.
+// Master: the [str] case read freed strings (`m` only); after A10 typed that
+// release, the [Struct] case read freed boxes too.
+struct S { n: i64, t: str }
+fn churn() -> i64 {
+    let mut j = 0
+    let mut k = 0
+    while j < 300 {
+        let z = S { n: j, t: "zzzzzzzzzzzzzzzzzzzzzzzzzzzz" + to_string(j) }
+        let s = "yyyyyyyyyyyyyyyyyyyyyyyyyy" + to_string(j)
+        k = k + z.n + len(s)
+        j = j + 1
+    }
+    return k
+}
+fn strs(n: i64) -> [str] {
+    let mut xs: [str] = []
+    let mut i = 0
+    while i < n {
+        xs = push(xs, "item-" + to_string(i))
+        i = i + 1
+    }
+    return xs
+}
+fn structs(n: i64) -> [S] {
+    let mut xs: [S] = []
+    let mut i = 0
+    while i < n {
+        xs = push(xs, S { n: i, t: "box-" + to_string(i) })
+        i = i + 1
+    }
+    return xs
+}
+fn main() {
+    let mut a = strs(2)
+    a = a + ["m"]
+    let mut b = structs(2)
+    let mut r = 0
+    while r < 2 {
+        b = b + structs(1)
+        r = r + 1
+    }
+    let c = churn()
+    let mut o = ""
+    for s in a { o = o + s + ";" }
+    for s in b { o = o + s.t + ";" }
+    println(o)
+}
