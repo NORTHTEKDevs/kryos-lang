@@ -82,7 +82,7 @@ pub fn check_source(source: &str, file_uri: &str) -> (Vec<Value>, kryos_errors::
     // parse_with_diagnostics keeps parser warnings (W0001) that `parse` drops
     // on success, so they reach publishDiagnostics.
     let (parsed_module, parse_diags) = kryos_parser::parse_with_diagnostics(tokens);
-    let module = match parsed_module {
+    let mut module = match parsed_module {
         Some(module) => module,
         None => {
             let lsp_diags: Vec<Value> = parse_diags
@@ -97,7 +97,10 @@ pub fn check_source(source: &str, file_uri: &str) -> (Vec<Value>, kryos_errors::
     // surfaces the same diagnostics as the full driver pipeline (previously it
     // reported only type errors, hiding moved-value and capability problems).
     let mut all_diags = parse_diags;
-    all_diags.extend(kryos_types::type_check(&module));
+    // The elaborating entry point rewrites the builtin method calls it accepts
+    // into the ordinary calls they mean, so the ownership and capability passes
+    // below judge exactly what the driver pipeline does.
+    all_diags.extend(kryos_types::type_check_elaborated(&mut module).0);
     all_diags.extend(kryos_ownership::analyze_ownership(&module).errors);
     all_diags.extend(kryos_capabilities::check_capabilities(&module, false));
     // Surface functions that --strict-capabilities would reject (unannotated

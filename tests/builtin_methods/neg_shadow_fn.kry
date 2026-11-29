@@ -1,0 +1,14 @@
+// A function named like the builtin (declared here, or imported) captures the
+// rewritten call, so the method spelling is refused (E0107 with a note).
+use std::string::{trim}
+
+fn contains(a: [i64], v: i64) -> bool {
+    return true
+}
+
+fn main() {
+    let s: str = " abc "
+    println(s.trim())
+    let xs: [i64] = [1, 2]
+    println(xs.contains(1))
+}
