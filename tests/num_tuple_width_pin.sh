@@ -10,7 +10,10 @@
 # such tuples moved into an array of the same tuple at other widths (call result
 # as argument, annotated let, return, struct / enum field, store, closure arg)
 # is a converted copy. container.kry: such arrays moved into a container slot (push into an
-# outer array, array / tuple literal, map value, struct field). The fix is one rule, not per-site
+# outer array, array / tuple literal, map value, struct field). generic.kry / generic_nested.kry:
+# a generic struct / enum instantiated at tuple arguments of other widths (`W<(i32, i32)>` into
+# `W<(i64, i64)>`, `W<(u8, u32)>` into `W<(i64, i64)>`, nested, array of, method, `pass<T>`): the
+# instance name and recorded args use the canonical tuple form, so it is one LLVM type. The fix is one rule, not per-site
 # conversions: the MIR gives every tuple integer element one 64-bit slot type, so tuples that differ
 # only in integer widths are the same type (lower.rs canonicalize_tuple_int_slots).
 set -uo pipefail
@@ -19,7 +22,7 @@ K="${KRYOS_BIN:-compiler/target/release/kryos.exe}"; [ -x "$K" ] || K="compiler/
 export KRYOS_STDLIB_DIR="${KRYOS_STDLIB_DIR:-$ROOT/compiler/stdlib}"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 fail=0
-for name in scalar array array_copy container a5_c7 a5_c7b; do
+for name in scalar array array_copy container generic generic_nested a5_c7 a5_c7b; do
     f="tests/num_tuple_width/$name.kry"
     want="$(tr -d '\r' < "tests/num_tuple_width/$name.out")"
     jit="$(timeout 120 "$K" run "$f" 2>&1 | tr -d '\r')"

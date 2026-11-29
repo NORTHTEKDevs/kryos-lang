@@ -2660,6 +2660,37 @@ pub fn lower_module_with_lambda_params(
     }
 }
 
+/// The canonical form of `t` under `canonicalize_tuple_int_slots`: tuple integer
+/// elements at any depth become the 64-bit slot type of the same signedness.
+/// Also used to mangle struct/enum instance names, so `W<(i32, i32)>` and
+/// `W<(i64, i64)>` (one type to the checker) are one MIR type.
+fn tuple_slot_ty(t: &MirType) -> MirType {
+    match t {
+        // Every width below 64 bits (either sign) fits an i64 without changing its
+        // value, so `(u8, u32)` and `(i64, i64)` are one type; only a 64-bit
+        // unsigned element keeps its own slot type (its top bit is not a sign).
+        MirType::I8 | MirType::I16 | MirType::I32 | MirType::I64 => MirType::I64,
+        MirType::U8 | MirType::U16 | MirType::U32 => MirType::I64,
+        MirType::U64 => MirType::U64,
+        other => canon_tuple_slots(other),
+    }
+}
+fn canon_tuple_slots(t: &MirType) -> MirType {
+    match t {
+        MirType::Tuple(es) => MirType::Tuple(es.iter().map(tuple_slot_ty).collect()),
+        MirType::Ptr(i) => MirType::Ptr(Box::new(canon_tuple_slots(i))),
+        MirType::Ref { inner, mutable } => MirType::Ref { inner: Box::new(canon_tuple_slots(inner)), mutable: *mutable },
+        MirType::Shared(i) => MirType::Shared(Box::new(canon_tuple_slots(i))),
+        MirType::Array(e, n) => MirType::Array(Box::new(canon_tuple_slots(e)), *n),
+        MirType::Function { params, ret } => MirType::Function {
+            params: params.iter().map(canon_tuple_slots).collect(),
+            ret: Box::new(canon_tuple_slots(ret)),
+        },
+        MirType::Map { key, value } => MirType::Map { key: Box::new(canon_tuple_slots(key)), value: Box::new(canon_tuple_slots(value)) },
+        other => other.clone(),
+    }
+}
+
 /// A tuple integer element is one 64-bit slot, whatever its declared width.
 ///
 /// `unify` lets any integer width flow into any other inside a tuple
@@ -2672,8 +2703,8 @@ pub fn lower_module_with_lambda_params(
 /// the value at each move site they listed and every unlisted site stayed
 /// wrong. This pass removes the difference instead: every MIR type, wherever
 /// it occurs (locals, params, returns, struct/enum definitions, casts, nested
-/// types), has its tuple integer elements replaced by the 64-bit slot type of
-/// the same signedness (`I8..I64` -> `I64`, `U8..U64` -> `U64`), so two tuples
+/// types), has its tuple integer elements replaced by a 64-bit slot type that
+/// holds the value (`I8..I64` and `U8..U32` -> `I64`, `U64` -> `U64`), so two tuples
 /// that differ only in integer widths are the SAME type and need no
 /// conversion at any site. The scalar boundary is then explicit: a scalar
 /// stored into an element is cast to the slot type (sign- or zero-extending
@@ -2686,28 +2717,6 @@ fn canonicalize_tuple_int_slots(
     struct_defs: &mut HashMap<String, Vec<(String, MirType)>>,
     enum_defs: &mut HashMap<String, Vec<EnumVariantDef>>,
 ) {
-    fn slot(t: &MirType) -> MirType {
-        match t {
-            MirType::I8 | MirType::I16 | MirType::I32 | MirType::I64 => MirType::I64,
-            MirType::U8 | MirType::U16 | MirType::U32 | MirType::U64 => MirType::U64,
-            other => canon(other),
-        }
-    }
-    fn canon(t: &MirType) -> MirType {
-        match t {
-            MirType::Tuple(es) => MirType::Tuple(es.iter().map(slot).collect()),
-            MirType::Ptr(i) => MirType::Ptr(Box::new(canon(i))),
-            MirType::Ref { inner, mutable } => MirType::Ref { inner: Box::new(canon(inner)), mutable: *mutable },
-            MirType::Shared(i) => MirType::Shared(Box::new(canon(i))),
-            MirType::Array(e, n) => MirType::Array(Box::new(canon(e)), *n),
-            MirType::Function { params, ret } => MirType::Function {
-                params: params.iter().map(canon).collect(),
-                ret: Box::new(canon(ret)),
-            },
-            MirType::Map { key, value } => MirType::Map { key: Box::new(canon(key)), value: Box::new(canon(value)) },
-            other => other.clone(),
-        }
-    }
     fn is_small_int(t: &MirType) -> bool {
         matches!(
             t,
@@ -2755,24 +2764,24 @@ fn canonicalize_tuple_int_slots(
 
     for fields in struct_defs.values_mut() {
         for (_, t) in fields.iter_mut() {
-            *t = canon(t);
+            *t = canon_tuple_slots(t);
         }
     }
     for variants in enum_defs.values_mut() {
         for v in variants.iter_mut() {
             for t in v.fields.iter_mut() {
-                *t = canon(t);
+                *t = canon_tuple_slots(t);
             }
         }
     }
 
     for f in functions.iter_mut() {
-        f.ret_ty = canon(&f.ret_ty);
+        f.ret_ty = canon_tuple_slots(&f.ret_ty);
         for p in f.params.iter_mut() {
-            p.ty = canon(&p.ty);
+            p.ty = canon_tuple_slots(&p.ty);
         }
         for l in f.locals.iter_mut() {
-            l.ty = canon(&l.ty);
+            l.ty = canon_tuple_slots(&l.ty);
         }
         for bi in 0..f.blocks.len() {
             let old = std::mem::take(&mut f.blocks[bi].instructions);
@@ -2812,8 +2821,8 @@ fn canonicalize_tuple_int_slots(
                                 }
                             }
                         }
-                        RValue::Cast { ty, .. } => *ty = canon(ty),
-                        RValue::VtableCall { return_ty, .. } => *return_ty = canon(return_ty),
+                        RValue::Cast { ty, .. } => *ty = canon_tuple_slots(ty),
+                        RValue::VtableCall { return_ty, .. } => *return_ty = canon_tuple_slots(return_ty),
                         _ => {}
                     },
                     Instruction::StoreField { object, field, value } => {
@@ -2828,7 +2837,7 @@ fn canonicalize_tuple_int_slots(
                             }
                         }
                     }
-                    Instruction::DropIfNe { ty, .. } => *ty = canon(ty),
+                    Instruction::DropIfNe { ty, .. } => *ty = canon_tuple_slots(ty),
                     _ => {}
                 }
                 for (tmp, src, ty) in pre {
@@ -22218,7 +22227,10 @@ fn monomorphize_struct(
     let mut type_map: HashMap<String, MirType> = HashMap::new();
     for (i, param_name) in generic_params.iter().enumerate() {
         if let Some(concrete) = type_args.get(i) {
-            type_map.insert(param_name.clone(), concrete.clone());
+            // One instance per canonical tuple shape: `W<(i32, i32)>` and
+            // `W<(i64, i64)>` are one type (see `canon_tuple_slots`), so the
+            // name, the recorded args and the field types all use that form.
+            type_map.insert(param_name.clone(), canon_tuple_slots(concrete));
         }
     }
 
@@ -22358,7 +22370,10 @@ fn monomorphize_enum(ctx: &mut LoweringContext, enum_name: &str, type_args: &[Mi
     let mut type_map: HashMap<String, MirType> = HashMap::new();
     for (i, param_name) in generic_params.iter().enumerate() {
         if let Some(concrete) = type_args.get(i) {
-            type_map.insert(param_name.clone(), concrete.clone());
+            // One instance per canonical tuple shape: `W<(i32, i32)>` and
+            // `W<(i64, i64)>` are one type (see `canon_tuple_slots`), so the
+            // name, the recorded args and the field types all use that form.
+            type_map.insert(param_name.clone(), canon_tuple_slots(concrete));
         }
     }
 
