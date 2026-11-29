@@ -209,8 +209,13 @@ pub struct TypeChecker {
     /// LEDGER item 6: the entry of `any_scopes` for the body being checked.
     current_any_scope: Option<usize>,
     /// LEDGER item 6: the closure body being checked was typed from the bare
-    /// opaque `fn`, so its return is not a slot.
+    /// opaque `fn` of a builtin's or the stdlib's own parameter (the `any`
+    /// bridge), so its return is not a slot.
     any_ret_exempt: bool,
+    /// LEDGER item 6: closure literals (by span) passed for a builtin's or a
+    /// stdlib function's parameter, set where the call pushes the expected type
+    /// and consumed by `Expr::Lambda`.
+    lambda_bridge: std::collections::HashSet<Span>,
 
     // ── Capability-typed fn values (Stage 1: representation + inference,
     // no enforcement -- docs/capability-effects-spec.md) ──────────────
@@ -348,6 +353,9 @@ enum AnyStore {
     Field,
     /// `E.V(v)` for a user enum whose variant payload is, or contains, `any`.
     Variant,
+    /// `v as any`. A `bool`/`f64`/`f32` is CONVERTED by the cast (`2.5 as any` is `2`,
+    /// like `2.5 as i64`), so only a `str` handle, which the cast reinterprets, counts.
+    Cast,
 }
 
 /// What a store kind counts as an erasing flow.
@@ -369,7 +377,7 @@ impl AnyStore {
                 root,
                 root_str_ok: str_ok,
             },
-            AnyStore::LetAnn => AnyPolicy {
+            AnyStore::LetAnn | AnyStore::Cast => AnyPolicy {
                 scalars: false,
                 root: true,
                 root_str_ok: false,
@@ -390,6 +398,7 @@ impl AnyStore {
             AnyStore::Assign => "an assignment",
             AnyStore::Field => "a struct field",
             AnyStore::Variant => "an enum variant payload",
+            AnyStore::Cast => "a cast",
         }
     }
 }
@@ -442,11 +451,17 @@ struct AnyWitness {
 
 /// A method call on a value whose type is a BOUNDED generic parameter (`s.put()`
 /// in `fn go<S: Sink>(s: S)`): the callee is the impl of the bound trait for
-/// whatever `S` is instantiated with, which only the instantiation can name.
+/// whatever `S` is instantiated with, which only the instantiation can name. The
+/// same record stands for a generic-struct value coerced to `dyn Trait`
+/// (`go(W { v: "hi" })` with `fn go(s: dyn Sink)`): the vtable holds the impl's
+/// method for `W<str>`, one record per trait method.
 struct AnyDispatch {
     method: String,
     recv: Type,
     scope: Option<usize>,
+    /// Where the dispatch is written (the span a non-generic `dyn` coercion is
+    /// reported at).
+    span: Span,
 }
 
 /// A generic declaration whose body was checked: the template vars its events
@@ -459,6 +474,12 @@ struct AnyScope {
     canon: Vec<u32>,
     aliases: Vec<(u32, u32)>,
 }
+
+/// How deep the item-6 judge follows a chain of instantiations (generic callers, dispatches,
+/// the generic declarations a dispatched method calls). Every distinct (declaration, types)
+/// pair is judged once, so only polymorphic recursion (`f<T>(x: T) { f([x]) }`, whose type
+/// grows at every level and which the MIR monomorphizer rejects) ever reaches the limit.
+const ANY_DEPTH_LIMIT: usize = 64;
 
 /// The end-of-check judge of the item-6 records (`TypeChecker::report_any_flows`).
 struct AnyJudge<'a> {
@@ -480,6 +501,8 @@ struct AnyJudge<'a> {
     tvs: Vec<std::collections::HashSet<u32>>,
     /// Instantiation sites by the declaration they instantiate.
     by_callee: std::collections::HashMap<u32, Vec<usize>>,
+    /// Instantiation sites by the generic declaration whose body holds the call.
+    sites_by_scope: std::collections::HashMap<usize, Vec<usize>>,
     no_tv: std::collections::HashSet<u32>,
 }
 
@@ -515,8 +538,13 @@ impl<'a> AnyJudge<'a> {
             .collect();
         let mut by_callee: std::collections::HashMap<u32, Vec<usize>> =
             std::collections::HashMap::new();
+        let mut sites_by_scope: std::collections::HashMap<usize, Vec<usize>> =
+            std::collections::HashMap::new();
         for (i, s) in sites.iter().enumerate() {
             by_callee.entry(s.callee).or_default().push(i);
+            if let Some(sc) = s.scope {
+                sites_by_scope.entry(sc).or_default().push(i);
+            }
         }
         let mut events_by_scope: std::collections::HashMap<usize, Vec<usize>> =
             std::collections::HashMap::new();
@@ -550,6 +578,7 @@ impl<'a> AnyJudge<'a> {
             renames,
             tvs,
             by_callee,
+            sites_by_scope,
             no_tv: std::collections::HashSet::new(),
         }
     }
@@ -571,26 +600,51 @@ impl<'a> AnyJudge<'a> {
         reported: &mut std::collections::HashSet<(Span, Span)>,
         out: &mut Vec<Diagnostic>,
     ) {
-        if depth >= 8 {
+        if depth >= ANY_DEPTH_LIMIT {
+            Self::too_deep(at, reported, out);
             return;
         }
         let Some(ds) = self.dispatches_by_scope.get(&k) else {
             return;
         };
         for &di in ds {
+            self.dispatch_one(di, Some(k), map, owner, at, depth, seen, reported, out);
+        }
+    }
+
+    /// One dispatch record `di` (written in scope `k`, `None` outside any generic
+    /// declaration), judged under `map`.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_one(
+        &self,
+        di: usize,
+        k: Option<usize>,
+        map: &std::collections::HashMap<u32, Type>,
+        owner: Option<usize>,
+        at: Span,
+        depth: usize,
+        seen: &mut std::collections::HashSet<String>,
+        reported: &mut std::collections::HashSet<(Span, Span)>,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        if depth >= ANY_DEPTH_LIMIT {
+            Self::too_deep(at, reported, out);
+            return;
+        }
+        {
             let d = &self.dispatches[di];
-            let recv = TypeChecker::any_subst(&self.canon(&d.recv, Some(k)), map);
+            let recv = TypeChecker::any_subst(&self.canon(&d.recv, k), map);
             let (tname, targs) = match &recv {
                 Type::Struct { name, generics } | Type::Enum { name, generics } => {
                     (name.as_str(), generics)
                 }
-                _ => continue,
+                _ => return,
             };
             let Some(sig) = self.env.lookup_method(tname, &d.method) else {
-                continue;
+                return;
             };
             let Some(&m) = self.scope_by_key.get(&sig.own_cap_var) else {
-                continue;
+                return;
             };
             let mut map_m: std::collections::HashMap<u32, Type> = std::collections::HashMap::new();
             let def_ids = self
@@ -612,42 +666,115 @@ impl<'a> AnyJudge<'a> {
                     map_m.entry(var).or_insert(ty);
                 }
             }
-            if let Some(evs) = self.events_by_scope.get(&m) {
-                for &ei in evs {
-                    let ev = &self.events[ei];
-                    let slot2 = TypeChecker::any_subst(&self.canon(&ev.slot, Some(m)), &map_m);
-                    let val2 = TypeChecker::any_subst(&self.canon(&ev.val, Some(m)), &map_m);
-                    if !seen.insert(format!("d{di}|{ei}|{slot2:?}|{val2:?}")) {
-                        continue;
-                    }
-                    match TypeChecker::any_flow(
-                        &slot2,
-                        &val2,
-                        true,
-                        ev.kind.policy(),
-                        self.template_vars(owner),
-                        0,
-                    ) {
-                        AnyFlow::Bad(bad) => {
-                            if reported.insert((at, ev.span)) {
-                                out.push(TypeChecker::any_diag(
-                                    ev.kind,
-                                    &bad,
-                                    at,
-                                    Some((ev.span, self.scopes[m].name.as_str())),
-                                ));
-                            }
+            let tag = format!("d{di}@{}:{}", at.start, at.end);
+            self.judge_scope(m, &map_m, owner, at, &tag, depth, seen, reported, out);
+        }
+    }
+
+    /// Instantiate the declaration scope `m` under `map_m` (its canonical template
+    /// vars to concrete types, written in `owner`'s terms) the way a monomorphizer
+    /// would: judge the stores in its body, the dispatches it makes, and the stores
+    /// of every generic declaration it calls, with the arguments it passes them.
+    /// The calls need this because a dispatch (a method reached through a bound or
+    /// a `dyn` vtable) has no call site of its own for the upward walk
+    /// (`instantiate`) to start from.
+    #[allow(clippy::too_many_arguments)]
+    fn judge_scope(
+        &self,
+        m: usize,
+        map_m: &std::collections::HashMap<u32, Type>,
+        owner: Option<usize>,
+        at: Span,
+        tag: &str,
+        depth: usize,
+        seen: &mut std::collections::HashSet<String>,
+        reported: &mut std::collections::HashSet<(Span, Span)>,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        if depth >= ANY_DEPTH_LIMIT {
+            Self::too_deep(at, reported, out);
+            return;
+        }
+        // One scope instantiated twice with the same types (two paths of calls reach it) is
+        // judged once: what it reports does not depend on the path.
+        let mut pairs: Vec<(u32, String)> =
+            map_m.iter().map(|(k, v)| (*k, format!("{v:?}"))).collect();
+        pairs.sort();
+        if !seen.insert(format!("S{m}|{pairs:?}|{}:{}", at.start, at.end)) {
+            return;
+        }
+        if let Some(evs) = self.events_by_scope.get(&m) {
+            for &ei in evs {
+                let ev = &self.events[ei];
+                let slot2 = TypeChecker::any_subst(&self.canon(&ev.slot, Some(m)), map_m);
+                let val2 = TypeChecker::any_subst(&self.canon(&ev.val, Some(m)), map_m);
+                if !seen.insert(format!("{tag}|{ei}|{slot2:?}|{val2:?}")) {
+                    continue;
+                }
+                match TypeChecker::any_flow(
+                    &slot2,
+                    &val2,
+                    true,
+                    ev.kind.policy(),
+                    self.template_vars(owner),
+                    0,
+                ) {
+                    AnyFlow::Bad(bad) => {
+                        if reported.insert((at, ev.span)) {
+                            out.push(TypeChecker::any_diag(
+                                ev.kind,
+                                &bad,
+                                at,
+                                Some((ev.span, self.scopes[m].name.as_str())),
+                                TypeChecker::type_has_fn(&slot2) || TypeChecker::type_has_fn(&val2),
+                            ));
                         }
-                        AnyFlow::Pending => {
-                            if let Some(up) = owner {
-                                self.instantiate(ev, slot2, val2, up, 1, seen, reported, out);
-                            }
-                        }
-                        AnyFlow::Clean => {}
                     }
+                    AnyFlow::Pending => {
+                        if let Some(up) = owner {
+                            self.instantiate(ev, slot2, val2, up, 1, seen, reported, out);
+                        }
+                    }
+                    AnyFlow::Clean => {}
                 }
             }
-            self.dispatch(m, &map_m, owner, at, depth + 1, seen, reported, out);
+        }
+        self.dispatch(m, map_m, owner, at, depth + 1, seen, reported, out);
+        if let Some(list) = self.sites_by_scope.get(&m) {
+            for &si in list {
+                let site = &self.sites[si];
+                let Some(&c) = self.scope_by_key.get(&site.callee) else {
+                    continue;
+                };
+                let map_c: std::collections::HashMap<u32, Type> = site
+                    .map
+                    .iter()
+                    .map(|(old, img)| {
+                        (*old, TypeChecker::any_subst(&self.canon(img, Some(m)), map_m))
+                    })
+                    .collect();
+                let tag_c = format!("{tag}>{si}");
+                self.judge_scope(c, &map_c, owner, at, &tag_c, depth + 1, seen, reported, out);
+            }
+        }
+    }
+
+    /// The chain of instantiations reaching `at` is deeper than the judge follows
+    /// (`ANY_DEPTH_LIMIT`): whether it reaches an `any` slot is unknown, which is
+    /// rejected, not accepted (a deep chain must not be a way around the rule).
+    fn too_deep(
+        at: Span,
+        reported: &mut std::collections::HashSet<(Span, Span)>,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        if reported.insert((at, at)) {
+            out.push(
+                Diagnostic::error(format!(
+                    "cannot tell whether this reaches an `any` slot -- the chain of generic instantiations behind it is more than {ANY_DEPTH_LIMIT} deep (a polymorphic recursion grows the type at every level), and a chain that cannot be judged is rejected because `any` is erased to a bare i64 with no type tag. Flatten the chain or give the slot its concrete type."
+                ))
+                .with_label(at, "instantiation chain too deep to judge")
+                .with_code(kryos_errors::codes::E0110),
+            );
         }
     }
 
@@ -685,8 +812,9 @@ impl<'a> AnyJudge<'a> {
         out: &mut Vec<Diagnostic>,
     ) {
         // Polymorphic recursion (`f<T>(x: T) { f([x]) }`) grows the type at every
-        // level; a chain this deep is judged by what it already showed.
-        if depth >= 16 {
+        // level; a chain this deep cannot be judged, which is not a pass.
+        if depth >= ANY_DEPTH_LIMIT {
+            Self::too_deep(ev.span, reported, out);
             return;
         }
         let Some(list) = self.by_callee.get(&self.scopes[scope].key) else {
@@ -723,6 +851,7 @@ impl<'a> AnyJudge<'a> {
                             &bad,
                             site.span,
                             Some((ev.span, name)),
+                            TypeChecker::type_has_fn(&slot2) || TypeChecker::type_has_fn(&val2),
                         ));
                     }
                 }
@@ -789,6 +918,7 @@ impl TypeChecker {
             any_witnesses: Vec::new(),
             current_any_scope: None,
             any_ret_exempt: false,
+            lambda_bridge: std::collections::HashSet::new(),
             pending_cap_var_ids: Vec::new(),
             cap_accum_stack: Vec::new(),
             current_actor_fn_state_fields: std::collections::HashSet::new(),
@@ -1223,9 +1353,10 @@ impl TypeChecker {
             Type::Struct { generics, .. } | Type::Enum { generics, .. } => {
                 generics.iter().any(Self::type_has_any)
             }
+            // The opaque callable is `fn(any) -> any`: its `any` parameter and
+            // result are slots like any other (`any_flow` decides who may fill them).
             Type::Function { params, ret, .. } => {
-                !Self::is_opaque_callable(params, ret)
-                    && (params.iter().any(Self::type_has_any) || Self::type_has_any(ret))
+                params.iter().any(Self::type_has_any) || Self::type_has_any(ret)
             }
             _ => false,
         }
@@ -1245,7 +1376,32 @@ impl TypeChecker {
             return;
         }
         let slot = self.engine.resolve(slot);
-        if !Self::type_has_any(&slot) {
+        // A generic struct/enum value coerced to `dyn Trait` puts the impl's methods for THAT
+        // instantiation into the vtable (`go(W { v: "hi" })` with `fn go(s: dyn Sink)`), so
+        // the stores in the impl's bodies are judged under it, like a call through a bound.
+        if let Type::DynTrait { trait_name } = &slot {
+            let v = self.engine.resolve(val);
+            if matches!(&v, Type::Struct { generics, .. } | Type::Enum { generics, .. } if !generics.is_empty())
+            {
+                let methods: Vec<String> = self
+                    .env
+                    .lookup_trait(trait_name)
+                    .map(|t| t.methods.iter().map(|m| m.name.clone()).collect())
+                    .unwrap_or_default();
+                for method in methods {
+                    self.any_dispatches.push(AnyDispatch {
+                        method,
+                        recv: v.clone(),
+                        scope: self.current_any_scope,
+                        span,
+                    });
+                }
+            }
+        }
+        // The slot's own `any` is what a `str` is judged against; a function VALUE's `any`
+        // parameter is an `any` slot too, one the slot's callers fill (`for_each(xs, pr)`
+        // with `fn pr(a: any)`), so a value that carries `any` is recorded as well.
+        if !Self::type_has_any(&slot) && !Self::type_has_any(&self.engine.resolve(val)) {
             return;
         }
         self.any_events.push(AnyEvent {
@@ -1280,25 +1436,32 @@ impl TypeChecker {
         let (root, str_ok) = match callee {
             None => (true, false),
             Some((name, idx)) => {
-                if self.env.lookup_var(name).is_some() {
-                    // A fn-typed local or parameter shadows any function.
-                    (true, false)
-                } else if let Some(sig) = self.env.lookup_function(name) {
-                    if sig.own_cap_var == self.builtin_cap_var || is_stdlib_fn(name) {
-                        (false, false)
-                    } else {
-                        (
-                            true,
-                            self.any_str_safe_params.contains(&(name.to_string(), idx)),
-                        )
-                    }
-                } else {
+                if self.callee_is_bridge(name) {
                     (false, false)
+                } else {
+                    (
+                        true,
+                        self.any_str_safe_params.contains(&(name.to_string(), idx)),
+                    )
                 }
             }
         };
         self.note_any_store(param_ty, arg_ty, span, AnyStore::Arg { root, str_ok });
         self.note_arg_witnesses(param_ty, arg_ty, span);
+    }
+
+    /// Is a call to the plain name `name` a call to a polymorphic builtin or to
+    /// a stdlib function (the `any` bridge), as opposed to a user function or a
+    /// fn-typed local or parameter (which shadows any function)? The bridge's
+    /// bare `any` / opaque `fn` parameters are not slots.
+    fn callee_is_bridge(&self, name: &str) -> bool {
+        if self.env.lookup_var(name).is_some() {
+            return false;
+        }
+        match self.env.lookup_function(name) {
+            Some(sig) => sig.own_cap_var == self.builtin_cap_var || is_stdlib_fn(name),
+            None => true,
+        }
     }
 
     /// Does `ty` mention any type variable (outside a function type)?
@@ -1566,15 +1729,34 @@ impl TypeChecker {
                     params: vp, ret: vr, ..
                 },
             ) => {
-                if Self::is_opaque_callable(sp, sr)
-                    || Self::is_opaque_callable(vp, vr)
-                    || sp.len() != vp.len()
-                {
+                // A `bool`/`f64`/`f32` crossing a function boundary is reinterpreted whatever
+                // kind of store moved the function (`let f: fn(f64) = takes_any` included).
+                let fp = AnyPolicy { scalars: true, ..p };
+                let recf = |s: &Type, v: &Type| Self::any_flow(s, v, false, fp, tv, depth + 1);
+                // An opaque SLOT is `fn(any) -> any`: what the value returns lands in an
+                // `any` result (its parameters take `any` in, the trusted direction). A
+                // builtin's or the stdlib's own opaque callback parameter is the `any` bridge
+                // (`unwrap_or_else(r, || "d")`) and stays a non-slot.
+                if Self::is_opaque_callable(sp, sr) {
+                    return if root && !p.root {
+                        AnyFlow::Clean
+                    } else {
+                        recf(sr, vr)
+                    };
+                }
+                // An opaque VALUE takes `any` for whatever the slot's callers pass, whatever
+                // the arity; what it returns is the trusted direction.
+                if Self::is_opaque_callable(vp, vr) {
+                    return sp
+                        .iter()
+                        .fold(recf(sr, vr), |acc, s| join(acc, recf(&Type::Error, s)));
+                }
+                if sp.len() != vp.len() {
                     return AnyFlow::Clean;
                 }
                 sp.iter()
                     .zip(vp.iter())
-                    .fold(rec(sr, vr), |acc, (s, v)| join(acc, rec(v, s)))
+                    .fold(recf(sr, vr), |acc, (s, v)| join(acc, recf(v, s)))
             }
             _ => AnyFlow::Clean,
         }
@@ -1639,7 +1821,13 @@ impl TypeChecker {
     /// The E0110 for one erasing flow. `via` is `(the store's span, the generic
     /// declaration)` when the flow was decided under an instantiation, in which
     /// case `at` is the instantiating call.
-    fn any_diag(kind: AnyStore, bad: &Type, at: Span, via: Option<(Span, &str)>) -> Diagnostic {
+    fn any_diag(
+        kind: AnyStore,
+        bad: &Type,
+        at: Span,
+        via: Option<(Span, &str)>,
+        through_fn: bool,
+    ) -> Diagnostic {
         let what = kind.what();
         let why = if *bad == Type::Str {
             "A `str` handle is itself i64-shaped, so it survives the erasure but prints as a raw pointer (not the text) when read back through `to_string`, `println` or interpolation.".to_string()
@@ -1649,7 +1837,7 @@ impl TypeChecker {
         let fix = format!(
             "Give the slot its concrete type (`{bad}` instead of `any`) or a generic `<T>`, or convert the value to its final form (e.g. `to_string(..)`) before erasing it."
         );
-        match via {
+        let diag = match via {
             None => Diagnostic::error(format!(
                 "cannot store a `{bad}` value in an `any` slot ({what}) -- `any` is erased to a bare i64 at runtime with no type tag. {why} {fix}"
             ))
@@ -1661,6 +1849,34 @@ impl TypeChecker {
             .with_label(at, format!("`{name}` is instantiated with `{bad}` here"))
             .with_label(store, "the value reaches an `any` slot here")
             .with_code(kryos_errors::codes::E0110),
+        };
+        if through_fn {
+            diag.with_note(format!(
+                "the `any` is a function's parameter or result: a bare `fn` is `fn(any) -> any`, and a function declared with an `any` parameter or result has an `any` slot there. Type the callback (`fn({bad}) -> {bad}`), or make it generic (`fn(T) -> T` with `<T>`), so nothing is erased."
+            ))
+        } else {
+            diag
+        }
+    }
+
+    /// Does `ty` contain a function type anywhere in its structure?
+    fn type_has_fn(ty: &Type) -> bool {
+        match ty {
+            Type::Function { .. } => true,
+            Type::Array { element, .. }
+            | Type::Set { element }
+            | Type::Option { inner: element }
+            | Type::Reference { inner: element, .. }
+            | Type::Shared { inner: element }
+            | Type::Weak { inner: element }
+            | Type::Pointer { inner: element, .. } => Self::type_has_fn(element),
+            Type::Tuple { elements } => elements.iter().any(Self::type_has_fn),
+            Type::Map { key, value } => Self::type_has_fn(key) || Self::type_has_fn(value),
+            Type::Result { ok, err } => Self::type_has_fn(ok) || Self::type_has_fn(err),
+            Type::Struct { generics, .. } | Type::Enum { generics, .. } => {
+                generics.iter().any(Self::type_has_fn)
+            }
+            _ => false,
         }
     }
 
@@ -1704,7 +1920,13 @@ impl TypeChecker {
             match Self::any_flow(&slot, &val, true, ev.kind.policy(), tv, 0) {
                 AnyFlow::Bad(bad) => {
                     if reported.insert((ev.span, ev.span)) {
-                        out.push(Self::any_diag(ev.kind, &bad, ev.span, None));
+                        out.push(Self::any_diag(
+                            ev.kind,
+                            &bad,
+                            ev.span,
+                            None,
+                            Self::type_has_fn(&slot) || Self::type_has_fn(&val),
+                        ));
                     }
                 }
                 AnyFlow::Pending => {
@@ -1729,6 +1951,13 @@ impl TypeChecker {
                 .map(|(old, img)| (*old, judge.canon(img, site.scope)))
                 .collect();
             judge.dispatch(k, &map, site.scope, site.span, 0, &mut seen, &mut reported, &mut out);
+        }
+        // A `dyn Trait` coercion outside any generic declaration is its own instantiation.
+        let no_map = std::collections::HashMap::new();
+        for (di, d) in dispatches.iter().enumerate() {
+            if d.scope.is_none() {
+                judge.dispatch_one(di, None, &no_map, None, d.span, 0, &mut seen, &mut reported, &mut out);
+            }
         }
         self.diagnostics.extend(out);
     }
@@ -7184,6 +7413,7 @@ impl TypeChecker {
                     Expr::Identifier { span, .. } => Some(*span),
                     _ => None,
                 };
+                let callee_diags = self.diagnostics.len();
                 let callee_ty = self.infer_expr(callee);
                 self.callee_ident_span = prev_callee_span;
                 let callee_ty = self.engine.resolve(&callee_ty);
@@ -7277,8 +7507,20 @@ impl TypeChecker {
                                     }
                                 }
                             }
-                            for arg in args.iter() {
-                                let _ = self.infer_expr(arg);
+                            // LEDGER item 6: the opaque shape is `fn(any) -> any`, so every
+                            // argument is a store into an `any` parameter slot, exactly as for
+                            // any other callee. A polymorphic builtin or a stdlib bridge
+                            // function shares the shape and stays a non-slot; a user function,
+                            // a closure local, a fn-typed parameter, field, element or returned
+                            // function does not (`note_arg_store` tells them apart).
+                            for (i, arg) in args.iter().enumerate() {
+                                let arg_ty = self.infer_expr(arg);
+                                self.note_arg_store(
+                                    &params[0],
+                                    &arg_ty,
+                                    arg.span(),
+                                    callee_name_str.as_deref().map(|n| (n, i)),
+                                );
                             }
                             return *ret.clone();
                         }
@@ -7327,6 +7569,14 @@ impl TypeChecker {
                                                 *lspan,
                                                 (eps.clone(), (**er).clone()),
                                             );
+                                            // LEDGER item 6: a builtin's or the stdlib's opaque
+                                            // callback parameter is the `any` bridge.
+                                            if callee_name_str
+                                                .as_deref()
+                                                .is_some_and(|n| self.callee_is_bridge(n))
+                                            {
+                                                self.lambda_bridge.insert(*lspan);
+                                            }
                                         }
                                     }
                                 }
@@ -7474,7 +7724,20 @@ impl TypeChecker {
                         }
                         *ret.clone()
                     }
-                    Type::Error => Type::Error,
+                    Type::Error => {
+                        // LEDGER item 6: a value typed `any` (a parameter, an `[any]` element,
+                        // an `-> any` result) called as a function is an erased callee: its
+                        // parameters are `any` slots, so each argument is judged like the
+                        // arguments of an opaque `fn(any) -> any`. A callee whose own inference
+                        // already failed was reported, and its arguments stay unjudged.
+                        if !self.diagnostics[callee_diags..].iter().any(|d| d.is_error()) {
+                            for arg in args.iter() {
+                                let arg_ty = self.infer_expr(arg);
+                                self.note_arg_store(&Type::Error, &arg_ty, arg.span(), None);
+                            }
+                        }
+                        Type::Error
+                    }
                     _ => {
                         self.error(format!("type `{callee_ty}` is not callable"), *span);
                         Type::Error
@@ -7548,6 +7811,7 @@ impl TypeChecker {
                                             method: method.clone(),
                                             recv: obj_ty.clone(),
                                             scope: self.current_any_scope,
+                                            span: *span,
                                         });
                                     }
                                     // Freshen the trait signature's row vars for THIS call, as
@@ -8023,8 +8287,11 @@ impl TypeChecker {
                             && matches!(&fn_params[0], Type::Error)
                             && matches!(fn_ret.as_ref(), Type::Error);
                         if is_opaque {
+                            // LEDGER item 6: a call through a fn-typed field stores each
+                            // argument into the callee's `any` parameter, like any call.
                             for arg in args.iter() {
-                                let _ = self.infer_expr(arg);
+                                let arg_ty = self.infer_expr(arg);
+                                self.note_arg_store(&fn_params[0], &arg_ty, arg.span(), None);
                             }
                             return *fn_ret;
                         }
@@ -8513,11 +8780,17 @@ impl TypeChecker {
                 // and the return type. This is what makes `|a, b| a + b` work
                 // when passed to a function expecting `fn(i64, i64) -> i64`.
                 let expected = self.lambda_expected_types.remove(lambda_span);
-                // LEDGER item 6: an expected type that is the bare opaque `fn`
-                // (`fn(any) -> any`) is not a slot (see `is_opaque_callable`).
-                let expected_is_opaque = expected
-                    .as_ref()
-                    .is_some_and(|(eps, er)| Self::is_opaque_callable(eps, er));
+                // LEDGER item 6: a closure typed from the opaque `fn` of a builtin's or the
+                // stdlib's own parameter (the `any` bridge: `map(r, |v| v)`) yields into an
+                // `any` result that is not a slot. Everywhere else the opaque `fn` is
+                // `fn(any) -> any`, whose result is a slot like any other, and a closure that
+                // spells its own `-> any` says so itself.
+                let bridge_callback = self.lambda_bridge.remove(lambda_span);
+                let expected_is_opaque = bridge_callback
+                    && ret_ty.is_none()
+                    && expected
+                        .as_ref()
+                        .is_some_and(|(eps, er)| Self::is_opaque_callable(eps, er));
 
                 let param_types: Vec<Type> = params
                     .iter()
@@ -9080,6 +9353,13 @@ impl TypeChecker {
                 }
                 let rsrc = self.engine.resolve(&src);
                 let rdst = self.engine.resolve(&dst);
+                // LEDGER item 6: `x as any` stores `x` in an `any` slot. The sentinel
+                // destination leaves the cast set below unchecked, so a `str` handle (which
+                // the cast reinterprets as an i64) is judged here, with a generic operand
+                // re-judged under each instantiation.
+                if matches!(rdst, Type::Error) {
+                    self.note_any_store(&dst, &src, *span, AnyStore::Cast);
+                }
                 let inference_pending = matches!(rsrc, Type::Var(_) | Type::Error)
                     || matches!(rdst, Type::Var(_) | Type::Error);
                 if !inference_pending {
