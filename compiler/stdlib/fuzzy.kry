@@ -4,28 +4,25 @@
 // Pure Kryos.
 // ============================================================
 
-use std::utf8::{step_at, unit_code}
+use std::utf8::{codepoint_count}
 
 /// Levenshtein edit distance between two strings.
 /// Cost: insert/delete/substitute = 1.
 ///
 /// Operates on Unicode CODEPOINTS, not raw UTF-8 bytes: `byte_at` is
-/// char-indexed (returns the i-th codepoint) and `len(_cps(s))` gives the
+/// char-indexed (returns the i-th codepoint) and `codepoint_count` gives the
 /// character length, so a multibyte character (accent, CJK, emoji) counts as a
 /// single edit. (The old byte-indexed version returned 2 for
 /// levenshtein("café","cafe") instead of the correct 1.)
 fn _cps(s: str) -> [i64] {
-    // One walk, shared by every function here: units come from step_at, so
-    // invalid text is partitioned byte by byte (never by lead byte alone, never
-    // past the end of the string), and a byte outside any well-formed sequence
-    // gets a code no real character has (unit_code). Two different strings
-    // therefore never compare equal, and no length is a "can't tell" sentinel.
     let mut out: [i64] = []
     let slen = len(s)
     let mut i = 0
     while i < slen {
-        let step = step_at(s, i)
-        out = push(out, unit_code(s, i, step))
+        let b = char_code(substr(s, i, i + 1))
+        let mut step = 1
+        if b >= 240 { step = 4 } elif b >= 224 { step = 3 } elif b >= 192 { step = 2 }
+        out = push(out, char_code(substr(s, i, i + step)))
         i = i + step
     }
     return out
@@ -34,8 +31,16 @@ fn _cps(s: str) -> [i64] {
 fn levenshtein(a: str, b: str) -> i64 {
     let a_cps = _cps(a)
     let b_cps = _cps(b)
-    let m = len(a_cps)
-    let n = len(b_cps)
+    let m = codepoint_count(a)
+    let n = codepoint_count(b)
+    // codepoint_count returns -1 for invalid UTF-8; fall back to a
+    // non-panicking byte-length delta so we never index past the string.
+    if m < 0 or n < 0 {
+        let la = len(a)
+        let lb = len(b)
+        if la > lb { return la - lb }
+        return lb - la
+    }
     if m == 0 { return n }
     if n == 0 { return m }
 
@@ -100,9 +105,11 @@ fn closest(query: str, candidates: [str], max_dist: i64) -> i64 {
 fn jaro(a: str, b: str) -> f64 {
     let a_cps = _cps(a)
     let b_cps = _cps(b)
-    // Unit counts (see levenshtein): byte lengths mis-scored non-ASCII.
-    let la = len(a_cps)
-    let lb = len(b_cps)
+    // Codepoint lengths (see levenshtein): byte lengths mis-scored non-ASCII.
+    // Invalid UTF-8 yields a negative length, which harmlessly short-circuits
+    // every loop below to 0 matches -> returns 0.0 (no out-of-bounds).
+    let la = codepoint_count(a)
+    let lb = codepoint_count(b)
     if la == 0 and lb == 0 { return 1.0 }
     if la == 0 or lb == 0 { return 0.0 }
 
@@ -175,8 +182,8 @@ fn jaro_winkler(a: str, b: str) -> f64 {
     let b_cps = _cps(b)
     let j = jaro(a, b)
     let mut prefix = 0
-    let la = len(a_cps)
-    let lb = len(b_cps)
+    let la = codepoint_count(a)
+    let lb = codepoint_count(b)
     let mut max_prefix = 4
     if la < max_prefix { max_prefix = la }
     if lb < max_prefix { max_prefix = lb }

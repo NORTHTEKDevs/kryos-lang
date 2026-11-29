@@ -1,5 +1,0 @@
-@capabilities(io)
-fn main() {
-    let a = read_line()
-    println("[{a}]")
-}

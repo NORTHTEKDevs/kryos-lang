@@ -1423,9 +1423,6 @@ impl LlvmCodegen {
         self.emit_line("declare i64 @kryos_regex_capture_count(i64)");
         self.emit_line("declare i32 @kryos_regex_capture(i64, i64, i64, i64, i64, i64)");
         self.emit_line("declare i32 @kryos_regex_capture_at(i64, i64, i64, i64, i64, i64, i64)");
-        self.emit_line("declare i32 @kryos_regex_capture_at_valid(i64, i64, i64, i64, i64, i64, i64, i64)");
-        self.emit_line("declare i32 @kryos_regex_find_at_valid(i64, i64, i64, i64, i64, i64, i64)");
-        self.emit_line("declare i64 @kryos_regex_check_text(i64, i64)");
         self.emit_line("declare i32 @kryos_regex_is_match(ptr, ptr, i64)");
         self.emit_line("declare ptr @kryos_regex_new(ptr, i64)");
         self.emit_line("declare void @kryos_rt_init()");

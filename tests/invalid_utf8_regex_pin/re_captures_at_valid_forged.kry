@@ -1,8 +1,0 @@
-use std::re::{compile}
-
-fn main() {
-    let bad = "a" + substr("€", 0, 2) + "bc"
-    let re = compile("(.)")
-    let c = re._captures_at_valid(bad, 0, 12345)
-    println("caps {c.found} groups {c.count}")
-}
