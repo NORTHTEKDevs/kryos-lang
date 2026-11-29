@@ -1,0 +1,14 @@
+a 2
+b 2
+c 5 2
+d 99 5
+e 2
+R1 h=1 mm=9
+R1v h2=2 mm2=6
+R1i h3=1 mm3=9
+R2 held=2 m=99
+R2b held2=2 m2=55
+R3 t3=9 sm=90
+R4 keep=5 G=50
+R4b c=7 G=50
+R4c c=7 G=8

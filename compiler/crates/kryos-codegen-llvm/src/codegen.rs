@@ -5167,13 +5167,31 @@ impl LlvmCodegen {
                             self.emit_line(&format!("  store {fty} {narrow}, ptr {field_ptr}"));
                         }
                     }
-                    _ if ptr_tmp.ends_with(".addr") && self.tuple_elem_llvm_ty(object, field_idx, func).is_some() => {
+                    _ if (ptr_tmp.ends_with(".addr")
+                        || matches!(object, Operand::Local(id) if self.global_struct_ptrs.contains_key(&id.0)))
+                        && self.tuple_elem_llvm_ty(object, field_idx, func).is_some() =>
+                    {
                         // `t.1 = v` on a `let mut` tuple: the tuple is an inline
                         // aggregate in its alloca, so address the element by
                         // the tuple's own layout and store it whole. The i64-
                         // stride fallback boxed a struct element and wrote the
                         // box pointer over the struct's first field.
                         let (tuple_ty, elem_ty) = self.tuple_elem_llvm_ty(object, field_idx, func).unwrap();
+                        self.emit_line(&format!(
+                            "  {field_ptr} = getelementptr {tuple_ty}, ptr {ptr_tmp}, i32 0, i32 {field_idx}"
+                        ));
+                        let val_ty = self
+                            .actual_type(&val)
+                            .unwrap_or_else(|| self.operand_type(value, func));
+                        let coerced = self.coerce_value(&val, &val_ty, &elem_ty);
+                        self.emit_line(&format!("  store {elem_ty} {coerced}, ptr {field_ptr}"));
+                    }
+                    _ if self.ptr_tuple_agg_elem_llvm_ty(object, field_idx, func).is_some() => {
+                        // `m[k].1.0 = v`: the object is a pointer to a tuple
+                        // held in a box (a map value); an aggregate element is
+                        // wider than the i64 slot the fallback below stores, so
+                        // address and store it by the tuple's own layout.
+                        let (tuple_ty, elem_ty) = self.ptr_tuple_agg_elem_llvm_ty(object, field_idx, func).unwrap();
                         self.emit_line(&format!(
                             "  {field_ptr} = getelementptr {tuple_ty}, ptr {ptr_tmp}, i32 0, i32 {field_idx}"
                         ));
@@ -5921,6 +5939,23 @@ impl LlvmCodegen {
                 }
             }
 
+            // ----- Tuple copy-on-write marker (finish item A20): a tuple is an
+            // inline value here, so a write never reaches another holder and
+            // there is nothing to unshare. -----
+            RValue::Call { func: fname, .. }
+                if fname == kryos_mir::ir::TUPLE_COW_FN
+                    || fname == kryos_mir::ir::TUPLE_COW_SLOT_FN
+                    || fname == kryos_mir::ir::TUPLE_COW_ELEM_FN
+                    || fname == kryos_mir::ir::TUPLE_COW_MAP_FN
+                    || fname == kryos_mir::ir::TUPLE_COW_GLOBAL_FN =>
+            {
+                if is_mutable {
+                    self.emit_line(&format!("  store i64 0, ptr %_{}.addr", dest.0));
+                } else {
+                    self.emit_line(&format!("  %_{} = add i64 0, 0", dest.0));
+                }
+            }
+
             // ----- Struct share (one more owner; see kryos_mir::ir::STRUCT_SHARE_FN) -----
             RValue::Call { func: fname, args }
                 if fname == kryos_mir::ir::STRUCT_SHARE_FN && args.len() == 1 =>
@@ -5982,7 +6017,15 @@ impl LlvmCodegen {
             // ----- Struct global read (`global_get_struct`): the slot holds
             // a pointer to the heap box kryos_global_set's boxing made. -----
             RValue::Call { func: fname, args }
-                if fname == "kryos_global_get" && args.len() == 1 && dest_ty.starts_with('%') =>
+                if fname == "kryos_global_get"
+                    && args.len() == 1
+                    && (dest_ty.starts_with('%')
+                        // A tuple global is boxed like a struct one; a field write
+                        // (`G.0 = v`, finish item A20) goes through that box.
+                        || (dest_ty.starts_with('{')
+                            && func.locals.iter().any(|l| {
+                                l.id == dest && matches!(l.ty, MirType::Tuple(_))
+                            }))) =>
             {
                 let name_val = self.operand_to_llvm(&args[0], func);
                 let name_ty = self.operand_type(&args[0], func);
@@ -11060,6 +11103,20 @@ impl LlvmCodegen {
 
     /// `(tuple type, element type)` for element `idx` of a tuple-typed local
     /// whose LLVM type is the plain inline aggregate of its elements.
+    /// `(tuple type, element type)` for an AGGREGATE element of a tuple that
+    /// `object` points to (a `Ptr(Tuple)` local, such as a map value box).
+    fn ptr_tuple_agg_elem_llvm_ty(&self, object: &Operand, idx: usize, func: &MirFunction) -> Option<(String, String)> {
+        let Operand::Local(id) = object else { return None };
+        let ty = &func.locals.iter().find(|l| l.id == *id)?.ty;
+        let MirType::Ptr(inner) = ty else { return None };
+        let MirType::Tuple(elems) = inner.as_ref() else { return None };
+        let elem_ty = mir_type_to_llvm(elems.get(idx)?);
+        if !(elem_ty.starts_with('{') || elem_ty.starts_with('%')) {
+            return None;
+        }
+        Some((mir_type_to_llvm(inner), elem_ty))
+    }
+
     fn tuple_elem_llvm_ty(&self, object: &Operand, idx: usize, func: &MirFunction) -> Option<(String, String)> {
         let Operand::Local(id) = object else { return None };
         let ty = &func.locals.iter().find(|l| l.id == *id)?.ty;
