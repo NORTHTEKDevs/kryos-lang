@@ -333,24 +333,6 @@ impl TypeEnv {
         out
     }
 
-    /// The target names (`str`, `i64`, `Point`, ...) of every impl block in scope,
-    /// inherent or trait, that declares a method named `method_name`, counting a
-    /// default method a trait impl inherits. Sorted, one entry per name. Used to
-    /// find out whether the program gave a builtin type a method that a builtin's
-    /// method spelling would otherwise take over (`builtin_methods.rs`).
-    pub fn impl_targets_with_method(&self, method_name: &str) -> Vec<String> {
-        let mut targets: Vec<String> = Vec::new();
-        for scope in self.scopes.iter().rev() {
-            for ((ty, _trait), methods) in &scope.impls {
-                if methods.iter().any(|m| m.name == method_name) && !targets.contains(ty) {
-                    targets.push(ty.clone());
-                }
-            }
-        }
-        targets.sort();
-        targets
-    }
-
     /// Collect every method name visible for the given type (across all impls
     /// in scope). Used by the "did you mean?" diagnostics.
     pub fn all_method_names(&self, type_name: &str) -> Vec<String> {

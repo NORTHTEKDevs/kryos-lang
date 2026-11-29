@@ -13,7 +13,7 @@ use kryos_lexer::Lexer;
 use kryos_mir::MirModule;
 use kryos_ownership::analyze_ownership;
 use kryos_parser::{parse, parse_with_diagnostics};
-use kryos_types::type_check_elaborated;
+use kryos_types::type_check;
 
 use crate::build_cache::{self, CacheContext, CacheKey};
 use crate::config::{BuildConfig, BuildMode, OutputType};
@@ -610,10 +610,8 @@ fn compile_module_impl(
 
     // 5. Type check (also collect resolved types for un-annotated lambda params
     //    so MIR can type closure params instead of defaulting them to i64).
-    //    The elaborating entry point also rewrites the builtin method calls it
-    //    accepted (`xs.len()` as `len(xs)`) into the ordinary calls they mean, so
-    //    ownership, capabilities and MIR below see exactly the global spelling.
-    let (type_diags, lambda_param_types, let_types) = type_check_elaborated(&mut module);
+    let (type_diags, lambda_param_types, let_types) =
+        kryos_types::type_check_with_lambda_params(&module);
     let has_type_errors = type_diags.iter().any(|d| d.is_error());
     diagnostics.extend(type_diags);
 
@@ -1434,8 +1432,8 @@ pub fn check_file(path: &Path) -> (Vec<Diagnostic>, SourceMap) {
     // host in debug mode by default - no BuildConfig is available here).
     kryos_ast::strip_cfg(&mut module, &kryos_ast::CfgContext::for_host(false));
 
-    // Type check (and elaborate builtin method calls: see compile_module_impl)
-    diagnostics.extend(type_check_elaborated(&mut module).0);
+    // Type check
+    diagnostics.extend(type_check(&module));
 
     // Ownership
     let ownership = analyze_ownership(&module);
@@ -1536,8 +1534,8 @@ pub fn check_file_with_options_full(
     // Strip @cfg(...)-gated decls for the host (debug mode).
     kryos_ast::strip_cfg(&mut module, &kryos_ast::CfgContext::for_host(false));
 
-    // Type check (and elaborate builtin method calls: see compile_module_impl)
-    diagnostics.extend(type_check_elaborated(&mut module).0);
+    // Type check
+    diagnostics.extend(type_check(&module));
 
     // Ownership (skip for self-host bootstrap)
     if !skip_ownership {
@@ -1578,8 +1576,8 @@ pub fn check_source(source: &str, file_name: &str) -> (Vec<Diagnostic>, SourceMa
     // Strip @cfg(...)-gated decls for the host (debug mode).
     kryos_ast::strip_cfg(&mut module, &kryos_ast::CfgContext::for_host(false));
 
-    // Type check (and elaborate builtin method calls: see compile_module_impl)
-    diagnostics.extend(type_check_elaborated(&mut module).0);
+    // Type check
+    diagnostics.extend(type_check(&module));
 
     // Ownership
     let ownership = analyze_ownership(&module);

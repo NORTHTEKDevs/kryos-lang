@@ -1,7 +1,0 @@
-// The receiver is the builtin's first argument; the rest are counted as the
-// method's arguments.
-fn main() {
-    let xs: [i64] = [1, 2]
-    println("abc".substr(1))
-    println(xs.pop(1))
-}

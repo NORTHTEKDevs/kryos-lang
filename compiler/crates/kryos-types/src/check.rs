@@ -7,10 +7,6 @@
 use kryos_ast::{BinOp, Block, Decl, Expr, Module, Pattern, Stmt, TypeExpr, UnOp};
 use kryos_errors::{Diagnostic, Span};
 
-use crate::builtin_methods::{
-    builtin_accepts_receiver, callee_span, is_builtin_method_name, same_receiver_kind,
-    BuiltinMethodSugar, NameShadow, SugarKey,
-};
 use crate::env::{EnumDef, FunctionSig, StructDef, TypeEnv};
 use crate::infer::InferenceEngine;
 use crate::ty::Type;
@@ -258,22 +254,6 @@ pub struct TypeChecker {
     /// An alias is its expansion at every use (`freshen_alias_rows`): the row
     /// vars written into it are not shared between the uses.
     type_alias_types: std::collections::HashMap<String, Type>,
-    /// The call sites accepted as builtin method sugar (`xs.len()` as `len(xs)`),
-    /// handed back with the diagnostics so `elaborate_builtin_methods` can rewrite
-    /// them into ordinary calls before any later pass sees them. See
-    /// `builtin_methods.rs`.
-    builtin_sugar: BuiltinMethodSugar,
-    /// Address of the top-level declaration being registered or checked right now
-    /// (0 outside one): the part of a sugared call's identity that tells two
-    /// modules' same-span calls apart. Set by the OUTERMOST `register_decl` /
-    /// `check_decl` only.
-    cur_decl_addr: usize,
-    /// First argument of the call being checked whose type is already known: the
-    /// receiver of a sugared method call, typed once as the receiver and not again
-    /// as `args[0]` of the call it is rewritten to (typing it twice would double a
-    /// chain's work at every link). Keyed by the address of that argument in the
-    /// synthesized call, consumed by `infer_call_arg`.
-    pretyped_first_arg: Option<(usize, Type)>,
 }
 
 /// How much of every per-pass record a checking pass of `check_module` had filed
@@ -342,9 +322,6 @@ impl TypeChecker {
             denies_reported: std::collections::HashSet::new(),
             trait_default_self: None,
             type_alias_types: std::collections::HashMap::new(),
-            builtin_sugar: BuiltinMethodSugar::default(),
-            cur_decl_addr: 0,
-            pretyped_first_arg: None,
         }
     }
 
@@ -1779,32 +1756,8 @@ impl TypeChecker {
         }
     }
 
-    /// Note which top-level declaration is being registered or checked: the
-    /// OUTERMOST one only, since a nested call (an impl's methods, an extern
-    /// block's items) belongs to the top-level declaration that holds it. Returns
-    /// whether this call is the outermost, for `leave_decl`.
-    fn enter_decl(&mut self, decl: &Decl) -> bool {
-        if self.cur_decl_addr != 0 {
-            return false;
-        }
-        self.cur_decl_addr = decl as *const Decl as usize;
-        true
-    }
-
-    fn leave_decl(&mut self, outermost: bool) {
-        if outermost {
-            self.cur_decl_addr = 0;
-        }
-    }
-
     /// Register a declaration in the environment (forward declaration pass).
     fn register_decl(&mut self, decl: &Decl) {
-        let outermost = self.enter_decl(decl);
-        self.register_decl_inner(decl);
-        self.leave_decl(outermost);
-    }
-
-    fn register_decl_inner(&mut self, decl: &Decl) {
         match decl {
             Decl::Function {
                 name,
@@ -2799,9 +2752,7 @@ impl TypeChecker {
         if generic {
             self.generic_scope_depth += 1;
         }
-        let outermost = self.enter_decl(decl);
         self.check_decl_inner(decl);
-        self.leave_decl(outermost);
         if generic {
             self.generic_scope_depth -= 1;
         }
@@ -5432,215 +5383,6 @@ impl TypeChecker {
         }
     }
 
-    /// Builtin method sugar: `recv.f(args)` on a builtin receiver is the call
-    /// `f(recv, args)` of the global builtin `f` (see `builtin_methods.rs`).
-    /// Returns the call's type when the sugar applies, and records the call site
-    /// so `elaborate_builtin_methods` rewrites it; `None` leaves the method call to
-    /// the ordinary resolution and its E0107.
-    ///
-    /// The receiver was typed once by the caller. The call is checked by the one
-    /// code path every call goes through, by synthesizing the ordinary call and
-    /// handing it the receiver's type for its first argument, so the argument
-    /// rules, the capability row, the `@pure` rule and the exported types are the
-    /// global call's own, not a second implementation of them.
-    fn try_builtin_method_sugar(
-        &mut self,
-        object: &Expr,
-        method: &str,
-        args: &[Expr],
-        span: Span,
-        recv: &Type,
-    ) -> Option<Type> {
-        if !is_builtin_method_name(method) || !builtin_accepts_receiver(method, recv) {
-            return None;
-        }
-        // A builtin that carries authority is never spelled as a method: the
-        // sugar must not be a way to reach one. (None of the list does; this is
-        // the guard for the next edit of the list.)
-        if kryos_capabilities::required_capability_for_builtin(method).is_some() {
-            return None;
-        }
-        // The receiver's own method wins. A method declared for a builtin type
-        // cannot be called with method syntax yet, so the spelling steps aside
-        // (E0107 with a note) rather than call the builtin where the program
-        // wrote its own method.
-        if self.user_impl_for_builtin_receiver(method, recv).is_some() {
-            return None;
-        }
-        // The plain name must still mean the builtin here. A variable of that
-        // name, a function declared or imported with it, or an enum variant named
-        // so (a bare `f(..)` is lowered as the variant) would capture the
-        // rewritten call: that is E0107 with a note, not a different call.
-        if self.builtin_name_shadow(method).is_some() {
-            return None;
-        }
-        let param_count = match self.env.lookup_function(method) {
-            Some(sig) if sig.own_cap_var == self.builtin_cap_var => sig.params.len(),
-            _ => return None,
-        };
-        if param_count == 0 {
-            return None;
-        }
-        if args.len() + 1 != param_count {
-            let want = param_count - 1;
-            self.error(
-                format!(
-                    "method `{method}` expects {want} argument{}, found {}",
-                    if want == 1 { "" } else { "s" },
-                    args.len()
-                ),
-                span,
-            );
-            return Some(Type::Error);
-        }
-        let mut call_args: Vec<Expr> = Vec::with_capacity(args.len() + 1);
-        call_args.push(object.clone());
-        call_args.extend(args.iter().cloned());
-        let first_arg_addr = call_args.as_ptr() as usize;
-        let call = Expr::FnCall {
-            callee: Box::new(Expr::Identifier {
-                name: method.to_string(),
-                span: callee_span(span),
-            }),
-            args: call_args,
-            span,
-        };
-        let outer_pending = self
-            .pretyped_first_arg
-            .replace((first_arg_addr, recv.clone()));
-        let ty = self.infer_expr(&call);
-        self.pretyped_first_arg = outer_pending;
-        self.builtin_sugar.insert(SugarKey {
-            decl: self.cur_decl_addr,
-            span,
-            method: method.to_string(),
-            nargs: args.len(),
-        });
-        Some(ty)
-    }
-
-    /// The note an E0107 on a builtin's method spelling carries: why this receiver
-    /// does not get the sugar.
-    fn builtin_method_refusal(&self, method: &str, recv: &Type) -> String {
-        if matches!(recv, Type::Struct { .. } | Type::Enum { .. }) {
-            return format!(
-                "`{method}` is a global builtin; its method spelling exists only on builtin receivers (str, arrays, maps, numbers), and `{recv}` is a user type -- define a `{method}` method on it, or call a function that takes it"
-            );
-        }
-        if matches!(recv, Type::Var(_)) {
-            return format!(
-                "the receiver's type is not known here, so `{method}` cannot be resolved as the builtin -- annotate the receiver (for example `s: str`), or write `{method}(value, ...)`"
-            );
-        }
-        if let Some(target) = self.user_impl_for_builtin_receiver(method, recv) {
-            return format!(
-                "`{recv}` has a method `{method}` declared in this program (`impl .. for {target}`), and a method declared on a builtin type cannot be called with method syntax yet; the builtin `{method}` is deliberately not used in its place -- call the builtin as `{method}(value, ...)`, or rename the method"
-            );
-        }
-        if builtin_accepts_receiver(method, recv) {
-            match self.builtin_name_shadow(method) {
-                Some(NameShadow::Variable) => {
-                    return format!(
-                        "`{method}` is shadowed here by a variable of that name; the method spelling means the builtin only while the builtin is not shadowed -- rename the variable"
-                    );
-                }
-                Some(NameShadow::Variant(en)) => {
-                    return format!(
-                        "`{method}` is shadowed here by the enum variant `{en}.{method}`: a bare `{method}(..)` is lowered as that variant, so the builtin cannot be reached by this name in this program -- rename the variant"
-                    );
-                }
-                Some(NameShadow::Function) | None => {}
-            }
-            return format!(
-                "`{method}` is shadowed here by a function of that name declared or imported in this program; the method spelling means the builtin only while the builtin is not shadowed -- rename or do not import that function, or call it as `{method}(value, ...)`"
-            );
-        }
-        let takes = match method {
-            "len" | "contains" => "a str, an array or a map",
-            "push" | "pop" | "sort" | "reverse" => "an array",
-            "join" => "an array of str",
-            "abs" => "a number",
-            "to_string" => "a str, a number, a bool, a char, an array, a map or a tuple",
-            _ => "a str",
-        };
-        format!(
-            "the builtin `{method}` takes {takes} as its first argument, not `{recv}`, so `{method}(value, ...)` is rejected too"
-        )
-    }
-
-    /// The target name of an `impl` block (inherent, or for a trait) of this
-    /// program that declares a method called `method` for the builtin receiver
-    /// type `recv`, if there is one.
-    ///
-    /// A method declared for a builtin type cannot be called with method syntax
-    /// yet (`impl i64 { fn double(self) .. }` then `n.double()` is E0107, as is
-    /// every other name), so the builtin spelling must not take its place for the
-    /// names it shares with a builtin: `impl Meas for str { fn len(self) .. }` and
-    /// `s.len()` would otherwise call the builtin `len` where the program wrote
-    /// its own method, with no error at all. The match is by the kind of type the
-    /// impl names: `str` and its aliases `string` / `String`, a number, `bool` or
-    /// `char` by name, `map` / `Map`, and a `type` alias of any of them (the only
-    /// way to name an array or a tuple). A struct or enum of that name is a user
-    /// type, not a builtin receiver.
-    fn user_impl_for_builtin_receiver(&self, method: &str, recv: &Type) -> Option<String> {
-        self.env
-            .impl_targets_with_method(method)
-            .into_iter()
-            .find(|target| {
-                self.builtin_type_of_impl_target(target)
-                    .is_some_and(|named| same_receiver_kind(&named, recv))
-            })
-    }
-
-    /// The builtin type an `impl` target name stands for, if it stands for one.
-    fn builtin_type_of_impl_target(&self, target: &str) -> Option<Type> {
-        if self.env.lookup_struct(target).is_some() || self.env.lookup_enum(target).is_some() {
-            return None;
-        }
-        if let Some(aliased) = self.type_alias_types.get(target) {
-            return Some(self.engine.resolve(aliased));
-        }
-        match target {
-            "Map" | "map" => Some(Type::Map {
-                key: Box::new(Type::Error),
-                value: Box::new(Type::Error),
-            }),
-            _ => Type::from_name(target),
-        }
-    }
-
-    /// What, if anything, makes the plain name `method` mean something other
-    /// than the global builtin at a call: a variable, a function declared or
-    /// imported with that name (the program has one flat namespace), or an enum
-    /// variant (a bare `method(..)` is lowered as the variant's constructor).
-    fn builtin_name_shadow(&self, method: &str) -> Option<NameShadow> {
-        if self.env.lookup_var(method).is_some() {
-            return Some(NameShadow::Variable);
-        }
-        if let Some(sig) = self.env.lookup_function(method) {
-            if sig.own_cap_var != self.builtin_cap_var {
-                return Some(NameShadow::Function);
-            }
-        }
-        self.env
-            .find_enum_by_variant(method)
-            .map(|def| NameShadow::Variant(def.name.clone()))
-    }
-
-    /// Type one argument of a call. The first argument of a sugared builtin
-    /// method call (`xs.len()` checked as `len(xs)`) was typed already, as the
-    /// receiver; take that type instead of typing the same expression again.
-    /// Anything else is typed as usual.
-    fn infer_call_arg(&mut self, arg: &Expr) -> Type {
-        let pending = self.pretyped_first_arg.as_ref().map(|(addr, _)| *addr);
-        if pending == Some(arg as *const Expr as usize) {
-            if let Some((_, ty)) = self.pretyped_first_arg.take() {
-                return ty;
-            }
-        }
-        self.infer_expr(arg)
-    }
-
     pub fn infer_expr(&mut self, expr: &Expr) -> Type {
         let ty = self.infer_expr_inner(expr);
         if matches!(expr, Expr::FieldAccess { .. } | Expr::IndexAccess { .. }) {
@@ -6406,7 +6148,7 @@ impl TypeChecker {
                             // crash on a garbage void slot.
                             if matches!(&callee_name_str, Some(n) if n == "reverse" || n == "sort") {
                                 if let Some(arg0) = args.first() {
-                                    let arg0_ty = self.infer_call_arg(arg0);
+                                    let arg0_ty = self.infer_expr(arg0);
                                     let at = self.engine.resolve(&arg0_ty);
                                     let fname = callee_name_str.as_deref().unwrap_or("");
                                     match &at {
@@ -6505,7 +6247,7 @@ impl TypeChecker {
                                         self.suppress_array_elem_unify.insert(*arr_span);
                                     }
                                 }
-                                let arg_ty = self.infer_call_arg(arg);
+                                let arg_ty = self.infer_expr(arg);
                                 // LEDGER root R4 (spawn family). MIR `lower_coop_spawn` RUNS a
                                 // closure-literal argument's body on the cooperative task, so like
                                 // `spawn <lambda>` its row is charged to the enclosing frame (a plain
@@ -6655,24 +6397,12 @@ impl TypeChecker {
                         return self.infer_expr(&static_call);
                     }
                 }
-                // This node may already have been accepted as builtin method sugar
-                // by an earlier pass over the same declaration; this pass's own
-                // decision replaces that one.
-                if !self.builtin_sugar.is_empty() {
-                    self.builtin_sugar.remove(&SugarKey {
-                        decl: self.cur_decl_addr,
-                        span: *span,
-                        method: method.clone(),
-                        nargs: args.len(),
-                    });
-                }
                 // @pure enforcement: a pure function may not use instance-method
                 // dispatch. The concrete callee's purity cannot be verified here
                 // (impl-method @pure is not tracked, and a name-based check would
                 // be unsound across same-named methods on different types), so
                 // any side effect it performs would be silently dropped by the
                 // @pure CSE/dead-call optimization. Reject outright.
-                let pure_method_diag = self.in_pure_function.then(|| self.diagnostics.len());
                 if self.in_pure_function {
                     self.error(
                         format!(
@@ -6686,22 +6416,6 @@ impl TypeChecker {
                 }
                 let obj_ty = self.infer_expr(object);
                 let obj_ty = self.engine.resolve(&obj_ty);
-
-                // Builtin method sugar: `xs.len()` on a builtin receiver is the call
-                // `len(xs)` of the global builtin (builtin_methods.rs). Only a
-                // builtin receiver type can reach it, so every other resolution
-                // below (generic bounds, `dyn`, a user type's methods, a fn-typed
-                // field) is untouched. The call is then the ordinary call, so the
-                // `@pure` rule is the one that call gets from `check_pure_free_call`,
-                // not the method-dispatch rejection filed above.
-                if let Some(ty) = self.try_builtin_method_sugar(object, method, args, *span, &obj_ty) {
-                    if let Some(idx) = pure_method_diag {
-                        if idx < self.diagnostics.len() {
-                            self.diagnostics.remove(idx);
-                        }
-                    }
-                    return ty;
-                }
 
                 // Resolve method calls on a generic type variable through its
                 // declared trait bounds. For `fn announce<T: Showable>(x: T)`,
@@ -7209,13 +6923,17 @@ impl TypeChecker {
                     *span,
                     kryos_errors::codes::E0107,
                 );
-                // A builtin that has a method spelling, called on a receiver that
-                // does not get it: say why (a user type, a type not known here, a
-                // name that is shadowed, or a receiver the builtin does not take).
-                if is_builtin_method_name(method) {
-                    let note = self.builtin_method_refusal(method, &obj_ty);
+                // Common builtins mistaken for methods (`s.len()`, `a.push(x)`).
+                const BUILTIN_FN_HINTS: &[&str] = &[
+                    "len", "push", "pop", "contains", "starts_with", "ends_with",
+                    "trim", "to_upper", "to_lower", "replace", "split", "join",
+                    "substr", "sort", "reverse", "abs", "to_string",
+                ];
+                if BUILTIN_FN_HINTS.contains(&method.as_str()) {
                     if let Some(diag) = self.diagnostics.last_mut() {
-                        diag.notes.push(note);
+                        diag.notes.push(format!(
+                            "`{method}` is a global builtin, not a method -- write `{method}(value, ...)`"
+                        ));
                     }
                 }
                 if let Type::Struct { name, .. } | Type::Enum { name, .. } = &obj_ty {
@@ -8804,41 +8522,6 @@ pub fn type_check_with_lambda_params(
     std::collections::HashMap<Span, Vec<Option<TypeExpr>>>,
     std::collections::HashMap<Span, TypeExpr>,
 ) {
-    let (diagnostics, lambda_params, let_types, _) = type_check_full(module);
-    (diagnostics, lambda_params, let_types)
-}
-
-/// Type-check a module and rewrite the builtin method calls it accepted
-/// (`xs.len()` as `len(xs)`, see `builtin_methods.rs`) into the ordinary calls
-/// they mean, so that everything that runs on the module afterwards (ownership
-/// analysis, the capability checker, MIR lowering) sees EXACTLY what the global
-/// spelling produces. Every pipeline that goes on to those passes with the module
-/// it type-checked must call this one, not `type_check` /
-/// `type_check_with_lambda_params`, which only report. Same return value as
-/// `type_check_with_lambda_params`, plus a diagnostic if an accepted call could
-/// not be rewritten (the module must then not be used).
-pub fn type_check_elaborated(
-    module: &mut Module,
-) -> (
-    Vec<Diagnostic>,
-    std::collections::HashMap<Span, Vec<Option<TypeExpr>>>,
-    std::collections::HashMap<Span, TypeExpr>,
-) {
-    let (mut diagnostics, lambda_params, let_types, sugar) = type_check_full(module);
-    diagnostics.extend(crate::builtin_methods::elaborate_builtin_methods(module, &sugar));
-    (diagnostics, lambda_params, let_types)
-}
-
-/// `type_check_with_lambda_params` plus the builtin method calls it accepted.
-/// This is the single point that turns the resource-limit panic into E0113.
-fn type_check_full(
-    module: &Module,
-) -> (
-    Vec<Diagnostic>,
-    std::collections::HashMap<Span, Vec<Option<TypeExpr>>>,
-    std::collections::HashMap<Span, TypeExpr>,
-    BuiltinMethodSugar,
-) {
     match kryos_errors::ResourceLimitExceeded::catch(std::panic::AssertUnwindSafe(|| {
         type_check_with_lambda_params_inner(module)
     })) {
@@ -8847,7 +8530,6 @@ fn type_check_full(
             vec![Diagnostic::error(limit.message).with_code(kryos_errors::codes::E0113)],
             std::collections::HashMap::new(),
             std::collections::HashMap::new(),
-            BuiltinMethodSugar::default(),
         ),
     }
 }
@@ -8858,7 +8540,6 @@ fn type_check_with_lambda_params_inner(
     Vec<Diagnostic>,
     std::collections::HashMap<Span, Vec<Option<TypeExpr>>>,
     std::collections::HashMap<Span, TypeExpr>,
-    BuiltinMethodSugar,
 ) {
     let mut checker = TypeChecker::new();
 
@@ -11331,7 +11012,6 @@ fn type_check_with_lambda_params_inner(
         std::mem::take(&mut checker.diagnostics),
         std::mem::take(&mut checker.resolved_lambda_params),
         let_types,
-        std::mem::take(&mut checker.builtin_sugar),
     )
 }
 

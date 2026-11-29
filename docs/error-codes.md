@@ -374,30 +374,6 @@ error[E0107]: no method `norm` found for type `Vec3`
 
 Fix: call `.length()`, or import the trait that defines the method.
 
-The builtins `len`, `push`, `pop`, `contains`, `starts_with`, `ends_with`,
-`trim`, `to_upper`, `to_lower`, `replace`, `split`, `join`, `substr`, `sort`,
-`reverse`, `abs` and `to_string` can be written as methods of a builtin
-receiver (`xs.len()` is `len(xs)`). The error carries a note that says which of
-five cases it is: the receiver is a type the builtin does not take (`5.len()`);
-the receiver is a user struct or enum without a method of that name; the
-receiver's type is not known at the call (annotate it); the program declares a
-method of that name for the receiver's own builtin type (`impl Meas for str {
-fn len(self) -> i64 { .. } }`), which method syntax cannot call yet and the
-builtin must not silently replace (call the global form, or rename the method);
-or the builtin's name is shadowed by a variable, a function or an enum variant,
-which would capture the rewritten call (rename it).
-
-<!-- docs-example: skip -->
-```kryos
-fn main() {
-    let n: i64 = 5
-    let len = 3
-    let xs: [i64] = [1, 2]
-    println(n.len())          // ERROR: `len` takes a str, an array or a map
-    println(xs.len())         // ERROR: `len` is shadowed by the variable above
-}
-```
-
 ### E0108 -- missing fields in struct literal (registered, never emitted -- see gaps)
 
 Registered in `codes.rs` and documented in `explain.rs` as "missing fields

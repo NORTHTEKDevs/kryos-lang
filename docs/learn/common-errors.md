@@ -115,7 +115,7 @@ Compiler offers a `did you mean ...?` suggestion if a similarly-named field exis
 ```kryos
 let s = "hello"
 let n = s.lenght()        //  ERROR — typo
-let n = s.len()           //  OK (builtins such as len, push, trim also work as methods of str, arrays and maps)
+let n = s.length()        //  OK
 ```
 
 Suggestion fires here too.

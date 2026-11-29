@@ -1,8 +1,0 @@
-// The receiver's type must be known where the builtin is spelled as a method.
-fn f(s) -> i64 {
-    return s.len()
-}
-
-fn main() {
-    println(f("abc"))
-}
