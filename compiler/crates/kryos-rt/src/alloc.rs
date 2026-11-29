@@ -751,24 +751,6 @@ pub extern "C" fn kryos_struct_release_shared(ptr: *mut u8) -> i64 {
     0
 }
 
-/// Copy-on-write test for a struct box about to be written through one of its
-/// holders (finish item A20, a struct held inside a tuple): when another owner
-/// still shares the box, give up THIS holder's share of it and return 1 -- the
-/// holder then moves onto a deep copy. Returns 0 for a sole owner (write in
-/// place), a null box or the shared zero box.
-#[no_mangle]
-pub extern "C" fn kryos_struct_take_shared(ptr: *mut u8) -> i64 {
-    if ptr.is_null() || is_zero_box(ptr) {
-        return 0;
-    }
-    let block = unsafe { ptr.sub(HEADER) };
-    let rc = unsafe { &*(block.add(8) as *const std::sync::atomic::AtomicU64) };
-    if consume_extra_owner(rc) {
-        return 1;
-    }
-    0
-}
-
 /// Take one EXTRA owner off a box header's owner word, if there is one.
 /// A single compare-exchange, not `load` then `fetch_sub`: with two steps two
 /// threads releasing concurrently both observed 1, both decremented, wrapped

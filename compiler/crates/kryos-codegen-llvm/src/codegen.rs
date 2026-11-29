@@ -1210,7 +1210,6 @@ impl LlvmCodegen {
         // pointer is null (a map read of a missing key returns 0).
         self.emit_line("@__kryos_zero_box = internal constant [2048 x i64] zeroinitializer");
         self.emit_line("declare ptr @kryos_struct_retain(ptr)");
-        self.emit_line("declare i64 @kryos_struct_take_shared(ptr)");
         self.emit_line("declare ptr @kryos_string_retain(ptr)");
         self.emit_line("declare i64 @kryos_string_retain_opt(ptr)");
         self.emit_line("declare i64 @kryos_diag_site(i64)");
@@ -5168,31 +5167,13 @@ impl LlvmCodegen {
                             self.emit_line(&format!("  store {fty} {narrow}, ptr {field_ptr}"));
                         }
                     }
-                    _ if (ptr_tmp.ends_with(".addr")
-                        || matches!(object, Operand::Local(id) if self.global_struct_ptrs.contains_key(&id.0)))
-                        && self.tuple_elem_llvm_ty(object, field_idx, func).is_some() =>
-                    {
+                    _ if ptr_tmp.ends_with(".addr") && self.tuple_elem_llvm_ty(object, field_idx, func).is_some() => {
                         // `t.1 = v` on a `let mut` tuple: the tuple is an inline
                         // aggregate in its alloca, so address the element by
                         // the tuple's own layout and store it whole. The i64-
                         // stride fallback boxed a struct element and wrote the
                         // box pointer over the struct's first field.
                         let (tuple_ty, elem_ty) = self.tuple_elem_llvm_ty(object, field_idx, func).unwrap();
-                        self.emit_line(&format!(
-                            "  {field_ptr} = getelementptr {tuple_ty}, ptr {ptr_tmp}, i32 0, i32 {field_idx}"
-                        ));
-                        let val_ty = self
-                            .actual_type(&val)
-                            .unwrap_or_else(|| self.operand_type(value, func));
-                        let coerced = self.coerce_value(&val, &val_ty, &elem_ty);
-                        self.emit_line(&format!("  store {elem_ty} {coerced}, ptr {field_ptr}"));
-                    }
-                    _ if self.ptr_tuple_agg_elem_llvm_ty(object, field_idx, func).is_some() => {
-                        // `m[k].1.0 = v`: the object is a pointer to a tuple
-                        // held in a box (a map value); an aggregate element is
-                        // wider than the i64 slot the fallback below stores, so
-                        // address and store it by the tuple's own layout.
-                        let (tuple_ty, elem_ty) = self.ptr_tuple_agg_elem_llvm_ty(object, field_idx, func).unwrap();
                         self.emit_line(&format!(
                             "  {field_ptr} = getelementptr {tuple_ty}, ptr {ptr_tmp}, i32 0, i32 {field_idx}"
                         ));
@@ -5940,73 +5921,6 @@ impl LlvmCodegen {
                 }
             }
 
-            // ----- Tuple copy-on-write marker (finish item A20): a tuple is an
-            // inline value here, so a write never reaches another holder and
-            // there is nothing to unshare. -----
-            RValue::Call { func: fname, args }
-                if fname == kryos_mir::ir::TUPLE_COW_FN
-                    || fname == kryos_mir::ir::TUPLE_COW_SLOT_FN
-                    || fname == kryos_mir::ir::TUPLE_COW_ELEM_FN
-                    || fname == kryos_mir::ir::TUPLE_COW_MAP_FN
-                    || fname == kryos_mir::ir::TUPLE_COW_GLOBAL_FN
-                    || fname == kryos_mir::ir::STRUCT_COW_SLOT_FN =>
-            {
-                // An array ELEMENT is the exception: the element is a counted
-                // `kryos_calloc` box that an array copy retains (dup kind 4),
-                // so a write through it would show in every array sharing the
-                // box. The writing array takes its own copy first.
-                if fname == kryos_mir::ir::TUPLE_COW_ELEM_FN && args.len() == 3 {
-                    if let Operand::Local(arr_local) = &args[0] {
-                        let arr_ty = func.locals.iter().find(|l| l.id == *arr_local).map(|l| l.ty.clone());
-                        if let Some(MirType::Array(elem, _)) = arr_ty {
-                            if matches!(elem.as_ref(), MirType::Tuple(_))
-                                && kryos_mir::ir::tuple_array_elem_releasable(&elem)
-                            {
-                                let MirType::Tuple(elems) = elem.as_ref() else { unreachable!() };
-                                let elems = elems.clone();
-                                let tty = self.sig_ty_to_llvm(&elem);
-                                let arr = self.operand_to_llvm(&args[0], func);
-                                let idx = self.operand_to_llvm(&args[1], func);
-                                let uid = self.temp_counter;
-                                self.temp_counter += 1;
-                                let held = self.next_temp();
-                                self.emit_line(&format!("  {held} = call i64 @kryos_array_get(ptr {arr}, i64 {idx})"));
-                                let hp = self.next_temp();
-                                self.emit_line(&format!("  {hp} = inttoptr i64 {held} to ptr"));
-                                let took = self.next_temp();
-                                self.emit_line(&format!("  {took} = call i64 @kryos_struct_take_shared(ptr {hp})"));
-                                let shared = self.next_temp();
-                                self.emit_line(&format!("  {shared} = icmp ne i64 {took}, 0"));
-                                self.emit_line(&format!("  br i1 {shared}, label %tcow_copy_{uid}, label %tcow_done_{uid}"));
-                                self.emit_line(&format!("tcow_copy_{uid}:"));
-                                // The copy holds the same leaves: one more
-                                // reference on each, then a box of its own.
-                                self.emit_tuple_share(&hp, &tty, &elems);
-                                let agg = self.next_temp();
-                                self.emit_line(&format!("  {agg} = load {tty}, ptr {hp}"));
-                                let size_ptr = self.next_temp();
-                                self.emit_line(&format!("  {size_ptr} = getelementptr {tty}, ptr null, i32 1"));
-                                let size_i64 = self.next_temp();
-                                self.emit_line(&format!("  {size_i64} = ptrtoint ptr {size_ptr} to i64"));
-                                let buf = self.next_temp();
-                                self.emit_line(&format!("  {buf} = call ptr @kryos_calloc(i64 1, i64 {size_i64})"));
-                                self.emit_line(&format!("  store {tty} {agg}, ptr {buf}"));
-                                let bi = self.next_temp();
-                                self.emit_line(&format!("  {bi} = ptrtoint ptr {buf} to i64"));
-                                self.emit_line(&format!("  call void @kryos_array_set(ptr {arr}, i64 {idx}, i64 {bi})"));
-                                self.emit_line(&format!("  br label %tcow_done_{uid}"));
-                                self.emit_line(&format!("tcow_done_{uid}:"));
-                            }
-                        }
-                    }
-                }
-                if is_mutable {
-                    self.emit_line(&format!("  store i64 0, ptr %_{}.addr", dest.0));
-                } else {
-                    self.emit_line(&format!("  %_{} = add i64 0, 0", dest.0));
-                }
-            }
-
             // ----- Struct share (one more owner; see kryos_mir::ir::STRUCT_SHARE_FN) -----
             RValue::Call { func: fname, args }
                 if fname == kryos_mir::ir::STRUCT_SHARE_FN && args.len() == 1 =>
@@ -6068,15 +5982,7 @@ impl LlvmCodegen {
             // ----- Struct global read (`global_get_struct`): the slot holds
             // a pointer to the heap box kryos_global_set's boxing made. -----
             RValue::Call { func: fname, args }
-                if fname == "kryos_global_get"
-                    && args.len() == 1
-                    && (dest_ty.starts_with('%')
-                        // A tuple global is boxed like a struct one; a field write
-                        // (`G.0 = v`, finish item A20) goes through that box.
-                        || (dest_ty.starts_with('{')
-                            && func.locals.iter().any(|l| {
-                                l.id == dest && matches!(l.ty, MirType::Tuple(_))
-                            }))) =>
+                if fname == "kryos_global_get" && args.len() == 1 && dest_ty.starts_with('%') =>
             {
                 let name_val = self.operand_to_llvm(&args[0], func);
                 let name_ty = self.operand_type(&args[0], func);
@@ -11154,20 +11060,6 @@ impl LlvmCodegen {
 
     /// `(tuple type, element type)` for element `idx` of a tuple-typed local
     /// whose LLVM type is the plain inline aggregate of its elements.
-    /// `(tuple type, element type)` for an AGGREGATE element of a tuple that
-    /// `object` points to (a `Ptr(Tuple)` local, such as a map value box).
-    fn ptr_tuple_agg_elem_llvm_ty(&self, object: &Operand, idx: usize, func: &MirFunction) -> Option<(String, String)> {
-        let Operand::Local(id) = object else { return None };
-        let ty = &func.locals.iter().find(|l| l.id == *id)?.ty;
-        let MirType::Ptr(inner) = ty else { return None };
-        let MirType::Tuple(elems) = inner.as_ref() else { return None };
-        let elem_ty = mir_type_to_llvm(elems.get(idx)?);
-        if !(elem_ty.starts_with('{') || elem_ty.starts_with('%')) {
-            return None;
-        }
-        Some((mir_type_to_llvm(inner), elem_ty))
-    }
-
     fn tuple_elem_llvm_ty(&self, object: &Operand, idx: usize, func: &MirFunction) -> Option<(String, String)> {
         let Operand::Local(id) = object else { return None };
         let ty = &func.locals.iter().find(|l| l.id == *id)?.ty;

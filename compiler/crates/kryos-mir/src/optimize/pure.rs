@@ -77,15 +77,14 @@ fn verified_pure_fns(module: &MirModule) -> HashSet<String> {
 /// Builtins / runtime helpers that only read their arguments (or allocate a
 /// fresh result) and never write through them or to global state.
 fn is_read_only_builtin(name: &str) -> bool {
-    name == crate::ir::STRUCT_SHARE_FN
-        || matches!(
+    matches!(
         name,
         "len" | "range" | "to_string" | "typeof" | "sizeof" | "min" | "max" | "min_f" | "max_f"
             | "abs" | "abs_f" | "sqrt" | "pow" | "floor" | "ceil" | "round" | "log" | "log2"
             | "log10" | "sin" | "cos" | "tan" | "contains" | "keys" | "values" | "split" | "trim"
             | "starts_with" | "ends_with" | "to_upper" | "to_lower" | "char_at" | "substring"
             | "parse_int" | "parse_float"
-            | "kryos_global_get" | "kryos_array_get"
+            | "kryos_global_get" | "kryos_struct_share" | "kryos_array_get"
             | "kryos_array_contains" | "kryos_map_get" | "kryos_map_get_str"
             | "kryos_map_keys" | "kryos_map_keys_str" | "kryos_map_values"
             | "kryos_map_values_str" | "kryos_map_contains" | "kryos_map_contains_str"
