@@ -224,7 +224,12 @@ implicit conversions. The cast set is:
 3. For a receiver of a builtin type, a global builtin written as a method
    (3.2.1).
 
-A method of the receiver's own type (1 or 2) always wins.
+A method of the receiver's own type (1 or 2) always wins. For a user struct or
+enum that is the method called. A method declared on a builtin type itself
+(`impl i64 { fn abs(self) -> i64 { .. } }`, `impl Meas for str { fn len(self)
+-> i64 { .. } }`) cannot be called with method syntax yet (E0107, as for every
+method name), and the builtin spelling never takes its place: `s.len()` stays
+E0107 instead of silently calling the builtin `len`.
 
 #### 3.2.1 Builtins as methods
 
@@ -264,9 +269,19 @@ The spelling stays an error (E0107, with a note that says why) when:
   type never gets the builtin spelling; define the method on the type;
 - the receiver's type is not known where the call is made (`fn f(s) { s.len() }`
   needs `s: str`);
+- the program declares a method of that name for the receiver's own builtin type
+  (`impl Meas for str { fn len(self) -> i64 { .. } }`, `impl i64 { fn abs(self)
+  -> i64 { .. } }`, also through `string`, `map` or a `type` alias such as
+  `type Nums = [i64]`). That method is the type's own, method syntax cannot
+  call a method declared on a builtin type yet, and the builtin is never used
+  silently in its place. The note names the impl. Write the global form
+  (`len(s)` is still the builtin) or rename the method. The check is per
+  receiver type: `impl .. for i64` does not stop `x.abs()` on an `f64`;
 - the builtin's name is shadowed: a variable (`let len = 3`) or a function
   declared or imported in the program with that name would capture the
-  rewritten call, so rename it, or write the call in the global form.
+  rewritten call, so rename it, or write the call in the global form. An enum
+  variant named like the builtin (`enum Tok { len, other }`) captures a bare
+  `len(..)` in the global form too, so rename the variant.
 
 ### 3.3 Closures (lambdas)
 

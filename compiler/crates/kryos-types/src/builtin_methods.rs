@@ -15,12 +15,21 @@
 //!
 //! * A user struct / enum receiver never gets the sugar, and any method of the
 //!   receiver's own type (inherent, trait, actor handler, fn-typed field) is
-//!   resolved first: the sugar is only reached once every other resolution of
-//!   `recv.method(..)` has been ruled out for a builtin receiver type.
+//!   resolved first: the sugar is only reached for a builtin receiver type.
+//! * A method the program declares for a builtin type itself (`impl i64 { fn
+//!   abs(self) .. }`, `impl Meas for str { fn len(self) .. }`, or `impl .. for`
+//!   `map`, `string`, an alias of an array type) is that type's own method, and
+//!   the spelling never takes its place. Method syntax cannot call a method
+//!   declared on a builtin type yet (E0107 for every name, the builtin names
+//!   included), so the spelling steps aside and the call stays an E0107 whose
+//!   note names the impl: nothing silently calls the builtin where the program
+//!   wrote its own method. The check is per receiver type (`impl .. for i64`
+//!   does not touch an `f64` receiver).
 //! * The plain name must still mean the builtin at the call site. A local of
-//!   that name, or a function declared or imported with it (the program's one
-//!   flat namespace), would capture the rewritten call, so the call stays an
-//!   E0107 with a note that says what shadows the builtin.
+//!   that name, a function declared or imported with it (the program's one flat
+//!   namespace), or an enum variant named so (a bare `f(..)` is lowered as the
+//!   variant's constructor) would capture the rewritten call, so the call stays
+//!   an E0107 with a note that says what shadows the builtin.
 //! * A builtin that requires a capability is never sugared (none in the list
 //!   does; the guard is for the next edit of the list).
 //! * The rewrite fails closed: every call site the checker accepted as sugar must
@@ -94,6 +103,26 @@ pub fn builtin_accepts_receiver(method: &str, recv: &Type) -> bool {
         }
         _ => false,
     }
+}
+
+/// What shadows a builtin's plain name at a call site.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NameShadow {
+    /// A variable of that name is in scope.
+    Variable,
+    /// A function of that name was declared or imported in the program.
+    Function,
+    /// An enum variant of that name, in the named enum.
+    Variant(String),
+}
+
+/// Is `named`, the type an `impl` block's target name stands for, the same kind
+/// of type as the builtin receiver `recv`? Kind, not equality: an impl target
+/// carries no type arguments, so `[i64]` and `[str]` are both just "an array" to
+/// it. Matching too widely can only refuse the spelling, never let the builtin
+/// take a user method's place.
+pub(crate) fn same_receiver_kind(named: &Type, recv: &Type) -> bool {
+    std::mem::discriminant(named) == std::mem::discriminant(recv)
 }
 
 /// The identity of one sugared call site. A span alone is not unique: every

@@ -8,13 +8,19 @@
 #   1. the spelling runs, on the JIT and on LLVM AOT, and prints exactly what the
 #      global-call twin prints (and the literal value both are expected to print);
 #   2. a method of the receiver's own type wins, a user type never gets the
-#      spelling, and the spelling works in every place a call can sit;
+#      spelling, and the spelling works in every place a call can sit. A method
+#      the program declares for a BUILTIN type (`impl Meas for str { fn len }`,
+#      `impl i64 { fn abs }`, an alias of map / string / an array type) is never
+#      silently replaced by the builtin either: the call is E0107 with a note
+#      that names the impl (method syntax cannot call such a method yet), per
+#      receiver type, and the other receiver types keep the spelling;
 #   3. the capability, ownership and `@pure` verdicts are the global call's own:
 #      a closure with authority stored into an array by `fns.push(f)` is judged
 #      exactly as `push(fns, f)` (same diagnostics), declared authority is accepted
 #      in both spellings, and `--strict-capabilities` needs nothing for either;
 #   4. what is refused stays E0107 with a note that says why (a receiver the builtin
-#      does not take, a user type, a shadowed name, an unknown type), and a wrong
+#      does not take, a user type, a user impl on the builtin type, a shadowed name
+#      incl. an enum variant of that name, an unknown type), and a wrong
 #      argument count is reported against the method's own arguments;
 #   5. the oracle row `to_array(r).len()` prints 1.
 set -uo pipefail
@@ -85,6 +91,7 @@ a,b,c
 EOF
 )"
 WANT_PURE="$(printf '3\nAB')"
+WANT_SIBLINGS="$(printf '3\n5\n3\n2.5\nx\n[3, 1, 2]\n-5\n2')"
 
 # run_both <name> <want> -- the program on the JIT and on LLVM AOT must print <want>.
 run_both() {
@@ -104,6 +111,9 @@ run_both methods "$WANT_METHODS"
 run_both globals "$WANT_METHODS"
 # 2. own methods win, user types never get it, every call position
 run_both user_wins "$WANT_USER"
+# 2b. impls on builtin types sit in the program; the global form and the spelling on
+#     every other receiver type are untouched
+run_both user_impl_siblings "$WANT_SIBLINGS"
 # 5. the oracle row
 run_both to_array_len "1"
 # 3c. `@pure` accepts the spelling exactly where it accepts the global call
@@ -153,6 +163,16 @@ expect_diag neg_receivers 7 \
 expect_diag neg_shadow_var 1 "shadowed here by a variable"
 expect_diag neg_shadow_fn 2 "shadowed here by a function"
 expect_diag neg_unknown_receiver 1 "type is not known here"
+# a method the program declares for a builtin type is never replaced by the builtin
+expect_diag neg_user_impl 5 \
+  "\`str\` has a method \`len\` declared in this program (\`impl .. for str\`)" \
+  "\`i64\` has a method \`abs\` declared in this program (\`impl .. for i64\`)" \
+  "(\`impl .. for string\`)" \
+  "(\`impl .. for map\`)" \
+  "\`[i64]\` has a method \`reverse\` declared in this program (\`impl .. for Nums\`)" \
+  "cannot be called with method syntax yet"
+# a bare name an enum variant owns is not the builtin
+expect_diag neg_shadow_variant 1 "shadowed here by the enum variant \`Tok.len\`"
 out="$(timeout 120 "$KRYOS" check "$D/neg_arity.kry" 2>&1 | strip_ansi)"
 echo "$out" | grep -qF "method \`substr\` expects 2 arguments, found 1" && echo "$out" | grep -qF "method \`pop\` expects 0 arguments, found 1" \
   && ok "neg_arity: counted against the method's own arguments" || bad "neg_arity: $out"

@@ -14,9 +14,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `to_upper(trim(s))`, `xs.push(v)` is `push(xs, v)`. It is spelling only. After type checking the compiler rewrites the
   call to the global form, so type checking, ownership analysis, capability inference and both backends see the same
   call, and no capability, ownership or `@pure` rule differs between `x.f(a)` and `f(x, a)`; the rewrite fails closed.
-  A method of the receiver's own type always wins, and a user struct or enum receiver never gets the spelling. A
-  receiver the builtin does not take (`5.len()`), an unknown receiver type, and a builtin name that is shadowed (a
-  variable, or a function declared or imported with that name) stay E0107, now with a note that says which case it is
+  A method of the receiver's own type always wins, and a user struct or enum receiver never gets the spelling. A method
+  the program declares for a builtin type itself (`impl Meas for str { fn len(self) -> i64 { .. } }`, `impl i64 { fn
+  abs(self) -> i64 { .. } }`) is that type's own method and the builtin never silently replaces it: method syntax cannot
+  call a method declared on a builtin type yet, so `s.len()` stays E0107 with a note that names the impl (the global
+  form `len(s)` is still the builtin, and other receiver types keep the spelling). A receiver the builtin does not take
+  (`5.len()`), an unknown receiver type, and a builtin name that is shadowed (a variable, a function declared or
+  imported with that name, or an enum variant of that name) stay E0107, now with a note that says which case it is
   (before, `s.len()` carried the note "`len` is a global builtin, not a method"). See
   [docs/19-language-reference.md](docs/19-language-reference.md) 3.2.1; pinned by `tests/builtin_method_gate.sh`.
 

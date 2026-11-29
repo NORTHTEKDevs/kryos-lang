@@ -611,9 +611,16 @@ E0107, with a note that says which case it is, when:
     the builtin spelling: define the method on the type;
   - the receiver's type is not known at the call (`fn f(s) -> i64 { return
     s.len() }`): annotate it, `s: str`;
-  - the name is shadowed by a variable (`let len = 3`) or by a function declared
-    or imported in the program: the method spelling is the global call, so the
-    shadowing name would capture it. Rename the variable or the function.
+  - the program declares a method of that name for the receiver's own builtin
+    type (`impl Meas for str { fn len(self) -> i64 { .. } }`, `impl i64 { fn
+    abs(self) -> i64 { .. } }`). That method is the type's own, method syntax
+    cannot call a method declared on a builtin type yet, and the builtin is
+    never used silently in its place. Call the builtin as `len(s)`, or rename
+    the method;
+  - the name is shadowed by a variable (`let len = 3`), by a function declared
+    or imported in the program, or by an enum variant of that name: the method
+    spelling is the global call, so the shadowing name would capture it. Rename
+    the variable, the function or the variant.
 "#;
 
 // ----- E0108 ----------------------------------------------------------------

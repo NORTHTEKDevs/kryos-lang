@@ -378,11 +378,14 @@ The builtins `len`, `push`, `pop`, `contains`, `starts_with`, `ends_with`,
 `trim`, `to_upper`, `to_lower`, `replace`, `split`, `join`, `substr`, `sort`,
 `reverse`, `abs` and `to_string` can be written as methods of a builtin
 receiver (`xs.len()` is `len(xs)`). The error carries a note that says which of
-four cases it is: the receiver is a type the builtin does not take (`5.len()`);
+five cases it is: the receiver is a type the builtin does not take (`5.len()`);
 the receiver is a user struct or enum without a method of that name; the
-receiver's type is not known at the call (annotate it); or the builtin's name is
-shadowed by a variable or a function, which would capture the rewritten call
-(rename it).
+receiver's type is not known at the call (annotate it); the program declares a
+method of that name for the receiver's own builtin type (`impl Meas for str {
+fn len(self) -> i64 { .. } }`), which method syntax cannot call yet and the
+builtin must not silently replace (call the global form, or rename the method);
+or the builtin's name is shadowed by a variable, a function or an enum variant,
+which would capture the rewritten call (rename it).
 
 <!-- docs-example: skip -->
 ```kryos

@@ -8,7 +8,8 @@ use kryos_ast::{BinOp, Block, Decl, Expr, Module, Pattern, Stmt, TypeExpr, UnOp}
 use kryos_errors::{Diagnostic, Span};
 
 use crate::builtin_methods::{
-    builtin_accepts_receiver, callee_span, is_builtin_method_name, BuiltinMethodSugar, SugarKey,
+    builtin_accepts_receiver, callee_span, is_builtin_method_name, same_receiver_kind,
+    BuiltinMethodSugar, NameShadow, SugarKey,
 };
 use crate::env::{EnumDef, FunctionSig, StructDef, TypeEnv};
 use crate::infer::InferenceEngine;
@@ -5459,10 +5460,18 @@ impl TypeChecker {
         if kryos_capabilities::required_capability_for_builtin(method).is_some() {
             return None;
         }
+        // The receiver's own method wins. A method declared for a builtin type
+        // cannot be called with method syntax yet, so the spelling steps aside
+        // (E0107 with a note) rather than call the builtin where the program
+        // wrote its own method.
+        if self.user_impl_for_builtin_receiver(method, recv).is_some() {
+            return None;
+        }
         // The plain name must still mean the builtin here. A variable of that
-        // name, or a function declared or imported with it, would capture the
+        // name, a function declared or imported with it, or an enum variant named
+        // so (a bare `f(..)` is lowered as the variant) would capture the
         // rewritten call: that is E0107 with a note, not a different call.
-        if self.env.lookup_var(method).is_some() {
+        if self.builtin_name_shadow(method).is_some() {
             return None;
         }
         let param_count = match self.env.lookup_function(method) {
@@ -5523,11 +5532,24 @@ impl TypeChecker {
                 "the receiver's type is not known here, so `{method}` cannot be resolved as the builtin -- annotate the receiver (for example `s: str`), or write `{method}(value, ...)`"
             );
         }
+        if let Some(target) = self.user_impl_for_builtin_receiver(method, recv) {
+            return format!(
+                "`{recv}` has a method `{method}` declared in this program (`impl .. for {target}`), and a method declared on a builtin type cannot be called with method syntax yet; the builtin `{method}` is deliberately not used in its place -- call the builtin as `{method}(value, ...)`, or rename the method"
+            );
+        }
         if builtin_accepts_receiver(method, recv) {
-            if self.env.lookup_var(method).is_some() {
-                return format!(
-                    "`{method}` is shadowed here by a variable of that name; the method spelling means the builtin only while the builtin is not shadowed -- rename the variable"
-                );
+            match self.builtin_name_shadow(method) {
+                Some(NameShadow::Variable) => {
+                    return format!(
+                        "`{method}` is shadowed here by a variable of that name; the method spelling means the builtin only while the builtin is not shadowed -- rename the variable"
+                    );
+                }
+                Some(NameShadow::Variant(en)) => {
+                    return format!(
+                        "`{method}` is shadowed here by the enum variant `{en}.{method}`: a bare `{method}(..)` is lowered as that variant, so the builtin cannot be reached by this name in this program -- rename the variant"
+                    );
+                }
+                Some(NameShadow::Function) | None => {}
             }
             return format!(
                 "`{method}` is shadowed here by a function of that name declared or imported in this program; the method spelling means the builtin only while the builtin is not shadowed -- rename or do not import that function, or call it as `{method}(value, ...)`"
@@ -5544,6 +5566,65 @@ impl TypeChecker {
         format!(
             "the builtin `{method}` takes {takes} as its first argument, not `{recv}`, so `{method}(value, ...)` is rejected too"
         )
+    }
+
+    /// The target name of an `impl` block (inherent, or for a trait) of this
+    /// program that declares a method called `method` for the builtin receiver
+    /// type `recv`, if there is one.
+    ///
+    /// A method declared for a builtin type cannot be called with method syntax
+    /// yet (`impl i64 { fn double(self) .. }` then `n.double()` is E0107, as is
+    /// every other name), so the builtin spelling must not take its place for the
+    /// names it shares with a builtin: `impl Meas for str { fn len(self) .. }` and
+    /// `s.len()` would otherwise call the builtin `len` where the program wrote
+    /// its own method, with no error at all. The match is by the kind of type the
+    /// impl names: `str` and its aliases `string` / `String`, a number, `bool` or
+    /// `char` by name, `map` / `Map`, and a `type` alias of any of them (the only
+    /// way to name an array or a tuple). A struct or enum of that name is a user
+    /// type, not a builtin receiver.
+    fn user_impl_for_builtin_receiver(&self, method: &str, recv: &Type) -> Option<String> {
+        self.env
+            .impl_targets_with_method(method)
+            .into_iter()
+            .find(|target| {
+                self.builtin_type_of_impl_target(target)
+                    .is_some_and(|named| same_receiver_kind(&named, recv))
+            })
+    }
+
+    /// The builtin type an `impl` target name stands for, if it stands for one.
+    fn builtin_type_of_impl_target(&self, target: &str) -> Option<Type> {
+        if self.env.lookup_struct(target).is_some() || self.env.lookup_enum(target).is_some() {
+            return None;
+        }
+        if let Some(aliased) = self.type_alias_types.get(target) {
+            return Some(self.engine.resolve(aliased));
+        }
+        match target {
+            "Map" | "map" => Some(Type::Map {
+                key: Box::new(Type::Error),
+                value: Box::new(Type::Error),
+            }),
+            _ => Type::from_name(target),
+        }
+    }
+
+    /// What, if anything, makes the plain name `method` mean something other
+    /// than the global builtin at a call: a variable, a function declared or
+    /// imported with that name (the program has one flat namespace), or an enum
+    /// variant (a bare `method(..)` is lowered as the variant's constructor).
+    fn builtin_name_shadow(&self, method: &str) -> Option<NameShadow> {
+        if self.env.lookup_var(method).is_some() {
+            return Some(NameShadow::Variable);
+        }
+        if let Some(sig) = self.env.lookup_function(method) {
+            if sig.own_cap_var != self.builtin_cap_var {
+                return Some(NameShadow::Function);
+            }
+        }
+        self.env
+            .find_enum_by_variant(method)
+            .map(|def| NameShadow::Variant(def.name.clone()))
     }
 
     /// Type one argument of a call. The first argument of a sugared builtin
