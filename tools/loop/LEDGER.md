@@ -12649,3 +12649,18 @@ Reverted `e5012dc4` and `56081dc8` (one tuple integer slot type, generic instanc
 - The cross-width move shapes were closed (v1 generic fn pick, v3 impl method, v6 map value, v9 enum/struct/tuple loop, v4 u64 top bit): correct on R, while master AOT is wrong or fails the build. The fix was real for moves but traded a loud AOT failure for a silent wrong value in arithmetic.
 - Residual shapes (regression vs master): `W<(u8,u8)>` 250+10 gives 260 (want 4); `W<(i32,i32)>` i32::MAX+1 gives 2147483648 (want -2147483648); `W<(u32,u32)>` 4000000000*2 gives 8000000000 (want 3705032704); `W<(u32,u32)>` 1-2 gives -1 (want 4294967295).
 - Status: closed as refuted; A5 stays open in the reverted tree.
+
+## a4: REFUTED (round 3) -- fix refuted by verifier, closed as refuted
+
+Reverted c23a75af and a0c29dc2. Verifier findings:
+
+- Executed checks mostly passed: kbuild no-op (kryos 1.3.0); `run.sh -j 2 --only '^(A4)$'` PASS A4; `test_bootstrap.sh` 16/16; `invalid_utf8_regex_pin.sh` (30 programs, JIT and AOT) and `invalid_utf8_external_pin.sh` ok. No test deleted or weakened; kryos-oracle untouched.
+- Master (kryos-co-nov, JIT): re_is_match `true`, re_count `3`, re_split `2`; read_line_text `[]`; env_value `len 0`. AOT half of the master pin run not comparable (master AOT builds failed, rc 127).
+- REFUTING FINDING: the commit adds `Regex._find_at_valid` and `Regex._captures_at_valid` in stdlib/re.kry. They call natives using `from_utf8_unchecked`. Nothing enforces the underscore, so any program can call them with no `ffi` capability and no `@capabilities`, skipping the UTF-8 check.
+- Repro (JIT and AOT): `use std::re::{compile}`, `let lone = substr("é",0,1)`, `let re = compile("^.$")`, `re._find_at_valid(lone, 0)` prints `valid-path found false len 1`; `_captures_at_valid` prints `caps false groups 0`. The checked `re.find_at(lone, 0)` panics with 'requires valid UTF-8'. Same wrong answer as the pinned re_lone_dot, here as undefined behaviour in safe code.
+- Second repro: `re._find_at_valid("a"+substr("€",0,2)+"bc", 0)` returns `found true start 3`; a `.` loop over four positions gives `n 4`, all on invalid text with no panic.
+- Master has no such method (E0107 no method _find_at_valid). New memory-safety hole in a language whose core is compiler-enforced safety, so the memory-safety refutation criterion applies.
+- Fix needed: make the validated path unreachable from user code (module-private helper) or have the native re-validate cheaply (cache validated-ness per call). `_find_at_valid` and `_captures_at_valid` must not be callable without `ffi`.
+- Narrower finding, same defect class, not introduced by this commit: stdlib walkers in stdlib/string.kry (`chars`, `char_at`, `reverse`, `split(s,"")`) run on invalid text via `step_at`, which reads only the lead byte, and return wrong answers instead of panicking. With bad = "a"+substr("€",0,2)+"b": `chars(bad)` returns 2 elements, the second 3 bytes; `reverse(bad)` is 4 bytes but not the reverse; `char_at(bad,2)` is "". Master gives identical results. The claim that every text reader panics is too strong; stdlib documents this as deliberate.
+- Also fine: `to_upper`, `trim`, `split`, `replace`, `contains`, `parse_int` panic on bad text; `starts_with(bad,"a")` true and byte-exact; `bad==c` bytewise; child stdout/stderr keep exact bytes (len 4) and `to_upper`/`trim` on them panic; `std::fs::read_file` exact (len 11).
+- Status: closed as refuted; A4 stays open in the reverted tree.
