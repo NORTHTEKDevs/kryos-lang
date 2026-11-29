@@ -1,0 +1,9 @@
+// ws_encode_text on invalid UTF-8 must fail loudly (RFC 6455 text frames are UTF-8);
+// ws_encode_binary keeps the exact bytes.
+@capabilities(net)
+fn main() {
+    let bad = "a" + substr("€", 0, 2)
+    println("bin {len(ws_encode_binary(bad))}")
+    println("ok {len(ws_encode_text("hello"))}")
+    println("text {len(ws_encode_text(bad))}")
+}

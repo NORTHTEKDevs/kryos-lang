@@ -1,0 +1,32 @@
+use std::fuzzy::{levenshtein, jaro, jaro_winkler, closest}
+use std::utf8::{is_valid, codepoint_count}
+use std::string::{chars}
+use std::bytes::{find_byte, find_seq, compare}
+
+// Invalid UTF-8 text never collapses to a "can't tell" answer: two different
+// strings are never equal, distances are exact over well-formed units and
+// single stray bytes, and is_valid agrees with the runtime's own rule
+// (overlong, surrogate, above U+10FFFF and truncated forms are invalid).
+fn main() {
+    let e = substr("€", 0, 2)
+    let a = e + "bb"
+    let c = e + "bc"
+    println("lev {levenshtein(a, c)} {levenshtein(a, e + "xy")} {levenshtein(a, a)}")
+    println("jaro {jaro(a, c) > 0.5} {jaro(a, a)} {jaro(a, e + "zz") < jaro(a, a)}")
+    println("jw {jaro_winkler(a, a)} {jaro_winkler(a, c) < jaro_winkler(a, a)}")
+    println("closest {closest(a, [c, a], 0)} {closest(a, ["zz", c], 1)} {closest(a, ["zz", "yy"], 1)}")
+    // a lone 0xC3 byte is not the character U+00C3
+    let lone = substr("Ã", 0, 1)
+    println("lone {levenshtein(lone, "Ã")} {levenshtein(lone, lone)} {find_byte("x" + lone, 195)} {find_seq("x" + lone, "Ã")} {compare(lone, "Ã")}")
+    // valid text is unchanged
+    println("valid {levenshtein("café", "cafe")} {levenshtein("日本語", "日本")} {levenshtein("", "ab")} {jaro("martha", "marhta") > 0.94}")
+    // malformed forms built from fragments of valid text
+    let ov = substr("ࠀ", 0, 1) + substr("€", 1, 2) + substr("€", 1, 2)
+    let sur = substr("퟿", 0, 1) + substr("à", 1, 2) + substr("ࠀ", 2, 3)
+    let big = substr("􏿿", 0, 1) + substr("𐀀", 1, 2) + substr("€", 1, 2) + substr("€", 1, 2)
+    let ov4 = substr("𐀀", 0, 1) + substr("€", 1, 2) + substr("€", 1, 2) + substr("€", 1, 2)
+    println("bad {is_valid(ov)} {is_valid(sur)} {is_valid(big)} {is_valid(ov4)} {is_valid(lone)} {codepoint_count(ov)}")
+    println("units {len(chars(ov))} {len(chars(sur))} {len(chars(big))}")
+    println("ok {is_valid("ࠀ")} {is_valid("퟿")} {is_valid("")} {is_valid("𐀀")} {is_valid("\0010FFFF")} {codepoint_count("a€𐀀")}")
+    println("dist {levenshtein(ov, sur)} {levenshtein(ov, ov)}")
+}

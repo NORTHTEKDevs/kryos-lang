@@ -24,7 +24,7 @@
 // these are also useful.
 // ============================================================
 
-use std::utf8::{step_at}
+use std::utf8::{step_at, unit_code}
 
 /// Index (codepoint / logical-byte position, matching byte_at) of the first
 /// occurrence of `needle_byte` in string, or -1.
@@ -34,7 +34,7 @@ fn find_byte(s: str, needle_byte: i64) -> i64 {
     let mut idx = 0
     while bytepos < slen {
         let step = step_at(s, bytepos)
-        let cp = char_code(substr(s, bytepos, bytepos + step))
+        let cp = unit_code(s, bytepos, step)
         if cp == needle_byte {
             return idx
         }
@@ -57,7 +57,7 @@ fn find_seq(haystack: str, needle: str) -> i64 {
     let nlen = len(needle)
     while nj < nlen {
         let step = step_at(needle, nj)
-        needle_cps = push(needle_cps, char_code(substr(needle, nj, nj + step)))
+        needle_cps = push(needle_cps, unit_code(needle, nj, step))
         nj = nj + step
     }
     let mut h_cps: [i64] = []
@@ -65,7 +65,7 @@ fn find_seq(haystack: str, needle: str) -> i64 {
     let hlen = len(haystack)
     while hi < hlen {
         let step = step_at(haystack, hi)
-        h_cps = push(h_cps, char_code(substr(haystack, hi, hi + step)))
+        h_cps = push(h_cps, unit_code(haystack, hi, step))
         hi = hi + step
     }
     let ncount = len(needle_cps)
@@ -101,8 +101,8 @@ fn compare(a: str, b: str) -> i64 {
     while apos < alen && bpos < blen {
         let astep = step_at(a, apos)
         let bstep = step_at(b, bpos)
-        let ca = char_code(substr(a, apos, apos + astep))
-        let cb = char_code(substr(b, bpos, bpos + bstep))
+        let ca = unit_code(a, apos, astep)
+        let cb = unit_code(b, bpos, bstep)
         if ca < cb {
             return -1
         }

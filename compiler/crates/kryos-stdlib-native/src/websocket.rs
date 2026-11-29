@@ -103,6 +103,9 @@ fn encode_frame(opcode: u8, data: &[u8]) -> Vec<u8> {
 pub extern "C" fn kryos_ws_encode_text_ks(payload_handle: i64) -> i64 {
     let (ptr, len) = unsafe { handle_to_bytes(payload_handle) };
     let payload = if ptr.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(ptr, len) } };
+    // RFC 6455 section 5.6: a text frame carries UTF-8. Invalid text fails loudly
+    // (use ws_encode_binary for arbitrary bytes), like every other text builtin.
+    let _ = kryos_rt::string::utf8_or_panic(payload);
     vec_to_handle(encode_frame(0x1, payload))
 }
 
