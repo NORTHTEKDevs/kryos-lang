@@ -1,0 +1,26 @@
+// The bound is NOT satisfied by f64. The checker does not decide that; it
+// fails closed and keeps E0107 rather than guess and pick the builtin.
+trait Tag {
+    fn tag(self) -> i64
+}
+
+impl Tag for i64 {
+    fn tag(self) -> i64 {
+        return 1
+    }
+}
+
+trait Meas {
+    fn abs(self) -> i64
+}
+
+impl<T: Tag> Meas for T {
+    fn abs(self) -> i64 {
+        return 99
+    }
+}
+
+fn main() {
+    let x: f64 = -2.5
+    println(x.abs())
+}

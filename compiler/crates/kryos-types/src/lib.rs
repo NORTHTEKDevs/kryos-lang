@@ -6,6 +6,7 @@
 //! - `infer::InferenceEngine` — unification-based type inference
 //! - `check::TypeChecker` — AST type-checking pass
 
+pub mod builtin_methods;
 pub mod check;
 pub mod env;
 pub mod exhaustive;
@@ -13,9 +14,13 @@ pub mod infer;
 pub mod suggest;
 pub mod ty;
 
+pub use builtin_methods::{
+    builtin_accepts_receiver, elaborate_builtin_methods, is_builtin_method_name,
+    BuiltinMethodSugar, BUILTIN_METHOD_SUGAR,
+};
 pub use check::{
-    is_stdlib_fn, mark_stdlib_fn, reset_stdlib_fns, type_check, type_check_with_lambda_params,
-    TypeChecker,
+    is_stdlib_fn, mark_stdlib_fn, reset_stdlib_fns, type_check, type_check_elaborated,
+    type_check_with_lambda_params, TypeChecker,
 };
 pub use env::TypeEnv;
 pub use infer::InferenceEngine;

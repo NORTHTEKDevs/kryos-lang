@@ -1,0 +1,10 @@
+// `@pure` rejects a builtin that mutates its argument. Global spelling; twin of
+// pure_reject_method.kry.
+@pure
+fn psort(xs: [i64]) {
+    sort(xs)
+}
+
+fn main() {
+    println(1)
+}

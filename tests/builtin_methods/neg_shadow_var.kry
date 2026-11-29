@@ -1,0 +1,8 @@
+// A variable named like the builtin captures the rewritten call, so the method
+// spelling is refused (E0107 with a note) instead of calling the variable.
+fn main() {
+    let len = 3
+    let xs: [i64] = [1, 2]
+    println(len)
+    println(xs.len())
+}

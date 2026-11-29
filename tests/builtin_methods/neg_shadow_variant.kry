@@ -1,0 +1,16 @@
+// An enum variant named like a builtin captures the bare name: a call spelled
+// `len(..)` is lowered as that variant's constructor (on master the global call
+// prints a heap address, and the AOT build fails). The method spelling means the
+// global call, so it is refused with a note instead of building the variant.
+
+enum Tok {
+    len,
+    other
+}
+
+fn main() {
+    let s: str = "abc"
+    let xs: [i64] = [1, 2, 3]
+    println(s.len())     // ERROR: shadowed by the variant Tok.len
+    println(xs.pop())    // ok: `pop` is not a variant name
+}

@@ -1,0 +1,7 @@
+// The oracle row swa:closure/swa-undeclared-payload-type-afe805d7/m1_method_len:
+// `.len()` on the array `to_array(r)` returns. Must print 1.
+use std::result::{Result, Ok, Err, to_array}
+use std::option::{Option, Some, None}
+
+fn main() { let r: Result<str, str> = Ok("hi")
+  println(to_array(r).len()) }
