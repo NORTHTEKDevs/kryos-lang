@@ -1210,6 +1210,7 @@ impl LlvmCodegen {
         // pointer is null (a map read of a missing key returns 0).
         self.emit_line("@__kryos_zero_box = internal constant [2048 x i64] zeroinitializer");
         self.emit_line("declare ptr @kryos_struct_retain(ptr)");
+        self.emit_line("declare i64 @kryos_struct_take_shared(ptr)");
         self.emit_line("declare ptr @kryos_string_retain(ptr)");
         self.emit_line("declare i64 @kryos_string_retain_opt(ptr)");
         self.emit_line("declare i64 @kryos_diag_site(i64)");
@@ -5942,13 +5943,63 @@ impl LlvmCodegen {
             // ----- Tuple copy-on-write marker (finish item A20): a tuple is an
             // inline value here, so a write never reaches another holder and
             // there is nothing to unshare. -----
-            RValue::Call { func: fname, .. }
+            RValue::Call { func: fname, args }
                 if fname == kryos_mir::ir::TUPLE_COW_FN
                     || fname == kryos_mir::ir::TUPLE_COW_SLOT_FN
                     || fname == kryos_mir::ir::TUPLE_COW_ELEM_FN
                     || fname == kryos_mir::ir::TUPLE_COW_MAP_FN
-                    || fname == kryos_mir::ir::TUPLE_COW_GLOBAL_FN =>
+                    || fname == kryos_mir::ir::TUPLE_COW_GLOBAL_FN
+                    || fname == kryos_mir::ir::STRUCT_COW_SLOT_FN =>
             {
+                // An array ELEMENT is the exception: the element is a counted
+                // `kryos_calloc` box that an array copy retains (dup kind 4),
+                // so a write through it would show in every array sharing the
+                // box. The writing array takes its own copy first.
+                if fname == kryos_mir::ir::TUPLE_COW_ELEM_FN && args.len() == 3 {
+                    if let Operand::Local(arr_local) = &args[0] {
+                        let arr_ty = func.locals.iter().find(|l| l.id == *arr_local).map(|l| l.ty.clone());
+                        if let Some(MirType::Array(elem, _)) = arr_ty {
+                            if matches!(elem.as_ref(), MirType::Tuple(_))
+                                && kryos_mir::ir::tuple_array_elem_releasable(&elem)
+                            {
+                                let MirType::Tuple(elems) = elem.as_ref() else { unreachable!() };
+                                let elems = elems.clone();
+                                let tty = self.sig_ty_to_llvm(&elem);
+                                let arr = self.operand_to_llvm(&args[0], func);
+                                let idx = self.operand_to_llvm(&args[1], func);
+                                let uid = self.temp_counter;
+                                self.temp_counter += 1;
+                                let held = self.next_temp();
+                                self.emit_line(&format!("  {held} = call i64 @kryos_array_get(ptr {arr}, i64 {idx})"));
+                                let hp = self.next_temp();
+                                self.emit_line(&format!("  {hp} = inttoptr i64 {held} to ptr"));
+                                let took = self.next_temp();
+                                self.emit_line(&format!("  {took} = call i64 @kryos_struct_take_shared(ptr {hp})"));
+                                let shared = self.next_temp();
+                                self.emit_line(&format!("  {shared} = icmp ne i64 {took}, 0"));
+                                self.emit_line(&format!("  br i1 {shared}, label %tcow_copy_{uid}, label %tcow_done_{uid}"));
+                                self.emit_line(&format!("tcow_copy_{uid}:"));
+                                // The copy holds the same leaves: one more
+                                // reference on each, then a box of its own.
+                                self.emit_tuple_share(&hp, &tty, &elems);
+                                let agg = self.next_temp();
+                                self.emit_line(&format!("  {agg} = load {tty}, ptr {hp}"));
+                                let size_ptr = self.next_temp();
+                                self.emit_line(&format!("  {size_ptr} = getelementptr {tty}, ptr null, i32 1"));
+                                let size_i64 = self.next_temp();
+                                self.emit_line(&format!("  {size_i64} = ptrtoint ptr {size_ptr} to i64"));
+                                let buf = self.next_temp();
+                                self.emit_line(&format!("  {buf} = call ptr @kryos_calloc(i64 1, i64 {size_i64})"));
+                                self.emit_line(&format!("  store {tty} {agg}, ptr {buf}"));
+                                let bi = self.next_temp();
+                                self.emit_line(&format!("  {bi} = ptrtoint ptr {buf} to i64"));
+                                self.emit_line(&format!("  call void @kryos_array_set(ptr {arr}, i64 {idx}, i64 {bi})"));
+                                self.emit_line(&format!("  br label %tcow_done_{uid}"));
+                                self.emit_line(&format!("tcow_done_{uid}:"));
+                            }
+                        }
+                    }
+                }
                 if is_mutable {
                     self.emit_line(&format!("  store i64 0, ptr %_{}.addr", dest.0));
                 } else {

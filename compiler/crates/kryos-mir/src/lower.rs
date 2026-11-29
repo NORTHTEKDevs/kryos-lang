@@ -6591,6 +6591,7 @@ fn strip_escaping_tuple_drops(
                     || func == TUPLE_COW_ELEM_FN
                     || func == TUPLE_COW_MAP_FN
                     || func == TUPLE_COW_GLOBAL_FN
+                    || func == STRUCT_COW_SLOT_FN
                 {
                     continue;
                 }
@@ -7532,7 +7533,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
             // the write and its copy-on-write (finish item A20) address the
             // same element.
             if let ast::Expr::FieldAccess { object, .. } = target {
-                if matches!(infer_expr_type(ctx, object), MirType::Tuple(_)) {
+                if write_path_has_tuple(ctx, object) {
                     if let Some(new_target) = hoist_impure_indices(ctx, target) {
                         let norm = ast::Stmt::Assign {
                             target: new_target,
@@ -8953,9 +8954,11 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     }
                                 }
                             }
-                            // A tuple written through is exclusively owned by
-                            // the writing holder first (finish item A20).
-                            if matches!(infer_expr_type(ctx, object), MirType::Tuple(_)) {
+                            // A tuple written through, or any value reached
+                            // through one (`u.0.x = v` with a struct in the
+                            // tuple), is exclusively owned by the writing
+                            // holder first (finish item A20).
+                            if write_path_has_tuple(ctx, object) {
                                 let before = ctx.partial_moved_locals.clone();
                                 unshare_tuple_holder(ctx, object);
                                 ctx.partial_moved_locals = before;
@@ -15690,6 +15693,22 @@ fn emit_tuple_cow_call(ctx: &mut LoweringContext, func: &str, mut args: Vec<Oper
     });
 }
 
+/// True when the path `expr` (the object of a field write) passes through a
+/// tuple anywhere: the write then changes a value that a tuple copy owns.
+fn write_path_has_tuple(ctx: &mut LoweringContext, expr: &ast::Expr) -> bool {
+    let mut cur = expr;
+    loop {
+        if matches!(infer_expr_type(ctx, cur), MirType::Tuple(_)) {
+            return true;
+        }
+        match cur {
+            ast::Expr::FieldAccess { object, .. } => cur = object.as_ref(),
+            ast::Expr::IndexAccess { object, .. } => cur = object.as_ref(),
+            _ => return false,
+        }
+    }
+}
+
 /// An index expression that can be lowered twice with no visible effect: a
 /// literal, a name, a field of one, arithmetic over those, or `len(..)` of one.
 fn index_expr_is_pure(e: &ast::Expr) -> bool {
@@ -15777,6 +15796,26 @@ fn unshare_tuple_holder(ctx: &mut LoweringContext, expr: &ast::Expr) -> Option<(
                     vec![holder.clone(), Operand::Constant(Constant::Str(field.clone()))],
                     k,
                 );
+            }
+            // A struct held in a tuple field is part of the tuple's value: a
+            // tuple copy shares its box (`kryos_tuple_cow` only retains it), so
+            // a write through it (`u.0.x = 5`) first moves this holder onto a
+            // deep copy when another owner still holds the box.
+            if let (MirType::Tuple(_), MirType::Struct(sn)) = (&holder_ty, &ty) {
+                if is_owned_struct_ty(ctx, &ty) {
+                    let sink = ctx.alloc_temp(MirType::I64);
+                    ctx.emit(Instruction::Assign {
+                        dest: sink,
+                        value: RValue::Call {
+                            func: STRUCT_COW_SLOT_FN.to_string(),
+                            args: vec![
+                                holder.clone(),
+                                Operand::Constant(Constant::Str(field.clone())),
+                                Operand::Constant(Constant::Str(sn.clone())),
+                            ],
+                        },
+                    });
+                }
             }
             let tmp = ctx.alloc_local(None, ty.clone(), true);
             ctx.emit(Instruction::Assign {

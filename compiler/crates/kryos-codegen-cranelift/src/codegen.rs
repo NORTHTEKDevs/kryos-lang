@@ -5208,6 +5208,62 @@ fn translate_rvalue<M: Module>(
             Ok(Some(builder.ins().iconst(types::I64, 0)))
         }
 
+        // Copy-on-write of a struct held in a tuple field before a write
+        // through it (finish item A20): a tuple copy shares the struct box
+        // (owner count), so a holder whose box another owner still shares
+        // moves onto a deep copy first; the copy is stored back into the slot.
+        RValue::Call { func, args } if func == kryos_mir::ir::STRUCT_COW_SLOT_FN => {
+            let (Operand::Constant(Constant::Str(field)), Operand::Constant(Constant::Str(sname))) =
+                (&args[1], &args[2])
+            else {
+                return Err(CodegenError::Internal("struct cow slot without names".into()));
+            };
+            if !translator.struct_defs.contains_key(sname) || translator.copy_structs.contains(sname) {
+                return Ok(Some(builder.ins().iconst(types::I64, 0)));
+            }
+            let obj = translate_operand(&args[0], builder, translator, module)?;
+            let obj_ty = match &args[0] {
+                Operand::Local(id) => translator
+                    .mir_func
+                    .locals
+                    .iter()
+                    .find(|l| l.id == *id)
+                    .map(|l| l.ty.clone()),
+                _ => None,
+            };
+            let inner = match &obj_ty {
+                Some(MirType::Ptr(t)) => Some(t.as_ref().clone()),
+                other => other.clone(),
+            };
+            if !matches!(inner, Some(MirType::Tuple(_))) {
+                return Ok(Some(builder.ins().iconst(types::I64, 0)));
+            }
+            let idx: i64 = field
+                .parse()
+                .map_err(|_| CodegenError::Internal("struct cow slot: bad tuple index".into()))?;
+            let idx_val = builder.ins().iconst(types::I64, idx);
+            let get_ref = ensure_func_ref_with_args("kryos_array_get", builder, translator, module, 2)?;
+            let set_ref = ensure_func_ref_with_args("kryos_array_set", builder, translator, module, 3)?;
+            let take_ref =
+                ensure_func_ref_with_args("kryos_struct_take_shared", builder, translator, module, 1)?;
+            let got = builder.ins().call(get_ref, &[obj, idx_val]);
+            let held = builder.inst_results(got)[0];
+            let took = builder.ins().call(take_ref, &[held]);
+            let shared = builder.inst_results(took)[0];
+            let copy_block = builder.create_block();
+            let after_block = builder.create_block();
+            builder.ins().brif(shared, copy_block, &[], after_block, &[]);
+            builder.seal_block(copy_block);
+            builder.switch_to_block(copy_block);
+            let fresh =
+                emit_struct_deep_copy(sname, held, builder, translator, module, &mut HashSet::new())?;
+            builder.ins().call(set_ref, &[obj, idx_val, fresh]);
+            builder.ins().jump(after_block, &[]);
+            builder.seal_block(after_block);
+            builder.switch_to_block(after_block);
+            Ok(Some(builder.ins().iconst(types::I64, 0)))
+        }
+
         RValue::Call { func, args } if func == kryos_mir::ir::STRUCT_SHARE_FN => {
             // Every Cranelift struct value is a kryos_calloc box, and every
             // struct drop path consults the owner count, so one more owner is

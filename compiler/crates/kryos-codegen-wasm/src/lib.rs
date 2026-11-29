@@ -3579,6 +3579,7 @@ impl<'a> FnEmitter<'a> {
             || func == kryos_mir::ir::TUPLE_COW_ELEM_FN
             || func == kryos_mir::ir::TUPLE_COW_MAP_FN
             || func == kryos_mir::ir::TUPLE_COW_GLOBAL_FN
+            || func == kryos_mir::ir::STRUCT_COW_SLOT_FN
         {
             self.wfunc.instruction(&W::I64Const(0));
             return Ok(());

@@ -62,7 +62,7 @@ pub struct TraitMethodSig {
 /// struct value in local `s` one more owner. Not a runtime symbol -- every
 /// backend lowers it: Cranelift to `kryos_struct_retain(box)`, LLVM to a
 /// retain of each heap leaf of the inline aggregate, WASM to nothing.
-pub const STRUCT_SHARE_FN: &str = "kryos_struct_share";
+pub const STRUCT_SHARE_FN: &str = "kryos$struct_share";
 
 /// Pseudo-calls that make a tuple WRITE value-correct on the Cranelift JIT
 /// (finish item A20). There a tuple is one refcounted heap array shared by
@@ -80,11 +80,19 @@ pub const STRUCT_SHARE_FN: &str = "kryos_struct_share";
 ///   TUPLE_COW_ELEM_FN  `[array, index, kinds]`: the tuple held in an element
 ///   TUPLE_COW_MAP_FN   `[map, key, kinds]`: the tuple held as a map value
 ///   TUPLE_COW_GLOBAL_FN `["name", kinds]`: the tuple held by a mutable global
-pub const TUPLE_COW_FN: &str = "__kryos_tuple_cow";
-pub const TUPLE_COW_SLOT_FN: &str = "__kryos_tuple_cow_slot";
-pub const TUPLE_COW_ELEM_FN: &str = "__kryos_tuple_cow_elem";
-pub const TUPLE_COW_MAP_FN: &str = "__kryos_tuple_cow_map";
-pub const TUPLE_COW_GLOBAL_FN: &str = "__kryos_tuple_cow_global";
+///   STRUCT_COW_SLOT_FN `[object, "field", "Struct"]`: the struct box held in a
+///                      tuple field; a box another owner still shares is
+///                      replaced by a deep copy (the struct inside a copied
+///                      tuple is part of the tuple's value)
+///
+/// The pseudo-call names carry a `$`, which no source identifier can: a user
+/// function named like one of them is an ordinary call, never this marker.
+pub const TUPLE_COW_FN: &str = "kryos$tuple_cow";
+pub const TUPLE_COW_SLOT_FN: &str = "kryos$tuple_cow_slot";
+pub const TUPLE_COW_ELEM_FN: &str = "kryos$tuple_cow_elem";
+pub const TUPLE_COW_MAP_FN: &str = "kryos$tuple_cow_map";
+pub const TUPLE_COW_GLOBAL_FN: &str = "kryos$tuple_cow_global";
+pub const STRUCT_COW_SLOT_FN: &str = "kryos$struct_cow_slot";
 
 /// Element kinds `kryos_tuple_cow` retains when it copies a tuple (4 bits per
 /// element, element 0 lowest): 1 str, 2 array / tuple, 3 map, 4 shared arc,
