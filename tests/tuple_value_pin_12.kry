@@ -1,0 +1,72 @@
+// Pin (finish item A20): the other writes through a tuple projection. The in-place array builtins
+// (`push`, `pop`, `sort`, `reverse`, method spelling too) on an array held in a tuple changed every
+// copy of the tuple on both backends; compound assignment, nested map values and a side-effecting
+// index; a mutable struct / array binding taken out of a tuple in a match arm, a nested pattern or
+// `let mut (..)`.
+struct A { arr: [i64], x: i64 }
+struct C { x: i64, name: str }
+let mut calls = 0
+fn nx() -> i64 {
+    calls = calls + 1
+    return 0
+}
+fn main() {
+    let t = ([1, 2], 1)
+    let mut u = t
+    push(u.0, 3)
+    println("B1 t={len(t.0)} u={len(u.0)}")
+    let t2 = (A { arr: [1, 2], x: 1 }, 2)
+    let mut u2 = t2
+    push(u2.0.arr, 3)
+    println("B2 t2={len(t2.0.arr)} u2={len(u2.0.arr)}")
+    let t3 = ([3, 1, 2], 0)
+    let mut u3 = t3
+    sort(u3.0)
+    println("B3 t3={t3.0[0]} u3={u3.0[0]}")
+    let t4 = ([3, 1, 2], 0)
+    let mut u4 = t4
+    let p = pop(u4.0)
+    println("B4 t4={len(t4.0)} u4={len(u4.0)} p={p}")
+    let t5 = ([1], 0)
+    let mut u5 = t5
+    u5.0.push(9)
+    reverse(u5.0)
+    println("B5 t5={len(t5.0)} u5={u5.0[0]}")
+    let t6 = ([1, 2], 0)
+    let mut u6 = t6
+    u6.0[0] = 50
+    u6.0 = push(u6.0, 7)
+    println("B6 t6={t6.0[0]}/{len(t6.0)} u6={u6.0[0]}/{len(u6.0)}")
+    let mut q = (1, 2)
+    let q2 = q
+    q.0 += 10
+    q.1 *= 3
+    println("Q q={q.0},{q.1} q2={q2.0},{q2.1}")
+    let mut m = {"k": (1, (2, "n"))}
+    let held = m["k"]
+    m["k"].1.0 = 99
+    m["k"].1.1 += "!"
+    println("M held={held.1.0}/{held.1.1} m={m["k"].1.0}/{m["k"].1.1}")
+    let mut ar = [(1, (2, "a")), (3, (4, "b"))]
+    let h0 = ar[0]
+    ar[nx()].1.0 += 5
+    println("I h0={h0.1.0} ar={ar[0].1.0} calls={calls}")
+    let c = ([1, 2], C { x: 3, name: "c" })
+    match c {
+        (xs, mut cc) => {
+            cc.x = 40
+            println("A4 c={c.1.x} cc={cc.x} {len(xs)}")
+        }
+    }
+    let nest = ((C { x: 1, name: "n" }, 2), 3)
+    let ((mut s2, k2), z2) = nest
+    s2.x = 9
+    println("A3 nest={nest.0.0.x} s2={s2.x} {k2} {z2}")
+    let mut (pa, pc) = c
+    push(pa, 99)
+    pc.x = 41
+    println("A5 c={len(c.0)}/{c.1.x} pa={len(pa)} pc={pc.x}")
+    let mut a1 = c.0
+    push(a1, 3)
+    println("A1 c={len(c.0)} a1={len(a1)}")
+}
