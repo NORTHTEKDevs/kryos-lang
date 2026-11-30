@@ -90,6 +90,43 @@ for f in $(find $RT $NAT -name '*.rs'); do
 done
 for f in "${!UOD[@]}"; do got=$(code "$f" | grep -c 'unwrap_or_default()'); [ "$got" = "${UOD[$f]}" ] || chk "unwrap_or_default() count in $f is $got, allowlist says ${UOD[$f]}"; done
 grep -q 'utf8_or_panic' $NAT/http2.rs && grep -q 'utf8_or_panic' $NAT/postgres.rs && echo "  ok   http2 / postgres readers decode through utf8_or_panic" || chk "http2.rs / postgres.rs no longer decode through string::utf8_or_panic"
+# 8. a decode error swallowed and then defaulted on external data (round 8). A text read that can fail and
+#    is then answered with None / null / "" / Value::Null is the same collapse as .ok()/unwrap_or, just
+#    spelled with `if let Ok`, `match ... Err(_) =>` or a driver's try_get. The decode must reach
+#    string::utf8_or_panic (or panic_invalid_utf8) and a read error on a text column must panic.
+#    (a) postgres `try_get::<_, String>` / `try_get::<_, Option<String>>` decode with from_utf8 inside the driver and
+#        fail on bad bytes (the result used to fall through to JSON null); read raw bytes instead.
+hits=""
+for f in $(find $RT $NAT -name '*.rs'); do
+    h="$(code "$f" | grep -nE 'try_get::<[^>]*String')"
+    [ -n "$h" ] && hits="$hits$f: $h"$'\n'
+done
+[ -z "$hits" ] && echo "  ok   no try_get::<String> (driver-side UTF-8 decode that falls through to null)" || chk "try_get::<String> swallows invalid UTF-8" "$hits"
+#    (b) a driver row read answered with a default: row.get(..).unwrap_or(..) / .unwrap_or_default()
+hits=""
+for f in $(find $NAT -name '*.rs'); do
+    h="$(code "$f" | perl -0777 -ne 'while (/\brow\.get(?:_ref)?(?:::<[^>]*>)?\([^()]*\)\s*\.(unwrap_or_default|unwrap_or|ok\(\))/g) { print "$&\n"; }')"
+    [ -n "$h" ] && hits="$hits$f: $h"$'\n'
+done
+[ -z "$hits" ] && echo "  ok   no row.get(..).unwrap_or / .ok() (driver read error turned into a default)" || chk "driver row read collapsed to a default" "$hits"
+#    (c) `if let Ok(..) = from_utf8(..)`: the Err case is silently skipped. Only the uncaught-exception labels of a
+#        failing program (exception.rs, 5 sites: they fall back to a fixed message) may do it.
+declare -A IFLET=( [$RT/exception.rs]=5 )
+for f in $(find $RT $NAT -name '*.rs'); do
+    got=$(code "$f" | grep -cE 'if let Ok\([^)]*\) *= *(std::str::)?from_utf8\('); want=${IFLET[$f]:-0}
+    [ "$got" = "$want" ] || chk "if let Ok(..) = from_utf8(..) count in $f is $got, allowlist says $want"
+done
+for f in "${!IFLET[@]}"; do got=$(code "$f" | grep -cE 'if let Ok\([^)]*\) *= *(std::str::)?from_utf8\('); [ "$got" = "${IFLET[$f]}" ] || chk "if let Ok(..) = from_utf8(..) count in $f is $got, allowlist says ${IFLET[$f]}"; done
+echo "  ok   if let Ok(..) = from_utf8(..) only in the exception.rs diagnostics (checked above)"
+#    (d) `match from_utf8(..) { .. Err(..) => <arm> }` where the Err arm does not panic / propagate (an Err arm that
+#        yields "", None, 0, a default or a lossy value). The decoders themselves (string.rs) are the one place that
+#        answers per unit.
+hits=""
+for f in $(find $RT $NAT -name '*.rs' ! -path "$RT/string.rs"); do
+    h="$(code "$f" | perl -0777 -ne 'while (/match\s+(?:std::str::)?from_utf8\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)\s*\{.{0,300}?Err\([^)]*\)\s*=>\s*(.{0,80})/gs) { my $a=$1; print "match from_utf8 Err arm: $a\n" unless $a =~ /^\s*\{?\s*(?:crate::|kryos_rt::string::|unreachable|panic|return\s+Err|std::process)/; }')"
+    [ -n "$h" ] && hits="$hits$f: $h"$'\n'
+done
+[ -z "$hits" ] && echo "  ok   every match from_utf8(..) Err arm panics" || chk "match from_utf8 Err arm does not panic" "$hits"
 
 [ "$fail" -eq 0 ] && echo "utf8-single-decoder gate: ok"
 exit "$fail"

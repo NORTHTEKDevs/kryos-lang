@@ -94,6 +94,29 @@ unsafe fn ptr_to_str<'a>(ptr: *const u8, len: usize) -> Option<&'a str> {
     Some(kryos_rt::string::utf8_or_panic(bytes))
 }
 
+/// Column `i` of `row` as an owned Value. A TEXT value is decoded through `string::utf8_or_panic`
+/// (invalid UTF-8 is a loud panic); no read error is turned into NULL.
+fn read_value(row: &rusqlite::Row<'_>, i: usize) -> Value {
+    use rusqlite::types::ValueRef;
+    match row.get_ref(i) {
+        Ok(ValueRef::Null) => Value::Null,
+        Ok(ValueRef::Integer(n)) => Value::Integer(n),
+        Ok(ValueRef::Real(f)) => Value::Real(f),
+        Ok(ValueRef::Text(b)) => Value::Text(kryos_rt::string::utf8_or_panic(b).to_string()),
+        Ok(ValueRef::Blob(b)) => Value::Blob(b.to_vec()),
+        Err(_) => {
+            let msg = b"db: a result column could not be read";
+            kryos_rt::panic::kryos_panic(msg.as_ptr(), msg.len())
+        }
+    }
+}
+
+/// Loud failure for col_text on a BLOB column (it used to answer "").
+fn panic_blob_as_text(col: i32) -> ! {
+    let msg = format!("col_text: column {col} is a BLOB, not text; a BLOB has no text form");
+    kryos_rt::panic::kryos_panic(msg.as_ptr(), msg.len())
+}
+
 // ---------------------------------------------------------------------------
 // FFI surface
 // ---------------------------------------------------------------------------
@@ -186,7 +209,7 @@ pub unsafe extern "C" fn kryos_db_prepare(conn: i64, sql_ptr: *const u8, sql_len
                 Ok(Some(row)) => {
                     let mut cols = Vec::with_capacity(col_count);
                     for i in 0..col_count {
-                        let val: Value = row.get(i).unwrap_or(Value::Null);
+                        let val = read_value(row, i);
                         cols.push(val);
                     }
                     rows.push(cols);
@@ -297,7 +320,7 @@ pub unsafe extern "C" fn kryos_db_col_text_len(cursor: i64, col: i32) -> i64 {
         Some(Value::Integer(n)) => n.to_string().len() as i64,
         Some(Value::Real(f)) => f.to_string().len() as i64,
         Some(Value::Null) | None => 0,
-        Some(Value::Blob(b)) => b.len() as i64,
+        Some(Value::Blob(_)) => panic_blob_as_text(col),
     }
 }
 
@@ -328,7 +351,7 @@ pub unsafe extern "C" fn kryos_db_col_text_copy(
         Some(Value::Integer(n)) => n.to_string(),
         Some(Value::Real(f)) => f.to_string(),
         Some(Value::Null) | None => return 0,
-        Some(Value::Blob(_)) => return -1,
+        Some(Value::Blob(_)) => panic_blob_as_text(col),
     };
     let bytes = text.as_bytes();
     let n = bytes.len().min(buf_len);
@@ -497,7 +520,7 @@ pub unsafe extern "C" fn kryos_db_stmt_query(stmt: i64) -> i64 {
                 Ok(Some(row)) => {
                     let mut cols = Vec::with_capacity(col_count);
                     for i in 0..col_count {
-                        let val: Value = row.get(i).unwrap_or(Value::Null);
+                        let val = read_value(row, i);
                         cols.push(val);
                     }
                     rows.push(cols);

@@ -1,0 +1,23 @@
+use std::db::{open_memory, execute, query, step, col_text, finalize, close}
+
+@capabilities(db, process)
+fn main() {
+    let mode = env_get("PIN_MODE")
+    let conn = open_memory()
+    execute(conn, "CREATE TABLE t(v)")
+    if mode == "blob" {
+        execute(conn, "INSERT INTO t VALUES (x'00ff')")
+    } else if mode == "badtext" {
+        execute(conn, "INSERT INTO t VALUES (CAST(x'636166c3' AS TEXT))")
+    } else {
+        execute(conn, "INSERT INTO t VALUES ('café')")
+    }
+    let cur = query(conn, "SELECT v FROM t")
+    while step(cur) {
+        let v = col_text(cur, 0)
+        println("len {len(v)} [{v}]")
+    }
+    finalize(cur)
+    close(conn)
+    println("done")
+}

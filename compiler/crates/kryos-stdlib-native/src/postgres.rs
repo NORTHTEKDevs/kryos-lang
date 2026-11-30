@@ -75,11 +75,35 @@ fn pg_row_to_json(row: &postgres::Row) -> String {
     out
 }
 
+/// The undecoded bytes of a string-like column (same `accepts` set as `String`).
+struct RawText(Vec<u8>);
+
+impl<'a> postgres::types::FromSql<'a> for RawText {
+    fn from_sql(
+        _ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(RawText(raw.to_vec()))
+    }
+    fn accepts(ty: &Type) -> bool {
+        <String as postgres::types::FromSql>::accepts(ty)
+    }
+}
+
 /// Attempt to read column `i` as a String by trying the most common PG types.
 fn try_get_as_string(row: &postgres::Row, i: usize, ty: &Type) -> Option<String> {
-    // Try TEXT / VARCHAR / BPCHAR / NAME first (direct string).
-    if let Ok(v) = row.try_get::<_, Option<String>>(i) {
-        return v;
+    // TEXT / VARCHAR / BPCHAR / NAME (every type `String` accepts): read the raw bytes and decode through
+    // `string::utf8_or_panic`. `try_get::<String>` calls str::from_utf8 itself, so invalid bytes used to fail
+    // that try and fall through to JSON null. A read error on a string column is loud too, never None.
+    if <String as postgres::types::FromSql>::accepts(ty) {
+        return match row.try_get::<_, Option<RawText>>(i) {
+            Ok(Some(raw)) => Some(kryos_rt::string::utf8_or_panic(&raw.0).to_string()),
+            Ok(None) => None,
+            Err(_) => {
+                let msg = b"postgres: a text column could not be read";
+                kryos_rt::panic::kryos_panic(msg.as_ptr(), msg.len())
+            }
+        };
     }
 
     // Integers
