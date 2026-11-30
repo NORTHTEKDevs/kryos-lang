@@ -13,42 +13,64 @@ fn byte_len(codepoint: i64) -> i64 {
     return 4
 }
 
+/// Length (1..4) of the WELL-FORMED UTF-8 sequence starting at byte offset `i`
+/// of `s`, or 0 if the bytes there are not one. The single definition of
+/// "well formed" for this module (RFC 3629, the rule the runtime's own
+/// from_utf8 applies): a lead byte 0xC2..0xF4, the right number of
+/// continuation bytes (0x80..0xBF), and a second byte inside the lead's own
+/// range, which rules out overlong forms (E0 80..9F, F0 80..8F), UTF-16
+/// surrogates (ED A0..BF) and codepoints above U+10FFFF (F4 90.., F5..F7).
+/// A truncated tail is malformed. Precondition: 0 <= i < len(s).
+/// `codepoint_count`/`is_valid` and `step_at` both go through this, so what
+/// is_valid accepts and what the walkers treat as one character agree.
+fn _seq_len(s: str, i: i64) -> i64 {
+    let n = len(s)
+    let b = char_code(substr(s, i, i + 1))
+    if b < 128 {
+        return 1
+    }
+    if b < 194 or b > 244 {
+        return 0
+    }
+    let mut need = 2
+    if b >= 240 {
+        need = 4
+    } elif b >= 224 {
+        need = 3
+    }
+    if i + need > n {
+        return 0
+    }
+    let mut lo = 128
+    let mut hi = 191
+    if b == 224 { lo = 160 }
+    if b == 237 { hi = 159 }
+    if b == 240 { lo = 144 }
+    if b == 244 { hi = 143 }
+    let b2 = char_code(substr(s, i + 1, i + 2))
+    if b2 < lo or b2 > hi {
+        return 0
+    }
+    let mut j = i + 2
+    while j < i + need {
+        let cb = char_code(substr(s, j, j + 1))
+        if cb < 128 or cb >= 192 {
+            return 0
+        }
+        j = j + 1
+    }
+    return need
+}
+
 /// Count Unicode codepoints in a UTF-8 string. -1 if invalid.
 fn codepoint_count(s: str) -> i64 {
     let n = len(s)
     let mut count: i64 = 0
     let mut i: i64 = 0
     while i < n {
-        let b = char_code(substr(s, i, i + 1))
-        let mut step: i64 = 0
-        if b < 128 {
-            step = 1
-        } elif b < 192 {
+        let step = _seq_len(s, i)
+        if step == 0 {
             return -1
-        } elif b < 224 {
-            step = 2
-        } elif b < 240 {
-            step = 3
-        } elif b < 248 {
-            step = 4
-        } else {
-            return -1
-        }
-        // Validate that the continuation bytes actually exist and are in the
-        // 0x80..0xBF range. Without this, a truncated multi-byte sequence (a lead
-        // byte at end-of-string, or a lead byte followed by a non-continuation
-        // byte) was silently counted as a valid codepoint, so is_valid() returned
-        // true for invalid UTF-8 like a bare 0xC2.
-        if i + step > n {
-            return -1
-        }
-        let mut j = i + 1
-        while j < i + step {
-            let cb = char_code(substr(s, j, j + 1))
-            if cb < 128 or cb >= 192 {
-                return -1
-            }
-            j = j + 1
         }
         count = count + 1
         i = i + step
@@ -61,42 +83,42 @@ fn is_valid(s: str) -> bool {
     return codepoint_count(s) >= 0
 }
 
-/// Byte width of the UTF-8 sequence starting at byte offset `bytepos` in `s`,
-/// CLAMPED so `bytepos + step` never exceeds `len(s)`.
-///
-/// This is the safety fix for a real crash class: `std::string`'s codepoint
-/// walkers (`chars`, `char_at`, `reverse`, `split(s, "")`) used to detect a
-/// lead byte (>= 0xC0) and unconditionally step 2-4 bytes, INCLUDING at the
-/// very last byte of the string. A `substr()` call that splits a multibyte
-/// codepoint down the middle (the documented sharp edge of the byte-indexed
-/// substr / character-indexed byte_at split) leaves exactly that shape: a
-/// truncated lead byte with no continuation bytes after it. The unclamped
-/// step then computed a slice end past `len(s)` and `kryos_string_slice`
-/// panicked ("string slice out of bounds") -- a crash reachable from ordinary
-/// byte-index arithmetic on a ordinary valid multibyte string, not a
-/// theoretical adversarial input. Clamping here means a truncated tail is
-/// returned as its own (still invalid-UTF-8) fragment instead of triggering
-/// an out-of-bounds panic in the caller -- consistent with `char_code`'s own
-/// existing fallback (raw byte value for an unreadable sequence), not a new
-/// silent-wrong-answer path: the byte is preserved, not dropped or guessed.
+/// Byte width of the UNIT starting at byte offset `bytepos` in `s`: a
+/// well-formed sequence (see `_seq_len`), or ONE byte for a byte that is part of
+/// no well-formed sequence (a truncated tail, a stray continuation byte, an
+/// overlong or surrogate form). This is exactly the unit model the runtime's
+/// `byte_at` / `char_code` use (valid runs decode to codepoints, each invalid
+/// byte is one raw unit), so `chars`, `char_at`, `reverse` and `split(s, "")`
+/// partition invalid text the way `byte_at` indexes it: no byte is dropped,
+/// duplicated or merged into its neighbour, and nothing reads past `len(s)`
+/// (the original crash: a lead byte at the very end stepped 2-4 bytes).
+/// These walkers only PARTITION; they never decide anything from a malformed
+/// unit. A routine that does decide from the characters (std::bytes,
+/// std::fuzzy) must use `step_at_text`, which refuses malformed text.
 ///
 /// Precondition: `0 <= bytepos < len(s)` (same contract as `substr`/`byte_at`
 /// indexing elsewhere) -- call it only from inside a `while bytepos < len(s)`
 /// walk, not at or past the string's own end.
 fn step_at(s: str, bytepos: i64) -> i64 {
-    let slen = len(s)
-    let b = char_code(substr(s, bytepos, bytepos + 1))
-    let mut step = 1
-    if b >= 240 {
-        step = 4
-    } elif b >= 224 {
-        step = 3
-    } elif b >= 192 {
-        step = 2
+    let step = _seq_len(s, bytepos)
+    if step == 0 {
+        return 1
     }
-    let remaining = slen - bytepos
-    if step > remaining {
-        step = remaining
+    return step
+}
+
+/// `step_at` for a routine that decides or scores from the characters it walks
+/// (std::bytes compare / find, std::fuzzy distances): a malformed sequence
+/// PANICS with the standard UTF-8 message. Two raw stray bytes and the real
+/// characters with the same numeric value (a lone 0xC3 and U+00C3) share a
+/// unit code in the byte_at model, so any answer scored over such text could
+/// call two different strings equal or order them against `<`; refusing it keeps
+/// one rule (a byte buffer or a text is valid UTF-8, anything else is a bug
+/// upstream) instead of a second stray-byte code that disagrees with `byte_at`.
+fn step_at_text(s: str, bytepos: i64) -> i64 {
+    let step = _seq_len(s, bytepos)
+    if step == 0 {
+        panic("string operation requires valid UTF-8, but the string contains invalid byte sequences (a substr()/byte_at() call likely split a multibyte character mid-codepoint) -- use std::utf8::is_valid(s) to check first")
     }
     return step
 }

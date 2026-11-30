@@ -1,0 +1,8 @@
+use std::fuzzy::{jaro}
+
+fn main() {
+    let bad = substr("é", 0, 1)
+    println("BEFORE")
+    let r = jaro(bad, "a")
+    println("AFTER {r}")
+}

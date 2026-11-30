@@ -1,0 +1,8 @@
+use std::bytes::{compare}
+
+fn main() {
+    let bad = substr("é", 0, 1)
+    println("BEFORE")
+    let r = compare(bad, bad)
+    println("AFTER {r}")
+}

@@ -52,7 +52,7 @@ mod imp {
             return None;
         }
         let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-        std::str::from_utf8(slice).ok().map(str::to_owned)
+        Some(kryos_rt::string::utf8_or_panic(slice).to_owned())
     }
 
     #[no_mangle]

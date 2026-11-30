@@ -20,14 +20,14 @@ pub fn format_panic_with_location(msg: &str, file: &str, line: u32, col: u32) ->
 /// Called by compiled Kryos code when an unrecoverable error occurs.
 #[no_mangle]
 pub extern "C" fn kryos_panic(msg_ptr: *const u8, msg_len: usize) -> ! {
-    let msg = if msg_ptr.is_null() || msg_len == 0 {
-        "<no message>"
+    // Diagnostic text of a program that is already failing: lossy decode is
+    // faithful enough here (see `string::utf8_or_panic` for the rule).
+    let msg_text = if msg_ptr.is_null() || msg_len == 0 {
+        std::borrow::Cow::Borrowed("<no message>")
     } else {
-        unsafe {
-            let slice = std::slice::from_raw_parts(msg_ptr, msg_len);
-            std::str::from_utf8(slice).unwrap_or("<invalid utf-8>")
-        }
+        unsafe { String::from_utf8_lossy(std::slice::from_raw_parts(msg_ptr, msg_len)) }
     };
+    let msg: &str = &msg_text;
 
     let formatted = format_panic_message(msg);
     if crate::is_test_mode() {
@@ -62,23 +62,21 @@ pub extern "C" fn kryos_panic_with_location(
     line: u32,
     col: u32,
 ) -> ! {
-    let msg = if msg_ptr.is_null() || msg_len == 0 {
-        "<no message>"
+    // Diagnostic text of a program that is already failing: lossy decode is
+    // faithful enough here (see `string::utf8_or_panic` for the rule).
+    let msg_text = if msg_ptr.is_null() || msg_len == 0 {
+        std::borrow::Cow::Borrowed("<no message>")
     } else {
-        unsafe {
-            let slice = std::slice::from_raw_parts(msg_ptr, msg_len);
-            std::str::from_utf8(slice).unwrap_or("<invalid utf-8>")
-        }
+        unsafe { String::from_utf8_lossy(std::slice::from_raw_parts(msg_ptr, msg_len)) }
     };
+    let msg: &str = &msg_text;
 
-    let file = if file_ptr.is_null() || file_len == 0 {
-        "<unknown>"
+    let file_text = if file_ptr.is_null() || file_len == 0 {
+        std::borrow::Cow::Borrowed("<unknown>")
     } else {
-        unsafe {
-            let slice = std::slice::from_raw_parts(file_ptr, file_len);
-            std::str::from_utf8(slice).unwrap_or("<invalid utf-8>")
-        }
+        unsafe { String::from_utf8_lossy(std::slice::from_raw_parts(file_ptr, file_len)) }
     };
+    let file: &str = &file_text;
 
     let formatted = format_panic_with_location(msg, file, line, col);
     if crate::is_test_mode() {

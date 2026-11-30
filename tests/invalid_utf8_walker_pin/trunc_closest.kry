@@ -1,0 +1,8 @@
+use std::fuzzy::{closest}
+
+fn main() {
+    let bad = "a" + substr("€", 0, 2) + "b"
+    println("BEFORE")
+    let r = closest(bad, ["a"], 5)
+    println("AFTER {r}")
+}

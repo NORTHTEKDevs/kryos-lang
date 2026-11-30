@@ -1,0 +1,8 @@
+use std::bytes::{find_byte}
+
+fn main() {
+    let bad = substr("é", 0, 1)
+    println("BEFORE")
+    let r = find_byte(bad, 1000)
+    println("AFTER {r}")
+}

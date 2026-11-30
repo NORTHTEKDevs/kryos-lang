@@ -1,0 +1,8 @@
+use std::fuzzy::{levenshtein}
+
+fn main() {
+    let bad = substr("􏿿", 0, 1) + substr("𐀀", 1, 2) + substr("€", 1, 2) + substr("€", 1, 2)
+    println("BEFORE")
+    let r = levenshtein(bad, "a")
+    println("AFTER {r}")
+}
