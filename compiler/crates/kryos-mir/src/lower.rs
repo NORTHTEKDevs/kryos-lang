@@ -4944,6 +4944,177 @@ fn drop_unescaped_str_temps(
     // escapes into a named local disqualifies itself in the walk below).
     escaping: Option<u32>,
 ) {
+    drop_unescaped_str_temps_window(
+        ctx,
+        inst_mark,
+        block_mark,
+        locals_mark,
+        partial_moved_before,
+        escaping,
+        None,
+    );
+    // A window that branched is skipped above (its temps need not dominate
+    // its end). The blocks that hold an if / match struct operand's owned copy
+    // (`owned_slot_temps`) are cleaned here, one straight-line block at a time.
+    if ctx.next_block != block_mark && !ctx.owned_slot_temps.is_empty() {
+        drop_branch_block_temps(ctx, block_mark, locals_mark, partial_moved_before, escaping);
+    }
+}
+
+/// Does `inst` mention local `id`? Unmodelled instruction kinds say yes.
+fn instruction_mentions_local(inst: &Instruction, id: LocalId) -> bool {
+    let m = |op: &Operand| matches!(op, Operand::Local(l) if *l == id);
+    match inst {
+        Instruction::Assign { dest, value } => *dest == id || rvalue_mentions_local(value, id),
+        Instruction::Drop { local }
+        | Instruction::ArcRetain { ptr: local }
+        | Instruction::ArcRelease { ptr: local } => *local == id,
+        Instruction::DropIfNe { old, new, .. } => *old == id || m(new),
+        Instruction::StoreField { object, value, .. } => m(object) || m(value),
+        Instruction::Nop | Instruction::DebugLine(_) => false,
+        _ => true,
+    }
+}
+
+fn terminator_mentions_local(t: &Terminator, id: LocalId) -> bool {
+    let m = |op: &Operand| matches!(op, Operand::Local(l) if *l == id);
+    match t {
+        Terminator::Return(Some(op)) => m(op),
+        Terminator::Branch { cond, .. } => m(cond),
+        Terminator::Switch { value, .. } => m(value),
+        Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => false,
+    }
+}
+
+/// Statement-end cleanup for the blocks of a BRANCHING window that hold the
+/// owned copy of an if / match struct operand (A17: `len(match c {..}.name)`).
+///
+/// The straight-line pass bails on a window that created blocks because a
+/// temp defined in one arm need not dominate the window end. A temp whose
+/// every mention sits in ONE block needs no dominance at all: it is defined,
+/// used and released inside that block, which runs as a unit. So each block
+/// that holds a registered copy is run through the same escape analysis, with
+/// its candidates limited to the temps confined to it. This covers the join
+/// block of every position the read can sit in (a short-circuit operand, a
+/// condition, a match subject, one of several reads in a statement, an arm of
+/// another if / match) with no per-consumer code.
+fn drop_branch_block_temps(
+    ctx: &mut LoweringContext,
+    block_mark: u32,
+    locals_mark: usize,
+    partial_moved_before: &std::collections::HashSet<u32>,
+    escaping: Option<u32>,
+) {
+    if std::env::var_os("KRYOS_NO_TEMP_DROPS").is_some() {
+        return;
+    }
+    let has_registered = |insts: &[Instruction], reg: &HashSet<u32>| {
+        insts.iter().any(|i| {
+            matches!(i, Instruction::Assign { dest, value: RValue::Use(_) } if reg.contains(&dest.0))
+        })
+    };
+    // The window's finished blocks are the tail of `ctx.blocks`, back to and
+    // including the block the window started in (the first one below the mark).
+    let mut first = ctx.blocks.len();
+    while first > 0 {
+        first -= 1;
+        if ctx.blocks[first].id.0 < block_mark {
+            break;
+        }
+    }
+    let range: Vec<usize> = (first..ctx.blocks.len()).collect();
+    let mut targets: Vec<Option<usize>> = Vec::new();
+    for &i in &range {
+        if ctx.blocks[i].id.0 >= block_mark && has_registered(&ctx.blocks[i].instructions, &ctx.owned_slot_temps) {
+            targets.push(Some(i));
+        }
+    }
+    if ctx.current_block.0 >= block_mark && has_registered(&ctx.current_instructions, &ctx.owned_slot_temps) {
+        targets.push(None);
+    }
+    if targets.is_empty() {
+        return;
+    }
+    let cand_ids: Vec<LocalId> = ctx.locals[locals_mark..]
+        .iter()
+        .filter(|l| l.name.is_none() && !l.mutable)
+        .map(|l| l.id)
+        .collect();
+    for target in targets {
+        // Locals mentioned by this block and by no other block of the window.
+        let mut confined: HashSet<u32> = HashSet::new();
+        for &id in &cand_ids {
+            let mut here = false;
+            let mut elsewhere = false;
+            for &i in &range {
+                let b = &ctx.blocks[i];
+                let is_target = target == Some(i);
+                let in_insts = b.instructions.iter().any(|x| instruction_mentions_local(x, id));
+                let in_term = terminator_mentions_local(&b.terminator, id);
+                if is_target {
+                    here |= in_insts;
+                    // A use by the terminator comes after the last instruction.
+                    elsewhere |= in_term;
+                } else {
+                    elsewhere |= in_insts || in_term;
+                }
+            }
+            let in_current = ctx.current_instructions.iter().any(|x| instruction_mentions_local(x, id));
+            if target.is_none() {
+                here |= in_current;
+            } else {
+                elsewhere |= in_current;
+            }
+            if here && !elsewhere {
+                confined.insert(id.0);
+            }
+        }
+        if confined.is_empty() {
+            continue;
+        }
+        match target {
+            None => {
+                let nb = ctx.next_block;
+                drop_unescaped_str_temps_window(
+                    ctx,
+                    0,
+                    nb,
+                    locals_mark,
+                    partial_moved_before,
+                    escaping,
+                    Some(&confined),
+                );
+            }
+            Some(i) => {
+                let block_insts = std::mem::take(&mut ctx.blocks[i].instructions);
+                let saved = std::mem::replace(&mut ctx.current_instructions, block_insts);
+                let nb = ctx.next_block;
+                drop_unescaped_str_temps_window(
+                    ctx,
+                    0,
+                    nb,
+                    locals_mark,
+                    partial_moved_before,
+                    escaping,
+                    Some(&confined),
+                );
+                ctx.blocks[i].instructions = std::mem::replace(&mut ctx.current_instructions, saved);
+            }
+        }
+    }
+}
+
+fn drop_unescaped_str_temps_window(
+    ctx: &mut LoweringContext,
+    inst_mark: usize,
+    block_mark: u32,
+    locals_mark: usize,
+    partial_moved_before: &std::collections::HashSet<u32>,
+    escaping: Option<u32>,
+    // When set, only these locals are drop candidates (the temps confined to
+    // the one block being cleaned; see `drop_branch_block_temps`).
+    confined: Option<&HashSet<u32>>,
+) {
     // Diagnostic kill-switch (KRYOS_NO_TEMP_DROPS=1) for bisecting runtime
     // faults to this pass without a rebuild.
     if std::env::var_os("KRYOS_NO_TEMP_DROPS").is_some() {
@@ -4984,6 +5155,7 @@ fn drop_unescaped_str_temps(
                     || nullary_enum_temp(l))
                 && !l.mutable
                 && escaping != Some(l.id.0)
+                && confined.is_none_or(|c| c.contains(&l.id.0))
         })
         .map(|l| l.id)
         .collect();
@@ -5226,7 +5398,11 @@ fn drop_unescaped_str_temps(
                     // for exactly this reason), so `id` is now the sole
                     // holder of that retained reference, not a bare alias.
                     RValue::Use(Operand::Local(src)) => {
-                        is_retained_container_get(&ctx.current_instructions[inst_mark..], *src)
+                        // The operand copy of an if / match struct slot whose
+                        // every branch handed the slot a fresh struct: this
+                        // temp is its sole owner, like a call result.
+                        ctx.owned_slot_temps.contains(&id.0)
+                            || is_retained_container_get(&ctx.current_instructions[inst_mark..], *src)
                     }
                     _ => false,
                 };
@@ -5586,7 +5762,20 @@ fn drop_unescaped_str_temps(
                         .get(sn.as_str())
                         .and_then(|fs| fs.iter().find(|(n, _)| n == field).map(|(_, t)| t.clone()));
                     match fty {
-                        Some(MirType::Struct(_)) | Some(MirType::Enum(_)) | None => continue 'cand,
+                        // ...unless the consumer took its own owner of the
+                        // alias in this window (`let q = t.k`, `h.k = t.k`
+                        // share it): the temp then only lends the value.
+                        Some(MirType::Struct(_)) | Some(MirType::Enum(_)) => {
+                            let shared = ctx.current_instructions[inst_mark..].iter().any(|i| {
+                                matches!(i, Instruction::Assign { value: RValue::Call { func: f2, args: a2 }, .. }
+                                    if f2 == STRUCT_SHARE_FN && a2.len() == 1 && mentions(&a2[0], *dest))
+                            });
+                            if !shared {
+                                continue 'cand;
+                            }
+                            true
+                        }
+                        None => continue 'cand,
                         Some(_) => true,
                     }
                 }
@@ -6139,9 +6328,20 @@ fn struct_value_owned(ctx: &LoweringContext, e: &ast::Expr) -> bool {
         match b.stmts.last() {
             Some(ast::Stmt::Expr { expr: ast::Expr::Identifier { name, .. }, .. }) => {
                 // A name the block binds itself shadows the one it resolves to.
-                !b.stmts.iter().any(|s| matches!(s, ast::Stmt::Let { name: n, pattern, .. }
-                    if n == name || pattern.as_ref().is_some_and(|p| pattern_binds(p, name))))
-                    && (tail_ident_owned(ctx, name) || is_owned_global_struct_ident(ctx, name))
+                let binds_name = b.stmts.iter().any(|s| matches!(s, ast::Stmt::Let { name: n, pattern, .. }
+                    if n == name || pattern.as_ref().is_some_and(|p| pattern_binds(p, name))));
+                if binds_name {
+                    // `{ let t = mkp(i)  t }`: the block's own local, moved into
+                    // the slot as the tail. It owns exactly what its initializer
+                    // produced, so it is owned when the initializer is.
+                    return b.stmts.iter().rev().find_map(|s| match s {
+                        ast::Stmt::Let { name: n, pattern: None, value: Some(v), .. } if n == name => {
+                            Some(struct_value_owned(ctx, v))
+                        }
+                        _ => None,
+                    }) == Some(true);
+                }
+                tail_ident_owned(ctx, name) || is_owned_global_struct_ident(ctx, name)
             }
             Some(ast::Stmt::Expr { expr, .. }) => struct_value_owned(ctx, expr),
             Some(ast::Stmt::Return { .. }) | Some(ast::Stmt::Throw { .. }) => true,
@@ -17827,6 +18027,23 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
 
             let obj_ty = infer_expr_type(ctx, object);
             let obj = lower_expr_to_operand(ctx, object);
+
+            // A field read off an if / match whose every branch hands the
+            // hidden result slot a fresh struct (A17): the operand copy of that
+            // slot is an OWNED temporary exactly like the result of a call
+            // (`mkp(i).name`), which the statement-end temp drop already
+            // releases. Registering it is the whole rule; every consumer of the
+            // read (a call argument, a condition, a `let`, a field store, a
+            // short-circuit operand, ...) then follows the call-result path
+            // instead of each needing its own release of the slot.
+            if matches!(object.as_ref(), ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
+                && is_owned_struct_ty(ctx, &obj_ty)
+                && struct_value_owned(ctx, object)
+            {
+                if let Operand::Local(l) = &obj {
+                    ctx.owned_slot_temps.insert(l.0);
+                }
+            }
 
             // Partial-move tracking: if a non-copy field is moved out of a
             // non-@copy struct local, mark the source local so scope cleanup

@@ -12754,3 +12754,44 @@ Refuted again: the verifier of `ae98014c` ("reject every str/bool/f64 store into
 ## 2026-11-29 -- m1 builtin method syntax re-landed (round 3b)
 
 Reverted d2056a25 to restore 12da8c38 + 5f68e993 (m1_method_len), then closed the verifier's residual: blanket impls. `user_impl_for_builtin_receiver` matched impl targets only through `builtin_type_of_impl_target`, so an impl whose target is a type parameter (`impl<T> Meas for T`, `impl<T: Tag> Meas for T`) resolved to None and was ignored; `s.len()` printed 3 and `n.abs()` printed 5 where the program wrote its own 99. Rule now: any impl target that names no struct, enum, alias or builtin (a type parameter, bounded or not) and defines the method name makes the sugar step aside, the call stays E0107 with the "declared in this program" note. It fails closed: an unsatisfied bound (`impl<T: Tag>` with an f64 receiver) is refused too, because the checker does not decide bounds here. Pins in tests/builtin_method_gate.sh: neg_blanket_unbounded, neg_blanket_bounded, neg_blanket_unsat, and blanket_other_name (a blanket impl of a different name leaves `s.len()` = 3, JIT and AOT).
+## a17: round 3 -- one rule: the operand copy of an owned if / match struct slot is an owned temp (2026-11-29, lane r3-mem)
+
+Item A17 (`len(match i % 2 { 0 => mkp(i), _ => mkp(i + 1) }.name)`), reopened twice (round 1, round 2) because every earlier fix patched one consumer.
+This one follows the rule the round-2 verifier asked for. A previous attempt was killed by a power outage; its uncommitted diff was reviewed,
+verified by executing it, and kept (the one addition on top is the block-arm rule below).
+
+ROOT CAUSE. The FieldAccess arm of lower_expr_to_rvalue lowers an if / match object into a hidden result slot and copies the slot into a fresh
+operand temp (`_6 = _4`). Whoever owns the struct the arms built, nobody released it: the statement-end temp pass drop_unescaped_str_temps
+bails on a window that created blocks, and a consumer that sits behind a branch (a short-circuit operand, an if / elif / while condition, a
+match subject, a return, a second read in the statement) put the temp's definition in a block that is neither the window's first nor its last.
+
+FIX (compiler/crates/kryos-mir/src/lower.rs), one general rule, no consumer named anywhere:
+1. A field read whose object is an if / match with `struct_value_owned` branches registers the operand copy in `owned_slot_temps`. The temp is then
+   the sole owner, the same as a call result (`mkp(i).name`), and the existing call-result consumers apply (retained-container adoption, struct
+   field aliases of enum / struct / tuple kind that the consumer shares via STRUCT_SHARE_FN stay safe).
+2. drop_unescaped_str_temps_window gets an optional `confined` candidate set; drop_branch_block_temps runs it per block of a branching window,
+   over the temps whose every mention sits in that one block (defined, used, released as a unit, so no dominance question arises).
+3. `struct_value_owned`'s block arm: `{ let t = mkp(i)  t }` (a tail name the block binds itself) is owned when its initializer is owned. Before,
+   a block-local tail was never "owned", so a read off such a match left the slot to leak.
+
+EVIDENCE (all executed on this tree)
+- `finish/run.sh -j 2 --only '^(A17|A17\.ctl)$'`: PASS A17, PASS A17.ctl (master: FAIL A17).
+- Pin tests/mem/field_of_temp_leak.kry + tests/mem_field_of_temp_gate.sh, 31 modes x JIT + AOT at 300k iterations, ceiling 12MB: every mode 3-4MB on
+  this tree; with the master binary 62 FAIL lines (e.g. plain 414MB, sc_and 413MB, blk_arm 27MB). Modes: plain, plain_if, sc_and, sc_or, while_sc,
+  elif_sc, ret_and, let_ifcond, match_subj, two, let_q, let_str, fa_enum, fa_tuple, fa_str, fa_struct, arr_lit, tuple_idx, arr_field, map_field,
+  fn_field, nested_arm, global_store, push, arg, interp, c_k, c_p, c_fa_k (call-result controls), blk_arm, blk_mut, ctl_named. It covers every shape the
+  round-1 and round-2 verifiers listed (the &&, ||, while, elif, return, let-condition, match-subject, two-reads, field-assign enum / tuple,
+  array literal, tuple-chain, nested-arm shapes). AOT and JIT print the same answer in every mode; no KRYOS_FREE_DIAG double free.
+- Extra scratch probes (AOT + JIT, 100k -> 400k): param arms, mixed named/fresh, early return, global arm, `n` scalar read, block arm, mut block arm,
+  struct-literal block: growth 0MB, answers identical to master.
+- Regression: `run.sh -j 2 --only` over A*, M*, 137-139, 135, 136, 41, leakmode, copy-assign-leak, 6, NaN, libm, B*, ASI, abort, buf_get, 122, RUN-TMP-1, CI-WIN-1:
+  90 PASS / 4 FAIL, the 4 (6, A4, A5, A20) fail with identical output on the master tree and belong to other round-3 lanes (137-perf PASS). `^mem:(attacks|closure|legit)[-:/]`
+  388 / 388. `^(swa|esc|misc):` 430 PASS / 1 FAIL (swa m1_method_len, walled, fails on master). Gates: all tests/mem_*_gate.sh (except mem_agg_ops, below),
+  no_double_free, backend_divergence_pins, ir_signature_gate, builtin_borrow_mir_gate, jit_symbols_gate, cli_smoke_gate, type_soundness, security_gate,
+  conformance 129/129, compiler/self-host/test_bootstrap.sh 16/16 (re-run after the block-arm change). mem_agg_ops_gate hits the 580s tool limit on this machine with 0 FAIL lines so far (as in earlier rounds).
+
+RESIDUAL (executed, NOT covered, identical to master, no regression)
+- An arm that is a pattern-bound payload alias (`match w { W.Wp(p) => p, W.Wn => mkp(i) }.name`): the slot holds a borrowed alias, so releasing it would be unsound; ~20MB per 300k (master the same).
+- A block arm whose tail local is bound from another block-local (`{ let t = mkp(i)  let u = t  u }`): initializer not provably owned, same as master.
+- `{ let t = outer  t }` (a block tail aliasing an outer owned name): 10MB per 300k, same as master.
+Design call: none beyond the above; no capability, rejection or memory-safety rule was touched. Release is only emitted when every branch provably owns a fresh struct.
