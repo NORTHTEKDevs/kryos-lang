@@ -1885,12 +1885,79 @@ pub unsafe extern "C" fn kryos_buf_to_str(ptr: i64, len: i64) -> i64 {
     crate::string::kryos_string_new(ptr as *const u8, len) as i64
 }
 
+// ---------------------------------------------------------------------------
+// KRYOS_FFI_BOUNDS=1: bounds diagnostic for raw `alloc()` blocks.
+//
+// `ptr_read_i64(p, i)` / `ptr_write_i64(p, i, v)` address 8-byte SLOT `i`
+// (byte offset i*8); `ptr_byte_at` / `ptr_set_byte` address byte `i`. None of
+// them can know the size of the memory behind `p`, so a slot index used as a
+// byte offset (`ptr_write_i64(alloc(16), 8, v)` writes bytes 64..72) is a
+// silent heap overflow: it corrupts whatever the system heap placed after the
+// block and the process may die much later (tests/smoke/test_ffi2.kry did,
+// ~1-3% of runs, in the CRT's exit-time stream flush). With the knob on, every
+// `alloc()` block is recorded (base -> size) until `free_bytes`, and an access
+// that starts inside a recorded block but does not end inside it is reported
+// and exits 87; so does a `free_bytes` whose size is not the allocated size.
+// Pointers that are not inside a recorded block (memory from C, string data)
+// are never checked. Opt-in, not default: a block freed by foreign code keeps
+// a stale record, and a recycled address could then be judged against it.
+// ---------------------------------------------------------------------------
+
+fn ffi_bounds_on() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static MODE: AtomicU8 = AtomicU8::new(0);
+    match MODE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var("KRYOS_FFI_BOUNDS").map(|v| v != "0" && !v.is_empty()).unwrap_or(false);
+            MODE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+fn ffi_blocks() -> &'static std::sync::Mutex<std::collections::BTreeMap<usize, usize>> {
+    static BLOCKS: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<usize, usize>>> =
+        std::sync::OnceLock::new();
+    BLOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+fn ffi_bounds_fail(msg: String) -> ! {
+    eprintln!("[ffi-bounds] {msg}");
+    std::process::exit(87);
+}
+
+/// Check the byte range [ptr+off, ptr+off+width) against the recorded block
+/// that contains `ptr`, if any.
+fn ffi_bounds_check(op: &str, ptr: i64, index: i64, off: i64, width: i64) {
+    if !ffi_bounds_on() {
+        return;
+    }
+    let p = ptr as usize;
+    let blocks = ffi_blocks().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((&base, &size)) = blocks.range(..=p).next_back() {
+        if p < base + size {
+            let start = (p - base) as i64 + off;
+            if off < 0 || start + width > size as i64 {
+                drop(blocks);
+                ffi_bounds_fail(format!(
+                    "{op}(p, {index}) touches bytes {start}..{} of an alloc({size}) block (p is byte {} of it)",
+                    start + width,
+                    p - base
+                ));
+            }
+        }
+    }
+}
+
 /// `ptr_byte_at(ptr, i) -> i64` — read a single byte at offset `i`.
 #[no_mangle]
 pub unsafe extern "C" fn kryos_ptr_byte_at(ptr: i64, i: i64) -> i64 {
     if ptr == 0 || i < 0 {
         return 0;
     }
+    ffi_bounds_check("ptr_byte_at", ptr, i, i, 1);
     let p = ptr as *const u8;
     *p.add(i as usize) as i64
 }
@@ -1901,6 +1968,7 @@ pub unsafe extern "C" fn kryos_ptr_set_byte(ptr: i64, i: i64, b: i64) {
     if ptr == 0 || i < 0 {
         return;
     }
+    ffi_bounds_check("ptr_set_byte", ptr, i, i, 1);
     let p = ptr as *mut u8;
     *p.add(i as usize) = b as u8;
 }
@@ -1916,7 +1984,11 @@ pub unsafe extern "C" fn kryos_alloc_bytes(size: i64) -> i64 {
         Ok(l) => l,
         Err(_) => return 0,
     };
-    std::alloc::alloc_zeroed(layout) as i64
+    let p = std::alloc::alloc_zeroed(layout);
+    if !p.is_null() && ffi_bounds_on() {
+        ffi_blocks().lock().unwrap_or_else(|e| e.into_inner()).insert(p as usize, size as usize);
+    }
+    p as i64
 }
 
 /// `free_bytes(ptr, size) -> void` — release memory from `alloc`.
@@ -1929,6 +2001,14 @@ pub unsafe extern "C" fn kryos_free_bytes(ptr: i64, size: i64) {
         Ok(l) => l,
         Err(_) => return,
     };
+    if ffi_bounds_on() {
+        let rec = ffi_blocks().lock().unwrap_or_else(|e| e.into_inner()).remove(&(ptr as usize));
+        if let Some(n) = rec {
+            if n != size as usize {
+                ffi_bounds_fail(format!("free_bytes(p, {size}) on an alloc({n}) block"));
+            }
+        }
+    }
     std::alloc::dealloc(ptr as *mut u8, layout);
 }
 
@@ -1946,6 +2026,7 @@ pub unsafe extern "C" fn kryos_ptr_read_i64(ptr: i64, i: i64) -> i64 {
     if ptr == 0 || i < 0 {
         return 0;
     }
+    ffi_bounds_check("ptr_read_i64", ptr, i, i.wrapping_mul(8), 8);
     let slot = (ptr as *const i64).add(i as usize);
     *slot
 }
@@ -1956,6 +2037,7 @@ pub unsafe extern "C" fn kryos_ptr_write_i64(ptr: i64, i: i64, v: i64) {
     if ptr == 0 || i < 0 {
         return;
     }
+    ffi_bounds_check("ptr_write_i64", ptr, i, i.wrapping_mul(8), 8);
     let slot = (ptr as *mut i64).add(i as usize);
     *slot = v;
 }
