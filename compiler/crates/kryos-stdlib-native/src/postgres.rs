@@ -314,9 +314,14 @@ pub unsafe extern "C" fn kryos_pg_query_ks(handle: i64, sql_handle: i64) -> i64 
     if raw.is_null() {
         return str_to_handle("[]");
     }
-    // raw is a NUL-terminated heap string we own
+    pg_result_to_handle(raw)
+}
+
+/// Turn the NUL-terminated result string `kryos_pg_query` allocated into a Kryos string and free it. A result
+/// that is not valid UTF-8 panics through the one runtime decoder; it is never replaced with "[]".
+unsafe fn pg_result_to_handle(raw: *mut u8) -> i64 {
     let c_str = std::ffi::CStr::from_ptr(raw as *const i8);
-    let s = c_str.to_str().unwrap_or("[]");
+    let s = kryos_rt::string::utf8_or_panic(c_str.to_bytes());
     let handle = str_to_handle(s);
     // Free the raw allocation
     let len = s.len() + 1;
@@ -328,4 +333,49 @@ pub unsafe extern "C" fn kryos_pg_query_ks(handle: i64, sql_handle: i64) -> i64 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_pg_close_ks(handle: i64) -> i64 {
     kryos_pg_close(handle)
+}
+
+#[cfg(test)]
+mod utf8_tests {
+    use super::*;
+
+    fn text_of(h: i64) -> String {
+        let (p, n) = unsafe { handle_to_bytes(h) };
+        std::str::from_utf8(unsafe { std::slice::from_raw_parts(p, n) }).unwrap().to_owned()
+    }
+
+    fn heap_result(bytes: &[u8]) -> *mut u8 {
+        let mut v = bytes.to_vec();
+        v.push(0);
+        v.shrink_to_fit();
+        let p = v.as_mut_ptr();
+        std::mem::forget(v);
+        p
+    }
+
+    #[test]
+    fn valid_result_is_kept_exactly() {
+        let h = unsafe { pg_result_to_handle(heap_result("[{\"a\":\"caf\u{e9}\"}]".as_bytes())) };
+        assert_eq!(text_of(h), "[{\"a\":\"caf\u{e9}\"}]");
+    }
+
+    // The loud failure aborts the process (panic cannot unwind), so it is observed in a child run of this
+    // very test binary: nonzero exit, UTF-8 message, and no "[]" answer.
+    #[test]
+    fn invalid_result_is_loud_not_empty_array() {
+        if std::env::var("KRY_PG_BAD_CHILD").is_ok() {
+            let h = unsafe { pg_result_to_handle(heap_result(b"[caf\xC3]")) };
+            println!("ANSWERED {}", text_of(h));
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "postgres::utf8_tests::invalid_result_is_loud_not_empty_array", "--nocapture", "--test-threads=1"])
+            .env("KRY_PG_BAD_CHILD", "1")
+            .output()
+            .unwrap();
+        let text = format!("{}{}", std::str::from_utf8(&out.stdout).unwrap(), std::str::from_utf8(&out.stderr).unwrap());
+        assert!(!out.status.success(), "child must fail loudly: {text}");
+        assert!(text.contains("requires valid UTF-8"), "want a UTF-8 error: {text}");
+        assert!(!text.contains("ANSWERED"), "must not answer: {text}");
+    }
 }

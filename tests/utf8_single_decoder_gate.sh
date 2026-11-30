@@ -61,5 +61,35 @@ grep -q 'unit_code' $STD/*.kry && chk "unit_code is back (a second stray-byte co
 for f in bytes fuzzy; do grep -q 'step_at_text' $STD/$f.kry && ! grep -qE 'step_at\(' $STD/$f.kry || chk "$f.kry must walk with step_at_text (a deciding routine refuses malformed text)"; done
 grep -q 'step_at(' $STD/string.kry || chk "string.kry no longer walks with step_at"
 
+# 7. wire / C-string readers (round 7): reqwest `.text()` decodes invalid UTF-8 as U+FFFD, and
+#    `to_str().unwrap_or(..)` / `.ok()` / `unwrap_or_default()` collapse a header value or a driver result to
+#    a default. Wire text goes through string::utf8_or_panic (`.bytes()`, `HeaderValue::as_bytes()`).
+code() { sed 's#^[[:space:]]*//.*$##' "$1"; }
+hits=""
+for f in $(find $RT $NAT -name '*.rs'); do
+    h="$(code "$f" | grep -nE '\.text\(\)')"
+    [ -n "$h" ] && hits="$hits$f: $h"$'
+'
+done
+[ -z "$hits" ] && echo "  ok   no reqwest .text() (U+FFFD substitution) in native/rt" || chk "reqwest .text() decodes wire bytes lossily" "$hits"
+hits=""
+for f in $(find $RT $NAT -name '*.rs'); do
+    h="$(code "$f" | perl -0777 -ne 'while (/\.to_str\(\)\s*\.(unwrap_or_default|unwrap_or|ok\(\))/g) { print "$&
+"; }')"
+    [ -n "$h" ] && hits="$hits$f: $h"$'
+'
+done
+[ -z "$hits" ] && echo "  ok   no to_str().unwrap_or / .ok() collapse of a header value or C string" || chk "to_str() collapsed to a default" "$hits"
+# unwrap_or_default() only where it answers for a missing handle / failed transport, never a decode:
+# builtins.rs kryos_println_str (null handle; the decode itself panics in kryos_str_text) and http_get
+# (Option<Vec<u8>> transport failure, bytes are never decoded)
+declare -A UOD=( [$RT/builtins.rs]=2 )
+for f in $(find $RT $NAT -name '*.rs'); do
+    got=$(code "$f" | grep -c 'unwrap_or_default()'); want=${UOD[$f]:-0}
+    [ "$got" = "$want" ] || chk "unwrap_or_default() count in $f is $got, allowlist says $want"
+done
+for f in "${!UOD[@]}"; do got=$(code "$f" | grep -c 'unwrap_or_default()'); [ "$got" = "${UOD[$f]}" ] || chk "unwrap_or_default() count in $f is $got, allowlist says ${UOD[$f]}"; done
+grep -q 'utf8_or_panic' $NAT/http2.rs && grep -q 'utf8_or_panic' $NAT/postgres.rs && echo "  ok   http2 / postgres readers decode through utf8_or_panic" || chk "http2.rs / postgres.rs no longer decode through string::utf8_or_panic"
+
 [ "$fail" -eq 0 ] && echo "utf8-single-decoder gate: ok"
 exit "$fail"
