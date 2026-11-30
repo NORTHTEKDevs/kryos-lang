@@ -1,0 +1,16 @@
+// `@pure` allows the builtins that are side-effect free; the method spelling is
+// the same call, so it is allowed too.
+@pure
+fn plen(s: str) -> i64 {
+    return s.len()
+}
+
+@pure
+fn ptrim(s: str) -> str {
+    return s.trim().to_upper()
+}
+
+fn main() {
+    println(plen("abc"))
+    println(ptrim("  ab "))
+}

@@ -7,6 +7,10 @@
 use kryos_ast::{BinOp, Block, Decl, Expr, Module, Pattern, Stmt, TypeExpr, UnOp};
 use kryos_errors::{Diagnostic, Span};
 
+use crate::builtin_methods::{
+    builtin_accepts_receiver, callee_span, is_builtin_method_name, same_receiver_kind,
+    BuiltinMethodSugar, NameShadow, SugarKey,
+};
 use crate::env::{EnumDef, FunctionSig, StructDef, TypeEnv};
 use crate::infer::InferenceEngine;
 use crate::ty::Type;
@@ -182,6 +186,41 @@ pub struct TypeChecker {
     /// keeps both diagnostics.
     dyn_container_reject_params: std::collections::HashSet<(String, usize)>,
 
+    /// LEDGER item 6: `(function name, param index)` of every free-function
+    /// parameter annotated literally `any` that the body uses ONLY as the
+    /// haystack of `contains(p, ..)`. That read is correct for a `str` payload
+    /// (pinned by `contains_any_param_str`), so a `str` argument stays accepted
+    /// there; every other use of an `any` param prints the raw pointer.
+    any_str_safe_params: std::collections::HashSet<(String, usize)>,
+    /// LEDGER item 6: addresses of the statements that yield a fn / method /
+    /// handler body's IMPLICIT value (the last statement of the body, recursing
+    /// through a trailing if/elif/else or try/catch). The tail is never unified
+    /// against the declared return type, so a `str` tail of a `-> any` fn needs
+    /// its own record. Addresses, not spans: every module is lexed with file id
+    /// 0, so two modules' statements can share a span.
+    fn_tail_stmts: std::collections::HashSet<usize>,
+    /// LEDGER item 6: every store into a slot that is, or contains, `any`.
+    any_events: Vec<AnyEvent>,
+    /// LEDGER item 6: every instantiation of a generic declaration.
+    any_sites: Vec<AnySite>,
+    /// LEDGER item 6: the generic declarations whose bodies were checked.
+    any_scopes: Vec<AnyScope>,
+    /// LEDGER item 6: method calls on a bounded generic parameter.
+    any_dispatches: Vec<AnyDispatch>,
+    /// LEDGER item 6: what each call-site type var was bound to through the
+    /// arguments (see `AnyWitness`).
+    any_witnesses: Vec<AnyWitness>,
+    /// LEDGER item 6: the entry of `any_scopes` for the body being checked.
+    current_any_scope: Option<usize>,
+    /// LEDGER item 6: the closure body being checked was typed from the bare
+    /// opaque `fn` of a builtin's or the stdlib's own parameter (the `any`
+    /// bridge), so its return is not a slot.
+    any_ret_exempt: bool,
+    /// LEDGER item 6: closure literals (by span) passed for a builtin's or a
+    /// stdlib function's parameter, set where the call pushes the expected type
+    /// and consumed by `Expr::Lambda`.
+    lambda_bridge: std::collections::HashSet<Span>,
+
     // ── Capability-typed fn values (Stage 1: representation + inference,
     // no enforcement -- docs/capability-effects-spec.md) ──────────────
     /// Fresh capability-row variable ids collected while resolving a
@@ -254,6 +293,22 @@ pub struct TypeChecker {
     /// An alias is its expansion at every use (`freshen_alias_rows`): the row
     /// vars written into it are not shared between the uses.
     type_alias_types: std::collections::HashMap<String, Type>,
+    /// The call sites accepted as builtin method sugar (`xs.len()` as `len(xs)`),
+    /// handed back with the diagnostics so `elaborate_builtin_methods` can rewrite
+    /// them into ordinary calls before any later pass sees them. See
+    /// `builtin_methods.rs`.
+    builtin_sugar: BuiltinMethodSugar,
+    /// Address of the top-level declaration being registered or checked right now
+    /// (0 outside one): the part of a sugared call's identity that tells two
+    /// modules' same-span calls apart. Set by the OUTERMOST `register_decl` /
+    /// `check_decl` only.
+    cur_decl_addr: usize,
+    /// First argument of the call being checked whose type is already known: the
+    /// receiver of a sugared method call, typed once as the receiver and not again
+    /// as `args[0]` of the call it is rewritten to (typing it twice would double a
+    /// chain's work at every link). Keyed by the address of that argument in the
+    /// synthesized call, consumed by `infer_call_arg`.
+    pretyped_first_arg: Option<(usize, Type)>,
 }
 
 /// How much of every per-pass record a checking pass of `check_module` had filed
@@ -266,6 +321,569 @@ struct PassMarks {
     exported: usize,
     unbindable: usize,
     bridge: usize,
+    /// `(any_events, any_sites, any_scopes, any_witnesses, any_dispatches)` -- the item-6 records, see `AnyEvent`.
+    any: (usize, usize, usize, usize, usize),
+}
+
+// ── LEDGER item 6: the `any`-slot rule ───────────────────────────────────────
+//
+// `any` is erased to a bare i64 at runtime with NO type tag (item 6, an ABI-
+// blocked design note: a tagged `any` is not on the table). A `str` handle is
+// i64-shaped, so it survives the erasure but renders as a raw pointer when read
+// back through `to_string`/`println`/interpolation; `bool` (i1) and `f64`/`f32`
+// are not i64-shaped, so they are reinterpreted. The compiler therefore must
+// never let a value of those four types INTO a slot whose declared type is, or
+// contains, `any`.
+//
+// ONE rule, applied wherever a value is stored into a declared slot: every such
+// site records an `AnyEvent` (slot type, value type, span, kind) and the
+// end-of-check pass `report_any_flows` judges them all with ONE structural walk
+// (`any_flow`). An event whose value type is a generic parameter of the
+// enclosing declaration cannot be judged where it is written (the body is
+// checked once, `T` unbound); it stays pending, and every instantiation of the
+// declaration (`AnySite`, recorded where the checker freshens the signature)
+// substitutes the concrete types and judges the same event again -- the
+// post-monomorphization check, at the instantiating call site, with the store's
+// own span attached. A chain of generic callers hands the pending event up until
+// a concrete caller closes it.
+
+/// How a value reaches a slot whose declared type is, or contains, `any`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnyStore {
+    /// A call argument. `root`: a bare `any` PARAMETER is itself a checked slot
+    /// (a user function, method, trait method or closure; the polymorphic
+    /// builtins and the stdlib's own `any` bridge API are not). `str_ok`: the
+    /// parameter is used only as the haystack of `contains(p, ..)`, which is
+    /// correct for a `str` (pinned by `contains_any_param_str`).
+    Arg { root: bool, str_ok: bool },
+    /// `return v`, and the implicit tail of a function or closure body.
+    Ret,
+    /// `let [mut] x: any = v`.
+    LetAny,
+    /// `let x: <type containing any> = v` (`[any]`, `(any, i64)`, `Wrap<any>`,
+    /// `fn() -> any`). Only `str` counts here: `let a: [any] = [1.5, 2.5]` read
+    /// back through an `f64` target is a pinned working shape
+    /// (`tests/conformance/conf_data.kry`); a `bool`/`f64`/`f32` is rejected at
+    /// every boundary that passes the erased value on (call, return, field,
+    /// assignment, variant payload).
+    LetAnn,
+    /// `place = v` (a local, a field, an element).
+    Assign,
+    /// `S { field: v }`.
+    Field,
+    /// `E.V(v)` for a user enum whose variant payload is, or contains, `any`.
+    Variant,
+    /// `v as any`. A `bool`/`f64`/`f32` is CONVERTED by the cast (`2.5 as any` is `2`,
+    /// like `2.5 as i64`), so only a `str` handle, which the cast reinterprets, counts.
+    Cast,
+}
+
+/// What a store kind counts as an erasing flow.
+#[derive(Clone, Copy)]
+struct AnyPolicy {
+    /// `bool`/`f64`/`f32` count (they are reinterpreted, not converted).
+    scalars: bool,
+    /// A bare `any` at the ROOT of the slot is a checked slot.
+    root: bool,
+    /// A `str` at the ROOT of the slot is accepted.
+    root_str_ok: bool,
+}
+
+impl AnyStore {
+    fn policy(self) -> AnyPolicy {
+        match self {
+            AnyStore::Arg { root, str_ok } => AnyPolicy {
+                scalars: true,
+                root,
+                root_str_ok: str_ok,
+            },
+            AnyStore::LetAnn | AnyStore::Cast => AnyPolicy {
+                scalars: false,
+                root: true,
+                root_str_ok: false,
+            },
+            _ => AnyPolicy {
+                scalars: true,
+                root: true,
+                root_str_ok: false,
+            },
+        }
+    }
+
+    fn what(self) -> &'static str {
+        match self {
+            AnyStore::Arg { .. } => "an argument",
+            AnyStore::Ret => "a return value",
+            AnyStore::LetAny | AnyStore::LetAnn => "a `let` binding",
+            AnyStore::Assign => "an assignment",
+            AnyStore::Field => "a struct field",
+            AnyStore::Variant => "an enum variant payload",
+            AnyStore::Cast => "a cast",
+        }
+    }
+}
+
+/// The verdict of walking one `(slot, value)` pair.
+enum AnyFlow {
+    Clean,
+    /// A generic parameter of the enclosing declaration reaches an `any`
+    /// position: undecidable until the declaration is instantiated.
+    Pending,
+    /// This `str`/`bool`/`f64`/`f32` reaches an `any` position.
+    Bad(Type),
+}
+
+/// One store of a value into a declared slot that is, or contains, `any`.
+struct AnyEvent {
+    slot: Type,
+    val: Type,
+    span: Span,
+    kind: AnyStore,
+    /// The generic declaration whose body holds the store (index into
+    /// `any_scopes`), `None` outside one.
+    scope: Option<usize>,
+}
+
+/// One instantiation of a generic declaration: where the checker freshened its
+/// signature (a call), with what it bound each template var to. `callee` is the
+/// declaration's `own_cap_var`, unique per declaration.
+struct AnySite {
+    callee: u32,
+    map: Vec<(u32, Type)>,
+    span: Span,
+    scope: Option<usize>,
+}
+
+/// What one call argument bound a call-site type var to. `fn put<T>(xs: [T],
+/// v: T)` called as `put(any_array, "hi")` binds `T` to `any` through the
+/// container (the unifier lets `any` meet everything and binds nothing) and then
+/// stores `"hi"` into it: the container position `[T]` is a nested witness of
+/// type `any`, the root position `v: T` a root witness of type `str`.
+struct AnyWitness {
+    var: u32,
+    /// The var is the whole parameter type (a value passed), not a position
+    /// inside a container argument.
+    root: bool,
+    ty: Type,
+    span: Span,
+    scope: Option<usize>,
+}
+
+/// A method call on a value whose type is a BOUNDED generic parameter (`s.put()`
+/// in `fn go<S: Sink>(s: S)`): the callee is the impl of the bound trait for
+/// whatever `S` is instantiated with, which only the instantiation can name. The
+/// same record stands for a generic-struct value coerced to `dyn Trait`
+/// (`go(W { v: "hi" })` with `fn go(s: dyn Sink)`): the vtable holds the impl's
+/// method for `W<str>`, one record per trait method.
+struct AnyDispatch {
+    method: String,
+    recv: Type,
+    scope: Option<usize>,
+    /// Where the dispatch is written (the span a non-generic `dyn` coercion is
+    /// reported at).
+    span: Span,
+}
+
+/// A generic declaration whose body was checked: the template vars its events
+/// mention (the signature's own, plus the impl target's struct/enum definition
+/// vars, which `self.field` reads carry) and the body-local aliases of them
+/// (`let y: T` in the body resolves `T` to a fresh var, not the signature's).
+struct AnyScope {
+    key: u32,
+    name: String,
+    canon: Vec<u32>,
+    aliases: Vec<(u32, u32)>,
+}
+
+/// How deep the item-6 judge follows a chain of instantiations (generic callers, dispatches,
+/// the generic declarations a dispatched method calls). Every distinct (declaration, types)
+/// pair is judged once, so only polymorphic recursion (`f<T>(x: T) { f([x]) }`, whose type
+/// grows at every level and which the MIR monomorphizer rejects) ever reaches the limit.
+const ANY_DEPTH_LIMIT: usize = 64;
+
+/// The end-of-check judge of the item-6 records (`TypeChecker::report_any_flows`).
+struct AnyJudge<'a> {
+    engine: &'a InferenceEngine,
+    env: &'a TypeEnv,
+    scopes: &'a [AnyScope],
+    sites: &'a [AnySite],
+    events: &'a [AnyEvent],
+    dispatches: &'a [AnyDispatch],
+    /// Event indices by the scope holding the store.
+    events_by_scope: std::collections::HashMap<usize, Vec<usize>>,
+    dispatches_by_scope: std::collections::HashMap<usize, Vec<usize>>,
+    /// Scope index by the declaration's `own_cap_var`.
+    scope_by_key: std::collections::HashMap<u32, usize>,
+    /// Per scope: the representative of each of its template vars (and of their
+    /// body-local aliases) after unification, back to the canonical var.
+    renames: Vec<std::collections::HashMap<u32, Type>>,
+    /// Per scope: its canonical template vars.
+    tvs: Vec<std::collections::HashSet<u32>>,
+    /// Instantiation sites by the declaration they instantiate.
+    by_callee: std::collections::HashMap<u32, Vec<usize>>,
+    /// Instantiation sites by the generic declaration whose body holds the call.
+    sites_by_scope: std::collections::HashMap<usize, Vec<usize>>,
+    no_tv: std::collections::HashSet<u32>,
+}
+
+impl<'a> AnyJudge<'a> {
+    fn new(
+        engine: &'a InferenceEngine,
+        env: &'a TypeEnv,
+        scopes: &'a [AnyScope],
+        sites: &'a [AnySite],
+        events: &'a [AnyEvent],
+        dispatches: &'a [AnyDispatch],
+    ) -> Self {
+        let renames = scopes
+            .iter()
+            .map(|sc| {
+                let mut m = std::collections::HashMap::new();
+                for &c in &sc.canon {
+                    if let Type::Var(r) = engine.resolve(&Type::Var(c)) {
+                        m.insert(r, Type::Var(c));
+                    }
+                }
+                for &(a, c) in &sc.aliases {
+                    if let Type::Var(r) = engine.resolve(&Type::Var(a)) {
+                        m.entry(r).or_insert(Type::Var(c));
+                    }
+                }
+                m
+            })
+            .collect();
+        let tvs = scopes
+            .iter()
+            .map(|sc| sc.canon.iter().copied().collect())
+            .collect();
+        let mut by_callee: std::collections::HashMap<u32, Vec<usize>> =
+            std::collections::HashMap::new();
+        let mut sites_by_scope: std::collections::HashMap<usize, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (i, s) in sites.iter().enumerate() {
+            by_callee.entry(s.callee).or_default().push(i);
+            if let Some(sc) = s.scope {
+                sites_by_scope.entry(sc).or_default().push(i);
+            }
+        }
+        let mut events_by_scope: std::collections::HashMap<usize, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (i, e) in events.iter().enumerate() {
+            if let Some(sc) = e.scope {
+                events_by_scope.entry(sc).or_default().push(i);
+            }
+        }
+        let mut dispatches_by_scope: std::collections::HashMap<usize, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (i, d) in dispatches.iter().enumerate() {
+            if let Some(sc) = d.scope {
+                dispatches_by_scope.entry(sc).or_default().push(i);
+            }
+        }
+        let scope_by_key = scopes
+            .iter()
+            .enumerate()
+            .map(|(i, sc)| (sc.key, i))
+            .collect();
+        Self {
+            engine,
+            env,
+            scopes,
+            sites,
+            events,
+            dispatches,
+            events_by_scope,
+            dispatches_by_scope,
+            scope_by_key,
+            renames,
+            tvs,
+            by_callee,
+            sites_by_scope,
+            no_tv: std::collections::HashSet::new(),
+        }
+    }
+
+    /// The method calls on a bounded generic parameter inside declaration `k`,
+    /// judged under one instantiation of `k` (`map`: k's template vars to the
+    /// types they were bound to, written in `owner`'s terms): the receiver is now
+    /// a concrete `Wrap<str>`, so the trait's impl method for it is known, and
+    /// the stores in ITS body are judged with the receiver's type arguments.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch(
+        &self,
+        k: usize,
+        map: &std::collections::HashMap<u32, Type>,
+        owner: Option<usize>,
+        at: Span,
+        depth: usize,
+        seen: &mut std::collections::HashSet<String>,
+        reported: &mut std::collections::HashSet<(Span, Span)>,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        if depth >= ANY_DEPTH_LIMIT {
+            Self::too_deep(at, reported, out);
+            return;
+        }
+        let Some(ds) = self.dispatches_by_scope.get(&k) else {
+            return;
+        };
+        for &di in ds {
+            self.dispatch_one(di, Some(k), map, owner, at, depth, seen, reported, out);
+        }
+    }
+
+    /// One dispatch record `di` (written in scope `k`, `None` outside any generic
+    /// declaration), judged under `map`.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_one(
+        &self,
+        di: usize,
+        k: Option<usize>,
+        map: &std::collections::HashMap<u32, Type>,
+        owner: Option<usize>,
+        at: Span,
+        depth: usize,
+        seen: &mut std::collections::HashSet<String>,
+        reported: &mut std::collections::HashSet<(Span, Span)>,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        if depth >= ANY_DEPTH_LIMIT {
+            Self::too_deep(at, reported, out);
+            return;
+        }
+        {
+            let d = &self.dispatches[di];
+            let recv = TypeChecker::any_subst(&self.canon(&d.recv, k), map);
+            let (tname, targs) = match &recv {
+                Type::Struct { name, generics } | Type::Enum { name, generics } => {
+                    (name.as_str(), generics)
+                }
+                _ => return,
+            };
+            let Some(sig) = self.env.lookup_method(tname, &d.method) else {
+                return;
+            };
+            let Some(&m) = self.scope_by_key.get(&sig.own_cap_var) else {
+                return;
+            };
+            let mut map_m: std::collections::HashMap<u32, Type> = std::collections::HashMap::new();
+            let def_ids = self
+                .env
+                .lookup_struct(tname)
+                .map(|x| x.generic_var_ids.clone())
+                .or_else(|| self.env.lookup_enum(tname).map(|x| x.generic_var_ids.clone()));
+            if let Some(ids) = def_ids {
+                if ids.len() == targs.len() {
+                    for (id, g) in ids.iter().zip(targs.iter()) {
+                        map_m.insert(*id, g.clone());
+                    }
+                }
+            }
+            if let Some((_, self_ty)) = sig.params.first() {
+                let mut w = Vec::new();
+                TypeChecker::generic_witnesses(self_ty, &recv, true, &mut w);
+                for (var, _, ty) in w {
+                    map_m.entry(var).or_insert(ty);
+                }
+            }
+            let tag = format!("d{di}@{}:{}", at.start, at.end);
+            self.judge_scope(m, &map_m, owner, at, &tag, depth, seen, reported, out);
+        }
+    }
+
+    /// Instantiate the declaration scope `m` under `map_m` (its canonical template
+    /// vars to concrete types, written in `owner`'s terms) the way a monomorphizer
+    /// would: judge the stores in its body, the dispatches it makes, and the stores
+    /// of every generic declaration it calls, with the arguments it passes them.
+    /// The calls need this because a dispatch (a method reached through a bound or
+    /// a `dyn` vtable) has no call site of its own for the upward walk
+    /// (`instantiate`) to start from.
+    #[allow(clippy::too_many_arguments)]
+    fn judge_scope(
+        &self,
+        m: usize,
+        map_m: &std::collections::HashMap<u32, Type>,
+        owner: Option<usize>,
+        at: Span,
+        tag: &str,
+        depth: usize,
+        seen: &mut std::collections::HashSet<String>,
+        reported: &mut std::collections::HashSet<(Span, Span)>,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        if depth >= ANY_DEPTH_LIMIT {
+            Self::too_deep(at, reported, out);
+            return;
+        }
+        // One scope instantiated twice with the same types (two paths of calls reach it) is
+        // judged once: what it reports does not depend on the path.
+        let mut pairs: Vec<(u32, String)> =
+            map_m.iter().map(|(k, v)| (*k, format!("{v:?}"))).collect();
+        pairs.sort();
+        if !seen.insert(format!("S{m}|{pairs:?}|{}:{}", at.start, at.end)) {
+            return;
+        }
+        if let Some(evs) = self.events_by_scope.get(&m) {
+            for &ei in evs {
+                let ev = &self.events[ei];
+                let slot2 = TypeChecker::any_subst(&self.canon(&ev.slot, Some(m)), map_m);
+                let val2 = TypeChecker::any_subst(&self.canon(&ev.val, Some(m)), map_m);
+                if !seen.insert(format!("{tag}|{ei}|{slot2:?}|{val2:?}")) {
+                    continue;
+                }
+                match TypeChecker::any_flow(
+                    &slot2,
+                    &val2,
+                    true,
+                    ev.kind.policy(),
+                    self.template_vars(owner),
+                    0,
+                ) {
+                    AnyFlow::Bad(bad) => {
+                        if reported.insert((at, ev.span)) {
+                            out.push(TypeChecker::any_diag(
+                                ev.kind,
+                                &bad,
+                                at,
+                                Some((ev.span, self.scopes[m].name.as_str())),
+                                TypeChecker::type_has_fn(&slot2) || TypeChecker::type_has_fn(&val2),
+                            ));
+                        }
+                    }
+                    AnyFlow::Pending => {
+                        if let Some(up) = owner {
+                            self.instantiate(ev, slot2, val2, up, 1, seen, reported, out);
+                        }
+                    }
+                    AnyFlow::Clean => {}
+                }
+            }
+        }
+        self.dispatch(m, map_m, owner, at, depth + 1, seen, reported, out);
+        if let Some(list) = self.sites_by_scope.get(&m) {
+            for &si in list {
+                let site = &self.sites[si];
+                let Some(&c) = self.scope_by_key.get(&site.callee) else {
+                    continue;
+                };
+                let map_c: std::collections::HashMap<u32, Type> = site
+                    .map
+                    .iter()
+                    .map(|(old, img)| {
+                        (*old, TypeChecker::any_subst(&self.canon(img, Some(m)), map_m))
+                    })
+                    .collect();
+                let tag_c = format!("{tag}>{si}");
+                self.judge_scope(c, &map_c, owner, at, &tag_c, depth + 1, seen, reported, out);
+            }
+        }
+    }
+
+    /// The chain of instantiations reaching `at` is deeper than the judge follows
+    /// (`ANY_DEPTH_LIMIT`): whether it reaches an `any` slot is unknown, which is
+    /// rejected, not accepted (a deep chain must not be a way around the rule).
+    fn too_deep(
+        at: Span,
+        reported: &mut std::collections::HashSet<(Span, Span)>,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        if reported.insert((at, at)) {
+            out.push(
+                Diagnostic::error(format!(
+                    "cannot tell whether this reaches an `any` slot -- the chain of generic instantiations behind it is more than {ANY_DEPTH_LIMIT} deep (a polymorphic recursion grows the type at every level), and a chain that cannot be judged is rejected because `any` is erased to a bare i64 with no type tag. Flatten the chain or give the slot its concrete type."
+                ))
+                .with_label(at, "instantiation chain too deep to judge")
+                .with_code(kryos_errors::codes::E0110),
+            );
+        }
+    }
+
+    /// `ty` resolved through the final substitution, its template vars named by
+    /// their canonical ids in `scope`.
+    fn canon(&self, ty: &Type, scope: Option<usize>) -> Type {
+        let r = self.engine.resolve(ty);
+        match scope {
+            Some(i) => TypeChecker::any_subst(&r, &self.renames[i]),
+            None => r,
+        }
+    }
+
+    fn template_vars(&self, scope: Option<usize>) -> &std::collections::HashSet<u32> {
+        match scope {
+            Some(i) => &self.tvs[i],
+            None => &self.no_tv,
+        }
+    }
+
+    /// Re-judge the pending event `ev` (its `slot`/`val` written over the
+    /// template vars of `scope`) under every instantiation of that declaration.
+    /// Still pending after the substitution -- the call sits in a generic
+    /// declaration itself -- it goes up to that declaration's own callers.
+    #[allow(clippy::too_many_arguments)]
+    fn instantiate(
+        &self,
+        ev: &AnyEvent,
+        slot: Type,
+        val: Type,
+        scope: usize,
+        depth: usize,
+        seen: &mut std::collections::HashSet<String>,
+        reported: &mut std::collections::HashSet<(Span, Span)>,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        // Polymorphic recursion (`f<T>(x: T) { f([x]) }`) grows the type at every
+        // level; a chain this deep cannot be judged, which is not a pass.
+        if depth >= ANY_DEPTH_LIMIT {
+            Self::too_deep(ev.span, reported, out);
+            return;
+        }
+        let Some(list) = self.by_callee.get(&self.scopes[scope].key) else {
+            return;
+        };
+        let name = ev
+            .scope
+            .map(|i| self.scopes[i].name.as_str())
+            .unwrap_or("this declaration");
+        for &si in list {
+            let site = &self.sites[si];
+            let map: std::collections::HashMap<u32, Type> = site
+                .map
+                .iter()
+                .map(|(old, img)| (*old, self.canon(img, site.scope)))
+                .collect();
+            let slot2 = TypeChecker::any_subst(&slot, &map);
+            let val2 = TypeChecker::any_subst(&val, &map);
+            if !seen.insert(format!("{si}|{slot2:?}|{val2:?}")) {
+                continue;
+            }
+            match TypeChecker::any_flow(
+                &slot2,
+                &val2,
+                true,
+                ev.kind.policy(),
+                self.template_vars(site.scope),
+                0,
+            ) {
+                AnyFlow::Bad(bad) => {
+                    if reported.insert((site.span, ev.span)) {
+                        out.push(TypeChecker::any_diag(
+                            ev.kind,
+                            &bad,
+                            site.span,
+                            Some((ev.span, name)),
+                            TypeChecker::type_has_fn(&slot2) || TypeChecker::type_has_fn(&val2),
+                        ));
+                    }
+                }
+                AnyFlow::Pending => {
+                    if let Some(up) = site.scope {
+                        self.instantiate(ev, slot2, val2, up, depth + 1, seen, reported, out);
+                    }
+                }
+                AnyFlow::Clean => {}
+            }
+        }
+    }
 }
 
 impl Default for TypeChecker {
@@ -311,6 +929,16 @@ impl TypeChecker {
             pattern_dup_seen: None,
             suppress_array_elem_unify: std::collections::HashSet::new(),
             dyn_container_reject_params: std::collections::HashSet::new(),
+            any_str_safe_params: std::collections::HashSet::new(),
+            fn_tail_stmts: std::collections::HashSet::new(),
+            any_events: Vec::new(),
+            any_sites: Vec::new(),
+            any_scopes: Vec::new(),
+            any_dispatches: Vec::new(),
+            any_witnesses: Vec::new(),
+            current_any_scope: None,
+            any_ret_exempt: false,
+            lambda_bridge: std::collections::HashSet::new(),
             pending_cap_var_ids: Vec::new(),
             cap_accum_stack: Vec::new(),
             current_actor_fn_state_fields: std::collections::HashSet::new(),
@@ -322,6 +950,9 @@ impl TypeChecker {
             denies_reported: std::collections::HashSet::new(),
             trait_default_self: None,
             type_alias_types: std::collections::HashMap::new(),
+            builtin_sugar: BuiltinMethodSugar::default(),
+            cur_decl_addr: 0,
+            pretyped_first_arg: None,
         }
     }
 
@@ -477,6 +1108,7 @@ impl TypeChecker {
     /// silently defaulted to i64 -- an f64 body computed on garbage bits.
     /// Call after `current_return_type` is set, before `check_block(body)`.
     fn seed_tail_lambda_expected(&mut self, body: &Block) {
+        Self::collect_tail_stmts(body, &mut self.fn_tail_stmts);
         if let Some(Stmt::Expr {
             expr:
                 Expr::Lambda {
@@ -496,6 +1128,59 @@ impl TypeChecker {
                     }
                 }
             }
+        }
+    }
+
+    /// True when every identifier use of `pname` in the Debug rendering of a
+    /// function body is the first argument of a `contains(..)` call and there is
+    /// at least one. Fails closed: any unrecognised shape reads as "not safe".
+    fn param_used_only_as_contains_haystack(dbg: &str, pname: &str) -> bool {
+        let ident = format!("Identifier {{ name: \"{pname}\", ");
+        let arg0 = format!("args: [{ident}");
+        let total = dbg.matches(ident.as_str()).count();
+        let mut safe = 0usize;
+        for (idx, _) in dbg.match_indices(arg0.as_str()) {
+            let before = &dbg[..idx];
+            if let Some(c) = before.rfind("callee: ") {
+                if before[c..].starts_with("callee: Identifier { name: \"contains\", span: Span {") {
+                    safe += 1;
+                }
+            }
+        }
+        safe > 0 && safe == total
+    }
+
+    /// The statements that yield a body's implicit value (see `fn_tail_stmts`):
+    /// the last statement, recursing through a trailing if/elif/else or
+    /// try/catch.
+    fn collect_tail_stmts(block: &Block, out: &mut std::collections::HashSet<usize>) {
+        match block.stmts.last() {
+            Some(s @ Stmt::Expr { .. }) => {
+                out.insert(s as *const Stmt as usize);
+            }
+            Some(Stmt::If {
+                then_block,
+                elif_clauses,
+                else_block,
+                ..
+            }) => {
+                Self::collect_tail_stmts(then_block, out);
+                for (_, b) in elif_clauses {
+                    Self::collect_tail_stmts(b, out);
+                }
+                if let Some(b) = else_block {
+                    Self::collect_tail_stmts(b, out);
+                }
+            }
+            Some(Stmt::TryCatch {
+                try_block,
+                catch_block,
+                ..
+            }) => {
+                Self::collect_tail_stmts(try_block, out);
+                Self::collect_tail_stmts(catch_block, out);
+            }
+            _ => {}
         }
     }
 
@@ -654,143 +1339,650 @@ impl TypeChecker {
         }
     }
 
-    /// LEDGER item 40 (+ 40b), the `[any]`-container sibling of item 24.
-    ///
-    /// `any` resolves to `Type::Error` -- the erasure sentinel (item 6, an
-    /// ABI-blocked design note: `any` is a bare i64 with NO runtime type tag).
-    /// `bool` (i1) and `f64`/`f32` are not i64-shaped, so a value of those
-    /// types reaching an `any` slot is reinterpreted, not converted. `str`
-    /// (item 40b) IS already i64-shaped (a pointer), so the handle survives
-    /// intact and only the RENDERING on read-back is wrong -- a different
-    /// mechanism, but the same fix (reject at the container boundary).
-    ///
-    /// Item 24 closed the DIRECT shape (`let x: any = <bool>`) at `Stmt::Let`.
-    /// It cannot see this one: by the time `let b: any = args[0]` runs, the
-    /// element type of an `[any]` PARAMETER was already erased at the
-    /// parameter's own declaration, so no concrete `Bool` survives to inspect.
-    /// The last point a concrete type still exists is the CALL SITE, where a
-    /// `[bool]` argument is unified against an `[any]` parameter -- so the
-    /// check belongs here.
-    ///
-    /// Measured before the fix: `log_event([true])` where `fn log_event(args:
-    /// [any])` builds CLEAN on both backends and prints THREE different values
-    /// for one program -- correct `true`, JIT `1`, AOT `-1`. AOT reached a
-    /// clean build, a clean run, and a wrong number, which is the worst case in
-    /// this repo's ranking doctrine (a silent wrong answer outranks a crash).
-    ///
-    /// Only fires when the ARGUMENT side carries a CONCRETE `Bool`/`F64`/`F32`
-    /// at a position where the PARAMETER side is the `any` sentinel. That
-    /// pairing is what codegen mishandles. A genuine upstream type error
-    /// produces `Type::Error` on the ARGUMENT side, which this never reports
-    /// on, so a broken program does not get extra noise from this check.
-    fn reject_untagged_scalar_into_any(&mut self, param_ty: &Type, arg_ty: &Type, span: Span) {
-        let p = self.engine.resolve(param_ty);
-        let a = self.engine.resolve(arg_ty);
-        // DELIBERATELY NOT CHECKED AT THE TOP LEVEL. A bare `Type::Error`
-        // parameter is ALSO how the polymorphic builtins (`to_string`, `abs`,
-        // `len`) are typed, so checking `(Error, Bool)` directly would reject
-        // `to_string(true)` -- a cascade into ordinary correct code, caught by
-        // `tests/type_soundness.sh`'s `polymorphic_builtins_still_work` probe
-        // before this shipped. Item 24 already covers the direct storage shape
-        // (`let x: any = <bool>`) at `Stmt::Let`. Only CONTAINER positions are
-        // unambiguous: nothing polymorphic is typed `[any]`/`map<_, any>`, so
-        // a concrete `Bool`/`F64` landing inside one is always the item-40 bug.
-        let nested = match (&p, &a) {
-            (Type::Array { element: pe, .. }, Type::Array { element: ae, .. }) => {
-                Self::untagged_scalar_into_any(pe, ae)
+    // ── LEDGER item 6: the `any`-slot rule (see `AnyStore`) ──────────────────
+    //
+    // Item 24 closed the direct `let x: any = <bool>` shape and items 40 / 40b
+    // its call-site container siblings (`[any]`, `map<_, any>`), each at the one
+    // place a concrete type still existed. Item 6 is what those could not reach:
+    // a `str` (or `bool`/`f64`/`f32`) arriving in an `any` slot through ANY other
+    // store, and through a GENERIC parameter, whose concrete type is unknown
+    // where the body is checked. The earlier passes enumerated slot shapes one
+    // by one and each left new ones uncovered; this is a single rule instead:
+    // every store into a declared slot goes through `note_any_store`, every
+    // verdict through `any_flow`, and a generic body's verdicts are re-judged
+    // under each instantiation by `report_any_flows`.
+
+    /// The bare `fn` type (`fn(any) -> any`) is the opaque any-callable every
+    /// polymorphic callback parameter has; it unifies with every function and is
+    /// never a slot.
+    fn is_opaque_callable(params: &[Type], ret: &Type) -> bool {
+        params.len() == 1 && matches!(params[0], Type::Error) && matches!(ret, Type::Error)
+    }
+
+    /// Does `ty` contain the `any` sentinel anywhere in its structure?
+    fn type_has_any(ty: &Type) -> bool {
+        match ty {
+            Type::Error => true,
+            Type::Array { element, .. }
+            | Type::Set { element }
+            | Type::Option { inner: element }
+            | Type::Reference { inner: element, .. }
+            | Type::Shared { inner: element }
+            | Type::Weak { inner: element }
+            | Type::Pointer { inner: element, .. } => Self::type_has_any(element),
+            Type::Tuple { elements } => elements.iter().any(Self::type_has_any),
+            Type::Map { key, value } => Self::type_has_any(key) || Self::type_has_any(value),
+            Type::Result { ok, err } => Self::type_has_any(ok) || Self::type_has_any(err),
+            Type::Struct { generics, .. } | Type::Enum { generics, .. } => {
+                generics.iter().any(Self::type_has_any)
             }
-            (Type::Set { element: pe }, Type::Set { element: ae }) => {
-                Self::untagged_scalar_into_any(pe, ae)
+            // The opaque callable is `fn(any) -> any`: its `any` parameter and
+            // result are slots like any other (`any_flow` decides who may fill them).
+            Type::Function { params, ret, .. } => {
+                params.iter().any(Self::type_has_any) || Self::type_has_any(ret)
             }
-            (Type::Option { inner: pi }, Type::Option { inner: ai }) => {
-                Self::untagged_scalar_into_any(pi, ai)
-            }
-            (Type::Tuple { elements: pv }, Type::Tuple { elements: av }) => pv
-                .iter()
-                .zip(av.iter())
-                .find_map(|(x, y)| Self::untagged_scalar_into_any(x, y)),
-            (Type::Map { key: pk, value: pv }, Type::Map { key: ak, value: av }) => {
-                Self::untagged_scalar_into_any(pk, ak)
-                    .or_else(|| Self::untagged_scalar_into_any(pv, av))
-            }
-            (Type::Result { ok: po, err: pe }, Type::Result { ok: ao, err: ae }) => {
-                Self::untagged_scalar_into_any(po, ao)
-                    .or_else(|| Self::untagged_scalar_into_any(pe, ae))
-            }
-            _ => None,
-        };
-        if let Some(bad) = nested {
-            let msg = if bad == Type::Str {
-                // LEDGER item 40b: a `str` is already i64-shaped (a pointer),
-                // so the handle survives the erasure intact -- unlike
-                // Bool/F64/F32 the value is NOT corrupted. The bug is at the
-                // READ side: `to_string`/`std::fmt::format` on an `any` slot
-                // treats it as a bare i64 and prints the raw pointer instead
-                // of dereferencing it as a string (measured: `log_event(["hello"])`
-                // printed `140698792906752`, not `hello`).
-                format!(
-                    "cannot pass a `{bad}` value through an `any` slot -- `any` is erased to a bare i64 at runtime with no type tag, and a `{bad}` handle is itself i64-shaped, so it survives the erasure but renders as a raw pointer when read back (e.g. via `to_string`), not as text. Use a concrete element type (e.g. `[{bad}]`) instead of `[any]`, or convert to a final form (e.g. `to_string(..)`) before passing it"
-                )
-            } else {
-                format!(
-                    "cannot pass a `{bad}` value through an `any` slot -- `any` is erased to a bare i64 at runtime with no type tag, and `{bad}`'s native representation is not i64-compatible, so the value is reinterpreted rather than converted (measured: the same program prints a different wrong number on each backend, with no diagnostic). Use a concrete element type (e.g. `[{bad}]`) instead of `[any]`, or convert to a final form (e.g. `to_string(..)`) before passing it"
-                )
-            };
-            self.error_with_code(msg, span, kryos_errors::codes::E0110);
+            _ => false,
         }
     }
 
-    /// Walk a parameter type and an argument type in parallel, looking for a
-    /// non-i64-shaped scalar on the ARGUMENT side sitting where the PARAMETER
-    /// side is the `any` sentinel. Returns the offending scalar type.
-    fn untagged_scalar_into_any(p: &Type, a: &Type) -> Option<Type> {
-        match (p, a) {
-            (Type::Error, Type::Bool) => Some(Type::Bool),
-            (Type::Error, Type::F64) => Some(Type::F64),
-            (Type::Error, Type::F32) => Some(Type::F32),
-            // LEDGER item 40b: closed. Previously deliberately excluded here
-            // because `[any]` still appeared in live stdlib signatures
-            // (`std::iter::count`, `std::result::to_array`) -- both migrated
-            // to a real generic `<T>` (2026-08-15), so the last legitimate
-            // `str`-through-`[any]` shape is gone and this can reject.
-            (Type::Error, Type::Str) => Some(Type::Str),
-            (Type::Array { element: pe, .. }, Type::Array { element: ae, .. }) => {
-                Self::untagged_scalar_into_any(pe, ae)
-            }
-            (Type::Set { element: pe }, Type::Set { element: ae }) => {
-                Self::untagged_scalar_into_any(pe, ae)
-            }
-            (Type::Option { inner: pi }, Type::Option { inner: ai }) => {
-                Self::untagged_scalar_into_any(pi, ai)
-            }
-            (Type::Tuple { elements: pv }, Type::Tuple { elements: av }) => pv
-                .iter()
-                .zip(av.iter())
-                .find_map(|(x, y)| Self::untagged_scalar_into_any(x, y)),
-            (
-                Type::Map {
-                    key: pk,
-                    value: pv,
-                },
-                Type::Map {
-                    key: ak,
-                    value: av,
-                },
-            ) => Self::untagged_scalar_into_any(pk, ak)
-                .or_else(|| Self::untagged_scalar_into_any(pv, av)),
-            (
-                Type::Result {
-                    ok: po,
-                    err: pe,
-                },
-                Type::Result {
-                    ok: ao,
-                    err: ae,
-                },
-            ) => Self::untagged_scalar_into_any(po, ao)
-                .or_else(|| Self::untagged_scalar_into_any(pe, ae)),
-            _ => None,
+    /// Record the store of a value of type `val` into the declared slot `slot`
+    /// (a no-op unless the slot is, or contains, `any`). Judged at the end of
+    /// the check, when every type var has had its chance to bind.
+    fn note_any_store(&mut self, slot: &Type, val: &Type, span: Span, kind: AnyStore) {
+        // The stdlib's own bodies are the trusted bridge: `Result`/`Option` carry
+        // an `any` payload by design (typed through `stdlib_bridge_generics`).
+        // Free functions only: the stdlib marks its functions by name, and a user
+        // METHOD that shares a name with an imported stdlib function is user code.
+        if self.current_self_type.is_none()
+            && self.current_function_name.as_deref().is_some_and(is_stdlib_fn)
+        {
+            return;
         }
+        let slot = self.engine.resolve(slot);
+        // A generic struct/enum value coerced to `dyn Trait` puts the impl's methods for THAT
+        // instantiation into the vtable (`go(W { v: "hi" })` with `fn go(s: dyn Sink)`), so
+        // the stores in the impl's bodies are judged under it, like a call through a bound.
+        if let Type::DynTrait { trait_name } = &slot {
+            let v = self.engine.resolve(val);
+            if matches!(&v, Type::Struct { generics, .. } | Type::Enum { generics, .. } if !generics.is_empty())
+            {
+                let methods: Vec<String> = self
+                    .env
+                    .lookup_trait(trait_name)
+                    .map(|t| t.methods.iter().map(|m| m.name.clone()).collect())
+                    .unwrap_or_default();
+                for method in methods {
+                    self.any_dispatches.push(AnyDispatch {
+                        method,
+                        recv: v.clone(),
+                        scope: self.current_any_scope,
+                        span,
+                    });
+                }
+            }
+        }
+        // The slot's own `any` is what a `str` is judged against; a function VALUE's `any`
+        // parameter is an `any` slot too, one the slot's callers fill (`for_each(xs, pr)`
+        // with `fn pr(a: any)`), so a value that carries `any` is recorded as well.
+        if !Self::type_has_any(&slot) && !Self::type_has_any(&self.engine.resolve(val)) {
+            return;
+        }
+        self.any_events.push(AnyEvent {
+            slot,
+            val: val.clone(),
+            span,
+            kind,
+            scope: self.current_any_scope,
+        });
+    }
+
+    /// Record the store of call argument `arg_ty` into parameter `param_ty`.
+    /// `callee` is the callee's plain name and the parameter's index when the
+    /// call names a function directly; `None` for a call through a value (a
+    /// closure local or parameter, a fn-typed field, a returned function) and
+    /// for methods, whose parameters are always user-declared.
+    ///
+    /// A bare `any` PARAMETER is a checked slot only for a user function: the
+    /// polymorphic builtins (`to_string`, `len`, ...) share the `Type::Error`
+    /// parameter shape and render by the argument's static type, and the
+    /// stdlib's `any` bridge API (`std::result::ok(val: any)`) hands payloads
+    /// through without rendering them. Nested positions (`[any]`,
+    /// `map<_, any>`) were checked for every callee since items 40 / 40b and
+    /// stay so.
+    fn note_arg_store(
+        &mut self,
+        param_ty: &Type,
+        arg_ty: &Type,
+        span: Span,
+        callee: Option<(&str, usize)>,
+    ) {
+        let (root, str_ok) = match callee {
+            None => (true, false),
+            Some((name, idx)) => {
+                if self.callee_is_bridge(name) {
+                    (false, false)
+                } else {
+                    (
+                        true,
+                        self.any_str_safe_params.contains(&(name.to_string(), idx)),
+                    )
+                }
+            }
+        };
+        self.note_any_store(param_ty, arg_ty, span, AnyStore::Arg { root, str_ok });
+        self.note_arg_witnesses(param_ty, arg_ty, span);
+    }
+
+    /// Is a call to the plain name `name` a call to a polymorphic builtin or to
+    /// a stdlib function (the `any` bridge), as opposed to a user function or a
+    /// fn-typed local or parameter (which shadows any function)? The bridge's
+    /// bare `any` / opaque `fn` parameters are not slots.
+    fn callee_is_bridge(&self, name: &str) -> bool {
+        if self.env.lookup_var(name).is_some() {
+            return false;
+        }
+        match self.env.lookup_function(name) {
+            Some(sig) => sig.own_cap_var == self.builtin_cap_var || is_stdlib_fn(name),
+            None => true,
+        }
+    }
+
+    /// Does `ty` mention any type variable (outside a function type)?
+    fn mentions_var(ty: &Type) -> bool {
+        match ty {
+            Type::Var(_) => true,
+            Type::Array { element, .. }
+            | Type::Set { element }
+            | Type::Option { inner: element }
+            | Type::Reference { inner: element, .. }
+            | Type::Shared { inner: element }
+            | Type::Weak { inner: element }
+            | Type::Pointer { inner: element, .. } => Self::mentions_var(element),
+            Type::Tuple { elements } => elements.iter().any(Self::mentions_var),
+            Type::Map { key, value } => Self::mentions_var(key) || Self::mentions_var(value),
+            Type::Result { ok, err } => Self::mentions_var(ok) || Self::mentions_var(err),
+            Type::Struct { generics, .. } | Type::Enum { generics, .. } => {
+                generics.iter().any(Self::mentions_var)
+            }
+            _ => false,
+        }
+    }
+
+    /// What argument type `a` has at every type variable of the parameter type
+    /// `p` (a parallel walk), and whether the variable is the whole parameter.
+    fn generic_witnesses(p: &Type, a: &Type, root: bool, out: &mut Vec<(u32, bool, Type)>) {
+        match (p, a) {
+            (Type::Var(v), a) => out.push((*v, root, a.clone())),
+            (Type::Array { element: s, .. }, Type::Array { element: v, .. })
+            | (Type::Set { element: s }, Type::Set { element: v })
+            | (Type::Option { inner: s }, Type::Option { inner: v })
+            | (Type::Shared { inner: s }, Type::Shared { inner: v })
+            | (Type::Weak { inner: s }, Type::Weak { inner: v })
+            | (Type::Reference { inner: s, .. }, Type::Reference { inner: v, .. })
+            | (Type::Pointer { inner: s, .. }, Type::Pointer { inner: v, .. }) => {
+                Self::generic_witnesses(s, v, false, out)
+            }
+            (Type::Tuple { elements: s }, Type::Tuple { elements: v }) if s.len() == v.len() => {
+                for (x, y) in s.iter().zip(v.iter()) {
+                    Self::generic_witnesses(x, y, false, out);
+                }
+            }
+            (Type::Map { key: sk, value: sv }, Type::Map { key: vk, value: vv }) => {
+                Self::generic_witnesses(sk, vk, false, out);
+                Self::generic_witnesses(sv, vv, false, out);
+            }
+            (Type::Result { ok: so, err: se }, Type::Result { ok: vo, err: ve }) => {
+                Self::generic_witnesses(so, vo, false, out);
+                Self::generic_witnesses(se, ve, false, out);
+            }
+            (Type::Struct { name: a, generics: s }, Type::Struct { name: b, generics: v })
+            | (Type::Enum { name: a, generics: s }, Type::Enum { name: b, generics: v })
+                if a == b && s.len() == v.len() =>
+            {
+                for (x, y) in s.iter().zip(v.iter()) {
+                    Self::generic_witnesses(x, y, false, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Record what the argument `a` bound the type variables of parameter `p`
+    /// to (see `AnyWitness`); only the two kinds `report_any_flows` can use are
+    /// kept: an `any` inside a container argument, and a `str`/`bool`/`f64`/`f32`
+    /// (or a generic parameter, judged under its instantiations) passed whole.
+    fn note_arg_witnesses(&mut self, p: &Type, a: &Type, span: Span) {
+        if !Self::mentions_var(p)
+            || (self.current_self_type.is_none()
+                && self.current_function_name.as_deref().is_some_and(is_stdlib_fn))
+        {
+            return;
+        }
+        let a = self.engine.resolve(a);
+        let mut out = Vec::new();
+        Self::generic_witnesses(p, &a, true, &mut out);
+        for (var, root, ty) in out {
+            let keep = if root {
+                matches!(ty, Type::Str | Type::F64 | Type::F32 | Type::Bool | Type::Var(_))
+            } else {
+                matches!(ty, Type::Error)
+            };
+            if keep {
+                self.any_witnesses.push(AnyWitness {
+                    var,
+                    root,
+                    ty,
+                    span,
+                    scope: self.current_any_scope,
+                });
+            }
+        }
+    }
+
+    /// Record one instantiation of a generic declaration: the checker has just
+    /// freshened `sig`'s template vars (`var_map`, old id -> fresh id). When the
+    /// call has a receiver of a generic struct/enum (`w.show()` with `w:
+    /// Wrap<str>`), the receiver's type arguments also stand for the definition's
+    /// own vars, which an unannotated `self.field` read carries.
+    fn note_any_site(
+        &mut self,
+        sig: &FunctionSig,
+        var_map: &std::collections::HashMap<u32, u32>,
+        receiver: Option<&Type>,
+        span: Span,
+    ) {
+        if sig.own_cap_var == self.builtin_cap_var {
+            return;
+        }
+        let mut map: Vec<(u32, Type)> = var_map
+            .iter()
+            .map(|(old, new)| (*old, Type::Var(*new)))
+            .collect();
+        if let Some(Type::Struct { name, generics } | Type::Enum { name, generics }) = receiver {
+            let def_ids = self
+                .env
+                .lookup_struct(name)
+                .map(|d| d.generic_var_ids.clone())
+                .or_else(|| self.env.lookup_enum(name).map(|d| d.generic_var_ids.clone()));
+            if let Some(ids) = def_ids {
+                if ids.len() == generics.len() {
+                    for (id, g) in ids.iter().zip(generics.iter()) {
+                        map.push((*id, g.clone()));
+                    }
+                }
+            }
+        }
+        if map.is_empty() {
+            return;
+        }
+        self.any_sites.push(AnySite {
+            callee: sig.own_cap_var,
+            map,
+            span,
+            scope: self.current_any_scope,
+        });
+    }
+
+    /// Open the scope of a generic declaration's body (see `AnyScope`). `canon`
+    /// are the template var ids its events mention; `aliases` pairs each
+    /// body-local fresh var with the signature var it stands for.
+    fn enter_any_scope(
+        &mut self,
+        key: u32,
+        name: String,
+        canon: Vec<u32>,
+        aliases: Vec<(u32, u32)>,
+    ) -> Option<usize> {
+        if canon.is_empty() {
+            return None;
+        }
+        self.any_scopes.push(AnyScope {
+            key,
+            name,
+            canon,
+            aliases,
+        });
+        Some(self.any_scopes.len() - 1)
+    }
+
+    /// Walk a declared slot type and the type of the value stored into it in
+    /// parallel, looking for a `str`/`bool`/`f64`/`f32` sitting where the slot
+    /// is `any`. THE rule: every verdict -- at the store itself, or re-judged
+    /// under an instantiation -- is this walk.
+    ///
+    /// `root` is true only for the pair as written (a bare `any` at the root of
+    /// a call parameter may be a polymorphic builtin's, so `AnyPolicy::root`
+    /// decides whether it counts). A generic template var meeting `any` -- bare,
+    /// or hidden inside a container the slot spells out (`[any]` against `T`) --
+    /// is `Pending`: the declaration's instantiations decide.
+    fn any_flow(
+        slot: &Type,
+        val: &Type,
+        root: bool,
+        p: AnyPolicy,
+        tv: &std::collections::HashSet<u32>,
+        depth: u32,
+    ) -> AnyFlow {
+        fn join(a: AnyFlow, b: AnyFlow) -> AnyFlow {
+            match (a, b) {
+                (AnyFlow::Bad(t), _) | (_, AnyFlow::Bad(t)) => AnyFlow::Bad(t),
+                (AnyFlow::Pending, _) | (_, AnyFlow::Pending) => AnyFlow::Pending,
+                _ => AnyFlow::Clean,
+            }
+        }
+        if depth > 32 {
+            return AnyFlow::Clean;
+        }
+        let rec = |s: &Type, v: &Type| Self::any_flow(s, v, false, p, tv, depth + 1);
+        let all = |ss: &[Type], vs: &[Type]| {
+            ss.iter()
+                .zip(vs.iter())
+                .fold(AnyFlow::Clean, |acc, (s, v)| join(acc, rec(s, v)))
+        };
+        match (slot, val) {
+            (Type::Error, v) => {
+                if root && !p.root {
+                    return AnyFlow::Clean;
+                }
+                match v {
+                    Type::Str => {
+                        if root && p.root_str_ok {
+                            AnyFlow::Clean
+                        } else {
+                            AnyFlow::Bad(Type::Str)
+                        }
+                    }
+                    Type::F64 | Type::F32 | Type::Bool => {
+                        if p.scalars {
+                            AnyFlow::Bad(v.clone())
+                        } else {
+                            AnyFlow::Clean
+                        }
+                    }
+                    Type::Var(id) if tv.contains(id) => AnyFlow::Pending,
+                    _ => AnyFlow::Clean,
+                }
+            }
+            (s, Type::Var(id)) if tv.contains(id) && Self::type_has_any(s) => AnyFlow::Pending,
+            (Type::Array { element: s, .. }, Type::Array { element: v, .. })
+            | (Type::Set { element: s }, Type::Set { element: v })
+            | (Type::Option { inner: s }, Type::Option { inner: v })
+            | (Type::Shared { inner: s }, Type::Shared { inner: v })
+            | (Type::Weak { inner: s }, Type::Weak { inner: v })
+            | (Type::Reference { inner: s, .. }, Type::Reference { inner: v, .. })
+            | (Type::Pointer { inner: s, .. }, Type::Pointer { inner: v, .. }) => rec(s, v),
+            (Type::Tuple { elements: s }, Type::Tuple { elements: v }) if s.len() == v.len() => {
+                all(s, v)
+            }
+            (Type::Map { key: sk, value: sv }, Type::Map { key: vk, value: vv }) => {
+                join(rec(sk, vk), rec(sv, vv))
+            }
+            (Type::Result { ok: so, err: se }, Type::Result { ok: vo, err: ve }) => {
+                join(rec(so, vo), rec(se, ve))
+            }
+            // The constructor-built bridge enums (`Some(x)` is `Enum{Option,[T]}`,
+            // `Ok(x)` is `Enum{Result,[T,E]}`, see `stdlib_bridge_generics`)
+            // meeting the builtin `Option<..>` / `Result<..>` slot type.
+            (Type::Option { inner: s }, Type::Enum { name, generics })
+                if name == "Option" && generics.len() == 1 =>
+            {
+                rec(s, &generics[0])
+            }
+            (Type::Result { ok: so, err: se }, Type::Enum { name, generics })
+                if name == "Result" && generics.len() == 2 =>
+            {
+                join(rec(so, &generics[0]), rec(se, &generics[1]))
+            }
+            // A user generic instantiated at `any` (`Wrap<any>`) erases whatever
+            // the concrete instantiation (`Wrap<str>`) holds at that argument.
+            (Type::Struct { name: a, generics: s }, Type::Struct { name: b, generics: v })
+            | (Type::Enum { name: a, generics: s }, Type::Enum { name: b, generics: v })
+                if a == b && s.len() == v.len() =>
+            {
+                all(s, v)
+            }
+            // A function VALUE stored into a function-typed slot: what the closure
+            // yields reaches the slot's return, and what callers pass the slot
+            // reaches the closure's parameters (contravariant: the roles swap).
+            (
+                Type::Function {
+                    params: sp, ret: sr, ..
+                },
+                Type::Function {
+                    params: vp, ret: vr, ..
+                },
+            ) => {
+                // A `bool`/`f64`/`f32` crossing a function boundary is reinterpreted whatever
+                // kind of store moved the function (`let f: fn(f64) = takes_any` included).
+                let fp = AnyPolicy { scalars: true, ..p };
+                let recf = |s: &Type, v: &Type| Self::any_flow(s, v, false, fp, tv, depth + 1);
+                // An opaque SLOT is `fn(any) -> any`: what the value returns lands in an
+                // `any` result (its parameters take `any` in, the trusted direction). A
+                // builtin's or the stdlib's own opaque callback parameter is the `any` bridge
+                // (`unwrap_or_else(r, || "d")`) and stays a non-slot.
+                if Self::is_opaque_callable(sp, sr) {
+                    return if root && !p.root {
+                        AnyFlow::Clean
+                    } else {
+                        recf(sr, vr)
+                    };
+                }
+                // An opaque VALUE takes `any` for whatever the slot's callers pass, whatever
+                // the arity; what it returns is the trusted direction.
+                if Self::is_opaque_callable(vp, vr) {
+                    return sp
+                        .iter()
+                        .fold(recf(sr, vr), |acc, s| join(acc, recf(&Type::Error, s)));
+                }
+                if sp.len() != vp.len() {
+                    return AnyFlow::Clean;
+                }
+                sp.iter()
+                    .zip(vp.iter())
+                    .fold(recf(sr, vr), |acc, (s, v)| join(acc, recf(v, s)))
+            }
+            _ => AnyFlow::Clean,
+        }
+    }
+
+    /// Replace every `Var(id)` of `ty` that `map` names. One pass: an image is
+    /// never substituted again.
+    fn any_subst(ty: &Type, map: &std::collections::HashMap<u32, Type>) -> Type {
+        if map.is_empty() {
+            return ty.clone();
+        }
+        let sub = |t: &Type| Box::new(Self::any_subst(t, map));
+        let subs = |ts: &[Type]| ts.iter().map(|t| Self::any_subst(t, map)).collect::<Vec<_>>();
+        match ty {
+            Type::Var(id) => map.get(id).cloned().unwrap_or_else(|| ty.clone()),
+            Type::Array { element, size } => Type::Array {
+                element: sub(element),
+                size: *size,
+            },
+            Type::Tuple { elements } => Type::Tuple {
+                elements: subs(elements),
+            },
+            Type::Map { key, value } => Type::Map {
+                key: sub(key),
+                value: sub(value),
+            },
+            Type::Set { element } => Type::Set {
+                element: sub(element),
+            },
+            Type::Option { inner } => Type::Option { inner: sub(inner) },
+            Type::Result { ok, err } => Type::Result {
+                ok: sub(ok),
+                err: sub(err),
+            },
+            Type::Struct { name, generics } => Type::Struct {
+                name: name.clone(),
+                generics: subs(generics),
+            },
+            Type::Enum { name, generics } => Type::Enum {
+                name: name.clone(),
+                generics: subs(generics),
+            },
+            Type::Function { params, ret, caps } => Type::Function {
+                params: subs(params),
+                ret: sub(ret),
+                caps: caps.clone(),
+            },
+            Type::Reference { inner, mutable } => Type::Reference {
+                inner: sub(inner),
+                mutable: *mutable,
+            },
+            Type::Shared { inner } => Type::Shared { inner: sub(inner) },
+            Type::Weak { inner } => Type::Weak { inner: sub(inner) },
+            Type::Pointer { inner, mutable } => Type::Pointer {
+                inner: sub(inner),
+                mutable: *mutable,
+            },
+            _ => ty.clone(),
+        }
+    }
+
+    /// The E0110 for one erasing flow. `via` is `(the store's span, the generic
+    /// declaration)` when the flow was decided under an instantiation, in which
+    /// case `at` is the instantiating call.
+    fn any_diag(
+        kind: AnyStore,
+        bad: &Type,
+        at: Span,
+        via: Option<(Span, &str)>,
+        through_fn: bool,
+    ) -> Diagnostic {
+        let what = kind.what();
+        let why = if *bad == Type::Str {
+            "A `str` handle is itself i64-shaped, so it survives the erasure but prints as a raw pointer (not the text) when read back through `to_string`, `println` or interpolation.".to_string()
+        } else {
+            format!("`{bad}`'s native representation is not i64-compatible, so the value is reinterpreted rather than converted (the same program prints a different wrong number on each backend, with no diagnostic).")
+        };
+        let fix = format!(
+            "Give the slot its concrete type (`{bad}` instead of `any`) or a generic `<T>`, or convert the value to its final form (e.g. `to_string(..)`) before erasing it."
+        );
+        let diag = match via {
+            None => Diagnostic::error(format!(
+                "cannot store a `{bad}` value in an `any` slot ({what}) -- `any` is erased to a bare i64 at runtime with no type tag. {why} {fix}"
+            ))
+            .with_label(at, format!("this `{bad}` reaches an `any` slot"))
+            .with_code(kryos_errors::codes::E0110),
+            Some((store, name)) => Diagnostic::error(format!(
+                "cannot instantiate `{name}` with a `{bad}` here -- its body stores that generic value in an `any` slot ({what}), and `any` is erased to a bare i64 at runtime with no type tag. {why} {fix}"
+            ))
+            .with_label(at, format!("`{name}` is instantiated with `{bad}` here"))
+            .with_label(store, "the value reaches an `any` slot here")
+            .with_code(kryos_errors::codes::E0110),
+        };
+        if through_fn {
+            diag.with_note(format!(
+                "the `any` is a function's parameter or result: a bare `fn` is `fn(any) -> any`, and a function declared with an `any` parameter or result has an `any` slot there. Type the callback (`fn({bad}) -> {bad}`), or make it generic (`fn(T) -> T` with `<T>`), so nothing is erased."
+            ))
+        } else {
+            diag
+        }
+    }
+
+    /// Does `ty` contain a function type anywhere in its structure?
+    fn type_has_fn(ty: &Type) -> bool {
+        match ty {
+            Type::Function { .. } => true,
+            Type::Array { element, .. }
+            | Type::Set { element }
+            | Type::Option { inner: element }
+            | Type::Reference { inner: element, .. }
+            | Type::Shared { inner: element }
+            | Type::Weak { inner: element }
+            | Type::Pointer { inner: element, .. } => Self::type_has_fn(element),
+            Type::Tuple { elements } => elements.iter().any(Self::type_has_fn),
+            Type::Map { key, value } => Self::type_has_fn(key) || Self::type_has_fn(value),
+            Type::Result { ok, err } => Self::type_has_fn(ok) || Self::type_has_fn(err),
+            Type::Struct { generics, .. } | Type::Enum { generics, .. } => {
+                generics.iter().any(Self::type_has_fn)
+            }
+            _ => false,
+        }
+    }
+
+    /// End-of-check: judge every recorded store (see `AnyStore`). A store whose
+    /// types are concrete is judged where it was written; one that still depends
+    /// on a generic parameter is re-judged under each instantiation of its
+    /// declaration, recursively up the chain of generic callers, and reported at
+    /// the call that makes it concrete.
+    fn report_any_flows(&mut self) {
+        if self.any_events.is_empty() && self.any_witnesses.is_empty() {
+            return;
+        }
+        let mut events = std::mem::take(&mut self.any_events);
+        let sites = std::mem::take(&mut self.any_sites);
+        let scopes = std::mem::take(&mut self.any_scopes);
+        // A type var some container argument bound to `any` is an `any` slot for
+        // every value the same call passed whole for it (`put(any_array, "hi")`).
+        let witnesses = std::mem::take(&mut self.any_witnesses);
+        let any_vars: std::collections::HashSet<u32> =
+            witnesses.iter().filter(|w| !w.root).map(|w| w.var).collect();
+        for w in witnesses.iter().filter(|w| w.root && any_vars.contains(&w.var)) {
+            events.push(AnyEvent {
+                slot: Type::Error,
+                val: w.ty.clone(),
+                span: w.span,
+                kind: AnyStore::Arg {
+                    root: true,
+                    str_ok: false,
+                },
+                scope: w.scope,
+            });
+        }
+        let dispatches = std::mem::take(&mut self.any_dispatches);
+        let judge = AnyJudge::new(&self.engine, &self.env, &scopes, &sites, &events, &dispatches);
+        let mut out: Vec<Diagnostic> = Vec::new();
+        let mut reported: std::collections::HashSet<(Span, Span)> = std::collections::HashSet::new();
+        for ev in &events {
+            let slot = judge.canon(&ev.slot, ev.scope);
+            let val = judge.canon(&ev.val, ev.scope);
+            let tv = judge.template_vars(ev.scope);
+            match Self::any_flow(&slot, &val, true, ev.kind.policy(), tv, 0) {
+                AnyFlow::Bad(bad) => {
+                    if reported.insert((ev.span, ev.span)) {
+                        out.push(Self::any_diag(
+                            ev.kind,
+                            &bad,
+                            ev.span,
+                            None,
+                            Self::type_has_fn(&slot) || Self::type_has_fn(&val),
+                        ));
+                    }
+                }
+                AnyFlow::Pending => {
+                    if let Some(scope) = ev.scope {
+                        let mut seen = std::collections::HashSet::new();
+                        judge.instantiate(ev, slot, val, scope, 0, &mut seen, &mut reported, &mut out);
+                    }
+                }
+                AnyFlow::Clean => {}
+            }
+        }
+        // A method call on a bounded generic parameter resolves to the trait's impl
+        // only under an instantiation: judge those at every instantiating site.
+        let mut seen = std::collections::HashSet::new();
+        for site in &sites {
+            let Some(&k) = judge.scope_by_key.get(&site.callee) else {
+                continue;
+            };
+            let map: std::collections::HashMap<u32, Type> = site
+                .map
+                .iter()
+                .map(|(old, img)| (*old, judge.canon(img, site.scope)))
+                .collect();
+            judge.dispatch(k, &map, site.scope, site.span, 0, &mut seen, &mut reported, &mut out);
+        }
+        // A `dyn Trait` coercion outside any generic declaration is its own instantiation.
+        let no_map = std::collections::HashMap::new();
+        for (di, d) in dispatches.iter().enumerate() {
+            if d.scope.is_none() {
+                judge.dispatch_one(di, None, &no_map, None, d.span, 0, &mut seen, &mut reported, &mut out);
+            }
+        }
+        self.diagnostics.extend(out);
     }
 
     /// `@pure` enforcement for a free-function / builtin callee identified by
@@ -1278,6 +2470,13 @@ impl TypeChecker {
             exported: self.exported_expr_types.len(),
             unbindable: self.unbindable_calls.len(),
             bridge: self.bridge_open_vars.len(),
+            any: (
+                self.any_events.len(),
+                self.any_sites.len(),
+                self.any_scopes.len(),
+                self.any_witnesses.len(),
+                self.any_dispatches.len(),
+            ),
         }
     }
 
@@ -1292,6 +2491,11 @@ impl TypeChecker {
         self.exported_expr_types.truncate(marks.exported);
         self.unbindable_calls.truncate(marks.unbindable);
         self.bridge_open_vars.truncate(marks.bridge);
+        self.any_events.truncate(marks.any.0);
+        self.any_sites.truncate(marks.any.1);
+        self.any_scopes.truncate(marks.any.2);
+        self.any_witnesses.truncate(marks.any.3);
+        self.any_dispatches.truncate(marks.any.4);
     }
 
     /// Type-check an entire module.
@@ -1602,12 +2806,19 @@ impl TypeChecker {
         // discarded so the real pass below is the only one that reports.
         let diag_mark = self.diagnostics.len();
         let deny_marks = self.engine.deny_marks();
+        let any_marks = self.pass_marks().any;
         for decl in &module.declarations {
             if matches!(decl, Decl::Actor { .. }) {
                 self.check_decl(decl);
             }
         }
         self.diagnostics.truncate(diag_mark);
+        // The item-6 records of a pass whose diagnostics are discarded go with it.
+        self.any_events.truncate(any_marks.0);
+        self.any_sites.truncate(any_marks.1);
+        self.any_scopes.truncate(any_marks.2);
+        self.any_witnesses.truncate(any_marks.3);
+        self.any_dispatches.truncate(any_marks.4);
         // The `deny!` blocks and references this pass filed belong to a pass whose
         // diagnostics are discarded; the real pass below files them again.
         self.engine.truncate_denies(deny_marks);
@@ -1756,8 +2967,32 @@ impl TypeChecker {
         }
     }
 
+    /// Note which top-level declaration is being registered or checked: the
+    /// OUTERMOST one only, since a nested call (an impl's methods, an extern
+    /// block's items) belongs to the top-level declaration that holds it. Returns
+    /// whether this call is the outermost, for `leave_decl`.
+    fn enter_decl(&mut self, decl: &Decl) -> bool {
+        if self.cur_decl_addr != 0 {
+            return false;
+        }
+        self.cur_decl_addr = decl as *const Decl as usize;
+        true
+    }
+
+    fn leave_decl(&mut self, outermost: bool) {
+        if outermost {
+            self.cur_decl_addr = 0;
+        }
+    }
+
     /// Register a declaration in the environment (forward declaration pass).
     fn register_decl(&mut self, decl: &Decl) {
+        let outermost = self.enter_decl(decl);
+        self.register_decl_inner(decl);
+        self.leave_decl(outermost);
+    }
+
+    fn register_decl_inner(&mut self, decl: &Decl) {
         match decl {
             Decl::Function {
                 name,
@@ -1838,6 +3073,21 @@ impl TypeChecker {
                         {
                             self.dyn_container_reject_params
                                 .insert((name.clone(), i));
+                        }
+                        // LEDGER item 6: an `any` parameter the body uses only as
+                        // the haystack of `contains(p, ..)` takes a `str` correctly.
+                        if matches!(
+                            p.ty.as_ref(),
+                            Some(TypeExpr::Simple { name: tn, .. }) if tn == "any" || tn == "Any"
+                        ) {
+                            if let Some(b) = body.as_ref() {
+                                if Self::param_used_only_as_contains_haystack(
+                                    &format!("{b:?}"),
+                                    &p.name,
+                                ) {
+                                    self.any_str_safe_params.insert((name.clone(), i));
+                                }
+                            }
                         }
                         (p.name.clone(), ty)
                     })
@@ -2442,6 +3692,12 @@ impl TypeChecker {
                     } else if let Err(diag) = self.engine.unify(&decl_ty, &inferred_ty, *span) {
                         self.diagnostics.push(diag);
                     }
+                    // LEDGER item 6: a module-level `let X: any = <str>` is a
+                    // store like any other (a global cannot refine: it is
+                    // lowered once, erased).
+                    let any_annot = matches!(self.engine.resolve(&decl_ty), Type::Error);
+                    let kind = if any_annot { AnyStore::LetAny } else { AnyStore::LetAnn };
+                    self.note_any_store(&decl_ty, &inferred_ty, *span, kind);
                     self.check_int_literal_range(&decl_ty, value, *span);
                     decl_ty
                 } else {
@@ -2752,7 +4008,9 @@ impl TypeChecker {
         if generic {
             self.generic_scope_depth += 1;
         }
+        let outermost = self.enter_decl(decl);
         self.check_decl_inner(decl);
+        self.leave_decl(outermost);
         if generic {
             self.generic_scope_depth -= 1;
         }
@@ -2782,9 +4040,11 @@ impl TypeChecker {
                 // Record trait bounds so method calls on this type var can be
                 // resolved through the bound trait's method signatures.
                 let mut bound_var_ids: Vec<u32> = Vec::new();
+                let mut body_tv_ids: Vec<u32> = Vec::new();
                 for gp in generics {
                     let tv = self.engine.fresh_var();
                     if let Type::Var(id) = &tv {
+                        body_tv_ids.push(*id);
                         if !gp.bounds.is_empty() {
                             self.generic_var_bounds.insert(*id, gp.bounds.clone());
                             bound_var_ids.push(*id);
@@ -2795,6 +4055,26 @@ impl TypeChecker {
 
                 // Bind parameters in function scope.
                 let sig = self.env.lookup_function(name).cloned();
+                // LEDGER item 6: a generic body's `any`-slot stores are judged under
+                // each instantiation (see `AnyStore`); `let y: T` in the body names a
+                // fresh var, an alias of the signature's `T`.
+                let prev_any_scope = self.current_any_scope;
+                self.current_any_scope = match &sig {
+                    Some(s) if !s.generic_var_ids.is_empty() => {
+                        let aliases = body_tv_ids
+                            .iter()
+                            .copied()
+                            .zip(s.generic_var_ids.iter().copied())
+                            .collect();
+                        self.enter_any_scope(
+                            s.own_cap_var,
+                            name.clone(),
+                            s.generic_var_ids.clone(),
+                            aliases,
+                        )
+                    }
+                    _ => None,
+                };
                 if let Some(ref sig) = sig {
                     for (pname, pty) in &sig.params {
                         self.env.define_var(pname.clone(), pty.clone());
@@ -2829,6 +4109,7 @@ impl TypeChecker {
                 }
                 self.cap_accum_stack.push(crate::ty::CapRow::empty());
                 self.check_block(body);
+                self.current_any_scope = prev_any_scope;
                 let fn_caps = self.cap_accum_stack.pop().unwrap_or_else(crate::ty::CapRow::empty);
                 if std::env::var("KRYOS_ROW_TRACE").is_ok() {
                     eprintln!("[row] fn {} = {}", name, self.engine.resolve_cap_row(&fn_caps).display());
@@ -2961,6 +4242,7 @@ impl TypeChecker {
                         self.engine.mark_input_storage(&param_tys);
                         self.engine.mark_returned_fn_storage(&hs.ret);
                     }
+                    Self::collect_tail_stmts(&h.body, &mut self.fn_tail_stmts);
                     self.cap_accum_stack.push(crate::ty::CapRow::empty());
                     self.check_block(&h.body);
                     let handler_caps = self.cap_accum_stack.pop().unwrap_or_else(crate::ty::CapRow::empty);
@@ -3004,10 +4286,15 @@ impl TypeChecker {
                 // mention them (`let x: T = ...`, `-> T` in the fallback
                 // path) resolve. No-op for concrete impls.
                 let scoped_impl_generics = !impl_generics.is_empty();
+                // LEDGER item 6: the body-local vars standing for the impl's `T`s.
+                let mut impl_body_tv_ids: Vec<u32> = Vec::new();
                 if scoped_impl_generics {
                     self.env.push_scope();
                     for gp in impl_generics {
                         let tv = self.engine.fresh_var();
+                        if let Type::Var(id) = &tv {
+                            impl_body_tv_ids.push(*id);
+                        }
                         self.env.define_var(gp.name.clone(), tv);
                     }
                 }
@@ -3281,8 +4568,30 @@ impl TypeChecker {
                                 sig.params.iter().map(|(_, t)| t.clone()).collect();
                             self.engine.mark_input_storage(&param_tys);
                             self.engine.mark_returned_fn_storage(&sig.ret);
+                            // LEDGER item 6: the method's template vars are the impl's
+                            // own plus the target definition's (an unannotated
+                            // `self.field` read carries the definition's var).
+                            let mut canon = sig.generic_var_ids.clone();
+                            if let Some(d) = self.env.lookup_struct(target) {
+                                canon.extend(d.generic_var_ids.iter().copied());
+                            } else if let Some(d) = self.env.lookup_enum(target) {
+                                canon.extend(d.generic_var_ids.iter().copied());
+                            }
+                            let aliases = impl_body_tv_ids
+                                .iter()
+                                .copied()
+                                .zip(sig.generic_var_ids.iter().copied())
+                                .collect();
+                            let prev_any_scope = self.current_any_scope;
+                            self.current_any_scope = self.enter_any_scope(
+                                sig.own_cap_var,
+                                format!("{target}.{mname}"),
+                                canon,
+                                aliases,
+                            );
                             self.cap_accum_stack.push(crate::ty::CapRow::empty());
                             self.check_block(body);
+                            self.current_any_scope = prev_any_scope;
                             let method_caps = self
                                 .cap_accum_stack
                                 .pop()
@@ -3718,7 +5027,53 @@ impl TypeChecker {
                         if let Some(v) = value.as_ref() {
                             self.check_int_literal_range(&decl, v, *span);
                         }
-                        decl
+                        // LEDGER item 6: the store into the annotation's slot. A type alias
+                        // of `any` is the same slot (it resolves to the sentinel) but is not
+                        // the literal `any`: the item-24 check above and the `str` refinement
+                        // below are keyed to the literal, so the alias is judged strictly.
+                        let literal_any = matches!(
+                            ty.as_ref(),
+                            Some(TypeExpr::Simple { name: tn, .. }) if tn == "any" || tn == "Any"
+                        );
+                        let any_annot =
+                            literal_any || matches!(self.engine.resolve(&decl), Type::Error);
+                        let mut refined = false;
+                        if any_annot {
+                            match self.engine.resolve(&inferred) {
+                                // Reported just above for the literal `any` (item 24).
+                                Type::Bool | Type::F64 | Type::F32 => {
+                                    if !literal_any {
+                                        self.note_any_store(&decl, &inferred, *span, AnyStore::LetAny);
+                                    }
+                                }
+                                // An IMMUTABLE `let x: any = <str>` has exactly one value
+                                // for its whole life, so its concrete type is statically
+                                // known even though `any` carries no runtime tag: the
+                                // binding keeps `str` (checker env AND MIR slot) and
+                                // `to_string(x)` / `println(x)` print the text. Every
+                                // other store into an `any` slot is judged by
+                                // `report_any_flows`.
+                                Type::Str if literal_any && !*mutable && pattern.is_none() => {
+                                    refined = true
+                                }
+                                // A `let mut` can be reassigned to another type, so it
+                                // stays the erased slot; and a generic initializer is
+                                // judged under each instantiation (a shared generic
+                                // body is lowered once, erased, so it cannot refine).
+                                Type::Str | Type::Var(_) => {
+                                    self.note_any_store(&decl, &inferred, *span, AnyStore::LetAny);
+                                }
+                                _ => {}
+                            }
+                        } else if ty.is_some() {
+                            self.note_any_store(&decl, &inferred, *span, AnyStore::LetAnn);
+                        }
+                        if refined {
+                            self.resolved_let_types.insert(*span, Type::Str);
+                            Type::Str
+                        } else {
+                            decl
+                        }
                     }
                     (Some(decl), None) => decl,
                     (None, Some(inferred)) => self.generalize_binding_type(inferred),
@@ -3837,7 +5192,7 @@ impl TypeChecker {
                 target,
                 value,
                 span,
-                ..
+                op,
             } => {
                 let target_ty = self.infer_expr(target);
                 let mut value_ty = self.infer_expr(value);
@@ -3858,6 +5213,10 @@ impl TypeChecker {
                 {
                     value_ty = Type::F32;
                 }
+                // LEDGER item 6: a store into an `any` local, field or element (a
+                // compound `a += [..]` stores its operand into the slot too).
+                let _ = op;
+                self.note_any_store(&target_ty, &value_ty, *span, AnyStore::Assign);
                 if let Err(diag) = self.engine.unify(&target_ty, &value_ty, *span) {
                     self.diagnostics.push(diag);
                 }
@@ -3919,6 +5278,10 @@ impl TypeChecker {
                     .map(|v| self.infer_expr(v))
                     .unwrap_or(Type::Void);
 
+                // LEDGER item 6: the store into the declared return slot.
+                if let (Some(expected), false) = (self.current_return_type.clone(), self.any_ret_exempt) {
+                    self.note_any_store(&expected, &ret_ty, *span, AnyStore::Ret);
+                }
                 if let Some(ref expected) = self.current_return_type {
                     if let Err(mut diag) = self.engine.unify(expected, &ret_ty, *span) {
                         // Enhance error message with function context.
@@ -4067,6 +5430,14 @@ impl TypeChecker {
                     );
                 }
                 let ty = self.infer_expr(expr);
+                // LEDGER item 6: the tail statement of a fn / method / handler
+                // body is its implicit return value, which nothing unifies with
+                // the declared return type.
+                if self.fn_tail_stmts.contains(&(stmt as *const Stmt as usize)) && !self.any_ret_exempt {
+                    if let Some(ret) = self.current_return_type.clone() {
+                        self.note_any_store(&ret, &ty, expr.span(), AnyStore::Ret);
+                    }
+                }
                 // must-use lint (W0400): discarding a `Tracked<T>` value as a
                 // statement silently drops its provenance/lineage chain. The
                 // tracked stdlib fns are functional (each returns a NEW Tracked),
@@ -5383,6 +6754,226 @@ impl TypeChecker {
         }
     }
 
+    /// Builtin method sugar: `recv.f(args)` on a builtin receiver is the call
+    /// `f(recv, args)` of the global builtin `f` (see `builtin_methods.rs`).
+    /// Returns the call's type when the sugar applies, and records the call site
+    /// so `elaborate_builtin_methods` rewrites it; `None` leaves the method call to
+    /// the ordinary resolution and its E0107.
+    ///
+    /// The receiver was typed once by the caller. The call is checked by the one
+    /// code path every call goes through, by synthesizing the ordinary call and
+    /// handing it the receiver's type for its first argument, so the argument
+    /// rules, the capability row, the `@pure` rule and the exported types are the
+    /// global call's own, not a second implementation of them.
+    fn try_builtin_method_sugar(
+        &mut self,
+        object: &Expr,
+        method: &str,
+        args: &[Expr],
+        span: Span,
+        recv: &Type,
+    ) -> Option<Type> {
+        if !is_builtin_method_name(method) || !builtin_accepts_receiver(method, recv) {
+            return None;
+        }
+        // A builtin that carries authority is never spelled as a method: the
+        // sugar must not be a way to reach one. (None of the list does; this is
+        // the guard for the next edit of the list.)
+        if kryos_capabilities::required_capability_for_builtin(method).is_some() {
+            return None;
+        }
+        // The receiver's own method wins. A method declared for a builtin type
+        // cannot be called with method syntax yet, so the spelling steps aside
+        // (E0107 with a note) rather than call the builtin where the program
+        // wrote its own method.
+        if self.user_impl_for_builtin_receiver(method, recv).is_some() {
+            return None;
+        }
+        // The plain name must still mean the builtin here. A variable of that
+        // name, a function declared or imported with it, or an enum variant named
+        // so (a bare `f(..)` is lowered as the variant) would capture the
+        // rewritten call: that is E0107 with a note, not a different call.
+        if self.builtin_name_shadow(method).is_some() {
+            return None;
+        }
+        let param_count = match self.env.lookup_function(method) {
+            Some(sig) if sig.own_cap_var == self.builtin_cap_var => sig.params.len(),
+            _ => return None,
+        };
+        if param_count == 0 {
+            return None;
+        }
+        if args.len() + 1 != param_count {
+            let want = param_count - 1;
+            self.error(
+                format!(
+                    "method `{method}` expects {want} argument{}, found {}",
+                    if want == 1 { "" } else { "s" },
+                    args.len()
+                ),
+                span,
+            );
+            return Some(Type::Error);
+        }
+        let mut call_args: Vec<Expr> = Vec::with_capacity(args.len() + 1);
+        call_args.push(object.clone());
+        call_args.extend(args.iter().cloned());
+        let first_arg_addr = call_args.as_ptr() as usize;
+        let call = Expr::FnCall {
+            callee: Box::new(Expr::Identifier {
+                name: method.to_string(),
+                span: callee_span(span),
+            }),
+            args: call_args,
+            span,
+        };
+        let outer_pending = self
+            .pretyped_first_arg
+            .replace((first_arg_addr, recv.clone()));
+        let ty = self.infer_expr(&call);
+        self.pretyped_first_arg = outer_pending;
+        self.builtin_sugar.insert(SugarKey {
+            decl: self.cur_decl_addr,
+            span,
+            method: method.to_string(),
+            nargs: args.len(),
+        });
+        Some(ty)
+    }
+
+    /// The note an E0107 on a builtin's method spelling carries: why this receiver
+    /// does not get the sugar.
+    fn builtin_method_refusal(&self, method: &str, recv: &Type) -> String {
+        if matches!(recv, Type::Struct { .. } | Type::Enum { .. }) {
+            return format!(
+                "`{method}` is a global builtin; its method spelling exists only on builtin receivers (str, arrays, maps, numbers), and `{recv}` is a user type -- define a `{method}` method on it, or call a function that takes it"
+            );
+        }
+        if matches!(recv, Type::Var(_)) {
+            return format!(
+                "the receiver's type is not known here, so `{method}` cannot be resolved as the builtin -- annotate the receiver (for example `s: str`), or write `{method}(value, ...)`"
+            );
+        }
+        if let Some(target) = self.user_impl_for_builtin_receiver(method, recv) {
+            return format!(
+                "`{recv}` has a method `{method}` declared in this program (`impl .. for {target}`), and a method declared on a builtin type cannot be called with method syntax yet; the builtin `{method}` is deliberately not used in its place -- call the builtin as `{method}(value, ...)`, or rename the method"
+            );
+        }
+        if builtin_accepts_receiver(method, recv) {
+            match self.builtin_name_shadow(method) {
+                Some(NameShadow::Variable) => {
+                    return format!(
+                        "`{method}` is shadowed here by a variable of that name; the method spelling means the builtin only while the builtin is not shadowed -- rename the variable"
+                    );
+                }
+                Some(NameShadow::Variant(en)) => {
+                    return format!(
+                        "`{method}` is shadowed here by the enum variant `{en}.{method}`: a bare `{method}(..)` is lowered as that variant, so the builtin cannot be reached by this name in this program -- rename the variant"
+                    );
+                }
+                Some(NameShadow::Function) | None => {}
+            }
+            return format!(
+                "`{method}` is shadowed here by a function of that name declared or imported in this program; the method spelling means the builtin only while the builtin is not shadowed -- rename or do not import that function, or call it as `{method}(value, ...)`"
+            );
+        }
+        let takes = match method {
+            "len" | "contains" => "a str, an array or a map",
+            "push" | "pop" | "sort" | "reverse" => "an array",
+            "join" => "an array of str",
+            "abs" => "a number",
+            "to_string" => "a str, a number, a bool, a char, an array, a map or a tuple",
+            _ => "a str",
+        };
+        format!(
+            "the builtin `{method}` takes {takes} as its first argument, not `{recv}`, so `{method}(value, ...)` is rejected too"
+        )
+    }
+
+    /// The target name of an `impl` block (inherent, or for a trait) of this
+    /// program that declares a method called `method` for the builtin receiver
+    /// type `recv`, if there is one.
+    ///
+    /// A method declared for a builtin type cannot be called with method syntax
+    /// yet (`impl i64 { fn double(self) .. }` then `n.double()` is E0107, as is
+    /// every other name), so the builtin spelling must not take its place for the
+    /// names it shares with a builtin: `impl Meas for str { fn len(self) .. }` and
+    /// `s.len()` would otherwise call the builtin `len` where the program wrote
+    /// its own method, with no error at all. The match is by the kind of type the
+    /// impl names: `str` and its aliases `string` / `String`, a number, `bool` or
+    /// `char` by name, `map` / `Map`, and a `type` alias of any of them (the only
+    /// way to name an array or a tuple). A struct or enum of that name is a user
+    /// type, not a builtin receiver.
+    fn user_impl_for_builtin_receiver(&self, method: &str, recv: &Type) -> Option<String> {
+        self.env
+            .impl_targets_with_method(method)
+            .into_iter()
+            .find(|target| {
+                if self.env.lookup_struct(target).is_some()
+                    || self.env.lookup_enum(target).is_some()
+                {
+                    return false;
+                }
+                match self.builtin_type_of_impl_target(target) {
+                    Some(named) => same_receiver_kind(&named, recv),
+                    // A target that names no struct, enum, alias or builtin is a
+                    // type parameter (`impl<T> Meas for T`, bounded or not) or
+                    // something else that may cover the receiver. Fail closed:
+                    // never guess whether the bound holds.
+                    None => true,
+                }
+            })
+    }
+
+    /// The builtin type an `impl` target name stands for, if it stands for one.
+    fn builtin_type_of_impl_target(&self, target: &str) -> Option<Type> {
+        if self.env.lookup_struct(target).is_some() || self.env.lookup_enum(target).is_some() {
+            return None;
+        }
+        if let Some(aliased) = self.type_alias_types.get(target) {
+            return Some(self.engine.resolve(aliased));
+        }
+        match target {
+            "Map" | "map" => Some(Type::Map {
+                key: Box::new(Type::Error),
+                value: Box::new(Type::Error),
+            }),
+            _ => Type::from_name(target),
+        }
+    }
+
+    /// What, if anything, makes the plain name `method` mean something other
+    /// than the global builtin at a call: a variable, a function declared or
+    /// imported with that name (the program has one flat namespace), or an enum
+    /// variant (a bare `method(..)` is lowered as the variant's constructor).
+    fn builtin_name_shadow(&self, method: &str) -> Option<NameShadow> {
+        if self.env.lookup_var(method).is_some() {
+            return Some(NameShadow::Variable);
+        }
+        if let Some(sig) = self.env.lookup_function(method) {
+            if sig.own_cap_var != self.builtin_cap_var {
+                return Some(NameShadow::Function);
+            }
+        }
+        self.env
+            .find_enum_by_variant(method)
+            .map(|def| NameShadow::Variant(def.name.clone()))
+    }
+
+    /// Type one argument of a call. The first argument of a sugared builtin
+    /// method call (`xs.len()` checked as `len(xs)`) was typed already, as the
+    /// receiver; take that type instead of typing the same expression again.
+    /// Anything else is typed as usual.
+    fn infer_call_arg(&mut self, arg: &Expr) -> Type {
+        let pending = self.pretyped_first_arg.as_ref().map(|(addr, _)| *addr);
+        if pending == Some(arg as *const Expr as usize) {
+            if let Some((_, ty)) = self.pretyped_first_arg.take() {
+                return ty;
+            }
+        }
+        self.infer_expr(arg)
+    }
+
     pub fn infer_expr(&mut self, expr: &Expr) -> Type {
         let ty = self.infer_expr_inner(expr);
         if matches!(expr, Expr::FieldAccess { .. } | Expr::IndexAccess { .. }) {
@@ -5543,6 +7134,7 @@ impl TypeChecker {
                     }
                     let (params, ret, var_map, cap_var_map) = self.engine.instantiate_sig(&sig);
                     self.track_unbindable_generics(&sig, &var_map, *span);
+                    self.note_any_site(&sig, &var_map, None, *span);
                     // Carry the sig's trait bounds onto the fresh call-site
                     // vars so unify can enforce them (backlog #89).
                     for (old_id, new_id) in &var_map {
@@ -6053,6 +7645,17 @@ impl TypeChecker {
                                     } else {
                                         self.engine.instantiate(expected_ty, &var_map)
                                     };
+                                    // LEDGER item 6: the bridge enums `Result`/`Option` carry an `any` payload
+                                    // by design (typed through `stdlib_bridge_generics`); any other enum's
+                                    // `any` payload is a slot like every other.
+                                    if edef.name != "Result" && edef.name != "Option" {
+                                        self.note_any_store(
+                                            &expected_instantiated,
+                                            &arg_ty,
+                                            arg.span(),
+                                            AnyStore::Variant,
+                                        );
+                                    }
                                     if let Err(diag) =
                                         self.engine.unify(&expected_instantiated, &arg_ty, *span)
                                     {
@@ -6079,6 +7682,7 @@ impl TypeChecker {
                     Expr::Identifier { span, .. } => Some(*span),
                     _ => None,
                 };
+                let callee_diags = self.diagnostics.len();
                 let callee_ty = self.infer_expr(callee);
                 self.callee_ident_span = prev_callee_span;
                 let callee_ty = self.engine.resolve(&callee_ty);
@@ -6148,7 +7752,7 @@ impl TypeChecker {
                             // crash on a garbage void slot.
                             if matches!(&callee_name_str, Some(n) if n == "reverse" || n == "sort") {
                                 if let Some(arg0) = args.first() {
-                                    let arg0_ty = self.infer_expr(arg0);
+                                    let arg0_ty = self.infer_call_arg(arg0);
                                     let at = self.engine.resolve(&arg0_ty);
                                     let fname = callee_name_str.as_deref().unwrap_or("");
                                     match &at {
@@ -6172,8 +7776,20 @@ impl TypeChecker {
                                     }
                                 }
                             }
-                            for arg in args.iter() {
-                                let _ = self.infer_expr(arg);
+                            // LEDGER item 6: the opaque shape is `fn(any) -> any`, so every
+                            // argument is a store into an `any` parameter slot, exactly as for
+                            // any other callee. A polymorphic builtin or a stdlib bridge
+                            // function shares the shape and stays a non-slot; a user function,
+                            // a closure local, a fn-typed parameter, field, element or returned
+                            // function does not (`note_arg_store` tells them apart).
+                            for (i, arg) in args.iter().enumerate() {
+                                let arg_ty = self.infer_expr(arg);
+                                self.note_arg_store(
+                                    &params[0],
+                                    &arg_ty,
+                                    arg.span(),
+                                    callee_name_str.as_deref().map(|n| (n, i)),
+                                );
                             }
                             return *ret.clone();
                         }
@@ -6222,6 +7838,14 @@ impl TypeChecker {
                                                 *lspan,
                                                 (eps.clone(), (**er).clone()),
                                             );
+                                            // LEDGER item 6: a builtin's or the stdlib's opaque
+                                            // callback parameter is the `any` bridge.
+                                            if callee_name_str
+                                                .as_deref()
+                                                .is_some_and(|n| self.callee_is_bridge(n))
+                                            {
+                                                self.lambda_bridge.insert(*lspan);
+                                            }
                                         }
                                     }
                                 }
@@ -6247,7 +7871,7 @@ impl TypeChecker {
                                         self.suppress_array_elem_unify.insert(*arr_span);
                                     }
                                 }
-                                let arg_ty = self.infer_expr(arg);
+                                let arg_ty = self.infer_call_arg(arg);
                                 // LEDGER root R4 (spawn family). MIR `lower_coop_spawn` RUNS a
                                 // closure-literal argument's body on the cooperative task, so like
                                 // `spawn <lambda>` its row is charged to the enclosing frame (a plain
@@ -6259,8 +7883,13 @@ impl TypeChecker {
                                         self.accumulate_caps(&caps);
                                     }
                                 }
-                                // LEDGER item 40: last point a concrete type exists before `any` erasure.
-                                self.reject_untagged_scalar_into_any(param_ty, &arg_ty, arg.span());
+                                // LEDGER items 40 / 6: last point a concrete type exists before `any` erasure.
+                                self.note_arg_store(
+                                    param_ty,
+                                    &arg_ty,
+                                    arg.span(),
+                                    callee_name_str.as_deref().map(|n| (n, i)),
+                                );
                                 if let Err(diag) = self.engine.unify(param_ty, &arg_ty, arg.span())
                                 {
                                     self.diagnostics.push(diag);
@@ -6364,7 +7993,20 @@ impl TypeChecker {
                         }
                         *ret.clone()
                     }
-                    Type::Error => Type::Error,
+                    Type::Error => {
+                        // LEDGER item 6: a value typed `any` (a parameter, an `[any]` element,
+                        // an `-> any` result) called as a function is an erased callee: its
+                        // parameters are `any` slots, so each argument is judged like the
+                        // arguments of an opaque `fn(any) -> any`. A callee whose own inference
+                        // already failed was reported, and its arguments stay unjudged.
+                        if !self.diagnostics[callee_diags..].iter().any(|d| d.is_error()) {
+                            for arg in args.iter() {
+                                let arg_ty = self.infer_expr(arg);
+                                self.note_arg_store(&Type::Error, &arg_ty, arg.span(), None);
+                            }
+                        }
+                        Type::Error
+                    }
                     _ => {
                         self.error(format!("type `{callee_ty}` is not callable"), *span);
                         Type::Error
@@ -6397,12 +8039,24 @@ impl TypeChecker {
                         return self.infer_expr(&static_call);
                     }
                 }
+                // This node may already have been accepted as builtin method sugar
+                // by an earlier pass over the same declaration; this pass's own
+                // decision replaces that one.
+                if !self.builtin_sugar.is_empty() {
+                    self.builtin_sugar.remove(&SugarKey {
+                        decl: self.cur_decl_addr,
+                        span: *span,
+                        method: method.clone(),
+                        nargs: args.len(),
+                    });
+                }
                 // @pure enforcement: a pure function may not use instance-method
                 // dispatch. The concrete callee's purity cannot be verified here
                 // (impl-method @pure is not tracked, and a name-based check would
                 // be unsound across same-named methods on different types), so
                 // any side effect it performs would be silently dropped by the
                 // @pure CSE/dead-call optimization. Reject outright.
+                let pure_method_diag = self.in_pure_function.then(|| self.diagnostics.len());
                 if self.in_pure_function {
                     self.error(
                         format!(
@@ -6416,6 +8070,22 @@ impl TypeChecker {
                 }
                 let obj_ty = self.infer_expr(object);
                 let obj_ty = self.engine.resolve(&obj_ty);
+
+                // Builtin method sugar: `xs.len()` on a builtin receiver is the call
+                // `len(xs)` of the global builtin (builtin_methods.rs). Only a
+                // builtin receiver type can reach it, so every other resolution
+                // below (generic bounds, `dyn`, a user type's methods, a fn-typed
+                // field) is untouched. The call is then the ordinary call, so the
+                // `@pure` rule is the one that call gets from `check_pure_free_call`,
+                // not the method-dispatch rejection filed above.
+                if let Some(ty) = self.try_builtin_method_sugar(object, method, args, *span, &obj_ty) {
+                    if let Some(idx) = pure_method_diag {
+                        if idx < self.diagnostics.len() {
+                            self.diagnostics.remove(idx);
+                        }
+                    }
+                    return ty;
+                }
 
                 // Resolve method calls on a generic type variable through its
                 // declared trait bounds. For `fn announce<T: Showable>(x: T)`,
@@ -6431,6 +8101,16 @@ impl TypeChecker {
                                 if let Some(sig) =
                                     trait_def.methods.iter().find(|m| m.name == *method)
                                 {
+                                    // LEDGER item 6: the callee is the bound trait's impl for
+                                    // whatever this parameter is instantiated with.
+                                    if self.current_any_scope.is_some() {
+                                        self.any_dispatches.push(AnyDispatch {
+                                            method: method.clone(),
+                                            recv: obj_ty.clone(),
+                                            scope: self.current_any_scope,
+                                            span: *span,
+                                        });
+                                    }
                                     // Freshen the trait signature's row vars for THIS call, as
                                     // every other reference does: unifying the arguments with the
                                     // signature's own params would bind the vars the default body
@@ -6464,7 +8144,7 @@ impl TypeChecker {
                                         {
                                             let arg_ty = self.infer_expr(arg);
                                             // LEDGER item 40: last point a concrete type exists before `any` erasure.
-                                            self.reject_untagged_scalar_into_any(param_ty, &arg_ty, arg.span());
+                                            self.note_arg_store(param_ty, &arg_ty, arg.span(), None);
                                             if let Err(diag) =
                                                 self.engine.unify(param_ty, &arg_ty, arg.span())
                                             {
@@ -6543,7 +8223,7 @@ impl TypeChecker {
                                 {
                                     let arg_ty = self.infer_expr(arg);
                                     // LEDGER item 40: last point a concrete type exists before `any` erasure.
-                                    self.reject_untagged_scalar_into_any(param_ty, &arg_ty, arg.span());
+                                    self.note_arg_store(param_ty, &arg_ty, arg.span(), None);
                                     if let Err(diag) =
                                         self.engine.unify(param_ty, &arg_ty, arg.span())
                                     {
@@ -6698,6 +8378,17 @@ impl TypeChecker {
                                 } else {
                                     self.engine.instantiate(expected_ty, &var_map)
                                 };
+                                // LEDGER item 6: the bridge enums `Result`/`Option` carry an `any` payload
+                                // by design (typed through `stdlib_bridge_generics`); any other enum's
+                                // `any` payload is a slot like every other.
+                                if edef.name != "Result" && edef.name != "Option" {
+                                    self.note_any_store(
+                                        &expected_instantiated,
+                                        &arg_ty,
+                                        arg.span(),
+                                        AnyStore::Variant,
+                                    );
+                                }
                                 if let Err(diag) =
                                     self.engine
                                         .unify(&expected_instantiated, &arg_ty, arg.span())
@@ -6732,6 +8423,7 @@ impl TypeChecker {
                         //      resolves the return to the real f64.
                         let (inst_params, inst_ret, var_map, cap_var_map) =
                             self.engine.instantiate_sig(&sig);
+                        self.note_any_site(&sig, &var_map, Some(&obj_ty), *span);
                         for (old_id, new_id) in &var_map {
                             if let Some(bounds) = self.generic_var_bounds.get(old_id).cloned() {
                                 self.engine.set_var_bounds(*new_id, bounds);
@@ -6757,6 +8449,9 @@ impl TypeChecker {
                                     _ => false,
                                 };
                                 if compatible {
+                                    // LEDGER item 6: `w.set("hi")` on a `W<any>` binds the
+                                    // impl's `T` to `any` through the receiver.
+                                    self.note_arg_witnesses(self_ty, &obj_ty, *span);
                                     let _ = self.engine.unify(self_ty, &obj_ty, *span);
                                 }
                             }
@@ -6778,7 +8473,7 @@ impl TypeChecker {
                             for (arg, param_ty) in args.iter().zip(expected_params.iter()) {
                                 let arg_ty = self.infer_expr(arg);
                                 // LEDGER item 40: last point a concrete type exists before `any` erasure.
-                                self.reject_untagged_scalar_into_any(param_ty, &arg_ty, arg.span());
+                                self.note_arg_store(param_ty, &arg_ty, arg.span(), None);
                                 if let Err(diag) = self.engine.unify(param_ty, &arg_ty, arg.span())
                                 {
                                     self.diagnostics.push(diag);
@@ -6889,8 +8584,11 @@ impl TypeChecker {
                             && matches!(&fn_params[0], Type::Error)
                             && matches!(fn_ret.as_ref(), Type::Error);
                         if is_opaque {
+                            // LEDGER item 6: a call through a fn-typed field stores each
+                            // argument into the callee's `any` parameter, like any call.
                             for arg in args.iter() {
-                                let _ = self.infer_expr(arg);
+                                let arg_ty = self.infer_expr(arg);
+                                self.note_arg_store(&fn_params[0], &arg_ty, arg.span(), None);
                             }
                             return *fn_ret;
                         }
@@ -6907,7 +8605,7 @@ impl TypeChecker {
                             for (arg, param_ty) in args.iter().zip(fn_params.iter()) {
                                 let arg_ty = self.infer_expr(arg);
                                 // LEDGER item 40: last point a concrete type exists before `any` erasure.
-                                self.reject_untagged_scalar_into_any(param_ty, &arg_ty, arg.span());
+                                self.note_arg_store(param_ty, &arg_ty, arg.span(), None);
                                 if let Err(diag) = self.engine.unify(param_ty, &arg_ty, arg.span())
                                 {
                                     self.diagnostics.push(diag);
@@ -6923,17 +8621,13 @@ impl TypeChecker {
                     *span,
                     kryos_errors::codes::E0107,
                 );
-                // Common builtins mistaken for methods (`s.len()`, `a.push(x)`).
-                const BUILTIN_FN_HINTS: &[&str] = &[
-                    "len", "push", "pop", "contains", "starts_with", "ends_with",
-                    "trim", "to_upper", "to_lower", "replace", "split", "join",
-                    "substr", "sort", "reverse", "abs", "to_string",
-                ];
-                if BUILTIN_FN_HINTS.contains(&method.as_str()) {
+                // A builtin that has a method spelling, called on a receiver that
+                // does not get it: say why (a user type, a type not known here, a
+                // name that is shadowed, or a receiver the builtin does not take).
+                if is_builtin_method_name(method) {
+                    let note = self.builtin_method_refusal(method, &obj_ty);
                     if let Some(diag) = self.diagnostics.last_mut() {
-                        diag.notes.push(format!(
-                            "`{method}` is a global builtin, not a method -- write `{method}(value, ...)`"
-                        ));
+                        diag.notes.push(note);
                     }
                 }
                 if let Type::Struct { name, .. } | Type::Enum { name, .. } = &obj_ty {
@@ -6983,6 +8677,17 @@ impl TypeChecker {
                             } else {
                                 self.engine.instantiate(expected_ty, &var_map)
                             };
+                            // LEDGER item 6: the bridge enums `Result`/`Option` carry an `any` payload
+                            // by design (typed through `stdlib_bridge_generics`); any other enum's
+                            // `any` payload is a slot like every other.
+                            if edef.name != "Result" && edef.name != "Option" {
+                                self.note_any_store(
+                                    &expected_instantiated,
+                                    &arg_ty,
+                                    arg.span(),
+                                    AnyStore::Variant,
+                                );
+                            }
                             if let Err(diag) =
                                 self.engine
                                     .unify(&expected_instantiated, &arg_ty, arg.span())
@@ -7030,6 +8735,7 @@ impl TypeChecker {
                     // an already-bound var and was wrongly rejected with E0100.
                     let (inst_params, inst_ret, var_map, cap_var_map) =
                         self.engine.instantiate_sig(&sig);
+                    self.note_any_site(&sig, &var_map, None, *span);
                     for (old_id, new_id) in &var_map {
                         if let Some(bounds) = self.generic_var_bounds.get(old_id).cloned() {
                             self.engine.set_var_bounds(*new_id, bounds);
@@ -7055,7 +8761,7 @@ impl TypeChecker {
                         for (arg, param_ty) in args.iter().zip(expected_params.iter()) {
                             let arg_ty = self.infer_expr(arg);
                             // LEDGER item 40: last point a concrete type exists before `any` erasure.
-                            self.reject_untagged_scalar_into_any(param_ty, &arg_ty, arg.span());
+                            self.note_arg_store(param_ty, &arg_ty, arg.span(), None);
                             if let Err(diag) = self.engine.unify(param_ty, &arg_ty, arg.span()) {
                                 self.diagnostics.push(diag);
                             }
@@ -7095,6 +8801,7 @@ impl TypeChecker {
                     let (params, ret, var_map, cap_var_map) = self.engine.instantiate_sig(&sig);
                     self.call_callee_spans.insert(*span);
                     self.track_unbindable_generics(&sig, &var_map, *span);
+                    self.note_any_site(&sig, &var_map, None, *span);
                     for (old_id, new_id) in &var_map {
                         if let Some(bounds) = self.generic_var_bounds.get(old_id).cloned() {
                             self.engine.set_var_bounds(*new_id, bounds);
@@ -7116,10 +8823,12 @@ impl TypeChecker {
                             *span,
                         );
                     } else {
-                        for (arg, param_ty) in args.iter().zip(params.iter()) {
+                        for (i, (arg, param_ty)) in args.iter().zip(params.iter()).enumerate() {
                             let arg_ty = self.infer_expr(arg);
                             // LEDGER item 40: last point a concrete type exists before `any` erasure.
-                            self.reject_untagged_scalar_into_any(param_ty, &arg_ty, arg.span());
+                            // A module-qualified call names the plain function, so the stdlib's own
+                            // `any` bridge API (`result::unwrap_or(r, "d")`) is classified as such.
+                            self.note_arg_store(param_ty, &arg_ty, arg.span(), Some((method.as_str(), i)));
                             if let Err(diag) = self.engine.unify(param_ty, &arg_ty, arg.span()) {
                                 self.diagnostics.push(diag);
                             }
@@ -7279,6 +8988,13 @@ impl TypeChecker {
                             } else {
                                 self.engine.instantiate(expected_ty, &var_map)
                             };
+                            // LEDGER item 6: a struct field typed `any` (or holding `any`).
+                            self.note_any_store(
+                                &expected_instantiated,
+                                &expr_ty,
+                                fexpr.span(),
+                                AnyStore::Field,
+                            );
                             if let Err(diag) =
                                 self.engine
                                     .unify(&expected_instantiated, &expr_ty, fexpr.span())
@@ -7357,6 +9073,17 @@ impl TypeChecker {
                 // and the return type. This is what makes `|a, b| a + b` work
                 // when passed to a function expecting `fn(i64, i64) -> i64`.
                 let expected = self.lambda_expected_types.remove(lambda_span);
+                // LEDGER item 6: a closure typed from the opaque `fn` of a builtin's or the
+                // stdlib's own parameter (the `any` bridge: `map(r, |v| v)`) yields into an
+                // `any` result that is not a slot. Everywhere else the opaque `fn` is
+                // `fn(any) -> any`, whose result is a slot like any other, and a closure that
+                // spells its own `-> any` says so itself.
+                let bridge_callback = self.lambda_bridge.remove(lambda_span);
+                let expected_is_opaque = bridge_callback
+                    && ret_ty.is_none()
+                    && expected
+                        .as_ref()
+                        .is_some_and(|(eps, er)| Self::is_opaque_callable(eps, er));
 
                 let param_types: Vec<Type> = params
                     .iter()
@@ -7388,6 +9115,7 @@ impl TypeChecker {
                 // lambda body are validated against the declared return type.
                 let prev_ret = self.current_return_type.take();
                 self.current_return_type = Some(ret.clone());
+                let prev_ret_exempt = std::mem::replace(&mut self.any_ret_exempt, expected_is_opaque);
 
                 // LEDGER root R2. The lambda is ONE monomorphic value, so the
                 // rows of its own annotated parameters are storage every call
@@ -7450,6 +9178,7 @@ impl TypeChecker {
                 self.engine.unfreeze_rows(frozen_rows);
 
                 self.current_return_type = prev_ret;
+                self.any_ret_exempt = prev_ret_exempt;
 
                 // Record resolved types for UN-annotated params (str/struct/
                 // enum/array/... AND floats) so MIR can type the closure's
@@ -7485,6 +9214,10 @@ impl TypeChecker {
                 // the return statements already validated against `ret`.
                 // Only unify when body produces a non-void expression result.
                 if body_ty != Type::Void {
+                    // LEDGER item 6: the closure's value reaches its return slot.
+                    if !expected_is_opaque {
+                        self.note_any_store(&ret, &body_ty, body.span(), AnyStore::Ret);
+                    }
                     if let Err(diag) = self.engine.unify(&ret, &body_ty, body.span()) {
                         self.diagnostics.push(diag);
                     }
@@ -7913,6 +9646,13 @@ impl TypeChecker {
                 }
                 let rsrc = self.engine.resolve(&src);
                 let rdst = self.engine.resolve(&dst);
+                // LEDGER item 6: `x as any` stores `x` in an `any` slot. The sentinel
+                // destination leaves the cast set below unchecked, so a `str` handle (which
+                // the cast reinterprets as an i64) is judged here, with a generic operand
+                // re-judged under each instantiation.
+                if matches!(rdst, Type::Error) {
+                    self.note_any_store(&dst, &src, *span, AnyStore::Cast);
+                }
                 let inference_pending = matches!(rsrc, Type::Var(_) | Type::Error)
                     || matches!(rdst, Type::Var(_) | Type::Error);
                 if !inference_pending {
@@ -8127,6 +9867,9 @@ impl TypeChecker {
                     if let (Type::Array { element: e1, .. }, Type::Array { element: e2, .. }) =
                         (&resolved_left, &resolved_right)
                     {
+                        // LEDGER item 6: `any_array + [..]` keeps the LEFT element type, so
+                        // the right operand's elements are stored into it.
+                        self.note_any_store(e1, e2, span, AnyStore::Assign);
                         // Unify element types.
                         if let Err(diag) = self.engine.unify(e1, e2, span) {
                             self.diagnostics.push(diag);
@@ -8522,6 +10265,41 @@ pub fn type_check_with_lambda_params(
     std::collections::HashMap<Span, Vec<Option<TypeExpr>>>,
     std::collections::HashMap<Span, TypeExpr>,
 ) {
+    let (diagnostics, lambda_params, let_types, _) = type_check_full(module);
+    (diagnostics, lambda_params, let_types)
+}
+
+/// Type-check a module and rewrite the builtin method calls it accepted
+/// (`xs.len()` as `len(xs)`, see `builtin_methods.rs`) into the ordinary calls
+/// they mean, so that everything that runs on the module afterwards (ownership
+/// analysis, the capability checker, MIR lowering) sees EXACTLY what the global
+/// spelling produces. Every pipeline that goes on to those passes with the module
+/// it type-checked must call this one, not `type_check` /
+/// `type_check_with_lambda_params`, which only report. Same return value as
+/// `type_check_with_lambda_params`, plus a diagnostic if an accepted call could
+/// not be rewritten (the module must then not be used).
+pub fn type_check_elaborated(
+    module: &mut Module,
+) -> (
+    Vec<Diagnostic>,
+    std::collections::HashMap<Span, Vec<Option<TypeExpr>>>,
+    std::collections::HashMap<Span, TypeExpr>,
+) {
+    let (mut diagnostics, lambda_params, let_types, sugar) = type_check_full(module);
+    diagnostics.extend(crate::builtin_methods::elaborate_builtin_methods(module, &sugar));
+    (diagnostics, lambda_params, let_types)
+}
+
+/// `type_check_with_lambda_params` plus the builtin method calls it accepted.
+/// This is the single point that turns the resource-limit panic into E0113.
+fn type_check_full(
+    module: &Module,
+) -> (
+    Vec<Diagnostic>,
+    std::collections::HashMap<Span, Vec<Option<TypeExpr>>>,
+    std::collections::HashMap<Span, TypeExpr>,
+    BuiltinMethodSugar,
+) {
     match kryos_errors::ResourceLimitExceeded::catch(std::panic::AssertUnwindSafe(|| {
         type_check_with_lambda_params_inner(module)
     })) {
@@ -8530,6 +10308,7 @@ pub fn type_check_with_lambda_params(
             vec![Diagnostic::error(limit.message).with_code(kryos_errors::codes::E0113)],
             std::collections::HashMap::new(),
             std::collections::HashMap::new(),
+            BuiltinMethodSugar::default(),
         ),
     }
 }
@@ -8540,6 +10319,7 @@ fn type_check_with_lambda_params_inner(
     Vec<Diagnostic>,
     std::collections::HashMap<Span, Vec<Option<TypeExpr>>>,
     std::collections::HashMap<Span, TypeExpr>,
+    BuiltinMethodSugar,
 ) {
     let mut checker = TypeChecker::new();
 
@@ -10925,6 +12705,7 @@ fn type_check_with_lambda_params_inner(
 
     checker.check_module(module);
     checker.report_unbound_generic_calls();
+    checker.report_any_flows();
 
     // `KRYOS_DUMP_FN_EFFECTS=1` debug dump (Stage 1 -- capability-typed fn
     // values, docs/capability-effects-spec.md): print every logged
@@ -11012,6 +12793,7 @@ fn type_check_with_lambda_params_inner(
         std::mem::take(&mut checker.diagnostics),
         std::mem::take(&mut checker.resolved_lambda_params),
         let_types,
+        std::mem::take(&mut checker.builtin_sugar),
     )
 }
 

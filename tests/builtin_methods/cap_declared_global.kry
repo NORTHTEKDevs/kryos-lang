@@ -1,0 +1,14 @@
+// The control: main declares the capability the stored closure carries, so the
+// store and the call are accepted. Global spelling; twin of cap_declared_method.kry.
+@capabilities(fs:read)
+fn make() -> fn() -> str {
+    return || file_read("secret.txt")
+}
+
+@capabilities(fs:read)
+fn main() {
+    let mut fns: [fn() -> str] = []
+    fns = push(fns, make())
+    fns = push(fns, || file_read("other.txt"))
+    println(len(fns))
+}

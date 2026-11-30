@@ -99,8 +99,9 @@ them. The ones with the widest teaching surface:
   fields across a call boundary leaks ~86MB per 1M calls -- open design
   note, no fix shipped. Relevant to Chapters 6 and 10.
 - **`any` type erasure** (LEDGER item 6 / CLAUDE.md gotcha #22): `any` has
-  no runtime type tag; `to_string`/`format` on a `str`/`f64` value routed
-  through a direct `any` slot mis-renders it. Relevant to Chapters 7 and 9.
+  no runtime type tag, so a `str`/`bool`/`f64`/`f32` can never be stored in
+  an `any` slot: every such store is a clean `E0110` (an immutable
+  `let x: any = "hi"` keeps its type). Relevant to Chapters 7 and 9.
 - **`std::result::to_array<T>` needs an explicit annotation** to stay
   type-safe (its `T` cannot bind from the argument) -- unannotated, this
   is now a clean `E0110` compile error rather than the silent raw-pointer

@@ -1,0 +1,16 @@
+// A blanket impl `impl<T> Meas for T` may cover any receiver, so its `len`
+// is never silently replaced by the builtin: the call stays E0107.
+trait Meas {
+    fn len(self) -> i64
+}
+
+impl<T> Meas for T {
+    fn len(self) -> i64 {
+        return 99
+    }
+}
+
+fn main() {
+    let s: str = "abc"
+    println(s.len())
+}

@@ -597,6 +597,30 @@ Fixed:
 If the method is provided by a trait, `use` the trait into scope:
 
     use math::vector::{LengthOps}     // brings the `.length()` method into scope
+
+The builtins `len`, `push`, `pop`, `contains`, `starts_with`, `ends_with`, `trim`,
+`to_upper`, `to_lower`, `replace`, `split`, `join`, `substr`, `sort`, `reverse`,
+`abs` and `to_string` can be written as methods of a builtin receiver: `xs.len()`
+is `len(xs)`, `s.trim().to_upper()` is `to_upper(trim(s))`. The call is still
+E0107, with a note that says which case it is, when:
+
+  - the receiver is a type the builtin does not take (`5.len()`, `s.push(1)`):
+    `len(5)` and `push(s, 1)` are errors too;
+  - the receiver is a user struct or enum without a method of that name. A method
+    of the receiver's own type is always used first, and a user type never gets
+    the builtin spelling: define the method on the type;
+  - the receiver's type is not known at the call (`fn f(s) -> i64 { return
+    s.len() }`): annotate it, `s: str`;
+  - the program declares a method of that name for the receiver's own builtin
+    type (`impl Meas for str { fn len(self) -> i64 { .. } }`, `impl i64 { fn
+    abs(self) -> i64 { .. } }`). That method is the type's own, method syntax
+    cannot call a method declared on a builtin type yet, and the builtin is
+    never used silently in its place. Call the builtin as `len(s)`, or rename
+    the method;
+  - the name is shadowed by a variable (`let len = 3`), by a function declared
+    or imported in the program, or by an enum variant of that name: the method
+    spelling is the global call, so the shadowing name would capture it. Rename
+    the variable, the function or the variant.
 "#;
 
 // ----- E0108 ----------------------------------------------------------------
