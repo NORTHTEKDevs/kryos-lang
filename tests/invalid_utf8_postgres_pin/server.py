@@ -1,7 +1,10 @@
+# optional argv[2] = hex of the column NAME (default "a"); argv[3] = "err" answers Parse with an ErrorResponse.
 # one-shot fake postgres wire server: argv[1] = hex of the TEXT column bytes; prints its port, serves ONE
 # connection (startup, then simple or extended queries), exits. Result: one TEXT column "a" (oid 25), one row.
 import socket, struct, sys
 val = bytes.fromhex(sys.argv[1])
+name = bytes.fromhex(sys.argv[2]) if len(sys.argv) > 2 else b"a"
+err = len(sys.argv) > 3 and sys.argv[3] == "err"
 s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(1)
 print(s.getsockname()[1], flush=True)
 s.settimeout(60)
@@ -23,7 +26,7 @@ def msg(t, body=b""):
 def ps(k, v):
     return msg(b"S", k + b"\0" + v + b"\0")
 
-RD = msg(b"T", struct.pack(">H", 1) + b"a\0" + struct.pack(">IhIhih", 0, 0, 25, -1, -1, 0))
+RD = msg(b"T", struct.pack(">H", 1) + name + b"\0" + struct.pack(">IhIhih", 0, 0, 25, -1, -1, 0))
 DR = msg(b"D", struct.pack(">H", 1) + struct.pack(">i", len(val)) + val)
 RQ = msg(b"Z", b"I")
 try:
@@ -44,7 +47,10 @@ try:
         elif t == b"Q":
             c.sendall(RD + DR + msg(b"C", b"SELECT 1\0") + RQ)
         elif t == b"P":
-            c.sendall(msg(b"1"))
+            if err:
+                c.sendall(msg(b"E", b"SERROR\0C42601\0Msyntax error\0\0"))
+            else:
+                c.sendall(msg(b"1"))
         elif t == b"D":
             c.sendall(msg(b"t", struct.pack(">H", 0)) + RD)
         elif t == b"B":

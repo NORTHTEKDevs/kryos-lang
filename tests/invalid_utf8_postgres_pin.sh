@@ -9,9 +9,9 @@ K="${KRYOS_BIN:-compiler/target/release/kryos.exe}"; [ -x "$K" ] || K="compiler/
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 D="tests/invalid_utf8_postgres_pin"
 fail=0; out=""; rc=0
-run_case() { # <hex bytes> <cmd...>
-    local hex="$1"; shift
-    rm -f "$TMP/port"; python -I "$D/server.py" "$hex" >"$TMP/port" 2>/dev/null &
+run_case() { # <value hex> <name hex> <mode> <cmd...>
+    local hex="$1" nm="$2" md="$3"; shift 3
+    rm -f "$TMP/port"; python -I "$D/server.py" "$hex" "$nm" "$md" >"$TMP/port" 2>/dev/null &
     local sp=$! i=0
     while [ ! -s "$TMP/port" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done
     PIN_PORT="$(tr -d '\r\n' <"$TMP/port")" timeout 60 "$@" >"$TMP/o" 2>&1; rc=$?
@@ -21,12 +21,26 @@ run_case() { # <hex bytes> <cmd...>
 timeout 300 "$K" build --release "$D/query.kry" -o "$TMP/query.exe" >"$TMP/b.log" 2>&1 || { echo "  FAIL: AOT build"; tail -3 "$TMP/b.log"; fail=1; }
 for m in JIT AOT; do
     if [ $m = JIT ]; then cmd=("$K" run "$D/query.kry"); else cmd=("$TMP/query.exe"); fi
-    run_case 636166c3 "${cmd[@]}"
+    run_case 636166c3 61 ok "${cmd[@]}"
     if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "requires valid UTF-8" && ! printf '%s' "$out" | grep -q 'null'; then echo "  ok   bad_text $m"; else
         echo "  FAIL: bad_text $m (rc=$rc, want loud UTF-8 failure)"; printf '%s\n' "$out" | head -4 | sed 's/^/    got: /'; fail=1; fi
-    run_case 636166c3a9 "${cmd[@]}"
+    run_case 636166c3a9 61 ok "${cmd[@]}"
     if [ "$rc" -eq 0 ] && [ "$out" = '[{"a":"café"}]' ]; then echo "  ok   good_text $m"; else
         echo "  FAIL: good_text $m (rc=$rc, want [{\"a\":\"café\"}])"; printf '%s\n' "$out" | head -4 | sed 's/^/    got: /'; fail=1; fi
+    for nb in 636166c3 ff; do
+        run_case 78 $nb ok "${cmd[@]}"
+        if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "requires valid UTF-8" && ! printf '%s' "$out" | grep -q '\[\]'; then echo "  ok   bad_name_$nb $m"; else
+            echo "  FAIL: bad_name_$nb $m (rc=$rc, want loud UTF-8 failure)"; printf '%s
+' "$out" | head -4 | sed 's/^/    got: /'; fail=1; fi
+    done
+    run_case 78 636166c3a9 ok "${cmd[@]}"
+    if [ "$rc" -eq 0 ] && [ "$out" = '[{"café":"x"}]' ]; then echo "  ok   good_name $m"; else
+        echo "  FAIL: good_name $m (rc=$rc, want [{\"café\":\"x\"}])"; printf '%s
+' "$out" | head -4 | sed 's/^/    got: /'; fail=1; fi
+    run_case 78 61 err "${cmd[@]}"
+    if [ "$rc" -eq 0 ] && [ "$out" = '[]' ]; then echo "  ok   query_error_stays_empty $m"; else
+        echo "  FAIL: query_error_stays_empty $m (rc=$rc, want [] rc 0)"; printf '%s
+' "$out" | head -4 | sed 's/^/    got: /'; fail=1; fi
 done
 [ "$fail" -eq 0 ] && echo "invalid-utf8-postgres pin: ok"
 exit "$fail"

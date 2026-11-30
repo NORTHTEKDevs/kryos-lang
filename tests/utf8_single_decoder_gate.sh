@@ -128,5 +128,12 @@ for f in $(find $RT $NAT -name '*.rs' ! -path "$RT/string.rs"); do
 done
 [ -z "$hits" ] && echo "  ok   every match from_utf8(..) Err arm panics" || chk "match from_utf8 Err arm does not panic" "$hits"
 
+#    (e) postgres: a driver query error defaulted without looking for a UTF-8 source (round 9). A column NAME that
+#        is invalid UTF-8 fails inside the driver and used to be answered like any query error ("[]"). The
+#        `.query(..)` Err arm must bind the error and pass it to error_is_invalid_utf8 before any default.
+h="$(code $NAT/postgres.rs | perl -0777 -ne 'while (/\.query\((?:[^()]|\([^()]*\))*\)\s*\{\s*Ok\([^)]*\)\s*=>\s*[^,{]+,\s*Err\(\s*(\w+)\s*\)\s*=>\s*\{(.{0,400}?)\}\s*\}/gs) { print "ok
+" if $2 =~ /error_is_invalid_utf8\(\s*&$1\s*\)/; }')"
+[ -n "$h" ] && echo "  ok   postgres .query(..) Err arm checks error_is_invalid_utf8 before defaulting" || chk "postgres.rs .query(..) Err arm must call error_is_invalid_utf8(&e) before defaulting to NULL"
+
 [ "$fail" -eq 0 ] && echo "utf8-single-decoder gate: ok"
 exit "$fail"

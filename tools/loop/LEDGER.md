@@ -12841,3 +12841,19 @@ Round 7 refuted: the `pg_result_to_handle` check runs on JSON that is already va
 `std::db` `col_text` on a BLOB column returned "" (`kryos_db_col_text_copy` answered -1 and the .kry wrapper mapped that to ""). `kryos_db_col_text_len` / `_copy` now panic "col_text: column N is a BLOB, not text; a BLOB has no text form". Also in sqlite.rs: both row loaders used `row.get(i).unwrap_or(Value::Null)`, so a read error became NULL; they now go through `read_value`, which decodes TEXT with `utf8_or_panic` (invalid TEXT used to abort through an rusqlite panic with a non-gate message). Pin: `tests/db_col_text_pin.sh` (blob loud, `CAST(x'636166c3' AS TEXT)` loud with the UTF-8 message, 'café' exact; JIT and AOT; red: blob rc 0 `len 0 []`).
 
 `tests/utf8_single_decoder_gate.sh` rule 8 fails on `try_get::<..String>` in rt/native, on `row.get(..).unwrap_or/.ok()` in native, on `if let Ok(..) = from_utf8(..)` outside the five exception.rs diagnostics, and on a `match from_utf8(..)` whose Err arm does not panic. Proven red on a seeded violation of each (seeds removed), green after the fix. Not covered: a postgres column name that is invalid UTF-8 fails inside the driver and `pg_query` still answers "[]" for any query error; postgres types other than the TEXT-likes and INT2/4/8/OID/FLOAT4/8/BOOL (NUMERIC, timestamps, ...) still read as null (unsupported type, not a text decode); the .kry `col_text` still returns "" when `written < 0` (unknown cursor, no current row); the Rust unit tests of kryos-stdlib-native were not run (cargo is not on PATH outside kbuild.sh).
+
+### A4 round 9: postgres column NAME that is invalid UTF-8
+
+A column name that is not valid UTF-8 (RowDescription bytes `636166c3`, `ff`) made the driver fail its name decode; `kryos_pg_query` mapped every error to NULL and `kryos_pg_query_ks` turned that into `"[]"` rc 0 (JIT, AOT, master). `kryos_pg_query` now binds the `client.query` error and calls `error_is_invalid_utf8`, which walks the error chain (`io::Error::get_ref` included, since `io::Error::source` skips the wrapped error) looking for a `Utf8Error`; that case panics through `string::utf8_or_panic` ("string operation requires valid UTF-8" family, nonzero rc). Every other query error still returns NULL and "[]". Pin: `tests/invalid_utf8_postgres_pin.sh` (server.py now takes the column name hex and an `err` mode). Red before the fix: bad_name_636166c3 and bad_name_ff failed on JIT and AOT with `got: []` rc 0; good_name `[{"café":"x"}]` and an ErrorResponse control (`[]` rc 0) were ok. Green after: all 12 cases ok. Gate: `tests/utf8_single_decoder_gate.sh` rule 8(e) requires the postgres `.query(..)` Err arm to call `error_is_invalid_utf8(&e)`; proven red on a seed (call replaced by `false`), green after restore.
+
+### post-1.4: pg_query answers [] for every query error (failed query indistinguishable from empty result; owner decision: make query errors loud, API change)
+
+Repro: the pin's `err` mode (server answers Parse with ErrorResponse 42601) gives `[]` rc 0, the same as `SELECT` with zero rows. Not changed in round 9 on purpose: it is an API change.
+
+### post-1.4: kryos-rt fs.rs:21 kryos_fs_read maps a read_to_string error (incl. invalid UTF-8) to handle 0, same as a missing file
+
+Reachable only via a user extern with ffi + fs:read. A file holding invalid UTF-8 and a missing file both return 0, so the caller cannot tell them apart and the invalid-UTF-8 case is not loud.
+
+### post-1.4: postgres JSON(114)/XML(142)/JSONB(3802) columns read as null even with valid content (unsupported types)
+
+`try_get_as_string` has no arm for these OIDs, so a valid json/xml/jsonb value reads as JSON null. Not a decode failure; the types are unsupported.

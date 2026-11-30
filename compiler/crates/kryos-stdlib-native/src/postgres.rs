@@ -90,6 +90,24 @@ impl<'a> postgres::types::FromSql<'a> for RawText {
     }
 }
 
+/// True when the driver error carries a `Utf8Error` anywhere in its chain (io::Error payloads included, since
+/// `io::Error::source` skips the wrapped error itself).
+fn error_is_invalid_utf8(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = cur {
+        if err.is::<std::str::Utf8Error>() {
+            return true;
+        }
+        if let Some(inner) = err.downcast_ref::<std::io::Error>().and_then(|io| io.get_ref()) {
+            if error_is_invalid_utf8(inner) {
+                return true;
+            }
+        }
+        cur = err.source();
+    }
+    false
+}
+
 /// Attempt to read column `i` as a String by trying the most common PG types.
 fn try_get_as_string(row: &postgres::Row, i: usize, ty: &Type) -> Option<String> {
     // TEXT / VARCHAR / BPCHAR / NAME (every type `String` accepts): read the raw bytes and decode through
@@ -250,7 +268,14 @@ pub unsafe extern "C" fn kryos_pg_query(
 
     let rows = match client.query(sql, &[]) {
         Ok(r) => r,
-        Err(_) => return std::ptr::null_mut(),
+        Err(e) => {
+            // A column NAME that is not valid UTF-8 fails the driver's RowDescription decode. That is the
+            // runtime's invalid-UTF-8 failure, not a query error: it panics through the one decoder.
+            if error_is_invalid_utf8(&e) {
+                kryos_rt::string::utf8_or_panic(&[0xff]);
+            }
+            return std::ptr::null_mut();
+        }
     };
 
     let mut json = String::from("[");
