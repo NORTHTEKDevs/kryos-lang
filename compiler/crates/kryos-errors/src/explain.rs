@@ -61,6 +61,7 @@ pub fn explain(code: &str) -> Option<&'static str> {
         "E0506" => Some(E0506),
         "E0507" => Some(E0507),
         "E0508" => Some(E0508),
+        "E0509" => Some(E0509),
         "W0400" => Some(W0400),
         "W0500" => Some(W0500),
         _ => None,
@@ -115,6 +116,7 @@ pub fn list() -> Vec<(&'static str, &'static str)> {
         ("E0506", "FFI capability violation"),
         ("E0507", "capability propagation violation"),
         ("E0508", "unsupported extern declaration shape"),
+        ("E0509", "declaration uses a reserved compiler/runtime name"),
         ("W0400", "tracked value discarded"),
         ("W0500", "unrecognized capability name in deny!()"),
     ]
@@ -1216,6 +1218,28 @@ symbol actually uses (see `compiler/stdlib/os.kry` for the pattern), not
 with `str`/array/map types directly.
 "#;
 
+
+const E0509: &str = r#"E0509: declaration uses a reserved compiler/runtime name
+
+The `kryos_` and `__` name prefixes belong to the compiler and the runtime:
+runtime natives (`kryos_array_get`), compiler pseudo-calls it matches by name
+(`kryos_struct_share`), and generated helpers (`__kryos_drop_<Type>`). A user
+declaration that defines one of those names (function, struct, enum, trait,
+actor, type alias, or top-level `let`) would be resolved by those name
+matches instead of by your code -- it crashed the JIT, returned a wrong
+result, or produced a duplicate-symbol link error -- so it is rejected.
+
+Erroneous code:
+
+    fn kryos_struct_share(p: P) -> i64 { 42 }   // E0509
+
+Fix: rename it (any name without the `kryos_` / `__` prefix).
+
+Not affected: `extern { fn kryos_...() }` blocks that declare real runtime
+natives (see E0508 and the capability rules for those) and local variables.
+A compiler-only pseudo-call such as `kryos_struct_share` cannot be declared
+in an `extern` block either; it is not a runtime symbol.
+"#;
 
 // ----- W0400 ----------------------------------------------------------------
 const W0400: &str = r#"W0400: tracked value is discarded

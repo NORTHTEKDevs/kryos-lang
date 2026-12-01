@@ -922,3 +922,11 @@ impl BasicBlock {
         }
     }
 }
+
+#[cfg(test)]
+mod reserved_symbol_tests {
+    #[test]
+    fn struct_share_is_a_compiler_only_symbol() {
+        assert!(kryos_types::check::COMPILER_ONLY_SYMBOLS.contains(&super::STRUCT_SHARE_FN));
+    }
+}
