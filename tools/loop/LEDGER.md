@@ -12912,3 +12912,15 @@ prior_hypotheses (refuted): rounds 1-4 copy-on-write at the write site (rounds 3
 (a) Value-semantics performance cost. A functional update `fn upd(s: S, i) -> S { let mut r = s; r.n += i; return r }` with 500 structs in `s.pts`, called 300k times, is slower than before the A20 copies because every `let mut r = s` and every returned parameter now takes an eager deep copy of the whole struct including the 500-element array. Measured 2026-12-01 on the closeout/r5 tree (`.scratch-r6/verify2/perf.kry`, mode `upd`, PN=300000): tree AOT 3.9s vs 1.65s on the pre-A20 binary (best of two; first run 5.1s), tree JIT 11.1s vs 3.1s (the JIT figure includes compile). The first measurement was AOT 3.93s vs 1.62s and JIT 10.1s vs 1.8s. Candidate fix: copy-on-write for arrays inside copied structs, or skip the deep copy of array fields the holder never writes (the write set is already known per function, `collect_write_roots`). Not started.
 
 (b) Pre-existing AOT leak: a map value holding a tuple leaks one box per iteration. Also present on the pre-A20 binary (kryos-pre-r6), so not caused by the A20 copies. Map values are outside the value-copy rule (see "Not covered" in the A20 round 6 entry above). Not investigated further.
+
+### 2026-12-01 post-1.4: value semantics (A20) follow-up 3, costs and older defects found by the verifier
+
+Fixed in 4104cf43 (not a ledger item): a struct or tuple stored into an enum or Option payload shared storage with its source (`E.A(t)`, `Option.Some(t)`, `E::A(t)` then `t.1[0] = 9`), and a parameter stored into a literal or payload that escapes (`fn mk(t) -> W { W { t: t } }`) shared the caller's storage. Cause: the payload copy rule only matched the bare `FnCall` spelling, while `E.V(x)` is a MethodCall and `E::V(x)` a StaticMethodCall. Pin: tests/enum_payload_copy_pin.sh.
+
+(a) Cost of the eager value copy, logged next to the `upd` entry above. Tuple parameter copied in a loop (`perf.kry`, mode `tupparam`, PN=300000): about 0.20s vs 0.068s before the A20 copies. `tick` (mode `tick`, PN=1000000): about 0.19s vs 0.08s. Same cause as `upd`: the copy is eager and deep at every binding the body writes through. Candidate fix as for `upd`: copy-on-write, or skip copies of parts the holder never writes. Not started.
+
+(b) Pre-existing leak on the throw path: a tuple local is not freed when a `throw` unwinds out of its scope. Present before the A20 copies. A value copy adds one more leaked tuple per throw (the copy is a second tuple that is also not released). Not fixed.
+
+(c) Pre-existing compiler errors "cannot resolve the struct type" (present on the pre-A20 binary): `x.1.1[0] = v` through a nested tuple; `for e in [tuple-array]` followed by `e.1`; `arr[0].1[0]` as a write target. Not fixed.
+
+(d) Pre-existing: a function with about 100 ordinary user-call sites has quadratic exception-cleanup lowering and then fails with a Cranelift verifier error. Reproduces on the pre-r6 binary (kryos-pre-r6). Not fixed.
