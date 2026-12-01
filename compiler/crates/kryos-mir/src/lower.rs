@@ -165,6 +165,8 @@ pub struct LoweringContext {
     /// not copied (see `vcopy_moved_last_use`).
     vcopy_live: HashMap<kryos_errors::Span, HashSet<String>>,
     vcopy_captured: HashSet<String>,
+    /// Parameters whose entry copy shares the caller's arrays (`pcopy_wrap`).
+    vcopy_pcopied: HashSet<String>,
     vcopy_cur_stmt: Option<kryos_errors::Span>,
     /// A binding that was NOT copied out of a named place -> that place's root
     /// (resolved): a `return` of it hands the caller the root's storage.
@@ -457,6 +459,7 @@ fn is_unwind_source(inst: &Instruction) -> bool {
             let true_assert_eq_intrinsic = func == "assert_eq" && args.len() == 2;
             !func.starts_with("kryos_")
                 && !true_assert_eq_intrinsic
+                && !crate::ir::is_nothrow_copy_helper(func)
                 && !matches!(
                     func.as_str(),
                     "println"
@@ -582,6 +585,7 @@ impl LoweringContext {
             vcopy_arms_done: false,
             vcopy_live: HashMap::new(),
             vcopy_captured: HashSet::new(),
+            vcopy_pcopied: HashSet::new(),
             vcopy_cur_stmt: None,
             vcopy_alias: HashMap::new(),
             lambda_counter: 0,
@@ -1083,6 +1087,7 @@ impl LoweringContext {
             vcopy_param_ids: std::mem::take(&mut self.vcopy_param_ids),
             vcopy_live: std::mem::take(&mut self.vcopy_live),
             vcopy_captured: std::mem::take(&mut self.vcopy_captured),
+            vcopy_pcopied: std::mem::take(&mut self.vcopy_pcopied),
             vcopy_cur_stmt: self.vcopy_cur_stmt.take(),
             vcopy_alias: std::mem::take(&mut self.vcopy_alias),
         }
@@ -1119,6 +1124,7 @@ impl LoweringContext {
         self.vcopy_param_ids = state.vcopy_param_ids;
         self.vcopy_live = state.vcopy_live;
         self.vcopy_captured = state.vcopy_captured;
+        self.vcopy_pcopied = state.vcopy_pcopied;
         self.vcopy_cur_stmt = state.vcopy_cur_stmt;
         self.vcopy_alias = state.vcopy_alias;
     }
@@ -1159,6 +1165,8 @@ struct FunctionState {
     vcopy_param_ids: HashSet<u32>,
     vcopy_live: HashMap<kryos_errors::Span, HashSet<String>>,
     vcopy_captured: HashSet<String>,
+    /// Parameters whose entry copy shares the caller's arrays (`pcopy_wrap`).
+    vcopy_pcopied: HashSet<String>,
     vcopy_cur_stmt: Option<kryos_errors::Span>,
     /// A binding that was NOT copied out of a named place -> that place's root
     /// (resolved): a `return` of it hands the caller the root's storage.
@@ -3781,6 +3789,7 @@ pub fn lower_function(
         })
         .collect();
     ctx.vcopy_param_ids = mir_params.iter().map(|p| p.local.0).collect();
+    ctx.vcopy_pcopied.clear();
     // A parameter the body writes through is the body's own value copy
     // (`vcopy_rewrite_stmt`): `fn inc(self: S) { self.x = .. }` started as an
     // alias of the caller's value on the JIT.
@@ -16142,6 +16151,9 @@ fn lower_tuple_path_write(
             }
         }
     }
+    if a20_owned_local_path(ctx, target) && !a20_replaces_heap_tuple_element(ctx, target) {
+        return a20_owned_write(ctx, target, op, value, span);
+    }
     let Some(split) = a20_split(ctx, target, span, false) else { return false };
     let mut stmts = split.prefix;
     if split.replace_value && matches!(op, ast::AssignOp::Assign) {
@@ -16191,6 +16203,9 @@ fn lower_tuple_path_call(
     span: ast::Span,
     as_stmt: bool,
 ) -> Option<Operand> {
+    if a20_owned_local_path(ctx, &args[0]) {
+        return a20_owned_call(ctx, callee, args, span, as_stmt);
+    }
     let split = a20_split(ctx, &args[0], span, true)?;
     if as_stmt {
         let mut stmts = split.prefix;
@@ -16211,6 +16226,120 @@ fn lower_tuple_path_call(
     let result = lower_expr_to_operand(ctx, &call);
     lower_stmt(ctx, &split.writeback);
     Some(result)
+}
+
+/// `X.k = v` where `X.k` is a tuple element that owns heap storage (a `str`,
+/// array, map, struct, tuple or enum): the store must release the element it
+/// replaces, which the tuple rebuild does and the plain projection store does
+/// not. A scalar element, or a write below the element, has nothing to release.
+fn a20_replaces_heap_tuple_element(ctx: &mut LoweringContext, target: &ast::Expr) -> bool {
+    let ast::Expr::FieldAccess { object, field, .. } = target else { return false };
+    if field.parse::<usize>().is_err() || !matches!(infer_expr_type(ctx, object), MirType::Tuple(_)) {
+        return false;
+    }
+    !matches!(
+        infer_expr_type(ctx, target),
+        MirType::I8
+            | MirType::I16
+            | MirType::I32
+            | MirType::I64
+            | MirType::U8
+            | MirType::U16
+            | MirType::U32
+            | MirType::U64
+            | MirType::F32
+            | MirType::F64
+            | MirType::Bool
+            | MirType::Char
+    )
+}
+
+/// A write through an exclusively owned path (see `a20_owned_local_path`): the
+/// store is the plain in-place one. Only an index that is not a name or a
+/// literal is hoisted into its own `let` first, so a compound write evaluates
+/// it once. false (nothing emitted) when no index needs that.
+fn a20_owned_write(
+    ctx: &mut LoweringContext,
+    target: &ast::Expr,
+    op: &ast::AssignOp,
+    value: &ast::Expr,
+    span: ast::Span,
+) -> bool {
+    let mut stmts: Vec<ast::Stmt> = Vec::new();
+    let n = ctx.next_local;
+    let hoisted = a20_hoist_indices(target, n, &mut stmts, span);
+    if stmts.is_empty() {
+        return false;
+    }
+    stmts.push(ast::Stmt::Assign { target: hoisted, op: op.clone(), value: value.clone(), span });
+    lower_block_stmts(ctx, &stmts);
+    true
+}
+
+/// `push` / `pop` / `sort` / `reverse` on an exclusively owned path: the plain
+/// in-place call, with a non-trivial index hoisted (see `a20_owned_write`).
+/// None (nothing emitted) when no index needs hoisting.
+fn a20_owned_call(
+    ctx: &mut LoweringContext,
+    callee: &ast::Expr,
+    args: &[ast::Expr],
+    span: ast::Span,
+    as_stmt: bool,
+) -> Option<Operand> {
+    let mut stmts: Vec<ast::Stmt> = Vec::new();
+    let n = ctx.next_local;
+    let hoisted = a20_hoist_indices(&args[0], n, &mut stmts, span);
+    if stmts.is_empty() {
+        return None;
+    }
+    let mut new_args = args.to_vec();
+    new_args[0] = hoisted;
+    let call = ast::Expr::FnCall { callee: Box::new(callee.clone()), args: new_args, span };
+    if as_stmt {
+        stmts.push(ast::Stmt::Expr { expr: call, span });
+        lower_block_stmts(ctx, &stmts);
+        return Some(Operand::Constant(Constant::Int(0)));
+    }
+    for st in &stmts {
+        lower_stmt(ctx, st);
+    }
+    Some(lower_expr_to_operand(ctx, &call))
+}
+
+/// A write path whose every holder is exclusively owned by one named local:
+/// the root is a local (not a parameter, whose arrays are the caller's at
+/// entry, see `pcopy_wrap`; not a global, not captured by a closure,
+/// not a deref) and each step goes through a struct field, a tuple projection
+/// or an ARRAY index (not a map, enum payload or shared handle, which the
+/// value-copy rule does not cover). The value-copy rule gave that local its own
+/// copy of everything it holds when it was bound (it is written through, so
+/// every binding of it and every value stored into it was copied), so the write
+/// goes straight to the storage: no copy per write. A path the rule does not
+/// cover keeps the rebuild, which copies the element it writes into.
+fn a20_owned_local_path(ctx: &mut LoweringContext, path: &ast::Expr) -> bool {
+    let mut cur = path;
+    loop {
+        match cur {
+            ast::Expr::FieldAccess { object, .. } | ast::Expr::IndexAccess { object, .. } => {
+                match infer_expr_type(ctx, object) {
+                    MirType::Struct(_) | MirType::Tuple(_) => {}
+                    // An element that is a tuple is a box the array's own
+                    // copy rules own (the LLVM array of tuples is not
+                    // written in place through a projection).
+                    MirType::Array(elem, _) if !matches!(elem.as_ref(), MirType::Tuple(_)) => {}
+                    _ => return false,
+                }
+                cur = object;
+            }
+            ast::Expr::Identifier { name, .. } => {
+                return find_local_by_name(ctx, name).is_some_and(|id| !ctx.vcopy_param_ids.contains(&id.0))
+                    && !ctx.vcopy_pcopied.contains(name.as_str())
+                    && !ctx.mutable_globals.contains_key(name.as_str())
+                    && !ctx.vcopy_captured.contains(name.as_str());
+            }
+            _ => return false,
+        }
+    }
 }
 
 struct A20Split {
@@ -16501,10 +16630,18 @@ fn ensure_vcopy_helper(ctx: &mut LoweringContext, ty: &MirType) -> String {
 
 const PCOPY_PREFIX: &str = "__kryos_pcopy_";
 
-/// A parameter's entry copy: struct and tuple layers are copied, every ARRAY
-/// inside stays the caller's (the AOT's by-value parameter: a struct is
-/// passed by value and an array field is a shared handle, so `pop(self.items)`
-/// in a method is seen by the caller; std::collections List relies on it).
+/// A parameter's entry copy: struct and tuple layers are copied, and every
+/// array in them is the caller's handle at entry (the AOT's by-value
+/// parameter: a struct is passed by value and an array field is a shared
+/// handle, so `pop(self.items)` in a method is seen by the caller;
+/// std::collections List relies on it). What the callee can then do to those
+/// arrays differs. A STRUCT parameter's array fields stay shared: `s.a[0] = v`
+/// and `push(s.a, v)` are seen by the caller. A TUPLE parameter (or a tuple
+/// held in a struct parameter) ends up copied whole, array elements included:
+/// a write below a tuple projection of a parameter takes the tuple rebuild
+/// (`a20_split`), which copies the element it writes into, so `t.1[0] = v` and
+/// `push(t.1, v)` are never seen by the caller (`a20_owned_local_path` leaves a
+/// parameter on that path for this reason).
 fn pcopy_wrap(ctx: &mut LoweringContext, e: ast::Expr, ty: &MirType) -> ast::Expr {
     if !matches!(ty, MirType::Struct(_) | MirType::Tuple(_)) || !vcopy_ty(ctx, ty) {
         return e;
@@ -17005,6 +17142,7 @@ fn vcopy_param_entry_copies(
             continue;
         }
         let value = pcopy_wrap(ctx, ast::Expr::Identifier { name: p.name.clone(), span: p.span }, &mp.ty);
+        ctx.vcopy_pcopied.insert(p.name.clone());
         lets.push(ast::Stmt::Let { name: p.name.clone(), mutable: true, ty: None, value: Some(value), pattern: None, span: p.span });
     }
     if lets.is_empty() {

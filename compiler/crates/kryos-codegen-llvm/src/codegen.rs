@@ -13242,6 +13242,7 @@ fn post_call_exception_check_applies(value: &RValue) -> bool {
             let true_assert_eq_intrinsic = func == "assert_eq" && args.len() == 2;
             !func.starts_with("kryos_")
                 && !true_assert_eq_intrinsic
+                && !kryos_mir::ir::is_nothrow_copy_helper(func)
                 && !matches!(
                     func.as_str(),
                     "println"
