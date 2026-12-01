@@ -17564,7 +17564,13 @@ fn lower_nested_field_assign(
         } => {
             let mid_ty = infer_expr_type(ctx, object);
             let tmp = ctx.alloc_local(None, mid_ty, true);
+            // The load is a read-modify-writeback of the intermediate struct,
+            // not a move out of its parent: the writeback below stores it
+            // back. Its partial-move mark on the root suppressed the root's
+            // scope-end drop, so every `g.h.t = v` leaked all of `g`.
+            let partial_before_load = ctx.partial_moved_locals.clone();
             let load_rvalue = lower_expr_to_rvalue(ctx, object);
+            ctx.partial_moved_locals = partial_before_load;
             ctx.emit(Instruction::Assign {
                 dest: tmp,
                 value: load_rvalue,
@@ -19455,7 +19461,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 .map(|e| {
                     let before = ctx.partial_moved_locals.clone();
                     let op = lower_expr_to_operand(ctx, e);
-                    if retain_or_move_literal_element(ctx, e, &op) {
+                    if literal_element_is_user_call(ctx, e) || retain_or_move_literal_element(ctx, e, &op) {
                         let added: Vec<u32> =
                             ctx.partial_moved_locals.difference(&before).copied().collect();
                         for a in added {
@@ -19474,7 +19480,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 .map(|e| {
                     let before = ctx.partial_moved_locals.clone();
                     let op = lower_expr_to_operand(ctx, e);
-                    if retain_or_move_literal_element(ctx, e, &op) {
+                    if literal_element_is_user_call(ctx, e) || retain_or_move_literal_element(ctx, e, &op) {
                         let added: Vec<u32> =
                             ctx.partial_moved_locals.difference(&before).copied().collect();
                         for a in added {
@@ -23866,6 +23872,21 @@ fn generic_instance_method_needs_body_monomorph(body: &ast::Block) -> bool {
 /// Only a BARE IDENTIFIER is handled: a fresh temp (literal / call / concat)
 /// already hands over its own +1. A PARAM or BORROWED source is skipped -- it
 /// gets no scope-end Drop, so retaining/moving it would leak or double-account.
+/// A literal element that is a call of a user function: the callee BORROWS its
+/// arguments and hands back a value of its own, so the field reads that
+/// evaluated the arguments (`(cp(h.t.0), n)`, and every value copy the A20
+/// rule inserts, `__kryos_vcopy_<T>(h.t.0)`) moved nothing out of their
+/// sources. Their partial-move marks must not outlive the element: a mark
+/// suppresses the source's scope-end drop, and `h.t = (cp(h.t.0), [1])` leaked
+/// the whole of `h` (and the tuple it held) once per store.
+fn literal_element_is_user_call(ctx: &LoweringContext, e: &ast::Expr) -> bool {
+    let ast::Expr::FnCall { callee, .. } = e else { return false };
+    let ast::Expr::Identifier { name, .. } = callee.as_ref() else { return false };
+    ctx.user_fn_names.contains(name.as_str())
+        && !ctx.builtin_fn_names.contains(name.as_str())
+        && find_local_by_name(ctx, name).is_none()
+}
+
 fn retain_or_move_literal_element(ctx: &mut LoweringContext, e: &ast::Expr, op: &Operand) -> bool {
     let Operand::Local(id) = op else { return false };
     let ty = ctx

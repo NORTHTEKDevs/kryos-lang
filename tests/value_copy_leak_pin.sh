@@ -10,7 +10,10 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 export KRYOS_STDLIB_DIR="${KRYOS_STDLIB_DIR:-$ROOT/compiler/stdlib}"
 K="${KRYOS_BIN:-compiler/target/release/kryos.exe}"; [ -x "$K" ] || K="compiler/target/release/kryos"
 PROBE="tests/mem/value_copy_leak.kry"
-MODES="destructure rebuild param bindings deep arrays bump"
+MODES="destructure rebuild param bindings deep arrays bump tpush tpop tset tdeep tstr tpts tcopy"
+# Per-iteration acc of the tuple-projection modes, which must also free everything (live=0) and compute
+# the value-semantics answer (tcopy: a copy taken before the write is unaffected).
+EXACT="tpush:23 tpop:42 tset:10 tdeep:293 tstr:3 tpts:254 tcopy:121"
 ITERS=300000
 CEIL_MB=24
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
@@ -32,6 +35,18 @@ for mode in $MODES; do
         a="$(live $leg $mode 1000)"; b="$(live $leg $mode 2000)"
         if [ -n "$a" ] && [ "$a" = "$b" ] && [ "${a#rc}" = "$a" ]; then echo "  ok   $mode $leg live boxes $a at 1000 and 2000 iters"
         else echo "  FAIL: $mode $leg live boxes '$a' at 1000, '$b' at 2000 iters (rcN: the probe failed)"; fail=1; fi
+    done
+done
+for me in $EXACT; do
+    mode="${me%%:*}"; per="${me##*:}"
+    for leg in JIT AOT; do
+        if [ "$leg" = JIT ]; then out="$(LEAK_MODE="$mode" LEAK_ITERS=1000 KRYOS_ALLOC_STATS=1 timeout 300 "$K" run "$PROBE" 2>&1)"
+        else out="$(LEAK_MODE="$mode" LEAK_ITERS=1000 KRYOS_ALLOC_STATS=1 timeout 300 "$AOT" 2>&1)"; fi
+        out="$(printf '%s\n' "$out" | tr -d '\r')"
+        lv="$(printf '%s\n' "$out" | sed -n 's/.*box allocs=.* live=\([0-9-]*\).*/\1/p')"
+        acc="$(printf '%s\n' "$out" | sed -n 's/^acc=\([0-9-]*\) .*/\1/p')"
+        if [ "$lv" = 0 ] && [ "$acc" = "$((per * 1000))" ]; then echo "  ok   $mode $leg live=0 acc=$acc"
+        else echo "  FAIL: $mode $leg live='$lv' (want 0) acc='$acc' (want $((per * 1000)))"; fail=1; fi
     done
 done
 if command -v powershell >/dev/null 2>&1; then
