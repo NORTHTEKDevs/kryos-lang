@@ -100,8 +100,9 @@ impl<T> List<T> {
         if len(self.data) == 0 {
             throw "List.pop: empty list"
         }
-        let mut d = self.data
-        return pop(d)
+        // In place on the shared buffer (the caller sees the shorter list). A
+        // `let mut d = self.data` is a value copy since finish item A20.
+        return pop(self.data)
     }
 
     /// Get the element at index. Throws if out of bounds.
@@ -462,8 +463,9 @@ impl<T> Stack<T> {
         if len(self.data) == 0 {
             throw "Stack.pop: empty stack"
         }
-        let mut d = self.data
-        return pop(d)
+        // In place on the shared buffer (the caller sees the shorter list). A
+        // `let mut d = self.data` is a value copy since finish item A20.
+        return pop(self.data)
     }
 
     /// View the top value without removing it.

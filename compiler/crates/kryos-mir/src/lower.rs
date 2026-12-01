@@ -149,6 +149,28 @@ pub struct LoweringContext {
     /// `__kryos_drop_<Type>` per-type helper the codegen backends already
     /// generate for destructors.
     synthesized_eq_helpers: HashSet<String>,
+    /// Names written THROUGH in the function being lowered (see
+    /// `collect_write_roots`), the "can be written" half of the value-copy
+    /// rule (`vcopy_rewrite_stmt`).
+    write_roots: HashSet<String>,
+    /// Local ids of the current function's parameters (a `return` of a place
+    /// rooted at one hands the caller its own storage, see `vcopy_rewrite_stmt`).
+    vcopy_param_ids: HashSet<u32>,
+    /// One-shot: the next statement / match is already value-copy rewritten.
+    vcopy_suppress: bool,
+    vcopy_arms_done: bool,
+    /// Per statement (by span): the names any later statement of the
+    /// function may reference (`vcopy_live_map`), and the statement being
+    /// lowered now. A written-through local read at its last use is moved,
+    /// not copied (see `vcopy_moved_last_use`).
+    vcopy_live: HashMap<kryos_errors::Span, HashSet<String>>,
+    vcopy_captured: HashSet<String>,
+    /// Parameters whose entry copy shares the caller's arrays (`pcopy_wrap`).
+    vcopy_pcopied: HashSet<String>,
+    vcopy_cur_stmt: Option<kryos_errors::Span>,
+    /// A binding that was NOT copied out of a named place -> that place's root
+    /// (resolved): a `return` of it hands the caller the root's storage.
+    vcopy_alias: HashMap<String, String>,
     /// Counter for anonymous lambda function names.
     lambda_counter: u32,
     /// Resolved types for un-annotated lambda params, from the type checker
@@ -437,6 +459,7 @@ fn is_unwind_source(inst: &Instruction) -> bool {
             let true_assert_eq_intrinsic = func == "assert_eq" && args.len() == 2;
             !func.starts_with("kryos_")
                 && !true_assert_eq_intrinsic
+                && !crate::ir::is_nothrow_copy_helper(func)
                 && !matches!(
                     func.as_str(),
                     "println"
@@ -556,6 +579,15 @@ impl LoweringContext {
             mono_depth: 0,
             mono_chain: Vec::new(),
             synthesized_eq_helpers: HashSet::new(),
+            write_roots: HashSet::new(),
+            vcopy_param_ids: HashSet::new(),
+            vcopy_suppress: false,
+            vcopy_arms_done: false,
+            vcopy_live: HashMap::new(),
+            vcopy_captured: HashSet::new(),
+            vcopy_pcopied: HashSet::new(),
+            vcopy_cur_stmt: None,
+            vcopy_alias: HashMap::new(),
             lambda_counter: 0,
             lambda_param_types: HashMap::new(),
             let_types: HashMap::new(),
@@ -1051,6 +1083,13 @@ impl LoweringContext {
             owned_tuple_old_reads: std::mem::take(&mut self.owned_tuple_old_reads),
             param_locals: std::mem::take(&mut self.param_locals),
             partial_moved_locals: std::mem::take(&mut self.partial_moved_locals),
+            write_roots: std::mem::take(&mut self.write_roots),
+            vcopy_param_ids: std::mem::take(&mut self.vcopy_param_ids),
+            vcopy_live: std::mem::take(&mut self.vcopy_live),
+            vcopy_captured: std::mem::take(&mut self.vcopy_captured),
+            vcopy_pcopied: std::mem::take(&mut self.vcopy_pcopied),
+            vcopy_cur_stmt: self.vcopy_cur_stmt.take(),
+            vcopy_alias: std::mem::take(&mut self.vcopy_alias),
         }
     }
 
@@ -1081,6 +1120,13 @@ impl LoweringContext {
         self.env_owned_locals = state.env_owned_locals;
         self.owned_slot_temps = state.owned_slot_temps;
         self.owned_tuple_old_reads = state.owned_tuple_old_reads;
+        self.write_roots = state.write_roots;
+        self.vcopy_param_ids = state.vcopy_param_ids;
+        self.vcopy_live = state.vcopy_live;
+        self.vcopy_captured = state.vcopy_captured;
+        self.vcopy_pcopied = state.vcopy_pcopied;
+        self.vcopy_cur_stmt = state.vcopy_cur_stmt;
+        self.vcopy_alias = state.vcopy_alias;
     }
 }
 
@@ -1115,6 +1161,16 @@ struct FunctionState {
     dropped_locals: HashSet<u32>,
     param_locals: HashSet<u32>,
     partial_moved_locals: HashSet<u32>,
+    write_roots: HashSet<String>,
+    vcopy_param_ids: HashSet<u32>,
+    vcopy_live: HashMap<kryos_errors::Span, HashSet<String>>,
+    vcopy_captured: HashSet<String>,
+    /// Parameters whose entry copy shares the caller's arrays (`pcopy_wrap`).
+    vcopy_pcopied: HashSet<String>,
+    vcopy_cur_stmt: Option<kryos_errors::Span>,
+    /// A binding that was NOT copied out of a named place -> that place's root
+    /// (resolved): a `return` of it hands the caller the root's storage.
+    vcopy_alias: HashMap<String, String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -3656,6 +3712,11 @@ pub fn lower_function(
         ctx.closure_local_ids.clear();
     }
     ctx.cur_fn_name = name.to_string();
+    ctx.write_roots = collect_write_roots(&body.stmts);
+    ctx.vcopy_live = vcopy_live_map(&body.stmts);
+    ctx.vcopy_captured = vcopy_lambda_names(&body.stmts);
+    ctx.vcopy_cur_stmt = None;
+    ctx.vcopy_alias.clear();
 
     // Allocate entry block (id = 0).
     let _entry = ctx.alloc_block();
@@ -3727,6 +3788,19 @@ pub fn lower_function(
             MirParam { local, ty }
         })
         .collect();
+    ctx.vcopy_param_ids = mir_params.iter().map(|p| p.local.0).collect();
+    ctx.vcopy_pcopied.clear();
+    // A parameter the body writes through is the body's own value copy
+    // (`vcopy_rewrite_stmt`): `fn inc(self: S) { self.x = .. }` started as an
+    // alias of the caller's value on the JIT.
+    let vcopy_body;
+    let body = match vcopy_param_entry_copies(ctx, name, params, &mir_params, body) {
+        Some(b) => {
+            vcopy_body = b;
+            &vcopy_body
+        }
+        None => body,
+    };
     // An async body runs after its caller returned: the owner it uses was
     // taken at the call site (see consume_call_args), not here.
     if !ctx.async_fn_names.contains(name) {
@@ -3845,6 +3919,23 @@ pub fn lower_function(
                         .get(name.as_str())
                         .is_some_and(|(t, _)| retain_for_ty(t).is_some()),
                 } =>
+        {
+            let mut stmts = body.stmts.clone();
+            *stmts.last_mut().unwrap() = ast::Stmt::Return { value: Some(expr.clone()), span: span.clone() };
+            per_branch_body = ast::Block { stmts, span: body.span.clone() };
+            &per_branch_body
+        }
+        // `fn id(p: P) -> P { p }`: a struct / tuple PARAM as the tail takes the
+        // `return` path too, where the value-copy rule gives the caller its own
+        // copy (`vcopy_rewrite_stmt`); the tail handed over the caller's value.
+        Some(ast::Stmt::Expr { expr: expr @ ast::Expr::Identifier { name, .. }, span })
+            if mir_ret_ty != MirType::Void
+                && !name.starts_with("__")
+                && !ctx.cur_fn_name.starts_with("__")
+                && find_local_by_name(ctx, name).is_some_and(|l| {
+                    ctx.vcopy_param_ids.contains(&l.0)
+                        && ctx.locals.iter().any(|x| x.id == l && vcopy_ty(ctx, &x.ty))
+                }) =>
         {
             let mut stmts = body.stmts.clone();
             *stmts.last_mut().unwrap() = ast::Stmt::Return { value: Some(expr.clone()), span: span.clone() };
@@ -4561,7 +4652,9 @@ fn lower_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
     // marked src" apart from "an earlier statement genuinely moved a field
     // out of src" -- only the former is safe to reverse.
     let partial_moved_before = ctx.partial_moved_locals.clone();
+    let outer_stmt = ctx.vcopy_cur_stmt.replace(stmt.span());
     lower_stmt_inner(ctx, stmt);
+    ctx.vcopy_cur_stmt = outer_stmt;
     drop_unescaped_str_temps(ctx, inst_mark, block_mark, locals_mark, &partial_moved_before, None);
     // A statement that created blocks is skipped above (its temps need not
     // dominate the end). Its LAST block, though, follows all of its branching
@@ -6725,10 +6818,86 @@ fn strip_escaping_tuple_drops(
         }
         id
     };
+    // `a = bump(a)` is lowered `p = bump(a); drop(a); a = p` (the call reads
+    // the old value, so it cannot be released first): `p`, an unnamed temp
+    // defined once by a call or tuple literal and read only by that move, is
+    // as fresh as the call itself.
+    let fresh_moved: HashSet<u32> = {
+        let mut uses: HashMap<u32, u32> = HashMap::new();
+        for b in blocks.iter() {
+            for inst in &b.instructions {
+                for u in crate::liveness::inst_defs_uses(inst).1 {
+                    *uses.entry(u.0).or_insert(0) += 1;
+                }
+            }
+            let mut tu: BTreeSet<LocalId> = BTreeSet::new();
+            crate::liveness::terminator_uses(&b.terminator, &mut tu);
+            for u in tu {
+                *uses.entry(u.0).or_insert(0) += 2;
+            }
+        }
+        blocks
+            .iter()
+            .flat_map(|b| b.instructions.iter())
+            .filter_map(|inst| match inst {
+                Instruction::Assign {
+                    dest,
+                    value: RValue::Tuple(_) | RValue::Call { .. } | RValue::CallIndirect { .. },
+                } if tuples.contains(&dest.0)
+                    && def_count.get(&dest.0) == Some(&1)
+                    && uses.get(&dest.0) == Some(&1)
+                    && locals.iter().any(|l| l.id == *dest && l.name.is_none()) =>
+                {
+                    Some(dest.0)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    // An alias whose definition and every use sit in one block with no
+    // redefinition of its root in between (`let (a, b) = u`: the destructure's
+    // temp is read once per element, each binding taking its own reference)
+    // never observes a later reassignment of the root, so that reassignment
+    // does not make the root unowned. As unowned, `u = (e, u.1); let (s, n) =
+    // u` stripped every release of `u` and leaked each value it held (one
+    // struct box per iteration, JIT and AOT).
+    let transient_alias = |alias: u32, r: u32| -> bool {
+        let mut def_at: Option<(usize, usize)> = None;
+        for (bi, b) in blocks.iter().enumerate() {
+            for (ii, inst) in b.instructions.iter().enumerate() {
+                if matches!(inst, Instruction::Assign { dest, .. } if dest.0 == alias) {
+                    def_at = Some((bi, ii));
+                }
+            }
+        }
+        let Some((db, di)) = def_at else { return false };
+        let mut last_use = di;
+        for (bi, b) in blocks.iter().enumerate() {
+            let mut tu: BTreeSet<LocalId> = BTreeSet::new();
+            crate::liveness::terminator_uses(&b.terminator, &mut tu);
+            if tu.iter().any(|l| l.0 == alias) {
+                return false;
+            }
+            for (ii, inst) in b.instructions.iter().enumerate() {
+                let (_, uses) = crate::liveness::inst_defs_uses(inst);
+                if uses.iter().any(|l| l.0 == alias) {
+                    if bi != db || ii < di {
+                        return false;
+                    }
+                    last_use = last_use.max(ii);
+                }
+            }
+        }
+        last_use > di
+            && !blocks[db].instructions[di + 1..last_use]
+            .iter()
+            .any(|inst| matches!(inst, Instruction::Assign { dest, .. } if dest.0 == r)
+                || matches!(inst, Instruction::Drop { local } if local.0 == r))
+    };
     for (&alias, _) in alias_of.iter() {
         unowned.insert(alias);
         let r = root(alias);
-        if def_count.get(&r).copied().unwrap_or(0) != 1 {
+        if def_count.get(&r).copied().unwrap_or(0) != 1 && !(alias_of.get(&alias) == Some(&r) && transient_alias(alias, r)) {
             unowned.insert(r);
         }
     }
@@ -6767,6 +6936,7 @@ fn strip_escaping_tuple_drops(
                             value,
                             RValue::Tuple(_) | RValue::Call { .. } | RValue::CallIndirect { .. }
                         )
+                        && !matches!(value, RValue::Use(Operand::Local(p)) if fresh_moved.contains(&p.0))
                     {
                         unowned.insert(dest.0);
                     }
@@ -6849,6 +7019,64 @@ fn strip_escaping_tuple_drops(
                     if tuples.contains(&u.0) && !elems.iter().any(|e| matches!(e, Operand::Local(l) if *l == u)) {
                         unowned.insert(u.0);
                         unowned.insert(root(u.0));
+                    }
+                }
+                continue;
+            }
+            // A tuple literal element that is a tuple the block shared right
+            // before the literal (`(1, e)` of a named `e`): the outer tuple took
+            // its own reference, so `e` keeps its scope-end release (without
+            // this rule `e` counted as escaped and the share leaked one tuple
+            // per execution: the rebuilt `u = (u.0, e)` of a nested write,
+            // finish item A20). An unshared tuple is moved in.
+            if let Instruction::Assign { value: RValue::Tuple(elems), .. } = inst {
+                for f in elems {
+                    let Operand::Local(v) = f else { continue };
+                    if !tuples.contains(&v.0) {
+                        continue;
+                    }
+                    let shared_before = b.instructions[..ii]
+                        .iter()
+                        .rev()
+                        .take_while(|j| !matches!(j, Instruction::Assign { dest: d2, value: v2 }
+                            if d2 == v && !matches!(v2, RValue::Call { func, .. } if func == STRUCT_SHARE_FN)))
+                        .any(|j| matches!(j, Instruction::Assign { value: RValue::Call { func, args }, .. }
+                            if func == STRUCT_SHARE_FN && args.len() == 1
+                                && matches!(&args[0], Operand::Local(l) if l == v)));
+                    if !shared_before {
+                        unowned.insert(v.0);
+                        unowned.insert(root(v.0));
+                    }
+                }
+                continue;
+            }
+            // A map literal value that is a tuple the block shared right before
+            // the literal: the map took its own reference (the share), exactly
+            // like an array literal element, so the named tuple keeps its
+            // scope-end release. An unshared tuple is moved into the map.
+            if let Instruction::Assign { value: RValue::Map(entries), .. } = inst {
+                for (k, f) in entries {
+                    if let Operand::Local(kl) = k {
+                        if tuples.contains(&kl.0) {
+                            unowned.insert(kl.0);
+                            unowned.insert(root(kl.0));
+                        }
+                    }
+                    let Operand::Local(v) = f else { continue };
+                    if !tuples.contains(&v.0) {
+                        continue;
+                    }
+                    let shared_before = b.instructions[..ii]
+                        .iter()
+                        .rev()
+                        .take_while(|j| !matches!(j, Instruction::Assign { dest: d2, value: v2 }
+                            if d2 == v && !matches!(v2, RValue::Call { func, .. } if func == STRUCT_SHARE_FN)))
+                        .any(|j| matches!(j, Instruction::Assign { value: RValue::Call { func, args }, .. }
+                            if func == STRUCT_SHARE_FN && args.len() == 1
+                                && matches!(&args[0], Operand::Local(l) if l == v)));
+                    if !shared_before {
+                        unowned.insert(v.0);
+                        unowned.insert(root(v.0));
                     }
                 }
                 continue;
@@ -6997,6 +7225,12 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
     // builds, where no resolver is installed.
     if let Some(line) = crate::debug_lines::resolve_debug_line(stmt.span()) {
         ctx.emit(Instruction::DebugLine(line));
+    }
+
+    // A value bound into a holder that can be written is a value copy
+    // (finish item A20 family, see `vcopy_rewrite_stmt`).
+    if !std::mem::take(&mut ctx.vcopy_suppress) && vcopy_rewrite_stmt(ctx, stmt) {
+        return;
     }
 
     match stmt {
@@ -7704,6 +7938,11 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                     lower_stmt_inner(ctx, &norm);
                     return;
                 }
+            }
+            // A write through a tuple projection rebuilds the tuple and
+            // assigns it to its place (finish item A20).
+            if lower_tuple_path_write(ctx, target, op, value, *span) {
+                return;
             }
             // Reassigning a closure-holding name: later calls must go through
             // the new value, not the old lambda's direct-call shortcut.
@@ -8427,10 +8666,21 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             // (its operands are already evaluated). Dropped
                             // to a Nop with every other Drop of it when the
                             // tuple is not singly owned (strip_escaping_tuple_drops).
+                            // ...except an rvalue that still READS the target
+                            // (`a = bump(a)`: the old value is lent to the
+                            // callee): evaluate it into a temp first, or the
+                            // callee reads the freed tuple (JIT "array index
+                            // out of bounds", AOT garbage).
+                            let mut rvalue = rvalue;
                             if matches!(dest_ty, Some(MirType::Tuple(_)))
                                 && !ctx.dropped_locals.contains(&dest.0)
                                 && !self_assign
                             {
+                                if !matches!(rvalue, RValue::Use(_)) && rvalue_mentions_local(&rvalue, dest) {
+                                    let pre = ctx.alloc_temp(dest_ty.clone().unwrap_or(MirType::I64));
+                                    ctx.emit(Instruction::Assign { dest: pre, value: rvalue });
+                                    rvalue = RValue::Use(Operand::Local(pre));
+                                }
                                 ctx.emit(Instruction::Drop { local: dest });
                             }
                             ctx.emit(Instruction::Assign {
@@ -8860,8 +9110,14 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             let is_struct_or_enum =
                                 matches!(val_ty, MirType::Struct(_) | MirType::Enum(_))
                                     // `a[i] = (..)` on an array of tuples: the
-                                    // replaced tuple was the array's own.
-                                    || (!matches!(obj_ty, MirType::Map { .. })
+                                    // replaced tuple was the array's own. Also
+                                    // `m[k] = (..)` of a tuple layout the flat
+                                    // `tuple_kinds` release above does not
+                                    // describe (a nested tuple, a struct, a
+                                    // bool): it leaked the replaced value on
+                                    // every overwrite, which `m[k].1.0 = v`
+                                    // now is (finish item A20).
+                                    || ((!matches!(obj_ty, MirType::Map { .. }) || old_tuple.is_none())
                                         && tuple_array_elem_releasable(&val_ty));
                             let idx_ty_dropifne = infer_expr_type(ctx, index);
                             let old_dropifne = if is_struct_or_enum {
@@ -10008,6 +10264,15 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
         }
 
         ast::Stmt::Expr { expr, .. } => {
+            // `push(u.0.arr, v)` and the other in-place array builtins on a
+            // path through a tuple (finish item A20).
+            if let ast::Expr::FnCall { callee, args, span: cspan } = expr {
+                if a20_mutating_builtin(ctx, callee, args)
+                    && lower_tuple_path_call(ctx, callee, args, *cspan, true).is_some()
+                {
+                    return;
+                }
+            }
             // Lower the expression for its side effects.
             let rvalue = lower_expr_to_rvalue(ctx, expr);
 
@@ -13234,6 +13499,14 @@ fn enum_payloads_own_refs(ctx: &LoweringContext, ty: &MirType) -> bool {
 /// the WHOLE subject (`other => other` would alias what is released) or for a
 /// struct/tuple subject (their pattern bindings alias fields).
 fn lower_match(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::MatchArm]) -> Operand {
+    // Pattern bindings the value-copy rule copies (finish item A20 family,
+    // see `vcopy_rewrite_stmt`).
+    if !std::mem::take(&mut ctx.vcopy_arms_done) {
+        if let Some(new_arms) = vcopy_rewrite_arms(ctx, subject, arms) {
+            ctx.vcopy_arms_done = true;
+            return lower_match(ctx, subject, &new_arms);
+        }
+    }
     let fresh = matches!(
         subject,
         ast::Expr::FnCall { .. } | ast::Expr::MethodCall { .. } | ast::Expr::StaticMethodCall { .. }
@@ -15824,6 +16097,1586 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
 // Expression lowering
 // ---------------------------------------------------------------------------
 
+/// Finish item A20: a tuple is a VALUE, so a write through a tuple
+/// projection never mutates a tuple in place. On the Cranelift JIT a tuple is
+/// one refcounted heap box that every copy shares (`let mut u = t`, `push(a,
+/// t)`, `S { p: t }`, `m[k] = t`, a global read, a struct clone, ...), and the
+/// in-place element store showed through every other holder; the LLVM tuple is
+/// an inline value whose element store was right, but a struct or array held
+/// IN the tuple is still one shared box after a copy, so `u.0.arr[1] = v`
+/// aliased there too. Whole-tuple assignment to a place (`X = (..)` for a
+/// local, global, struct field, array element or map value) is already a
+/// value operation on both backends, so a write whose path goes through a
+/// tuple projection is lowered as one: with `X.k` the deepest tuple projection
+/// on the target path and `rest` the path below it,
+///
+///     X.k rest <op>= v   ==>   { let mut e = <value copy of X.k>
+///                                e rest <op>= v
+///                                X = (X.0, .., e, .., X.n) }
+///
+/// The last assignment is lowered again, so a projection higher on the path
+/// (`n.1.0 = v`, `m[k].1.0 = v`) rebuilds its tuple the same way, up to the
+/// first holder that is not a tuple. When nothing below `X.k` is written the
+/// element is replaced, not mutated: a scalar / str / array element is read
+/// into a plain `let mut e` (so `+=` works), a tuple / struct / enum element
+/// is bound to `v` itself (`let e = v`); when `rest` writes INTO the element
+/// (a struct field, an array slot, or an in-place builtin, see
+/// `a20_mutating_builtin`), the
+/// element is copied the way `let mut b = a` copies a struct (deep clone) or
+/// an array (dup). Every index on the path that is not a name or a literal is
+/// evaluated once, root first, before anything else. Returns false (the old
+/// lowering) for a path this does not cover: no tuple projection, a root that
+/// is not a named place, or a write into an element that is neither a struct
+/// nor an array (a map; a `shared` handle, whose writes every holder is meant
+/// to see).
+fn lower_tuple_path_write(
+    ctx: &mut LoweringContext,
+    target: &ast::Expr,
+    op: &ast::AssignOp,
+    value: &ast::Expr,
+    span: ast::Span,
+) -> bool {
+    // `u.0 = push(u.0, v)`: the in-place push IS the write (see the bare-push
+    // rule in `Stmt::Assign`); lower it as the call statement.
+    if matches!(op, ast::AssignOp::Assign) {
+        if let ast::Expr::FnCall { callee, args, .. } = value {
+            if matches!(callee.as_ref(), ast::Expr::Identifier { name, .. } if name == "push")
+                && args.len() == 2
+                && same_field_place(target, &args[0])
+                && a20_mutating_builtin(ctx, callee, args)
+            {
+                if lower_tuple_path_call(ctx, callee, args, span, true).is_some() {
+                    return true;
+                }
+            }
+        }
+    }
+    if a20_owned_local_path(ctx, target) && !a20_replaces_heap_tuple_element(ctx, target) {
+        return a20_owned_write(ctx, target, op, value, span);
+    }
+    let Some(split) = a20_split(ctx, target, span, false) else { return false };
+    let mut stmts = split.prefix;
+    if split.replace_value && matches!(op, ast::AssignOp::Assign) {
+        // The new element replaces a tuple / struct / enum element whole:
+        // bind the value itself (`let e = v`), not a copy of the old element
+        // that is then overwritten.
+        if let Some(ast::Stmt::Let { value: v, mutable, .. }) = stmts.last_mut() {
+            *v = Some(value.clone());
+            *mutable = false;
+        }
+    } else {
+        stmts.push(ast::Stmt::Assign { target: split.place, op: op.clone(), value: value.clone(), span });
+    }
+    stmts.push(split.writeback);
+    lower_block_stmts(ctx, &stmts);
+    true
+}
+
+/// `push` / `pop` / `sort` / `reverse` (a builtin, not a user function of that
+/// name) whose first argument is a path through a tuple projection: the call
+/// mutates the array at the end of that path IN PLACE, so it is the same kind
+/// of write as `u.0.arr[i] = v` (finish item A20) and is lowered the same way:
+/// the element of the deepest projection gets its own copy, the call runs on
+/// the copy, and the tuple is rebuilt and assigned back to its place.
+fn a20_mutating_builtin(ctx: &mut LoweringContext, callee: &ast::Expr, args: &[ast::Expr]) -> bool {
+    let ast::Expr::Identifier { name, .. } = callee else { return false };
+    if !matches!(name.as_str(), "push" | "pop" | "sort" | "reverse") || args.is_empty() {
+        return false;
+    }
+    if ctx.user_fn_names.contains(name.as_str()) && !ctx.builtin_fn_names.contains(name.as_str()) {
+        return false;
+    }
+    if find_local_by_name(ctx, name).is_some() {
+        return false;
+    }
+    matches!(infer_expr_type(ctx, &args[0]), MirType::Array(_, _))
+}
+
+/// See `a20_mutating_builtin`. Returns the call's result, or None (nothing
+/// emitted) when the first argument does not go through a tuple projection.
+/// `as_stmt`: a statement call, whose discarded result keeps the statement
+/// rules (a popped element is released); the result is then a dummy.
+fn lower_tuple_path_call(
+    ctx: &mut LoweringContext,
+    callee: &ast::Expr,
+    args: &[ast::Expr],
+    span: ast::Span,
+    as_stmt: bool,
+) -> Option<Operand> {
+    if a20_owned_local_path(ctx, &args[0]) {
+        return a20_owned_call(ctx, callee, args, span, as_stmt);
+    }
+    let split = a20_split(ctx, &args[0], span, true)?;
+    if as_stmt {
+        let mut stmts = split.prefix;
+        let mut new_args = args.to_vec();
+        new_args[0] = split.place;
+        let call = ast::Expr::FnCall { callee: Box::new(callee.clone()), args: new_args, span };
+        stmts.push(ast::Stmt::Expr { expr: call, span });
+        stmts.push(split.writeback);
+        lower_block_stmts(ctx, &stmts);
+        return Some(Operand::Constant(Constant::Int(0)));
+    }
+    for st in &split.prefix {
+        lower_stmt(ctx, st);
+    }
+    let mut new_args = args.to_vec();
+    new_args[0] = split.place;
+    let call = ast::Expr::FnCall { callee: Box::new(callee.clone()), args: new_args, span };
+    let result = lower_expr_to_operand(ctx, &call);
+    lower_stmt(ctx, &split.writeback);
+    Some(result)
+}
+
+/// `X.k = v` where `X.k` is a tuple element that owns heap storage (a `str`,
+/// array, map, struct, tuple or enum): the store must release the element it
+/// replaces, which the tuple rebuild does and the plain projection store does
+/// not. A scalar element, or a write below the element, has nothing to release.
+fn a20_replaces_heap_tuple_element(ctx: &mut LoweringContext, target: &ast::Expr) -> bool {
+    let ast::Expr::FieldAccess { object, field, .. } = target else { return false };
+    if field.parse::<usize>().is_err() || !matches!(infer_expr_type(ctx, object), MirType::Tuple(_)) {
+        return false;
+    }
+    !matches!(
+        infer_expr_type(ctx, target),
+        MirType::I8
+            | MirType::I16
+            | MirType::I32
+            | MirType::I64
+            | MirType::U8
+            | MirType::U16
+            | MirType::U32
+            | MirType::U64
+            | MirType::F32
+            | MirType::F64
+            | MirType::Bool
+            | MirType::Char
+    )
+}
+
+/// A write through an exclusively owned path (see `a20_owned_local_path`): the
+/// store is the plain in-place one. Only an index that is not a name or a
+/// literal is hoisted into its own `let` first, so a compound write evaluates
+/// it once. false (nothing emitted) when no index needs that.
+fn a20_owned_write(
+    ctx: &mut LoweringContext,
+    target: &ast::Expr,
+    op: &ast::AssignOp,
+    value: &ast::Expr,
+    span: ast::Span,
+) -> bool {
+    let mut stmts: Vec<ast::Stmt> = Vec::new();
+    let n = ctx.next_local;
+    let hoisted = a20_hoist_indices(target, n, &mut stmts, span);
+    if stmts.is_empty() {
+        return false;
+    }
+    stmts.push(ast::Stmt::Assign { target: hoisted, op: op.clone(), value: value.clone(), span });
+    lower_block_stmts(ctx, &stmts);
+    true
+}
+
+/// `push` / `pop` / `sort` / `reverse` on an exclusively owned path: the plain
+/// in-place call, with a non-trivial index hoisted (see `a20_owned_write`).
+/// None (nothing emitted) when no index needs hoisting.
+fn a20_owned_call(
+    ctx: &mut LoweringContext,
+    callee: &ast::Expr,
+    args: &[ast::Expr],
+    span: ast::Span,
+    as_stmt: bool,
+) -> Option<Operand> {
+    let mut stmts: Vec<ast::Stmt> = Vec::new();
+    let n = ctx.next_local;
+    let hoisted = a20_hoist_indices(&args[0], n, &mut stmts, span);
+    if stmts.is_empty() {
+        return None;
+    }
+    let mut new_args = args.to_vec();
+    new_args[0] = hoisted;
+    let call = ast::Expr::FnCall { callee: Box::new(callee.clone()), args: new_args, span };
+    if as_stmt {
+        stmts.push(ast::Stmt::Expr { expr: call, span });
+        lower_block_stmts(ctx, &stmts);
+        return Some(Operand::Constant(Constant::Int(0)));
+    }
+    for st in &stmts {
+        lower_stmt(ctx, st);
+    }
+    Some(lower_expr_to_operand(ctx, &call))
+}
+
+/// A write path whose every holder is exclusively owned by one named local:
+/// the root is a local (not a parameter, whose arrays are the caller's at
+/// entry, see `pcopy_wrap`; not a global, not captured by a closure,
+/// not a deref) and each step goes through a struct field, a tuple projection
+/// or an ARRAY index (not a map, enum payload or shared handle, which the
+/// value-copy rule does not cover). The value-copy rule gave that local its own
+/// copy of everything it holds when it was bound (it is written through, so
+/// every binding of it and every value stored into it was copied), so the write
+/// goes straight to the storage: no copy per write. A path the rule does not
+/// cover keeps the rebuild, which copies the element it writes into.
+fn a20_owned_local_path(ctx: &mut LoweringContext, path: &ast::Expr) -> bool {
+    let mut cur = path;
+    loop {
+        match cur {
+            ast::Expr::FieldAccess { object, .. } | ast::Expr::IndexAccess { object, .. } => {
+                match infer_expr_type(ctx, object) {
+                    MirType::Struct(_) | MirType::Tuple(_) => {}
+                    // An element that is a tuple is a box the array's own
+                    // copy rules own (the LLVM array of tuples is not
+                    // written in place through a projection).
+                    MirType::Array(elem, _) if !matches!(elem.as_ref(), MirType::Tuple(_)) => {}
+                    _ => return false,
+                }
+                cur = object;
+            }
+            ast::Expr::Identifier { name, .. } => {
+                return find_local_by_name(ctx, name).is_some_and(|id| !ctx.vcopy_param_ids.contains(&id.0))
+                    && !ctx.vcopy_pcopied.contains(name.as_str())
+                    && !ctx.mutable_globals.contains_key(name.as_str())
+                    && !ctx.vcopy_captured.contains(name.as_str());
+            }
+            _ => return false,
+        }
+    }
+}
+
+struct A20Split {
+    /// Index hoists, then `let mut e = <copy of X.k>`.
+    prefix: Vec<ast::Stmt>,
+    /// The written path re-rooted at `e`.
+    place: ast::Expr,
+    /// `X = (X.0, .., e, .., X.n)`.
+    writeback: ast::Stmt,
+    /// A plain `X.k = v` of a tuple / struct / enum element: the caller binds
+    /// `e` to `v` itself (see `lower_tuple_path_write`).
+    replace_value: bool,
+}
+
+/// The pieces of the A20 rewrite of a write through `path` (see
+/// `lower_tuple_path_write`). `into_element`: the write mutates the element
+/// of the deepest projection (or something below it) in place, so the element
+/// is copied, which needs a struct or an array element; otherwise (a plain
+/// assignment to `X.k` itself) the element is only replaced.
+fn a20_split(ctx: &mut LoweringContext, path: &ast::Expr, span: ast::Span, into_element: bool) -> Option<A20Split> {
+    let mut depth = 0usize;
+    let mut proj_depth = None;
+    let mut cur = path;
+    loop {
+        match cur {
+            ast::Expr::FieldAccess { object, field, .. } => {
+                if proj_depth.is_none()
+                    && field.parse::<usize>().is_ok()
+                    && matches!(infer_expr_type(ctx, object), MirType::Tuple(_))
+                {
+                    proj_depth = Some(depth);
+                }
+                cur = object;
+            }
+            ast::Expr::IndexAccess { object, .. } => cur = object,
+            _ => break,
+        }
+        depth += 1;
+    }
+    let proj_depth = proj_depth?;
+    match cur {
+        ast::Expr::Identifier { name, .. } => {
+            if find_local_by_name(ctx, name).is_none() && !ctx.mutable_globals.contains_key(name.as_str()) {
+                return None;
+            }
+        }
+        ast::Expr::Deref { .. } => {}
+        _ => return None,
+    }
+    let into_element = into_element || proj_depth > 0;
+    let n = ctx.next_local;
+    let mut prefix: Vec<ast::Stmt> = Vec::new();
+    let path = a20_hoist_indices(path, n, &mut prefix, span);
+    let mut proj = &path;
+    for _ in 0..proj_depth {
+        proj = match proj {
+            ast::Expr::FieldAccess { object, .. } | ast::Expr::IndexAccess { object, .. } => object,
+            _ => return None,
+        };
+    }
+    let ast::Expr::FieldAccess { object: x, field: k, .. } = proj else { return None };
+    let k: usize = k.parse().ok()?;
+    let MirType::Tuple(elems) = infer_expr_type(ctx, x) else { return None };
+    if k >= elems.len() {
+        return None;
+    }
+    // The element is written INTO: it gets its own copy first.
+    if into_element && !matches!(&elems[k], MirType::Struct(_) | MirType::Array(_, _)) {
+        return None;
+    }
+    let ident = |name: &str| ast::Expr::Identifier { name: name.to_string(), span };
+    let let_stmt = |name: &str, mutable: bool, value: ast::Expr| ast::Stmt::Let {
+        name: name.to_string(),
+        mutable,
+        ty: None,
+        value: Some(value),
+        pattern: None,
+        span,
+    };
+    let e_name = format!("a20$e{n}");
+    if into_element {
+        // `let mut e = r` of a struct / array LOCAL is the value copy of
+        // `let mut b = a` (deep clone / dup); a field read is not.
+        let r_name = format!("a20$r{n}");
+        prefix.push(let_stmt(&r_name, false, proj.clone()));
+        prefix.push(let_stmt(&e_name, true, ident(&r_name)));
+    } else {
+        prefix.push(let_stmt(&e_name, true, proj.clone()));
+    }
+    let place = a20_reroot(&path, proj_depth, &ident(&e_name));
+    let elements = (0..elems.len())
+        .map(|j| {
+            if j == k {
+                ident(&e_name)
+            } else {
+                ast::Expr::FieldAccess { object: x.clone(), field: j.to_string(), span }
+            }
+        })
+        .collect();
+    let writeback = ast::Stmt::Assign {
+        target: (**x).clone(),
+        op: ast::AssignOp::Assign,
+        value: ast::Expr::TupleLiteral { elements, span },
+        span,
+    };
+    let replace_value = !into_element
+        && !matches!(
+            &elems[k],
+            MirType::I8
+                | MirType::I16
+                | MirType::I32
+                | MirType::I64
+                | MirType::U8
+                | MirType::U16
+                | MirType::U32
+                | MirType::U64
+                | MirType::F32
+                | MirType::F64
+                | MirType::Bool
+                | MirType::Char
+                | MirType::Str
+                | MirType::Array(_, _)
+                | MirType::Map { .. }
+        );
+    Some(A20Split { prefix, place, writeback, replace_value })
+}
+
+// ---------------------------------------------------------------------------
+// Value copy at entry into a holder that can be written (finish item A20 and
+// its language-wide family)
+// ---------------------------------------------------------------------------
+//
+// A struct, a tuple and an array are VALUES. Storage is never written in
+// place through more than one holder, because the only holders that write
+// in place own their storage exclusively. The one rule:
+//
+//   A struct / tuple / array value read out of a NAMED place (a local, a
+//   parameter, a mutable global, or a field / element / tuple projection
+//   rooted at one) and bound to a new holder is a deep value copy
+//   (`__kryos_vcopy_<T>`) whenever the new holder or the source's root can be
+//   written through in this function (`collect_write_roots`) or the source's
+//   root is a mutable global; a struct / tuple parameter the body writes
+//   through is copied at entry; a value returned out of a parameter or a
+//   mutable global is copied. (An ARRAY parameter stays the caller's array:
+//   an in-place `push(a, v)` in the callee is seen by the caller.)
+//
+// Holders are every binding form: `let`, `x = ..` of a whole local or
+// global, `let (..)`, `for` and `match` pattern bindings (guarded arms
+// included), parameters, and `return`. The copy is deep through structs,
+// tuples and arrays (so an array of structs held by a struct is copied
+// element by element); `str` is immutable and shared, maps, enums, closures
+// and `@copy` structs keep their own (unchanged) rules. A holder that is
+// never written through, bound from a root never written through, aliases
+// its source: nobody can observe the difference, and that keeps reads
+// (`let tok = p.toks[i]` with `p` unwritten) free.
+//
+// The copy is a synthesized user function, so every ownership rule of an
+// ordinary call result (fresh, owned by its binding) applies to it on both
+// backends; no backend change is involved.
+
+const VCOPY_PREFIX: &str = "__kryos_vcopy_";
+
+/// A type the value-copy rule copies.
+fn vcopy_ty(ctx: &LoweringContext, ty: &MirType) -> bool {
+    match ty {
+        MirType::Struct(n) => {
+            ctx.struct_defs.contains_key(n.as_str())
+                && !ctx.copy_structs.contains(n.as_str())
+                && n.chars().all(|c| c.is_alphanumeric() || c == '_')
+        }
+        MirType::Tuple(es) => !es.is_empty(),
+        MirType::Array(_, _) => true,
+        _ => false,
+    }
+}
+
+/// `ty` with every array length dropped (an array literal's local is typed
+/// `[T; n]`; the value is the same dynamic array).
+fn vcopy_norm(ty: &MirType) -> MirType {
+    match ty {
+        MirType::Array(e, _) => MirType::Array(Box::new(vcopy_norm(e)), None),
+        MirType::Tuple(es) => MirType::Tuple(es.iter().map(vcopy_norm).collect()),
+        other => other.clone(),
+    }
+}
+
+/// `e` copied as a value of type `ty` (unchanged when `ty` is not copied).
+fn vcopy_wrap(ctx: &mut LoweringContext, e: ast::Expr, ty: &MirType) -> ast::Expr {
+    if !vcopy_ty(ctx, ty) {
+        return e;
+    }
+    let span = e.span();
+    let name = ensure_vcopy_helper(ctx, &vcopy_norm(ty));
+    ast::Expr::FnCall { callee: Box::new(ast::Expr::Identifier { name, span }), args: vec![e], span }
+}
+
+/// The `__kryos_vcopy_<T>(v: T) -> T` deep copy of `ty`, synthesized on first
+/// use: a struct / tuple is rebuilt from its (copied) fields, an array of
+/// copied values is rebuilt element by element, any other array is dup'd by
+/// `let mut o = v` (str elements shared).
+fn ensure_vcopy_helper(ctx: &mut LoweringContext, ty: &MirType) -> String {
+    let mangle: String = format!("{ty}")
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+        .collect();
+    let name = format!("{VCOPY_PREFIX}{mangle}");
+    if ctx.synthesized_eq_helpers.contains(&name) {
+        return name;
+    }
+    // Registered before the body is built: a recursive type (`struct T { kids:
+    // [T] }`) calls its own helper.
+    ctx.synthesized_eq_helpers.insert(name.clone());
+    ctx.func_ret_types.insert(name.clone(), ty.clone());
+    ctx.user_fn_names.insert(name.clone());
+    let span = kryos_errors::Span::DUMMY;
+    let te = mir_type_to_type_expr_spanned(ty, span);
+    let ident = |n: &str| ast::Expr::Identifier { name: n.to_string(), span };
+    let proj = |n: &str, f: String| ast::Expr::FieldAccess { object: Box::new(ident(n)), field: f, span };
+    let v = "__vc_v";
+    let o = "__vc_o";
+    let mut stmts = Vec::new();
+    let ret = match ty {
+        MirType::Struct(sn) => {
+            let fields = ctx.struct_defs.get(sn.as_str()).cloned().unwrap_or_default();
+            let mut fs = Vec::new();
+            for (fname, fty) in &fields {
+                let e = vcopy_wrap(ctx, proj(v, fname.clone()), fty);
+                fs.push((fname.clone(), e));
+            }
+            ast::Expr::StructLiteral { name: sn.clone(), fields: fs, span }
+        }
+        MirType::Tuple(es) => {
+            let mut elements = Vec::new();
+            for (i, ety) in es.iter().enumerate() {
+                elements.push(vcopy_wrap(ctx, proj(v, i.to_string()), ety));
+            }
+            ast::Expr::TupleLiteral { elements, span }
+        }
+        MirType::Array(elem, _) if vcopy_ty(ctx, elem) => {
+            let e = "__vc_e";
+            stmts.push(ast::Stmt::Let {
+                name: o.to_string(),
+                mutable: true,
+                ty: Some(te.clone()),
+                value: Some(ast::Expr::ArrayLiteral { elements: vec![], span }),
+                pattern: None,
+                span,
+            });
+            let copy = vcopy_wrap(ctx, ident(e), elem);
+            let push = ast::Expr::FnCall { callee: Box::new(ident("push")), args: vec![ident(o), copy], span };
+            stmts.push(ast::Stmt::For {
+                parallel: false,
+                pattern: ast::Pattern::Ident { name: e.to_string(), mutable: false, span },
+                iterable: ident(v),
+                body: ast::Block {
+                    stmts: vec![ast::Stmt::Assign { target: ident(o), op: ast::AssignOp::Assign, value: push, span }],
+                    span,
+                },
+                span,
+            });
+            ident(o)
+        }
+        _ => {
+            stmts.push(ast::Stmt::Let {
+                name: o.to_string(),
+                mutable: true,
+                ty: None,
+                value: Some(ident(v)),
+                pattern: None,
+                span,
+            });
+            ident(o)
+        }
+    };
+    stmts.push(ast::Stmt::Return { value: Some(ret), span });
+    let params = vec![ast::Param { name: v.to_string(), ty: Some(te.clone()), default: None, span }];
+    let body = ast::Block { stmts, span };
+    // `lower_function` sets `cur_fn_name`; the function being lowered when
+    // the helper was first needed goes on under its own name.
+    let outer_name = ctx.cur_fn_name.clone();
+    let saved = ctx.save_function_state();
+    let f = lower_function(ctx, &name, &params, &Some(te), &body);
+    ctx.restore_function_state(saved);
+    ctx.cur_fn_name = outer_name;
+    ctx.monomorphized_functions.push(f);
+    name
+}
+
+const PCOPY_PREFIX: &str = "__kryos_pcopy_";
+
+/// A parameter's entry copy: struct and tuple layers are copied, and every
+/// array in them is the caller's handle at entry (the AOT's by-value
+/// parameter: a struct is passed by value and an array field is a shared
+/// handle, so `pop(self.items)` in a method is seen by the caller;
+/// std::collections List relies on it). What the callee can then do to those
+/// arrays differs. A STRUCT parameter's array fields stay shared: `s.a[0] = v`
+/// and `push(s.a, v)` are seen by the caller. A TUPLE parameter (or a tuple
+/// held in a struct parameter) ends up copied whole, array elements included:
+/// a write below a tuple projection of a parameter takes the tuple rebuild
+/// (`a20_split`), which copies the element it writes into, so `t.1[0] = v` and
+/// `push(t.1, v)` are never seen by the caller (`a20_owned_local_path` leaves a
+/// parameter on that path for this reason).
+fn pcopy_wrap(ctx: &mut LoweringContext, e: ast::Expr, ty: &MirType) -> ast::Expr {
+    if !matches!(ty, MirType::Struct(_) | MirType::Tuple(_)) || !vcopy_ty(ctx, ty) {
+        return e;
+    }
+    let span = e.span();
+    let name = ensure_pcopy_helper(ctx, &vcopy_norm(ty));
+    ast::Expr::FnCall { callee: Box::new(ast::Expr::Identifier { name, span }), args: vec![e], span }
+}
+
+/// `__kryos_pcopy_<T>(v: T) -> T` (see `pcopy_wrap`): a struct is rebuilt with
+/// its array fields stored back as the same handles (a struct literal would
+/// dup them), a tuple literal shares its array elements.
+fn ensure_pcopy_helper(ctx: &mut LoweringContext, ty: &MirType) -> String {
+    let mangle: String = format!("{ty}")
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+        .collect();
+    let name = format!("{PCOPY_PREFIX}{mangle}");
+    if ctx.synthesized_eq_helpers.contains(&name) {
+        return name;
+    }
+    ctx.synthesized_eq_helpers.insert(name.clone());
+    ctx.func_ret_types.insert(name.clone(), ty.clone());
+    ctx.user_fn_names.insert(name.clone());
+    let span = kryos_errors::Span::DUMMY;
+    let te = mir_type_to_type_expr_spanned(ty, span);
+    let ident = |n: &str| ast::Expr::Identifier { name: n.to_string(), span };
+    let proj = |n: &str, f: String| ast::Expr::FieldAccess { object: Box::new(ident(n)), field: f, span };
+    let v = "__pc_v";
+    let c = "__pc_c";
+    let mut stmts = Vec::new();
+    match ty {
+        MirType::Struct(sn) => {
+            let fields = ctx.struct_defs.get(sn.as_str()).cloned().unwrap_or_default();
+            let mut fs = Vec::new();
+            let mut arrays = Vec::new();
+            for (fname, fty) in &fields {
+                if matches!(fty, MirType::Array(_, _)) {
+                    fs.push((fname.clone(), ast::Expr::ArrayLiteral { elements: vec![], span }));
+                    arrays.push(fname.clone());
+                } else {
+                    let e = pcopy_wrap(ctx, proj(v, fname.clone()), fty);
+                    fs.push((fname.clone(), e));
+                }
+            }
+            stmts.push(ast::Stmt::Let {
+                name: c.to_string(),
+                mutable: true,
+                ty: None,
+                value: Some(ast::Expr::StructLiteral { name: sn.clone(), fields: fs, span }),
+                pattern: None,
+                span,
+            });
+            for f in arrays {
+                stmts.push(ast::Stmt::Assign {
+                    target: proj(c, f.clone()),
+                    op: ast::AssignOp::Assign,
+                    value: proj(v, f),
+                    span,
+                });
+            }
+            stmts.push(ast::Stmt::Return { value: Some(ident(c)), span });
+        }
+        MirType::Tuple(es) => {
+            let mut elements = Vec::new();
+            for (i, ety) in es.iter().enumerate() {
+                elements.push(pcopy_wrap(ctx, proj(v, i.to_string()), ety));
+            }
+            stmts.push(ast::Stmt::Return { value: Some(ast::Expr::TupleLiteral { elements, span }), span });
+        }
+        _ => stmts.push(ast::Stmt::Return { value: Some(ident(v)), span }),
+    }
+    let params = vec![ast::Param { name: v.to_string(), ty: Some(te.clone()), default: None, span }];
+    let body = ast::Block { stmts, span };
+    // `lower_function` sets `cur_fn_name`; the function being lowered when
+    // the helper was first needed goes on under its own name.
+    let outer_name = ctx.cur_fn_name.clone();
+    let saved = ctx.save_function_state();
+    let f = lower_function(ctx, &name, &params, &Some(te), &body);
+    ctx.restore_function_state(saved);
+    ctx.cur_fn_name = outer_name;
+    ctx.monomorphized_functions.push(f);
+    name
+}
+
+/// The name a place expression is rooted at (`a.b[i].0` -> `a`).
+fn vcopy_place_root(e: &ast::Expr) -> Option<&str> {
+    match e {
+        ast::Expr::Identifier { name, .. } => Some(name.as_str()),
+        ast::Expr::FieldAccess { object, .. } | ast::Expr::IndexAccess { object, .. } => vcopy_place_root(object),
+        _ => None,
+    }
+}
+
+/// Some(is_global) when `name` is a local / parameter (false) or a mutable
+/// global (true) here; None for anything else (a function, a constant).
+fn vcopy_root_kind(ctx: &LoweringContext, name: &str) -> Option<bool> {
+    if find_local_by_name(ctx, name).is_some() {
+        Some(false)
+    } else if ctx.mutable_globals.contains_key(name) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// The value-copy rule for a value read out of `place` into `holder`
+/// (`holder_global`: the holder is a mutable global).
+fn vcopy_needed(ctx: &LoweringContext, holder: &str, holder_global: bool, place: &ast::Expr) -> bool {
+    let Some(root) = vcopy_place_root(place) else { return false };
+    let Some(root_global) = vcopy_root_kind(ctx, root) else { return false };
+    (holder_global || root_global || ctx.write_roots.contains(holder) || ctx.write_roots.contains(root))
+        && !vcopy_moved_last_use(ctx, place)
+}
+
+/// The root a name's storage really belongs to (through uncopied bindings).
+fn vcopy_resolve_alias(ctx: &LoweringContext, name: &str) -> String {
+    let mut cur = name.to_string();
+    for _ in 0..64 {
+        match ctx.vcopy_alias.get(&cur) {
+            Some(up) if *up != cur => cur = up.clone(),
+            _ => break,
+        }
+    }
+    cur
+}
+
+/// `name` was bound without a copy: from a named place it aliases that
+/// place's root, otherwise it owns what it holds.
+fn vcopy_note_alias(ctx: &mut LoweringContext, name: &str, value: Option<&ast::Expr>) {
+    match value.and_then(vcopy_place_root) {
+        Some(root) if vcopy_root_kind(ctx, root).is_some() && root != name => {
+            let r = vcopy_resolve_alias(ctx, root);
+            ctx.vcopy_alias.insert(name.to_string(), r);
+        }
+        _ => {
+            ctx.vcopy_alias.remove(name);
+        }
+    }
+}
+
+/// Every binding of `pat` over `subject` aliases the subject's root (the
+/// ones the rule copies are re-bound by their copy, which owns its value).
+fn vcopy_note_pattern_aliases(ctx: &mut LoweringContext, pat: &ast::Pattern, ty: &MirType, subject: &ast::Expr) {
+    let mut binds = Vec::new();
+    vcopy_pattern_bindings(ctx, pat, ty, &mut binds);
+    for (name, _) in binds {
+        vcopy_note_alias(ctx, &name, Some(subject));
+    }
+}
+
+/// `place` is a bare local that is written through in this function and is
+/// not referenced again after the statement being lowered (and no closure
+/// captures it): its value is moved into the new holder, no copy. Such a
+/// local never shares its storage with another holder (every value taken
+/// out of it or put into it was copied, because it is written through), so
+/// once it is dead the holder is the only owner.
+fn vcopy_moved_last_use(ctx: &LoweringContext, place: &ast::Expr) -> bool {
+    let ast::Expr::Identifier { name, .. } = place else { return false };
+    let Some(span) = ctx.vcopy_cur_stmt else { return false };
+    if span == kryos_errors::Span::DUMMY || !ctx.write_roots.contains(name) || ctx.vcopy_captured.contains(name) {
+        return false;
+    }
+    match find_local_by_name(ctx, name) {
+        Some(id) if !ctx.vcopy_param_ids.contains(&id.0) => {}
+        _ => return false,
+    }
+    ctx.vcopy_live.get(&span).is_some_and(|live| !live.contains(name))
+}
+
+/// Statement span -> every name a statement that may run after it
+/// references (later statements of each enclosing block, the whole loop for
+/// a statement inside a loop body). Conservative: names, not bindings.
+fn vcopy_live_map(stmts: &[ast::Stmt]) -> HashMap<kryos_errors::Span, HashSet<String>> {
+    let mut map = HashMap::new();
+    lv_block(stmts, &HashSet::new(), &mut map);
+    map
+}
+
+fn lv_block(stmts: &[ast::Stmt], live_out: &HashSet<String>, map: &mut HashMap<kryos_errors::Span, HashSet<String>>) {
+    let mut live = live_out.clone();
+    for st in stmts.iter().rev() {
+        map.entry(st.span()).or_insert_with(HashSet::new).extend(live.iter().cloned());
+        let mut names = HashSet::new();
+        vc_walk_stmt(st, &mut |e| {
+            if let ast::Expr::Identifier { name, .. } = e {
+                names.insert(name.clone());
+            }
+        });
+        // Statements nested in this one may be followed by anything this
+        // statement references (a loop body runs again; the rest of an
+        // expression runs after a nested block).
+        let inner_out: HashSet<String> = live.union(&names).cloned().collect();
+        let mut nested: Vec<&ast::Block> = Vec::new();
+        match st {
+            ast::Stmt::If { then_block, elif_clauses, else_block, .. } => {
+                nested.push(then_block);
+                nested.extend(elif_clauses.iter().map(|(_, b)| b));
+                if let Some(b) = else_block {
+                    nested.push(b);
+                }
+            }
+            ast::Stmt::While { body, .. } | ast::Stmt::For { body, .. } | ast::Stmt::DenyBlock { body, .. } => nested.push(body),
+            ast::Stmt::TryCatch { try_block, catch_block, .. } => {
+                nested.push(try_block);
+                nested.push(catch_block);
+            }
+            ast::Stmt::Select { branches, .. } => nested.extend(branches.iter().map(|b| &b.body)),
+            _ => {}
+        }
+        for b in nested {
+            lv_block(&b.stmts, &inner_out, map);
+        }
+        let mut expr_blocks: Vec<ast::Block> = Vec::new();
+        vc_walk_stmt(st, &mut |e| match e {
+            ast::Expr::Block { block, .. } => expr_blocks.push(block.clone()),
+            ast::Expr::IfExpr { then_branch, else_branch, .. } => {
+                expr_blocks.push(then_branch.clone());
+                if let Some(b) = else_branch {
+                    expr_blocks.push(b.clone());
+                }
+            }
+            ast::Expr::ComptimeBlock { body, .. } | ast::Expr::QuantumBlock { body, .. } | ast::Expr::UnsafeBlock { body, .. } => {
+                expr_blocks.push(body.clone())
+            }
+            _ => {}
+        });
+        for b in &expr_blocks {
+            lv_block(&b.stmts, &inner_out, map);
+        }
+        live = inner_out;
+    }
+}
+
+/// Every name referenced inside a closure body of these statements.
+fn vcopy_lambda_names(stmts: &[ast::Stmt]) -> HashSet<String> {
+    let mut lambdas: Vec<ast::Expr> = Vec::new();
+    for st in stmts {
+        vc_walk_stmt(st, &mut |e| {
+            if let ast::Expr::Lambda { body, .. } = e {
+                lambdas.push((**body).clone());
+            }
+        });
+    }
+    let mut out = HashSet::new();
+    for b in &lambdas {
+        vc_walk_expr(b, &mut |e| {
+            if let ast::Expr::Identifier { name, .. } = e {
+                out.insert(name.clone());
+            }
+        });
+    }
+    out
+}
+
+fn vc_walk_block(b: &ast::Block, f: &mut dyn FnMut(&ast::Expr)) {
+    for s in &b.stmts {
+        vc_walk_stmt(s, f);
+    }
+}
+
+/// Call `f` on every expression inside `st` (nested statements, closure
+/// bodies and match arms included).
+fn vc_walk_stmt(st: &ast::Stmt, f: &mut dyn FnMut(&ast::Expr)) {
+    match st {
+        ast::Stmt::Let { value: Some(v), .. } => vc_walk_expr(v, f),
+        ast::Stmt::Assign { target, value, .. } => {
+            vc_walk_expr(target, f);
+            vc_walk_expr(value, f);
+        }
+        ast::Stmt::Return { value: Some(v), .. } => vc_walk_expr(v, f),
+        ast::Stmt::Expr { expr, .. } | ast::Stmt::Spawn { expr, .. } | ast::Stmt::Throw { expr, .. } => vc_walk_expr(expr, f),
+        ast::Stmt::If { condition, then_block, elif_clauses, else_block, .. } => {
+            vc_walk_expr(condition, f);
+            vc_walk_block(then_block, f);
+            for (c, b) in elif_clauses {
+                vc_walk_expr(c, f);
+                vc_walk_block(b, f);
+            }
+            if let Some(b) = else_block {
+                vc_walk_block(b, f);
+            }
+        }
+        ast::Stmt::While { condition, body, .. } => {
+            vc_walk_expr(condition, f);
+            vc_walk_block(body, f);
+        }
+        ast::Stmt::For { iterable, body, .. } => {
+            vc_walk_expr(iterable, f);
+            vc_walk_block(body, f);
+        }
+        ast::Stmt::TryCatch { try_block, catch_block, .. } => {
+            vc_walk_block(try_block, f);
+            vc_walk_block(catch_block, f);
+        }
+        ast::Stmt::Select { branches, .. } => {
+            for b in branches {
+                vc_walk_expr(&b.channel, f);
+                vc_walk_block(&b.body, f);
+            }
+        }
+        ast::Stmt::DenyBlock { body, .. } => vc_walk_block(body, f),
+        _ => {}
+    }
+}
+
+fn vc_walk_expr(e: &ast::Expr, f: &mut dyn FnMut(&ast::Expr)) {
+    f(e);
+    match e {
+        ast::Expr::Block { block, .. } => vc_walk_block(block, f),
+        ast::Expr::IfExpr { condition, then_branch, else_branch, .. } => {
+            vc_walk_expr(condition, f);
+            vc_walk_block(then_branch, f);
+            if let Some(b) = else_branch {
+                vc_walk_block(b, f);
+            }
+        }
+        ast::Expr::MatchExpr { subject, arms, .. } => {
+            vc_walk_expr(subject, f);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    vc_walk_expr(g, f);
+                }
+                vc_walk_expr(&a.body, f);
+            }
+        }
+        ast::Expr::ComptimeBlock { body, .. } | ast::Expr::QuantumBlock { body, .. } | ast::Expr::UnsafeBlock { body, .. } => {
+            vc_walk_block(body, f)
+        }
+        ast::Expr::Lambda { body, .. } => vc_walk_expr(body, f),
+        ast::Expr::BinaryOp { left, right, .. } | ast::Expr::PipeExpr { left, right, .. } => {
+            vc_walk_expr(left, f);
+            vc_walk_expr(right, f);
+        }
+        ast::Expr::UnaryOp { operand, .. } => vc_walk_expr(operand, f),
+        ast::Expr::FnCall { callee, args, .. } => {
+            vc_walk_expr(callee, f);
+            for a in args {
+                vc_walk_expr(a, f);
+            }
+        }
+        ast::Expr::MethodCall { object, args, .. } => {
+            vc_walk_expr(object, f);
+            for a in args {
+                vc_walk_expr(a, f);
+            }
+        }
+        ast::Expr::StaticMethodCall { args, .. } => {
+            for a in args {
+                vc_walk_expr(a, f);
+            }
+        }
+        ast::Expr::FieldAccess { object, .. } => vc_walk_expr(object, f),
+        ast::Expr::IndexAccess { object, index, .. } => {
+            vc_walk_expr(object, f);
+            vc_walk_expr(index, f);
+        }
+        ast::Expr::Borrow { inner, .. }
+        | ast::Expr::Deref { inner, .. }
+        | ast::Expr::SharedExpr { inner, .. }
+        | ast::Expr::MoveExpr { inner, .. }
+        | ast::Expr::WeakExpr { inner, .. } => vc_walk_expr(inner, f),
+        ast::Expr::Cast { expr, .. } => vc_walk_expr(expr, f),
+        ast::Expr::StructLiteral { fields, .. } => {
+            for (_, v) in fields {
+                vc_walk_expr(v, f);
+            }
+        }
+        ast::Expr::ArrayLiteral { elements, .. } | ast::Expr::TupleLiteral { elements, .. } => {
+            for x in elements {
+                vc_walk_expr(x, f);
+            }
+        }
+        ast::Expr::MapLiteral { entries, .. } => {
+            for (k, v) in entries {
+                vc_walk_expr(k, f);
+                vc_walk_expr(v, f);
+            }
+        }
+        ast::Expr::RangeExpr { start, end, .. } => {
+            if let Some(x) = start {
+                vc_walk_expr(x, f);
+            }
+            if let Some(x) = end {
+                vc_walk_expr(x, f);
+            }
+        }
+        ast::Expr::Await { value, .. } => vc_walk_expr(value, f),
+        ast::Expr::InterpolatedString { parts, .. } => {
+            for part in parts {
+                if let ast::StringPart::Expr(x) = part {
+                    vc_walk_expr(x, f);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+
+/// The (name, type) of every binding of `pat` matched against a value of
+/// type `ty`.
+fn vcopy_pattern_bindings(ctx: &LoweringContext, pat: &ast::Pattern, ty: &MirType, out: &mut Vec<(String, MirType)>) {
+    match pat {
+        ast::Pattern::Ident { name, .. } => {
+            // A nullary variant name in a pattern position is not a binding.
+            if !ctx.enum_defs.values().any(|vs| vs.iter().any(|v| v.name == *name)) {
+                out.push((name.clone(), ty.clone()));
+            }
+        }
+        ast::Pattern::Tuple { elements, .. } => {
+            if let MirType::Tuple(tys) = ty {
+                for (p, t) in elements.iter().zip(tys.iter()) {
+                    vcopy_pattern_bindings(ctx, p, t, out);
+                }
+            }
+        }
+        ast::Pattern::Struct { fields, .. } => {
+            if let MirType::Struct(sn) = ty {
+                let defs = ctx.struct_defs.get(sn.as_str()).cloned().unwrap_or_default();
+                for (f, p) in fields {
+                    if let Some((_, t)) = defs.iter().find(|(n, _)| n == f) {
+                        vcopy_pattern_bindings(ctx, p, t, out);
+                    }
+                }
+            }
+        }
+        ast::Pattern::Enum { variant, fields, .. } => {
+            if let MirType::Enum(en) = ty {
+                let vdef = ctx
+                    .enum_defs
+                    .get(en.as_str())
+                    .and_then(|vs| vs.iter().find(|v| v.name == *variant))
+                    .map(|v| v.fields.clone());
+                if let Some(ftys) = vdef {
+                    for (p, t) in fields.iter().zip(ftys.iter()) {
+                        vcopy_pattern_bindings(ctx, p, t, out);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `let mut x = __kryos_vcopy_<T>(x)` for every binding of `pat` the rule
+/// copies (`subject` is the matched value).
+fn vcopy_binding_copies(
+    ctx: &mut LoweringContext,
+    pat: &ast::Pattern,
+    ty: &MirType,
+    subject: &ast::Expr,
+) -> Vec<ast::Stmt> {
+    let mut binds = Vec::new();
+    vcopy_pattern_bindings(ctx, pat, ty, &mut binds);
+    let root = vcopy_place_root(subject).map(str::to_string);
+    let root_kind = root.as_deref().and_then(|r| vcopy_root_kind(ctx, r));
+    let mut out = Vec::new();
+    for (name, bty) in binds {
+        if !vcopy_ty(ctx, &bty) {
+            continue;
+        }
+        let needed = ctx.write_roots.contains(&name)
+            || match (&root, root_kind) {
+                (Some(r), Some(g)) => g || ctx.write_roots.contains(r.as_str()),
+                _ => false,
+            };
+        if !needed {
+            continue;
+        }
+        let span = pat.span();
+        let value = vcopy_wrap(ctx, ast::Expr::Identifier { name: name.clone(), span }, &bty);
+        out.push(ast::Stmt::Let { name, mutable: true, ty: None, value: Some(value), pattern: None, span });
+    }
+    out
+}
+
+/// A parameter the body writes through starts as the body's own copy:
+/// `let mut p = __kryos_vcopy_<T>(p)` ahead of the body. Not for a closure's
+/// or a helper's frame (`__*`: a closure's captures are its state) or an async
+/// body.
+fn vcopy_param_entry_copies(
+    ctx: &mut LoweringContext,
+    fn_name: &str,
+    params: &[ast::Param],
+    mir_params: &[MirParam],
+    body: &ast::Block,
+) -> Option<ast::Block> {
+    if fn_name.starts_with("__") || ctx.async_fn_names.contains(fn_name) {
+        return None;
+    }
+    let mut lets = Vec::new();
+    for (p, mp) in params.iter().zip(mir_params.iter()) {
+        // An ARRAY parameter is the caller's array: an in-place `push(a, v)` /
+        // `a[i] = v` in the callee is seen by the caller on both backends (finish
+        // item M2 pins it), unlike a struct or tuple parameter.
+        if !ctx.write_roots.contains(&p.name) || !vcopy_ty(ctx, &mp.ty) || matches!(mp.ty, MirType::Array(_, _)) {
+            continue;
+        }
+        let value = pcopy_wrap(ctx, ast::Expr::Identifier { name: p.name.clone(), span: p.span }, &mp.ty);
+        ctx.vcopy_pcopied.insert(p.name.clone());
+        lets.push(ast::Stmt::Let { name: p.name.clone(), mutable: true, ty: None, value: Some(value), pattern: None, span: p.span });
+    }
+    if lets.is_empty() {
+        return None;
+    }
+    lets.extend(body.stmts.iter().cloned());
+    Some(ast::Block { stmts: lets, span: body.span })
+}
+
+/// Apply the value-copy rule to one statement. True when the statement was
+/// lowered here (rewritten).
+fn vcopy_rewrite_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> bool {
+    if ctx.cur_fn_name.starts_with(VCOPY_PREFIX) || ctx.cur_fn_name.starts_with(PCOPY_PREFIX) {
+        return false;
+    }
+    match stmt {
+        ast::Stmt::Let { name, mutable, ty, value: Some(v), pattern: None, span }
+            if !vcopy_is_place(ctx, v) =>
+        {
+            ctx.vcopy_alias.remove(name.as_str());
+            // A literal bound to a holder that is written through: its
+            // components are stored into that holder.
+            if !ctx.write_roots.contains(name) {
+                return false;
+            }
+            let Some(value) = vcopy_stored_value(ctx, v, true) else { return false };
+            let st = ast::Stmt::Let { name: name.clone(), mutable: *mutable, ty: ty.clone(), value: Some(value), pattern: None, span: *span };
+            lower_stmt(ctx, &st);
+            true
+        }
+        ast::Stmt::Let { name, mutable, ty, value: Some(v), pattern: None, span } => {
+            let vty = infer_expr_type(ctx, v);
+            if !vcopy_ty(ctx, &vty) || !vcopy_needed(ctx, name, false, v) {
+                vcopy_note_alias(ctx, name, Some(v));
+                return false;
+            }
+            // An annotation naming another type (`any`, a generic slot) keeps
+            // the binding's own conversion rules.
+            if let Some(t) = ty {
+                if vcopy_norm(&ctx.resolve_type(t)) != vcopy_norm(&vty) {
+                    vcopy_note_alias(ctx, name, Some(v));
+                    return false;
+                }
+            }
+            ctx.vcopy_alias.remove(name);
+            let value = vcopy_wrap(ctx, v.clone(), &vty);
+            let st = ast::Stmt::Let { name: name.clone(), mutable: *mutable, ty: ty.clone(), value: Some(value), pattern: None, span: *span };
+            lower_stmt(ctx, &st);
+            true
+        }
+        ast::Stmt::Let { value: Some(v), pattern: Some(pat), .. } => {
+            let vty = infer_expr_type(ctx, v);
+            vcopy_note_pattern_aliases(ctx, pat, &vty, v);
+            let copies = vcopy_binding_copies(ctx, pat, &vty, v);
+            if copies.is_empty() {
+                return false;
+            }
+            ctx.vcopy_suppress = true;
+            lower_stmt(ctx, stmt);
+            for st in &copies {
+                lower_stmt(ctx, st);
+            }
+            true
+        }
+        ast::Stmt::Assign { target: ast::Expr::Identifier { name, .. }, op: ast::AssignOp::Assign, value, span } => {
+            if matches!(value, ast::Expr::Identifier { name: n, .. } if n == name) {
+                return false;
+            }
+            let holder_global = match vcopy_root_kind(ctx, name) {
+                Some(g) => g,
+                None => return false,
+            };
+            let new_value = if vcopy_is_place(ctx, value) {
+                let vty = infer_expr_type(ctx, value);
+                if !vcopy_ty(ctx, &vty) || !vcopy_needed(ctx, name, holder_global, value) {
+                    vcopy_note_alias(ctx, name, Some(value));
+                    return false;
+                }
+                ctx.vcopy_alias.remove(name);
+                vcopy_wrap(ctx, value.clone(), &vty)
+            } else {
+                ctx.vcopy_alias.remove(name.as_str());
+                if !holder_global && !ctx.write_roots.contains(name) {
+                    return false;
+                }
+                let Some(v) = vcopy_stored_value(ctx, value, true) else { return false };
+                v
+            };
+            let st = ast::Stmt::Assign {
+                target: ast::Expr::Identifier { name: name.clone(), span: *span },
+                op: ast::AssignOp::Assign,
+                value: new_value,
+                span: *span,
+            };
+            lower_stmt(ctx, &st);
+            true
+        }
+        // `x.f = v`, `a[i] = v`, `m[k] = v`: the holder is written through.
+        ast::Stmt::Assign { target, op: ast::AssignOp::Assign, value, span }
+            if matches!(target, ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. }) =>
+        {
+            let Some(v) = vcopy_stored_value(ctx, value, true) else { return false };
+            let st = ast::Stmt::Assign { target: target.clone(), op: ast::AssignOp::Assign, value: v, span: *span };
+            lower_stmt(ctx, &st);
+            true
+        }
+        ast::Stmt::For { parallel: false, pattern, iterable, body, span } => {
+            let MirType::Array(elem, _) = infer_expr_type(ctx, iterable) else { return false };
+            vcopy_note_pattern_aliases(ctx, pattern, &elem, iterable);
+            let copies = vcopy_binding_copies(ctx, pattern, &elem, iterable);
+            if copies.is_empty() {
+                return false;
+            }
+            let mut stmts = copies;
+            stmts.extend(body.stmts.iter().cloned());
+            let st = ast::Stmt::For {
+                parallel: false,
+                pattern: pattern.clone(),
+                iterable: iterable.clone(),
+                body: ast::Block { stmts, span: body.span },
+                span: *span,
+            };
+            ctx.vcopy_suppress = true;
+            lower_stmt(ctx, &st);
+            true
+        }
+        ast::Stmt::Return { value: Some(v), span } => {
+            let Some(root) = vcopy_place_root(v) else { return false };
+            let root = vcopy_resolve_alias(ctx, root);
+            let root = root.as_str();
+            let from_caller = match find_local_by_name(ctx, root) {
+                Some(id) => ctx.vcopy_param_ids.contains(&id.0),
+                None => ctx.mutable_globals.contains_key(root),
+            };
+            if !from_caller || ctx.cur_fn_name.starts_with("__") {
+                return false;
+            }
+            let vty = infer_expr_type(ctx, v);
+            if !vcopy_ty(ctx, &vty) {
+                return false;
+            }
+            let value = vcopy_wrap(ctx, v.clone(), &vty);
+            lower_stmt(ctx, &ast::Stmt::Return { value: Some(value), span: *span });
+            true
+        }
+        _ => false,
+    }
+}
+
+/// `match` arms whose bindings the value-copy rule copies start with the
+/// copies (a guard still reads the matched value itself). None when no arm
+/// changes.
+fn vcopy_rewrite_arms(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::MatchArm]) -> Option<Vec<ast::MatchArm>> {
+    let subject_ty = infer_expr_type(ctx, subject);
+    let mut changed = false;
+    let mut out = Vec::new();
+    for arm in arms {
+        vcopy_note_pattern_aliases(ctx, &arm.pattern, &subject_ty, subject);
+        let copies = vcopy_binding_copies(ctx, &arm.pattern, &subject_ty, subject);
+        if copies.is_empty() {
+            out.push(arm.clone());
+            continue;
+        }
+        changed = true;
+        let sp = arm.span;
+        let mut stmts = copies;
+        stmts.push(ast::Stmt::Expr { expr: (*arm.body).clone(), span: sp });
+        out.push(ast::MatchArm {
+            pattern: arm.pattern.clone(),
+            guard: arm.guard.clone(),
+            body: Box::new(ast::Expr::Block { block: ast::Block { stmts, span: sp }, span: sp }),
+            span: sp,
+        });
+    }
+    changed.then_some(out)
+}
+
+/// Is `e` a read of a named place the rule can copy (a local, parameter or
+/// mutable global, or a projection rooted at one)?
+fn vcopy_is_place(ctx: &LoweringContext, e: &ast::Expr) -> bool {
+    matches!(e, ast::Expr::Identifier { .. } | ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. })
+        && vcopy_place_root(e).is_some_and(|r| vcopy_root_kind(ctx, r).is_some())
+}
+
+/// A value stored INTO a holder: a container slot (`push(xs, v)`, `x.f = v`,
+/// `a[i] = v`, `m[k] = v`) or a component of a struct / tuple / array literal.
+/// A named place is copied when `force` (the holder is written through or
+/// escapes into one that is) or when its own root is written through / a
+/// mutable global; a nested literal is visited with the same `force`. None
+/// when nothing changes.
+fn vcopy_stored_value(ctx: &mut LoweringContext, e: &ast::Expr, force: bool) -> Option<ast::Expr> {
+    if vcopy_is_place(ctx, e) {
+        let ty = infer_expr_type(ctx, e);
+        if !vcopy_ty(ctx, &ty) {
+            return None;
+        }
+        let root = vcopy_place_root(e).unwrap_or_default().to_string();
+        let needed = (force
+            || vcopy_root_kind(ctx, &root) == Some(true)
+            || ctx.write_roots.contains(&root))
+            && !vcopy_moved_last_use(ctx, e);
+        return needed.then(|| vcopy_wrap(ctx, e.clone(), &ty));
+    }
+    let mut changed = false;
+    let mut visit = |ctx: &mut LoweringContext, c: &ast::Expr| -> ast::Expr {
+        match vcopy_stored_value(ctx, c, force) {
+            Some(n) => {
+                changed = true;
+                n
+            }
+            None => c.clone(),
+        }
+    };
+    let out = match e {
+        ast::Expr::StructLiteral { name, fields, span } => ast::Expr::StructLiteral {
+            name: name.clone(),
+            fields: fields.iter().map(|(f, v)| (f.clone(), visit(ctx, v))).collect(),
+            span: *span,
+        },
+        ast::Expr::TupleLiteral { elements, span } => ast::Expr::TupleLiteral {
+            elements: elements.iter().map(|v| visit(ctx, v)).collect(),
+            span: *span,
+        },
+        ast::Expr::ArrayLiteral { elements, span } => ast::Expr::ArrayLiteral {
+            elements: elements.iter().map(|v| visit(ctx, v)).collect(),
+            span: *span,
+        },
+        _ => return None,
+    };
+    changed.then_some(out)
+}
+
+/// `ty_name.method` names a variant of an enum.
+fn vcopy_is_variant(ctx: &LoweringContext, ty_name: &str, method: &str) -> bool {
+    ctx.enum_defs.get(ty_name).is_some_and(|vs| vs.iter().any(|v| v.name == method))
+}
+
+/// The arguments of an enum variant constructor with each named-place
+/// payload copied per the rule; None when nothing changes.
+fn vcopy_payload_args(ctx: &mut LoweringContext, args: &[ast::Expr]) -> Option<Vec<ast::Expr>> {
+    let mut changed = false;
+    let mut out = Vec::new();
+    for a in args {
+        match vcopy_stored_value(ctx, a, false) {
+            Some(n) => {
+                changed = true;
+                out.push(n);
+            }
+            None => out.push(a.clone()),
+        }
+    }
+    changed.then_some(out)
+}
+
+/// The expression-level half of the rule: a literal's components and the
+/// value of a builtin `push` (the array is written through by the push itself).
+fn vcopy_rewrite_expr(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast::Expr> {
+    if ctx.cur_fn_name.starts_with(VCOPY_PREFIX) || ctx.cur_fn_name.starts_with(PCOPY_PREFIX) {
+        return None;
+    }
+    match e {
+        ast::Expr::StructLiteral { .. } | ast::Expr::TupleLiteral { .. } | ast::Expr::ArrayLiteral { .. } => {
+            vcopy_stored_value(ctx, e, false)
+        }
+        ast::Expr::FnCall { callee, args, span }
+            if args.len() == 2
+                && matches!(callee.as_ref(), ast::Expr::Identifier { name, .. } if name == "push")
+                && !(ctx.user_fn_names.contains("push") && !ctx.builtin_fn_names.contains("push"))
+                && find_local_by_name(ctx, "push").is_none() =>
+        {
+            let v = vcopy_stored_value(ctx, &args[1], true)?;
+            Some(ast::Expr::FnCall { callee: callee.clone(), args: vec![args[0].clone(), v], span: *span })
+        }
+        // An enum variant constructor stores its arguments as the payload:
+        // bare `Some(s)` (FnCall), dotted `E.V(s)` / `Option.Some(s)`
+        // (MethodCall) and `E::V(s)` (StaticMethodCall).
+        ast::Expr::FnCall { callee, args, span }
+            if matches!(callee.as_ref(), ast::Expr::Identifier { name, .. }
+                if find_local_by_name(ctx, name).is_none()
+                    && !ctx.user_fn_names.contains(name.as_str())
+                    && find_enum_variant(ctx, name).is_some()) =>
+        {
+            let new_args = vcopy_payload_args(ctx, args)?;
+            Some(ast::Expr::FnCall { callee: callee.clone(), args: new_args, span: *span })
+        }
+        ast::Expr::MethodCall { object, method, args, span }
+            if matches!(object.as_ref(), ast::Expr::Identifier { name, .. }
+                if find_local_by_name(ctx, name).is_none() && vcopy_is_variant(ctx, name, method)) =>
+        {
+            let new_args = vcopy_payload_args(ctx, args)?;
+            Some(ast::Expr::MethodCall { object: object.clone(), method: method.clone(), args: new_args, span: *span })
+        }
+        ast::Expr::StaticMethodCall { type_name, method, args, span } if vcopy_is_variant(ctx, type_name, method) => {
+            let new_args = vcopy_payload_args(ctx, args)?;
+            Some(ast::Expr::StaticMethodCall { type_name: type_name.clone(), method: method.clone(), args: new_args, span: *span })
+        }
+        _ => None,
+    }
+}
+
+/// Every name the statements write THROUGH: the root of an assignment target
+/// with a projection (`x.f = ..`, `x[i] += ..`, `x.0.y = ..`) and the root of
+/// the array argument of an in-place builtin (`push(x, v)`, `pop(x.items)`,
+/// `sort(..)`, `reverse(..)`). A whole reassignment (`x = ..`) does not write
+/// through. Closure bodies count (they write the captured value).
+fn collect_write_roots(stmts: &[ast::Stmt]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for st in stmts {
+        wr_stmt(st, &mut out);
+    }
+    out
+}
+
+fn wr_block(b: &ast::Block, out: &mut HashSet<String>) {
+    for st in &b.stmts {
+        wr_stmt(st, out);
+    }
+}
+
+fn wr_stmt(st: &ast::Stmt, out: &mut HashSet<String>) {
+    match st {
+        ast::Stmt::Let { value, .. } => {
+            if let Some(v) = value {
+                wr_expr(v, out);
+            }
+        }
+        ast::Stmt::Assign { target, value, .. } => {
+            if !matches!(target, ast::Expr::Identifier { .. }) {
+                if let Some(r) = vcopy_place_root(target) {
+                    out.insert(r.to_string());
+                }
+            }
+            wr_expr(target, out);
+            wr_expr(value, out);
+        }
+        ast::Stmt::Return { value, .. } => {
+            if let Some(v) = value {
+                wr_expr(v, out);
+            }
+        }
+        ast::Stmt::Expr { expr, .. } | ast::Stmt::Spawn { expr, .. } | ast::Stmt::Throw { expr, .. } => wr_expr(expr, out),
+        ast::Stmt::If { condition, then_block, elif_clauses, else_block, .. } => {
+            wr_expr(condition, out);
+            wr_block(then_block, out);
+            for (c, b) in elif_clauses {
+                wr_expr(c, out);
+                wr_block(b, out);
+            }
+            if let Some(b) = else_block {
+                wr_block(b, out);
+            }
+        }
+        ast::Stmt::While { condition, body, .. } => {
+            wr_expr(condition, out);
+            wr_block(body, out);
+        }
+        ast::Stmt::For { iterable, body, .. } => {
+            wr_expr(iterable, out);
+            wr_block(body, out);
+        }
+        ast::Stmt::TryCatch { try_block, catch_block, .. } => {
+            wr_block(try_block, out);
+            wr_block(catch_block, out);
+        }
+        ast::Stmt::Select { branches, .. } => {
+            for b in branches {
+                wr_expr(&b.channel, out);
+                wr_block(&b.body, out);
+            }
+        }
+        ast::Stmt::DenyBlock { body, .. } => wr_block(body, out),
+        _ => {}
+    }
+}
+
+fn wr_expr(e: &ast::Expr, out: &mut HashSet<String>) {
+    match e {
+        ast::Expr::Block { block, .. } => wr_block(block, out),
+        ast::Expr::IfExpr { condition, then_branch, else_branch, .. } => {
+            wr_expr(condition, out);
+            wr_block(then_branch, out);
+            if let Some(b) = else_branch {
+                wr_block(b, out);
+            }
+        }
+        ast::Expr::MatchExpr { subject, arms, .. } => {
+            wr_expr(subject, out);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    wr_expr(g, out);
+                }
+                wr_expr(&a.body, out);
+            }
+        }
+        ast::Expr::ComptimeBlock { body, .. } | ast::Expr::QuantumBlock { body, .. } | ast::Expr::UnsafeBlock { body, .. } => {
+            wr_block(body, out)
+        }
+        ast::Expr::Lambda { body, .. } => wr_expr(body, out),
+        ast::Expr::BinaryOp { left, right, .. } | ast::Expr::PipeExpr { left, right, .. } => {
+            wr_expr(left, out);
+            wr_expr(right, out);
+        }
+        ast::Expr::UnaryOp { operand, .. } => wr_expr(operand, out),
+        ast::Expr::FnCall { callee, args, .. } => {
+            if let ast::Expr::Identifier { name, .. } = callee.as_ref() {
+                if matches!(name.as_str(), "push" | "pop" | "sort" | "reverse" | "insert" | "remove" | "clear" | "swap" | "truncate") {
+                    if let Some(r) = args.first().and_then(vcopy_place_root) {
+                        out.insert(r.to_string());
+                    }
+                }
+            }
+            wr_expr(callee, out);
+            for a in args {
+                wr_expr(a, out);
+            }
+        }
+        ast::Expr::MethodCall { object, method, args, .. } => {
+            if matches!(method.as_str(), "push" | "pop" | "sort" | "reverse" | "insert" | "remove" | "clear" | "swap" | "truncate") {
+                if let Some(r) = vcopy_place_root(object) {
+                    out.insert(r.to_string());
+                }
+            }
+            wr_expr(object, out);
+            for a in args {
+                wr_expr(a, out);
+            }
+        }
+        ast::Expr::StaticMethodCall { args, .. } => {
+            for a in args {
+                wr_expr(a, out);
+            }
+        }
+        ast::Expr::FieldAccess { object, .. } => wr_expr(object, out),
+        ast::Expr::IndexAccess { object, index, .. } => {
+            wr_expr(object, out);
+            wr_expr(index, out);
+        }
+        ast::Expr::Borrow { inner, .. }
+        | ast::Expr::Deref { inner, .. }
+        | ast::Expr::SharedExpr { inner, .. }
+        | ast::Expr::MoveExpr { inner, .. }
+        | ast::Expr::WeakExpr { inner, .. } => wr_expr(inner, out),
+        ast::Expr::Cast { expr, .. } => wr_expr(expr, out),
+        ast::Expr::StructLiteral { fields, .. } => {
+            for (_, v) in fields {
+                wr_expr(v, out);
+            }
+        }
+        ast::Expr::ArrayLiteral { elements, .. } | ast::Expr::TupleLiteral { elements, .. } => {
+            for x in elements {
+                wr_expr(x, out);
+            }
+        }
+        ast::Expr::MapLiteral { entries, .. } => {
+            for (k, v) in entries {
+                wr_expr(k, out);
+                wr_expr(v, out);
+            }
+        }
+        ast::Expr::RangeExpr { start, end, .. } => {
+            if let Some(s) = start {
+                wr_expr(s, out);
+            }
+            if let Some(x) = end {
+                wr_expr(x, out);
+            }
+        }
+        ast::Expr::Await { value, .. } => wr_expr(value, out),
+        ast::Expr::InterpolatedString { parts, .. } => {
+            for part in parts {
+                if let ast::StringPart::Expr(x) = part {
+                    wr_expr(x, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `e` with every index that is not a name or a literal evaluated once, root
+/// first, into a `let` appended to `stmts` (`lower_tuple_path_write` reads the
+/// path more than once).
+fn a20_hoist_indices(e: &ast::Expr, n: u32, stmts: &mut Vec<ast::Stmt>, span: ast::Span) -> ast::Expr {
+    match e {
+        ast::Expr::FieldAccess { object, field, span: s } => ast::Expr::FieldAccess {
+            object: Box::new(a20_hoist_indices(object, n, stmts, span)),
+            field: field.clone(),
+            span: *s,
+        },
+        ast::Expr::IndexAccess { object, index, span: s } => {
+            let obj = a20_hoist_indices(object, n, stmts, span);
+            let idx = match index.as_ref() {
+                ast::Expr::Identifier { .. } | ast::Expr::IntLiteral { .. } | ast::Expr::StringLiteral { .. } => {
+                    (**index).clone()
+                }
+                _ => {
+                    let name = format!("a20$i{n}_{}", stmts.len());
+                    stmts.push(ast::Stmt::Let {
+                        name: name.clone(),
+                        mutable: false,
+                        ty: None,
+                        value: Some((**index).clone()),
+                        pattern: None,
+                        span,
+                    });
+                    ast::Expr::Identifier { name, span }
+                }
+            };
+            ast::Expr::IndexAccess { object: Box::new(obj), index: Box::new(idx), span: *s }
+        }
+        _ => e.clone(),
+    }
+}
+
+/// The path `e` with the node `depth` steps below it replaced by `root`.
+fn a20_reroot(e: &ast::Expr, depth: usize, root: &ast::Expr) -> ast::Expr {
+    if depth == 0 {
+        return root.clone();
+    }
+    match e {
+        ast::Expr::FieldAccess { object, field, span } => ast::Expr::FieldAccess {
+            object: Box::new(a20_reroot(object, depth - 1, root)),
+            field: field.clone(),
+            span: *span,
+        },
+        ast::Expr::IndexAccess { object, index, span } => ast::Expr::IndexAccess {
+            object: Box::new(a20_reroot(object, depth - 1, root)),
+            index: index.clone(),
+            span: *span,
+        },
+        _ => root.clone(),
+    }
+}
+
 /// Lower `object.field = value` using read-modify-writeback when `object` is
 /// itself a FieldAccess (nested mutation like `o.a.v = 99`). Direct local
 /// targets (base case) emit a plain StoreField exactly as before.
@@ -15866,7 +17719,13 @@ fn lower_nested_field_assign(
         } => {
             let mid_ty = infer_expr_type(ctx, object);
             let tmp = ctx.alloc_local(None, mid_ty, true);
+            // The load is a read-modify-writeback of the intermediate struct,
+            // not a move out of its parent: the writeback below stores it
+            // back. Its partial-move mark on the root suppressed the root's
+            // scope-end drop, so every `g.h.t = v` leaked all of `g`.
+            let partial_before_load = ctx.partial_moved_locals.clone();
             let load_rvalue = lower_expr_to_rvalue(ctx, object);
+            ctx.partial_moved_locals = partial_before_load;
             ctx.emit(Instruction::Assign {
                 dest: tmp,
                 value: load_rvalue,
@@ -16260,6 +18119,19 @@ fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand
 }
 
 fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
+    // A value stored into a literal or pushed is a value copy when the rule
+    // says so (finish item A20 family, see `vcopy_rewrite_stmt`).
+    if let Some(e2) = vcopy_rewrite_expr(ctx, expr) {
+        return lower_expr_to_rvalue(ctx, &e2);
+    }
+    // `pop(u.0)` / `push(u.0.arr, v)` as a value (finish item A20).
+    if let ast::Expr::FnCall { callee, args, span } = expr {
+        if a20_mutating_builtin(ctx, callee, args) {
+            if let Some(op) = lower_tuple_path_call(ctx, callee, args, *span, false) {
+                return RValue::Use(op);
+            }
+        }
+    }
     match expr {
         ast::Expr::IntLiteral { value, .. } => RValue::ConstInt(*value),
         ast::Expr::FloatLiteral { value, .. } => RValue::ConstFloat(*value),
@@ -17744,7 +19616,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 .map(|e| {
                     let before = ctx.partial_moved_locals.clone();
                     let op = lower_expr_to_operand(ctx, e);
-                    if retain_or_move_literal_element(ctx, e, &op) {
+                    if literal_element_is_user_call(ctx, e) || retain_or_move_literal_element(ctx, e, &op) {
                         let added: Vec<u32> =
                             ctx.partial_moved_locals.difference(&before).copied().collect();
                         for a in added {
@@ -17763,7 +19635,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 .map(|e| {
                     let before = ctx.partial_moved_locals.clone();
                     let op = lower_expr_to_operand(ctx, e);
-                    if retain_or_move_literal_element(ctx, e, &op) {
+                    if literal_element_is_user_call(ctx, e) || retain_or_move_literal_element(ctx, e, &op) {
                         let added: Vec<u32> =
                             ctx.partial_moved_locals.difference(&before).copied().collect();
                         for a in added {
@@ -19301,12 +21173,15 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     let kop = lower_expr_to_operand(ctx, k);
                     let before = ctx.partial_moved_locals.clone();
                     let vop = lower_expr_to_operand(ctx, v);
-                    // A struct/enum VALUE takes its own owner, as an array
-                    // literal element does: the map releases its values when
-                    // freed, so `{"a": e}` with a live local `e` freed it
-                    // twice.
+                    // A struct/enum/tuple VALUE takes its own owner, as an
+                    // array literal element does: the map releases its values
+                    // when freed, so `{"a": e}` with a live local `e` freed it
+                    // twice. A named tuple was MOVED in with no reference
+                    // (and its own release stripped as an escape), so `mm["a"]
+                    // = (..)` released the box `mk` still read (finish item
+                    // A20: index out of bounds on the JIT).
                     let vty = infer_expr_type(ctx, v);
-                    if (is_owned_struct_ty(ctx, &vty) || is_owned_enum_ty(ctx, &vty))
+                    if is_owned_value_ty(ctx, &vty)
                         && retain_or_move_literal_element(ctx, v, &vop)
                     {
                         let added: Vec<u32> = ctx.partial_moved_locals.difference(&before).copied().collect();
@@ -22152,6 +24027,21 @@ fn generic_instance_method_needs_body_monomorph(body: &ast::Block) -> bool {
 /// Only a BARE IDENTIFIER is handled: a fresh temp (literal / call / concat)
 /// already hands over its own +1. A PARAM or BORROWED source is skipped -- it
 /// gets no scope-end Drop, so retaining/moving it would leak or double-account.
+/// A literal element that is a call of a user function: the callee BORROWS its
+/// arguments and hands back a value of its own, so the field reads that
+/// evaluated the arguments (`(cp(h.t.0), n)`, and every value copy the A20
+/// rule inserts, `__kryos_vcopy_<T>(h.t.0)`) moved nothing out of their
+/// sources. Their partial-move marks must not outlive the element: a mark
+/// suppresses the source's scope-end drop, and `h.t = (cp(h.t.0), [1])` leaked
+/// the whole of `h` (and the tuple it held) once per store.
+fn literal_element_is_user_call(ctx: &LoweringContext, e: &ast::Expr) -> bool {
+    let ast::Expr::FnCall { callee, .. } = e else { return false };
+    let ast::Expr::Identifier { name, .. } = callee.as_ref() else { return false };
+    ctx.user_fn_names.contains(name.as_str())
+        && !ctx.builtin_fn_names.contains(name.as_str())
+        && find_local_by_name(ctx, name).is_none()
+}
+
 fn retain_or_move_literal_element(ctx: &mut LoweringContext, e: &ast::Expr, op: &Operand) -> bool {
     let Operand::Local(id) = op else { return false };
     let ty = ctx

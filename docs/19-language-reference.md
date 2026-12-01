@@ -365,9 +365,12 @@ value via `return`.
 **Parameter mutability is asymmetric, and the asymmetry is real (not a
 documentation gap to be "fixed" -- this is current, intended behavior):** a
 parameter is never declared `mut`, yet **mutating a field OF a struct/array/
-map parameter works with no annotation** (`fn f(p: Point) { p.x = 99 }`
-compiles and, per SS7's aliasing rules, the mutation is visible to the
-caller). **Reassigning the WHOLE parameter binding** (`p = Point { .. }`)
+map parameter compiles with no annotation** (`fn f(p: Point) { p.x = 99 }`).
+Whether the caller sees the write follows the value rules in SS7.2: a write
+to a struct or tuple parameter's own fields (`p.x = 99`, `t.0 = 5`, a nested
+struct field) changes the callee's copy only, and the caller's value is
+untouched on both backends; an in-place `push(a, v)` / `a[i] = v` on an
+array, and a write to a map, ARE visible to the caller. **Reassigning the WHOLE parameter binding** (`p = Point { .. }`)
 is rejected (`E0302: assignment to immutable variable`, "consider declaring
 with `let mut`") -- a parameter name itself is always immutable. To reassign
 the whole value, shadow it with a local first: `let mut p2 = p` then
@@ -495,7 +498,8 @@ it.
 2.  Passing a value to a function or assigning to another binding
     **shares** it for ARC-backed types (a refcount bump) or duplicates it
     for `Copy` types. Neither is a destructive move - the source binding
-    stays valid and can be reused.
+    stays valid and can be reused. Structs and tuples are VALUES, though:
+    when a copy is written through, it is an independent deep copy (SS7.2).
 3.  The compiler runs an advisory ownership/borrow analyzer after type
     checking. It may surface `E0300: use of moved value` as a
     diagnostic when a value is passed and then read again, but this is
@@ -523,6 +527,40 @@ underlying data. `let b = a` deep-copies heap fields (see `CLAUDE.md`
 gotcha #23), so `a` and `b` end up as independent values; there is no
 `.clone()` method because assignment already does this. Neither passing
 nor assigning invalidates the source binding.
+
+**Struct and tuple values (finish item A20).** A struct or tuple read out of
+a named place and bound to a new holder (`let b = a`, `x = y`, `let (p, q) =
+t`, a `for` or `match` binding, `push(xs, s)`, `s.f = q`, a literal
+component) behaves as an independent copy whenever the new holder, or the
+place it was read from, is written through in that function. A binding that
+nobody writes, taken from a source nobody writes, may share storage, which
+cannot be observed. Precisely, on both backends:
+
+- A callee's write to a struct or tuple PARAMETER is not visible to the
+  caller: `fn f(p: Point) { p.x = 99 }`, a method's `self.x = v`, `t.0 = 5`
+  on a tuple parameter, and `q.p.x = 5` through a nested struct all change
+  the callee's copy only. Return the value to hand the change back
+  (`fn f(p: Point) -> Point { p.x = 99; return p }`).
+- An ARRAY is not copied when passed: `push(a, v)` and `a[i] = v` on an
+  array parameter are visible to the caller, and so are `push(p.items, v)` /
+  `p.items[i] = v` through an array FIELD of a struct parameter. (A tuple
+  parameter is copied whole, array elements included.) A `map` argument is
+  shared the same way.
+- A copy taken with `let b = a` is independent through nested structs,
+  tuples and arrays, and a copy taken before a write never sees it:
+  `let c = h` then `push(h.t.1, 2)` leaves `c.t.1` unchanged.
+- An enum or `Option` payload is its own value: after `let e = E.A(t)`,
+  `Some(s)` or `o = Option.Some(t)`, a later write to `t` / `s` does not
+  show through the payload (all constructor spellings: `Some(x)`,
+  `E.A(x)`, `Option.Some(x)`, `E::A(x)`).
+- Known gap (post-1.4, value-semantics aliasing): a PARAMETER the callee
+  stores into a struct, array or enum literal it returns
+  (`fn mk(t: (i64, [i64])) -> W { return W { t: t } }`, `[t]`, `E.A(t)`)
+  still shares the caller's arrays, so a later caller write to `t.1[0]`
+  shows through the returned value. Copy it in the caller
+  (`mk(t)` after `let u = t`) if both sides are written.
+- `str` is immutable and shared. Map values are not covered by the copy
+  rule.
 
 ### 7.3 Drop order
 
@@ -553,8 +591,10 @@ conformance-tested part of the language (regression: `conf_ownership
 mutate_pair`) — `let p = Point{x: 1, y: 2}` then `p.x = 9` compiles and runs,
 mutating `p` in place, with no `mut` on `p`. The same holds for a
 struct-typed function PARAMETER's `self.field = v` inside a method or free
-function - parameters are never `mut`-annotated in Kryos, and mutating their
-fields is the normal way methods mutate `self`. (An earlier draft of this
+function - parameters are never `mut`-annotated in Kryos. The write changes
+the callee's own copy of a struct or tuple parameter and is NOT visible to
+the caller (SS7.2): a method that must hand a change back returns the value.
+(An earlier draft of this
 page claimed the opposite; it was aspirational and contradicted the
 language's own tests. Do not extend `E0302` to compound targets - this is a
 documentation correction, not a request to change the checker.)

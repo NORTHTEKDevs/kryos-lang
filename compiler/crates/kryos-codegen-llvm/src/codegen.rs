@@ -4482,6 +4482,26 @@ impl LlvmCodegen {
                                 self.emit_enum_drop(&old_ptr, name, func);
                             }
                         }
+                        // A replaced tuple MAP value: an arc box holding the
+                        // inline tuple (the `release_tuple_box` layout, for
+                        // the shapes its flat kinds cannot describe). The last
+                        // owner releases the elements, then the box.
+                        MirType::Tuple(tes) if *via_map => {
+                            let tty = self.sig_ty_to_llvm(ty);
+                            let tes = tes.clone();
+                            let rc = self.next_temp();
+                            self.emit_line(&format!("  {rc} = call i64 @kryos_arc_ref_count(ptr {old_ptr})"));
+                            let last = self.next_temp();
+                            self.emit_line(&format!("  {last} = icmp sle i64 {rc}, 1"));
+                            let tdrop = format!("dropifne_mtuple_{uid}");
+                            let trel = format!("dropifne_mtuple_rel_{uid}");
+                            self.emit_line(&format!("  br i1 {last}, label %{tdrop}, label %{trel}"));
+                            self.emit_line(&format!("{tdrop}:"));
+                            self.emit_tuple_drop(&old_ptr, &tty, &tes, func);
+                            self.emit_line(&format!("  br label %{trel}"));
+                            self.emit_line(&format!("{trel}:"));
+                            self.emit_line(&format!("  call void @kryos_arc_release(ptr {old_ptr})"));
+                        }
                         // The replaced tuple element: a counted box, so only
                         // its last owner releases the elements and the box.
                         MirType::Tuple(tes) => {
@@ -13222,6 +13242,7 @@ fn post_call_exception_check_applies(value: &RValue) -> bool {
             let true_assert_eq_intrinsic = func == "assert_eq" && args.len() == 2;
             !func.starts_with("kryos_")
                 && !true_assert_eq_intrinsic
+                && !kryos_mir::ir::is_nothrow_copy_helper(func)
                 && !matches!(
                     func.as_str(),
                     "println"

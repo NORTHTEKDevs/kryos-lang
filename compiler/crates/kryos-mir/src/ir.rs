@@ -64,6 +64,16 @@ pub struct TraitMethodSig {
 /// retain of each heap leaf of the inline aggregate, WASM to nothing.
 pub const STRUCT_SHARE_FN: &str = "kryos_struct_share";
 
+/// A synthesized value-copy helper (`__kryos_vcopy_<T>` / `__kryos_pcopy_<T>`,
+/// finish item A20). Its body only builds structs / tuples / arrays from
+/// copies of its argument: nothing in it can throw. The call is an ordinary
+/// user-function call everywhere else, but the post-call exception check (and
+/// the early return that drops every named local) is dead code for it, and one
+/// per copy made a function with K copy sites cost O(K^2) blocks.
+pub fn is_nothrow_copy_helper(name: &str) -> bool {
+    name.starts_with("__kryos_vcopy_") || name.starts_with("__kryos_pcopy_")
+}
+
 /// `kryos_array_dup` element kind for an array of tuples. A tuple element is a
 /// refcounted KryosArray on Cranelift (the dup retains it like any array
 /// header, kind 1) but a `kryos_calloc` box on LLVM (an owner-count retain,
