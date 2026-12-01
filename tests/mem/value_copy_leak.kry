@@ -1,0 +1,85 @@
+// Leak probe for tests/value_copy_leak_pin.sh (finish item A20, round 6). Every
+// mode copies or destructures a value per iteration; none may keep anything.
+//   destructure  the round-5 verifier repro: `let mut u = t; u.0.x = 5; let (s6, n) = u`
+//   rebuild      the hand-written form `u = (e, u.1); let (s7, k) = u` (leaked on master)
+//   param        a struct out of a tuple passed to fns that write their parameter
+//   bindings     `let r = u.0; r.x = 9` and a guarded `(mut s, m) if .. => s.x = 9`
+//   deep         `let mut b2 = b` of a struct holding an array of structs, written
+//   arrays       `let ib = ia; ia[0] = 50` and `s5 = b.pts[1]; s5.x = 4`
+//   bump         `p = bump(p)` (a tuple reassigned from a call on itself)
+struct S { x: i64, name: str }
+struct B { pts: [S], n: i64 }
+
+fn inc(self: S) {
+    self.x = self.x + 1
+}
+
+fn setx(s: S, v: i64) {
+    s.x = v
+}
+
+fn bump(t: (i64, str)) -> (i64, str) {
+    let mut u = t
+    u.0 = u.0 + 1
+    return u
+}
+
+@capabilities(process)
+fn main() {
+    let n = parse_int(env_get("LEAK_ITERS"))
+    let mode = env_get("LEAK_MODE")
+    let mut acc = 0
+    let mut p = (1, "p")
+    let mut i = 0
+    while i < n {
+        let t = (S { x: i, name: "a" + to_string(i % 7) }, [1, 2])
+        if mode == "destructure" {
+            let mut u = t
+            u.0.x = 5
+            let (s6, k) = u
+            acc = acc + s6.x + k[0]
+        } elif mode == "rebuild" {
+            let mut u = t
+            let e = S { x: 6, name: "e" + to_string(i % 3) }
+            u = (e, u.1)
+            let (s7, k) = u
+            acc = acc + s7.x + k[1]
+        } elif mode == "param" {
+            let mut u = t
+            inc(u.0)
+            setx(u.0, 3)
+            acc = acc + u.0.x + t.0.x
+        } elif mode == "bindings" {
+            let u = t
+            let r = u.0
+            r.x = 9
+            match t {
+                (mut s, m) if len(m) > 0 => {
+                    s.x = 9
+                },
+                _ => {},
+            }
+            acc = acc + r.x + t.0.x
+        } elif mode == "deep" {
+            let b = B { pts: [S { x: 1, name: "q" }, S { x: 2, name: "r" + to_string(i % 5) }], n: 1 }
+            let mut b2 = b
+            b2.n = 7
+            let c = b2.pts
+            acc = acc + b2.n + c[0].x + b.n
+        } elif mode == "arrays" {
+            let mut ia = [1, 2, 3]
+            let ib = ia
+            ia[0] = 50
+            let b = B { pts: [S { x: 1, name: "q" }, S { x: 2, name: "r" + to_string(i % 5) }], n: 1 }
+            let mut s5 = S { x: 0, name: "z" }
+            s5 = b.pts[1]
+            s5.x = 4
+            acc = acc + ib[0] + s5.x
+        } elif mode == "bump" {
+            p = bump(p)
+            p = (p.0, "p" + to_string(i % 3))
+        }
+        i = i + 1
+    }
+    println("acc={acc} p={p.0}")
+}
