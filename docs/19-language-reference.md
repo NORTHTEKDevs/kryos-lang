@@ -549,8 +549,18 @@ cannot be observed. Precisely, on both backends:
 - A copy taken with `let b = a` is independent through nested structs,
   tuples and arrays, and a copy taken before a write never sees it:
   `let c = h` then `push(h.t.1, 2)` leaves `c.t.1` unchanged.
-- `str` is immutable and shared. Maps and enum payloads are not covered by
-  the copy rule.
+- An enum or `Option` payload is its own value: after `let e = E.A(t)`,
+  `Some(s)` or `o = Option.Some(t)`, a later write to `t` / `s` does not
+  show through the payload (all constructor spellings: `Some(x)`,
+  `E.A(x)`, `Option.Some(x)`, `E::A(x)`).
+- Known gap (post-1.4, value-semantics aliasing): a PARAMETER the callee
+  stores into a struct, array or enum literal it returns
+  (`fn mk(t: (i64, [i64])) -> W { return W { t: t } }`, `[t]`, `E.A(t)`)
+  still shares the caller's arrays, so a later caller write to `t.1[0]`
+  shows through the returned value. Copy it in the caller
+  (`mk(t)` after `let u = t`) if both sides are written.
+- `str` is immutable and shared. Map values are not covered by the copy
+  rule.
 
 ### 7.3 Drop order
 

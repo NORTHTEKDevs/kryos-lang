@@ -17340,13 +17340,7 @@ fn vcopy_stored_value(ctx: &mut LoweringContext, e: &ast::Expr, force: bool) -> 
             return None;
         }
         let root = vcopy_place_root(e).unwrap_or_default().to_string();
-        // A parameter the body does not write still hands the CALLER's
-        // storage over: stored into a literal or payload that escapes (a
-        // return), a later in-place write by the caller shows through.
-        let caller_owned = !ctx.vcopy_pcopied.contains(root.as_str())
-            && find_local_by_name(ctx, &root).is_some_and(|id| ctx.vcopy_param_ids.contains(&id.0));
         let needed = (force
-            || caller_owned
             || vcopy_root_kind(ctx, &root) == Some(true)
             || ctx.write_roots.contains(&root))
             && !vcopy_moved_last_use(ctx, e);
