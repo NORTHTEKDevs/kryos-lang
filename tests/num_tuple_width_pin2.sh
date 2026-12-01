@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Pin (finish item A5, round 3b): an integer tuple moved into a tuple slot of the same shape at
+# other integer widths (`(i32, i32)` into `(i64, i64)`: return, let, argument, struct field, enum /
+# Option payload, map / array element, push, closure call, join, nested tuple, array of tuples,
+# generic struct / enum instance) keeps its value on JIT and AOT, and a tuple element keeps its own
+# declared width everywhere (arith.kry: u8 / i32 / u32 arithmetic through a tuple field and a generic
+# instance wraps at the declared width). wide.kry: u64 above 2^63 into an i64 slot is a bit-cast,
+# negative i8 / i16 / i32 sign-extend. Expected files are the value-semantic answers.
+set -uo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
+K="${KRYOS_BIN:-compiler/target/release/kryos.exe}"; [ -x "$K" ] || K="compiler/target/release/kryos"
+export KRYOS_STDLIB_DIR="${KRYOS_STDLIB_DIR:-$ROOT/compiler/stdlib}"
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+fail=0
+for f in tests/num_tuple_width2/*.kry; do
+    name="$(basename "$f" .kry)"
+    want="$(tr -d '\r' < "tests/num_tuple_width2/$name.out")"
+    jit="$(timeout 120 "$K" run "$f" 2>&1 | tr -d '\r')"
+    if [ "$jit" = "$want" ]; then echo "  ok   $name JIT"; else
+        echo "  FAIL: $name JIT"; printf '%s\n' "$jit" | sed 's/^/    got: /' | head -20; fail=1; fi
+    if timeout 300 "$K" build --release "$f" -o "$TMP/$name.exe" >"$TMP/$name.log" 2>&1; then
+        aot="$(timeout 120 "$TMP/$name.exe" 2>&1 | tr -d '\r')"
+        if [ "$aot" = "$want" ]; then echo "  ok   $name AOT"; else
+            echo "  FAIL: $name AOT"; printf '%s\n' "$aot" | sed 's/^/    got: /' | head -20; fail=1; fi
+    else echo "  FAIL: $name AOT build"; head -4 "$TMP/$name.log"; fail=1; fi
+done
+[ "$fail" -eq 0 ] && echo "num-tuple-width pin2: ok" || echo "num-tuple-width pin2: FAIL"
+exit "$fail"

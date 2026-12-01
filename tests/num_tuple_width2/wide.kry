@@ -1,0 +1,41 @@
+struct S { p: (i64, i64) }
+fn up(t: (u64, u64)) -> (i64, i64) { return t }
+fn neg() -> (i8, i16) {
+    let a: i8 = -5
+    let b: i16 = -300
+    return (a, b)
+}
+fn neg3() -> (i8, i16, i32) {
+    let a: i8 = -128
+    let b: i16 = -32768
+    let c: i32 = -2147483648
+    return (a, b, c)
+}
+fn main() {
+    let big: u64 = 18446744073709551615
+    let u = (big, big - 1)
+    let s: (i64, i64) = u
+    println("{s.0} {s.1}")
+    let v = up(u)
+    println("{v.0} {v.1}")
+    let h: u64 = 9223372036854775808
+    let hs = S { p: (h, 1) }
+    println("{hs.p.0}")
+    let n = neg()
+    let m: (i64, i64) = n
+    println("{m.0} {m.1}")
+    let n3 = neg3()
+    let m3: (i64, i64, i64) = n3
+    println("{m3.0} {m3.1} {m3.2}")
+    let q: (i32, i32) = (-1, -2)
+    let r: (i64, i64) = q
+    println("{r.0} {r.1}")
+    let mut xs: [(i64, i64)] = []
+    xs = push(xs, n3_pair())
+    println("{xs[0].0} {xs[0].1}")
+}
+fn n3_pair() -> (i16, i8) {
+    let a: i16 = -2
+    let b: i8 = -1
+    return (a, b)
+}

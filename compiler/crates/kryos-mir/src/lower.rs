@@ -112,6 +112,9 @@ pub struct LoweringContext {
     /// a generic param TypeExpr (`Boxed<T>`) against an already-mangled
     /// concrete struct/enum name.
     mono_instance_args: HashMap<String, Vec<MirType>>,
+    /// Mangled monomorphized struct/enum name -> the generic template it
+    /// instantiates (`W____i32__i32_` -> `W`); see `merge_tuple_width_instances`.
+    mono_base: HashMap<String, String>,
     /// (base struct, method) -> (impl generic names, self-param TypeExpr,
     /// return TypeExpr). Lets a generic method's return be resolved to the
     /// receiver's CONCRETE type at an inference site: bind the impl generics
@@ -572,6 +575,7 @@ impl LoweringContext {
             pending_dyn_instances: Vec::new(),
             generic_struct_templates: HashMap::new(),
             mono_instance_args: HashMap::new(),
+            mono_base: HashMap::new(),
             impl_method_generic_info: HashMap::new(),
             generic_enum_templates: HashMap::new(),
             monomorphized: HashMap::new(),
@@ -2705,6 +2709,15 @@ pub fn lower_module_with_lambda_params(
     // (`shared` handles: `kryos_mir::shared_own::own_shared_refs_module`, run by
     // the driver on the finished module.)
     widen_unsigned_map_keys(&mut functions);
+    canonicalize_tuple_int_slots(&mut functions, &mut ctx.struct_defs, &mut ctx.enum_defs);
+    merge_tuple_width_instances(
+        &mut functions,
+        &mut ctx.struct_defs,
+        &mut ctx.enum_defs,
+        &ctx.mono_base,
+        &ctx.impl_map,
+        &ctx.copy_structs,
+    );
 
     MirModule {
         functions,
@@ -2712,6 +2725,326 @@ pub fn lower_module_with_lambda_params(
         enum_defs: ctx.enum_defs,
         trait_vtables: ctx.impl_map,
         copy_structs: ctx.copy_structs,
+    }
+}
+
+/// A tuple integer element is one 64-bit slot, whatever its declared width.
+///
+/// `unify` lets any integer width flow into any other inside a tuple
+/// (`is_int_widening`, both directions, at any depth), but the two backends
+/// laid `(i32, i32)` and `(i64, i64)` out differently (LLVM `{ i32, i32 }` vs
+/// `{ i64, i64 }`; the JIT sign-extended every narrow element into its slot),
+/// so a tuple (or an array of tuples, a struct field, an enum payload, a map
+/// value, ...) moved between slots of different widths was reinterpreted
+/// (A5: `0 0` / `17179869187 0`, LLVM type errors). Earlier fixes converted
+/// the value at each move site they listed and every unlisted site stayed
+/// wrong. This pass removes the difference instead: every MIR type, wherever
+/// it occurs (locals, params, returns, struct/enum definitions, casts, nested
+/// types), has its tuple integer elements replaced by the 64-bit slot type of
+/// the same signedness (`I8..I64` -> `I64`, `U8..U64` -> `U64`), so two tuples
+/// that differ only in integer widths are the SAME type and need no
+/// conversion at any site. The scalar boundary is then explicit: a scalar
+/// stored into an element is cast to the slot type (sign- or zero-extending
+/// by the SOURCE type's signedness, so the slot always holds the canonical
+/// 64-bit value), and a scalar read out of an element is cast to the width of
+/// the local that receives it (a truncation). 128-bit integers keep their
+/// own slot type.
+fn canonicalize_tuple_int_slots(
+    functions: &mut [MirFunction],
+    struct_defs: &mut HashMap<String, Vec<(String, MirType)>>,
+    enum_defs: &mut HashMap<String, Vec<EnumVariantDef>>,
+) {
+    fn slot(t: &MirType) -> MirType {
+        match t {
+            MirType::I8 | MirType::I16 | MirType::I32 | MirType::I64 => MirType::I64,
+            MirType::U8 | MirType::U16 | MirType::U32 | MirType::U64 => MirType::U64,
+            other => canon(other),
+        }
+    }
+    fn canon(t: &MirType) -> MirType {
+        match t {
+            MirType::Tuple(es) => MirType::Tuple(es.iter().map(slot).collect()),
+            MirType::Ptr(i) => MirType::Ptr(Box::new(canon(i))),
+            MirType::Ref { inner, mutable } => MirType::Ref { inner: Box::new(canon(inner)), mutable: *mutable },
+            MirType::Shared(i) => MirType::Shared(Box::new(canon(i))),
+            MirType::Array(e, n) => MirType::Array(Box::new(canon(e)), *n),
+            MirType::Function { params, ret } => MirType::Function {
+                params: params.iter().map(canon).collect(),
+                ret: Box::new(canon(ret)),
+            },
+            MirType::Map { key, value } => MirType::Map { key: Box::new(canon(key)), value: Box::new(canon(value)) },
+            other => other.clone(),
+        }
+    }
+    fn is_small_int(t: &MirType) -> bool {
+        matches!(
+            t,
+            MirType::I8
+                | MirType::I16
+                | MirType::I32
+                | MirType::I64
+                | MirType::U8
+                | MirType::U16
+                | MirType::U32
+                | MirType::U64
+        )
+    }
+    // I64 and U64 share one machine representation; every other pair of
+    // differing integer types needs an explicit extension or truncation.
+    fn needs_cast(from: &MirType, to: &MirType) -> bool {
+        is_small_int(from)
+            && is_small_int(to)
+            && from != to
+            && !matches!((from, to), (MirType::I64, MirType::U64) | (MirType::U64, MirType::I64))
+    }
+    fn tuple_slots(t: &MirType) -> Option<&Vec<MirType>> {
+        match t {
+            MirType::Tuple(es) => Some(es),
+            MirType::Ptr(i) | MirType::Shared(i) => tuple_slots(i),
+            MirType::Ref { inner, .. } => tuple_slots(inner),
+            _ => None,
+        }
+    }
+    fn local_ty(locals: &[MirLocal], op: &Operand) -> Option<MirType> {
+        match op {
+            Operand::Local(id) => locals
+                .get(id.0 as usize)
+                .filter(|l| l.id == *id)
+                .or_else(|| locals.iter().find(|l| l.id == *id))
+                .map(|l| l.ty.clone()),
+            Operand::Constant(_) => None,
+        }
+    }
+    fn new_temp(locals: &mut Vec<MirLocal>, ty: &MirType) -> LocalId {
+        let tmp = LocalId(locals.len() as u32);
+        locals.push(MirLocal { id: tmp, name: None, ty: ty.clone(), mutable: false });
+        tmp
+    }
+
+    for fields in struct_defs.values_mut() {
+        for (_, t) in fields.iter_mut() {
+            *t = canon(t);
+        }
+    }
+    for variants in enum_defs.values_mut() {
+        for v in variants.iter_mut() {
+            for t in v.fields.iter_mut() {
+                *t = canon(t);
+            }
+        }
+    }
+
+    for f in functions.iter_mut() {
+        f.ret_ty = canon(&f.ret_ty);
+        for p in f.params.iter_mut() {
+            p.ty = canon(&p.ty);
+        }
+        for l in f.locals.iter_mut() {
+            l.ty = canon(&l.ty);
+        }
+        for bi in 0..f.blocks.len() {
+            let old = std::mem::take(&mut f.blocks[bi].instructions);
+            let mut out = Vec::with_capacity(old.len());
+            for mut inst in old {
+                // Casts of a scalar into its slot, placed before the instruction.
+                let mut pre: Vec<(LocalId, Operand, MirType)> = Vec::new();
+                // Cast of a slot into the narrower local that receives it, placed after.
+                let mut post: Option<(LocalId, LocalId, MirType)> = None;
+                match &mut inst {
+                    Instruction::Assign { dest, value } => match value {
+                        RValue::Tuple(ops) => {
+                            let dest_slots = local_ty(&f.locals, &Operand::Local(*dest))
+                                .and_then(|t| tuple_slots(&t).cloned());
+                            if let Some(slots) = dest_slots {
+                                for (i, op) in ops.iter_mut().enumerate() {
+                                    let (Some(sl), Some(ot)) = (slots.get(i), local_ty(&f.locals, op)) else {
+                                        continue;
+                                    };
+                                    if needs_cast(&ot, sl) {
+                                        let tmp = new_temp(&mut f.locals, sl);
+                                        pre.push((tmp, std::mem::replace(op, Operand::Local(tmp)), sl.clone()));
+                                    }
+                                }
+                            }
+                        }
+                        RValue::Field { object, field } => {
+                            if let (Ok(idx), Some(ot)) = (field.parse::<usize>(), local_ty(&f.locals, object)) {
+                                if let Some(sl) = tuple_slots(&ot).and_then(|s| s.get(idx)).cloned() {
+                                    if let Some(dt) = local_ty(&f.locals, &Operand::Local(*dest)) {
+                                        if needs_cast(&sl, &dt) {
+                                            let tmp = new_temp(&mut f.locals, &sl);
+                                            post = Some((*dest, tmp, dt));
+                                            *dest = tmp;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        RValue::Cast { ty, .. } => *ty = canon(ty),
+                        RValue::VtableCall { return_ty, .. } => *return_ty = canon(return_ty),
+                        _ => {}
+                    },
+                    Instruction::StoreField { object, field, value } => {
+                        if let (Ok(idx), Some(ot)) = (field.parse::<usize>(), local_ty(&f.locals, object)) {
+                            if let (Some(sl), Some(vt)) =
+                                (tuple_slots(&ot).and_then(|s| s.get(idx)).cloned(), local_ty(&f.locals, value))
+                            {
+                                if needs_cast(&vt, &sl) {
+                                    let tmp = new_temp(&mut f.locals, &sl);
+                                    pre.push((tmp, std::mem::replace(value, Operand::Local(tmp)), sl));
+                                }
+                            }
+                        }
+                    }
+                    Instruction::DropIfNe { ty, .. } => *ty = canon(ty),
+                    _ => {}
+                }
+                for (tmp, src, ty) in pre {
+                    out.push(Instruction::Assign { dest: tmp, value: RValue::Cast { operand: src, ty } });
+                }
+                out.push(inst);
+                if let Some((dest, tmp, ty)) = post {
+                    out.push(Instruction::Assign { dest, value: RValue::Cast { operand: Operand::Local(tmp), ty } });
+                }
+            }
+            f.blocks[bi].instructions = out;
+        }
+    }
+}
+
+/// Generic instances that differ only in tuple integer widths are one MIR type.
+///
+/// `canonicalize_tuple_int_slots` gives every tuple one storage shape whatever
+/// its declared integer widths, but a generic struct / enum instantiated at
+/// `(i32, i32)` and at `(i64, i64)` is still two NAMED types (`W____i32__i32_`,
+/// `W____i64__i64_`), and a move between them (`let b: W<(i64, i64)> = a`, a
+/// return, an argument, a field, an array element) failed the AOT build
+/// ("defined with type %W____i32__i32_ but expected %W____i64__i64_"). The
+/// instances must stay separate while the program is lowered (a field read in
+/// `W<(u8, u8)>` has to keep narrowing to u8: the instance's own field types
+/// type the read), so they are merged here, after lowering, when and only when
+/// the merge is invisible: same generic template, and field lists (variant
+/// lists) that are IDENTICAL once tuple slots are canonical and nested
+/// instance names are merged. One representative (the smallest name) keeps the
+/// definition. An instance with a trait impl (it can be boxed as `dyn`, and
+/// the vtable is keyed by the concrete name) is never merged. A group that
+/// differs in any field stays as it is (a loud AOT build error, as before).
+fn merge_tuple_width_instances(
+    functions: &mut [MirFunction],
+    struct_defs: &mut HashMap<String, Vec<(String, MirType)>>,
+    enum_defs: &mut HashMap<String, Vec<EnumVariantDef>>,
+    mono_base: &HashMap<String, String>,
+    impl_map: &HashMap<(String, String), Vec<String>>,
+    copy_structs: &HashSet<String>,
+) {
+    fn rn(t: &MirType, m: &HashMap<String, String>) -> MirType {
+        match t {
+            MirType::Struct(n) => MirType::Struct(m.get(n).cloned().unwrap_or_else(|| n.clone())),
+            MirType::Enum(n) => MirType::Enum(m.get(n).cloned().unwrap_or_else(|| n.clone())),
+            MirType::Tuple(es) => MirType::Tuple(es.iter().map(|e| rn(e, m)).collect()),
+            MirType::Ptr(i) => MirType::Ptr(Box::new(rn(i, m))),
+            MirType::Ref { inner, mutable } => MirType::Ref { inner: Box::new(rn(inner, m)), mutable: *mutable },
+            MirType::Shared(i) => MirType::Shared(Box::new(rn(i, m))),
+            MirType::Array(e, n) => MirType::Array(Box::new(rn(e, m)), *n),
+            MirType::Function { params, ret } => MirType::Function {
+                params: params.iter().map(|p| rn(p, m)).collect(),
+                ret: Box::new(rn(ret, m)),
+            },
+            MirType::Map { key, value } => MirType::Map { key: Box::new(rn(key, m)), value: Box::new(rn(value, m)) },
+            other => other.clone(),
+        }
+    }
+    // A 64-bit signed and unsigned slot are one machine representation, so the
+    // merge key does not tell them apart (`W<(u8, u8)>` vs `W<(i64, i64)>`).
+    fn sg(t: &MirType) -> MirType {
+        match t {
+            MirType::U64 => MirType::I64,
+            MirType::Tuple(es) => MirType::Tuple(es.iter().map(sg).collect()),
+            MirType::Ptr(i) => MirType::Ptr(Box::new(sg(i))),
+            MirType::Ref { inner, mutable } => MirType::Ref { inner: Box::new(sg(inner)), mutable: *mutable },
+            MirType::Shared(i) => MirType::Shared(Box::new(sg(i))),
+            MirType::Array(e, n) => MirType::Array(Box::new(sg(e)), *n),
+            MirType::Function { params, ret } => MirType::Function {
+                params: params.iter().map(sg).collect(),
+                ret: Box::new(sg(ret)),
+            },
+            MirType::Map { key, value } => MirType::Map { key: Box::new(sg(key)), value: Box::new(sg(value)) },
+            other => other.clone(),
+        }
+    }
+    let boxed: HashSet<&String> = impl_map.keys().map(|(c, _)| c).collect();
+    let mut cands: Vec<&String> = mono_base
+        .keys()
+        .filter(|n| (struct_defs.contains_key(*n) || enum_defs.contains_key(*n)) && !boxed.contains(n))
+        .collect();
+    cands.sort();
+    let mut repr: HashMap<String, String> = cands.iter().map(|n| ((*n).clone(), (*n).clone())).collect();
+    for _ in 0..16 {
+        let mut groups: HashMap<String, String> = HashMap::new();
+        let mut next: HashMap<String, String> = HashMap::new();
+        for n in &cands {
+            let shape = if let Some(fs) = struct_defs.get(*n) {
+                format!("S {:?} {:?} {}", mono_base[*n], fs.iter().map(|(fname, t)| (fname.clone(), sg(&rn(t, &repr)))).collect::<Vec<_>>(), copy_structs.contains(*n))
+            } else {
+                let vs = &enum_defs[*n];
+                format!("E {:?} {:?}", mono_base[*n], vs.iter().map(|v| (v.name.clone(), v.fields.iter().map(|t| sg(&rn(t, &repr))).collect::<Vec<_>>())).collect::<Vec<_>>())
+            };
+            let r = groups.entry(shape).or_insert_with(|| (*n).clone()).clone();
+            next.insert((*n).clone(), r);
+        }
+        if next == repr {
+            break;
+        }
+        repr = next;
+    }
+    repr.retain(|k, v| k != v);
+    if repr.is_empty() {
+        return;
+    }
+    for fields in struct_defs.values_mut() {
+        for (_, t) in fields.iter_mut() {
+            *t = rn(t, &repr);
+        }
+    }
+    for variants in enum_defs.values_mut() {
+        for v in variants.iter_mut() {
+            for t in v.fields.iter_mut() {
+                *t = rn(t, &repr);
+            }
+        }
+    }
+    for gone in repr.keys() {
+        struct_defs.remove(gone);
+        enum_defs.remove(gone);
+    }
+    let nm = |n: &mut String| {
+        if let Some(r) = repr.get(n.as_str()) {
+            *n = r.clone();
+        }
+    };
+    for f in functions.iter_mut() {
+        f.ret_ty = rn(&f.ret_ty, &repr);
+        for p in f.params.iter_mut() {
+            p.ty = rn(&p.ty, &repr);
+        }
+        for l in f.locals.iter_mut() {
+            l.ty = rn(&l.ty, &repr);
+        }
+        for b in f.blocks.iter_mut() {
+            for inst in b.instructions.iter_mut() {
+                match inst {
+                    Instruction::Assign { value, .. } => match value {
+                        RValue::Struct { name, .. } => nm(name),
+                        RValue::EnumVariant { enum_name, .. } | RValue::EnumPayload { enum_name, .. } => nm(enum_name),
+                        RValue::Cast { ty, .. } => *ty = rn(ty, &repr),
+                        RValue::VtableCall { return_ty, .. } => *return_ty = rn(return_ty, &repr),
+                        _ => {}
+                    },
+                    Instruction::DropIfNe { ty, .. } => *ty = rn(ty, &repr),
+                    _ => {}
+                }
+            }
+        }
     }
 }
 
@@ -24172,6 +24505,8 @@ fn monomorphize_struct(
         .entry(mangled.clone())
         .or_insert_with(|| concrete_ordered.clone());
 
+    ctx.mono_base.entry(mangled.clone()).or_insert_with(|| struct_name.to_string());
+
     // If already monomorphized, just return the name.
     if ctx.struct_defs.contains_key(&mangled) {
         return mangled;
@@ -24321,6 +24656,8 @@ fn monomorphize_enum(ctx: &mut LoweringContext, enum_name: &str, type_args: &[Mi
     ctx.mono_instance_args
         .entry(mangled.clone())
         .or_insert_with(|| concrete_ordered.clone());
+
+    ctx.mono_base.entry(mangled.clone()).or_insert_with(|| enum_name.to_string());
 
     // If already monomorphized, just return the name.
     if ctx.enum_defs.contains_key(&mangled) {
