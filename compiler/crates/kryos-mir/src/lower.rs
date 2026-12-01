@@ -17340,7 +17340,13 @@ fn vcopy_stored_value(ctx: &mut LoweringContext, e: &ast::Expr, force: bool) -> 
             return None;
         }
         let root = vcopy_place_root(e).unwrap_or_default().to_string();
+        // A parameter the body does not write still hands the CALLER's
+        // storage over: stored into a literal or payload that escapes (a
+        // return), a later in-place write by the caller shows through.
+        let caller_owned = !ctx.vcopy_pcopied.contains(root.as_str())
+            && find_local_by_name(ctx, &root).is_some_and(|id| ctx.vcopy_param_ids.contains(&id.0));
         let needed = (force
+            || caller_owned
             || vcopy_root_kind(ctx, &root) == Some(true)
             || ctx.write_roots.contains(&root))
             && !vcopy_moved_last_use(ctx, e);
@@ -17375,6 +17381,28 @@ fn vcopy_stored_value(ctx: &mut LoweringContext, e: &ast::Expr, force: bool) -> 
     changed.then_some(out)
 }
 
+/// `ty_name.method` names a variant of an enum.
+fn vcopy_is_variant(ctx: &LoweringContext, ty_name: &str, method: &str) -> bool {
+    ctx.enum_defs.get(ty_name).is_some_and(|vs| vs.iter().any(|v| v.name == method))
+}
+
+/// The arguments of an enum variant constructor with each named-place
+/// payload copied per the rule; None when nothing changes.
+fn vcopy_payload_args(ctx: &mut LoweringContext, args: &[ast::Expr]) -> Option<Vec<ast::Expr>> {
+    let mut changed = false;
+    let mut out = Vec::new();
+    for a in args {
+        match vcopy_stored_value(ctx, a, false) {
+            Some(n) => {
+                changed = true;
+                out.push(n);
+            }
+            None => out.push(a.clone()),
+        }
+    }
+    changed.then_some(out)
+}
+
 /// The expression-level half of the rule: a literal's components and the
 /// value of a builtin `push` (the array is written through by the push itself).
 fn vcopy_rewrite_expr(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast::Expr> {
@@ -17394,33 +17422,28 @@ fn vcopy_rewrite_expr(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast::E
             let v = vcopy_stored_value(ctx, &args[1], true)?;
             Some(ast::Expr::FnCall { callee: callee.clone(), args: vec![args[0].clone(), v], span: *span })
         }
-        // An enum variant constructor stores its arguments as the payload
-        // (`Some(s)`, `E.V(s)`).
+        // An enum variant constructor stores its arguments as the payload:
+        // bare `Some(s)` (FnCall), dotted `E.V(s)` / `Option.Some(s)`
+        // (MethodCall) and `E::V(s)` (StaticMethodCall).
         ast::Expr::FnCall { callee, args, span }
-            if match callee.as_ref() {
-                ast::Expr::Identifier { name, .. } => {
-                    find_local_by_name(ctx, name).is_none()
-                        && !ctx.user_fn_names.contains(name.as_str())
-                        && find_enum_variant(ctx, name).is_some()
-                }
-                ast::Expr::FieldAccess { object, .. } => {
-                    matches!(object.as_ref(), ast::Expr::Identifier { name, .. } if ctx.enum_defs.contains_key(name.as_str()))
-                }
-                _ => false,
-            } =>
+            if matches!(callee.as_ref(), ast::Expr::Identifier { name, .. }
+                if find_local_by_name(ctx, name).is_none()
+                    && !ctx.user_fn_names.contains(name.as_str())
+                    && find_enum_variant(ctx, name).is_some()) =>
         {
-            let mut changed = false;
-            let mut new_args = Vec::new();
-            for a in args {
-                match vcopy_stored_value(ctx, a, false) {
-                    Some(n) => {
-                        changed = true;
-                        new_args.push(n);
-                    }
-                    None => new_args.push(a.clone()),
-                }
-            }
-            changed.then(|| ast::Expr::FnCall { callee: callee.clone(), args: new_args, span: *span })
+            let new_args = vcopy_payload_args(ctx, args)?;
+            Some(ast::Expr::FnCall { callee: callee.clone(), args: new_args, span: *span })
+        }
+        ast::Expr::MethodCall { object, method, args, span }
+            if matches!(object.as_ref(), ast::Expr::Identifier { name, .. }
+                if find_local_by_name(ctx, name).is_none() && vcopy_is_variant(ctx, name, method)) =>
+        {
+            let new_args = vcopy_payload_args(ctx, args)?;
+            Some(ast::Expr::MethodCall { object: object.clone(), method: method.clone(), args: new_args, span: *span })
+        }
+        ast::Expr::StaticMethodCall { type_name, method, args, span } if vcopy_is_variant(ctx, type_name, method) => {
+            let new_args = vcopy_payload_args(ctx, args)?;
+            Some(ast::Expr::StaticMethodCall { type_name: type_name.clone(), method: method.clone(), args: new_args, span: *span })
         }
         _ => None,
     }

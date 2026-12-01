@@ -1,0 +1,83 @@
+// A struct / tuple moved or copied into an enum or Option payload is its own value (finish item A20 follow-up 3):
+// a later write to the source (in place) must not show through the payload. Every line must print "ok".
+use std::option::{Option, Some, None}
+struct S { x: i64, arr: [i64] }
+struct H { t: (i64, [i64]) }
+struct W { t: (i64, [i64]) }
+enum E { A((i64, [i64])), B(i64) }
+enum ES { C(S), D }
+fn ck(name: str, got: i64, want: i64) {
+    if got == want { println("ok   {name}") } else { println("BAD  {name} got={got} want={want}") }
+}
+fn mkw(t: (i64, [i64])) -> W { return W { t: t } }
+fn mka(t: (i64, [i64])) -> [(i64, [i64])] { return [t] }
+fn mke(t: (i64, [i64])) -> E { return E.A(t) }
+fn ctor_in_fn() -> i64 {
+    let mut t = (1, [1, 2, 3])
+    let e = E.A(t)
+    t.1[0] = 9
+    match e { E.A(p) => { return p.1[0] }, E.B(v) => { return 0 } }
+}
+@capabilities(process)
+fn main() {
+    let mut t1 = (1, [1, 2, 3])
+    let e1 = E.A(t1)
+    t1.1[0] = 9
+    match e1 { E.A(p) => { ck("enum-ctor", p.1[0], 1) }, E.B(v) => {} }
+
+    let mut t2 = (1, [1, 2, 3])
+    let o2: Option<(i64, [i64])> = Option.Some(t2)
+    t2.1[0] = 9
+    match o2 { Option.Some(p) => { ck("some-ctor", p.1[0], 1) }, Option.None => {} }
+
+    let mut t3 = (1, [1, 2, 3])
+    let e3 = mke(t3)
+    t3.1[0] = 9
+    match e3 { E.A(p) => { ck("ctor-via-fn-arg", p.1[0], 1) }, E.B(v) => {} }
+
+    ck("ctor-in-fn", ctor_in_fn(), 1)
+
+    let mut t4 = (1, [1, 2, 3])
+    let mut o4: Option<(i64, [i64])> = Option.None
+    o4 = Option.Some(t4)
+    t4.1[0] = 9
+    match o4 { Option.Some(p) => { ck("some-assign", p.1[0], 1) }, Option.None => {} }
+
+    let mut s5 = S { x: 1, arr: [1, 2, 3] }
+    let o5: Option<S> = Option.Some(s5)
+    s5.x = 5
+    match o5 { Option.Some(p) => { ck("some-struct-field", p.x, 1) }, Option.None => {} }
+
+    let mut s6 = S { x: 1, arr: [1, 2, 3] }
+    let o6: Option<S> = Option.Some(s6)
+    s6.arr[0] = 5
+    match o6 { Option.Some(p) => { ck("some-struct-arr", p.arr[0], 1) }, Option.None => {} }
+
+    let mut s7 = S { x: 1, arr: [1, 2, 3] }
+    let e7 = ES.C(s7)
+    s7.arr[0] = 5
+    s7.x = 6
+    match e7 { ES.C(p) => {
+        ck("enum-struct-arr", p.arr[0], 1)
+        ck("enum-struct-x", p.x, 1)
+    }, ES.D => {} }
+
+    let mut h8 = H { t: (1, [1, 2, 3]) }
+    let o8: Option<(i64, [i64])> = Option.Some(h8.t)
+    h8.t.1[0] = 9
+    match o8 { Option.Some(p) => { ck("some-field-tuple", p.1[0], 1) }, Option.None => {} }
+
+    let mut t9 = (1, [1, 2, 3])
+    let e9 = E.A(t9)
+    match e9 { E.A(p) => {
+        t9.1[0] = 7
+        ck("write-src-inside-arm", p.1[0], 1)
+    }, E.B(v) => {} }
+
+    let mut t10 = (1, [1, 2, 3])
+    let w10 = mkw(t10)
+    let a10 = mka(t10)
+    t10.1[0] = 9
+    ck("struct-lit-of-param", w10.t.1[0], 1)
+    ck("array-lit-of-param", a10[0].1[0], 1)
+}
