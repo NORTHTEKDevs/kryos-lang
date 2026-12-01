@@ -1,0 +1,31 @@
+fn mkf() -> (i64, f64) { return (5000000000, 2.5) }
+fn mkb() -> (i64, bool, i64) { return (5000000000, true, -5000000000) }
+fn mkf2() -> (f64, i64) { return (2.5, 5000000000) }
+fn mkff() -> (i64, f64, i64) { return (5000000000, 2.5, 5000000001) }
+fn mks() -> (i64, str) { return (5000000000, "a" + "b") }
+fn mks3() -> (str, i64, f64) { return ("c" + "d", 5000000001, 1.5) }
+fn main() {
+    let b: (i32, f64) = mkf()
+    let w: (i64, f64) = b
+    println("(i64,f64)->(i32,f64) {w.0} {w.1}")
+    let c: (i32, bool, i32) = mkb()
+    let wc: (i64, bool, i64) = c
+    println("bool {wc.0} {wc.1} {wc.2}")
+    let d: (f64, i32) = mkf2()
+    let wd: (f64, i64) = d
+    println("(f64,i64)->(f64,i32) {wd.0} {wd.1}")
+    let e: (i32, f64, i32) = mkff()
+    let we: (i64, f64, i64) = e
+    println("3 {we.0} {we.1} {we.2}")
+    let x: i64 = 5000000000
+    let g: (i32, f64) = (x, 2.5)
+    let h: (i32, i32) = (x, 1)
+    println("var {g.0} {g.1} {h.0} {h.1}")
+    let sa: (i32, str) = mks()
+    let swa: (i64, str) = sa
+    println("str {swa.0} {swa.1}")
+    let sb: (str, i32, f64) = mks3()
+    let swb: (str, i64, f64) = sb
+    println("str3 {swb.0} {swb.1} {swb.2}")
+}
+

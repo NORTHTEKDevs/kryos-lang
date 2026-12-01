@@ -1,0 +1,52 @@
+struct P { t: (i32, i32), n: i64 }
+struct W<T> { v: T }
+struct H { g: W<(i32, i32)> }
+enum E { A((i32, i32)), B }
+enum G<T> { Has(T), Empty }
+fn big() -> (i64, i64) { return (5000000000, -5000000000) }
+fn wd(t: (i32, i32)) -> (i64, i64) { let w: (i64, i64) = t return w }
+fn rP() -> P { return P { t: big(), n: 1 } }
+fn rW() -> W<(i32, i32)> { return W { v: big() } }
+fn rE() -> E { return E.A(big()) }
+fn rG() -> G<(i32, i32)> { return G.Has(big()) }
+fn rA() -> [(i32, i32)] { return [big(), big()] }
+fn rT() -> ((i32, i32), i64) { return (big(), 1) }
+fn rM() -> map<str, (i32, i32)> { return {"k": big()} }
+fn gW(w: W<(i32, i32)>) -> (i64, i64) { let t: (i32, i32) = w.v let x: (i64, i64) = t return x }
+fn gG(g: G<(i32, i32)>) -> (i64, i64) { match g { G.Has(t) => { let x: (i64, i64) = t return x } G.Empty => { return (0, 0) } } }
+fn gE(e: E) -> (i64, i64) { match e { E.A(t) => { let x: (i64, i64) = t return x } E.B => { return (0, 0) } } }
+fn main() {
+    let p = rP()
+    let x1: (i64, i64) = p.t
+    println("rP {x1.0} {x1.1}")
+    let w = rW()
+    let x2: (i64, i64) = w.v
+    println("rW {x2.0} {x2.1}")
+    match rE() { E.A(t) => { let x: (i64, i64) = t println("rE {x.0} {x.1}") } E.B => println("B") }
+    match rG() { G.Has(t) => { let x: (i64, i64) = t println("rG {x.0} {x.1}") } G.Empty => println("B") }
+    let a = rA()
+    let x3: (i64, i64) = a[1]
+    println("rA {x3.0} {x3.1}")
+    let t = rT()
+    let x4: (i64, i64) = t.0
+    println("rT {x4.0} {x4.1}")
+    let m = rM()
+    let x5: (i64, i64) = m["k"]
+    println("rM {x5.0} {x5.1}")
+    let y1 = gW(W { v: big() })
+    println("argW {y1.0} {y1.1}")
+    let y2 = gG(G.Has(big()))
+    println("argG {y2.0} {y2.1}")
+    let y3 = gE(E.A(big()))
+    println("argE {y3.0} {y3.1}")
+    let mut ge: [G<(i32, i32)>] = []
+    push(ge, G.Has(big()))
+    match ge[0] { G.Has(t) => { let x: (i64, i64) = t println("pushG {x.0} {x.1}") } G.Empty => println("B") }
+    let h = H { g: W { v: big() } }
+    let x6: (i64, i64) = h.g.v
+    println("fieldW {x6.0} {x6.1}")
+    let ge2: [E] = [E.A(big())]
+    match ge2[0] { E.A(t) => { let x: (i64, i64) = t println("litE {x.0} {x.1}") } E.B => println("B") }
+    let cl = fn() -> G<(i32, i32)> { return G.Has(big()) }
+    match cl() { G.Has(t) => { let x: (i64, i64) = t println("clG {x.0} {x.1}") } G.Empty => println("B") }
+}

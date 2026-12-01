@@ -1,0 +1,41 @@
+struct A { xs: [(i32, i32)], m: map<str, (i32, i32)> }
+fn big() -> (i64, i64) { return (5000000000, -5000000000) }
+fn wa(xs: [(i32, i32)]) -> (i64, i64) { let t: (i32, i32) = xs[0] let w: (i64, i64) = t return w }
+fn wm(m: map<str, (i32, i32)>) -> (i64, i64) { let t: (i32, i32) = m["k"] let w: (i64, i64) = t return w }
+fn rA() -> [(i32, i32)] { return [big()] }
+fn rA2() -> [(i32, i32)] {
+    let mut r: [(i32, i32)] = []
+    push(r, big())
+    return r
+}
+fn rA3() -> [(i32, i32)] {
+    let r: [(i32, i32)] = [big()]
+    return r
+}
+fn main() {
+    let a = wa([big()])
+    println("arg arrlit {a.0} {a.1}")
+    let m = wm({"k": big()})
+    println("arg maplit {m.0} {m.1}")
+    let s = A { xs: [big()], m: {"k": big()} }
+    let t1: (i32, i32) = s.xs[0]
+    let w1: (i64, i64) = t1
+    let t2: (i32, i32) = s.m["k"]
+    let w2: (i64, i64) = t2
+    println("field arrlit {w1.0} {w1.1} maplit {w2.0} {w2.1}")
+    let r = rA()
+    let t3: (i32, i32) = r[0]
+    let w3: (i64, i64) = t3
+    println("ret arrlit {w3.0} {w3.1}")
+    let r2 = rA2()
+    let t4: (i32, i32) = r2[0]
+    let w4: (i64, i64) = t4
+    println("ret push {w4.0} {w4.1}")
+    let r3 = rA3()
+    let t5: (i32, i32) = r3[0]
+    let w5: (i64, i64) = t5
+    println("ret let-arrlit {w5.0} {w5.1}")
+    // direct widen without intermediate annotated let
+    let w6: (i64, i64) = rA()[0]
+    println("ret arrlit direct {w6.0} {w6.1}")
+}

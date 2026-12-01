@@ -6,6 +6,7 @@
 # declared width everywhere (arith.kry: u8 / i32 / u32 arithmetic through a tuple field and a generic
 # instance wraps at the declared width). wide.kry: u64 above 2^63 into an i64 slot is a bit-cast,
 # negative i8 / i16 / i32 sign-extend. Expected files are the value-semantic answers.
+# Follow-up 3 (coerce_*.kry, num_tuple_width2_err/): one coercion step; every sink, every shape; narrow-literal E0111.
 # Follow-up (A5 residuals): narrowing a tuple truncates and re-extends at the move (narrow_*.kry), unsigned scalar
 # widening zero-extends (uwiden.kry), unsigned arrays sort unsigned (usort.kry). Each fixture runs on the JIT,
 # Cranelift AOT (`kryos build`, CL) and LLVM AOT (`kryos build --release`, LL).
@@ -29,6 +30,19 @@ for f in tests/num_tuple_width2/*.kry; do
                 echo "  FAIL: $name $leg"; printf '%s\n' "$aot" | sed 's/^/    got: /' | head -20; fail=1; fi
         else echo "  FAIL: $name $leg build"; head -4 "$TMP/$name.$leg.log"; fail=1; fi
     done
+done
+# An out-of-range integer literal in a narrower typed slot is a compile error (E0111) in every
+# position (tuple element, struct field, return, array / map element, argument, payload, binop
+# operand, negative into unsigned); `as` is the explicit truncation route.
+for f in tests/num_tuple_width2_err/*.kry; do
+    name="$(basename "$f" .kry)"
+    out="$(timeout 120 "$K" check "$f" 2>&1 | tr -d '')"; rc=$?
+    if printf '%s' "$out" | grep -q 'E0111' && printf '%s' "$out" | grep -q 'out of range'; then echo "  ok   $name E0111 check"; else
+        echo "  FAIL: $name expected E0111 from check"; printf '%s
+' "$out" | sed 's/^/    got: /' | head -6; fail=1; fi
+    if timeout 120 "$K" build "$f" -o "$TMP/$name.err.exe" >"$TMP/$name.err.log" 2>&1; then
+        echo "  FAIL: $name build succeeded, expected E0111"; fail=1
+    else echo "  ok   $name E0111 build"; fi
 done
 [ "$fail" -eq 0 ] && echo "num-tuple-width pin2: ok" || echo "num-tuple-width pin2: FAIL"
 exit "$fail"

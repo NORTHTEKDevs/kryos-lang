@@ -213,6 +213,21 @@ fn check_narrow_int_literal_out_of_range_is_error() {
     d = 70000 }", "u16 assign"),
         ("let G: u8 = 300
 fn main() { println(\"{G}\") }", "u8 module const"),
+        ("fn main() { let t: (i32, i32) = (5000000000, 1) }", "tuple element"),
+        ("fn main() { let t: ((u8, i8), i64) = ((1, 200), 5) }", "nested tuple element"),
+        ("fn main() { let t: (u8, i8) = (-1, 0) }", "negative into unsigned tuple element"),
+        ("struct P { a: u8, b: u16 }
+fn main() { let p = P { a: 1, b: 70000 } }", "struct field literal"),
+        ("fn f() -> u8 { return 300 }
+fn main() { f() }", "return literal"),
+        ("fn f() -> u8 { 300 }
+fn main() { f() }", "tail literal"),
+        ("fn main() { let a: [u8] = [1, 2, 256] }", "array element"),
+        ("fn main() { let m: map<str, u8> = {\"k\": 300} }", "map value"),
+        ("enum E { A(u8), B }
+fn main() { let e = E.A(300) }", "enum payload"),
+        ("fn main() { let a: u8 = 5
+    let b = a + 300 }", "binop operand"),
     ] {
         let (diags, _) = check_source(src, "range.kry");
         assert!(

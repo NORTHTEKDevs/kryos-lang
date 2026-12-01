@@ -1,0 +1,4 @@
+fn main() {
+    let t: (u8, u8) = (300, 301)
+    println("{t.0}")
+}

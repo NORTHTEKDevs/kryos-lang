@@ -1,0 +1,4 @@
+fn main() {
+    let x: u16 = 70000
+    println("{x}")
+}

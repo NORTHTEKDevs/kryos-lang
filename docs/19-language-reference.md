@@ -207,8 +207,14 @@ a struct with an array field, `map<str, [i64]>`). The ordering operators
 `expr as T` for primitive numeric and pointer conversions. There are no
 implicit conversions between other types, but the checker does accept an integer of one width
 where another integer width is expected (`let w: i64 = u` with `u: u8`, an argument, a return, a field, a tuple element), and
-converts the value: a narrower target truncates, a wider target extends by the SOURCE's signedness (`u8` 200 is 200 as an
-`i64`, `i8` -1 is -1), on both backends. The cast set is:
+converts the value at that point (one coercion step, whatever the position: `let`, assignment, argument including the
+`min` / `max` builtins, `return`, closure result, struct / enum / `Option` / `Result` payload, array and map element, nested
+tuple, a tuple that also holds floats, bools or strings): a narrower target truncates, a wider target extends by the SOURCE's
+signedness (`u8` 200 is 200 as an `i64`, `i8` -1 is -1), on both backends. An integer LITERAL that does not fit the narrower
+type it flows into is a compile error, `E0111`, in every one of those positions (`let t: (i32, i32) = (5000000000, 1)`,
+`P { b: 70000 }` for a `u16` field, `return 300` from a `u8` function, `[1, 2, 256]` as `[u8]`, `E.A(300)` for a `u8`
+payload, an operand such as `a + 300` with `a: u8`, and a negative literal into an unsigned type); write `300 as u8` when
+truncation is intended. A non-literal value (a variable, a call result) is converted silently, as above. The cast set is:
 
 - Integer ↔ integer (sign- or zero-extend / truncate).
 - Integer → float (nearest representable value).

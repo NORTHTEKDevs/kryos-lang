@@ -211,11 +211,15 @@ the index, not a replacement for reading the worked example there.
 A few more, real but narrower, exist even without a full worked example
 here:
 
-- **Narrow-int literals are only partly range-checked at compile time.** An
-  out-of-range `u8`/`i8`/`u16`/etc. literal is `E0111` in a `let`
-  initializer, a typed assignment, or a function argument, but truncates
-  silently as a struct field, a `return` value, an array element, or a
-  binop operand (`a + 300` with `a: u8` gives 54).
+- **Narrow-int literal range checks cover every
+  position.** An out-of-range `u8`/`i8`/`u16`/etc. literal is `E0111` in a
+  `let` initializer, a typed assignment, a function argument, a tuple
+  element, a struct field, a `return` value, an array or map element, an
+  enum payload and a binop operand (`a + 300` with `a: u8`), and a negative
+  literal into an unsigned type is rejected too. Write `300 as u8` when
+  truncation is what you mean. A non-literal (a variable, a call result) of a
+  wider integer type flows into a narrower slot silently and is truncated
+  to that width, in a tuple as everywhere else.
 - **Shift amount `>=` the operand's bit width is hardware-dependent** (masks
   modulo width on some platforms, doesn't on others) -- keep shift amounts
   strictly less than the operand's width.

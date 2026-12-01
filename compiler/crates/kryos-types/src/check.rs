@@ -166,6 +166,15 @@ pub struct TypeChecker {
     /// already knew and bound `Ok(p)` as an i64 (a `str` printed as a raw
     /// pointer).
     exported_expr_types: Vec<(Span, Type, bool)>,
+    /// The literal shape of every integer / tuple / array / map / struct literal and
+    /// `Some` / `Ok` / `Err` constructor the checker has typed, keyed by span (the
+    /// latest inference wins; a non-literal expression clears its span). The integer
+    /// width rule is applied at the one place a value meets its declared slot
+    /// (`flow_lit`, called from every store hook), which needs the literal VALUES
+    /// that the type alone (`i64`) has lost.
+    lit_shapes: std::collections::HashMap<Span, LitShape>,
+    /// Spans an out-of-range literal was already reported at.
+    lit_range_reported: std::collections::HashSet<Span>,
     /// Spans of expressions whose resolved type is exported to the MIR even when
     /// it holds no `Result` / `Option` (the `[str]` of an arg-bound `to_array(r)`).
     forced_export_spans: std::collections::HashSet<Span>,
@@ -413,6 +422,23 @@ struct PassMarks {
 // post-monomorphization check, at the instantiating call site, with the store's
 // own span attached. A chain of generic callers hands the pending event up until
 // a concrete caller closes it.
+
+/// What `flow_lit` needs to know about a literal-shaped expression.
+#[derive(Clone, Debug)]
+enum LitShape {
+    /// A bare integer literal (the parser bit-casts a `u64` above `i64::MAX` to a negative `i64`).
+    Int(i64),
+    /// A negated integer literal (`-5`).
+    NegInt(i64),
+    /// A tuple or array literal: the spans of its elements.
+    Seq(Vec<Span>),
+    /// A map literal: the spans of its keys and of its values.
+    Map(Vec<Span>, Vec<Span>),
+    /// `S { f: .. }`.
+    Struct(String, Vec<(String, Span)>),
+    /// `Some(x)` / `Ok(x)` / `Err(x)` (also `Option.Some(x)`): the variant name and the argument spans.
+    Ctor(String, Vec<Span>),
+}
 
 /// How a value reaches a slot whose declared type is, or contains, `any`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -981,6 +1007,8 @@ impl TypeChecker {
             resolved_lambda_params: std::collections::HashMap::new(),
             resolved_let_types: std::collections::HashMap::new(),
             exported_expr_types: Vec::new(),
+            lit_shapes: std::collections::HashMap::new(),
+            lit_range_reported: std::collections::HashSet::new(),
             forced_export_spans: std::collections::HashSet::new(),
             access_types: std::collections::HashMap::new(),
             call_types: std::collections::HashMap::new(),
@@ -1456,6 +1484,9 @@ impl TypeChecker {
     /// (a no-op unless the slot is, or contains, `any`). Judged at the end of
     /// the check, when every type var has had its chance to bind.
     fn note_any_store(&mut self, slot: &Type, val: &Type, span: Span, kind: AnyStore) {
+        // The integer width rule: the value at `span` meets its declared slot here, as at
+        // every store (let, assignment, return, field, payload, argument).
+        self.flow_lit(slot, span);
         // The stdlib's own bodies are the trusted bridge: `Result`/`Option` carry
         // an `any` payload by design (typed through `stdlib_bridge_generics`).
         // Free functions only: the stdlib marks its functions by name, and a user
@@ -5345,6 +5376,9 @@ impl TypeChecker {
                     .map(|v| self.infer_expr(v))
                     .unwrap_or(Type::Void);
 
+                if let (Some(expected), Some(v)) = (self.current_return_type.clone(), value.as_ref()) {
+                    self.flow_lit(&expected, v.span());
+                }
                 // LEDGER item 6: the store into the declared return slot.
                 if let (Some(expected), false) = (self.current_return_type.clone(), self.any_ret_exempt) {
                     self.note_any_store(&expected, &ret_ty, *span, AnyStore::Ret);
@@ -5500,6 +5534,11 @@ impl TypeChecker {
                 // LEDGER item 6: the tail statement of a fn / method / handler
                 // body is its implicit return value, which nothing unifies with
                 // the declared return type.
+                if self.fn_tail_stmts.contains(&(stmt as *const Stmt as usize)) {
+                    if let Some(ret) = self.current_return_type.clone() {
+                        self.flow_lit(&ret, expr.span());
+                    }
+                }
                 if self.fn_tail_stmts.contains(&(stmt as *const Stmt as usize)) && !self.any_ret_exempt {
                     if let Some(ret) = self.current_return_type.clone() {
                         self.note_any_store(&ret, &ty, expr.span(), AnyStore::Ret);
@@ -6449,7 +6488,34 @@ impl TypeChecker {
     /// silent data corruption at the source level. Explicit casts
     /// (`999 as u8`) keep their documented truncation semantics.
     fn check_int_literal_range(&mut self, declared: &Type, expr: &Expr, span: Span) {
-        let (min, max): (i128, i128) = match self.engine.resolve(declared) {
+        // The literal shapes `infer_expr` recorded cover every expression that was
+        // typed (tuples, arrays, maps, payloads included). A pattern literal is
+        // never typed as an expression, so it is read directly.
+        if self.lit_shapes.contains_key(&expr.span()) {
+            self.flow_lit(declared, expr.span());
+            return;
+        }
+        let slot = self.engine.resolve(declared);
+        match expr {
+            Expr::IntLiteral { value, .. } => {
+                self.range_check_value(&slot, *value as i128, Some(*value), span)
+            }
+            Expr::UnaryOp { op: UnOp::Neg, operand, .. } => {
+                if let Expr::IntLiteral { value, .. } = operand.as_ref() {
+                    self.range_check_value(&slot, -(*value as i128), None, span)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// E0111 when the integer literal value `v` does not fit the narrow integer
+    /// type `slot`. `raw` is the parsed `i64` of a non-negated literal: the parser
+    /// bit-casts a `u64` above `i64::MAX` to a negative `i64`, which an unsigned
+    /// slot reads back as unsigned. A NEGATED literal stays negative and is
+    /// rejected for an unsigned slot. Reported once per span.
+    fn range_check_value(&mut self, slot: &Type, v: i128, raw: Option<i64>, span: Span) {
+        let (min, max): (i128, i128) = match slot {
             Type::I8 => (i8::MIN as i128, i8::MAX as i128),
             Type::I16 => (i16::MIN as i128, i16::MAX as i128),
             Type::I32 => (i32::MIN as i128, i32::MAX as i128),
@@ -6459,46 +6525,25 @@ impl TypeChecker {
             Type::U64 => (0, u64::MAX as i128),
             _ => return,
         };
-        // Unsigned targets have min == 0; only they may hold values above
-        // i64::MAX. A bare integer literal is stored as an i64 bit-pattern
-        // (the parser bit-casts u64 values above i64::MAX to a negative i64),
-        // so for an unsigned target reinterpret those bits as unsigned - 
-        // otherwise u64::MAX reads back as -1 and is wrongly rejected. A
-        // NEGATED literal (`-5`) stays negative and is still rejected for
-        // unsigned types, as intended.
-        let unsigned_target = min == 0;
-        let value: Option<i128> = match expr {
-            Expr::IntLiteral { value, .. } => {
-                if unsigned_target && *value < 0 {
-                    Some(*value as u64 as i128)
-                } else {
-                    Some(*value as i128)
-                }
-            }
-            Expr::UnaryOp {
-                op: UnOp::Neg,
-                operand,
-                ..
-            } => match operand.as_ref() {
-                Expr::IntLiteral { value, .. } => Some(-(*value as i128)),
-                _ => None,
-            },
-            _ => None,
+        let v = match raw {
+            Some(r) if min == 0 && r < 0 => r as u64 as i128,
+            _ => v,
         };
-        if let Some(v) = value {
-            if v < min || v > max {
-                let ty_name = format!("{:?}", self.engine.resolve(declared)).to_lowercase();
-                self.diagnostics.push(
-                    Diagnostic::error(format!(
-                        "integer literal `{v}` is out of range for `{ty_name}` (valid range: {min}..={max})"
-                    ))
-                    .with_label(span, "out-of-range literal")
-                    .with_note(format!(
-                        "use a wider type, or `as {ty_name}` if truncation is intended"
-                    ))
-                    .with_code(kryos_errors::codes::E0111),
-                );
+        if v < min || v > max {
+            if !self.lit_range_reported.insert(span) {
+                return;
             }
+            let ty_name = format!("{slot:?}").to_lowercase();
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "integer literal `{v}` is out of range for `{ty_name}` (valid range: {min}..={max})"
+                ))
+                .with_label(span, "out-of-range literal")
+                .with_note(format!(
+                    "use a wider type, or `as {ty_name}` if truncation is intended"
+                ))
+                .with_code(kryos_errors::codes::E0111),
+            );
         }
     }
 
@@ -7031,6 +7076,140 @@ impl TypeChecker {
     /// method call (`xs.len()` checked as `len(xs)`) was typed already, as the
     /// receiver; take that type instead of typing the same expression again.
     /// Anything else is typed as usual.
+    fn record_lit_shape(&mut self, expr: &Expr) {
+        let shape = match expr {
+            Expr::IntLiteral { value, .. } => Some(LitShape::Int(*value)),
+            Expr::UnaryOp { op: UnOp::Neg, operand, .. } => match operand.as_ref() {
+                Expr::IntLiteral { value, .. } => Some(LitShape::NegInt(*value)),
+                _ => None,
+            },
+            Expr::TupleLiteral { elements, .. } | Expr::ArrayLiteral { elements, .. } => {
+                Some(LitShape::Seq(elements.iter().map(|e| e.span()).collect()))
+            }
+            Expr::MapLiteral { entries, .. } => Some(LitShape::Map(
+                entries.iter().map(|(k, _)| k.span()).collect(),
+                entries.iter().map(|(_, v)| v.span()).collect(),
+            )),
+            Expr::StructLiteral { name, fields, .. } => Some(LitShape::Struct(
+                name.clone(),
+                fields.iter().map(|(n, e)| (n.clone(), e.span())).collect(),
+            )),
+            Expr::FnCall { callee, args, .. } => match callee.as_ref() {
+                Expr::Identifier { name, .. } => {
+                    Some(LitShape::Ctor(name.clone(), args.iter().map(|e| e.span()).collect()))
+                }
+                Expr::FieldAccess { object, field, .. }
+                    if matches!(field.as_str(), "Some" | "Ok" | "Err")
+                        && matches!(object.as_ref(), Expr::Identifier { name, .. } if name == "Option" || name == "Result") =>
+                {
+                    Some(LitShape::Ctor(field.clone(), args.iter().map(|e| e.span()).collect()))
+                }
+                _ => None,
+            },
+            Expr::StaticMethodCall { method, args, .. } => {
+                Some(LitShape::Ctor(method.clone(), args.iter().map(|e| e.span()).collect()))
+            }
+            // `Enum.Variant(x)` parses as a method call on the capitalized enum name.
+            Expr::MethodCall { object, method, args, .. }
+                if matches!(object.as_ref(), Expr::Identifier { name, .. } if name.starts_with(|c: char| c.is_ascii_uppercase())) =>
+            {
+                Some(LitShape::Ctor(method.clone(), args.iter().map(|e| e.span()).collect()))
+            }
+            _ => None,
+        };
+        match shape {
+            Some(sh) => {
+                self.lit_shapes.insert(expr.span(), sh);
+            }
+            None => {
+                self.lit_shapes.remove(&expr.span());
+            }
+        }
+    }
+
+    /// The integer width rule at its one place: the expression at `span` flows into
+    /// a slot of type `slot`. An integer literal that does not fit a narrower slot
+    /// is E0111, wherever the slot is (tuple element, array / map element, struct
+    /// field, payload, argument, return, operand). Recurses through the literal
+    /// shape against the slot's shape.
+    fn flow_lit(&mut self, slot: &Type, span: Span) {
+        let Some(shape) = self.lit_shapes.get(&span).cloned() else { return };
+        let slot = self.engine.resolve(slot);
+        match shape {
+            LitShape::Int(v) => self.range_check_value(&slot, v as i128, Some(v), span),
+            LitShape::NegInt(v) => self.range_check_value(&slot, -(v as i128), None, span),
+            LitShape::Seq(elems) => match &slot {
+                Type::Tuple { elements } if elements.len() == elems.len() => {
+                    for (t, sp) in elements.clone().iter().zip(elems.iter()) {
+                        self.flow_lit(t, *sp);
+                    }
+                }
+                Type::Array { element, .. } => {
+                    let et = (**element).clone();
+                    for sp in elems.iter() {
+                        self.flow_lit(&et, *sp);
+                    }
+                }
+                _ => {}
+            },
+            LitShape::Map(keys, vals) => {
+                if let Type::Map { key, value } = &slot {
+                    let (kt, vt) = ((**key).clone(), (**value).clone());
+                    for sp in keys.iter() {
+                        self.flow_lit(&kt, *sp);
+                    }
+                    for sp in vals.iter() {
+                        self.flow_lit(&vt, *sp);
+                    }
+                }
+            }
+            LitShape::Struct(name, fields) => {
+                if let Type::Struct { name: sn, generics } = &slot {
+                    if *sn == name && !generics.is_empty() {
+                        let def_fields: Vec<(String, Type)> = self
+                            .env
+                            .lookup_struct(&name)
+                            .map(|d| d.fields.clone())
+                            .unwrap_or_default();
+                        for (fname, fsp) in fields.iter() {
+                            if let Some((_, fty)) = def_fields.iter().find(|(n, _)| n == fname) {
+                                let inst = self.substitute_struct_generics(&name, generics, fty);
+                                self.flow_lit(&inst, *fsp);
+                            }
+                        }
+                    }
+                }
+            }
+            LitShape::Ctor(variant, args) => {
+                let inner = match (&slot, variant.as_str()) {
+                    (Type::Option { inner }, "Some" | "some") => Some((**inner).clone()),
+                    (Type::Result { ok, .. }, "Ok") => Some((**ok).clone()),
+                    (Type::Result { err, .. }, "Err") => Some((**err).clone()),
+                    _ => None,
+                };
+                if let (Some(t), Some(sp)) = (inner, args.first()) {
+                    self.flow_lit(&t, *sp);
+                } else if let Type::Enum { name, generics } = &slot {
+                    // A user (or stdlib) enum payload constructor: each argument meets its
+                    // payload type under the slot's instance.
+                    let variant = variant.rsplit("::").next().unwrap_or(&variant).to_string();
+                    let ftys: Option<Vec<Type>> = self
+                        .env
+                        .lookup_enum(name)
+                        .and_then(|d| d.variants.iter().find(|(vn, _)| *vn == variant).map(|(_, f)| f.clone()));
+                    if let Some(ftys) = ftys {
+                        if ftys.len() == args.len() {
+                            for (fty, sp) in ftys.iter().zip(args.iter()) {
+                                let inst = self.substitute_enum_generics(name, generics, fty);
+                                self.flow_lit(&inst, *sp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn infer_call_arg(&mut self, arg: &Expr) -> Type {
         let pending = self.pretyped_first_arg.as_ref().map(|(addr, _)| *addr);
         if pending == Some(arg as *const Expr as usize) {
@@ -7043,6 +7222,7 @@ impl TypeChecker {
 
     pub fn infer_expr(&mut self, expr: &Expr) -> Type {
         let ty = self.infer_expr_inner(expr);
+        self.record_lit_shape(expr);
         if matches!(expr, Expr::FieldAccess { .. } | Expr::IndexAccess { .. }) {
             self.access_types.insert(expr.span(), ty.clone());
         }
@@ -9923,6 +10103,11 @@ impl TypeChecker {
         }
         let left_ty = self.infer_expr(left);
         let right_ty = self.infer_expr(right);
+        // A literal operand meets the OTHER operand's type (`a + 300` with `a: u8`).
+        if !matches!(op, BinOp::Shl | BinOp::Shr | BinOp::Pow | BinOp::And | BinOp::Or | BinOp::Pipe | BinOp::MatMul) {
+            self.flow_lit(&left_ty, right.span());
+            self.flow_lit(&right_ty, left.span());
+        }
 
         match op {
             // Arithmetic: both sides must be the same numeric type.

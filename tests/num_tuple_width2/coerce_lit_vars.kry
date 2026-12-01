@@ -1,0 +1,18 @@
+fn main() {
+    let x: i64 = 5000000000
+    let t5: (u8, u8) = (x, 300 as u8)
+    let w5: (i64, i64) = t5
+    println("mixed {w5.0} {w5.1}")
+    let y: i64 = 300
+    let t6: (u8, u8) = (y, y + 1)
+    let w6: (i64, i64) = t6
+    println("vars {w6.0} {w6.1}")
+    let t7: (i32, i32) = (x, x + 1)
+    let w7: (i64, i64) = t7
+    println("i32 vars {w7.0} {w7.1} {t7.0}")
+    let t9: (i32, u8) = (5000000000 as i32, 300 as u8)
+    let w9: (i64, i64) = t9
+    println("as casts {w9.0} {w9.1}")
+    let ok: (u8, i8, u16, i32) = (255, -128, 65535, -2147483648)
+    println("bounds {ok.0} {ok.1} {ok.2} {ok.3}")
+}

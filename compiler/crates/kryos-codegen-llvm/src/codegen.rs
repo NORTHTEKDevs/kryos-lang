@@ -7340,7 +7340,22 @@ impl LlvmCodegen {
                             } else {
                                 let a = self.coerce_value(&a_val, &a_ty, "i64");
                                 let b = self.coerce_value(&b_val, &b_ty, "i64");
-                                let cmp_op = if is_min { "slt" } else { "sgt" };
+                                // `u64` operands compare unsigned (an `i64` and a `u64` share the
+                                // LLVM type; only the MIR type tells them apart).
+                                let unsigned = args.iter().any(|x| match x {
+                                    Operand::Local(id) => func
+                                        .locals
+                                        .iter()
+                                        .find(|l| l.id == *id)
+                                        .is_some_and(|l| l.ty == MirType::U64),
+                                    _ => false,
+                                });
+                                let cmp_op = match (is_min, unsigned) {
+                                    (true, false) => "slt",
+                                    (false, false) => "sgt",
+                                    (true, true) => "ult",
+                                    (false, true) => "ugt",
+                                };
                                 let cmp = self.next_temp();
                                 self.emit_line(&format!("  {cmp} = icmp {cmp_op} i64 {a}, {b}"));
                                 if is_mutable {

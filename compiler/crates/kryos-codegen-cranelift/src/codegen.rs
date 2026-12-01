@@ -161,6 +161,16 @@ fn is_string_operand(operand: &Operand, locals: &[kryos_mir::ir::MirLocal]) -> b
 }
 
 /// Element type of an array-typed MIR operand, when statically known.
+fn mir_operand_type<'a>(
+    operand: &Operand,
+    locals: &'a [kryos_mir::ir::MirLocal],
+) -> Option<&'a kryos_mir::ir::MirType> {
+    match operand {
+        Operand::Local(id) => locals.iter().find(|l| l.id == *id).map(|l| &l.ty),
+        _ => None,
+    }
+}
+
 fn array_elem_type<'a>(
     operand: &Operand,
     locals: &'a [kryos_mir::ir::MirLocal],
@@ -5328,10 +5338,16 @@ fn translate_rvalue<M: Module>(
                     let result = builder.ins().select(a_nan, b, r1);
                     return Ok(Some(result));
                 } else {
-                    let cmp = if func == "min" {
-                        IntCC::SignedLessThan
-                    } else {
-                        IntCC::SignedGreaterThan
+                    // `u64` operands compare unsigned (the 64-bit slot is the same
+                    // register as an `i64`'s, so only the MIR type tells them apart).
+                    let unsigned = args.iter().any(|x| {
+                        matches!(mir_operand_type(x, &translator.mir_func.locals), Some(kryos_mir::ir::MirType::U64))
+                    });
+                    let cmp = match (func == "min", unsigned) {
+                        (true, false) => IntCC::SignedLessThan,
+                        (false, false) => IntCC::SignedGreaterThan,
+                        (true, true) => IntCC::UnsignedLessThan,
+                        (false, true) => IntCC::UnsignedGreaterThan,
                     };
                     let cond = builder.ins().icmp(cmp, a, b);
                     let result = builder.ins().select(cond, a, b);
