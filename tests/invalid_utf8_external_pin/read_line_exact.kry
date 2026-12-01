@@ -1,0 +1,7 @@
+@capabilities(io)
+fn main() {
+    let a = read_line()
+    println("len {len(a)}")
+    let b = read_line()
+    println("next [{b}]")
+}

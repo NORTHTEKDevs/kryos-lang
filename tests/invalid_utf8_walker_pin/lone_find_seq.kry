@@ -1,0 +1,8 @@
+use std::bytes::{find_seq}
+
+fn main() {
+    let bad = substr("é", 0, 1)
+    println("BEFORE")
+    let r = find_seq(bad, "zz")
+    println("AFTER {r}")
+}

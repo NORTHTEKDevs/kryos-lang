@@ -1,0 +1,6 @@
+@capabilities(net, process)
+fn main() {
+    let url = env_get("PIN_URL")
+    let b = http2_post(url, "x")
+    println("len {len(b)} b0 {byte_at(b, 0)}")
+}

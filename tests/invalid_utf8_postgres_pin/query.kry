@@ -1,0 +1,5 @@
+@capabilities(net, process)
+fn main() {
+    let h = pg_connect("host=127.0.0.1 port={env_get("PIN_PORT")} user=u dbname=d sslmode=disable")
+    println(pg_query(h, "SELECT a FROM t"))
+}

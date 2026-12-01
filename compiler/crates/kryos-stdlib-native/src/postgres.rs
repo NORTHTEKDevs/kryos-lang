@@ -35,7 +35,7 @@ unsafe fn ptr_to_str<'a>(ptr: *const u8, len: usize) -> Option<&'a str> {
         return None;
     }
     let bytes = std::slice::from_raw_parts(ptr, len);
-    std::str::from_utf8(bytes).ok()
+    Some(kryos_rt::string::utf8_or_panic(bytes))
 }
 
 /// Detect whether the connection string requests no TLS.
@@ -75,11 +75,53 @@ fn pg_row_to_json(row: &postgres::Row) -> String {
     out
 }
 
+/// The undecoded bytes of a string-like column (same `accepts` set as `String`).
+struct RawText(Vec<u8>);
+
+impl<'a> postgres::types::FromSql<'a> for RawText {
+    fn from_sql(
+        _ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(RawText(raw.to_vec()))
+    }
+    fn accepts(ty: &Type) -> bool {
+        <String as postgres::types::FromSql>::accepts(ty)
+    }
+}
+
+/// True when the driver error carries a `Utf8Error` anywhere in its chain (io::Error payloads included, since
+/// `io::Error::source` skips the wrapped error itself).
+fn error_is_invalid_utf8(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = cur {
+        if err.is::<std::str::Utf8Error>() {
+            return true;
+        }
+        if let Some(inner) = err.downcast_ref::<std::io::Error>().and_then(|io| io.get_ref()) {
+            if error_is_invalid_utf8(inner) {
+                return true;
+            }
+        }
+        cur = err.source();
+    }
+    false
+}
+
 /// Attempt to read column `i` as a String by trying the most common PG types.
 fn try_get_as_string(row: &postgres::Row, i: usize, ty: &Type) -> Option<String> {
-    // Try TEXT / VARCHAR / BPCHAR / NAME first (direct string).
-    if let Ok(v) = row.try_get::<_, Option<String>>(i) {
-        return v;
+    // TEXT / VARCHAR / BPCHAR / NAME (every type `String` accepts): read the raw bytes and decode through
+    // `string::utf8_or_panic`. `try_get::<String>` calls str::from_utf8 itself, so invalid bytes used to fail
+    // that try and fall through to JSON null. A read error on a string column is loud too, never None.
+    if <String as postgres::types::FromSql>::accepts(ty) {
+        return match row.try_get::<_, Option<RawText>>(i) {
+            Ok(Some(raw)) => Some(kryos_rt::string::utf8_or_panic(&raw.0).to_string()),
+            Ok(None) => None,
+            Err(_) => {
+                let msg = b"postgres: a text column could not be read";
+                kryos_rt::panic::kryos_panic(msg.as_ptr(), msg.len())
+            }
+        };
     }
 
     // Integers
@@ -226,7 +268,14 @@ pub unsafe extern "C" fn kryos_pg_query(
 
     let rows = match client.query(sql, &[]) {
         Ok(r) => r,
-        Err(_) => return std::ptr::null_mut(),
+        Err(e) => {
+            // A column NAME that is not valid UTF-8 fails the driver's RowDescription decode. That is the
+            // runtime's invalid-UTF-8 failure, not a query error: it panics through the one decoder.
+            if error_is_invalid_utf8(&e) {
+                kryos_rt::string::utf8_or_panic(&[0xff]);
+            }
+            return std::ptr::null_mut();
+        }
     };
 
     let mut json = String::from("[");
@@ -314,9 +363,14 @@ pub unsafe extern "C" fn kryos_pg_query_ks(handle: i64, sql_handle: i64) -> i64 
     if raw.is_null() {
         return str_to_handle("[]");
     }
-    // raw is a NUL-terminated heap string we own
+    pg_result_to_handle(raw)
+}
+
+/// Turn the NUL-terminated result string `kryos_pg_query` allocated into a Kryos string and free it. A result
+/// that is not valid UTF-8 panics through the one runtime decoder; it is never replaced with "[]".
+unsafe fn pg_result_to_handle(raw: *mut u8) -> i64 {
     let c_str = std::ffi::CStr::from_ptr(raw as *const i8);
-    let s = c_str.to_str().unwrap_or("[]");
+    let s = kryos_rt::string::utf8_or_panic(c_str.to_bytes());
     let handle = str_to_handle(s);
     // Free the raw allocation
     let len = s.len() + 1;
@@ -328,4 +382,49 @@ pub unsafe extern "C" fn kryos_pg_query_ks(handle: i64, sql_handle: i64) -> i64 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_pg_close_ks(handle: i64) -> i64 {
     kryos_pg_close(handle)
+}
+
+#[cfg(test)]
+mod utf8_tests {
+    use super::*;
+
+    fn text_of(h: i64) -> String {
+        let (p, n) = unsafe { handle_to_bytes(h) };
+        std::str::from_utf8(unsafe { std::slice::from_raw_parts(p, n) }).unwrap().to_owned()
+    }
+
+    fn heap_result(bytes: &[u8]) -> *mut u8 {
+        let mut v = bytes.to_vec();
+        v.push(0);
+        v.shrink_to_fit();
+        let p = v.as_mut_ptr();
+        std::mem::forget(v);
+        p
+    }
+
+    #[test]
+    fn valid_result_is_kept_exactly() {
+        let h = unsafe { pg_result_to_handle(heap_result("[{\"a\":\"caf\u{e9}\"}]".as_bytes())) };
+        assert_eq!(text_of(h), "[{\"a\":\"caf\u{e9}\"}]");
+    }
+
+    // The loud failure aborts the process (panic cannot unwind), so it is observed in a child run of this
+    // very test binary: nonzero exit, UTF-8 message, and no "[]" answer.
+    #[test]
+    fn invalid_result_is_loud_not_empty_array() {
+        if std::env::var("KRY_PG_BAD_CHILD").is_ok() {
+            let h = unsafe { pg_result_to_handle(heap_result(b"[caf\xC3]")) };
+            println!("ANSWERED {}", text_of(h));
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "postgres::utf8_tests::invalid_result_is_loud_not_empty_array", "--nocapture", "--test-threads=1"])
+            .env("KRY_PG_BAD_CHILD", "1")
+            .output()
+            .unwrap();
+        let text = format!("{}{}", std::str::from_utf8(&out.stdout).unwrap(), std::str::from_utf8(&out.stderr).unwrap());
+        assert!(!out.status.success(), "child must fail loudly: {text}");
+        assert!(text.contains("requires valid UTF-8"), "want a UTF-8 error: {text}");
+        assert!(!text.contains("ANSWERED"), "must not answer: {text}");
+    }
 }

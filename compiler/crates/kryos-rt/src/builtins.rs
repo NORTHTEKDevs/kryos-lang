@@ -44,14 +44,7 @@ use crate::string::kryos_string_new;
 /// content here is always a boundary bug upstream (typically `substr()`
 /// splitting a multibyte codepoint), never a legitimate payload.
 unsafe fn bytes_to_str<'a>(ptr: *const u8, len: usize) -> &'a str {
-    let slice = std::slice::from_raw_parts(ptr, len);
-    match std::str::from_utf8(slice) {
-        Ok(s) => s,
-        Err(_) => {
-            let msg = b"string operation requires valid UTF-8, but the string contains invalid byte sequences (a substr()/byte_at() call likely split a multibyte character mid-codepoint) -- use std::utf8::is_valid(s) to check first";
-            crate::panic::kryos_panic(msg.as_ptr(), msg.len());
-        }
-    }
+    crate::string::utf8_or_panic(std::slice::from_raw_parts(ptr, len))
 }
 
 /// Generic `len()` for any Kryos collection.
@@ -213,8 +206,8 @@ pub extern "C" fn kryos_print_str(handle: i64) {
 }
 
 /// Read a `KryosString` handle into an owned `String`. Returns `None` for a
-/// null handle; an empty string for an empty/null buffer; `"<invalid utf-8>"`
-/// for non-UTF-8 content (matching the historical print behaviour).
+/// null handle; an empty string for an empty/null buffer; PANICS on non-UTF-8
+/// content (it used to print the literal `<invalid utf-8>`, a different string).
 fn kryos_str_text(handle: i64) -> Option<String> {
     if handle == 0 {
         return None;
@@ -227,10 +220,7 @@ fn kryos_str_text(handle: i64) -> Option<String> {
             return Some(String::new());
         }
         let slice = std::slice::from_raw_parts(data, len);
-        match std::str::from_utf8(slice) {
-            Ok(text) => Some(text.to_string()),
-            Err(_) => Some("<invalid utf-8>".to_string()),
-        }
+        Some(crate::string::utf8_or_panic(slice).to_string())
     }
 }
 
@@ -247,9 +237,7 @@ pub extern "C" fn kryos_eprintln_str(handle: i64) {
         let data = (*s).data;
         if !data.is_null() && len > 0 {
             let slice = std::slice::from_raw_parts(data, len);
-            if let Ok(text) = std::str::from_utf8(slice) {
-                eprintln!("{}", text);
-            }
+            eprintln!("{}", crate::string::utf8_or_panic(slice));
         }
     }
 }
@@ -418,8 +406,7 @@ pub extern "C" fn kryos_builtin_file_read(path_handle: i64) -> i64 {
             if data.is_null() || len == 0 {
                 ""
             } else {
-                let slice = std::slice::from_raw_parts(data, len);
-                std::str::from_utf8(slice).unwrap_or("")
+                bytes_to_str(data, len)
             }
         };
         match std::fs::read_to_string(path_str) {
@@ -455,10 +442,7 @@ pub extern "C" fn kryos_builtin_file_write(path_handle: i64, content_handle: i64
             return -1;
         }
         let slice = std::slice::from_raw_parts(data, len);
-        match std::str::from_utf8(slice) {
-            Ok(s) => s,
-            Err(_) => return -1,
-        }
+        crate::string::utf8_or_panic(slice)
     };
     let content = if content_handle == 0 {
         &[] as &[u8]
@@ -492,8 +476,8 @@ pub extern "C" fn kryos_builtin_file_write(path_handle: i64, content_handle: i64
 /// Returns a KryosString handle with the value, or an empty string if not found.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_env_get(key_handle: i64) -> i64 {
-    let value = if key_handle == 0 {
-        String::new()
+    let value: Vec<u8> = if key_handle == 0 {
+        Vec::new()
     } else {
         let ks = key_handle as *const crate::string::KryosString;
         let key_str = unsafe {
@@ -502,14 +486,15 @@ pub extern "C" fn kryos_builtin_env_get(key_handle: i64) -> i64 {
             if data.is_null() || len == 0 {
                 ""
             } else {
-                let slice = std::slice::from_raw_parts(data, len);
-                std::str::from_utf8(slice).unwrap_or("")
+                bytes_to_str(data, len)
             }
         };
-        std::env::var(key_str).unwrap_or_default()
+        match std::env::var_os(key_str) {
+            Some(v) => crate::string::os_str_bytes(&v).into_owned(),
+            None => Vec::new(),
+        }
     };
-    let bytes = value.as_bytes();
-    unsafe { kryos_string_new(bytes.as_ptr(), bytes.len() as i64) as i64 }
+    unsafe { kryos_string_new(value.as_ptr(), value.len() as i64) as i64 }
 }
 
 /// Return the current Unix timestamp in seconds.
@@ -539,9 +524,7 @@ pub extern "C" fn kryos_builtin_panic(msg_handle: i64) -> i64 {
                 "<no message>".to_string()
             } else {
                 let slice = std::slice::from_raw_parts(data, len);
-                std::str::from_utf8(slice)
-                    .unwrap_or("<invalid utf-8>")
-                    .to_string()
+                String::from_utf8_lossy(slice).into_owned()
             }
         }
     };
@@ -573,9 +556,7 @@ pub extern "C" fn kryos_builtin_assert_eq(a_handle: i64, b_handle: i64) -> i64 {
                 String::new()
             } else {
                 let slice = std::slice::from_raw_parts(data, len);
-                std::str::from_utf8(slice)
-                    .unwrap_or("<invalid utf-8>")
-                    .to_string()
+                crate::string::utf8_or_panic(slice).to_string()
             }
         }
     }
@@ -612,9 +593,7 @@ pub extern "C" fn kryos_builtin_assert(condition: i64, msg_handle: i64) -> i64 {
                 "<no message>".to_string()
             } else {
                 let slice = std::slice::from_raw_parts(data, len);
-                std::str::from_utf8(slice)
-                    .unwrap_or("<invalid utf-8>")
-                    .to_string()
+                String::from_utf8_lossy(slice).into_owned()
             }
         }
     };
@@ -668,7 +647,7 @@ pub extern "C" fn kryos_builtin_parse_float(s_handle: i64) -> i64 {
 }
 
 /// Extract the UTF-8 text of a KryosString handle (empty string for a null
-/// handle / invalid UTF-8, which then fails the numeric parse and panics).
+/// handle; invalid UTF-8 panics loudly, finish item A4).
 fn parse_str_arg(s_handle: i64) -> String {
     if s_handle == 0 {
         return String::new();
@@ -680,8 +659,7 @@ fn parse_str_arg(s_handle: i64) -> String {
         if data.is_null() || len == 0 {
             return String::new();
         }
-        let slice = std::slice::from_raw_parts(data, len);
-        std::str::from_utf8(slice).unwrap_or("").to_string()
+        bytes_to_str(data, len).to_string()
     }
 }
 
@@ -717,10 +695,8 @@ pub extern "C" fn kryos_builtin_char_code(s_handle: i64) -> i64 {
             return 0;
         }
         let slice = std::slice::from_raw_parts(data, len);
-        match std::str::from_utf8(slice) {
-            Ok(s) => s.chars().next().map_or(0, |c| c as i64),
-            Err(_) => slice[0] as i64,
-        }
+        // The first unit, the same one `byte_at(s, 0)` reads (string::unit_at).
+        crate::string::unit_at(slice, 0).unwrap_or(0)
     }
 }
 
@@ -1379,10 +1355,7 @@ pub unsafe extern "C" fn kryos_buf_write_to_file(handle: i64, path_handle: i64) 
     let buf = &*(handle as *const KryosBuf);
     let path_str = &*(path_handle as *const crate::string::KryosString);
     let path_slice = std::slice::from_raw_parts(path_str.data, path_str.len as usize);
-    let path = match std::str::from_utf8(path_slice) {
-        Ok(s) => s,
-        Err(_) => return -1,
-    };
+    let path = crate::string::utf8_or_panic(path_slice);
     match std::fs::write(path, &buf.data) {
         Ok(_) => 0,
         Err(_) => -1,
@@ -1429,25 +1402,26 @@ pub unsafe extern "C" fn kryos_builtin_args() -> i64 {
 // ── Stdin read ────────────────────────────────────────────────────
 
 /// Read one line from stdin (blocking). Strips the trailing `\n` (and `\r\n`).
-/// Returns a KryosString handle. Returns an empty string on EOF or error.
+/// Returns a KryosString handle holding the line's EXACT bytes (a line that is
+/// not valid UTF-8 is not rewritten or dropped; a later text operation on it
+/// panics). Returns an empty string on EOF or a stdin I/O error.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_read_line() -> i64 {
     use std::io::BufRead;
     let stdin = std::io::stdin();
-    let mut line = String::new();
-    match stdin.lock().read_line(&mut line) {
-        Ok(0) | Err(_) => {}
+    let mut line: Vec<u8> = Vec::new();
+    match stdin.lock().read_until(b'\n', &mut line) {
+        Ok(0) | Err(_) => line.clear(),
         Ok(_) => {
-            if line.ends_with('\n') {
+            if line.last() == Some(&b'\n') {
                 line.pop();
-                if line.ends_with('\r') {
+                if line.last() == Some(&b'\r') {
                     line.pop();
                 }
             }
         }
     }
-    let bytes = line.as_bytes();
-    unsafe { kryos_string_new(bytes.as_ptr(), bytes.len() as i64) as i64 }
+    unsafe { kryos_string_new(line.as_ptr(), line.len() as i64) as i64 }
 }
 
 // ── Filesystem helpers ────────────────────────────────────────────
@@ -1468,10 +1442,7 @@ pub extern "C" fn kryos_builtin_file_exists(path_handle: i64) -> i64 {
             return 0;
         }
         let slice = std::slice::from_raw_parts(data, len);
-        match std::str::from_utf8(slice) {
-            Ok(s) => s,
-            Err(_) => return 0,
-        }
+        crate::string::utf8_or_panic(slice)
     };
     if std::path::Path::new(path_str).exists() {
         1
@@ -1496,10 +1467,7 @@ pub extern "C" fn kryos_builtin_file_size(path_handle: i64) -> i64 {
             return -1;
         }
         let slice = std::slice::from_raw_parts(data, len);
-        match std::str::from_utf8(slice) {
-            Ok(s) => s,
-            Err(_) => return -1,
-        }
+        crate::string::utf8_or_panic(slice)
     };
     match std::fs::metadata(path_str) {
         Ok(m) => m.len() as i64,
@@ -1523,10 +1491,7 @@ pub extern "C" fn kryos_builtin_create_dir(path_handle: i64) -> i64 {
             return -1;
         }
         let slice = std::slice::from_raw_parts(data, len);
-        match std::str::from_utf8(slice) {
-            Ok(s) => s,
-            Err(_) => return -1,
-        }
+        crate::string::utf8_or_panic(slice)
     };
     match std::fs::create_dir_all(path_str) {
         Ok(()) => 0,
@@ -1682,10 +1647,7 @@ pub extern "C" fn kryos_builtin_file_append(path_handle: i64, content_handle: i6
     let ks_content = content_handle as *const crate::string::KryosString;
     unsafe {
         let path_bytes = std::slice::from_raw_parts((*ks_path).data, (*ks_path).len as usize);
-        let path_str = match std::str::from_utf8(path_bytes) {
-            Ok(s) => s,
-            Err(_) => return -1,
-        };
+        let path_str = crate::string::utf8_or_panic(path_bytes);
         let content_bytes =
             std::slice::from_raw_parts((*ks_content).data, (*ks_content).len as usize);
         use std::io::Write;
@@ -1717,23 +1679,17 @@ pub extern "C" fn kryos_builtin_http_get(url_handle: i64) -> i64 {
     let ks_url = url_handle as *const crate::string::KryosString;
     let url_str = unsafe {
         let bytes = std::slice::from_raw_parts((*ks_url).data, (*ks_url).len as usize);
-        match std::str::from_utf8(bytes) {
-            Ok(s) => s.to_owned(),
-            Err(_) => {
-                return kryos_string_new(std::ptr::null(), 0) as i64;
-            }
-        }
+        crate::string::utf8_or_panic(bytes).to_owned()
     };
 
     // Off the coop baton: on an async task, sibling tasks run while the HTTP
     // round-trip (connect + request + response) blocks.
     let body = crate::executor::io_offload(|| http_get_impl(&url_str)).unwrap_or_default();
-    let bytes = body.as_bytes();
-    unsafe { kryos_string_new(bytes.as_ptr(), bytes.len() as i64) as i64 }
+    unsafe { kryos_string_new(body.as_ptr(), body.len() as i64) as i64 }
 }
 
 /// Minimal HTTP/1.0 GET over TCP. No TLS, no redirects.
-fn http_get_impl(url: &str) -> Option<String> {
+fn http_get_impl(url: &str) -> Option<Vec<u8>> {
     use std::io::{Read, Write};
 
     // Strip "http://" prefix if present.
@@ -1775,7 +1731,7 @@ fn http_get_impl(url: &str) -> Option<String> {
         .map(|i| i + 4)
         .unwrap_or(0);
 
-    String::from_utf8(response[body_start..].to_vec()).ok()
+    Some(response[body_start..].to_vec())
 }
 
 // ---------------------------------------------------------------------------

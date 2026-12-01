@@ -147,7 +147,13 @@ fn ks_to_string(handle: i64) -> Option<String> {
             return None;
         }
         let slice = std::slice::from_raw_parts(data, len);
-        Some(String::from_utf8_lossy(slice).into_owned())
+        // A string holding invalid UTF-8 (a substr() that split a multibyte
+        // character) cannot be a JSON string; lossy decoding silently replaced the
+        // bad bytes with U+FFFD (finish item A4). Fail loudly like the other readers.
+        match std::str::from_utf8(slice) {
+            Ok(s) => Some(s.to_string()),
+            Err(_) => crate::panic_invalid_utf8(),
+        }
     }
 }
 
@@ -258,51 +264,72 @@ impl Parser {
         true
     }
 
+    /// Four hex digits of a \uXXXX escape (after the `u`).
+    fn parse_hex4(&mut self) -> Result<u32, ()> {
+        let mut code = 0u32;
+        for _ in 0..4 {
+            let ch = self.advance().ok_or(())?;
+            let digit = match ch {
+                b'0'..=b'9' => (ch - b'0') as u32,
+                b'a'..=b'f' => (ch - b'a' + 10) as u32,
+                b'A'..=b'F' => (ch - b'A' + 10) as u32,
+                _ => return Err(()),
+            };
+            code = (code << 4) | digit;
+        }
+        Ok(code)
+    }
+
     fn parse_string(&mut self) -> Result<i64, ()> {
         if self.advance() != Some(b'"') {
             return Err(());
         }
-        let mut result = String::new();
+        // Raw bytes, not chars: the input is valid UTF-8 and a multibyte character is copied through byte
+        // for byte (pushing each byte `as char` re-encoded every non-ASCII byte as Latin-1).
+        let mut result: Vec<u8> = Vec::new();
         loop {
             match self.advance() {
                 None => return Err(()),
-                Some(b'"') => return Ok(alloc_node(JsonNode::Str(result))),
+                Some(b'"') => {
+                    let s = kryos_rt::string::utf8_or_panic(&result).to_string();
+                    return Ok(alloc_node(JsonNode::Str(s)));
+                }
                 Some(b'\\') => {
-                    match self.advance() {
-                        Some(b'"') => result.push('"'),
-                        Some(b'\\') => result.push('\\'),
-                        Some(b'/') => result.push('/'),
-                        Some(b'b') => result.push('\x08'),
-                        Some(b'f') => result.push('\x0c'),
-                        Some(b'n') => result.push('\n'),
-                        Some(b'r') => result.push('\r'),
-                        Some(b't') => result.push('\t'),
+                    let c = match self.advance() {
+                        Some(b'"') => '"',
+                        Some(b'\\') => '\\',
+                        Some(b'/') => '/',
+                        Some(b'b') => '\x08',
+                        Some(b'f') => '\x0c',
+                        Some(b'n') => '\n',
+                        Some(b'r') => '\r',
+                        Some(b't') => '\t',
                         Some(b'u') => {
-                            // Simple \uXXXX parsing: read 4 hex digits, assume valid
-                            let mut code = 0u32;
-                            for _ in 0..4 {
-                                if let Some(ch) = self.advance() {
-                                    let digit = match ch {
-                                        b'0'..=b'9' => (ch - b'0') as u32,
-                                        b'a'..=b'f' => (ch - b'a' + 10) as u32,
-                                        b'A'..=b'F' => (ch - b'A' + 10) as u32,
-                                        _ => return Err(()),
-                                    };
-                                    code = (code << 4) | digit;
-                                } else {
-                                    return Err(());
+                            let hi = self.parse_hex4()?;
+                            let code = match hi {
+                                // a high surrogate must be followed by \uDC00..\uDFFF; the pair is one scalar
+                                0xD800..=0xDBFF => {
+                                    if self.advance() != Some(b'\\') || self.advance() != Some(b'u') {
+                                        return Err(());
+                                    }
+                                    let lo = self.parse_hex4()?;
+                                    if !(0xDC00..=0xDFFF).contains(&lo) {
+                                        return Err(());
+                                    }
+                                    0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
                                 }
-                            }
-                            if let Some(c) = char::from_u32(code) {
-                                result.push(c);
-                            } else {
-                                return Err(());
-                            }
+                                // a lone low surrogate is not a scalar value
+                                0xDC00..=0xDFFF => return Err(()),
+                                _ => hi,
+                            };
+                            char::from_u32(code).ok_or(())?
                         }
                         _ => return Err(()),
-                    }
+                    };
+                    let mut buf = [0u8; 4];
+                    result.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
                 }
-                Some(ch) => result.push(ch as char),
+                Some(ch) => result.push(ch),
             }
         }
     }

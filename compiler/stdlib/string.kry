@@ -206,8 +206,9 @@ fn split(s: str, delimiter: str) -> [str] {
         // Split into individual characters (whole UTF-8 codepoints). Byte-wise
         // `s[i]` split multibyte characters into invalid single-byte fragments,
         // so replace(s, "", x) / split(s, "") corrupted any non-ASCII input.
-        // step_at() clamps at a truncated/invalid tail (e.g. a string built by
-        // a substr() that split a multibyte codepoint) instead of computing a
+        // step_at() treats a byte outside any well-formed sequence (e.g. a
+        // string built by a substr() that split a multibyte codepoint) as its
+        // own one-byte unit, the model byte_at uses, instead of computing a
         // slice end past len(s), which used to panic here.
         let mut i = 0
         while i < slen {
@@ -349,8 +350,8 @@ fn chars(s: str) -> [str] {
     while i < slen {
         // Byte-wise `s[i]` split multibyte characters into invalid single-byte
         // fragments (café -> 5 elements, é broken in half). Push whole
-        // codepoints; step_at() clamps a truncated trailing lead byte instead
-        // of overrunning len(s) (see step_at's own doc comment).
+        // codepoints; step_at() makes a malformed byte its own unit instead of
+        // overrunning len(s) (see step_at's own doc comment).
         let step = step_at(s, i)
         result = push(result, substr(s, i, i + step))
         i = i + step
