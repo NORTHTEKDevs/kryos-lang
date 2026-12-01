@@ -205,7 +205,10 @@ a struct with an array field, `map<str, [i64]>`). The ordering operators
 ### 3.1 Casts
 
 `expr as T` for primitive numeric and pointer conversions. There are no
-implicit conversions. The cast set is:
+implicit conversions between other types, but the checker does accept an integer of one width
+where another integer width is expected (`let w: i64 = u` with `u: u8`, an argument, a return, a field, a tuple element), and
+converts the value: a narrower target truncates, a wider target extends by the SOURCE's signedness (`u8` 200 is 200 as an
+`i64`, `i8` -1 is -1), on both backends. The cast set is:
 
 - Integer ↔ integer (sign- or zero-extend / truncate).
 - Integer → float (nearest representable value).

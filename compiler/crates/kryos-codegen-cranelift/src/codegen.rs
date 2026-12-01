@@ -5735,6 +5735,7 @@ fn translate_rvalue<M: Module>(
                         Some(kryos_mir::ir::MirType::Str) => ("kryos_builtin_sort_str", 1),
                         Some(kryos_mir::ir::MirType::F64)
                         | Some(kryos_mir::ir::MirType::F32) => ("kryos_builtin_sort_f64", 1),
+                        Some(kryos_mir::ir::MirType::U64) => ("kryos_builtin_sort_u64", 1),
                         _ => ("kryos_builtin_sort", 1),
                     }
                 }

@@ -1559,6 +1559,22 @@ pub unsafe extern "C" fn kryos_builtin_sort(arr_handle: i64) {
     elems.sort_unstable();
 }
 
+/// `sort(arr)` on `[u64]` - sort in-place by unsigned value. The slots hold the
+/// raw 64 bits, so a value above 2^63 sorted as signed i64 came before 4.
+#[no_mangle]
+pub unsafe extern "C" fn kryos_builtin_sort_u64(arr_handle: i64) {
+    if arr_handle == 0 {
+        return;
+    }
+    let arr = arr_handle as *mut crate::array::KryosArray;
+    let len = (*arr).len as usize;
+    if len <= 1 {
+        return;
+    }
+    let elems = std::slice::from_raw_parts_mut((*arr).data as *mut u64, len);
+    elems.sort_unstable();
+}
+
 /// Raw byte view of a `KryosString` handle (empty for null/empty handles).
 unsafe fn kryos_str_bytes<'a>(handle: i64) -> &'a [u8] {
     if handle == 0 {

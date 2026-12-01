@@ -1469,6 +1469,7 @@ impl JitCompiler {
         jit_builder.symbol("kryos_builtin_sort", kryos_rt::builtins::kryos_builtin_sort as *const u8);
         jit_builder.symbol("kryos_builtin_sort_str", kryos_rt::builtins::kryos_builtin_sort_str as *const u8);
         jit_builder.symbol("kryos_builtin_sort_f64", kryos_rt::builtins::kryos_builtin_sort_f64 as *const u8);
+        jit_builder.symbol("kryos_builtin_sort_u64", kryos_rt::builtins::kryos_builtin_sort_u64 as *const u8);
         jit_builder.symbol("kryos_builtin_split", kryos_rt::builtins::kryos_builtin_split as *const u8);
         jit_builder.symbol("kryos_builtin_sqrt", kryos_rt::builtins::kryos_builtin_sqrt as *const u8);
         jit_builder.symbol("kryos_builtin_starts_with", kryos_rt::builtins::kryos_builtin_starts_with as *const u8);

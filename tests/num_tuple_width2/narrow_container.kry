@@ -1,0 +1,57 @@
+use std::option::{Option, Some, None}
+// A wide tuple stored into a narrower tuple slot of a container (generic instance, array
+// literal, push, map value, struct field, enum and Option payload) is truncated at the
+// store; the container then widened into the same shape at i64 keeps the narrow value.
+struct W<T> { v: T }
+struct S { t: (i32, i32) }
+enum E { A((i32, i32)), B }
+fn big() -> (i64, i64) { return (5000000000, 1) }
+fn main() {
+    let wn: W<(i32, i32)> = W { v: big() }
+    let ww: W<(i64, i64)> = wn
+    println("gen {wn.v.0} {ww.v.0}")
+    let arr: [(i32, i32)] = [big(), big()]
+    let wa: [(i64, i64)] = arr
+    println("arr {arr[1].0} {wa[1].0}")
+    let mut pa: [(i32, i32)] = []
+    pa = push(pa, big())
+    let wp: [(i64, i64)] = pa
+    println("push {pa[0].0} {wp[0].0}")
+    let mut ea: [(i32, i32)] = [(1, 2)]
+    ea[0] = big()
+    let we: [(i64, i64)] = ea
+    println("idx {ea[0].0} {we[0].0}")
+    let mut mp: map<str, (i32, i32)> = {}
+    mp["k"] = big()
+    let mv: (i64, i64) = mp["k"]
+    println("map {mp["k"].0} {mv.0}")
+    let s = S { t: big() }
+    let sw: (i64, i64) = s.t
+    println("field {s.t.0} {sw.0}")
+    let mut s2 = S { t: (1, 1) }
+    s2.t = big()
+    let sw2: (i64, i64) = s2.t
+    println("fieldset {s2.t.0} {sw2.0}")
+    let e = E.A(big())
+    match e {
+        E.A(t) => {
+            let ew: (i64, i64) = t
+            println("enum {t.0} {ew.0}")
+        }
+        E.B => println("b")
+    }
+    let o: Option<(i32, i32)> = Some(big())
+    match o {
+        Some(t) => {
+            let ow: (i64, i64) = t
+            println("opt {t.0} {ow.0}")
+        }
+        None => println("none")
+    }
+    let u: [(u8, u8)] = [big()]
+    let uw: [(i64, i64)] = u
+    println("u8arr {u[0].0} {uw[0].0}")
+    let nested: ((i32, i32), i64) = (big(), 9)
+    let nw: ((i64, i64), i64) = nested
+    println("nested {nested.0.0} {nw.0.0} {nw.1}")
+}

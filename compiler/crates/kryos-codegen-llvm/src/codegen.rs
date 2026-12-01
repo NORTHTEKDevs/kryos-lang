@@ -917,6 +917,7 @@ impl LlvmCodegen {
         self.emit_line("declare void @kryos_builtin_sort(i64)");
         self.emit_line("declare void @kryos_builtin_sort_str(i64)");
         self.emit_line("declare void @kryos_builtin_sort_f64(i64)");
+        self.emit_line("declare void @kryos_builtin_sort_u64(i64)");
         self.emit_line("declare void @kryos_builtin_reverse(i64)");
         self.emit_line("declare i64 @kryos_builtin_file_read(i64)");
         self.emit_line("declare void @kryos_builtin_file_write(i64, i64)");
@@ -7427,6 +7428,7 @@ impl LlvmCodegen {
                                         Some(MirType::F64) | Some(MirType::F32) => {
                                             "kryos_builtin_sort_f64"
                                         }
+                                        Some(MirType::U64) => "kryos_builtin_sort_u64",
                                         _ => "kryos_builtin_sort",
                                     }
                                 }
