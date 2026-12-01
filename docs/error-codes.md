@@ -956,6 +956,18 @@ wrapper instead of hand-declaring the raw symbol; see
 `compiler/stdlib/os.kry` for the correct raw-signature pattern if you're
 adding a new wrapper.
 
+### E0509 -- declaration uses a reserved compiler/runtime name
+
+The `kryos_` and `__` name prefixes belong to the compiler and runtime
+(runtime natives, MIR pseudo-calls matched by name such as
+`kryos_struct_share`, generated helpers such as `__kryos_drop_<Type>`). A
+user function, struct, enum, trait, actor, type alias or top-level `let`
+with such a name is rejected; before this check it crashed the JIT, returned
+a wrong value, or failed with a duplicate symbol at link time. Fix: rename
+it. `extern { ... }` blocks declaring real `kryos_*` runtime natives are
+unaffected (E0508 and the capability rules govern them); the compiler-only
+pseudo-call `kryos_struct_share` cannot be declared there either.
+
 ### W0400 -- tracked value discarded
 
 A `Tracked<T>` value (from `std::tracked`) carries provenance/lineage

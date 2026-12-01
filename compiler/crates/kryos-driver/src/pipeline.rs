@@ -50,6 +50,27 @@ fn raw_memory_diags(module: &kryos_ast::Module, path: &Path) -> Vec<Diagnostic> 
     diags
 }
 
+/// Gates on the USER's own source, run on the parsed root module and every
+/// non-stdlib module it imports before declarations are merged: direct raw
+/// memory use (`raw_memory_diags`) and declarations that take a reserved
+/// compiler/runtime name (`kryos_types::reserved_name_diagnostics`, E0509).
+fn user_module_diags(module: &kryos_ast::Module, path: &Path) -> Vec<Diagnostic> {
+    let mut diags = raw_memory_diags(module, path);
+    diags.extend(kryos_types::reserved_name_diagnostics(module));
+    for (module_path, imported) in resolve::user_modules_in_import_graph(module, path) {
+        for d in kryos_types::reserved_name_diagnostics(&imported) {
+            let mut moved = Diagnostic::error(format!(
+                "{} -- in imported module `{}`",
+                d.message,
+                module_path.display()
+            ));
+            moved.code = d.code;
+            diags.push(moved);
+        }
+    }
+    diags
+}
+
 // ---------------------------------------------------------------------------
 // Build-cache helpers (private)
 // ---------------------------------------------------------------------------
@@ -490,7 +511,7 @@ fn compile_file_impl(
     // are merged, so the stdlib stays the trusted computing base. See
     // raw_memory_diags and check_raw_memory_direct for why the requirement
     // must not propagate.
-    let raw_mem_diags = raw_memory_diags(&module, path);
+    let raw_mem_diags = user_module_diags(&module, path);
     let has_raw_mem_errors = !raw_mem_diags.is_empty();
     diagnostics.extend(raw_mem_diags);
     if has_raw_mem_errors {
@@ -1403,7 +1424,7 @@ pub fn check_file(path: &Path) -> (Vec<Diagnostic>, SourceMap) {
     // are merged, so the stdlib stays the trusted computing base. See
     // raw_memory_diags and check_raw_memory_direct for why the requirement
     // must not propagate.
-    let raw_mem_diags = raw_memory_diags(&module, path);
+    let raw_mem_diags = user_module_diags(&module, path);
     diagnostics.extend(raw_mem_diags);
 
     let mut imported_decls = Vec::new();
@@ -1506,7 +1527,7 @@ pub fn check_file_with_options_full(
     // are merged, so the stdlib stays the trusted computing base. See
     // raw_memory_diags and check_raw_memory_direct for why the requirement
     // must not propagate.
-    let raw_mem_diags = raw_memory_diags(&module, path);
+    let raw_mem_diags = user_module_diags(&module, path);
     diagnostics.extend(raw_mem_diags);
 
     let mut imported_decls = Vec::new();

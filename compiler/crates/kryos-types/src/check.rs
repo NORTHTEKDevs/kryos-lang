@@ -15,6 +15,73 @@ use crate::env::{EnumDef, FunctionSig, StructDef, TypeEnv};
 use crate::infer::InferenceEngine;
 use crate::ty::Type;
 
+/// Names of compiler-only pseudo-calls: MIR emits and the backends match them
+/// by name, but no runtime exports them, so no `extern` may declare them.
+/// Must contain `kryos_mir::ir::STRUCT_SHARE_FN` (asserted by a mir test).
+pub const COMPILER_ONLY_SYMBOLS: &[&str] = &["kryos_struct_share"];
+
+/// `kryos_*` and `__*` are the compiler's and runtime's namespace: runtime
+/// natives, MIR pseudo-calls the lowering and every backend match BY NAME
+/// (`kryos_struct_share`, `kryos_global_get`, ...), and generated helpers
+/// (`__kryos_drop_<T>`, `__kryos_clone_<T>`, state machines, the resolver's
+/// `__kry_pm_*` mangling). A user declaration that DEFINES such a name is
+/// resolved by those name matches instead of by the user's own symbol:
+/// `fn kryos_struct_share(..)` segfaulted the JIT and returned 0 on AOT;
+/// `fn kryos_array_get` made LLVM emit a duplicate definition. Every defining
+/// declaration (fn, struct, enum, trait, actor, alias, const/global) is
+/// rejected, E0509.
+///
+/// This runs on the PARSED user modules (the root and each non-stdlib import),
+/// before imports are merged and mangled: the stdlib is the trusted computing
+/// base and the resolver itself mints `__kry_pm_*` names into the merged
+/// module. `extern` natives stay legal (stdlib and tests declare them; E0508
+/// and the capability table govern them) except the compiler-only
+/// pseudo-symbols, which are not runtime symbols at all.
+pub fn reserved_name_diagnostics(module: &Module) -> Vec<Diagnostic> {
+    fn reserved(name: &str) -> bool {
+        name.starts_with("kryos_") || name.starts_with("__")
+    }
+    let mut diags = Vec::new();
+    for decl in &module.declarations {
+        let (name, span, what) = match decl {
+            Decl::Function { name, span, .. } => (name, *span, "function"),
+            Decl::Struct { name, span, .. } => (name, *span, "struct"),
+            Decl::Enum { name, span, .. } => (name, *span, "enum"),
+            Decl::Trait { name, span, .. } => (name, *span, "trait"),
+            Decl::Actor { name, span, .. } => (name, *span, "actor"),
+            Decl::TypeAlias { name, span, .. } => (name, *span, "type alias"),
+            Decl::Const { name, span, .. } => (name, *span, "global"),
+            Decl::Extern { items, .. } => {
+                for item in items {
+                    if let Decl::Function { name, span, .. } = item {
+                        if COMPILER_ONLY_SYMBOLS.contains(&name.as_str()) {
+                            diags.push(
+                                Diagnostic::error(format!(
+                                    "extern function `{name}` is a compiler-internal pseudo-call, not a runtime symbol -- it cannot be declared (see `kryos explain E0509`)"
+                                ))
+                                .with_label(*span, "here")
+                                .with_code(kryos_errors::codes::E0509),
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        if reserved(name) {
+            diags.push(
+                Diagnostic::error(format!(
+                    "{what} name `{name}` is reserved -- the `kryos_` and `__` prefixes belong to the compiler and runtime (rename it; see `kryos explain E0509`)"
+                ))
+                .with_label(span, "here")
+                .with_code(kryos_errors::codes::E0509),
+            );
+        }
+    }
+    diags
+}
+
 /// The main type checker.
 pub struct TypeChecker {
     pub env: TypeEnv,
