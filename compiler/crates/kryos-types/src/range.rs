@@ -27,11 +27,15 @@ pub struct Iv {
     pub direct: bool,
     /// The expression may ALSO produce an arbitrary value of its own type (`if c { 300 } else { x }`).
     pub any: bool,
+    /// The full range of that arbitrary part when its integer type is known (`x: u8` is 0..=255):
+    /// arithmetic on the expression includes it (the literal arm widens the value, D1), the slot
+    /// check never judges it (a variable cannot be range-checked).
+    pub urange: Option<(i128, i128)>,
 }
 
 impl Iv {
     pub fn lit(v: i128, sp: Span) -> Iv {
-        Iv { lo: v, hi: v, lo_sp: sp, hi_sp: sp, direct: true, any: false }
+        Iv { lo: v, hi: v, lo_sp: sp, hi_sp: sp, direct: true, any: false, urange: None }
     }
 }
 
@@ -39,6 +43,9 @@ impl Iv {
 pub enum RVal {
     /// No literal-derived information: any value of the expression's type.
     Unk,
+    /// No literal-derived information, but the expression is an integer of a known type: any
+    /// value of that range (a variable arm of an `if` / `match`, a call result).
+    UnkInt((i128, i128)),
     Int(Iv),
     /// An array / set literal, or a container built from one: the join of its elements.
     Arr(Box<RVal>),
@@ -59,18 +66,41 @@ pub fn join(a: RVal, b: RVal) -> RVal {
     join_d(a, b, 0)
 }
 
+fn hull_opt(a: Option<(i128, i128)>, b: Option<(i128, i128)>) -> Option<(i128, i128)> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+        (a, None) => a,
+        (None, b) => b,
+    }
+}
+
 fn join_d(a: RVal, b: RVal, d: u32) -> RVal {
     match (a, b) {
         (RVal::Unk, RVal::Unk) => RVal::Unk,
+        (RVal::UnkInt(a), RVal::UnkInt(b)) => RVal::UnkInt((a.0.min(b.0), a.1.max(b.1))),
+        (RVal::Unk, RVal::UnkInt(r)) | (RVal::UnkInt(r), RVal::Unk) => RVal::UnkInt(r),
         (RVal::Unk, RVal::Int(mut i)) | (RVal::Int(mut i), RVal::Unk) => {
             i.any = true;
             RVal::Int(i)
         }
-        (RVal::Unk, x) | (x, RVal::Unk) => x,
+        (RVal::UnkInt(r), RVal::Int(mut i)) | (RVal::Int(mut i), RVal::UnkInt(r)) => {
+            i.any = true;
+            i.urange = hull_opt(i.urange, Some(r));
+            RVal::Int(i)
+        }
+        (RVal::Unk | RVal::UnkInt(_), x) | (x, RVal::Unk | RVal::UnkInt(_)) => x,
         (RVal::Int(a), RVal::Int(b)) => {
             let (lo, lo_sp) = if b.lo < a.lo { (b.lo, b.lo_sp) } else { (a.lo, a.lo_sp) };
             let (hi, hi_sp) = if b.hi > a.hi { (b.hi, b.hi_sp) } else { (a.hi, a.hi_sp) };
-            RVal::Int(Iv { lo, hi, lo_sp, hi_sp, direct: a.direct && b.direct, any: a.any || b.any })
+            RVal::Int(Iv {
+                lo,
+                hi,
+                lo_sp,
+                hi_sp,
+                direct: a.direct && b.direct,
+                any: a.any || b.any,
+                urange: hull_opt(a.urange, b.urange),
+            })
         }
         (RVal::Alt(mut v), RVal::Alt(w)) => {
             v.extend(w);
@@ -193,7 +223,7 @@ mod tests {
     }
 
     fn iv(lo: i128, hi: i128) -> RVal {
-        RVal::Int(Iv { lo, hi, lo_sp: sp(), hi_sp: sp(), direct: true, any: false })
+        RVal::Int(Iv { lo, hi, lo_sp: sp(), hi_sp: sp(), direct: true, any: false, urange: None })
     }
 
     #[test]

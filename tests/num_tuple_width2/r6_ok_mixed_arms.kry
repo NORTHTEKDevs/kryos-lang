@@ -1,0 +1,33 @@
+fn pass<T>(v: T) -> T { return v }
+fn main() {
+ let a: u8 = 1
+ let x: u8 = 3
+ let c = a > 0
+ let y: u8 = (if c { 200 } else { x }) + 2
+ println("{y}")
+ let z: i64 = (if c { 300 } else { x }) + 2
+ println("{z}")
+ let w: u8 = (if !c { 200 } else { x }) + 2
+ println("{w}")
+ let m: u8 = (match a { 1 => 200, _ => x }) + 2
+ println("{m}")
+ let n: i64 = (match a { 1 => 300, _ => x }) + 2
+ println("{n}")
+ let mut y2: u8 = 5
+ y2 = y2 + (if c { 100 } else { 1 })
+ println("{y2}")
+ let p: i64 = pass(if c { 300 } else { x }) + 2
+ println("{p}")
+ let k: u8 = pass(if c { 200 } else { x }) + 2
+ println("{k}")
+ let b: i64 = ({ if c { 300 } else { x } }) + 2
+ println("{b}")
+ let d: i64 = 2 + (if c { 300 } else { x })
+ println("{d}")
+ let e: u8 = x + a + (if c { 100 } else { x }) + 1
+ println("{e}")
+ let g: i64 = (300).abs()
+ println("{g}")
+ let h: i64 = (-300).abs() + 1
+ println("{h}")
+}

@@ -178,6 +178,9 @@ pub struct TypeChecker {
     /// engine unifies the bare literal to `i64`): what the MIR types it as, so the range rule
     /// sees the same operand width the runtime computes at.
     d1_types: std::collections::HashMap<Span, Type>,
+    /// The `min..=max` of every integer-typed expression the checker typed (the type of the
+    /// "any value" part of a join with a literal arm).
+    int_tys: std::collections::HashMap<Span, (i128, i128)>,
     /// Spans an out-of-range literal was already reported at.
     lit_range_reported: std::collections::HashSet<Span>,
     /// Spans of expressions whose resolved type is exported to the MIR even when
@@ -997,6 +1000,7 @@ impl TypeChecker {
             exported_expr_types: Vec::new(),
             ranges: std::collections::HashMap::new(),
             d1_types: std::collections::HashMap::new(),
+            int_tys: std::collections::HashMap::new(),
             lit_range_reported: std::collections::HashSet::new(),
             forced_export_spans: std::collections::HashSet::new(),
             access_types: std::collections::HashMap::new(),
@@ -7103,7 +7107,19 @@ impl TypeChecker {
 
     /// The recorded range of the expression at `span` (`Unk` when there is none).
     fn rv_at(&self, span: Span) -> RVal {
-        self.ranges.get(&span).cloned().unwrap_or(RVal::Unk)
+        if let Some(rv) = self.ranges.get(&span) {
+            return rv.clone();
+        }
+        // No literal in it: any value of its integer type (the D1 type of a binary operation
+        // first: `u8 + 1` is a `u8` here although the type engine says `i64`).
+        let r = match self.d1_types.get(&span) {
+            Some(t) => range::int_range(t),
+            None => self.int_tys.get(&span).copied(),
+        };
+        match r {
+            Some(r) => RVal::UnkInt(r),
+            None => RVal::Unk,
+        }
     }
 
     fn int_val(&self, span: Span) -> Option<Iv> {
@@ -7167,6 +7183,7 @@ impl TypeChecker {
                     hi_sp: iv.lo_sp,
                     direct: iv.direct,
                     any: iv.any,
+                    urange: iv.urange.map(|(l, h)| (-h, -l)),
                 })),
                 _ => None,
             },
@@ -7223,6 +7240,26 @@ impl TypeChecker {
                 if matches!(object.as_ref(), Expr::Identifier { name, .. } if name.starts_with(|c: char| c.is_ascii_uppercase())) =>
             {
                 Some(RVal::Ctor(method.clone(), args.iter().map(|e| self.rv_at(e.span())).collect()))
+            }
+            // The builtin method spelling of a passthrough builtin (`x.abs()` is `abs(x)`,
+            // `x.min(y)` is `min(x, y)`): the receiver's range is the call's.
+            Expr::MethodCall { object, method, args, .. }
+                if matches!(self.ranges.get(&object.span()), Some(RVal::Int(_)))
+                    && ((method == "abs" && args.is_empty()) || (matches!(method.as_str(), "min" | "max") && args.len() == 1)) =>
+            {
+                let mut rv = self.rv_at(object.span());
+                if method == "abs" {
+                    if let RVal::Int(iv) = &mut rv {
+                        let (lo, hi) = (iv.lo, iv.hi);
+                        let (nlo, nhi) = if lo >= 0 { (lo, hi) } else if hi <= 0 { (-hi, -lo) } else { (0, hi.max(-lo)) };
+                        iv.lo = nlo;
+                        iv.hi = nhi;
+                        iv.urange = iv.urange.map(|(l, h)| (0, h.max(-l)));
+                    }
+                } else {
+                    rv = range::join(rv, self.rv_at(args[0].span()));
+                }
+                Some(rv)
             }
             Expr::Block { block, .. } | Expr::UnsafeBlock { body: block, .. } => self.block_rv(block),
             Expr::IfExpr { then_branch, else_branch: Some(else_blk), .. } => {
@@ -7286,7 +7323,7 @@ impl TypeChecker {
         while let Some((t, rv)) = work.pop() {
             let slot = self.engine.resolve(&t);
             match rv {
-                RVal::Unk => {}
+                RVal::Unk | RVal::UnkInt(_) => {}
                 RVal::Int(iv) => self.check_iv(&slot, iv),
                 RVal::Alt(alts) => {
                     for a in alts {
@@ -7445,44 +7482,66 @@ impl TypeChecker {
             return None;
         }
         let aop = aop?;
-        let unk_narrow = |iv: &Option<Iv>, t: &Type| range::is_narrow(t) && iv.as_ref().map_or(true, |i| i.any);
-        let (nl, nr) = (unk_narrow(&li, &lt), unk_narrow(&ri, &rt));
-        let eff = |iv: &Option<Iv>, t: &Type| -> Option<(i128, i128)> {
+        // The narrow range of an operand's "any value" part, when it has one: an operand with no
+        // literal in it is its type; one that joins a literal with other values is that other part.
+        let narrow_rng = |iv: &Option<Iv>, t: &Type| -> Option<(i128, i128)> {
+            let from_ty = || if range::is_narrow(t) { range::int_range(t) } else { None };
             match iv {
-                None => range::int_range(t),
+                None => from_ty(),
+                Some(i) if i.any => match i.urange {
+                    Some(u) if range::fits((i32::MIN as i128, u32::MAX as i128), u) => Some(u),
+                    Some(_) => None,
+                    None => from_ty(),
+                },
+                Some(_) => None,
+            }
+        };
+        let (nl_r, nr_r) = (narrow_rng(&li, &lt), narrow_rng(&ri, &rt));
+        let eff = |iv: &Option<Iv>, t: &Type, nar: Option<(i128, i128)>| -> Option<(i128, i128)> {
+            match iv {
+                None => nar.or_else(|| range::int_range(t)),
                 Some(i) => {
                     let h = (i.lo, i.hi);
-                    match (i.any, range::int_range(t)) {
-                        (true, Some(tr)) => Some((h.0.min(tr.0), h.1.max(tr.1))),
-                        _ => Some(h),
+                    if !i.any {
+                        return Some(h);
+                    }
+                    match i.urange.or(nar).or_else(|| range::int_range(t)) {
+                        Some(u) => Some((h.0.min(u.0), h.1.max(u.1))),
+                        None => Some(h),
                     }
                 }
             }
         };
-        let widened = |narrow_ty: &Type, lit: &Option<Iv>| -> bool {
-            let Some(v) = lit else { return false };
-            let (Some(t), h) = (range::int_range(narrow_ty), (v.lo, v.hi)) else { return false };
-            !range::fits(t, h) && range::fits(range::I64_RANGE, h)
+        // A hull that does not fit the narrow range it sits next to widens the operation (D1).
+        let out_of = |iv: &Option<Iv>, nar: Option<(i128, i128)>| -> bool {
+            match (iv, nar) {
+                (Some(v), Some(n)) => !range::fits(n, (v.lo, v.hi)) && range::fits(range::I64_RANGE, (v.lo, v.hi)),
+                _ => false,
+            }
         };
-        let src = if nl && !nr {
-            if !widened(&lt, &ri) {
+        let (own_l, own_r) = (out_of(&li, nl_r), out_of(&ri, nr_r));
+        let src = if nl_r.is_some() && nr_r.is_none() {
+            if !(out_of(&ri, nl_r) || own_l) {
                 return None;
             }
-            ri.as_ref()?
-        } else if nr && !nl {
-            if !widened(&rt, &li) {
+            if own_l && !out_of(&ri, nl_r) { li.as_ref()? } else { ri.as_ref()? }
+        } else if nr_r.is_some() && nl_r.is_none() {
+            if !(out_of(&li, nr_r) || own_r) {
                 return None;
             }
-            li.as_ref()?
-        } else if nl && nr {
-            return None;
+            if own_r && !out_of(&li, nr_r) { ri.as_ref()? } else { li.as_ref()? }
+        } else if nl_r.is_some() && nr_r.is_some() {
+            if !(own_l || own_r) {
+                return None;
+            }
+            if own_l { li.as_ref()? } else { ri.as_ref()? }
         } else if li.is_some() && ri.is_some() {
             li.as_ref()?
         } else {
             return None;
         };
-        let (lo, hi) = range::interval(aop, eff(&li, &lt)?, eff(&ri, &rt)?)?;
-        Some(RVal::Int(Iv { lo, hi, lo_sp: src.lo_sp, hi_sp: src.hi_sp, direct: false, any: false }))
+        let (lo, hi) = range::interval(aop, eff(&li, &lt, nl_r)?, eff(&ri, &rt, nr_r)?)?;
+        Some(RVal::Int(Iv { lo, hi, lo_sp: src.lo_sp, hi_sp: src.hi_sp, direct: false, any: false, urange: None }))
     }
 
     /// The builtin `min` / `max` (not a user function of the same name).
@@ -7507,6 +7566,14 @@ impl TypeChecker {
 
     pub fn infer_expr(&mut self, expr: &Expr) -> Type {
         let ty = self.infer_expr_inner(expr);
+        match range::int_range(&self.engine.resolve(&ty)) {
+            Some(r) => {
+                self.int_tys.insert(expr.span(), r);
+            }
+            None => {
+                self.int_tys.remove(&expr.span());
+            }
+        }
         self.record_range(expr);
         if matches!(expr, Expr::FieldAccess { .. } | Expr::IndexAccess { .. }) {
             self.access_types.insert(expr.span(), ty.clone());

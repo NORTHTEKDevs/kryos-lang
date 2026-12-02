@@ -1,0 +1,8 @@
+fn pass<T>(v: T) -> T { return v }
+fn main() {
+ let a: u8 = 1
+ let x: u8 = 3
+ let c = a > 0
+ let y: u8 = pass(if c { 300 } else { x }) + 2
+ println("{y}")
+}
