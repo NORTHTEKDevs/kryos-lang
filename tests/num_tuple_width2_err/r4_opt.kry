@@ -1,0 +1,6 @@
+use std::option::{Option, Some}
+fn wrap<T>(x: T) -> Option<T> { return Some(x) }
+fn main() {
+ let q: Option<u8> = wrap(300)
+ println("done")
+}

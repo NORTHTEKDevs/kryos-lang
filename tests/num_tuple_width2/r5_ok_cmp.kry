@@ -1,0 +1,13 @@
+fn main() {
+ let a: i64 = 5
+ let u: u64 = 5
+ let b: u8 = 7
+ if a < 9223372036854775807 { println("a lt max") }
+ if a > -9223372036854775808 { println("a gt min") }
+ if u < 18446744073709551615 { println("u lt max") }
+ if u > 0 { println("u gt 0") }
+ if b > -1 { println("b gt -1") }
+ if b < 300 { println("b lt 300") }
+ if b == 300 { println("b eq 300") } else { println("b ne 300") }
+ if b != 300 { println("b ne2 300") }
+}

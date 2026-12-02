@@ -218,9 +218,9 @@ here:
   enum payload, a block / `if` / `match` result and a generic-call result that lands in such a
   slot, and a negative literal into an unsigned type is rejected too. Write `300 as u8` when
   truncation is what you mean. A literal in arithmetic or a comparison that does not fit its
-  narrow operand WIDENS the operation instead (`a == 300` is a 64-bit compare,
+  narrow operand WIDENS the operation instead (`a == 300` is a 64-bit compare, except that a `u64`/`i64` operand compared with a literal no value of its type can equal (`u == -1`, `i == 9223372036854775808`) is `E0111`;
   `let c: i64 = a + 300` is `301`; the same arithmetic into a `u8` slot is `E0111`;
-  `a & 300` and `a += 300` stay `E0111`). A non-literal (a variable, a call result) of a
+  `a & 300` and `a += 300` stay `E0111`; the range follows the whole expression, so `a + 1 + 300`, nested `if`s and `lst([300, 1])` are checked the same way). A non-literal (a variable, a call result) of a
   wider integer type flows into a narrower slot silently and is truncated
   to that width, in a tuple as everywhere else.
 - **Shift amount `>=` the operand's bit width is hardware-dependent** (masks

@@ -1,0 +1,15 @@
+fn lst<T>(xs: [T]) -> T { return xs[0] }
+fn pass<T>(x: T) -> T { return x }
+fn first<A, B>(p: (A, B)) -> A { return p.0 }
+fn main() {
+ let r: u8 = lst([200, 1])
+ println("{r}")
+ let q: u8 = pass([200])[0]
+ println("{q}")
+ let p: u8 = first((201, 1))
+ println("{p}")
+ let w: i64 = lst([300, 1])
+ println("{w}")
+ let x: u16 = pass([300, 400])[1]
+ println("{x}")
+}

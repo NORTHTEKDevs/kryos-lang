@@ -20,4 +20,13 @@ grep -q 'WIDENS the operation instead of truncating (decision D1)' "$ref" || { e
 if grep -qF 'a binop operand (`a + 300` with `a: u8`' "$root/CLAUDE.md" "$book"; then
   echo "FAIL docs_claude_narrow_int_gate: stale claim that a + 300 (a: u8) is an E0111 binop operand"; exit 1
 fi
+# R5 (follow-up 5): the one comparison error, and the one range rule, are documented in all four places.
+grep -q 'the one exception: a 64-bit operand against a literal no value of its type can equal' "$root/CLAUDE.md" || { echo "FAIL docs_claude_narrow_int_gate: R5 comparison exception missing from CLAUDE.md"; exit 1; }
+grep -q 'The one exception to "a comparison never errors"' "$ref" || { echo "FAIL docs_claude_narrow_int_gate: R5 comparison exception missing from language reference (3.1)"; exit 1; }
+grep -q 'can equal (`u == -1`' "$book" || { echo "FAIL docs_claude_narrow_int_gate: R5 comparison exception missing from the book pitfall"; exit 1; }
+grep -q 'The one exception to "a comparison never errors" (R5)' "$root/docs/claude/FULL-REFERENCE.md" || { echo "FAIL docs_claude_narrow_int_gate: R5 comparison exception missing from FULL-REFERENCE.md"; exit 1; }
+grep -q 'One range rule decides all of this' "$ref" || { echo "FAIL docs_claude_narrow_int_gate: range rule missing from language reference (3.1)"; exit 1; }
+if grep -qF 'and never errors (`a == 300` is `false` for any `u8` `a`).' "$ref" && ! grep -q 'The one exception to "a comparison never errors"' "$ref"; then
+  echo "FAIL docs_claude_narrow_int_gate: stale 'comparisons never error' claim in language reference"; exit 1
+fi
 echo "PASS docs_claude_narrow_int_gate"

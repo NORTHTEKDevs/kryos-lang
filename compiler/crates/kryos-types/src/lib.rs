@@ -11,6 +11,7 @@ pub mod check;
 pub mod env;
 pub mod exhaustive;
 pub mod infer;
+pub mod range;
 pub mod suggest;
 pub mod ty;
 

@@ -1,0 +1,5 @@
+fn main() {
+ let a: u8 = 1
+ let x: u8 = match a { 1 => match a { 1 => 300, _ => 2 }, _ => 1 }
+ println("{x}")
+}

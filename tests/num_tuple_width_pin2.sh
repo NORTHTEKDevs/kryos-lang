@@ -19,7 +19,8 @@ K="${KRYOS_BIN:-compiler/target/release/kryos.exe}"; [ -x "$K" ] || K="compiler/
 export KRYOS_STDLIB_DIR="${KRYOS_STDLIB_DIR:-$ROOT/compiler/stdlib}"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 fail=0
-for f in tests/num_tuple_width2/*.kry; do
+for f in tests/num_tuple_width2/${ONLY:-}*.kry; do
+    [ -f "$f" ] || continue
     name="$(basename "$f" .kry)"
     want="$(tr -d '\r' < "tests/num_tuple_width2/$name.out")"
     jit="$(timeout 120 "$K" run "$f" 2>&1 | tr -d '\r')"
@@ -37,7 +38,8 @@ done
 # An out-of-range integer literal in a narrower typed slot is a compile error (E0111) in every
 # position (tuple element, struct field, return, array / map element, argument, payload, binop
 # operand, negative into unsigned); `as` is the explicit truncation route.
-for f in tests/num_tuple_width2_err/*.kry; do
+for f in tests/num_tuple_width2_err/${ONLY:-}*.kry; do
+    [ -f "$f" ] || continue
     name="$(basename "$f" .kry)"
     out="$(timeout 120 "$K" check "$f" 2>&1 | tr -d '')"; rc=$?
     if printf '%s' "$out" | grep -q 'E0111' && printf '%s' "$out" | grep -q 'out of range'; then echo "  ok   $name E0111 check"; else
@@ -46,6 +48,34 @@ for f in tests/num_tuple_width2_err/*.kry; do
     if timeout 120 "$K" build "$f" -o "$TMP/$name.err.exe" >"$TMP/$name.err.log" 2>&1; then
         echo "  FAIL: $name build succeeded, expected E0111"; fail=1
     else echo "  ok   $name E0111 build"; fi
+done
+# Follow-up 5 (range rule): ONE recursive range rule judges every integer-typed expression against its
+# slot (nested if / block / match, long else-if chains, chained arithmetic, generic passthrough through
+# containers). num_tuple_width2_err/r1_* .. r5_* are E0111; r5_* is the one comparison error (a literal no
+# 64-bit type can hold). Too-deep or very long forms are never skipped. The *_check fixtures are in-range
+# shapes that are too long for the JIT / AOT to run in reasonable time (the else-if lowering is exponential
+# in a later phase): they must pass `kryos check`.
+for f in tests/num_tuple_width2_check/${ONLY:-}*.kry; do
+    [ -f "$f" ] || continue
+    name="$(basename "$f" .kry)"
+    out="$(timeout 120 "$K" check "$f" 2>&1)"; rc=$?
+    if [ "$rc" -eq 0 ] && ! printf '%s' "$out" | grep -q 'error'; then echo "  ok   $name check"; else
+        echo "  FAIL: $name expected a clean check"; printf '%s
+' "$out" | sed 's/^/    got: /' | head -6; fail=1; fi
+done
+# Past the parser's nesting caps (E0010) or the checker's: a literal range is NEVER skipped (no fail-open cutoff):
+# every deep fixture must be a compile error (E0111 from the range rule, or E0010 from the parser), no panic,
+# no stack overflow, and `kryos build` must fail too.
+for f in tests/num_tuple_width2_deep/${ONLY:-}*.kry; do
+    [ -f "$f" ] || continue
+    name="$(basename "$f" .kry)"
+    out="$(timeout 120 "$K" check "$f" 2>&1)"; rc=$?
+    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -qE 'E0111|E0010' && ! printf '%s' "$out" | grep -qiE 'panicked|overflowed its stack'; then echo "  ok   $name rejected"; else
+        echo "  FAIL: $name expected E0111 or E0010 (rc=$rc)"; printf '%s
+' "$out" | sed 's/^/    got: /' | head -6; fail=1; fi
+    if timeout 120 "$K" build "$f" -o "$TMP/$name.deep.exe" >"$TMP/$name.deep.log" 2>&1; then
+        echo "  FAIL: $name build succeeded, expected an error"; fail=1
+    else echo "  ok   $name build rejected"; fi
 done
 [ "$fail" -eq 0 ] && echo "num-tuple-width pin2: ok" || echo "num-tuple-width pin2: FAIL"
 exit "$fail"

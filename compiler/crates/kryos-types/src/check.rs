@@ -13,6 +13,7 @@ use crate::builtin_methods::{
 };
 use crate::env::{EnumDef, FunctionSig, StructDef, TypeEnv};
 use crate::infer::InferenceEngine;
+use crate::range::{self, Arith, Iv, RVal};
 use crate::ty::Type;
 
 /// Names of compiler-only pseudo-calls: MIR emits and the backends match them
@@ -172,11 +173,11 @@ pub struct TypeChecker {
     /// width rule is applied at the one place a value meets its declared slot
     /// (`flow_lit`, called from every store hook), which needs the literal VALUES
     /// that the type alone (`i64`) has lost.
-    lit_shapes: std::collections::HashMap<Span, LitShape>,
-    /// Binops whose integer literal did not fit the other operand's narrow type and was widened
-    /// (D1): the spans whose own shapes carry the literal. Read by `record_lit_shape`.
-    widened_ops: std::collections::HashMap<Span, Vec<Span>>,
-    flow_depth: u32,
+    ranges: std::collections::HashMap<Span, RVal>,
+    /// The D1 type of an integer binary operation (`u8 + 1` is a `u8` here although the type
+    /// engine unifies the bare literal to `i64`): what the MIR types it as, so the range rule
+    /// sees the same operand width the runtime computes at.
+    d1_types: std::collections::HashMap<Span, Type>,
     /// Spans an out-of-range literal was already reported at.
     lit_range_reported: std::collections::HashSet<Span>,
     /// Spans of expressions whose resolved type is exported to the MIR even when
@@ -426,27 +427,6 @@ struct PassMarks {
 // post-monomorphization check, at the instantiating call site, with the store's
 // own span attached. A chain of generic callers hands the pending event up until
 // a concrete caller closes it.
-
-/// What `flow_lit` needs to know about a literal-shaped expression.
-#[derive(Clone, Debug)]
-enum LitShape {
-    /// A bare integer literal (the parser bit-casts a `u64` above `i64::MAX` to a negative `i64`).
-    Int(i64),
-    /// A negated integer literal (`-5`).
-    NegInt(i64),
-    /// A tuple or array literal: the spans of its elements.
-    Seq(Vec<Span>),
-    /// A map literal: the spans of its keys and of its values.
-    Map(Vec<Span>, Vec<Span>),
-    /// `S { f: .. }`.
-    Struct(String, Vec<(String, Span)>),
-    /// `Some(x)` / `Ok(x)` / `Err(x)` (also `Option.Some(x)`): the variant name and the argument spans.
-    Ctor(String, Vec<Span>),
-    /// The value is one of (or computed from) these sub-expressions: a block / `if` / `match`
-    /// result, a widened binop (`u8 + 300`), a generic call returning its argument's type.
-    /// Flowing into a slot is flowing every one of them.
-    Join(Vec<Span>),
-}
 
 /// How a value reaches a slot whose declared type is, or contains, `any`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1015,9 +995,8 @@ impl TypeChecker {
             resolved_lambda_params: std::collections::HashMap::new(),
             resolved_let_types: std::collections::HashMap::new(),
             exported_expr_types: Vec::new(),
-            lit_shapes: std::collections::HashMap::new(),
-            widened_ops: std::collections::HashMap::new(),
-            flow_depth: 0,
+            ranges: std::collections::HashMap::new(),
+            d1_types: std::collections::HashMap::new(),
             lit_range_reported: std::collections::HashSet::new(),
             forced_export_spans: std::collections::HashSet::new(),
             access_types: std::collections::HashMap::new(),
@@ -6498,72 +6477,102 @@ impl TypeChecker {
     /// silent data corruption at the source level. Explicit casts
     /// (`999 as u8`) keep their documented truncation semantics.
     fn check_int_literal_range(&mut self, declared: &Type, expr: &Expr, span: Span) {
-        // The literal shapes `infer_expr` recorded cover every expression that was
-        // typed (tuples, arrays, maps, payloads included). A pattern literal is
-        // never typed as an expression, so it is read directly.
-        if self.lit_shapes.contains_key(&expr.span()) {
+        // The ranges `infer_expr` recorded cover every expression that was typed (tuples,
+        // arrays, maps, payloads, `if` / `match` / block / arithmetic results included). A
+        // pattern literal is never typed as an expression, so it is read directly.
+        if self.ranges.contains_key(&expr.span()) {
             self.flow_lit(declared, expr.span());
             return;
         }
         let slot = self.engine.resolve(declared);
         match expr {
             Expr::IntLiteral { value, .. } => {
-                self.range_check_value(&slot, *value as i128, Some(*value), span)
+                self.range_check_value_ex(&slot, *value as i128, Some(*value), span, false)
             }
             Expr::UnaryOp { op: UnOp::Neg, operand, .. } => {
                 if let Expr::IntLiteral { value, .. } = operand.as_ref() {
-                    self.range_check_value(&slot, -((*value as u64) as i128), None, span)
+                    self.range_check_value_ex(&slot, -((*value as u64) as i128), None, span, false)
                 }
             }
             _ => {}
         }
     }
 
-    /// E0111 when the integer literal value `v` does not fit the narrow integer
-    /// type `slot`. `raw` is the parsed `i64` of a non-negated literal: the parser
-    /// bit-casts a `u64` above `i64::MAX` to a negative `i64`, which an unsigned
-    /// slot reads back as unsigned. A NEGATED literal stays negative and is
-    /// rejected for an unsigned slot. Reported once per span.
-    fn range_check_value(&mut self, slot: &Type, v: i128, raw: Option<i64>, span: Span) {
-        self.range_check_value_ex(slot, v, raw, span, false)
-    }
-
-    /// `strict_i64`: the literal is a source EXPRESSION (not a pattern, where `-1` arrives as a
-    /// negative `IntLiteral` and cannot be told from a bit-cast `u64`), so an `i64` slot is
-    /// range-checked too.
+    /// E0111 when the pattern literal value `v` does not fit the narrow integer type `slot`.
+    /// `raw` is the parsed `i64` of a non-negated literal: the parser bit-casts a `u64` above
+    /// `i64::MAX` to a negative `i64`, which an unsigned slot reads back as unsigned. A NEGATED
+    /// literal stays negative and is rejected for an unsigned slot. Reported once per span.
+    /// (Source expressions go through `flow_lit` / `check_iv`, which also judge an `i64` slot.)
     fn range_check_value_ex(&mut self, slot: &Type, v: i128, raw: Option<i64>, span: Span, strict_i64: bool) {
-        let (min, max): (i128, i128) = match slot {
-            Type::I8 => (i8::MIN as i128, i8::MAX as i128),
-            Type::I16 => (i16::MIN as i128, i16::MAX as i128),
-            Type::I32 => (i32::MIN as i128, i32::MAX as i128),
-            Type::U8 => (0, u8::MAX as i128),
-            Type::U16 => (0, u16::MAX as i128),
-            Type::U32 => (0, u32::MAX as i128),
-            Type::U64 => (0, u64::MAX as i128),
-            Type::I64 if strict_i64 => (i64::MIN as i128, i64::MAX as i128),
-            _ => return,
-        };
-        // A bare literal above `i64::MAX` was bit-cast negative by the parser: its value is the
-        // unsigned reading, which no signed slot holds (never silently wrap).
+        let Some((min, max)) = range::int_range(slot) else { return };
+        if matches!(slot, Type::I64) && !strict_i64 {
+            return;
+        }
         let v = match raw {
             Some(r) if r < 0 && (min == 0 || strict_i64) => r as u64 as i128,
             _ => v,
         };
         if v < min || v > max {
-            if !self.lit_range_reported.insert(span) {
+            self.report_range(slot, v, span, true);
+        }
+    }
+
+    /// The one E0111 report of the range rule. `direct`: the value is a literal token.
+    fn report_range(&mut self, slot: &Type, v: i128, span: Span, direct: bool) {
+        let Some((min, max)) = range::int_range(slot) else { return };
+        if !self.lit_range_reported.insert(span) {
+            return;
+        }
+        let ty_name = format!("{slot:?}").to_lowercase();
+        let what = if direct {
+            format!("integer literal `{v}`")
+        } else {
+            format!("integer value `{v}` (computed from an out-of-range integer literal)")
+        };
+        self.diagnostics.push(
+            Diagnostic::error(format!("{what} is out of range for `{ty_name}` (valid range: {min}..={max})"))
+                .with_label(span, "out-of-range literal")
+                .with_note(format!("use a wider type, or `as {ty_name}` if truncation is intended"))
+                .with_code(kryos_errors::codes::E0111),
+        );
+    }
+
+    /// An integer value range flowing into the slot type `slot`: E0111 when an extreme does not fit.
+    fn check_iv(&mut self, slot: &Type, iv: &Iv) {
+        let Some((min, max)) = range::int_range(slot) else { return };
+        for (v, sp) in [(iv.lo, iv.lo_sp), (iv.hi, iv.hi_sp)] {
+            if v < min || v > max {
+                self.report_range(slot, v, sp, iv.direct);
                 return;
             }
-            let ty_name = format!("{slot:?}").to_lowercase();
-            self.diagnostics.push(
-                Diagnostic::error(format!(
-                    "integer literal `{v}` is out of range for `{ty_name}` (valid range: {min}..={max})"
-                ))
-                .with_label(span, "out-of-range literal")
-                .with_note(format!(
-                    "use a wider type, or `as {ty_name}` if truncation is intended"
-                ))
-                .with_code(kryos_errors::codes::E0111),
-            );
+        }
+    }
+
+    /// R5: a comparison of a 64-bit operand against a literal no value of that type can equal.
+    /// The one exception to "comparisons never error" (a 64-bit compare converts nothing).
+    fn check_cmp_iv(&mut self, other_ty: &Type, iv: &Iv) {
+        let Some((min, max)) = range::int_range(other_ty) else { return };
+        for (v, sp) in [(iv.lo, iv.lo_sp), (iv.hi, iv.hi_sp)] {
+            if v < min || v > max {
+                if !self.lit_range_reported.insert(sp) {
+                    return;
+                }
+                let ty_name = format!("{other_ty:?}").to_lowercase();
+                let hint = if matches!(other_ty, Type::U64) {
+                    "compare as `i64` (`x as i64`) or drop the comparison"
+                } else {
+                    "compare as `u64` (`x as u64`) or drop the comparison"
+                };
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "integer literal `{v}` is out of range for `{ty_name}` (valid range: {min}..={max}) and for every other 64-bit integer type that could hold it next to a `{ty_name}`: a comparison with a `{ty_name}` value can never be equal to or ordered against it by value"
+                    ))
+                    .with_label(sp, "comparison literal outside the operand's range")
+                    .with_note(hint.to_string())
+                    .with_code(kryos_errors::codes::E0111),
+                );
+                return;
+            }
         }
     }
 
@@ -7092,195 +7101,388 @@ impl TypeChecker {
             .map(|def| NameShadow::Variant(def.name.clone()))
     }
 
-    /// Type one argument of a call. The first argument of a sugared builtin
-    /// method call (`xs.len()` checked as `len(xs)`) was typed already, as the
-    /// receiver; take that type instead of typing the same expression again.
-    /// Anything else is typed as usual.
-    fn record_lit_shape(&mut self, expr: &Expr) {
-        let shape = match expr {
-            Expr::IntLiteral { value, .. } => Some(LitShape::Int(*value)),
-            Expr::UnaryOp { op: UnOp::Neg, operand, .. } => match operand.as_ref() {
-                Expr::IntLiteral { value, .. } => Some(LitShape::NegInt(*value)),
+    /// The recorded range of the expression at `span` (`Unk` when there is none).
+    fn rv_at(&self, span: Span) -> RVal {
+        self.ranges.get(&span).cloned().unwrap_or(RVal::Unk)
+    }
+
+    fn int_val(&self, span: Span) -> Option<Iv> {
+        match self.ranges.get(&span) {
+            Some(RVal::Int(iv)) => Some(iv.clone()),
+            _ => None,
+        }
+    }
+
+    /// The value of a block: its last statement when that is an expression (`Unk` when the
+    /// expression has no recorded range), a trailing `if` / `else` or `try` / `catch` statement
+    /// (the join of its branches: such a tail is a statement node, never typed as an expression),
+    /// `None` for a block that ends in another statement or diverges.
+    fn block_rv(&mut self, block: &Block) -> Option<RVal> {
+        if block_diverges(block) {
+            return None;
+        }
+        match block.stmts.last()? {
+            Stmt::Expr { expr, .. } => Some(self.rv_at(expr.span())),
+            Stmt::If { then_block, elif_clauses, else_block: Some(else_blk), .. } => {
+                let mut acc = self.block_rv(then_block);
+                for (_, b) in elif_clauses {
+                    let v = self.block_rv(b);
+                    acc = Self::join_opt(acc, v);
+                }
+                let v = self.block_rv(else_blk);
+                Self::join_opt(acc, v)
+            }
+            Stmt::TryCatch { try_block, catch_block, .. } => {
+                let a = self.block_rv(try_block);
+                let b = self.block_rv(catch_block);
+                Self::join_opt(a, b)
+            }
+            _ => None,
+        }
+    }
+
+    fn join_opt(acc: Option<RVal>, next: Option<RVal>) -> Option<RVal> {
+        match (acc, next) {
+            (Some(a), Some(b)) => Some(range::join(a, b)),
+            (a, None) => a,
+            (None, b) => b,
+        }
+    }
+
+    /// THE range rule (see `range.rs`): record, bottom-up, the literal-derived values the freshly
+    /// typed expression can produce. The kinds that carry a value: literals, `-`, containers, struct
+    /// literals, constructors, blocks, `if` / `match` (the join of their arms), a call of a generic
+    /// function (its arguments pass through), an index / field read of such a value. Binary
+    /// operators record theirs in `check_binary_op`, which knows the operand types. Everything else
+    /// (variables, other calls, an `as` cast: explicit truncation) has no range: any value of its
+    /// type.
+    fn record_range(&mut self, expr: &Expr) {
+        let rv: Option<RVal> = match expr {
+            Expr::IntLiteral { value, span } => Some(RVal::Int(Iv::lit((*value as u64) as i128, *span))),
+            Expr::UnaryOp { op: UnOp::Neg, operand, .. } => match self.ranges.get(&operand.span()) {
+                Some(RVal::Int(iv)) => Some(RVal::Int(Iv {
+                    lo: -iv.hi,
+                    hi: -iv.lo,
+                    lo_sp: iv.hi_sp,
+                    hi_sp: iv.lo_sp,
+                    direct: iv.direct,
+                    any: iv.any,
+                })),
                 _ => None,
             },
-            Expr::TupleLiteral { elements, .. } | Expr::ArrayLiteral { elements, .. } => {
-                Some(LitShape::Seq(elements.iter().map(|e| e.span()).collect()))
+            // A binary operator's range is computed where its operand types are known.
+            Expr::BinaryOp { .. } => return,
+            Expr::TupleLiteral { elements, .. } => {
+                Some(RVal::Tup(elements.iter().map(|e| self.rv_at(e.span())).collect()))
             }
-            Expr::MapLiteral { entries, .. } => Some(LitShape::Map(
-                entries.iter().map(|(k, _)| k.span()).collect(),
-                entries.iter().map(|(_, v)| v.span()).collect(),
-            )),
-            Expr::StructLiteral { name, fields, .. } => Some(LitShape::Struct(
+            Expr::ArrayLiteral { elements, .. } => {
+                let mut acc: Option<RVal> = None;
+                for e in elements {
+                    acc = Self::join_opt(acc, Some(self.rv_at(e.span())));
+                }
+                Some(RVal::Arr(Box::new(acc.unwrap_or(RVal::Unk))))
+            }
+            Expr::MapLiteral { entries, .. } => {
+                let (mut k, mut v): (Option<RVal>, Option<RVal>) = (None, None);
+                for (ke, ve) in entries {
+                    k = Self::join_opt(k, Some(self.rv_at(ke.span())));
+                    v = Self::join_opt(v, Some(self.rv_at(ve.span())));
+                }
+                Some(RVal::Map(Box::new(k.unwrap_or(RVal::Unk)), Box::new(v.unwrap_or(RVal::Unk))))
+            }
+            Expr::StructLiteral { name, fields, .. } => Some(RVal::Struct(
                 name.clone(),
-                fields.iter().map(|(n, e)| (n.clone(), e.span())).collect(),
+                fields.iter().map(|(n, e)| (n.clone(), self.rv_at(e.span()))).collect(),
             )),
-            Expr::FnCall { callee, args, .. } => match callee.as_ref() {
-                Expr::Identifier { name, .. } => {
-                    Some(LitShape::Ctor(name.clone(), args.iter().map(|e| e.span()).collect()))
-                }
-                Expr::FieldAccess { object, field, .. }
-                    if matches!(field.as_str(), "Some" | "Ok" | "Err")
-                        && matches!(object.as_ref(), Expr::Identifier { name, .. } if name == "Option" || name == "Result") =>
-                {
-                    Some(LitShape::Ctor(field.clone(), args.iter().map(|e| e.span()).collect()))
-                }
-                _ => None,
-            },
-            Expr::StaticMethodCall { method, args, .. } => {
-                Some(LitShape::Ctor(method.clone(), args.iter().map(|e| e.span()).collect()))
-            }
-            Expr::Block { block, .. } | Expr::UnsafeBlock { body: block, .. } => {
-                block_tail_span(block).map(|sp| LitShape::Join(vec![sp]))
-            }
-            Expr::IfExpr { then_branch, else_branch: Some(else_blk), .. } => {
-                match (block_tail_span(then_branch), block_tail_span(else_blk)) {
-                    (Some(a), Some(b)) => Some(LitShape::Join(vec![a, b])),
-                    (Some(a), None) | (None, Some(a)) => Some(LitShape::Join(vec![a])),
+            Expr::FnCall { callee, args, .. } => {
+                let argv: Vec<RVal> = args.iter().map(|e| self.rv_at(e.span())).collect();
+                match callee.as_ref() {
+                    Expr::Identifier { name, .. } => {
+                        if matches!(name.as_str(), "Some" | "some" | "Ok" | "Err")
+                            || self.env.lookup_function(name).is_none()
+                        {
+                            Some(RVal::Ctor(name.clone(), argv))
+                        } else {
+                            self.passthrough(name, &argv)
+                        }
+                    }
+                    Expr::FieldAccess { object, field, .. }
+                        if matches!(field.as_str(), "Some" | "Ok" | "Err")
+                            && matches!(object.as_ref(), Expr::Identifier { name, .. } if name == "Option" || name == "Result") =>
+                    {
+                        Some(RVal::Ctor(field.clone(), argv))
+                    }
                     _ => None,
                 }
             }
-            Expr::MatchExpr { arms, .. } => Some(LitShape::Join(arms.iter().map(|a| a.body.span()).collect())),
-            Expr::BinaryOp { span, .. } => self.widened_ops.get(span).cloned().map(LitShape::Join),
+            Expr::StaticMethodCall { method, args, .. } => {
+                Some(RVal::Ctor(method.clone(), args.iter().map(|e| self.rv_at(e.span())).collect()))
+            }
             // `Enum.Variant(x)` parses as a method call on the capitalized enum name.
             Expr::MethodCall { object, method, args, .. }
                 if matches!(object.as_ref(), Expr::Identifier { name, .. } if name.starts_with(|c: char| c.is_ascii_uppercase())) =>
             {
-                Some(LitShape::Ctor(method.clone(), args.iter().map(|e| e.span()).collect()))
+                Some(RVal::Ctor(method.clone(), args.iter().map(|e| self.rv_at(e.span())).collect()))
+            }
+            Expr::Block { block, .. } | Expr::UnsafeBlock { body: block, .. } => self.block_rv(block),
+            Expr::IfExpr { then_branch, else_branch: Some(else_blk), .. } => {
+                Self::join_opt(self.block_rv(then_branch), self.block_rv(else_blk))
+            }
+            Expr::MatchExpr { arms, .. } => {
+                let mut acc: Option<RVal> = None;
+                for a in arms {
+                    if arm_body_diverges(&a.body) {
+                        continue;
+                    }
+                    acc = Self::join_opt(acc, Some(self.rv_at(a.body.span())));
+                }
+                acc
+            }
+            Expr::IndexAccess { object, .. } => self.ranges.get(&object.span()).and_then(proj_elem),
+            Expr::FieldAccess { object, field, .. } => {
+                self.ranges.get(&object.span()).and_then(|rv| proj_field(rv, field))
             }
             _ => None,
         };
-        // A node synthesized for an `else if` shares its parent's span: keep the shapes of both
-        // (union) and never point a `Join` at its own span.
-        let shape = match shape {
-            Some(LitShape::Join(mut spans)) => {
-                let own = expr.span();
-                spans.retain(|s| *s != own);
-                if let Some(LitShape::Join(old)) = self.lit_shapes.get(&own) {
-                    for o in old {
-                        if !spans.contains(o) {
-                            spans.push(*o);
-                        }
-                    }
-                }
-                if spans.is_empty() { None } else { Some(LitShape::Join(spans)) }
+        match rv {
+            Some(RVal::Unk) | None => {
+                self.ranges.remove(&expr.span());
             }
-            other => other,
-        };
-        match shape {
-            Some(sh) => {
-                self.lit_shapes.insert(expr.span(), sh);
-            }
-            None => {
-                self.lit_shapes.remove(&expr.span());
+            Some(rv) => {
+                self.ranges.insert(expr.span(), rv);
             }
         }
     }
 
-    /// The integer width rule at its one place: the expression at `span` flows into
-    /// a slot of type `slot`. An integer literal that does not fit a narrower slot
-    /// is E0111, wherever the slot is (tuple element, array / map element, struct
-    /// field, payload, argument, return, operand). Recurses through the literal
-    /// shape against the slot's shape.
+    /// The value of a call of the generic function `name`: each generic parameter `T` of the
+    /// declaration is bound to the join of what the arguments pass for it (directly, or through
+    /// array / tuple / map / `Option` / `Result` elements), and the return type is rebuilt from
+    /// those bindings (`fn pass<T>(x: T) -> T`, `fn lst<T>(xs: [T]) -> T`, `min` / `max`).
+    fn passthrough(&self, name: &str, argv: &[RVal]) -> Option<RVal> {
+        let sig = self.env.lookup_function(name)?;
+        if sig.generic_var_ids.is_empty() {
+            return None;
+        }
+        let gen = sig.generic_var_ids.clone();
+        let ret = sig.ret.clone();
+        let mut binds: std::collections::HashMap<u32, RVal> = std::collections::HashMap::new();
+        for (i, (_, pt)) in sig.params.iter().enumerate() {
+            if let Some(rv) = argv.get(i) {
+                extract_binds(pt, rv, &gen, &mut binds);
+            }
+        }
+        build_ret(&ret, &binds)
+    }
+
+    /// The integer width rule at its one place: the expression at `span` flows into a slot of
+    /// type `slot`. Its recorded range is compared to the slot type; an integer value that does not
+    /// fit a narrower slot is E0111, wherever the slot is (tuple element, array / map element,
+    /// struct field, payload, argument, return, operand). Walks the recorded shape against the
+    /// slot's shape with an explicit worklist, so no nesting depth can overflow the native stack
+    /// or be skipped.
     fn flow_lit(&mut self, slot: &Type, span: Span) {
-        // Shapes are keyed by span and a synthesized node can share its parent's span: a hard
-        // bound keeps a self-referential `Join` from recursing.
-        if self.flow_depth > 48 {
-            return;
+        let Some(root) = self.ranges.get(&span).cloned() else { return };
+        let mut work: Vec<(Type, &RVal)> = vec![(slot.clone(), &root)];
+        while let Some((t, rv)) = work.pop() {
+            let slot = self.engine.resolve(&t);
+            match rv {
+                RVal::Unk => {}
+                RVal::Int(iv) => self.check_iv(&slot, iv),
+                RVal::Alt(alts) => {
+                    for a in alts {
+                        work.push((slot.clone(), a));
+                    }
+                }
+                RVal::Arr(e) => {
+                    if let Type::Array { element, .. } = &slot {
+                        work.push(((**element).clone(), e));
+                    }
+                }
+                RVal::Tup(elems) => match &slot {
+                    Type::Tuple { elements } if elements.len() == elems.len() => {
+                        for (t, e) in elements.iter().zip(elems.iter()) {
+                            work.push((t.clone(), e));
+                        }
+                    }
+                    Type::Array { element, .. } => {
+                        for e in elems.iter() {
+                            work.push(((**element).clone(), e));
+                        }
+                    }
+                    _ => {}
+                },
+                RVal::Map(k, v) => {
+                    if let Type::Map { key, value } = &slot {
+                        work.push(((**key).clone(), k));
+                        work.push(((**value).clone(), v));
+                    }
+                }
+                RVal::Struct(name, fields) => {
+                    if let Type::Struct { name: sn, generics } = &slot {
+                        if sn == name && !generics.is_empty() {
+                            let def_fields: Vec<(String, Type)> =
+                                self.env.lookup_struct(name).map(|d| d.fields.clone()).unwrap_or_default();
+                            for (fname, fv) in fields.iter() {
+                                if let Some((_, fty)) = def_fields.iter().find(|(n, _)| n == fname) {
+                                    let inst = self.substitute_struct_generics(name, generics, fty);
+                                    work.push((inst, fv));
+                                }
+                            }
+                        }
+                    }
+                }
+                RVal::Ctor(variant, args) => {
+                    let inner = match (&slot, variant.as_str()) {
+                        (Type::Option { inner }, "Some" | "some") => Some((**inner).clone()),
+                        (Type::Result { ok, .. }, "Ok") => Some((**ok).clone()),
+                        (Type::Result { err, .. }, "Err") => Some((**err).clone()),
+                        _ => None,
+                    };
+                    if let (Some(t), Some(a)) = (inner, args.first()) {
+                        work.push((t, a));
+                    } else if let Type::Enum { name, generics } = &slot {
+                        // A user (or stdlib) enum payload constructor: each argument meets its
+                        // payload type under the slot's instance.
+                        let variant = variant.rsplit("::").next().unwrap_or(variant).to_string();
+                        let ftys: Option<Vec<Type>> = self
+                            .env
+                            .lookup_enum(name)
+                            .and_then(|d| d.variants.iter().find(|(vn, _)| *vn == variant).map(|(_, f)| f.clone()));
+                        if let Some(ftys) = ftys {
+                            if ftys.len() == args.len() {
+                                for (fty, a) in ftys.iter().zip(args.iter()) {
+                                    let inst = self.substitute_enum_generics(name, generics, fty);
+                                    work.push((inst, a));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
-        self.flow_depth += 1;
-        self.flow_lit_inner(slot, span);
-        self.flow_depth -= 1;
     }
 
-    fn flow_lit_inner(&mut self, slot: &Type, span: Span) {
-        let Some(shape) = self.lit_shapes.get(&span).cloned() else { return };
-        let slot = self.engine.resolve(slot);
-        match shape {
-            LitShape::Int(v) => self.range_check_value_ex(&slot, v as i128, Some(v), span, true),
-            LitShape::NegInt(v) => self.range_check_value_ex(&slot, -((v as u64) as i128), None, span, true),
-            LitShape::Join(spans) => {
-                for sp in spans.iter() {
-                    self.flow_lit(&slot, *sp);
-                }
+    /// D1 for one binary operator: judge each literal-derived operand against the other operand's
+    /// type, and compute the range of an arithmetic result. The result type follows D1: a literal
+    /// that fits the narrow operand keeps its width (ordinary arithmetic: no range, it wraps like
+    /// any `u8` sum); one that does not fit widens the operation to 64 bits, so the result is the
+    /// interval of the operands' values, which the slot check compares to the slot. Two
+    /// literal-derived operands combine exactly. A result no `i64` holds is ordinary 64-bit overflow.
+    fn binop_range(&mut self, op: BinOp, span: Span, l: Span, r: Span, lt: &Type, rt: &Type) -> Option<RVal> {
+        let cmp = matches!(op, BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq);
+        let aop = match op {
+            BinOp::Add => Some(Arith::Add),
+            BinOp::Sub => Some(Arith::Sub),
+            BinOp::Mul => Some(Arith::Mul),
+            BinOp::Div => Some(Arith::Div),
+            BinOp::Mod => Some(Arith::Mod),
+            BinOp::BitAnd => Some(Arith::And),
+            BinOp::BitOr => Some(Arith::Or),
+            BinOp::BitXor => Some(Arith::Xor),
+            _ => None,
+        };
+        let widenable = cmp || matches!(aop, Some(Arith::Add | Arith::Sub | Arith::Mul | Arith::Div | Arith::Mod));
+        let lt = match self.d1_types.get(&l) {
+            Some(t) => t.clone(),
+            None => self.engine.resolve(lt),
+        };
+        let rt = match self.d1_types.get(&r) {
+            Some(t) => t.clone(),
+            None => self.engine.resolve(rt),
+        };
+        let li = self.int_val(l);
+        let ri = self.int_val(r);
+        // The D1 type of an arithmetic result (as the MIR types it): a literal-derived operand
+        // that fits the other (narrow) operand's type adapts to it, otherwise the wider operand.
+        if aop.is_some() {
+            let bits = |t: &Type| match t {
+                Type::I8 | Type::U8 => 8u8,
+                Type::I16 | Type::U16 => 16,
+                Type::I32 | Type::U32 => 32,
+                Type::I64 | Type::U64 => 64,
+                _ => 0,
+            };
+            let adapts = |iv: &Option<Iv>, t: &Type| match (iv, range::int_range(t)) {
+                (Some(i), Some(tr)) if !i.any => range::fits(tr, (i.lo, i.hi)),
+                _ => false,
+            };
+            let res = if range::is_narrow(&lt) && adapts(&ri, &lt) {
+                Some(lt.clone())
+            } else if range::is_narrow(&rt) && adapts(&li, &rt) {
+                Some(rt.clone())
+            } else if bits(&lt) > 0 && bits(&rt) > 0 {
+                Some(if bits(&rt) > bits(&lt) { rt.clone() } else { lt.clone() })
+            } else {
+                None
+            };
+            if let Some(t) = res {
+                self.d1_types.insert(span, t);
             }
-            LitShape::Seq(elems) => match &slot {
-                Type::Tuple { elements } if elements.len() == elems.len() => {
-                    for (t, sp) in elements.clone().iter().zip(elems.iter()) {
-                        self.flow_lit(t, *sp);
-                    }
+        }
+        if li.is_none() && ri.is_none() {
+            return None;
+        }
+        for (iv, other_ty, other_iv) in [(&li, &rt, &ri), (&ri, &lt, &li)] {
+            let Some(iv) = iv else { continue };
+            if other_iv.is_some() {
+                // Two literal-derived operands: no 64-bit type holds a value past the `i64` range.
+                self.check_iv(&Type::I64, iv);
+            } else if range::is_narrow(other_ty) {
+                let t = range::int_range(other_ty)?;
+                let h = (iv.lo, iv.hi);
+                if !widenable || !(range::fits(t, h) || range::fits(range::I64_RANGE, h)) {
+                    self.check_iv(other_ty, iv);
                 }
-                Type::Array { element, .. } => {
-                    let et = (**element).clone();
-                    for sp in elems.iter() {
-                        self.flow_lit(&et, *sp);
-                    }
-                }
-                _ => {}
-            },
-            LitShape::Map(keys, vals) => {
-                if let Type::Map { key, value } = &slot {
-                    let (kt, vt) = ((**key).clone(), (**value).clone());
-                    for sp in keys.iter() {
-                        self.flow_lit(&kt, *sp);
-                    }
-                    for sp in vals.iter() {
-                        self.flow_lit(&vt, *sp);
-                    }
-                }
-            }
-            LitShape::Struct(name, fields) => {
-                if let Type::Struct { name: sn, generics } = &slot {
-                    if *sn == name && !generics.is_empty() {
-                        let def_fields: Vec<(String, Type)> = self
-                            .env
-                            .lookup_struct(&name)
-                            .map(|d| d.fields.clone())
-                            .unwrap_or_default();
-                        for (fname, fsp) in fields.iter() {
-                            if let Some((_, fty)) = def_fields.iter().find(|(n, _)| n == fname) {
-                                let inst = self.substitute_struct_generics(&name, generics, fty);
-                                self.flow_lit(&inst, *fsp);
-                            }
-                        }
-                    }
-                }
-            }
-            LitShape::Ctor(variant, args) => {
-                let inner = match (&slot, variant.as_str()) {
-                    (Type::Option { inner }, "Some" | "some") => Some((**inner).clone()),
-                    (Type::Result { ok, .. }, "Ok") => Some((**ok).clone()),
-                    (Type::Result { err, .. }, "Err") => Some((**err).clone()),
-                    _ => None,
-                };
-                if let (Some(t), Some(sp)) = (inner, args.first()) {
-                    self.flow_lit(&t, *sp);
-                } else if let Some(ps) = self.generic_passthrough_args(&variant) {
-                    // `g(300)` with `fn g<T>(x: T) -> T` (also `min` / `max`): the call's value
-                    // IS those arguments, so they meet the slot the call result flows into.
-                    for i in ps {
-                        if let Some(sp) = args.get(i) {
-                            self.flow_lit(&slot, *sp);
-                        }
-                    }
-                } else if let Type::Enum { name, generics } = &slot {
-                    // A user (or stdlib) enum payload constructor: each argument meets its
-                    // payload type under the slot's instance.
-                    let variant = variant.rsplit("::").next().unwrap_or(&variant).to_string();
-                    let ftys: Option<Vec<Type>> = self
-                        .env
-                        .lookup_enum(name)
-                        .and_then(|d| d.variants.iter().find(|(vn, _)| *vn == variant).map(|(_, f)| f.clone()));
-                    if let Some(ftys) = ftys {
-                        if ftys.len() == args.len() {
-                            for (fty, sp) in ftys.iter().zip(args.iter()) {
-                                let inst = self.substitute_enum_generics(name, generics, fty);
-                                self.flow_lit(&inst, *sp);
-                            }
-                        }
-                    }
+            } else if matches!(other_ty, Type::I64 | Type::U64) {
+                if cmp {
+                    self.check_cmp_iv(other_ty, iv);
+                } else {
+                    self.check_iv(other_ty, iv);
                 }
             }
         }
+        if cmp {
+            return None;
+        }
+        let aop = aop?;
+        let unk_narrow = |iv: &Option<Iv>, t: &Type| range::is_narrow(t) && iv.as_ref().map_or(true, |i| i.any);
+        let (nl, nr) = (unk_narrow(&li, &lt), unk_narrow(&ri, &rt));
+        let eff = |iv: &Option<Iv>, t: &Type| -> Option<(i128, i128)> {
+            match iv {
+                None => range::int_range(t),
+                Some(i) => {
+                    let h = (i.lo, i.hi);
+                    match (i.any, range::int_range(t)) {
+                        (true, Some(tr)) => Some((h.0.min(tr.0), h.1.max(tr.1))),
+                        _ => Some(h),
+                    }
+                }
+            }
+        };
+        let widened = |narrow_ty: &Type, lit: &Option<Iv>| -> bool {
+            let Some(v) = lit else { return false };
+            let (Some(t), h) = (range::int_range(narrow_ty), (v.lo, v.hi)) else { return false };
+            !range::fits(t, h) && range::fits(range::I64_RANGE, h)
+        };
+        let src = if nl && !nr {
+            if !widened(&lt, &ri) {
+                return None;
+            }
+            ri.as_ref()?
+        } else if nr && !nl {
+            if !widened(&rt, &li) {
+                return None;
+            }
+            li.as_ref()?
+        } else if nl && nr {
+            return None;
+        } else if li.is_some() && ri.is_some() {
+            li.as_ref()?
+        } else {
+            return None;
+        };
+        let (lo, hi) = range::interval(aop, eff(&li, &lt)?, eff(&ri, &rt)?)?;
+        Some(RVal::Int(Iv { lo, hi, lo_sp: src.lo_sp, hi_sp: src.hi_sp, direct: false, any: false }))
     }
 
     /// The builtin `min` / `max` (not a user function of the same name).
@@ -7289,55 +7491,10 @@ impl TypeChecker {
             && self.env.lookup_function(name.unwrap_or("")).is_some_and(|s| s.own_cap_var == self.builtin_cap_var)
     }
 
-    /// The argument positions a call to `name` passes through as its result: for a generic
-    /// function whose return type is a bare type parameter `T`, every parameter typed exactly `T`.
-    fn generic_passthrough_args(&self, name: &str) -> Option<Vec<usize>> {
-        let sig = self.env.lookup_function(name)?;
-        let Type::Var(rid) = &sig.ret else { return None };
-        if !sig.generic_var_ids.contains(rid) {
-            return None;
-        }
-        let idx: Vec<usize> = sig
-            .params
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, t))| matches!(t, Type::Var(id) if id == rid))
-            .map(|(i, _)| i)
-            .collect();
-        if idx.is_empty() { None } else { Some(idx) }
-    }
-
-    /// The value of an integer literal expression at `span` (a bare or negated literal), as the
-    /// MATHEMATICAL value, when it is an `i64`-representable one (a literal above `i64::MAX`
-    /// is `None`: it has no wider home to widen into).
-    fn lit_int_value(&self, span: Span) -> Option<i128> {
-        match self.lit_shapes.get(&span)? {
-            LitShape::Int(v) if *v >= 0 => Some(*v as i128),
-            LitShape::NegInt(v) if *v >= 0 || *v == i64::MIN => Some(-((*v as u64) as i128)),
-            _ => None,
-        }
-    }
-
-    /// D1: does the integer literal at `lit` fail to fit the narrow integer type `other` while
-    /// fitting an `i64`? Such a literal WIDENS the operation (the narrow operand widens with it)
-    /// instead of being an E0111.
-    fn literal_widens(&mut self, other: &Type, lit: Span) -> bool {
-        let other = self.engine.resolve(other);
-        let (min, max): (i128, i128) = match other {
-            Type::I8 => (i8::MIN as i128, i8::MAX as i128),
-            Type::I16 => (i16::MIN as i128, i16::MAX as i128),
-            Type::I32 => (i32::MIN as i128, i32::MAX as i128),
-            Type::U8 => (0, u8::MAX as i128),
-            Type::U16 => (0, u16::MAX as i128),
-            Type::U32 => (0, u32::MAX as i128),
-            _ => return false,
-        };
-        match self.lit_int_value(lit) {
-            Some(v) => v < min || v > max,
-            None => false,
-        }
-    }
-
+    /// Type one argument of a call. The first argument of a sugared builtin
+    /// method call (`xs.len()` checked as `len(xs)`) was typed already, as the
+    /// receiver; take that type instead of typing the same expression again.
+    /// Anything else is typed as usual.
     fn infer_call_arg(&mut self, arg: &Expr) -> Type {
         let pending = self.pretyped_first_arg.as_ref().map(|(addr, _)| *addr);
         if pending == Some(arg as *const Expr as usize) {
@@ -7350,7 +7507,7 @@ impl TypeChecker {
 
     pub fn infer_expr(&mut self, expr: &Expr) -> Type {
         let ty = self.infer_expr_inner(expr);
-        self.record_lit_shape(expr);
+        self.record_range(expr);
         if matches!(expr, Expr::FieldAccess { .. } | Expr::IndexAccess { .. }) {
             self.access_types.insert(expr.span(), ty.clone());
         }
@@ -8262,13 +8419,10 @@ impl TypeChecker {
                                 // fit the other (narrow) argument widens the call -- the builtin
                                 // compares at 64 bits -- so it is not checked against the narrow
                                 // parameter type; the call's RESULT carries it to the slot it
-                                // flows into (`LitShape::Join` through `generic_passthrough_args`).
+                                // flows into (`passthrough`).
                                 let widen_arg = self.is_builtin_minmax(callee_name_str.as_deref())
-                                    && matches!(
-                                        self.lit_shapes.get(&arg.span()),
-                                        Some(LitShape::Int(_) | LitShape::NegInt(_))
-                                    );
-                                let held = if widen_arg { self.lit_shapes.remove(&arg.span()) } else { None };
+                                    && matches!(self.ranges.get(&arg.span()), Some(RVal::Int(_)));
+                                let held = if widen_arg { self.ranges.remove(&arg.span()) } else { None };
                                 // LEDGER items 40 / 6: last point a concrete type exists before `any` erasure.
                                 self.note_arg_store(
                                     param_ty,
@@ -8277,7 +8431,7 @@ impl TypeChecker {
                                     callee_name_str.as_deref().map(|n| (n, i)),
                                 );
                                 if let Some(sh) = held {
-                                    self.lit_shapes.insert(arg.span(), sh);
+                                    self.ranges.insert(arg.span(), sh);
                                 }
                                 if let Err(diag) = self.engine.unify(param_ty, &arg_ty, arg.span())
                                 {
@@ -10247,35 +10401,15 @@ impl TypeChecker {
         }
         let left_ty = self.infer_expr(left);
         let right_ty = self.infer_expr(right);
-        // A literal operand meets the OTHER operand's type (`a + 300` with `a: u8`). One that does
-        // not fit a narrow operand WIDENS the operation in arithmetic and comparison (D1: never
-        // truncated; the widened arithmetic carries the literal's range to the slot it flows into,
-        // see `LitShape::Join`); everywhere else it is E0111.
-        self.widened_ops.remove(&span);
+        // The range rule for a binary operator (D1): a literal-derived operand meets the OTHER
+        // operand's type (`a + 300` with `a: u8`); one that does not fit a narrow operand WIDENS
+        // arithmetic and comparison (never truncated; the widened arithmetic carries its computed
+        // range to the slot it flows into); everywhere else it is E0111.
+        self.ranges.remove(&span);
+        self.d1_types.remove(&span);
         if !matches!(op, BinOp::Shl | BinOp::Shr | BinOp::Pow | BinOp::And | BinOp::Or | BinOp::Pipe | BinOp::MatMul) {
-            let widenable = matches!(
-                op,
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
-                    | BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq
-            );
-            let arith = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod);
-            let mut carried: Vec<Span> = Vec::new();
-            for (lit, other_ty) in [(right, &left_ty), (left, &right_ty)] {
-                if widenable && self.literal_widens(other_ty, lit.span()) {
-                    if arith {
-                        carried.push(lit.span());
-                    }
-                } else if matches!(self.lit_shapes.get(&lit.span()), Some(LitShape::Join(_))) {
-                    // A value, not a literal: widened arithmetic keeps its literals' ranges.
-                    if arith && self.widened_ops.contains_key(&lit.span()) {
-                        carried.push(lit.span());
-                    }
-                } else {
-                    self.flow_lit(other_ty, lit.span());
-                }
-            }
-            if !carried.is_empty() {
-                self.widened_ops.insert(span, carried);
+            if let Some(rv) = self.binop_range(op, span, left.span(), right.span(), &left_ty, &right_ty) {
+                self.ranges.insert(span, rv);
             }
         }
 
@@ -13488,19 +13622,108 @@ fn arm_body_diverges(body: &Expr) -> bool {
     expr_diverges(body)
 }
 
+/// The element of an indexed value: an array's element, a map's value, any tuple element.
+fn proj_elem(rv: &RVal) -> Option<RVal> {
+    match rv {
+        RVal::Arr(e) => Some((**e).clone()),
+        RVal::Map(_, v) => Some((**v).clone()),
+        RVal::Tup(v) => v.iter().cloned().fold(None, |a, b| match a {
+            None => Some(b),
+            Some(a) => Some(range::join(a, b)),
+        }),
+        RVal::Alt(alts) => alts.iter().filter_map(proj_elem).fold(None, |a, b| match a {
+            None => Some(b),
+            Some(a) => Some(range::join(a, b)),
+        }),
+        _ => None,
+    }
+}
+
+/// A field (`t.0`, `s.name`) of a tuple / struct value.
+fn proj_field(rv: &RVal, field: &str) -> Option<RVal> {
+    match rv {
+        RVal::Tup(v) => field.parse::<usize>().ok().and_then(|i| v.get(i).cloned()),
+        RVal::Struct(_, fs) => fs.iter().find(|(n, _)| n == field).map(|(_, v)| v.clone()),
+        RVal::Alt(alts) => alts.iter().filter_map(|a| proj_field(a, field)).fold(None, |a, b| match a {
+            None => Some(b),
+            Some(a) => Some(range::join(a, b)),
+        }),
+        _ => None,
+    }
+}
+
+fn bind_generic(binds: &mut std::collections::HashMap<u32, RVal>, id: u32, rv: RVal) {
+    let next = match binds.remove(&id) {
+        Some(prev) => range::join(prev, rv),
+        None => rv,
+    };
+    binds.insert(id, next);
+}
+
+/// Bind the generic parameters of the declared parameter type `pt` from the value `rv` passed for it.
+fn extract_binds(pt: &Type, rv: &RVal, gen: &[u32], binds: &mut std::collections::HashMap<u32, RVal>) {
+    match (pt, rv) {
+        (Type::Var(id), _) if gen.contains(id) => bind_generic(binds, *id, rv.clone()),
+        (_, RVal::Alt(alts)) => {
+            for a in alts {
+                extract_binds(pt, a, gen, binds);
+            }
+        }
+        (Type::Array { element, .. }, RVal::Arr(e)) | (Type::Set { element }, RVal::Arr(e)) => {
+            extract_binds(element, e, gen, binds)
+        }
+        (Type::Tuple { elements }, RVal::Tup(v)) if elements.len() == v.len() => {
+            for (t, e) in elements.iter().zip(v.iter()) {
+                extract_binds(t, e, gen, binds);
+            }
+        }
+        (Type::Map { key, value }, RVal::Map(k, v)) => {
+            extract_binds(key, k, gen, binds);
+            extract_binds(value, v, gen, binds);
+        }
+        (Type::Option { inner }, RVal::Ctor(n, a)) if matches!(n.as_str(), "Some" | "some") && a.len() == 1 => {
+            extract_binds(inner, &a[0], gen, binds)
+        }
+        (Type::Result { ok, .. }, RVal::Ctor(n, a)) if n == "Ok" && a.len() == 1 => extract_binds(ok, &a[0], gen, binds),
+        (Type::Result { err, .. }, RVal::Ctor(n, a)) if n == "Err" && a.len() == 1 => extract_binds(err, &a[0], gen, binds),
+        _ => {}
+    }
+}
+
+/// The value of a generic function's result: its return type with the bound parameters substituted.
+fn build_ret(rt: &Type, binds: &std::collections::HashMap<u32, RVal>) -> Option<RVal> {
+    match rt {
+        Type::Var(id) => binds.get(id).cloned(),
+        Type::Array { element, .. } | Type::Set { element } => {
+            build_ret(element, binds).map(|e| RVal::Arr(Box::new(e)))
+        }
+        Type::Tuple { elements } => {
+            let parts: Vec<Option<RVal>> = elements.iter().map(|t| build_ret(t, binds)).collect();
+            if parts.iter().all(|p| p.is_none()) {
+                None
+            } else {
+                Some(RVal::Tup(parts.into_iter().map(|p| p.unwrap_or(RVal::Unk)).collect()))
+            }
+        }
+        Type::Map { key, value } => match (build_ret(key, binds), build_ret(value, binds)) {
+            (None, None) => None,
+            (k, v) => Some(RVal::Map(Box::new(k.unwrap_or(RVal::Unk)), Box::new(v.unwrap_or(RVal::Unk)))),
+        },
+        Type::Option { inner } => build_ret(inner, binds).map(|x| RVal::Ctor("Some".to_string(), vec![x])),
+        Type::Result { ok, err } => {
+            let a = build_ret(ok, binds).map(|x| RVal::Ctor("Ok".to_string(), vec![x]));
+            let b = build_ret(err, binds).map(|x| RVal::Ctor("Err".to_string(), vec![x]));
+            TypeChecker::join_opt(a, b)
+        }
+        _ => None,
+    }
+}
+
 /// Returns true if a block's control flow always diverges (throws or
 /// returns) on every path -- i.e. it can never complete normally with
 /// a value. Used to exclude a divergent if/match branch from value-type
 /// unification: a branch that only ever throws/returns contributes no
 /// type, and the expression's type comes from the other branch(es).
-/// The span of a block's value expression (its last statement, when that is an expression).
-fn block_tail_span(block: &Block) -> Option<Span> {
-    match block.stmts.last() {
-        Some(Stmt::Expr { expr, .. }) => Some(expr.span()),
-        _ => None,
-    }
-}
-
 fn block_diverges(block: &Block) -> bool {
     block.stmts.last().is_some_and(stmt_diverges)
 }
