@@ -1,0 +1,39 @@
+// Follow-up 8: a match guard is type-checked like any other expression. The pattern's bindings
+// are in scope with their types, and the constant-folding rule applies inside the guard: a
+// constant beside a u64 binding is folded as u64, exactly as the generated code computes it.
+enum Sh {
+    Pt(u64),
+    No,
+}
+fn main() {
+    let v: u64 = 7
+    let r = match v {
+        n if n < 18446744073709551615 / 2 => 1
+        _ => 2
+    }
+    let big: u64 = 18446744073709551615
+    let r2 = match big {
+        n if n > 18446744073709551615 / 2 => 1
+        _ => 2
+    }
+    let r3 = match big {
+        n if n % 10 == 5 and n >> 60 == 15 => "u64"
+        _ => "i64"
+    }
+    let w: i64 = -5
+    let r4 = match w {
+        n if n < 0 and n % 2 == -1 => "neg odd"
+        _ => "other"
+    }
+    let s = Sh.Pt(18446744073709551615)
+    let r5 = match s {
+        Sh.Pt(x) if x / 2 == 9223372036854775807 => "pt"
+        _ => "other"
+    }
+    let t: (u8, i64) = (200, 3)
+    let r6 = match t {
+        (a, b) if a + b > 200 => "wide"
+        _ => "narrow"
+    }
+    println("{r} {r2} {r3} {r4} {r5} {r6}")
+}

@@ -41,4 +41,9 @@ grep -q '`1 << 63` is `i64::MIN`' "$ref" || { echo "FAIL docs_claude_narrow_int_
 if grep -qF 'Bitwise operators, shifts and compound assignment (`a += 300`) have no wider context and stay `E0111`, and so does a literal above `i64::MAX` next to a narrow operand' "$ref" && ! grep -q 'CONSTANT FOLDING (F1)' "$ref"; then
   echo "FAIL docs_claude_narrow_int_gate: stale pre-folding wording in the language reference"; exit 1
 fi
+# Follow-up 8: guards, top-level constants, generic u64 calls, shift amounts, the kept rejections and the E0115 message.
+grep -q 'MATCH GUARDS, TOP-LEVEL CONSTANTS, GENERIC CALLS AND SHIFT AMOUNTS' "$ref" || { echo "FAIL docs_claude_narrow_int_gate: follow-up 8 rules missing from language reference (3.1)"; exit 1; }
+grep -q 'MATCH GUARDS are type-checked' "$root/CLAUDE.md" || { echo "FAIL docs_claude_narrow_int_gate: follow-up 8 rules missing from CLAUDE.md"; exit 1; }
+grep -q 'overflows `i64`' "$root/docs/error-codes.md" || { echo "FAIL docs_claude_narrow_int_gate: E0115 step message missing from docs/error-codes.md"; exit 1; }
+grep -q 'as u64` does not change the type' "$book" || { echo "FAIL docs_claude_narrow_int_gate: kept as-u64 rule missing from the book pitfall"; exit 1; }
 echo "PASS docs_claude_narrow_int_gate"

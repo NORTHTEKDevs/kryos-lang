@@ -518,21 +518,32 @@ and `abort` ARE builtins (`abort()` terminates the process with exit status
 ### E0115 -- constant expression error
 
 An arithmetic expression whose operands are all integer constants is evaluated
-at compile time in the type the generated code computes it in, with checked
-arithmetic: u64 when it lands in a u64 context (a `u64` slot, or next to a
-varying `u64` operand) and contains no negated constant, i64 everywhere else.
-It is an error when a step has no value in that type: i64 overflow
+at compile time in the type the generated code computes it in, step by step,
+with checked arithmetic: u64 when it lands in a u64 context (a `u64` slot, a
+generic parameter `T` that the slot or another argument decides as `u64`, a
+comparison or match guard next to a varying `u64` value, the amount of a shift
+of a `u64` value) and contains no negated constant, i64 everywhere else. It is
+an error when a step has no value in that type: i64 overflow
 (`9223372036854775807 + 1`, `-9223372036854775808 / -1`,
 `-9223372036854775808 % -1`, `abs(-9223372036854775808)`), u64 overflow or
-underflow (`18446744073709551615 + 1`, `let x: u64 = 0 - 1`), division or
-remainder by the constant zero (`5 / 0`), a shift amount outside `0..=63`
-(`1 << 64`), or set bits shifted out of 64 bits (`5 << 62`). Constants are
-never wrapped silently. An operand that is not a value of the operation's type
+underflow at ANY intermediate step (`18446744073709551615 + 1`,
+`let x: u64 = 0 - 1`, `let x: u64 = 3 - 5 + 10`, as in Rust), division or
+remainder by the constant zero (`5 / 0`), a constant shift amount outside
+`0..=63` (`1 << 64`, and beside a value: `x >> 64`, `a << 100` with `a: u8`),
+or set bits shifted out of 64 bits (`5 << 62`). An `as` cast does not change
+the type its constant operand computes in: `(9223372036854775807 + 1) as u64`
+is an i64 operation and E0115. Constants are never wrapped silently. An operand
+that is not a value of the operation's type
 (`let x: i64 = (18446744073709551615 - 1) / 2`), or a value that does not fit
 the slot it lands in (`let x: u8 = 1 << 8`), is E0111 instead.
 
-Fix: a wider type, a different expression, or an explicit `as` cast / arithmetic
-on a variable when wrap-around is intended. `kryos explain E0115` shows examples.
+The message names the step that overflowed and its type
+(`` `9223372036854775807 * 2` overflows `i64` ``) and how to fix it: reorder the
+operations so no step leaves the type (add before you subtract in u64), compute
+in u64 when no step is negative (a `u64` slot: `let x: u64 = 9223372036854775807 * 2`),
+or wrap on purpose with the i64 builtins `wrapping_add` / `wrapping_sub` /
+`wrapping_mul` (or an `as` cast on a non-constant value). `kryos explain E0115`
+shows examples.
 
 ---
 

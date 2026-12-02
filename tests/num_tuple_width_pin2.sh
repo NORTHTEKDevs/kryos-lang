@@ -22,6 +22,10 @@
 # and the backends compute it as u64 (unsigned / % >>). Anywhere else: checked i64 (`1 << 63` is i64::MIN, `>>` arithmetic).
 # Overflow, underflow, i64::MIN / -1, i64::MIN % -1, abs / negation of i64::MIN and shift amounts outside 0..=63 are E0115;
 # a literal above i64::MAX in an i64 operation, and a result that does not fit its slot, are E0111.
+# Follow-up 8 (fu8_*): a match guard is type-checked (undefined name E0102, non-bool E0100, the range and fold rules
+# apply inside it); a top-level constant keeps its declared type where it is used; a constant argument of a generic `T`
+# that the slot or another argument decides as u64 is folded as u64 and the call is instantiated at u64; a constant shift
+# amount beside a u64 operand is folded as u64 (still 0..=63); `as u64` and intermediate u64 underflow stay E0115.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 K="${KRYOS_BIN:-compiler/target/release/kryos.exe}"; [ -x "$K" ] || K="compiler/target/release/kryos"
@@ -55,6 +59,12 @@ for f in tests/num_tuple_width2_err/${ONLY:-}*.kry; do
     out="$(timeout 120 "$K" check "$f" 2>&1 | tr -d '\r')"; rc=$?
     if printf '%s' "$out" | grep -q "$code" && { [ "$code" != E0111 ] || printf '%s' "$out" | grep -q 'out of range'; }; then echo "  ok   $name $code check"; else
         echo "  FAIL: $name expected $code from check"; printf '%s\n' "$out" | sed 's/^/    got: /' | head -6; fail=1; fi
+    # An optional `// expect-msg: REGEX` header pins the wording of the diagnostic (follow-up 8, E0115 names its step).
+    msg="$(sed -n 's|^// expect-msg: \(.*\)$|\1|p' "$f" | head -1 | tr -d '\r')"
+    if [ -n "$msg" ]; then
+        if printf '%s' "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -qE -- "$msg"; then echo "  ok   $name message"; else
+            echo "  FAIL: $name message does not match: $msg"; printf '%s\n' "$out" | sed 's/^/    got: /' | head -6; fail=1; fi
+    fi
     if timeout 120 "$K" build "$f" -o "$TMP/$name.err.exe" >"$TMP/$name.err.log" 2>&1; then
         echo "  FAIL: $name build succeeded, expected $code"; fail=1
     elif grep -q "$code" "$TMP/$name.err.log"; then echo "  ok   $name $code build"; else
@@ -88,5 +98,11 @@ for f in tests/num_tuple_width2_deep/${ONLY:-}*.kry; do
         echo "  FAIL: $name build succeeded, expected an error"; fail=1
     else echo "  ok   $name build rejected"; fi
 done
+# Follow-up 8: `kryos explain E0115` resolves (it was written but never registered) and names the fixes.
+if [ -z "${ONLY:-}" ] || [ "${ONLY:-}" = explain ]; then
+    ex="$("$K" explain E0115 2>&1 | tr -d '\r')"
+    if printf '%s' "$ex" | grep -q '^E0115:' && printf '%s' "$ex" | grep -q 'wrapping_mul'; then echo "  ok   kryos explain E0115"; else
+        echo "  FAIL: kryos explain E0115 does not resolve"; printf '%s\n' "$ex" | head -2 | sed 's/^/    got: /'; fail=1; fi
+fi
 [ "$fail" -eq 0 ] && echo "num-tuple-width pin2: ok" || echo "num-tuple-width pin2: FAIL"
 exit "$fail"

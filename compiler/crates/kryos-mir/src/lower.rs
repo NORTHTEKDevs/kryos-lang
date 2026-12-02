@@ -19171,6 +19171,28 @@ fn coerce_to_dyn_if_needed(
     operand
 }
 
+/// A top-level constant of a declared integer type other than `i64`: inlined bare, its value
+/// would be an `i64` constant at the use site, and `K / 2`, `K % 10`, `K >> 60`, `K > 5` with
+/// `let K: u64 = 18446744073709551615` would compute signed (0, -1, -1, false).
+fn const_needs_typed_use(ty: &MirType) -> bool {
+    matches!(ty, MirType::I8 | MirType::I16 | MirType::I32 | MirType::U8 | MirType::U16 | MirType::U32 | MirType::U64)
+}
+
+/// The value of the immutable top-level constant `name` at a use site, typed as declared: its
+/// value expression is inlined, and an integer constant of a type other than `i64` is held in
+/// a temporary of that type, so every operation on it computes in the declared type exactly as
+/// it does on a local of that type. None when `name` is not such a constant.
+fn lower_const_use(ctx: &mut LoweringContext, name: &str) -> Option<Operand> {
+    let (ty, const_expr) = ctx.const_defs.get(name).cloned()?;
+    let op = lower_expr_to_operand(ctx, &const_expr);
+    if !const_needs_typed_use(&ty) {
+        return Some(op);
+    }
+    let tmp = ctx.alloc_temp(ty.clone());
+    ctx.emit(Instruction::Assign { dest: tmp, value: RValue::Cast { operand: op, ty } });
+    Some(Operand::Local(tmp))
+}
+
 fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand {
     match expr {
         ast::Expr::IntLiteral { value, .. } => Operand::Constant(Constant::Int(*value)),
@@ -19190,10 +19212,10 @@ fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand
                     return Operand::Local(emit_global_load(ctx, name, mir_ty));
                 }
             }
-            // Immutable constant: inline its value expression at the use site.
+            // Immutable constant: inline its value expression at the use site, as its type.
             if !is_local {
-                if let Some((_, const_expr)) = ctx.const_defs.get(name.as_str()).cloned() {
-                    return lower_expr_to_operand(ctx, &const_expr);
+                if let Some(op) = lower_const_use(ctx, name) {
+                    return op;
                 }
             }
             // Function name used as a value (function pointer).
@@ -19345,9 +19367,14 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     return RValue::Use(Operand::Local(local));
                 }
             }
-            // Immutable constant: inline its value expression at the use site.
+            // Immutable constant: inline its value expression at the use site, as its type.
             if !is_local {
-                if let Some((_, const_expr)) = ctx.const_defs.get(name.as_str()).cloned() {
+                if let Some((ty, const_expr)) = ctx.const_defs.get(name.as_str()).cloned() {
+                    if const_needs_typed_use(&ty) {
+                        if let Some(op) = lower_const_use(ctx, name) {
+                            return RValue::Use(op);
+                        }
+                    }
                     return lower_expr_to_rvalue(ctx, &const_expr);
                 }
             }

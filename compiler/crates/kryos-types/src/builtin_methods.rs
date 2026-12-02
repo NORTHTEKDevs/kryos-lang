@@ -148,6 +148,9 @@ pub struct BuiltinMethodSugar {
     /// their value: each is replaced by that literal, so the backends (which compute a
     /// literal-only `/ % >>` signed) produce exactly the folded value.
     consts: std::collections::HashMap<(usize, Span), i64>,
+    /// Constant arguments of a generic parameter the checker decided as u64 (keyed by
+    /// declaration and span): each is converted `as u64`, so the call is instantiated at u64.
+    u64_casts: HashSet<(usize, Span)>,
 }
 
 impl BuiltinMethodSugar {
@@ -172,6 +175,10 @@ impl BuiltinMethodSugar {
     pub(crate) fn insert_const(&mut self, key: (usize, Span), value: i64) {
         self.consts.insert(key, value);
     }
+
+    pub(crate) fn insert_u64_cast(&mut self, key: (usize, Span)) {
+        self.u64_casts.insert(key);
+    }
 }
 
 /// Rewrite every call site in `sugar` from `recv.f(args)` into `f(recv, args)`,
@@ -181,6 +188,7 @@ impl BuiltinMethodSugar {
 /// as a method call.
 pub fn elaborate_builtin_methods(module: &mut Module, sugar: &BuiltinMethodSugar) -> Vec<Diagnostic> {
     let mut diags = elaborate_consts(module, sugar);
+    diags.extend(elaborate_u64_casts(module, sugar));
     if sugar.is_empty() {
         return diags;
     }
@@ -214,6 +222,42 @@ fn elaborate_consts(module: &mut Module, sugar: &BuiltinMethodSugar) -> Vec<Diag
         .map(|(_, sp)| {
             Diagnostic::error(
                 "internal compiler error: a constant operation folded as u64 could not be replaced by its value; stopping so no backend computes it another way".to_string(),
+            )
+            .with_label(*sp, "here")
+            .with_code(kryos_errors::codes::E0110)
+        })
+        .collect()
+}
+
+/// Convert every generic-call constant argument the checker decided as u64 into `arg as u64`
+/// (same span), after `elaborate_consts` replaced a folded operation by its value. A recorded
+/// argument that is not found is an internal error: the call must not be instantiated at i64.
+fn elaborate_u64_casts(module: &mut Module, sugar: &BuiltinMethodSugar) -> Vec<Diagnostic> {
+    if sugar.u64_casts.is_empty() {
+        return Vec::new();
+    }
+    let mut applied: HashSet<(usize, Span)> = HashSet::new();
+    let mut rewrite = |decl: usize, e: &mut Expr| {
+        let span = e.span();
+        let key = if sugar.u64_casts.contains(&(decl, span)) { (decl, span) } else { (0, span) };
+        // Post-order: the first node with the span is the innermost one; wrap it once.
+        if sugar.u64_casts.contains(&key) && applied.insert(key) {
+            let inner = std::mem::replace(e, Expr::IntLiteral { value: 0, span });
+            *e = Expr::Cast {
+                expr: Box::new(inner),
+                ty: kryos_ast::TypeExpr::Simple { name: "u64".to_string(), span },
+                span,
+            };
+        }
+    };
+    walk_module(module, &mut rewrite);
+    let mut missing: Vec<&(usize, Span)> = sugar.u64_casts.iter().filter(|k| !applied.contains(*k)).collect();
+    missing.sort_by_key(|(_, sp)| (sp.file_id, sp.start, sp.end));
+    missing
+        .into_iter()
+        .map(|(_, sp)| {
+            Diagnostic::error(
+                "internal compiler error: a constant argument decided as u64 could not be converted; stopping so the call is not instantiated at i64".to_string(),
             )
             .with_label(*sp, "here")
             .with_code(kryos_errors::codes::E0110)

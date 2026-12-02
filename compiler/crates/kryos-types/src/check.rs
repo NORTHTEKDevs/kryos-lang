@@ -189,6 +189,9 @@ pub struct TypeChecker {
     /// The reading each constant operation took (true: u64), so a value seen twice (a tuple
     /// projection, a generic passthrough) is judged one way.
     konst_choice: std::collections::HashMap<(usize, Span), bool>,
+    /// The declared slot of the expression being inferred (a `let` annotation), keyed by the
+    /// expression's span: a generic call there with result type `T` takes `T` from it.
+    expected_call_slot: Option<(Span, Type)>,
     /// Spans of expressions whose resolved type is exported to the MIR even when
     /// it holds no `Result` / `Option` (the `[str]` of an arg-bound `to_array(r)`).
     forced_export_spans: std::collections::HashSet<Span>,
@@ -1010,6 +1013,7 @@ impl TypeChecker {
             lit_range_reported: std::collections::HashSet::new(),
             konst_pending: std::collections::HashMap::new(),
             konst_choice: std::collections::HashMap::new(),
+            expected_call_slot: None,
             forced_export_spans: std::collections::HashSet::new(),
             access_types: std::collections::HashMap::new(),
             call_types: std::collections::HashMap::new(),
@@ -3788,7 +3792,9 @@ impl TypeChecker {
                     // unify, preserving the previously-accepted pattern (the
                     // unannotated branch has the same limitation).
                     let diags_before = self.diagnostics.len();
+                    self.expected_call_slot = Some((value.span(), decl_ty.clone()));
                     let inferred_ty = self.infer_expr(value);
+                    self.expected_call_slot = None;
                     if matches!(self.engine.resolve(&inferred_ty), Type::Error) {
                         self.diagnostics.truncate(diags_before);
                     } else if let Err(diag) = self.engine.unify(&decl_ty, &inferred_ty, *span) {
@@ -5067,7 +5073,12 @@ impl TypeChecker {
                         self.suppress_array_elem_unify.insert(*arr_span);
                     }
                 }
+                // The annotation is the slot a generic call's result lands in (`id(..)` below).
+                if let (Some(d), Some(v)) = (declared_ty.as_ref(), value.as_ref()) {
+                    self.expected_call_slot = Some((v.span(), d.clone()));
+                }
                 let inferred_ty = value.as_ref().map(|v| self.infer_expr(v));
+                self.expected_call_slot = None;
 
                 // LEDGER item 24: `any` erases to a bare i64 at codegen with
                 // NO runtime type tag (item 6, ABI-blocked design note --
@@ -6596,6 +6607,104 @@ impl TypeChecker {
         }
     }
 
+    /// Is `arg` a constant (a literal or a constant operation) passed for a bare generic parameter
+    /// `T` (or an array literal of constants passed for `[T]`) of a user generic function, with
+    /// `T` not decided yet? Its literal type (`i64`) would decide `T` on the spot, before another
+    /// argument or the call's slot can say `u64`. Some((`T`, the constants' spans)).
+    fn undecided_generic_konst(&self, callee: Option<&str>, param_ty: &Type, arg: &Expr, arg_ty: &Type) -> Option<(Type, Vec<Span>)> {
+        let name = callee?;
+        if self.env.lookup_var(name).is_some() {
+            return None;
+        }
+        let generic_user_fn = self
+            .env
+            .lookup_function(name)
+            .is_some_and(|s| !s.generic_var_ids.is_empty() && s.own_cap_var != self.builtin_cap_var);
+        if !generic_user_fn {
+            return None;
+        }
+        let is_konst = |sp: Span| matches!(self.ranges.get(&sp), Some(RVal::Int(iv)) if iv.k.is_some() || iv.konst().is_some());
+        let unbound = |t: &Type| matches!(t, Type::Var(_)) && matches!(self.engine.resolve(t), Type::Var(_));
+        match (param_ty, arg) {
+            (Type::Var(_), _) if unbound(param_ty) && matches!(self.engine.resolve(arg_ty), Type::I64) && is_konst(arg.span()) => {
+                Some((param_ty.clone(), vec![arg.span()]))
+            }
+            (Type::Array { element, .. }, Expr::ArrayLiteral { elements, .. })
+                if unbound(element)
+                    && !elements.is_empty()
+                    && matches!(self.engine.resolve(arg_ty), Type::Array { element: e, .. } if matches!(*e, Type::I64))
+                    && elements.iter().all(|e| is_konst(e.span())) =>
+            {
+                Some(((**element).clone(), elements.iter().map(|e| e.span()).collect()))
+            }
+            _ => None,
+        }
+    }
+
+    /// The type `var` takes when the type `ret` (which mentions it) is the type `slot`.
+    fn bind_from(ret: &Type, slot: &Type, var: &Type) -> Option<Type> {
+        if ret == var {
+            return Some(slot.clone());
+        }
+        match (ret, slot) {
+            (Type::Array { element: a, .. }, Type::Array { element: b, .. })
+            | (Type::Option { inner: a }, Type::Option { inner: b }) => Self::bind_from(a, b, var),
+            (Type::Tuple { elements: a }, Type::Tuple { elements: b }) if a.len() == b.len() => {
+                a.iter().zip(b.iter()).find_map(|(x, y)| Self::bind_from(x, y, var))
+            }
+            (Type::Struct { name: n1, generics: a }, Type::Struct { name: n2, generics: b })
+            | (Type::Enum { name: n1, generics: a }, Type::Enum { name: n2, generics: b })
+                if n1 == n2 && a.len() == b.len() =>
+            {
+                a.iter().zip(b.iter()).find_map(|(x, y)| Self::bind_from(x, y, var))
+            }
+            _ => None,
+        }
+    }
+
+    /// The constant arguments `undecided_generic_konst` held back, once every other argument
+    /// is typed. `T` is u64 when another argument made it u64, or when the call's result lands in
+    /// a slot that makes it u64 (`let a: u64 = id(1 << 63)`): the constant is then a u64 value
+    /// (folded as u64) and the argument is converted `as u64`, so the call is instantiated at u64
+    /// and its body computes in u64. Otherwise the argument decides `T` as before (an i64, judged
+    /// as one: a value with no i64 reading is rejected, never wrapped).
+    fn settle_generic_konsts(
+        &mut self,
+        deferred: &[(usize, Type, Type, Type, Vec<Span>)],
+        args: &[Expr],
+        ret: &Type,
+        expected: Option<&Type>,
+        callee: Option<&str>,
+    ) {
+        for (i, param_ty, arg_ty, var, konsts) in deferred {
+            let arg = &args[*i];
+            let decided = self.engine.resolve(var);
+            let unsigned = match decided {
+                Type::Var(_) => expected
+                    .map(|e| self.engine.resolve(e))
+                    .and_then(|e| Self::bind_from(ret, &e, var))
+                    .is_some_and(|t| matches!(self.engine.resolve(&t), Type::U64)),
+                t => matches!(t, Type::U64),
+            };
+            let val_ty = if unsigned {
+                if let Err(diag) = self.engine.unify(var, &Type::U64, arg.span()) {
+                    self.diagnostics.push(diag);
+                }
+                for sp in konsts {
+                    self.builtin_sugar.insert_u64_cast((self.cur_decl_addr, *sp));
+                }
+                self.engine.resolve(param_ty)
+            } else {
+                arg_ty.clone()
+            };
+            self.note_arg_store(param_ty, &val_ty, arg.span(), callee.map(|n| (n, *i)));
+            if let Err(diag) = self.engine.unify(param_ty, &val_ty, arg.span()) {
+                self.diagnostics.push(diag);
+            }
+            self.check_int_literal_range(param_ty, arg, arg.span());
+        }
+    }
+
     /// Every constant operation that never met a typed context (a `println` argument, an
     /// unannotated binding's initializer that was not judged) is an i64 operation.
     fn resolve_pending_konsts(&mut self) {
@@ -6652,20 +6761,45 @@ impl TypeChecker {
             ),
             range::FoldErr::Overflow => (
                 format!(
-                    "this arithmetic operation will overflow: `{expr}` is out of range for `{ty_name}` (valid range: {min}..={max})"
+                    "this arithmetic operation will overflow: `{expr}` overflows `{ty_name}` (valid range: {min}..={max})"
                 ),
-                "constant overflow",
+                "this step overflows",
                 format!(
-                    "constants are folded exactly in the type the operation computes in (`{ty_name}` here) and are never silently wrapped: use an explicit wrapping operation or an `as` cast"
+                    "constants are folded exactly, step by step, in the type the operation computes in (`{ty_name}` here) and are never silently wrapped"
                 ),
             ),
         };
-        self.diagnostics.push(
-            Diagnostic::error(msg)
-                .with_label(span, label)
-                .with_note(note)
-                .with_code(kryos_errors::codes::E0115),
-        );
+        let mut d = Diagnostic::error(msg).with_label(span, label).with_note(note);
+        if matches!(why, range::FoldErr::Overflow) {
+            // The ways out that exist: reorder, compute in u64, or wrap on purpose. The wrapping
+            // builtins are i64 functions (`wrapping_add` / `wrapping_sub` / `wrapping_mul`).
+            let wrap = match op {
+                range::KOp::Bin(Arith::Add) => Some(format!("wrapping_add({a}, {b})")),
+                range::KOp::Bin(Arith::Sub) => Some(format!("wrapping_sub({a}, {b})")),
+                range::KOp::Bin(Arith::Mul) => Some(format!("wrapping_mul({a}, {b})")),
+                _ => None,
+            };
+            let mut fix = String::from("to fix it: reorder the operations so that no intermediate step leaves ");
+            fix.push_str(&format!("`{ty_name}`"));
+            if unsigned {
+                if matches!(op, range::KOp::Bin(Arith::Sub)) {
+                    fix.push_str(" (add before you subtract)");
+                }
+                fix.push_str("; `u64` is the widest integer type, so there is no wider type to compute it in");
+            } else {
+                fix.push_str(
+                    "; or compute it as `u64` when no step is negative (land it in a `u64` slot such as `let x: u64 = ..`, or beside a `u64` value)",
+                );
+            }
+            match (&wrap, unsigned) {
+                (Some(w), false) => fix.push_str(&format!("; or wrap on purpose with `{w}`")),
+                _ => fix.push_str(
+                    "; or, if wrap-around is intended, compute it on a non-constant value with an `as` cast or `wrapping_add` / `wrapping_sub` / `wrapping_mul` (i64)",
+                ),
+            }
+            d = d.with_note(fix);
+        }
+        self.diagnostics.push(d.with_code(kryos_errors::codes::E0115));
     }
 
     /// The value of a new constant operation `k`, whose operands `parts` are consumed by it (an
@@ -7616,12 +7750,13 @@ impl TypeChecker {
         let both_konst = aop.is_some() && is_k(&li) && is_k(&ri);
         if !both_konst {
             // A constant operation next to a varying operand takes that operand's type: computed
-            // as u64 beside a u64 (`x + 18446744073709551615 / 2`, `x == ..`), as i64 otherwise
-            // (a shift's operands are never u64 by the other side). From here on it is its value.
-            for (iv, other_ty) in [(&mut li, &rt), (&mut ri, &lt)] {
+            // as u64 beside a u64 (`x + 18446744073709551615 / 2`, `x == ..`), as i64 otherwise.
+            // A shift's AMOUNT beside a u64 value is a u64 operation too (`x >> (2^64-1 % 64)`);
+            // the shifted value never takes the amount's type. From here on it is its value.
+            for (side, (iv, other_ty)) in [(&mut li, &rt), (&mut ri, &lt)].into_iter().enumerate() {
                 let Some(k) = iv.as_ref().and_then(|i| i.k) else { continue };
                 let key = (self.cur_decl_addr, k.root);
-                let unsigned = !shift && matches!(other_ty, Type::U64);
+                let unsigned = (!shift || side == 1) && matches!(other_ty, Type::U64);
                 let v = self.resolve_konst(key, &k, unsigned);
                 if let Some(i) = iv.as_mut() {
                     if let Some(v) = v {
@@ -7690,6 +7825,23 @@ impl TypeChecker {
                     self.check_cmp_iv(other_ty, iv);
                 } else {
                     self.check_iv(other_ty, iv);
+                }
+            }
+        }
+        // A constant shift amount (a literal or a folded constant) beside a varying value must be
+        // within 0..=63, exactly as in a fully constant shift: the operation computes at 64 bits,
+        // and a larger amount has no defined result (the hardware masks it).
+        if shift {
+            if let Some(v) = ri.as_ref().and_then(Iv::konst) {
+                if !(0..=63).contains(&v) && self.lit_range_reported.insert(r) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "shift amount `{v}` is out of range for a 64-bit shift (valid range: 0..=63)"
+                        ))
+                        .with_label(r, "shift amount outside 0..=63")
+                        .with_note("a shift computes at 64 bits; shift by an amount below 64".to_string())
+                        .with_code(kryos_errors::codes::E0115),
+                    );
                 }
             }
         }
@@ -8388,6 +8540,13 @@ impl TypeChecker {
                     Expr::Identifier { name, .. } => Some(name.clone()),
                     _ => None,
                 };
+                // The declared slot this call's result lands in, if any (read before the
+                // arguments are inferred: a nested `let` inside one would replace it).
+                let expected_slot: Option<Type> = self
+                    .expected_call_slot
+                    .as_ref()
+                    .filter(|(sp, _)| *sp == *span)
+                    .map(|(_, t)| t.clone());
 
                 // Capability-row inference (Stage 1): a direct call to a
                 // GATED BUILTIN charges its capability bit by NAME (the
@@ -8630,6 +8789,7 @@ impl TypeChecker {
                             // First argument's type, kept for the builtin
                             // `contains` shape gate after its needle is typed.
                             let mut contains_first: Option<Type> = None;
+                            let mut deferred_konst: Vec<(usize, Type, Type, Type, Vec<Span>)> = Vec::new();
                             for (i, (arg, param_ty)) in
                                 args.iter().zip(params.iter()).enumerate()
                             {
@@ -8707,6 +8867,16 @@ impl TypeChecker {
                                 // flows into (`passthrough`).
                                 let widen_arg = self.is_builtin_minmax(callee_name_str.as_deref())
                                     && matches!(self.ranges.get(&arg.span()), Some(RVal::Int(_)));
+                                // A constant argument of a bare generic parameter `T` that nothing
+                                // decided yet: its literal type (i64) must not decide `T` before the
+                                // other arguments and the result's slot have had their say.
+                                if let Some((var, konsts)) = (!widen_arg)
+                                    .then(|| self.undecided_generic_konst(callee_name_str.as_deref(), param_ty, arg, &arg_ty))
+                                    .flatten()
+                                {
+                                    deferred_konst.push((i, param_ty.clone(), arg_ty.clone(), var, konsts));
+                                    continue;
+                                }
                                 let held = if widen_arg { self.ranges.remove(&arg.span()) } else { None };
                                 // LEDGER items 40 / 6: last point a concrete type exists before `any` erasure.
                                 self.note_arg_store(
@@ -8820,6 +8990,7 @@ impl TypeChecker {
                                     }
                                 }
                             }
+                            self.settle_generic_konsts(&deferred_konst, args, ret, expected_slot.as_ref(), callee_name_str.as_deref());
                         }
                         *ret.clone()
                     }
@@ -10240,6 +10411,15 @@ impl TypeChecker {
                     self.env.push_scope();
                     self.check_arm_variant_typo(&arm.pattern, &subject_ty);
                     self.bind_pattern(&arm.pattern, &subject_ty);
+                    // The guard is an expression like any other, typed with the pattern's
+                    // bindings in scope: an undefined name is an error, it must be `bool`, and
+                    // the range and constant-folding rules apply inside it.
+                    if let Some(g) = &arm.guard {
+                        let gty = self.infer_expr(g);
+                        if let Err(diag) = self.engine.unify(&Type::Bool, &gty, g.span()) {
+                            self.diagnostics.push(diag);
+                        }
+                    }
                     let arm_ty = self.infer_expr(&arm.body);
                     // An arm body that diverges (always returns/throws) does
                     // not contribute to the match expression's type.  This

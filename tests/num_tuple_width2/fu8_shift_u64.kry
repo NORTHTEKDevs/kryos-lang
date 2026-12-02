@@ -1,0 +1,9 @@
+// Follow-up 8: a constant shift amount beside a u64 operand is folded as u64 (round 6 behavior),
+// and it must still be within 0..=63.
+fn main() {
+    let x: u64 = 18446744073709551615
+    println("{x >> (18446744073709551615 % 64)}")
+    println("{x >> (9223372036854775808 / 9223372036854775808)}")
+    let y: u64 = x >> (18446744073709551615 / 288230376151711744)
+    println("{y}")
+}
