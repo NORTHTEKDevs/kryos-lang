@@ -173,6 +173,10 @@ pub struct TypeChecker {
     /// (`flow_lit`, called from every store hook), which needs the literal VALUES
     /// that the type alone (`i64`) has lost.
     lit_shapes: std::collections::HashMap<Span, LitShape>,
+    /// Binops whose integer literal did not fit the other operand's narrow type and was widened
+    /// (D1): the spans whose own shapes carry the literal. Read by `record_lit_shape`.
+    widened_ops: std::collections::HashMap<Span, Vec<Span>>,
+    flow_depth: u32,
     /// Spans an out-of-range literal was already reported at.
     lit_range_reported: std::collections::HashSet<Span>,
     /// Spans of expressions whose resolved type is exported to the MIR even when
@@ -438,6 +442,10 @@ enum LitShape {
     Struct(String, Vec<(String, Span)>),
     /// `Some(x)` / `Ok(x)` / `Err(x)` (also `Option.Some(x)`): the variant name and the argument spans.
     Ctor(String, Vec<Span>),
+    /// The value is one of (or computed from) these sub-expressions: a block / `if` / `match`
+    /// result, a widened binop (`u8 + 300`), a generic call returning its argument's type.
+    /// Flowing into a slot is flowing every one of them.
+    Join(Vec<Span>),
 }
 
 /// How a value reaches a slot whose declared type is, or contains, `any`.
@@ -1008,6 +1016,8 @@ impl TypeChecker {
             resolved_let_types: std::collections::HashMap::new(),
             exported_expr_types: Vec::new(),
             lit_shapes: std::collections::HashMap::new(),
+            widened_ops: std::collections::HashMap::new(),
+            flow_depth: 0,
             lit_range_reported: std::collections::HashSet::new(),
             forced_export_spans: std::collections::HashSet::new(),
             access_types: std::collections::HashMap::new(),
@@ -6502,7 +6512,7 @@ impl TypeChecker {
             }
             Expr::UnaryOp { op: UnOp::Neg, operand, .. } => {
                 if let Expr::IntLiteral { value, .. } = operand.as_ref() {
-                    self.range_check_value(&slot, -(*value as i128), None, span)
+                    self.range_check_value(&slot, -((*value as u64) as i128), None, span)
                 }
             }
             _ => {}
@@ -6515,6 +6525,13 @@ impl TypeChecker {
     /// slot reads back as unsigned. A NEGATED literal stays negative and is
     /// rejected for an unsigned slot. Reported once per span.
     fn range_check_value(&mut self, slot: &Type, v: i128, raw: Option<i64>, span: Span) {
+        self.range_check_value_ex(slot, v, raw, span, false)
+    }
+
+    /// `strict_i64`: the literal is a source EXPRESSION (not a pattern, where `-1` arrives as a
+    /// negative `IntLiteral` and cannot be told from a bit-cast `u64`), so an `i64` slot is
+    /// range-checked too.
+    fn range_check_value_ex(&mut self, slot: &Type, v: i128, raw: Option<i64>, span: Span, strict_i64: bool) {
         let (min, max): (i128, i128) = match slot {
             Type::I8 => (i8::MIN as i128, i8::MAX as i128),
             Type::I16 => (i16::MIN as i128, i16::MAX as i128),
@@ -6523,10 +6540,13 @@ impl TypeChecker {
             Type::U16 => (0, u16::MAX as i128),
             Type::U32 => (0, u32::MAX as i128),
             Type::U64 => (0, u64::MAX as i128),
+            Type::I64 if strict_i64 => (i64::MIN as i128, i64::MAX as i128),
             _ => return,
         };
+        // A bare literal above `i64::MAX` was bit-cast negative by the parser: its value is the
+        // unsigned reading, which no signed slot holds (never silently wrap).
         let v = match raw {
-            Some(r) if min == 0 && r < 0 => r as u64 as i128,
+            Some(r) if r < 0 && (min == 0 || strict_i64) => r as u64 as i128,
             _ => v,
         };
         if v < min || v > max {
@@ -7109,6 +7129,18 @@ impl TypeChecker {
             Expr::StaticMethodCall { method, args, .. } => {
                 Some(LitShape::Ctor(method.clone(), args.iter().map(|e| e.span()).collect()))
             }
+            Expr::Block { block, .. } | Expr::UnsafeBlock { body: block, .. } => {
+                block_tail_span(block).map(|sp| LitShape::Join(vec![sp]))
+            }
+            Expr::IfExpr { then_branch, else_branch: Some(else_blk), .. } => {
+                match (block_tail_span(then_branch), block_tail_span(else_blk)) {
+                    (Some(a), Some(b)) => Some(LitShape::Join(vec![a, b])),
+                    (Some(a), None) | (None, Some(a)) => Some(LitShape::Join(vec![a])),
+                    _ => None,
+                }
+            }
+            Expr::MatchExpr { arms, .. } => Some(LitShape::Join(arms.iter().map(|a| a.body.span()).collect())),
+            Expr::BinaryOp { span, .. } => self.widened_ops.get(span).cloned().map(LitShape::Join),
             // `Enum.Variant(x)` parses as a method call on the capitalized enum name.
             Expr::MethodCall { object, method, args, .. }
                 if matches!(object.as_ref(), Expr::Identifier { name, .. } if name.starts_with(|c: char| c.is_ascii_uppercase())) =>
@@ -7116,6 +7148,23 @@ impl TypeChecker {
                 Some(LitShape::Ctor(method.clone(), args.iter().map(|e| e.span()).collect()))
             }
             _ => None,
+        };
+        // A node synthesized for an `else if` shares its parent's span: keep the shapes of both
+        // (union) and never point a `Join` at its own span.
+        let shape = match shape {
+            Some(LitShape::Join(mut spans)) => {
+                let own = expr.span();
+                spans.retain(|s| *s != own);
+                if let Some(LitShape::Join(old)) = self.lit_shapes.get(&own) {
+                    for o in old {
+                        if !spans.contains(o) {
+                            spans.push(*o);
+                        }
+                    }
+                }
+                if spans.is_empty() { None } else { Some(LitShape::Join(spans)) }
+            }
+            other => other,
         };
         match shape {
             Some(sh) => {
@@ -7133,11 +7182,27 @@ impl TypeChecker {
     /// field, payload, argument, return, operand). Recurses through the literal
     /// shape against the slot's shape.
     fn flow_lit(&mut self, slot: &Type, span: Span) {
+        // Shapes are keyed by span and a synthesized node can share its parent's span: a hard
+        // bound keeps a self-referential `Join` from recursing.
+        if self.flow_depth > 48 {
+            return;
+        }
+        self.flow_depth += 1;
+        self.flow_lit_inner(slot, span);
+        self.flow_depth -= 1;
+    }
+
+    fn flow_lit_inner(&mut self, slot: &Type, span: Span) {
         let Some(shape) = self.lit_shapes.get(&span).cloned() else { return };
         let slot = self.engine.resolve(slot);
         match shape {
-            LitShape::Int(v) => self.range_check_value(&slot, v as i128, Some(v), span),
-            LitShape::NegInt(v) => self.range_check_value(&slot, -(v as i128), None, span),
+            LitShape::Int(v) => self.range_check_value_ex(&slot, v as i128, Some(v), span, true),
+            LitShape::NegInt(v) => self.range_check_value_ex(&slot, -((v as u64) as i128), None, span, true),
+            LitShape::Join(spans) => {
+                for sp in spans.iter() {
+                    self.flow_lit(&slot, *sp);
+                }
+            }
             LitShape::Seq(elems) => match &slot {
                 Type::Tuple { elements } if elements.len() == elems.len() => {
                     for (t, sp) in elements.clone().iter().zip(elems.iter()) {
@@ -7189,6 +7254,14 @@ impl TypeChecker {
                 };
                 if let (Some(t), Some(sp)) = (inner, args.first()) {
                     self.flow_lit(&t, *sp);
+                } else if let Some(ps) = self.generic_passthrough_args(&variant) {
+                    // `g(300)` with `fn g<T>(x: T) -> T` (also `min` / `max`): the call's value
+                    // IS those arguments, so they meet the slot the call result flows into.
+                    for i in ps {
+                        if let Some(sp) = args.get(i) {
+                            self.flow_lit(&slot, *sp);
+                        }
+                    }
                 } else if let Type::Enum { name, generics } = &slot {
                     // A user (or stdlib) enum payload constructor: each argument meets its
                     // payload type under the slot's instance.
@@ -7207,6 +7280,61 @@ impl TypeChecker {
                     }
                 }
             }
+        }
+    }
+
+    /// The builtin `min` / `max` (not a user function of the same name).
+    fn is_builtin_minmax(&self, name: Option<&str>) -> bool {
+        matches!(name, Some("min" | "max"))
+            && self.env.lookup_function(name.unwrap_or("")).is_some_and(|s| s.own_cap_var == self.builtin_cap_var)
+    }
+
+    /// The argument positions a call to `name` passes through as its result: for a generic
+    /// function whose return type is a bare type parameter `T`, every parameter typed exactly `T`.
+    fn generic_passthrough_args(&self, name: &str) -> Option<Vec<usize>> {
+        let sig = self.env.lookup_function(name)?;
+        let Type::Var(rid) = &sig.ret else { return None };
+        if !sig.generic_var_ids.contains(rid) {
+            return None;
+        }
+        let idx: Vec<usize> = sig
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, t))| matches!(t, Type::Var(id) if id == rid))
+            .map(|(i, _)| i)
+            .collect();
+        if idx.is_empty() { None } else { Some(idx) }
+    }
+
+    /// The value of an integer literal expression at `span` (a bare or negated literal), as the
+    /// MATHEMATICAL value, when it is an `i64`-representable one (a literal above `i64::MAX`
+    /// is `None`: it has no wider home to widen into).
+    fn lit_int_value(&self, span: Span) -> Option<i128> {
+        match self.lit_shapes.get(&span)? {
+            LitShape::Int(v) if *v >= 0 => Some(*v as i128),
+            LitShape::NegInt(v) if *v >= 0 || *v == i64::MIN => Some(-((*v as u64) as i128)),
+            _ => None,
+        }
+    }
+
+    /// D1: does the integer literal at `lit` fail to fit the narrow integer type `other` while
+    /// fitting an `i64`? Such a literal WIDENS the operation (the narrow operand widens with it)
+    /// instead of being an E0111.
+    fn literal_widens(&mut self, other: &Type, lit: Span) -> bool {
+        let other = self.engine.resolve(other);
+        let (min, max): (i128, i128) = match other {
+            Type::I8 => (i8::MIN as i128, i8::MAX as i128),
+            Type::I16 => (i16::MIN as i128, i16::MAX as i128),
+            Type::I32 => (i32::MIN as i128, i32::MAX as i128),
+            Type::U8 => (0, u8::MAX as i128),
+            Type::U16 => (0, u16::MAX as i128),
+            Type::U32 => (0, u32::MAX as i128),
+            _ => return false,
+        };
+        match self.lit_int_value(lit) {
+            Some(v) => v < min || v > max,
+            None => false,
         }
     }
 
@@ -8130,6 +8258,17 @@ impl TypeChecker {
                                         self.accumulate_caps(&caps);
                                     }
                                 }
+                                // D1: a literal argument of the builtin `min` / `max` that does not
+                                // fit the other (narrow) argument widens the call -- the builtin
+                                // compares at 64 bits -- so it is not checked against the narrow
+                                // parameter type; the call's RESULT carries it to the slot it
+                                // flows into (`LitShape::Join` through `generic_passthrough_args`).
+                                let widen_arg = self.is_builtin_minmax(callee_name_str.as_deref())
+                                    && matches!(
+                                        self.lit_shapes.get(&arg.span()),
+                                        Some(LitShape::Int(_) | LitShape::NegInt(_))
+                                    );
+                                let held = if widen_arg { self.lit_shapes.remove(&arg.span()) } else { None };
                                 // LEDGER items 40 / 6: last point a concrete type exists before `any` erasure.
                                 self.note_arg_store(
                                     param_ty,
@@ -8137,11 +8276,16 @@ impl TypeChecker {
                                     arg.span(),
                                     callee_name_str.as_deref().map(|n| (n, i)),
                                 );
+                                if let Some(sh) = held {
+                                    self.lit_shapes.insert(arg.span(), sh);
+                                }
                                 if let Err(diag) = self.engine.unify(param_ty, &arg_ty, arg.span())
                                 {
                                     self.diagnostics.push(diag);
                                 }
-                                self.check_int_literal_range(param_ty, arg, arg.span());
+                                if !widen_arg {
+                                    self.check_int_literal_range(param_ty, arg, arg.span());
+                                }
                                 // A polymorphic builtin's opaque `Type::Error`
                                 // param is DESIGNED to unify with any real
                                 // value type (`unify`'s "Error unifies with
@@ -10103,10 +10247,36 @@ impl TypeChecker {
         }
         let left_ty = self.infer_expr(left);
         let right_ty = self.infer_expr(right);
-        // A literal operand meets the OTHER operand's type (`a + 300` with `a: u8`).
+        // A literal operand meets the OTHER operand's type (`a + 300` with `a: u8`). One that does
+        // not fit a narrow operand WIDENS the operation in arithmetic and comparison (D1: never
+        // truncated; the widened arithmetic carries the literal's range to the slot it flows into,
+        // see `LitShape::Join`); everywhere else it is E0111.
+        self.widened_ops.remove(&span);
         if !matches!(op, BinOp::Shl | BinOp::Shr | BinOp::Pow | BinOp::And | BinOp::Or | BinOp::Pipe | BinOp::MatMul) {
-            self.flow_lit(&left_ty, right.span());
-            self.flow_lit(&right_ty, left.span());
+            let widenable = matches!(
+                op,
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
+                    | BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq
+            );
+            let arith = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod);
+            let mut carried: Vec<Span> = Vec::new();
+            for (lit, other_ty) in [(right, &left_ty), (left, &right_ty)] {
+                if widenable && self.literal_widens(other_ty, lit.span()) {
+                    if arith {
+                        carried.push(lit.span());
+                    }
+                } else if matches!(self.lit_shapes.get(&lit.span()), Some(LitShape::Join(_))) {
+                    // A value, not a literal: widened arithmetic keeps its literals' ranges.
+                    if arith && self.widened_ops.contains_key(&lit.span()) {
+                        carried.push(lit.span());
+                    }
+                } else {
+                    self.flow_lit(other_ty, lit.span());
+                }
+            }
+            if !carried.is_empty() {
+                self.widened_ops.insert(span, carried);
+            }
         }
 
         match op {
@@ -13323,6 +13493,14 @@ fn arm_body_diverges(body: &Expr) -> bool {
 /// a value. Used to exclude a divergent if/match branch from value-type
 /// unification: a branch that only ever throws/returns contributes no
 /// type, and the expression's type comes from the other branch(es).
+/// The span of a block's value expression (its last statement, when that is an expression).
+fn block_tail_span(block: &Block) -> Option<Span> {
+    match block.stmts.last() {
+        Some(Stmt::Expr { expr, .. }) => Some(expr.span()),
+        _ => None,
+    }
+}
+
 fn block_diverges(block: &Block) -> bool {
     block.stmts.last().is_some_and(stmt_diverges)
 }

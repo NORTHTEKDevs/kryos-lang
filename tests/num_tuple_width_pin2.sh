@@ -7,6 +7,9 @@
 # instance wraps at the declared width). wide.kry: u64 above 2^63 into an i64 slot is a bit-cast,
 # negative i8 / i16 / i32 sign-extend. Expected files are the value-semantic answers.
 # Follow-up 3 (coerce_*.kry, num_tuple_width2_err/): one coercion step; every sink, every shape; narrow-literal E0111.
+# Follow-up 4 (d1_*, f2_*, f3_*, f4_*, f5_*): a literal that does not fit a narrow operand widens arithmetic and
+# comparison (D1) and the widened result is range-checked where it lands; u64 min/max with a literal first; container
+# stores cut to the element width; LLVM min/max into a narrow slot; E0111 through block / if / match / generic call; i64.
 # Follow-up (A5 residuals): narrowing a tuple truncates and re-extends at the move (narrow_*.kry), unsigned scalar
 # widening zero-extends (uwiden.kry), unsigned arrays sort unsigned (usort.kry). Each fixture runs on the JIT,
 # Cranelift AOT (`kryos build`, CL) and LLVM AOT (`kryos build --release`, LL).

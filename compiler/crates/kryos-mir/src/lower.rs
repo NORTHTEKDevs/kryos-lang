@@ -3327,6 +3327,13 @@ fn coerce_operand(
         if in_tuple {
             nt_scalar_cut(locals, pre, op, &a, &slot.target);
         } else {
+            // A container element / map value of a narrow integer type holds the value
+            // CUT to that width (truncated, then extended by the element's signedness), as a
+            // tuple element does: `push(bytes, wide)` stores `wide as u8`.
+            if slot.wide_slot && nt_int(&slot.target).is_some() {
+                nt_scalar_cut(locals, pre, op, &a, &slot.target);
+            }
+            let a = nt_local_ty(locals, op).unwrap_or(a);
             if slot.wide_slot {
                 coerce_scalar(locals, pre, op, &a, &MirType::I64, false);
             }
@@ -13564,6 +13571,20 @@ fn is_narrow_int_ty(t: &MirType) -> bool {
     )
 }
 
+/// True when the integer literal `v` (a parsed `i64`; above `i64::MAX` it arrives negative) is
+/// a value of the narrow integer type `t`.
+fn lit_fits_narrow(t: &MirType, v: i64) -> bool {
+    match t {
+        MirType::I8 => i8::try_from(v).is_ok(),
+        MirType::I16 => i16::try_from(v).is_ok(),
+        MirType::I32 => i32::try_from(v).is_ok(),
+        MirType::U8 => u8::try_from(v).is_ok(),
+        MirType::U16 => u16::try_from(v).is_ok(),
+        MirType::U32 => u32::try_from(v).is_ok(),
+        _ => true,
+    }
+}
+
 fn wider_int_type(lty: &MirType, rty: &MirType) -> MirType {
     fn rank(t: &MirType) -> Option<u8> {
         match t {
@@ -16601,13 +16622,15 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
                 // not the wrapped 0. Keeping the narrow type makes the result
                 // temp narrow, so the store-time ireduce masks it consistently,
                 // matching the documented narrow-int truncation-on-overflow.
+                // A literal that does NOT fit the narrow type (`u8 + 300`) widens the
+                // operation instead (D1): it falls through to the mixed-width promotion.
                 _ if is_narrow_int_ty(&lty)
-                    && matches!(right.as_ref(), ast::Expr::IntLiteral { .. }) =>
+                    && matches!(right.as_ref(), ast::Expr::IntLiteral { value, .. } if lit_fits_narrow(&lty, *value)) =>
                 {
                     lty.clone()
                 }
                 _ if is_narrow_int_ty(&rty)
-                    && matches!(left.as_ref(), ast::Expr::IntLiteral { .. }) =>
+                    && matches!(left.as_ref(), ast::Expr::IntLiteral { value, .. } if lit_fits_narrow(&rty, *value)) =>
                 {
                     rty.clone()
                 }
@@ -16663,8 +16686,12 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
                             if arg_ty == MirType::F64 {
                                 return MirType::F64;
                             }
-                            // `min` / `max` of `u64` compare and print unsigned.
-                            if arg_ty == MirType::U64 && matches!(name.as_str(), "min" | "max") {
+                            // `min` / `max` of `u64` compare and print unsigned, whichever
+                            // argument (a literal first, `max(9223372036854775808, c64)`) is it.
+                            if matches!(name.as_str(), "min" | "max")
+                                && (arg_ty == MirType::U64
+                                    || args.get(1).is_some_and(|a| infer_expr_type(ctx, a) == MirType::U64))
+                            {
                                 return MirType::U64;
                             }
                         }

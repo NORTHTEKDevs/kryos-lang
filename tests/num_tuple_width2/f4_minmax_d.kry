@@ -1,0 +1,7 @@
+fn src() -> i64 { return 4886719437 }
+fn main() {
+    let a: u8 = src()
+    let mx: u8 = max(src(), a)
+    let w: i64 = mx
+    println("{w}")
+}

@@ -7358,15 +7358,23 @@ impl LlvmCodegen {
                                 };
                                 let cmp = self.next_temp();
                                 self.emit_line(&format!("  {cmp} = icmp {cmp_op} i64 {a}, {b}"));
-                                if is_mutable {
-                                    let tmp = self.next_temp();
-                                    self.emit_line(&format!("  {tmp} = select i1 {cmp}, i64 {a}, i64 {b}"));
-                                    self.emit_line(&format!("  store i64 {tmp}, ptr %_{}.addr", dest.0));
+                                // The pick is an i64; a narrow destination (`m = max(m, a)` on a
+                                // `u8`) takes it truncated to ITS width. Storing the i64 into the
+                                // i8 slot overran it, and a fresh `%_N` of the wrong type failed
+                                // clang's type check.
+                                let tmp = self.next_temp();
+                                self.emit_line(&format!("  {tmp} = select i1 {cmp}, i64 {a}, i64 {b}"));
+                                let (picked, pty) = if matches!(dest_ty.as_str(), "i8" | "i16" | "i32") {
+                                    let t2 = self.next_temp();
+                                    self.emit_line(&format!("  {t2} = trunc i64 {tmp} to {dest_ty}"));
+                                    (t2, dest_ty.clone())
                                 } else {
-                                    self.emit_line(&format!(
-                                        "  %_{} = select i1 {cmp}, i64 {a}, i64 {b}",
-                                        dest.0
-                                    ));
+                                    (tmp, "i64".to_string())
+                                };
+                                if is_mutable {
+                                    self.emit_line(&format!("  store {pty} {picked}, ptr %_{}.addr", dest.0));
+                                } else {
+                                    self.emit_line(&format!("  %_{} = add {pty} {picked}, 0", dest.0));
                                 }
                             }
                         }

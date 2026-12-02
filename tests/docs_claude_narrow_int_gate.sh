@@ -13,4 +13,11 @@ grep -q 'E0111' "$root/CLAUDE.md" || { echo "FAIL docs_claude_narrow_int_gate: E
 grep -q 'range-checked in EVERY position' "$root/CLAUDE.md" || { echo "FAIL docs_claude_narrow_int_gate: every-position rule missing from CLAUDE.md"; exit 1; }
 grep -q 'cover every' "$book" || { echo "FAIL docs_claude_narrow_int_gate: book pitfall not updated"; exit 1; }
 grep -q 'is a compile error, `E0111`, in every one of those positions' "$ref" || { echo "FAIL docs_claude_narrow_int_gate: language reference (3.1) not updated"; exit 1; }
+# D1: a literal that does not fit a narrow binop operand widens the operation (never truncates, never silently wraps).
+grep -q 'BINOP RULE (D1)' "$root/CLAUDE.md" || { echo "FAIL docs_claude_narrow_int_gate: D1 binop rule missing from CLAUDE.md"; exit 1; }
+grep -q 'WIDENS the operation' "$book" || { echo "FAIL docs_claude_narrow_int_gate: D1 rule missing from the book pitfall"; exit 1; }
+grep -q 'WIDENS the operation instead of truncating (decision D1)' "$ref" || { echo "FAIL docs_claude_narrow_int_gate: D1 rule missing from language reference (3.1)"; exit 1; }
+if grep -qF 'a binop operand (`a + 300` with `a: u8`' "$root/CLAUDE.md" "$book"; then
+  echo "FAIL docs_claude_narrow_int_gate: stale claim that a + 300 (a: u8) is an E0111 binop operand"; exit 1
+fi
 echo "PASS docs_claude_narrow_int_gate"
