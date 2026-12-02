@@ -1,0 +1,7 @@
+// expect: E0115
+// a top-level u8 constant shifted so a set bit leaves the type
+let U: u8 = 255
+fn main() {
+    let b: u8 = U << 1
+    println("{b}")
+}

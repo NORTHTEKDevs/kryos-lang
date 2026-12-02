@@ -537,6 +537,16 @@ that is not a value of the operation's type
 (`let x: i64 = (18446744073709551615 - 1) / 2`), or a value that does not fit
 the slot it lands in (`let x: u8 = 1 << 8`), is E0111 instead.
 
+A top-level constant of a declared 64-bit type is a constant operand of that
+type wherever it is used: with `let K: u64 = 18446744073709551615`, `K + 1` and
+`K * 2` are E0115 (never `0`), with `let Z: u64 = 0`, `Z - 1` is E0115, and with
+`let I: i64 = 9223372036854775807`, `I + 1` is E0115 (never `i64::MIN`); `K / 2`,
+`K % 10`, `K >> 60`, `K > 5` and `K - 1` keep their values. A top-level
+initializer that uses a constant (`let L: u64 = K + 1`) is checked the same way.
+Negating a constant `u64` (`-K`, `-(5 as u64)`) has no value and is E0115, and
+so is shifting a constant `u8` / `u16` / `u32` left so a set bit leaves its width
+(`(1 as u8) << 8`, a top-level `let U: u8 = 255` then `U << 1`).
+
 The message names the step that overflowed and its type
 (`` `9223372036854775807 * 2` overflows `i64` ``) and how to fix it: reorder the
 operations so no step leaves the type (add before you subtract in u64), compute

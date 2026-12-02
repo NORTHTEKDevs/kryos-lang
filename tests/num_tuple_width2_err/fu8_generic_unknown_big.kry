@@ -1,0 +1,9 @@
+// expect: E0111
+// T of an unannotated generic call cannot be determined: the constant is an i64 operation and rejected
+fn id<T>(x: T) -> T {
+    x
+}
+fn main() {
+    let z = id(9223372036854775808 + 1)
+    println("{z}")
+}

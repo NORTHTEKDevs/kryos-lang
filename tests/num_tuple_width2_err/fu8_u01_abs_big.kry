@@ -1,0 +1,6 @@
+// expect: E0111
+// finding 5 (kept): abs of a constant is computed as i64, so a literal above i64::MAX is rejected
+fn main() {
+    let a: u64 = abs(9223372036854775808 + 0)
+    println("{a}")
+}

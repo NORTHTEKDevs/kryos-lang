@@ -1,0 +1,5 @@
+// expect-warn: always true.*-1
+fn main() {
+    let x: u8 = 5
+    println("{x > -1}")
+}

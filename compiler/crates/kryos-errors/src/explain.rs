@@ -753,6 +753,12 @@ value in that type. The message names the step and its type:
     let i: i64 = 5 << 62                    // set bits are shifted out of 64 bits
     let x: u64 = 7
     let j = x >> 64                         // a constant amount beside a value, too
+    let K: u64 = 18446744073709551615       // a top-level constant keeps its type:
+    let k1 = K + 1                          // `18446744073709551615 + 1` overflows `u64` (also K * 2)
+    let Z: u64 = 0
+    let k2 = Z - 1                          // `0 - 1` underflows `u64`
+    let k3 = -K                             // a u64 has no negation (also `-(5 as u64)`)
+    let k4: u8 = (1 as u8) << 8             // a set bit leaves the u8 (also a u8 constant `U << 1`)
 
 An operand that is not a value of the operation's type (a literal above
 i64::MAX in an i64 operation: `let x: i64 = (18446744073709551615 - 1) / 2`)

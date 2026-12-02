@@ -1,0 +1,6 @@
+// expect: E0115
+// i64 MAX constant plus 1 is E0115, never i64::MIN
+let I: i64 = 9223372036854775807
+fn main() {
+    println("{I + 1}")
+}

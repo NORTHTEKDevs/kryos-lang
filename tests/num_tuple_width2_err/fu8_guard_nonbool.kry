@@ -1,0 +1,10 @@
+// expect: E0100
+// a guard must be bool
+fn main() {
+    let v: i64 = 7
+    let r = match v {
+        n if n + 1 => 1
+        _ => 2
+    }
+    println("{r}")
+}

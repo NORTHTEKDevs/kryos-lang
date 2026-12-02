@@ -148,6 +148,9 @@ pub struct BuiltinMethodSugar {
     /// their value: each is replaced by that literal, so the backends (which compute a
     /// literal-only `/ % >>` signed) produce exactly the folded value.
     consts: std::collections::HashMap<(usize, Span), i64>,
+    /// The folded operations among `consts` whose operand is a top-level u64 constant: their
+    /// value is a u64 wherever it lands (`println("{K - 1}")`), so the replacement is `value as u64`.
+    typed_u64: HashSet<(usize, Span)>,
     /// Constant arguments of a generic parameter the checker decided as u64 (keyed by
     /// declaration and span): each is converted `as u64`, so the call is instantiated at u64.
     u64_casts: HashSet<(usize, Span)>,
@@ -174,6 +177,10 @@ impl BuiltinMethodSugar {
 
     pub(crate) fn insert_const(&mut self, key: (usize, Span), value: i64) {
         self.consts.insert(key, value);
+    }
+
+    pub(crate) fn mark_const_u64(&mut self, key: (usize, Span)) {
+        self.typed_u64.insert(key);
     }
 
     pub(crate) fn insert_u64_cast(&mut self, key: (usize, Span)) {
@@ -209,7 +216,12 @@ fn elaborate_consts(module: &mut Module, sugar: &BuiltinMethodSugar) -> Vec<Diag
         let key = if sugar.consts.contains_key(&(decl, span)) { (decl, span) } else { (0, span) };
         if let Some(&value) = sugar.consts.get(&key) {
             if !matches!(e, Expr::IntLiteral { .. }) {
-                *e = Expr::IntLiteral { value, span };
+                let lit = Expr::IntLiteral { value, span };
+                *e = if sugar.typed_u64.contains(&key) {
+                    Expr::Cast { expr: Box::new(lit), ty: kryos_ast::TypeExpr::Simple { name: "u64".to_string(), span }, span }
+                } else {
+                    lit
+                };
             }
             applied.insert(key);
         }

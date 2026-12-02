@@ -1,0 +1,7 @@
+// expect: E0115
+// expect-msg: `18446744073709551615 \+ 1` overflows `u64`
+// the E0115 message names the step and the u64 type it computes in
+fn main() {
+    let a: u64 = (18446744073709551615 + 1) / 2
+    println("{a}")
+}

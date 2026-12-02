@@ -175,6 +175,16 @@ impl TypeEnv {
         None
     }
 
+    /// Is `name` bound in the global (module-level) scope, with no inner binding shadowing it?
+    pub fn is_global_var(&self, name: &str) -> bool {
+        for (i, scope) in self.scopes.iter().enumerate().rev() {
+            if scope.variables.contains_key(name) {
+                return i == 0;
+            }
+        }
+        false
+    }
+
     // ── Functions ─────────────────────────────────────────────────────
 
     /// Define a function signature in the current scope.

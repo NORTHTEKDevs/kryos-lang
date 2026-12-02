@@ -189,6 +189,14 @@ pub struct TypeChecker {
     /// The reading each constant operation took (true: u64), so a value seen twice (a tuple
     /// projection, a generic passthrough) is judged one way.
     konst_choice: std::collections::HashMap<(usize, Span), bool>,
+    /// Immutable top-level integer constants of a declared 64-bit type: name -> (value, is u64).
+    /// A use in arithmetic is a constant operand folded exactly in that type (`range::Iv::fix`).
+    global_konsts: std::collections::HashMap<String, (i128, bool)>,
+    /// Immutable top-level constants of a narrower integer type: name -> (value, type); only a
+    /// constant shift reads it (`narrow_const_shl`).
+    global_narrow_konsts: std::collections::HashMap<String, (i128, Type)>,
+    /// How many always-true / always-false comparison warnings were issued (capped).
+    cmp_never_warned: u32,
     /// The declared slot of the expression being inferred (a `let` annotation), keyed by the
     /// expression's span: a generic call there with result type `T` takes `T` from it.
     expected_call_slot: Option<(Span, Type)>,
@@ -1012,6 +1020,9 @@ impl TypeChecker {
             int_tys: std::collections::HashMap::new(),
             lit_range_reported: std::collections::HashSet::new(),
             konst_pending: std::collections::HashMap::new(),
+            global_konsts: std::collections::HashMap::new(),
+            global_narrow_konsts: std::collections::HashMap::new(),
+            cmp_never_warned: 0,
             konst_choice: std::collections::HashMap::new(),
             expected_call_slot: None,
             forced_export_spans: std::collections::HashSet::new(),
@@ -3811,6 +3822,21 @@ impl TypeChecker {
                 } else {
                     self.infer_expr(value)
                 };
+                self.global_konsts.remove(name);
+                self.global_narrow_konsts.remove(name);
+                if !*mutable {
+                    let nt = self.engine.resolve(&resolved_ty);
+                    if let (true, Some(RVal::Int(iv)), Some(tr)) =
+                        (range::is_narrow(&nt), self.ranges.get(&value.span()), range::int_range(&nt))
+                    {
+                        if let Some(v) = iv.konst().filter(|v| range::fits(tr, (*v, *v))) {
+                            self.global_narrow_konsts.insert(name.clone(), (v, nt));
+                        }
+                    }
+                    if let Some(kv) = self.global_konst_value(&resolved_ty, value.span()) {
+                        self.global_konsts.insert(name.clone(), kv);
+                    }
+                }
                 if *mutable {
                     self.env.define_var_mut(name.clone(), resolved_ty);
                 } else {
@@ -6591,12 +6617,15 @@ impl TypeChecker {
     /// (the generated code would otherwise compute a literal-only `/ % >>` signed). No value in
     /// the chosen type is E0111 (an operand that is not a value of it) or E0115 (the operation).
     fn resolve_konst(&mut self, key: (usize, Span), k: &range::Konst, unsigned: bool) -> Option<i128> {
-        let use_u = *self.konst_choice.entry(key).or_insert(unsigned && !k.neg);
+        let use_u = *self.konst_choice.entry(key).or_insert(k.fix.unwrap_or(unsigned && !k.neg));
         self.konst_pending.remove(&key);
         match if use_u { k.u } else { k.i } {
             Ok(v) => {
                 if use_u {
                     self.builtin_sugar.insert_const(key, v as u64 as i64);
+                    if k.fix == Some(true) {
+                        self.builtin_sugar.mark_const_u64(key);
+                    }
                 }
                 Some(v)
             }
@@ -6802,6 +6831,24 @@ impl TypeChecker {
         self.diagnostics.push(d.with_code(kryos_errors::codes::E0115));
     }
 
+    /// The value of the initializer at `span` of an immutable top-level constant of type `ty`,
+    /// when `ty` is i64 or u64 and the initializer is one constant that fits it (anything else
+    /// was reported where the initializer met its slot).
+    fn global_konst_value(&mut self, ty: &Type, span: Span) -> Option<(i128, bool)> {
+        let unsigned = match self.engine.resolve(ty) {
+            Type::U64 => true,
+            Type::I64 => false,
+            _ => return None,
+        };
+        let Some(RVal::Int(iv)) = self.ranges.get(&span) else { return None };
+        let v = match iv.k {
+            Some(k) => if unsigned { k.u } else { k.i }.ok()?,
+            None => iv.konst()?,
+        };
+        let dom = if unsigned { range::U64_RANGE } else { range::I64_RANGE };
+        range::fits(dom, (v, v)).then_some((v, unsigned))
+    }
+
     /// The value of a new constant operation `k`, whose operands `parts` are consumed by it (an
     /// operand that was itself an operation is now judged only as part of this one).
     fn konst_rv(&mut self, k: range::Konst, parts: &[&Iv]) -> RVal {
@@ -6846,6 +6893,120 @@ impl TypeChecker {
             }
             _ => None,
         }
+    }
+
+    /// `-(5 as u64)`: negating a constant u64 has no value (E0115, never a silent wrap).
+    fn neg_u64_cast(&mut self, operand: &Expr, span: Span) {
+        let Expr::Cast { expr: inner, ty: TypeExpr::Simple { name, .. }, .. } = operand else { return };
+        let Some(v) = self.int_val(inner.span()).and_then(|iv| iv.konst()).filter(|v| *v != 0 && name == "u64") else { return };
+        if !self.lit_range_reported.insert(span) {
+            return;
+        }
+        self.diagnostics.push(
+            Diagnostic::error(format!(
+                "this arithmetic operation will overflow: `-({v})` overflows `u64` (valid range: 0..=18446744073709551615)"
+            ))
+            .with_label(span, "negation of a constant u64")
+            .with_note("a u64 has no negative values; use an i64 value if a signed result is meant".to_string())
+            .with_code(kryos_errors::codes::E0115),
+        );
+    }
+
+    /// A constant shifted left in a narrow type (`(1 as u8) << 8`, a top-level `let U: u8 = ..`
+    /// shifted): a set bit pushed out of the type's width is E0115, never silently dropped.
+    fn narrow_const_shl(&mut self, left: &Expr, right: &Expr, span: Span) {
+        let (v, ty) = match left {
+            Expr::Cast { expr, ty, .. } => {
+                let t = match ty {
+                    TypeExpr::Simple { name, .. } => match name.as_str() {
+                        "i8" => Type::I8,
+                        "i16" => Type::I16,
+                        "i32" => Type::I32,
+                        "u8" => Type::U8,
+                        "u16" => Type::U16,
+                        "u32" => Type::U32,
+                        _ => return,
+                    },
+                    _ => return,
+                };
+                let Some(tr) = range::int_range(&t).filter(|_| range::is_narrow(&t)) else { return };
+                let Some(x) = self.int_val(expr.span()).and_then(|iv| iv.konst()) else { return };
+                // the cast truncates to the type first: that is the explicit route
+                let w = (tr.1 - tr.0) + 1;
+                (if x >= tr.0 && x <= tr.1 { x } else { (x - tr.0).rem_euclid(w) + tr.0 }, t)
+            }
+            Expr::Identifier { name, .. } if self.env.is_global_var(name) => match self.global_narrow_konsts.get(name) {
+                Some((v, t)) => (*v, t.clone()),
+                None => return,
+            },
+            _ => return,
+        };
+        let Some(n) = self.int_val(right.span()).and_then(|iv| iv.konst()) else { return };
+        let Some((min, max)) = range::int_range(&ty) else { return };
+        if !(0..=63).contains(&n) {
+            return;
+        }
+        let shifted = v.checked_mul(1i128 << n);
+        if shifted.is_some_and(|m| m >= min && m <= max) || !self.lit_range_reported.insert(span) {
+            return;
+        }
+        let ty_name = format!("{ty:?}").to_lowercase();
+        self.diagnostics.push(
+            Diagnostic::error(format!(
+                "this shift loses bits: `{v} << {n}` does not fit `{ty_name}` ({min}..={max}) in a constant expression"
+            ))
+            .with_label(span, "set bits shifted out of the type")
+            .with_note(format!(
+                "use a wider type (`{v} as i64`), or shift on a non-constant value if truncation is intended"
+            ))
+            .with_code(kryos_errors::codes::E0115),
+        );
+    }
+
+    /// A narrow integer compared with a constant outside its range (`x < 300` with `x: u8`): the
+    /// comparison widens and is the same for every value of `x`. Warned (never an error: the
+    /// widened comparison is well defined). `lit_left`: the constant is the left operand.
+    fn warn_cmp_never(&mut self, op: BinOp, lit_left: bool, ty: &Type, iv: &Iv) {
+        if !self.lit_range_reported.insert(iv.lo_sp) {
+            return;
+        }
+        let Some((min, max)) = range::int_range(ty) else { return };
+        // A long chain of such tests must not bury the errors: the first few are shown, one note says the rest are not.
+        self.cmp_never_warned += 1;
+        if self.cmp_never_warned > 8 {
+            if self.cmp_never_warned == 9 {
+                self.diagnostics.push(
+                    Diagnostic::warning("more always-true / always-false comparisons follow; they are not listed")
+                        .with_label(iv.lo_sp, "the same kind of comparison")
+                        .with_note("compare against a value in range, as the first warnings say".to_string()),
+                );
+            }
+            return;
+        }
+        // Judged as `x OP lit`: a left constant mirrors the operator.
+        let op = match (op, lit_left) {
+            (BinOp::Lt, true) => BinOp::Gt,
+            (BinOp::Gt, true) => BinOp::Lt,
+            (BinOp::LtEq, true) => BinOp::GtEq,
+            (BinOp::GtEq, true) => BinOp::LtEq,
+            (o, _) => o,
+        };
+        let above = iv.lo > max;
+        let always = match (op, above) {
+            (BinOp::Neq, _) => true,
+            (BinOp::Eq, _) => false,
+            (BinOp::Lt | BinOp::LtEq, above) => above,
+            (_, above) => !above,
+        };
+        let ty_name = format!("{ty:?}").to_lowercase();
+        self.diagnostics.push(
+            Diagnostic::warning(format!(
+                "this comparison is always {always}: the constant `{}` is outside the range of `{ty_name}` ({min}..={max})",
+                iv.lo
+            ))
+            .with_label(iv.lo_sp, "constant outside the operand's range")
+            .with_note(format!("a `{ty_name}` can never equal or reach it; compare against a value in range, or widen the operand with `as`")),
+        );
     }
 
     /// R5: a comparison of a 64-bit operand against a literal no value of that type can equal.
@@ -7471,11 +7632,11 @@ impl TypeChecker {
     fn record_range(&mut self, expr: &Expr) {
         let rv: Option<RVal> = match expr {
             Expr::IntLiteral { value, span } => Some(RVal::Int(Iv::lit((*value as u64) as i128, *span))),
-            Expr::UnaryOp { op: UnOp::Neg, operand, span } => match self.ranges.get(&operand.span()).cloned() {
+            Expr::UnaryOp { op: UnOp::Neg, operand, span } => match { self.neg_u64_cast(operand, *span); self.ranges.get(&operand.span()).cloned() } {
                 // The negation of a constant operation, or of a negated constant, is a constant
                 // operation too (`-(-9223372036854775808)` overflows i64). A negated literal
                 // (`-9223372036854775808`) is how a negative constant is written: its value.
-                Some(RVal::Int(iv)) if iv.k.is_some() || (iv.neg && iv.konst().is_some()) => {
+                Some(RVal::Int(iv)) if iv.k.is_some() || iv.fix.is_some() || (iv.neg && iv.konst().is_some()) => {
                     range::fold_unary(range::KOp::Neg, &iv, *span).map(|k| self.konst_rv(k, &[&iv]))
                 }
                 Some(RVal::Int(iv)) => Some(RVal::Int(Iv {
@@ -7488,10 +7649,15 @@ impl TypeChecker {
                     urange: iv.urange.map(|(l, h)| (-h, -l)),
                     neg: true,
                     k: None,
+                    fix: iv.fix,
                 })),
                 _ => None,
             },
             Expr::Lambda { body, .. } => self.ranges.get(&body.span()).cloned().map(|r| RVal::Closure(Box::new(r))),
+            // A top-level integer constant is a constant operand of its declared type.
+            Expr::Identifier { name, span } if self.env.is_global_var(name) => {
+                self.global_konsts.get(name).map(|&(v, u)| RVal::Int(Iv::of_const(v, u, *span)))
+            }
             // A binary operator's range is computed where its operand types are known.
             Expr::BinaryOp { .. } => return,
             Expr::TupleLiteral { elements, .. } => {
@@ -7812,16 +7978,26 @@ impl TypeChecker {
                 continue;
             }
             if other_iv.is_some() {
-                // Two literal-derived operands: no 64-bit type holds a value past the `i64` range.
-                self.check_iv(&Type::I64, iv);
+                // Two literal-derived operands: no 64-bit type holds a value past the `i64` range
+                // (a u64 constant beside them is a u64 comparison).
+                let both = if iv.fix == Some(true) || other_iv.as_ref().and_then(|o| o.fix) == Some(true) { Type::U64 } else { Type::I64 };
+                self.check_iv(&both, iv);
             } else if range::is_narrow(other_ty) {
                 let t = range::int_range(other_ty)?;
                 let h = (iv.lo, iv.hi);
+                if cmp && iv.konst().is_some() && !range::fits(t, h) && range::fits(range::I64_RANGE, h) {
+                    self.warn_cmp_never(op, side == 0, other_ty, iv);
+                }
                 if !widenable || !(range::fits(t, h) || range::fits(range::I64_RANGE, h)) {
                     self.check_iv(other_ty, iv);
                 }
             } else if matches!(other_ty, Type::I64 | Type::U64) {
                 if cmp {
+                    // A top-level constant of the other 64-bit type (`K > a`, `K: u64`, `a: i64`) is a
+                    // value of its own type, not a literal that must fit this operand: left unjudged as before.
+                    if iv.fix.is_some_and(|u| u != matches!(other_ty, Type::U64)) {
+                        continue;
+                    }
                     self.check_cmp_iv(other_ty, iv);
                 } else {
                     self.check_iv(other_ty, iv);
@@ -7911,7 +8087,7 @@ impl TypeChecker {
             return None;
         };
         let (lo, hi) = range::interval(aop, eff(&li, &lt, nl_r)?, eff(&ri, &rt, nr_r)?)?;
-        Some(RVal::Int(Iv { lo, hi, lo_sp: src.lo_sp, hi_sp: src.hi_sp, direct: false, any: false, urange: None, neg: false, k: None }))
+        Some(RVal::Int(Iv { lo, hi, lo_sp: src.lo_sp, hi_sp: src.hi_sp, direct: false, any: false, urange: None, neg: false, k: None, fix: None }))
     }
 
     /// The builtin `min` / `max` (not a user function of the same name).
@@ -8848,7 +9024,22 @@ impl TypeChecker {
                                         self.suppress_array_elem_unify.insert(*arr_span);
                                     }
                                 }
+                                // The slot this call's result lands in decides an undecided `T`;
+                                // an argument that is itself a generic call lands in `T`'s slot, so
+                                // it inherits that slot (at any nesting depth: each level hands
+                                // the next one the slot its own parameter has).
+                                let slot_before = self.expected_call_slot.clone();
+                                if let (Expr::FnCall { span: asp, .. }, Some(es)) = (arg, expected_slot.as_ref()) {
+                                    let unbound_param = matches!(param_ty, Type::Var(_)) && matches!(self.engine.resolve(param_ty), Type::Var(_));
+                                    if unbound_param {
+                                        let es = self.engine.resolve(es);
+                                        if let Some(t) = Self::bind_from(ret, &es, param_ty) {
+                                            self.expected_call_slot = Some((*asp, t));
+                                        }
+                                    }
+                                }
                                 let arg_ty = self.infer_call_arg(arg);
+                                self.expected_call_slot = slot_before;
                                 // LEDGER root R4 (spawn family). MIR `lower_coop_spawn` RUNS a
                                 // closure-literal argument's body on the cooperative task, so like
                                 // `spawn <lambda>` its row is charged to the enclosing frame (a plain
@@ -10876,6 +11067,9 @@ impl TypeChecker {
             if let Some(rv) = self.binop_range(op, span, left.span(), right.span(), &left_ty, &right_ty) {
                 self.ranges.insert(span, rv);
             }
+        }
+        if op == BinOp::Shl {
+            self.narrow_const_shl(left, right, span);
         }
 
         match op {

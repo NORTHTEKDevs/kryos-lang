@@ -1,0 +1,10 @@
+// expect: E0115
+// a wrapping constant in a guard is E0115, as anywhere else
+fn main() {
+    let v: i64 = 7
+    let r = match v {
+        n if n < 9223372036854775807 + 1 => 1
+        _ => 2
+    }
+    println("{r}")
+}

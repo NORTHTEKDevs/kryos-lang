@@ -1,0 +1,9 @@
+// expect: E0111
+// a literal above i64::MAX for a generic T that nothing decides is an i64 literal and rejected
+fn id<T>(x: T) -> T {
+    x
+}
+fn main() {
+    let z = id(9223372036854775809)
+    println("{z}")
+}

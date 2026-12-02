@@ -1,0 +1,9 @@
+// expect: E0115
+// T decided as i64 by the slot: the constant is an i64 operation and overflows
+fn id<T>(x: T) -> T {
+    x
+}
+fn main() {
+    let z: i64 = id(4611686018427387904 * 2)
+    println("{z}")
+}

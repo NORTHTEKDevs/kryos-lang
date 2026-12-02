@@ -1,0 +1,6 @@
+// expect: E0115
+// a top-level u64 constant initializer is folded as u64 and checked
+let K: u64 = 18446744073709551615 + 1
+fn main() {
+    println("{K}")
+}

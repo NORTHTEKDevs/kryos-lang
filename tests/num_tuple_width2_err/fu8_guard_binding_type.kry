@@ -1,0 +1,10 @@
+// expect: E0100
+// a pattern binding has its own type in the guard (str, not i64)
+fn main() {
+    let t = ("a", 3)
+    let r = match t {
+        (s, n) if s + n > 1 => 1
+        _ => 2
+    }
+    println("{r}")
+}

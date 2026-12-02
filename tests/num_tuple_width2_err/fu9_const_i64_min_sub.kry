@@ -1,0 +1,6 @@
+// expect: E0115
+// i64 MIN constant minus 1 is E0115
+let M: i64 = -9223372036854775807 - 1
+fn main() {
+    println("{M - 1}")
+}

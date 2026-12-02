@@ -26,6 +26,10 @@
 # apply inside it); a top-level constant keeps its declared type where it is used; a constant argument of a generic `T`
 # that the slot or another argument decides as u64 is folded as u64 and the call is instantiated at u64; a constant shift
 # amount beside a u64 operand is folded as u64 (still 0..=63); `as u64` and intermediate u64 underflow stay E0115.
+# Follow-up 9 (fu9_*): the u64 slot passes through nested generic calls at any depth; a top-level i64 / u64 constant used in
+# arithmetic is folded and checked exactly in its declared type (K + 1 with K = u64 MAX, I + 1 with I = i64::MAX, Z - 1 with
+# Z = 0 are E0115; K / 2, K % 10, K >> 60, K > 5, K - 1 keep their values); negating a constant u64 is E0115; a constant u8 /
+# u16 / u32 shifted left past its width is E0115; a narrow integer compared with an out-of-range constant warns.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 K="${KRYOS_BIN:-compiler/target/release/kryos.exe}"; [ -x "$K" ] || K="compiler/target/release/kryos"
@@ -36,7 +40,8 @@ for f in tests/num_tuple_width2/${ONLY:-}*.kry; do
     [ -f "$f" ] || continue
     name="$(basename "$f" .kry)"
     want="$(tr -d '\r' < "tests/num_tuple_width2/$name.out")"
-    jit="$(timeout 120 "$K" run "$f" 2>&1 | tr -d '\r')"
+    # (the always-true / always-false comparison warning of follow-up 9 goes to stderr; it is not program output)
+    jit="$(timeout 120 "$K" run "$f" 2>&1 | tr -d '\r' | sed 's/\x1b\[[0-9;]*m//g' | sed '/^warning: \(this comparison is always\|more always-true\)/,/^  = note:/d')"
     if [ "$jit" = "$want" ]; then echo "  ok   $name JIT"; else
         echo "  FAIL: $name JIT"; printf '%s\n' "$jit" | sed 's/^/    got: /' | head -20; fail=1; fi
     for leg in CL LL; do
@@ -97,6 +102,16 @@ for f in tests/num_tuple_width2_deep/${ONLY:-}*.kry; do
     if timeout 120 "$K" build "$f" -o "$TMP/$name.deep.exe" >"$TMP/$name.deep.log" 2>&1; then
         echo "  FAIL: $name build succeeded, expected an error"; fail=1
     else echo "  ok   $name build rejected"; fi
+done
+# Follow-up 9: a narrow integer compared with a constant outside its range (`x < 300`, `y == 3000000000`) is a
+# warning (the widened comparison is the same for every value), never silent: the fixture names it in `// expect-warn:`.
+for f in tests/num_tuple_width2_warn/${ONLY:-}*.kry; do
+    [ -f "$f" ] || continue
+    name="$(basename "$f" .kry)"
+    pat="$(sed -n 's|^// expect-warn: \(.*\)$|\1|p' "$f" | head -1 | tr -d '\r')"
+    out="$(timeout 120 "$K" check "$f" 2>&1 | tr -d '\r' | sed 's/\x1b\[[0-9;]*m//g')"
+    if printf '%s' "$out" | grep -qE -- "warning: this comparison is $pat" && printf '%s' "$out" | grep -q 'check passed'; then echo "  ok   $name warning"; else
+        echo "  FAIL: $name expected a warning matching: $pat"; printf '%s\n' "$out" | sed 's/^/    got: /' | head -6; fail=1; fi
 done
 # Follow-up 8: `kryos explain E0115` resolves (it was written but never registered) and names the fixes.
 if [ -z "${ONLY:-}" ] || [ "${ONLY:-}" = explain ]; then
