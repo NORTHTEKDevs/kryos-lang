@@ -1,4 +1,4 @@
-// expect: E0111
+// expect: E0115
 fn main() {
     let x: i64 = 4611686018427387904 * 2
     println("{x}")

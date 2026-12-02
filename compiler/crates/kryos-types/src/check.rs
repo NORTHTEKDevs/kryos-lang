@@ -183,6 +183,12 @@ pub struct TypeChecker {
     int_tys: std::collections::HashMap<Span, (i128, i128)>,
     /// Spans an out-of-range literal was already reported at.
     lit_range_reported: std::collections::HashSet<Span>,
+    /// Constant operations (keyed by declaration and root span) whose value has not met a context
+    /// yet; what is left at the end of the check is an i64 operation (`resolve_konst`).
+    konst_pending: std::collections::HashMap<(usize, Span), range::Konst>,
+    /// The reading each constant operation took (true: u64), so a value seen twice (a tuple
+    /// projection, a generic passthrough) is judged one way.
+    konst_choice: std::collections::HashMap<(usize, Span), bool>,
     /// Spans of expressions whose resolved type is exported to the MIR even when
     /// it holds no `Result` / `Option` (the `[str]` of an arg-bound `to_array(r)`).
     forced_export_spans: std::collections::HashSet<Span>,
@@ -1002,6 +1008,8 @@ impl TypeChecker {
             d1_types: std::collections::HashMap::new(),
             int_tys: std::collections::HashMap::new(),
             lit_range_reported: std::collections::HashSet::new(),
+            konst_pending: std::collections::HashMap::new(),
+            konst_choice: std::collections::HashMap::new(),
             forced_export_spans: std::collections::HashSet::new(),
             access_types: std::collections::HashMap::new(),
             call_types: std::collections::HashMap::new(),
@@ -2996,6 +3004,9 @@ impl TypeChecker {
                 );
             }
         }
+
+        // A constant operation no typed context consumed is an i64 operation.
+        self.resolve_pending_konsts();
 
         // Every `deny!` block is judged on the row its body was charged, and the
         // row mentions vars that only a later declaration, a later store or a
@@ -6544,95 +6555,160 @@ impl TypeChecker {
     /// An integer value range flowing into the slot type `slot`: E0111 when an extreme does not fit.
     fn check_iv(&mut self, slot: &Type, iv: &Iv) {
         let Some((min, max)) = range::int_range(slot) else { return };
+        // A constant operation lands here: the slot picks the type it is computed in.
+        if let Some(k) = iv.k {
+            let key = (self.cur_decl_addr, k.root);
+            if let Some(v) = self.resolve_konst(key, &k, matches!(slot, Type::U64)) {
+                if v < min || v > max {
+                    self.report_range(slot, v, k.root, false);
+                }
+            }
+            return;
+        }
         for (v, sp) in [(iv.lo, iv.lo_sp), (iv.hi, iv.hi_sp)] {
-            // A constant shift with the top bit set is a 64-bit pattern: an `i64` slot reads it negative.
-            let pattern = iv.bits64 && matches!(slot, Type::I64) && v > max && v <= u64::MAX as i128;
-            if (v < min || v > max) && !pattern {
+            if v < min || v > max {
                 self.report_range(slot, v, sp, iv.direct);
                 return;
             }
         }
     }
 
-    /// E0115: a constant expression with no exact value (division by zero, overflow, shift amount).
-    fn report_const_err(&mut self, span: Span, op: Arith, a: i128, b: i128, why: range::Fold) {
-        if !self.lit_range_reported.insert(span) {
-            return;
-        }
-        let sym = match op {
-            Arith::Add => "+",
-            Arith::Sub => "-",
-            Arith::Mul => "*",
-            Arith::Div => "/",
-            Arith::Mod => "%",
-            Arith::And => "&",
-            Arith::Or => "|",
-            Arith::Xor => "^",
-            Arith::Shl => "<<",
-            Arith::Shr => ">>",
-        };
-        let (msg, label, note) = match why {
-            range::Fold::DivZero => (
-                format!("this operation will panic: `{a} {sym} {b}` divides by zero in a constant expression"),
-                "division by zero",
-                "a divisor that is the constant zero is never valid; use a variable if a runtime check is intended",
-            ),
-            range::Fold::BadShift => (
-                format!("shift amount `{b}` is out of range for a 64-bit shift in `{a} {sym} {b}` (valid range: 0..=63)"),
-                "shift amount outside 0..=63",
-                "shift by an amount below the bit width",
-            ),
-            _ => (
-                format!(
-                    "this arithmetic operation will overflow: `{a} {sym} {b}` is out of range for every 64-bit integer type (valid range: {}..={})",
-                    i64::MIN,
-                    u64::MAX
-                ),
-                "constant overflow",
-                "constants are never silently wrapped: use a wider type, or an explicit wrapping operation / `as` cast",
-            ),
-        };
-        self.diagnostics.push(
-            Diagnostic::error(msg)
-                .with_label(span, label)
-                .with_note(note.to_string())
-                .with_code(kryos_errors::codes::E0115),
-        );
-    }
-
-    /// Both operands are known constants: the exact value (a result no 64-bit integer holds, a
-    /// division by zero or a bad shift amount is E0115). The value is judged where it lands.
-    fn fold_const(&mut self, op: Arith, a: i128, b: i128, span: Span) -> Option<RVal> {
-        match range::fold(op, a, b) {
-            range::Fold::Val(v, bits64) => Some(RVal::Int(Iv {
-                lo: v,
-                hi: v,
-                lo_sp: span,
-                hi_sp: span,
-                direct: false,
-                any: false,
-                urange: None,
-                bits64,
-            })),
-            range::Fold::Unknown => None,
-            err => {
-                self.report_const_err(span, op, a, b, err);
+    /// The value of a constant operation in the context that consumes it: computed as u64 when
+    /// `unsigned` (a u64 slot, operand or comparison) and no constant in it is negated, as i64
+    /// otherwise; the first context decides for good. The u64 value replaces the operation in the
+    /// program (`BuiltinMethodSugar::consts`), so every backend computes exactly the folded value
+    /// (the generated code would otherwise compute a literal-only `/ % >>` signed). No value in
+    /// the chosen type is E0111 (an operand that is not a value of it) or E0115 (the operation).
+    fn resolve_konst(&mut self, key: (usize, Span), k: &range::Konst, unsigned: bool) -> Option<i128> {
+        let use_u = *self.konst_choice.entry(key).or_insert(unsigned && !k.neg);
+        self.konst_pending.remove(&key);
+        match if use_u { k.u } else { k.i } {
+            Ok(v) => {
+                if use_u {
+                    self.builtin_sugar.insert_const(key, v as u64 as i64);
+                }
+                Some(v)
+            }
+            Err(e) => {
+                self.report_konst_err(e, use_u);
                 None
             }
         }
     }
 
+    /// Every constant operation that never met a typed context (a `println` argument, an
+    /// unannotated binding's initializer that was not judged) is an i64 operation.
+    fn resolve_pending_konsts(&mut self) {
+        let mut left: Vec<((usize, Span), range::Konst)> = self.konst_pending.drain().collect();
+        left.sort_by_key(|((d, sp), _)| (*d, sp.file_id, sp.start, sp.end));
+        for (key, k) in left {
+            self.resolve_konst(key, &k, false);
+        }
+    }
+
+    fn report_konst_err(&mut self, e: range::KErr, unsigned: bool) {
+        let ty = if unsigned { Type::U64 } else { Type::I64 };
+        let (op, a, b, why, span) = match e {
+            range::KErr::Lit { v, span, direct } => {
+                self.report_range(&ty, v, span, direct);
+                return;
+            }
+            range::KErr::Op { op, a, b, why, span } => (op, a, b, why, span),
+        };
+        if !self.lit_range_reported.insert(span) {
+            return;
+        }
+        let ty_name = if unsigned { "u64" } else { "i64" };
+        let (min, max) = range::int_range(&ty).unwrap_or((0, 0));
+        let expr = match op {
+            range::KOp::Neg => format!("-({a})"),
+            range::KOp::Abs => format!("abs({a})"),
+            range::KOp::Bin(o) => {
+                let sym = match o {
+                    Arith::Add => "+",
+                    Arith::Sub => "-",
+                    Arith::Mul => "*",
+                    Arith::Div => "/",
+                    Arith::Mod => "%",
+                    Arith::And => "&",
+                    Arith::Or => "|",
+                    Arith::Xor => "^",
+                    Arith::Shl => "<<",
+                    Arith::Shr => ">>",
+                };
+                format!("{a} {sym} {b}")
+            }
+        };
+        let (msg, label, note) = match why {
+            range::FoldErr::DivZero => (
+                format!("this operation will panic: `{expr}` divides by zero in a constant expression"),
+                "division by zero",
+                "a divisor that is the constant zero is never valid; use a variable if a runtime check is intended".to_string(),
+            ),
+            range::FoldErr::BadShift => (
+                format!("shift amount `{b}` is out of range for a 64-bit shift in `{expr}` (valid range: 0..=63)"),
+                "shift amount outside 0..=63",
+                "shift by an amount below the bit width".to_string(),
+            ),
+            range::FoldErr::Overflow => (
+                format!(
+                    "this arithmetic operation will overflow: `{expr}` is out of range for `{ty_name}` (valid range: {min}..={max})"
+                ),
+                "constant overflow",
+                format!(
+                    "constants are folded exactly in the type the operation computes in (`{ty_name}` here) and are never silently wrapped: use an explicit wrapping operation or an `as` cast"
+                ),
+            ),
+        };
+        self.diagnostics.push(
+            Diagnostic::error(msg)
+                .with_label(span, label)
+                .with_note(note)
+                .with_code(kryos_errors::codes::E0115),
+        );
+    }
+
+    /// The value of a new constant operation `k`, whose operands `parts` are consumed by it (an
+    /// operand that was itself an operation is now judged only as part of this one).
+    fn konst_rv(&mut self, k: range::Konst, parts: &[&Iv]) -> RVal {
+        for p in parts {
+            if let Some(pk) = p.k {
+                self.konst_pending.remove(&(self.cur_decl_addr, pk.root));
+            }
+        }
+        self.konst_pending.insert((self.cur_decl_addr, k.root), k);
+        RVal::Int(Iv::of_konst(k))
+    }
+
     /// The builtin `abs` / `min` / `max` over literal-derived ranges (exact for constants), free
     /// form. None when it is not one of them or an operand has no literal-derived range.
-    fn fold_builtin(&self, name: &str, argv: &[RVal]) -> Option<RVal> {
+    fn fold_builtin(&mut self, name: &str, argv: &[RVal], span: Span) -> Option<RVal> {
         let builtin = self.env.lookup_function(name).is_some_and(|s| s.own_cap_var == self.builtin_cap_var);
         if !builtin {
             return None;
+        }
+        if let Some(rv) = self.fold_builtin_konst(name, argv, span) {
+            return Some(rv);
         }
         match (name, argv) {
             ("abs", [RVal::Int(a)]) => Some(RVal::Int(range::abs_iv(a))),
             ("min" | "max", [RVal::Int(a), RVal::Int(b)]) => {
                 range::minmax_iv(name == "min", a, b).map(RVal::Int)
+            }
+            _ => None,
+        }
+    }
+
+    /// `abs` / `min` / `max` of constant operands: a constant operation (exact in each reading).
+    fn fold_builtin_konst(&mut self, name: &str, argv: &[RVal], span: Span) -> Option<RVal> {
+        match (name, argv) {
+            ("abs", [RVal::Int(a)]) => {
+                let k = range::fold_unary(range::KOp::Abs, a, span)?;
+                Some(self.konst_rv(k, &[a]))
+            }
+            ("min" | "max", [RVal::Int(a), RVal::Int(b)]) => {
+                let k = range::fold_minmax(name == "min", a, b, span)?;
+                Some(self.konst_rv(k, &[a, b]))
             }
             _ => None,
         }
@@ -7261,7 +7337,13 @@ impl TypeChecker {
     fn record_range(&mut self, expr: &Expr) {
         let rv: Option<RVal> = match expr {
             Expr::IntLiteral { value, span } => Some(RVal::Int(Iv::lit((*value as u64) as i128, *span))),
-            Expr::UnaryOp { op: UnOp::Neg, operand, .. } => match self.ranges.get(&operand.span()).cloned() {
+            Expr::UnaryOp { op: UnOp::Neg, operand, span } => match self.ranges.get(&operand.span()).cloned() {
+                // The negation of a constant operation, or of a negated constant, is a constant
+                // operation too (`-(-9223372036854775808)` overflows i64). A negated literal
+                // (`-9223372036854775808`) is how a negative constant is written: its value.
+                Some(RVal::Int(iv)) if iv.k.is_some() || (iv.neg && iv.konst().is_some()) => {
+                    range::fold_unary(range::KOp::Neg, &iv, *span).map(|k| self.konst_rv(k, &[&iv]))
+                }
                 Some(RVal::Int(iv)) => Some(RVal::Int(Iv {
                     lo: -iv.hi,
                     hi: -iv.lo,
@@ -7270,7 +7352,8 @@ impl TypeChecker {
                     direct: iv.direct,
                     any: iv.any,
                     urange: iv.urange.map(|(l, h)| (-h, -l)),
-                    bits64: false,
+                    neg: true,
+                    k: None,
                 })),
                 _ => None,
             },
@@ -7307,7 +7390,7 @@ impl TypeChecker {
                             || self.env.lookup_function(name).is_none()
                         {
                             Some(RVal::Ctor(name.clone(), argv))
-                        } else if let Some(rv) = self.fold_builtin(name, &argv) {
+                        } else if let Some(rv) = self.fold_builtin(name, &argv, expr.span()) {
                             Some(rv)
                         } else {
                             self.passthrough(name, &argv)
@@ -7338,7 +7421,11 @@ impl TypeChecker {
                     && ((method == "abs" && args.is_empty()) || (matches!(method.as_str(), "min" | "max") && args.len() == 1)) =>
             {
                 let mut rv = self.rv_at(object.span());
-                if method == "abs" {
+                let mut argv = vec![rv.clone()];
+                argv.extend(args.iter().map(|a| self.rv_at(a.span())));
+                if let Some(k) = self.fold_builtin_konst(method, &argv, expr.span()) {
+                    rv = k;
+                } else if method == "abs" {
                     if let RVal::Int(iv) = &rv {
                         rv = RVal::Int(range::abs_iv(iv));
                     }
@@ -7523,8 +7610,27 @@ impl TypeChecker {
             Some(t) => t.clone(),
             None => self.engine.resolve(rt),
         };
-        let li = self.int_val(l);
-        let ri = self.int_val(r);
+        let mut li = self.int_val(l);
+        let mut ri = self.int_val(r);
+        let is_k = |iv: &Option<Iv>| iv.as_ref().is_some_and(|i| i.konst().is_some());
+        let both_konst = aop.is_some() && is_k(&li) && is_k(&ri);
+        if !both_konst {
+            // A constant operation next to a varying operand takes that operand's type: computed
+            // as u64 beside a u64 (`x + 18446744073709551615 / 2`, `x == ..`), as i64 otherwise
+            // (a shift's operands are never u64 by the other side). From here on it is its value.
+            for (iv, other_ty) in [(&mut li, &rt), (&mut ri, &lt)] {
+                let Some(k) = iv.as_ref().and_then(|i| i.k) else { continue };
+                let key = (self.cur_decl_addr, k.root);
+                let unsigned = !shift && matches!(other_ty, Type::U64);
+                let v = self.resolve_konst(key, &k, unsigned);
+                if let Some(i) = iv.as_mut() {
+                    if let Some(v) = v {
+                        (i.lo, i.hi) = (v, v);
+                    }
+                    i.k = None;
+                }
+            }
+        }
         // The D1 type of an arithmetic result (as the MIR types it): a literal-derived operand
         // that fits the other (narrow) operand's type adapts to it, otherwise the wider operand.
         if aop.is_some() && !shift {
@@ -7555,11 +7661,13 @@ impl TypeChecker {
         if li.is_none() && ri.is_none() {
             return None;
         }
-        // Every operand a known constant: the exact value (D1 judges it where it lands).
-        if let (Some(o), Some(a), Some(b)) =
-            (aop, li.as_ref().and_then(Iv::konst), ri.as_ref().and_then(Iv::konst))
-        {
-            return self.fold_const(o, a, b, span);
+        // Every operand a known constant: a constant operation, folded in both types it can be
+        // computed in; the context it lands in picks one (`resolve_konst`).
+        if both_konst {
+            if let (Some(o), Some(a), Some(b)) = (aop, li.as_ref(), ri.as_ref()) {
+                let k = range::fold_konst(o, a, b, span)?;
+                return Some(self.konst_rv(k, &[a, b]));
+            }
         }
         for (side, (iv, other_ty, other_iv)) in [(&li, &rt, &ri), (&ri, &lt, &li)].into_iter().enumerate() {
             let Some(iv) = iv else { continue };
@@ -7651,7 +7759,7 @@ impl TypeChecker {
             return None;
         };
         let (lo, hi) = range::interval(aop, eff(&li, &lt, nl_r)?, eff(&ri, &rt, nr_r)?)?;
-        Some(RVal::Int(Iv { lo, hi, lo_sp: src.lo_sp, hi_sp: src.hi_sp, direct: false, any: false, urange: None, bits64: false }))
+        Some(RVal::Int(Iv { lo, hi, lo_sp: src.lo_sp, hi_sp: src.hi_sp, direct: false, any: false, urange: None, neg: false, k: None }))
     }
 
     /// The builtin `min` / `max` (not a user function of the same name).

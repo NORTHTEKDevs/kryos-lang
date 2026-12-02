@@ -31,14 +31,80 @@ pub struct Iv {
     /// arithmetic on the expression includes it (the literal arm widens the value, D1), the slot
     /// check never judges it (a variable cannot be range-checked).
     pub urange: Option<(i128, i128)>,
-    /// The value is a 64-bit PATTERN from a constant shift with the top bit set (`1 << 63`): it is
-    /// `v` in a `u64` slot and `v - 2^64` (negative) in an `i64` slot, as in Rust.
-    pub bits64: bool,
+    /// A unary minus was applied to a constant in it (`-5`, `-(3 + 4)`): the expression is never
+    /// a u64 operation (see `Konst`).
+    pub neg: bool,
+    /// The result of a constant OPERATION (every operand a known constant): its exact value in each
+    /// type the generated code can compute it in, chosen where the value lands. `lo` / `hi` hold
+    /// the i64 value (or the u64 one when only that exists) until then.
+    pub k: Option<Konst>,
 }
+
+/// A constant operation, folded both ways: `i` with checked i64 arithmetic (the default literal
+/// type, and the 64-bit slot every narrower integer computes in), `u` with checked u64 arithmetic.
+/// The context picks one (`TypeChecker::resolve_konst`): a u64 slot / operand / comparison picks
+/// `u` unless a constant in it is negated; anything else picks `i`. A reading is the exact value
+/// or the first step that has none in that type.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Konst {
+    pub i: Reading,
+    pub u: Reading,
+    pub neg: bool,
+    /// The outermost operation (the expression whose value this is).
+    pub root: Span,
+}
+
+pub type Reading = Result<i128, KErr>;
+
+/// Why a reading has no value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KErr {
+    /// An operand is not a value of the reading's type (`18446744073709551615` in i64, `-5` in u64): E0111.
+    Lit { v: i128, span: Span, direct: bool },
+    /// The operation itself fails in the reading's type: E0115.
+    Op { op: KOp, a: i128, b: i128, why: FoldErr, span: Span },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KOp {
+    Bin(Arith),
+    Neg,
+    Abs,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FoldErr {
+    DivZero,
+    /// Overflow or underflow of the reading's type.
+    Overflow,
+    /// A shift amount outside `0..=63`.
+    BadShift,
+}
+
+pub const U64_RANGE: (i128, i128) = (0, u64::MAX as i128);
 
 impl Iv {
     pub fn lit(v: i128, sp: Span) -> Iv {
-        Iv { lo: v, hi: v, lo_sp: sp, hi_sp: sp, direct: true, any: false, urange: None, bits64: false }
+        Iv { lo: v, hi: v, lo_sp: sp, hi_sp: sp, direct: true, any: false, urange: None, neg: false, k: None }
+    }
+
+    /// The value of a constant operation, before its context picks a reading.
+    pub fn of_konst(k: Konst) -> Iv {
+        let v = k.i.ok().or(k.u.ok()).unwrap_or(0);
+        Iv { lo: v, hi: v, lo_sp: k.root, hi_sp: k.root, direct: false, any: false, urange: None, neg: k.neg, k: Some(k) }
+    }
+
+    /// Both readings of a constant (an operation's own, or a literal value's: an operand that is
+    /// not a value of a type has no reading in it). None when the value is not one constant.
+    pub fn readings(&self) -> Option<(Reading, Reading, bool)> {
+        if let Some(k) = self.k {
+            return Some((k.i, k.u, k.neg));
+        }
+        let v = self.konst()?;
+        let lit = KErr::Lit { v, span: self.lo_sp, direct: self.direct };
+        let i = if fits(I64_RANGE, (v, v)) { Ok(v) } else { Err(lit) };
+        let u = if fits(U64_RANGE, (v, v)) { Ok(v) } else { Err(lit) };
+        Some((i, u, self.neg))
     }
 
     /// The exact value when every value this expression can produce is one known constant.
@@ -100,6 +166,9 @@ fn join_d(a: RVal, b: RVal, d: u32) -> RVal {
             RVal::Int(i)
         }
         (RVal::Unk | RVal::UnkInt(_), x) | (x, RVal::Unk | RVal::UnkInt(_)) => x,
+        // A constant operation keeps its own value side by side with the other arm, so the slot
+        // judges (and picks the type of) each operation on its own.
+        (RVal::Int(a), RVal::Int(b)) if a.k.is_some() || b.k.is_some() => RVal::Alt(vec![RVal::Int(a), RVal::Int(b)]),
         (RVal::Int(a), RVal::Int(b)) => {
             let (lo, lo_sp) = if b.lo < a.lo { (b.lo, b.lo_sp) } else { (a.lo, a.lo_sp) };
             let (hi, hi_sp) = if b.hi > a.hi { (b.hi, b.hi_sp) } else { (a.hi, a.hi_sp) };
@@ -111,7 +180,8 @@ fn join_d(a: RVal, b: RVal, d: u32) -> RVal {
                 direct: a.direct && b.direct,
                 any: a.any || b.any,
                 urange: hull_opt(a.urange, b.urange),
-                bits64: a.bits64 || b.bits64,
+                neg: a.neg || b.neg,
+                k: None,
             })
         }
         (RVal::Alt(mut v), RVal::Alt(w)) => {
@@ -239,47 +309,76 @@ pub fn interval(op: Arith, a: (i128, i128), b: (i128, i128)) -> Option<(i128, i1
     if fits(I64_RANGE, r) { Some(r) } else { None }
 }
 
-/// Every constant fits one of these: `i64::MIN..=u64::MAX` (a constant result outside it is an
-/// overflow, never wrapped).
-pub const WORD_RANGE: (i128, i128) = (i64::MIN as i128, u64::MAX as i128);
-
-/// The result of folding one operation whose operands are both known constants.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Fold {
-    /// The exact value; the flag is `Iv::bits64` (a shift with the top bit set).
-    Val(i128, bool),
-    DivZero,
-    Overflow,
-    /// A shift amount outside `0..=63`.
-    BadShift,
-    /// A bitwise result no 64-bit reading holds (a huge `u64` mixed with a negative): not folded.
-    Unknown,
-}
-
-/// `a op b` for two constants, exactly, with the language semantics: division truncates toward
-/// zero, the remainder takes the sign of the dividend, `>>` is arithmetic, a shift only errors on
-/// its amount (and on set bits shifted out of 64). Checked i128 arithmetic: it cannot overflow or
-/// panic, and every result is bounded by `WORD_RANGE`, so a chain of any length stays bounded.
-pub fn fold(op: Arith, a: i128, b: i128) -> Fold {
+/// `a op b` for two constants of one 64-bit type, exactly as the generated code computes it, with
+/// checked arithmetic: `unsigned` is u64 (operands in `0..=u64::MAX`), else i64. Division truncates
+/// toward zero, the remainder takes the sign of the dividend, `>>` is arithmetic in i64 and logical
+/// in u64. `i64::MIN / -1` and `i64::MIN % -1` overflow (as Rust's `checked_div` / `checked_rem`).
+/// A shift checks its amount (`0..=63`) and that no set bit leaves the 64-bit word: `1 << 63` is
+/// i64::MIN (u64 `2^63`), `3 << 62` is a 64-bit pattern, `5 << 62` drops a set bit (overflow).
+pub fn fold_in(op: Arith, a: i128, b: i128, unsigned: bool) -> Result<i128, FoldErr> {
+    let dom = if unsigned { U64_RANGE } else { I64_RANGE };
     let r = match op {
         Arith::Add => a.checked_add(b),
         Arith::Sub => a.checked_sub(b),
         Arith::Mul => a.checked_mul(b),
-        Arith::Div | Arith::Mod if b == 0 => return Fold::DivZero,
-        Arith::Div => a.checked_div(b),
-        Arith::Mod => a.checked_rem(b),
-        Arith::Shl | Arith::Shr if !(0..64).contains(&b) => return Fold::BadShift,
-        Arith::Shl => a.checked_mul(1i128 << b),
+        Arith::Div | Arith::Mod if b == 0 => return Err(FoldErr::DivZero),
+        Arith::Div => Some(a / b),
+        // i64::MIN % -1 is 0 mathematically, but the operation overflows (checked_rem is None).
+        Arith::Mod if !unsigned && a == i64::MIN as i128 && b == -1 => return Err(FoldErr::Overflow),
+        Arith::Mod => Some(a % b),
+        Arith::Shl | Arith::Shr if !(0..64).contains(&b) => return Err(FoldErr::BadShift),
+        Arith::Shl => {
+            let m = a.checked_mul(1i128 << b).ok_or(FoldErr::Overflow)?;
+            let word = if unsigned { U64_RANGE } else { (i64::MIN as i128, u64::MAX as i128) };
+            if !fits(word, (m, m)) {
+                return Err(FoldErr::Overflow);
+            }
+            // The 64-bit pattern read in the reading's type (`1 << 63` is i64::MIN).
+            Some(if !unsigned && m > i64::MAX as i128 { m - (1i128 << 64) } else { m })
+        }
         Arith::Shr => Some(a >> b),
         Arith::And => Some(a & b),
         Arith::Or => Some(a | b),
         Arith::Xor => Some(a ^ b),
     };
     match r {
-        Some(v) if fits(WORD_RANGE, (v, v)) => Fold::Val(v, op == Arith::Shl && v > i64::MAX as i128),
-        _ if matches!(op, Arith::And | Arith::Or | Arith::Xor) => Fold::Unknown,
-        _ => Fold::Overflow,
+        Some(v) if fits(dom, (v, v)) => Ok(v),
+        _ => Err(FoldErr::Overflow),
     }
+}
+
+/// `a op b` for two constant operands, in both readings.
+pub fn fold_konst(op: Arith, a: &Iv, b: &Iv, span: Span) -> Option<Konst> {
+    let (ai, au, an) = a.readings()?;
+    let (bi, bu, bn) = b.readings()?;
+    let one = |x: Reading, y: Reading, unsigned: bool| -> Reading {
+        let (x, y) = (x?, y?);
+        fold_in(op, x, y, unsigned).map_err(|why| KErr::Op { op: KOp::Bin(op), a: x, b: y, why, span })
+    };
+    Some(Konst { i: one(ai, bi, false), u: one(au, bu, true), neg: an || bn, root: span })
+}
+
+/// `-a` / `abs(a)` of a constant operand, in both readings (a negation is never a u64 operation;
+/// its u reading is unused). `abs(i64::MIN)` and `-i64::MIN` overflow.
+pub fn fold_unary(op: KOp, a: &Iv, span: Span) -> Option<Konst> {
+    let (ai, au, an) = a.readings()?;
+    let i = ai.and_then(|x| {
+        let r = if op == KOp::Neg { -x } else { x.abs() };
+        if fits(I64_RANGE, (r, r)) { Ok(r) } else { Err(KErr::Op { op, a: x, b: 0, why: FoldErr::Overflow, span }) }
+    });
+    let (u, neg) = if op == KOp::Neg { (i, true) } else { (au, an) };
+    Some(Konst { i, u, neg, root: span })
+}
+
+/// `min` / `max` of two constant operands, in both readings.
+pub fn fold_minmax(is_min: bool, a: &Iv, b: &Iv, span: Span) -> Option<Konst> {
+    let (ai, au, an) = a.readings()?;
+    let (bi, bu, bn) = b.readings()?;
+    let pick = |x: Reading, y: Reading| -> Reading {
+        let (x, y) = (x?, y?);
+        Ok(if is_min { x.min(y) } else { x.max(y) })
+    };
+    Some(Konst { i: pick(ai, bi), u: pick(au, bu), neg: an || bn, root: span })
 }
 
 /// `abs` of an integer range (exact for a constant).
@@ -302,7 +401,8 @@ pub fn abs_iv(iv: &Iv) -> Iv {
         direct: false,
         any: iv.any,
         urange: iv.urange.map(|(l, h)| (0, h.max(-l))),
-        bits64: false,
+        neg: iv.neg,
+        k: None,
     }
 }
 
@@ -315,7 +415,7 @@ pub fn minmax_iv(is_min: bool, a: &Iv, b: &Iv) -> Option<Iv> {
     let pick = |x: (i128, Span), y: (i128, Span)| if (x.0 <= y.0) == is_min { x } else { y };
     let lo = pick((a.lo, a.lo_sp), (b.lo, b.lo_sp));
     let hi = pick((a.hi, a.hi_sp), (b.hi, b.hi_sp));
-    Some(Iv { lo: lo.0, hi: hi.0, lo_sp: lo.1, hi_sp: hi.1, direct: false, any: false, urange: None, bits64: false })
+    Some(Iv { lo: lo.0, hi: hi.0, lo_sp: lo.1, hi_sp: hi.1, direct: false, any: false, urange: None, neg: a.neg || b.neg, k: None })
 }
 
 #[cfg(test)]
@@ -327,7 +427,7 @@ mod tests {
     }
 
     fn iv(lo: i128, hi: i128) -> RVal {
-        RVal::Int(Iv { lo, hi, lo_sp: sp(), hi_sp: sp(), direct: true, any: false, urange: None, bits64: false })
+        RVal::Int(Iv { lo, hi, lo_sp: sp(), hi_sp: sp(), direct: true, any: false, urange: None, neg: false, k: None })
     }
 
     #[test]
@@ -384,28 +484,70 @@ mod tests {
 
     #[test]
     fn folds_exactly() {
-        let v = |x: i128| Fold::Val(x, false);
-        assert_eq!(fold(Arith::Mod, 1000, 300), v(100));
-        assert_eq!(fold(Arith::Mod, -1000, 300), v(-100));
-        assert_eq!(fold(Arith::Mod, 1000, -300), v(100));
-        assert_eq!(fold(Arith::Div, -7, 2), v(-3));
-        assert_eq!(fold(Arith::Shr, -8, 1), v(-4));
-        assert_eq!(fold(Arith::Shl, 1, 8), v(256));
-        assert_eq!(fold(Arith::Shl, 1, 63), Fold::Val(1 << 63, true));
-        assert_eq!(fold(Arith::Shl, 3, 62), Fold::Val(3 << 62, true));
-        assert_eq!(fold(Arith::Shl, 5, 62), Fold::Overflow);
-        assert_eq!(fold(Arith::Shl, 1, 64), Fold::BadShift);
-        assert_eq!(fold(Arith::Shr, 1, -1), Fold::BadShift);
-        assert_eq!(fold(Arith::Div, 5, 0), Fold::DivZero);
-        assert_eq!(fold(Arith::Mod, 5, 0), Fold::DivZero);
-        assert_eq!(fold(Arith::Add, i64::MAX as i128, 1), Fold::Val(1 << 63, false));
-        assert_eq!(fold(Arith::Add, u64::MAX as i128, 1), Fold::Overflow);
-        assert_eq!(fold(Arith::Sub, i64::MIN as i128, 1), Fold::Overflow);
-        assert_eq!(fold(Arith::Mul, 1 << 62, 2), Fold::Val(1 << 63, false));
-        assert_eq!(fold(Arith::Mul, 1 << 100, 1 << 100), Fold::Overflow);
-        assert_eq!(fold(Arith::Mul, u64::MAX as i128, u64::MAX as i128), Fold::Overflow);
-        assert_eq!(fold(Arith::And, 1000, 255), v(232));
-        assert_eq!(fold(Arith::Xor, u64::MAX as i128, -1), Fold::Unknown);
+        let i = |op, a, b| fold_in(op, a, b, false);
+        let u = |op, a, b| fold_in(op, a, b, true);
+        let (min, max, umax) = (i64::MIN as i128, i64::MAX as i128, u64::MAX as i128);
+        assert_eq!(i(Arith::Mod, 1000, 300), Ok(100));
+        assert_eq!(i(Arith::Mod, -1000, 300), Ok(-100));
+        assert_eq!(i(Arith::Mod, 1000, -300), Ok(100));
+        assert_eq!(i(Arith::Mod, -7, 3), Ok(-1));
+        assert_eq!(i(Arith::Div, -7, 2), Ok(-3));
+        assert_eq!(i(Arith::Shr, -8, 1), Ok(-4));
+        assert_eq!(i(Arith::Shl, 1, 8), Ok(256));
+        // i64: `1 << 63` is i64::MIN and `>>` is arithmetic; u64: 2^63 and logical.
+        assert_eq!(i(Arith::Shl, 1, 63), Ok(min));
+        assert_eq!(u(Arith::Shl, 1, 63), Ok(1 << 63));
+        assert_eq!(i(Arith::Shr, min, 60), Ok(-8));
+        assert_eq!(u(Arith::Shr, 1 << 63, 60), Ok(8));
+        assert_eq!(i(Arith::Shl, 3, 62), Ok(-(1 << 62)));
+        assert_eq!(i(Arith::Shl, -1, 63), Ok(min));
+        assert_eq!(i(Arith::Shl, -2, 63), Err(FoldErr::Overflow));
+        assert_eq!(i(Arith::Shl, 5, 62), Err(FoldErr::Overflow));
+        assert_eq!(u(Arith::Shl, 3, 63), Err(FoldErr::Overflow));
+        assert_eq!(i(Arith::Shl, 1, 64), Err(FoldErr::BadShift));
+        assert_eq!(i(Arith::Shr, 1, -1), Err(FoldErr::BadShift));
+        assert_eq!(u(Arith::Shr, 8, 64), Err(FoldErr::BadShift));
+        assert_eq!(i(Arith::Div, 5, 0), Err(FoldErr::DivZero));
+        assert_eq!(u(Arith::Mod, 5, 0), Err(FoldErr::DivZero));
+        // checked i64: every step that leaves i64 is an overflow, never a wrap.
+        assert_eq!(i(Arith::Add, max, 1), Err(FoldErr::Overflow));
+        assert_eq!(i(Arith::Sub, min, 1), Err(FoldErr::Overflow));
+        assert_eq!(i(Arith::Mul, 1 << 62, 2), Err(FoldErr::Overflow));
+        assert_eq!(i(Arith::Div, min, -1), Err(FoldErr::Overflow));
+        assert_eq!(i(Arith::Mod, min, -1), Err(FoldErr::Overflow));
+        assert_eq!(i(Arith::Div, min, 2), Ok(-(1 << 62)));
+        // checked u64
+        assert_eq!(u(Arith::Add, max, 1), Ok(1 << 63));
+        assert_eq!(u(Arith::Add, umax, 1), Err(FoldErr::Overflow));
+        assert_eq!(u(Arith::Sub, 0, 1), Err(FoldErr::Overflow));
+        assert_eq!(u(Arith::Div, umax, 2), Ok(max));
+        assert_eq!(u(Arith::Mod, umax, 10), Ok(5));
+        assert_eq!(u(Arith::Shr, umax, 60), Ok(15));
+        assert_eq!(u(Arith::Mul, umax, umax), Err(FoldErr::Overflow));
+        assert_eq!(i(Arith::And, 1000, 255), Ok(232));
+        assert_eq!(u(Arith::Xor, umax, 1), Ok(umax - 1));
+    }
+
+    #[test]
+    fn konst_readings() {
+        let k = |v: i128| Iv::lit(v, sp());
+        let big = k(u64::MAX as i128);
+        let f = fold_konst(Arith::Div, &big, &k(2), sp()).unwrap();
+        assert!(matches!(f.i, Err(KErr::Lit { .. })));
+        assert_eq!(f.u, Ok(i64::MAX as i128));
+        assert!(!f.neg);
+        let mut m = k(-(1 << 63));
+        m.neg = true;
+        let f = fold_konst(Arith::Div, &m, &k(2), sp()).unwrap();
+        assert_eq!(f.i, Ok(-(1 << 62)));
+        assert!(f.neg);
+        let a = fold_unary(KOp::Abs, &m, sp()).unwrap();
+        assert!(matches!(a.i, Err(KErr::Op { why: FoldErr::Overflow, .. })));
+        let n = fold_unary(KOp::Neg, &Iv::of_konst(fold_konst(Arith::Add, &k(3), &k(4), sp()).unwrap()), sp()).unwrap();
+        assert_eq!(n.i, Ok(-7));
+        assert!(n.neg);
+        let mx = fold_minmax(false, &big, &k(7), sp()).unwrap();
+        assert_eq!(mx.u, Ok(u64::MAX as i128));
     }
 
     #[test]

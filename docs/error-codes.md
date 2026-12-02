@@ -518,13 +518,18 @@ and `abort` ARE builtins (`abort()` terminates the process with exit status
 ### E0115 -- constant expression error
 
 An arithmetic expression whose operands are all integer constants is evaluated
-exactly at compile time. It is an error when no exact value exists: division or
+at compile time in the type the generated code computes it in, with checked
+arithmetic: u64 when it lands in a u64 context (a `u64` slot, or next to a
+varying `u64` operand) and contains no negated constant, i64 everywhere else.
+It is an error when a step has no value in that type: i64 overflow
+(`9223372036854775807 + 1`, `-9223372036854775808 / -1`,
+`-9223372036854775808 % -1`, `abs(-9223372036854775808)`), u64 overflow or
+underflow (`18446744073709551615 + 1`, `let x: u64 = 0 - 1`), division or
 remainder by the constant zero (`5 / 0`), a shift amount outside `0..=63`
-(`1 << 64`), set bits shifted out of 64 bits (`5 << 62`), or a result outside
-every 64-bit integer type, `i64::MIN..=u64::MAX` (`18446744073709551615 + 1`,
-"this arithmetic operation will overflow"). Constants are never wrapped
-silently. A constant that fits 64 bits but not the slot it lands in is E0111
-instead (`let x: u8 = 1 << 8`, `let x: i64 = 9223372036854775807 + 1`).
+(`1 << 64`), or set bits shifted out of 64 bits (`5 << 62`). Constants are
+never wrapped silently. An operand that is not a value of the operation's type
+(`let x: i64 = (18446744073709551615 - 1) / 2`), or a value that does not fit
+the slot it lands in (`let x: u8 = 1 << 8`), is E0111 instead.
 
 Fix: a wider type, a different expression, or an explicit `as` cast / arithmetic
 on a variable when wrap-around is intended. `kryos explain E0115` shows examples.

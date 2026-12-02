@@ -17,6 +17,11 @@
 # `x % 300` of a varying x is bounded by x; constant overflow, division by constant zero and bad shift amounts are E0115 (never
 # wrapped); a value that fits 64 bits but not its slot is E0111; a closure result keeps its range through a generic call. An error
 # fixture states its code in a `// expect: EXXXX` header (default E0111).
+# Follow-up 7 (fu7_*): a constant operation is folded in the type the generated code computes it in. In a u64 context
+# (u64 slot / parameter / return / field / element, a u64 operand or comparison) with no negated constant in it: checked u64,
+# and the backends compute it as u64 (unsigned / % >>). Anywhere else: checked i64 (`1 << 63` is i64::MIN, `>>` arithmetic).
+# Overflow, underflow, i64::MIN / -1, i64::MIN % -1, abs / negation of i64::MIN and shift amounts outside 0..=63 are E0115;
+# a literal above i64::MAX in an i64 operation, and a result that does not fit its slot, are E0111.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 K="${KRYOS_BIN:-compiler/target/release/kryos.exe}"; [ -x "$K" ] || K="compiler/target/release/kryos"

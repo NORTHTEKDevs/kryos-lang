@@ -1,0 +1,6 @@
+// expect: E0115
+// u64 underflow: 0 - 1 in a u64 slot
+fn main() {
+    let a: u64 = 0 - 1
+    println("{a}")
+}

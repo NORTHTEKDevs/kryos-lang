@@ -1,0 +1,6 @@
+// expect: E0115
+// i64 overflow in + (never a wrap that / then halves)
+fn main() {
+    let a: i64 = (9223372036854775807 + 9223372036854775807) / 2
+    println("{a}")
+}

@@ -144,6 +144,10 @@ pub(crate) struct SugarKey {
 #[derive(Clone, Debug, Default)]
 pub struct BuiltinMethodSugar {
     sites: HashSet<SugarKey>,
+    /// Constant operations the checker folded as u64 (keyed by declaration and span), with
+    /// their value: each is replaced by that literal, so the backends (which compute a
+    /// literal-only `/ % >>` signed) produce exactly the folded value.
+    consts: std::collections::HashMap<(usize, Span), i64>,
 }
 
 impl BuiltinMethodSugar {
@@ -164,6 +168,10 @@ impl BuiltinMethodSugar {
     pub(crate) fn remove(&mut self, key: &SugarKey) {
         self.sites.remove(key);
     }
+
+    pub(crate) fn insert_const(&mut self, key: (usize, Span), value: i64) {
+        self.consts.insert(key, value);
+    }
 }
 
 /// Rewrite every call site in `sugar` from `recv.f(args)` into `f(recv, args)`,
@@ -172,9 +180,48 @@ impl BuiltinMethodSugar {
 /// capability / ownership / lowering passes with an accepted call still spelled
 /// as a method call.
 pub fn elaborate_builtin_methods(module: &mut Module, sugar: &BuiltinMethodSugar) -> Vec<Diagnostic> {
+    let mut diags = elaborate_consts(module, sugar);
     if sugar.is_empty() {
+        return diags;
+    }
+    diags.extend(elaborate_sites(module, sugar));
+    diags
+}
+
+/// Replace every constant operation the checker folded as u64 by its value (same span). A
+/// recorded operation that is not found is an internal error: the program must not reach the
+/// backends computing it another way.
+fn elaborate_consts(module: &mut Module, sugar: &BuiltinMethodSugar) -> Vec<Diagnostic> {
+    if sugar.consts.is_empty() {
         return Vec::new();
     }
+    let mut applied: HashSet<(usize, Span)> = HashSet::new();
+    let mut rewrite = |decl: usize, e: &mut Expr| {
+        let span = e.span();
+        let key = if sugar.consts.contains_key(&(decl, span)) { (decl, span) } else { (0, span) };
+        if let Some(&value) = sugar.consts.get(&key) {
+            if !matches!(e, Expr::IntLiteral { .. }) {
+                *e = Expr::IntLiteral { value, span };
+            }
+            applied.insert(key);
+        }
+    };
+    walk_module(module, &mut rewrite);
+    let mut missing: Vec<&(usize, Span)> = sugar.consts.keys().filter(|k| !applied.contains(*k)).collect();
+    missing.sort_by_key(|(_, sp)| (sp.file_id, sp.start, sp.end));
+    missing
+        .into_iter()
+        .map(|(_, sp)| {
+            Diagnostic::error(
+                "internal compiler error: a constant operation folded as u64 could not be replaced by its value; stopping so no backend computes it another way".to_string(),
+            )
+            .with_label(*sp, "here")
+            .with_code(kryos_errors::codes::E0110)
+        })
+        .collect()
+}
+
+fn elaborate_sites(module: &mut Module, sugar: &BuiltinMethodSugar) -> Vec<Diagnostic> {
     let mut applied: HashSet<SugarKey> = HashSet::new();
     let mut rewrite = |decl: usize, e: &mut Expr| {
         let key = match e {

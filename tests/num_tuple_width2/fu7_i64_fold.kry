@@ -1,0 +1,17 @@
+// Follow-up 7: a constant operation anywhere else is an i64 operation, folded with checked i64
+// arithmetic exactly as the generated code computes it (`1 << 63` is i64::MIN, `>>` is arithmetic,
+// `/` truncates, `%` takes the dividend's sign). Narrow slots judge the i64 result by value.
+fn main() {
+    let a: i64 = (1 << 63) >> 60
+    let b: i64 = -9223372036854775808 / 2
+    let c: i64 = -7 % 3
+    let d: i64 = ((1 << 63) >> 60) + 9223372036854775800
+    let e: i32 = (1 << 63) / 4294967296
+    let f: i64 = -7 / 2
+    let g: i64 = (1 << 63) % 10
+    let h: i64 = ((1 << 63) >> 1) + 0
+    let i: i64 = -1 << 63
+    let j: u64 = -(5) + 10
+    let k: i8 = (1 << 63) >> 60
+    println("{a} {b} {c} {d} {e} {f} {g} {h} {i} {j} {k}")
+}

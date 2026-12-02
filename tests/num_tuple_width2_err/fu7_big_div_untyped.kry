@@ -1,0 +1,6 @@
+// expect: E0111
+// an unannotated let is an i64 slot: a literal above i64::MAX in an i64 operation
+fn main() {
+    let a = 18446744073709551615 / 2
+    println("{a}")
+}

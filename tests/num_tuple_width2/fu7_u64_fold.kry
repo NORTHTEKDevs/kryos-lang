@@ -1,0 +1,33 @@
+// Follow-up 7: a constant operation in a u64 context (a u64 slot, a u64 operand, a u64 comparison)
+// is folded with checked u64 arithmetic and computed as u64 on every backend (unsigned / % >>).
+fn half() -> u64 {
+    return 18446744073709551615 / 2
+}
+fn id(v: u64) -> u64 {
+    return v
+}
+struct S {
+    f: u64,
+}
+fn main() {
+    let a: u64 = 9223372036854775808 + 1
+    let b: u64 = 18446744073709551615 / 2
+    let c: u64 = 18446744073709551615 % 10
+    let d: u64 = 18446744073709551615 >> 60
+    let e: u64 = (9223372036854775807 + 1) / 2
+    let f: u64 = (1 << 63) >> 60
+    let g: u64 = 9223372036854775808 / 3
+    let x: u64 = 5
+    let h: u64 = x + 18446744073709551615 / 2
+    let i = x == 18446744073709551615 / 2
+    let j: u64 = max(18446744073709551615 / 2, 7)
+    let k: u64 = (1 << 63) / 2
+    let l: u64 = half()
+    let m: u64 = id(18446744073709551615 % 1000)
+    let s = S { f: 18446744073709551615 >> 1 }
+    let arr: [u64] = [18446744073709551615 / 3, 9223372036854775808 >> 62]
+    let n: u64 = arr[0]
+    let o: u64 = arr[1]
+    println("{a} {b} {c} {d} {e} {f} {g}")
+    println("{h} {i} {j} {k} {l} {m} {s.f} {n} {o}")
+}

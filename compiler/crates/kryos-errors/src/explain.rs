@@ -9,7 +9,7 @@
 //!
 //! When you add or rename an error code in `codes.rs`, add or update its entry
 //! here too. The `explain()` function returns `None` for codes without a
-//! long-form article — those still print the short diagnostic in compiler
+//! long-form article - those still print the short diagnostic in compiler
 //! output, they just lack a `--explain` page.
 
 /// Look up the long-form explanation for an error code. Code lookup is
@@ -733,15 +733,24 @@ match that must handle it, rather than a silent fall-through at runtime.
 const E0115: &str = r#"E0115: constant expression error
 
 An arithmetic expression whose operands are all integer constants is evaluated
-exactly by the compiler. It is an error when the exact result cannot exist:
+by the compiler in the type the program computes it in, with checked
+arithmetic: u64 when it lands in a u64 context (a `u64` slot, or next to a
+varying `u64` operand) and contains no negated constant, i64 everywhere else.
+It is an error when a step has no value in that type:
 
-    let a = 5 / 0                       // division (or remainder) by zero
-    let b: u64 = 18446744073709551615 + 1  // this arithmetic operation will overflow
-    let c: i64 = 1 << 64                // shift amount outside 0..=63
-    let d: i64 = 5 << 62                // set bits are shifted out of 64 bits
+    let a = 5 / 0                           // division (or remainder) by zero
+    let b: i64 = 9223372036854775807 + 1    // i64 overflow
+    let c: i64 = (9223372036854775807 + 1) / 2  // overflow at any step
+    let d: i64 = -9223372036854775808 / -1  // i64::MIN / -1 (also % -1, abs, -)
+    let e: u64 = 18446744073709551615 + 1   // u64 overflow
+    let f: u64 = 0 - 1                      // u64 underflow
+    let g: i64 = 1 << 64                    // shift amount outside 0..=63
+    let h: i64 = 5 << 62                    // set bits are shifted out of 64 bits
 
-A constant result must fit in 64 bits (i64::MIN..=u64::MAX); a result that
-fits 64 bits but not the slot it lands in (`let x: u8 = 1 << 8`) is E0111.
+An operand that is not a value of the operation's type (a literal above
+i64::MAX in an i64 operation: `let x: i64 = (18446744073709551615 - 1) / 2`)
+and a value that does not fit the slot it lands in (`let x: u8 = 1 << 8`) are
+E0111. `let x: u64 = 18446744073709551615 / 2` is 9223372036854775807.
 Constants are never silently wrapped.
 
 Fixes: use a wider type or a different expression, or write the wrapping

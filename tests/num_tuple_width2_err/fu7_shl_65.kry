@@ -1,0 +1,6 @@
+// expect: E0115
+// shift amount above 63
+fn main() {
+    let a: i64 = 1 << 65
+    println("{a}")
+}
