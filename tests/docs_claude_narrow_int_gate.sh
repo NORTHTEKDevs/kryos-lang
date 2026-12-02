@@ -29,4 +29,16 @@ grep -q 'One range rule decides all of this' "$ref" || { echo "FAIL docs_claude_
 if grep -qF 'and never errors (`a == 300` is `false` for any `u8` `a`).' "$ref" && ! grep -q 'The one exception to "a comparison never errors"' "$ref"; then
   echo "FAIL docs_claude_narrow_int_gate: stale 'comparisons never error' claim in language reference"; exit 1
 fi
+# F1 (follow-up 6): constants fold exactly, never wrap; the constant-expression error E0115 and the shift rule are documented.
+for f in "$root/CLAUDE.md" "$ref" "$root/docs/claude/FULL-REFERENCE.md"; do
+  grep -q 'CONSTANT FOLDING (F1)' "$f" || { echo "FAIL docs_claude_narrow_int_gate: F1 constant folding missing from $f"; exit 1; }
+  grep -q 'E0115' "$f" || { echo "FAIL docs_claude_narrow_int_gate: E0115 missing from $f"; exit 1; }
+done
+grep -q 'CONSTANT arithmetic is exact' "$book" || { echo "FAIL docs_claude_narrow_int_gate: F1 missing from the book pitfall"; exit 1; }
+grep -q 'E0115' "$book" || { echo "FAIL docs_claude_narrow_int_gate: E0115 missing from the book pitfall"; exit 1; }
+grep -q '### E0115' "$root/docs/error-codes.md" || { echo "FAIL docs_claude_narrow_int_gate: E0115 missing from docs/error-codes.md"; exit 1; }
+grep -q '`1 << 63` is `i64::MIN`' "$ref" || { echo "FAIL docs_claude_narrow_int_gate: constant shift rule missing from language reference (3.1)"; exit 1; }
+if grep -qF 'Bitwise operators, shifts and compound assignment (`a += 300`) have no wider context and stay `E0111`, and so does a literal above `i64::MAX` next to a narrow operand' "$ref" && ! grep -q 'CONSTANT FOLDING (F1)' "$ref"; then
+  echo "FAIL docs_claude_narrow_int_gate: stale pre-folding wording in the language reference"; exit 1
+fi
 echo "PASS docs_claude_narrow_int_gate"

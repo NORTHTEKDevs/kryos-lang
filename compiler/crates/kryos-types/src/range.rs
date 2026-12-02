@@ -31,11 +31,19 @@ pub struct Iv {
     /// arithmetic on the expression includes it (the literal arm widens the value, D1), the slot
     /// check never judges it (a variable cannot be range-checked).
     pub urange: Option<(i128, i128)>,
+    /// The value is a 64-bit PATTERN from a constant shift with the top bit set (`1 << 63`): it is
+    /// `v` in a `u64` slot and `v - 2^64` (negative) in an `i64` slot, as in Rust.
+    pub bits64: bool,
 }
 
 impl Iv {
     pub fn lit(v: i128, sp: Span) -> Iv {
-        Iv { lo: v, hi: v, lo_sp: sp, hi_sp: sp, direct: true, any: false, urange: None }
+        Iv { lo: v, hi: v, lo_sp: sp, hi_sp: sp, direct: true, any: false, urange: None, bits64: false }
+    }
+
+    /// The exact value when every value this expression can produce is one known constant.
+    pub fn konst(&self) -> Option<i128> {
+        if self.lo == self.hi && !self.any && self.urange.is_none() { Some(self.lo) } else { None }
     }
 }
 
@@ -56,6 +64,9 @@ pub enum RVal {
     Ctor(String, Vec<RVal>),
     /// A join of values of different shapes: every alternative is judged.
     Alt(Vec<RVal>),
+    /// A closure literal: the range of the value its body produces (a generic call passes it
+    /// through to the result: `ap(fn() { 300 })`).
+    Closure(Box<RVal>),
 }
 
 /// Nesting depth past which two container values are kept side by side (`Alt`) instead of merged
@@ -100,6 +111,7 @@ fn join_d(a: RVal, b: RVal, d: u32) -> RVal {
                 direct: a.direct && b.direct,
                 any: a.any || b.any,
                 urange: hull_opt(a.urange, b.urange),
+                bits64: a.bits64 || b.bits64,
             })
         }
         (RVal::Alt(mut v), RVal::Alt(w)) => {
@@ -114,6 +126,7 @@ fn join_d(a: RVal, b: RVal, d: u32) -> RVal {
         (RVal::Tup(a), RVal::Tup(b)) if a.len() == b.len() && d < MERGE_DEPTH => {
             RVal::Tup(a.into_iter().zip(b).map(|(x, y)| join_d(x, y, d + 1)).collect())
         }
+        (RVal::Closure(a), RVal::Closure(b)) if d < MERGE_DEPTH => RVal::Closure(Box::new(join_d(*a, *b, d + 1))),
         (RVal::Map(ak, av), RVal::Map(bk, bv)) if d < MERGE_DEPTH => {
             RVal::Map(Box::new(join_d(*ak, *bk, d + 1)), Box::new(join_d(*av, *bv, d + 1)))
         }
@@ -165,6 +178,8 @@ pub enum Arith {
     And,
     Or,
     Xor,
+    Shl,
+    Shr,
 }
 
 /// The interval of `a op b` (mathematical values). `None` when it cannot be bounded (division by
@@ -195,10 +210,20 @@ pub fn interval(op: Arith, a: (i128, i128), b: (i128, i128)) -> Option<(i128, i1
                 return None;
             }
             let dm = b.0.abs().max(b.1.abs()) - 1;
+            // |a| < |b| for every pair: the remainder is the dividend itself.
+            let bmin = if b.0 <= 0 && b.1 >= 0 { 1 } else { b.0.abs().min(b.1.abs()) };
+            if a.0 > -bmin && a.1 < bmin {
+                return Some(a);
+            }
+            // A constant divisor and a non-negative dividend range inside one period: exact.
+            if b.0 == b.1 && a.0 >= 0 && a.0 / b.0.abs() == a.1 / b.0.abs() {
+                return Some((a.0 % b.0.abs(), a.1 % b.0.abs()));
+            }
             let lo = if a.0 < 0 { a.0.max(-dm) } else { 0 };
             let hi = if a.1 > 0 { a.1.min(dm) } else { 0 };
             (lo, hi)
         }
+        Arith::Shl | Arith::Shr => return None,
         Arith::And | Arith::Or | Arith::Xor => {
             if a.0 != a.1 || b.0 != b.1 {
                 return None;
@@ -214,6 +239,85 @@ pub fn interval(op: Arith, a: (i128, i128), b: (i128, i128)) -> Option<(i128, i1
     if fits(I64_RANGE, r) { Some(r) } else { None }
 }
 
+/// Every constant fits one of these: `i64::MIN..=u64::MAX` (a constant result outside it is an
+/// overflow, never wrapped).
+pub const WORD_RANGE: (i128, i128) = (i64::MIN as i128, u64::MAX as i128);
+
+/// The result of folding one operation whose operands are both known constants.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fold {
+    /// The exact value; the flag is `Iv::bits64` (a shift with the top bit set).
+    Val(i128, bool),
+    DivZero,
+    Overflow,
+    /// A shift amount outside `0..=63`.
+    BadShift,
+    /// A bitwise result no 64-bit reading holds (a huge `u64` mixed with a negative): not folded.
+    Unknown,
+}
+
+/// `a op b` for two constants, exactly, with the language semantics: division truncates toward
+/// zero, the remainder takes the sign of the dividend, `>>` is arithmetic, a shift only errors on
+/// its amount (and on set bits shifted out of 64). Checked i128 arithmetic: it cannot overflow or
+/// panic, and every result is bounded by `WORD_RANGE`, so a chain of any length stays bounded.
+pub fn fold(op: Arith, a: i128, b: i128) -> Fold {
+    let r = match op {
+        Arith::Add => a.checked_add(b),
+        Arith::Sub => a.checked_sub(b),
+        Arith::Mul => a.checked_mul(b),
+        Arith::Div | Arith::Mod if b == 0 => return Fold::DivZero,
+        Arith::Div => a.checked_div(b),
+        Arith::Mod => a.checked_rem(b),
+        Arith::Shl | Arith::Shr if !(0..64).contains(&b) => return Fold::BadShift,
+        Arith::Shl => a.checked_mul(1i128 << b),
+        Arith::Shr => Some(a >> b),
+        Arith::And => Some(a & b),
+        Arith::Or => Some(a | b),
+        Arith::Xor => Some(a ^ b),
+    };
+    match r {
+        Some(v) if fits(WORD_RANGE, (v, v)) => Fold::Val(v, op == Arith::Shl && v > i64::MAX as i128),
+        _ if matches!(op, Arith::And | Arith::Or | Arith::Xor) => Fold::Unknown,
+        _ => Fold::Overflow,
+    }
+}
+
+/// `abs` of an integer range (exact for a constant).
+pub fn abs_iv(iv: &Iv) -> Iv {
+    let (lo, hi) = (iv.lo, iv.hi);
+    let (nlo, nhi, nlo_sp, nhi_sp) = if lo >= 0 {
+        (lo, hi, iv.lo_sp, iv.hi_sp)
+    } else if hi <= 0 {
+        (-hi, -lo, iv.hi_sp, iv.lo_sp)
+    } else if -lo > hi {
+        (0, -lo, iv.lo_sp, iv.lo_sp)
+    } else {
+        (0, hi, iv.hi_sp, iv.hi_sp)
+    };
+    Iv {
+        lo: nlo,
+        hi: nhi,
+        lo_sp: nlo_sp,
+        hi_sp: nhi_sp,
+        direct: false,
+        any: iv.any,
+        urange: iv.urange.map(|(l, h)| (0, h.max(-l))),
+        bits64: false,
+    }
+}
+
+/// `min` / `max` of two purely literal-derived ranges (no arbitrary part): the exact range of the
+/// result, which is the exact value when both are constants.
+pub fn minmax_iv(is_min: bool, a: &Iv, b: &Iv) -> Option<Iv> {
+    if a.any || b.any {
+        return None;
+    }
+    let pick = |x: (i128, Span), y: (i128, Span)| if (x.0 <= y.0) == is_min { x } else { y };
+    let lo = pick((a.lo, a.lo_sp), (b.lo, b.lo_sp));
+    let hi = pick((a.hi, a.hi_sp), (b.hi, b.hi_sp));
+    Some(Iv { lo: lo.0, hi: hi.0, lo_sp: lo.1, hi_sp: hi.1, direct: false, any: false, urange: None, bits64: false })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,7 +327,7 @@ mod tests {
     }
 
     fn iv(lo: i128, hi: i128) -> RVal {
-        RVal::Int(Iv { lo, hi, lo_sp: sp(), hi_sp: sp(), direct: true, any: false, urange: None })
+        RVal::Int(Iv { lo, hi, lo_sp: sp(), hi_sp: sp(), direct: true, any: false, urange: None, bits64: false })
     }
 
     #[test]
@@ -268,5 +372,53 @@ mod tests {
         assert_eq!(interval(Arith::Mod, (0, 255), (300, 300)), Some((0, 255)));
         assert_eq!(interval(Arith::Mul, (1 << 40, 1 << 40), (1 << 40, 1 << 40)), None);
         assert_eq!(interval(Arith::Div, (1, 1), (0, 0)), None);
+        // a varying dividend: the remainder is bounded by the dividend's own range when smaller
+        assert_eq!(interval(Arith::Mod, (0, 255), (300, 300)), Some((0, 255)));
+        assert_eq!(interval(Arith::Mod, (10, 20), (300, 300)), Some((10, 20)));
+        assert_eq!(interval(Arith::Mod, (-5, 20), (300, 300)), Some((-5, 20)));
+        assert_eq!(interval(Arith::Mod, (0, 1000), (300, 300)), Some((0, 299)));
+        assert_eq!(interval(Arith::Mod, (-1000, 1000), (-300, 300)), Some((-299, 299)));
+        assert_eq!(interval(Arith::Mod, (300, 555), (300, 300)), Some((0, 255)));
+        assert_eq!(interval(Arith::Mod, (300, 655), (300, 300)), Some((0, 299)));
+    }
+
+    #[test]
+    fn folds_exactly() {
+        let v = |x: i128| Fold::Val(x, false);
+        assert_eq!(fold(Arith::Mod, 1000, 300), v(100));
+        assert_eq!(fold(Arith::Mod, -1000, 300), v(-100));
+        assert_eq!(fold(Arith::Mod, 1000, -300), v(100));
+        assert_eq!(fold(Arith::Div, -7, 2), v(-3));
+        assert_eq!(fold(Arith::Shr, -8, 1), v(-4));
+        assert_eq!(fold(Arith::Shl, 1, 8), v(256));
+        assert_eq!(fold(Arith::Shl, 1, 63), Fold::Val(1 << 63, true));
+        assert_eq!(fold(Arith::Shl, 3, 62), Fold::Val(3 << 62, true));
+        assert_eq!(fold(Arith::Shl, 5, 62), Fold::Overflow);
+        assert_eq!(fold(Arith::Shl, 1, 64), Fold::BadShift);
+        assert_eq!(fold(Arith::Shr, 1, -1), Fold::BadShift);
+        assert_eq!(fold(Arith::Div, 5, 0), Fold::DivZero);
+        assert_eq!(fold(Arith::Mod, 5, 0), Fold::DivZero);
+        assert_eq!(fold(Arith::Add, i64::MAX as i128, 1), Fold::Val(1 << 63, false));
+        assert_eq!(fold(Arith::Add, u64::MAX as i128, 1), Fold::Overflow);
+        assert_eq!(fold(Arith::Sub, i64::MIN as i128, 1), Fold::Overflow);
+        assert_eq!(fold(Arith::Mul, 1 << 62, 2), Fold::Val(1 << 63, false));
+        assert_eq!(fold(Arith::Mul, 1 << 100, 1 << 100), Fold::Overflow);
+        assert_eq!(fold(Arith::Mul, u64::MAX as i128, u64::MAX as i128), Fold::Overflow);
+        assert_eq!(fold(Arith::And, 1000, 255), v(232));
+        assert_eq!(fold(Arith::Xor, u64::MAX as i128, -1), Fold::Unknown);
+    }
+
+    #[test]
+    fn abs_and_minmax_are_exact_for_constants() {
+        let k = |v: i128| Iv::lit(v, sp());
+        let a = abs_iv(&k(-100));
+        assert_eq!((a.lo, a.hi), (100, 100));
+        let m = minmax_iv(true, &k(200), &k(300)).unwrap();
+        assert_eq!((m.lo, m.hi), (200, 200));
+        let m = minmax_iv(false, &k(250), &k(100)).unwrap();
+        assert_eq!((m.lo, m.hi), (250, 250));
+        let mut any = k(1);
+        any.any = true;
+        assert!(minmax_iv(true, &any, &k(2)).is_none());
     }
 }

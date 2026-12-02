@@ -730,6 +730,24 @@ Exhaustiveness makes adding a new enum variant a compile error at every
 match that must handle it, rather than a silent fall-through at runtime.
 "#;
 
+const E0115: &str = r#"E0115: constant expression error
+
+An arithmetic expression whose operands are all integer constants is evaluated
+exactly by the compiler. It is an error when the exact result cannot exist:
+
+    let a = 5 / 0                       // division (or remainder) by zero
+    let b: u64 = 18446744073709551615 + 1  // this arithmetic operation will overflow
+    let c: i64 = 1 << 64                // shift amount outside 0..=63
+    let d: i64 = 5 << 62                // set bits are shifted out of 64 bits
+
+A constant result must fit in 64 bits (i64::MIN..=u64::MAX); a result that
+fits 64 bits but not the slot it lands in (`let x: u8 = 1 << 8`) is E0111.
+Constants are never silently wrapped.
+
+Fixes: use a wider type or a different expression, or write the wrapping
+explicitly with `as` / a wrapping operation on a variable.
+"#;
+
 const E0114: &str = r#"E0114: capability-modelled name that is not a callable builtin
 
 `env_set`, `exec` and `spawn_process` appear in the capability model (they

@@ -6531,7 +6531,7 @@ impl TypeChecker {
         let what = if direct {
             format!("integer literal `{v}`")
         } else {
-            format!("integer value `{v}` (computed from an out-of-range integer literal)")
+            format!("integer value `{v}` (computed from integer literals)")
         };
         self.diagnostics.push(
             Diagnostic::error(format!("{what} is out of range for `{ty_name}` (valid range: {min}..={max})"))
@@ -6545,10 +6545,96 @@ impl TypeChecker {
     fn check_iv(&mut self, slot: &Type, iv: &Iv) {
         let Some((min, max)) = range::int_range(slot) else { return };
         for (v, sp) in [(iv.lo, iv.lo_sp), (iv.hi, iv.hi_sp)] {
-            if v < min || v > max {
+            // A constant shift with the top bit set is a 64-bit pattern: an `i64` slot reads it negative.
+            let pattern = iv.bits64 && matches!(slot, Type::I64) && v > max && v <= u64::MAX as i128;
+            if (v < min || v > max) && !pattern {
                 self.report_range(slot, v, sp, iv.direct);
                 return;
             }
+        }
+    }
+
+    /// E0115: a constant expression with no exact value (division by zero, overflow, shift amount).
+    fn report_const_err(&mut self, span: Span, op: Arith, a: i128, b: i128, why: range::Fold) {
+        if !self.lit_range_reported.insert(span) {
+            return;
+        }
+        let sym = match op {
+            Arith::Add => "+",
+            Arith::Sub => "-",
+            Arith::Mul => "*",
+            Arith::Div => "/",
+            Arith::Mod => "%",
+            Arith::And => "&",
+            Arith::Or => "|",
+            Arith::Xor => "^",
+            Arith::Shl => "<<",
+            Arith::Shr => ">>",
+        };
+        let (msg, label, note) = match why {
+            range::Fold::DivZero => (
+                format!("this operation will panic: `{a} {sym} {b}` divides by zero in a constant expression"),
+                "division by zero",
+                "a divisor that is the constant zero is never valid; use a variable if a runtime check is intended",
+            ),
+            range::Fold::BadShift => (
+                format!("shift amount `{b}` is out of range for a 64-bit shift in `{a} {sym} {b}` (valid range: 0..=63)"),
+                "shift amount outside 0..=63",
+                "shift by an amount below the bit width",
+            ),
+            _ => (
+                format!(
+                    "this arithmetic operation will overflow: `{a} {sym} {b}` is out of range for every 64-bit integer type (valid range: {}..={})",
+                    i64::MIN,
+                    u64::MAX
+                ),
+                "constant overflow",
+                "constants are never silently wrapped: use a wider type, or an explicit wrapping operation / `as` cast",
+            ),
+        };
+        self.diagnostics.push(
+            Diagnostic::error(msg)
+                .with_label(span, label)
+                .with_note(note.to_string())
+                .with_code(kryos_errors::codes::E0115),
+        );
+    }
+
+    /// Both operands are known constants: the exact value (a result no 64-bit integer holds, a
+    /// division by zero or a bad shift amount is E0115). The value is judged where it lands.
+    fn fold_const(&mut self, op: Arith, a: i128, b: i128, span: Span) -> Option<RVal> {
+        match range::fold(op, a, b) {
+            range::Fold::Val(v, bits64) => Some(RVal::Int(Iv {
+                lo: v,
+                hi: v,
+                lo_sp: span,
+                hi_sp: span,
+                direct: false,
+                any: false,
+                urange: None,
+                bits64,
+            })),
+            range::Fold::Unknown => None,
+            err => {
+                self.report_const_err(span, op, a, b, err);
+                None
+            }
+        }
+    }
+
+    /// The builtin `abs` / `min` / `max` over literal-derived ranges (exact for constants), free
+    /// form. None when it is not one of them or an operand has no literal-derived range.
+    fn fold_builtin(&self, name: &str, argv: &[RVal]) -> Option<RVal> {
+        let builtin = self.env.lookup_function(name).is_some_and(|s| s.own_cap_var == self.builtin_cap_var);
+        if !builtin {
+            return None;
+        }
+        match (name, argv) {
+            ("abs", [RVal::Int(a)]) => Some(RVal::Int(range::abs_iv(a))),
+            ("min" | "max", [RVal::Int(a), RVal::Int(b)]) => {
+                range::minmax_iv(name == "min", a, b).map(RVal::Int)
+            }
+            _ => None,
         }
     }
 
@@ -7175,7 +7261,7 @@ impl TypeChecker {
     fn record_range(&mut self, expr: &Expr) {
         let rv: Option<RVal> = match expr {
             Expr::IntLiteral { value, span } => Some(RVal::Int(Iv::lit((*value as u64) as i128, *span))),
-            Expr::UnaryOp { op: UnOp::Neg, operand, .. } => match self.ranges.get(&operand.span()) {
+            Expr::UnaryOp { op: UnOp::Neg, operand, .. } => match self.ranges.get(&operand.span()).cloned() {
                 Some(RVal::Int(iv)) => Some(RVal::Int(Iv {
                     lo: -iv.hi,
                     hi: -iv.lo,
@@ -7184,9 +7270,11 @@ impl TypeChecker {
                     direct: iv.direct,
                     any: iv.any,
                     urange: iv.urange.map(|(l, h)| (-h, -l)),
+                    bits64: false,
                 })),
                 _ => None,
             },
+            Expr::Lambda { body, .. } => self.ranges.get(&body.span()).cloned().map(|r| RVal::Closure(Box::new(r))),
             // A binary operator's range is computed where its operand types are known.
             Expr::BinaryOp { .. } => return,
             Expr::TupleLiteral { elements, .. } => {
@@ -7219,6 +7307,8 @@ impl TypeChecker {
                             || self.env.lookup_function(name).is_none()
                         {
                             Some(RVal::Ctor(name.clone(), argv))
+                        } else if let Some(rv) = self.fold_builtin(name, &argv) {
+                            Some(rv)
                         } else {
                             self.passthrough(name, &argv)
                         }
@@ -7249,15 +7339,18 @@ impl TypeChecker {
             {
                 let mut rv = self.rv_at(object.span());
                 if method == "abs" {
-                    if let RVal::Int(iv) = &mut rv {
-                        let (lo, hi) = (iv.lo, iv.hi);
-                        let (nlo, nhi) = if lo >= 0 { (lo, hi) } else if hi <= 0 { (-hi, -lo) } else { (0, hi.max(-lo)) };
-                        iv.lo = nlo;
-                        iv.hi = nhi;
-                        iv.urange = iv.urange.map(|(l, h)| (0, h.max(-l)));
+                    if let RVal::Int(iv) = &rv {
+                        rv = RVal::Int(range::abs_iv(iv));
                     }
                 } else {
-                    rv = range::join(rv, self.rv_at(args[0].span()));
+                    let other = self.rv_at(args[0].span());
+                    rv = match (&rv, &other) {
+                        (RVal::Int(a), RVal::Int(b)) => match range::minmax_iv(method == "min", a, b) {
+                            Some(iv) => RVal::Int(iv),
+                            None => range::join(rv, other),
+                        },
+                        _ => range::join(rv, other),
+                    };
                 }
                 Some(rv)
             }
@@ -7323,7 +7416,7 @@ impl TypeChecker {
         while let Some((t, rv)) = work.pop() {
             let slot = self.engine.resolve(&t);
             match rv {
-                RVal::Unk | RVal::UnkInt(_) => {}
+                RVal::Unk | RVal::UnkInt(_) | RVal::Closure(_) => {}
                 RVal::Int(iv) => self.check_iv(&slot, iv),
                 RVal::Alt(alts) => {
                     for a in alts {
@@ -7416,8 +7509,11 @@ impl TypeChecker {
             BinOp::BitAnd => Some(Arith::And),
             BinOp::BitOr => Some(Arith::Or),
             BinOp::BitXor => Some(Arith::Xor),
+            BinOp::Shl => Some(Arith::Shl),
+            BinOp::Shr => Some(Arith::Shr),
             _ => None,
         };
+        let shift = matches!(aop, Some(Arith::Shl | Arith::Shr));
         let widenable = cmp || matches!(aop, Some(Arith::Add | Arith::Sub | Arith::Mul | Arith::Div | Arith::Mod));
         let lt = match self.d1_types.get(&l) {
             Some(t) => t.clone(),
@@ -7431,7 +7527,7 @@ impl TypeChecker {
         let ri = self.int_val(r);
         // The D1 type of an arithmetic result (as the MIR types it): a literal-derived operand
         // that fits the other (narrow) operand's type adapts to it, otherwise the wider operand.
-        if aop.is_some() {
+        if aop.is_some() && !shift {
             let bits = |t: &Type| match t {
                 Type::I8 | Type::U8 => 8u8,
                 Type::I16 | Type::U16 => 16,
@@ -7459,8 +7555,19 @@ impl TypeChecker {
         if li.is_none() && ri.is_none() {
             return None;
         }
-        for (iv, other_ty, other_iv) in [(&li, &rt, &ri), (&ri, &lt, &li)] {
+        // Every operand a known constant: the exact value (D1 judges it where it lands).
+        if let (Some(o), Some(a), Some(b)) =
+            (aop, li.as_ref().and_then(Iv::konst), ri.as_ref().and_then(Iv::konst))
+        {
+            return self.fold_const(o, a, b, span);
+        }
+        for (side, (iv, other_ty, other_iv)) in [(&li, &rt, &ri), (&ri, &lt, &li)].into_iter().enumerate() {
             let Some(iv) = iv else { continue };
+            // A shift result has the type of the value being shifted: only its amount is judged
+            // against that type (`a << 300` with `a: u8`), never the shifted literal against the amount's.
+            if shift && side == 0 {
+                continue;
+            }
             if other_iv.is_some() {
                 // Two literal-derived operands: no 64-bit type holds a value past the `i64` range.
                 self.check_iv(&Type::I64, iv);
@@ -7482,6 +7589,9 @@ impl TypeChecker {
             return None;
         }
         let aop = aop?;
+        if shift {
+            return None;
+        }
         // The narrow range of an operand's "any value" part, when it has one: an operand with no
         // literal in it is its type; one that joins a literal with other values is that other part.
         let narrow_rng = |iv: &Option<Iv>, t: &Type| -> Option<(i128, i128)> {
@@ -7541,7 +7651,7 @@ impl TypeChecker {
             return None;
         };
         let (lo, hi) = range::interval(aop, eff(&li, &lt, nl_r)?, eff(&ri, &rt, nr_r)?)?;
-        Some(RVal::Int(Iv { lo, hi, lo_sp: src.lo_sp, hi_sp: src.hi_sp, direct: false, any: false, urange: None }))
+        Some(RVal::Int(Iv { lo, hi, lo_sp: src.lo_sp, hi_sp: src.hi_sp, direct: false, any: false, urange: None, bits64: false }))
     }
 
     /// The builtin `min` / `max` (not a user function of the same name).
@@ -10474,7 +10584,7 @@ impl TypeChecker {
         // range to the slot it flows into); everywhere else it is E0111.
         self.ranges.remove(&span);
         self.d1_types.remove(&span);
-        if !matches!(op, BinOp::Shl | BinOp::Shr | BinOp::Pow | BinOp::And | BinOp::Or | BinOp::Pipe | BinOp::MatMul) {
+        if !matches!(op, BinOp::Pow | BinOp::And | BinOp::Or | BinOp::Pipe | BinOp::MatMul) {
             if let Some(rv) = self.binop_range(op, span, left.span(), right.span(), &left_ty, &right_ty) {
                 self.ranges.insert(span, rv);
             }
@@ -13736,6 +13846,7 @@ fn extract_binds(pt: &Type, rv: &RVal, gen: &[u32], binds: &mut std::collections
                 extract_binds(pt, a, gen, binds);
             }
         }
+        (Type::Function { ret, .. }, RVal::Closure(r)) => extract_binds(ret, r, gen, binds),
         (Type::Array { element, .. }, RVal::Arr(e)) | (Type::Set { element }, RVal::Arr(e)) => {
             extract_binds(element, e, gen, binds)
         }

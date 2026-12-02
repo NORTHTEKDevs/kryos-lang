@@ -7188,15 +7188,22 @@ impl LlvmCodegen {
                                 self.emit_line(&format!("  {sm} = ashr i64 {v}, 63"));
                                 let xr = self.next_temp();
                                 self.emit_line(&format!("  {xr} = xor i64 {v}, {sm}"));
-                                if is_mutable {
-                                    let tmp = self.next_temp();
-                                    self.emit_line(&format!("  {tmp} = sub i64 {xr}, {sm}"));
-                                    self.emit_line(&format!("  store i64 {tmp}, ptr %_{}.addr", dest.0));
+                                // A narrow destination (`let x: u8 = abs(-5)`) takes the i64 result
+                                // truncated to ITS width (a fresh `%_N` of the wrong type failed
+                                // clang's type check), as `min` / `max` do.
+                                let tmp = self.next_temp();
+                                self.emit_line(&format!("  {tmp} = sub i64 {xr}, {sm}"));
+                                let (picked, pty) = if matches!(dest_ty.as_str(), "i8" | "i16" | "i32") {
+                                    let t2 = self.next_temp();
+                                    self.emit_line(&format!("  {t2} = trunc i64 {tmp} to {dest_ty}"));
+                                    (t2, dest_ty.clone())
                                 } else {
-                                    self.emit_line(&format!(
-                                        "  %_{} = sub i64 {xr}, {sm}",
-                                        dest.0
-                                    ));
+                                    (tmp, "i64".to_string())
+                                };
+                                if is_mutable {
+                                    self.emit_line(&format!("  store {pty} {picked}, ptr %_{}.addr", dest.0));
+                                } else {
+                                    self.emit_line(&format!("  %_{} = add {pty} {picked}, 0", dest.0));
                                 }
                             }
                         }

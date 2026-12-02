@@ -515,6 +515,20 @@ reports E0114 and points at `std::process` (the `Command` struct). `env_get`
 and `abort` ARE builtins (`abort()` terminates the process with exit status
 134, ambient like `exit`).
 
+### E0115 -- constant expression error
+
+An arithmetic expression whose operands are all integer constants is evaluated
+exactly at compile time. It is an error when no exact value exists: division or
+remainder by the constant zero (`5 / 0`), a shift amount outside `0..=63`
+(`1 << 64`), set bits shifted out of 64 bits (`5 << 62`), or a result outside
+every 64-bit integer type, `i64::MIN..=u64::MAX` (`18446744073709551615 + 1`,
+"this arithmetic operation will overflow"). Constants are never wrapped
+silently. A constant that fits 64 bits but not the slot it lands in is E0111
+instead (`let x: u8 = 1 << 8`, `let x: i64 = 9223372036854775807 + 1`).
+
+Fix: a wider type, a different expression, or an explicit `as` cast / arithmetic
+on a variable when wrap-around is intended. `kryos explain E0115` shows examples.
+
 ---
 
 ## Resolution errors (E02xx)

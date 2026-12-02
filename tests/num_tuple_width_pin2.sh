@@ -13,6 +13,10 @@
 # Follow-up (A5 residuals): narrowing a tuple truncates and re-extends at the move (narrow_*.kry), unsigned scalar
 # widening zero-extends (uwiden.kry), unsigned arrays sort unsigned (usort.kry). Each fixture runs on the JIT,
 # Cranelift AOT (`kryos build`, CL) and LLVM AOT (`kryos build --release`, LL).
+# Follow-up 6 (fu6_*): constants fold EXACTLY (+ - * / % unary-, << >> & | ^, abs, min, max; truncating / and dividend-signed %),
+# `x % 300` of a varying x is bounded by x; constant overflow, division by constant zero and bad shift amounts are E0115 (never
+# wrapped); a value that fits 64 bits but not its slot is E0111; a closure result keeps its range through a generic call. An error
+# fixture states its code in a `// expect: EXXXX` header (default E0111).
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 K="${KRYOS_BIN:-compiler/target/release/kryos.exe}"; [ -x "$K" ] || K="compiler/target/release/kryos"
@@ -41,13 +45,15 @@ done
 for f in tests/num_tuple_width2_err/${ONLY:-}*.kry; do
     [ -f "$f" ] || continue
     name="$(basename "$f" .kry)"
-    out="$(timeout 120 "$K" check "$f" 2>&1 | tr -d '')"; rc=$?
-    if printf '%s' "$out" | grep -q 'E0111' && printf '%s' "$out" | grep -q 'out of range'; then echo "  ok   $name E0111 check"; else
-        echo "  FAIL: $name expected E0111 from check"; printf '%s
-' "$out" | sed 's/^/    got: /' | head -6; fail=1; fi
+    # The expected code is the `// expect: EXXXX` header of the fixture (default E0111).
+    code="$(sed -n 's|^// expect: \(E[0-9]*\).*|\1|p' "$f" | head -1 | tr -d '\r')"; code="${code:-E0111}"
+    out="$(timeout 120 "$K" check "$f" 2>&1 | tr -d '\r')"; rc=$?
+    if printf '%s' "$out" | grep -q "$code" && { [ "$code" != E0111 ] || printf '%s' "$out" | grep -q 'out of range'; }; then echo "  ok   $name $code check"; else
+        echo "  FAIL: $name expected $code from check"; printf '%s\n' "$out" | sed 's/^/    got: /' | head -6; fail=1; fi
     if timeout 120 "$K" build "$f" -o "$TMP/$name.err.exe" >"$TMP/$name.err.log" 2>&1; then
-        echo "  FAIL: $name build succeeded, expected E0111"; fail=1
-    else echo "  ok   $name E0111 build"; fi
+        echo "  FAIL: $name build succeeded, expected $code"; fail=1
+    elif grep -q "$code" "$TMP/$name.err.log"; then echo "  ok   $name $code build"; else
+        echo "  FAIL: $name build failed without $code"; head -4 "$TMP/$name.err.log"; fail=1; fi
 done
 # Follow-up 5 (range rule): ONE recursive range rule judges every integer-typed expression against its
 # slot (nested if / block / match, long else-if chains, chained arithmetic, generic passthrough through

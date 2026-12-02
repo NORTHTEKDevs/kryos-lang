@@ -17293,9 +17293,11 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
 /// tuple projection is lowered as one: with `X.k` the deepest tuple projection
 /// on the target path and `rest` the path below it,
 ///
-///     X.k rest <op>= v   ==>   { let mut e = <value copy of X.k>
-///                                e rest <op>= v
-///                                X = (X.0, .., e, .., X.n) }
+/// ```text
+/// X.k rest <op>= v   ==>   { let mut e = <value copy of X.k>
+///                            e rest <op>= v
+///                            X = (X.0, .., e, .., X.n) }
+/// ```
 ///
 /// The last assignment is lowered again, so a projection higher on the path
 /// (`n.1.0 = v`, `m[k].1.0 = v`) rebuilds its tuple the same way, up to the

@@ -1,0 +1,26 @@
+// Constant remainder is folded exactly (Rust sign rule: the remainder takes the dividend's sign).
+fn takes(x: u8) -> u8 { return x }
+fn ret() -> u8 { return 1000 % 300 }
+fn main() {
+    let a: u8 = 1000 % 300
+    let b: u8 = 1000 % 1000
+    let c: u8 = 65536 % 65535
+    let d: u8 = (1000 % 300) + 100
+    let e: i8 = 1000 % 500 - 100
+    let f: i8 = (-1000) % 300
+    let g: i8 = 1000 % (0 - 300)
+    let h: u16 = 100000 % 70000
+    let i: u32 = 10000000000 % 5000000000
+    let k: u8 = 5
+    let l: u8 = k + 1000 % 300
+    let m: i8 = -7 % 3
+    let n: i8 = 7 % -3
+    let xs: [u8] = [1000 % 300, 5]
+    let v: u8 = 200
+    let t: u8 = v % 300
+    let w: u8 = 1
+    let r: u8 = (w + 300) % 300
+    println("{t} {r}")
+    println("{a} {b} {c} {d} {e} {f} {g} {h} {i} {l} {m} {n}")
+    println("{takes(1000 % 300)} {ret()} {xs[0]} {xs[1]}")
+}

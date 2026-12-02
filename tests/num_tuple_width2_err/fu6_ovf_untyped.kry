@@ -1,0 +1,5 @@
+// expect: E0115
+fn main() {
+    let x = 18446744073709551615 + 1
+    println("{x}")
+}
