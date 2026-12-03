@@ -1,0 +1,9 @@
+// Follow-up 11: i64-fitting constants (rule b) still follow a u64 slot through an if arm, an operand and an array element
+fn id<T>(x: T) -> T { x }
+fn main() {
+    let c = true
+    let a: u64 = if c { id(1 << 63) } else { 5 }
+    let b: u64 = id(4611686018427387904 * 2) + 1
+    let d: [u64] = [id(1 << 63), 2]
+    println("{a} {b} {d[0]}")
+}

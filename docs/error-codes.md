@@ -551,6 +551,17 @@ the same rule as i64 (`(1 as i8) << 7` is `-128`, `(3 as i8) << 7` is E0115), an
 `(0 as u8) - 1`, `(16 as u8) * 16`, a top-level `let B: u8 = 200` then `B + 100`); in-range results keep their value.
 Fix: reorder, widen (`as i64`), or wrap on purpose on a non-constant value with `wrapping_add` / `wrapping_sub` / `wrapping_mul`.
 
+A literal is typed from its own value: one above `i64::MAX` is a `u64` wherever it
+appears (so `id(id(18446744073709551615))`, `k < id(18446744073709551615)` with
+`k: u64` and `18446744073709551615 - B` with `B: u8` are u64 operations), one above
+`u64::MAX` is a compile error, and one where an `i64` or narrower type is expected
+is E0111 (a type mismatch: the literal is a `u64`). A cast of a negative literal to
+a narrow type (`-127 as i8`, parsed `-(127 as i8)`) is a narrow constant:
+`(-127 as i8) - 2`, `(-1 as i8) * -128`, `(-128 as i8) / -1`,
+`(-2147483648 as i32) - 1`, `(-2 as i8) << 7` are E0115, and so is negating the
+MIN of a narrow type or of i64 (`-N` with `let N: i8 = -128`, `-(-128 as i8)`). Constant casts
+truncate by design (`(-129 as i8)` is `127`): the truncated value is the constant.
+
 The message names the step that overflowed and its type
 (`` `9223372036854775807 * 2` overflows `i64` ``) and how to fix it: reorder the
 operations so no step leaves the type (add before you subtract in u64), compute

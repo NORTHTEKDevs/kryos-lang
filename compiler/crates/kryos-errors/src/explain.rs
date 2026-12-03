@@ -761,11 +761,16 @@ value in that type. The message names the step and its type:
     let k4: u8 = (1 as u8) << 8             // a set bit leaves the u8 (also a u8 constant `U << 1`)
     let k5 = (255 as u8) + 1                // narrow constants are checked in their type (`(0 as u8) - 1`, `(16 as u8) * 16`)
     let k6 = (1 as u8) << 4 << 4            // a chain folds step by step; `(1 as i8) << 7` is fine (-128), `(3 as i8) << 7` is not
+    let k7 = (-127 as i8) - 2               // `-127 as i8` is a narrow constant (`-(127 as i8)`); also `(-2 as i8) << 7`
+    let k8 = -(-128 as i8)                  // negating the minimum of a type (also `-N` with `let N: i8 = -128`)
 
 An operand that is not a value of the operation's type (a literal above
 i64::MAX in an i64 operation: `let x: i64 = (18446744073709551615 - 1) / 2`)
 and a value that does not fit the slot it lands in (`let x: u8 = 1 << 8`) are
 E0111. `let x: u64 = 18446744073709551615 / 2` is 9223372036854775807.
+A literal is typed from its own value: above i64::MAX it is a u64 wherever it
+appears (`id(18446744073709551615)` binds `T` to u64), above u64::MAX it is an
+error, and in an i64 or narrower slot it is E0111 (a type mismatch).
 Constants are never silently wrapped.
 
 Fixes:

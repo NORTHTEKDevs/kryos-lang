@@ -46,4 +46,9 @@ grep -q 'MATCH GUARDS, TOP-LEVEL CONSTANTS, GENERIC CALLS AND SHIFT AMOUNTS' "$r
 grep -q 'MATCH GUARDS are type-checked' "$root/CLAUDE.md" || { echo "FAIL docs_claude_narrow_int_gate: follow-up 8 rules missing from CLAUDE.md"; exit 1; }
 grep -q 'overflows `i64`' "$root/docs/error-codes.md" || { echo "FAIL docs_claude_narrow_int_gate: E0115 step message missing from docs/error-codes.md"; exit 1; }
 grep -q 'as u64` does not change the type' "$book" || { echo "FAIL docs_claude_narrow_int_gate: kept as-u64 rule missing from the book pitfall"; exit 1; }
+# Follow-up 11: a literal is typed from its own value (u64 above i64::MAX); a negative literal cast is a narrow constant.
+for f in "$root/CLAUDE.md" "$ref" "$root/docs/claude/FULL-REFERENCE.md" "$book"; do
+  grep -q 'LITERAL TYPE (follow-up 11)' "$f" || { echo "FAIL docs_claude_narrow_int_gate: follow-up 11 literal typing missing from $f"; exit 1; }
+done
+grep -q 'A literal is typed from its own value' "$root/docs/error-codes.md" || { echo "FAIL docs_claude_narrow_int_gate: follow-up 11 missing from docs/error-codes.md"; exit 1; }
 echo "PASS docs_claude_narrow_int_gate"

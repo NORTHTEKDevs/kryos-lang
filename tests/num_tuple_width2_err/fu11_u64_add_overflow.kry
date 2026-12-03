@@ -1,0 +1,7 @@
+// expect: E0115
+// follow-up 11: u64 literal arithmetic stays checked
+fn main() {
+    let x: u64 = 18446744073709551615 + 1
+    let y: u64 = 9223372036854775808 - 9223372036854775809
+    println("{x} {y}")
+}

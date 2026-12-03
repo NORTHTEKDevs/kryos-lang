@@ -42,6 +42,9 @@ pub struct Iv {
     /// operation on it computes in that type whatever context it lands in: Some(true) is u64,
     /// Some(false) is i64 (`let K: u64 = ..` then `K + 1` is checked u64 arithmetic).
     pub fix: Option<bool>,
+    /// A literal above i64::MAX (a u64 by its own value) is in it: the expression is a u64, not an
+    /// i64, wherever it lands (an i64 or narrower slot is a type mismatch).
+    pub big: bool,
 }
 
 /// A constant operation, folded both ways: `i` with checked i64 arithmetic (the default literal
@@ -58,6 +61,8 @@ pub struct Konst {
     pub root: Span,
     /// See `Iv::fix`: a fixed operation has one reading, held in both `i` and `u`.
     pub fix: Option<bool>,
+    /// See `Iv::big`.
+    pub big: bool,
 }
 
 pub type Reading = Result<i128, KErr>;
@@ -91,18 +96,20 @@ pub const U64_RANGE: (i128, i128) = (0, u64::MAX as i128);
 
 impl Iv {
     pub fn lit(v: i128, sp: Span) -> Iv {
-        Iv { lo: v, hi: v, lo_sp: sp, hi_sp: sp, direct: true, any: false, urange: None, neg: false, k: None, fix: None }
+        // A literal above i64::MAX is a u64 by its own value: fixed to u64 like a top-level u64 constant.
+        let fix = if v > i64::MAX as i128 { Some(true) } else { None };
+        Iv { lo: v, hi: v, lo_sp: sp, hi_sp: sp, direct: true, any: false, urange: None, neg: false, k: None, fix, big: fix.is_some() }
     }
 
     /// A top-level constant of the declared 64-bit type (`unsigned`: u64, else i64) holding `v`.
     pub fn of_const(v: i128, unsigned: bool, sp: Span) -> Iv {
-        Iv { lo: v, hi: v, lo_sp: sp, hi_sp: sp, direct: false, any: false, urange: None, neg: false, k: None, fix: Some(unsigned) }
+        Iv { lo: v, hi: v, lo_sp: sp, hi_sp: sp, direct: false, any: false, urange: None, neg: false, k: None, fix: Some(unsigned), big: false }
     }
 
     /// The value of a constant operation, before its context picks a reading.
     pub fn of_konst(k: Konst) -> Iv {
         let v = k.i.ok().or(k.u.ok()).unwrap_or(0);
-        Iv { lo: v, hi: v, lo_sp: k.root, hi_sp: k.root, direct: false, any: false, urange: None, neg: k.neg, k: Some(k), fix: k.fix }
+        Iv { lo: v, hi: v, lo_sp: k.root, hi_sp: k.root, direct: false, any: false, urange: None, neg: k.neg, k: Some(k), fix: k.fix, big: k.big }
     }
 
     /// Both readings of a constant (an operation's own, or a literal value's: an operand that is
@@ -197,6 +204,7 @@ fn join_d(a: RVal, b: RVal, d: u32) -> RVal {
                 neg: a.neg || b.neg,
                 k: None,
                 fix: None,
+                big: a.big || b.big,
             })
         }
         (RVal::Alt(mut v), RVal::Alt(w)) => {
@@ -374,9 +382,9 @@ pub fn fold_konst(op: Arith, a: &Iv, b: &Iv, span: Span) -> Option<Konst> {
     match fix {
         Some(unsigned) => {
             let r = if unsigned { one(au, bu, true) } else { one(ai, bi, false) };
-            Some(Konst { i: r, u: r, neg: an || bn, root: span, fix })
+            Some(Konst { i: r, u: r, neg: an || bn, root: span, fix, big: a.big || b.big })
         }
-        None => Some(Konst { i: one(ai, bi, false), u: one(au, bu, true), neg: an || bn, root: span, fix }),
+        None => Some(Konst { i: one(ai, bi, false), u: one(au, bu, true), neg: an || bn, root: span, fix, big: a.big || b.big }),
     }
 }
 
@@ -396,10 +404,10 @@ pub fn fold_unary(op: KOp, a: &Iv, span: Span) -> Option<Konst> {
                 Ok(x) if op == KOp::Neg && x != 0 => Err(KErr::Op { op, a: x, b: 0, why: FoldErr::Overflow, span }),
                 other => other,
             };
-            Some(Konst { i: r, u: r, neg: an, root: span, fix: a.fix })
+            Some(Konst { i: r, u: r, neg: an, root: span, fix: a.fix, big: a.big })
         }
-        Some(false) => Some(Konst { i, u: i, neg, root: span, fix: a.fix }),
-        None => Some(Konst { i, u, neg, root: span, fix: None }),
+        Some(false) => Some(Konst { i, u: i, neg, root: span, fix: a.fix, big: a.big }),
+        None => Some(Konst { i, u, neg, root: span, fix: None, big: a.big }),
     }
 }
 
@@ -415,13 +423,13 @@ pub fn fold_minmax(is_min: bool, a: &Iv, b: &Iv, span: Span) -> Option<Konst> {
     match fix {
         Some(true) => {
             let r = pick(au, bu);
-            Some(Konst { i: r, u: r, neg: an || bn, root: span, fix })
+            Some(Konst { i: r, u: r, neg: an || bn, root: span, fix, big: a.big || b.big })
         }
         Some(false) => {
             let r = pick(ai, bi);
-            Some(Konst { i: r, u: r, neg: an || bn, root: span, fix })
+            Some(Konst { i: r, u: r, neg: an || bn, root: span, fix, big: a.big || b.big })
         }
-        None => Some(Konst { i: pick(ai, bi), u: pick(au, bu), neg: an || bn, root: span, fix }),
+        None => Some(Konst { i: pick(ai, bi), u: pick(au, bu), neg: an || bn, root: span, fix, big: a.big || b.big }),
     }
 }
 
@@ -448,6 +456,7 @@ pub fn abs_iv(iv: &Iv) -> Iv {
         neg: iv.neg,
         k: None,
         fix: iv.fix,
+        big: iv.big,
     }
 }
 
@@ -460,7 +469,7 @@ pub fn minmax_iv(is_min: bool, a: &Iv, b: &Iv) -> Option<Iv> {
     let pick = |x: (i128, Span), y: (i128, Span)| if (x.0 <= y.0) == is_min { x } else { y };
     let lo = pick((a.lo, a.lo_sp), (b.lo, b.lo_sp));
     let hi = pick((a.hi, a.hi_sp), (b.hi, b.hi_sp));
-    Some(Iv { lo: lo.0, hi: hi.0, lo_sp: lo.1, hi_sp: hi.1, direct: false, any: false, urange: None, neg: a.neg || b.neg, k: None, fix: a.fix.or(b.fix) })
+    Some(Iv { lo: lo.0, hi: hi.0, lo_sp: lo.1, hi_sp: hi.1, direct: false, any: false, urange: None, neg: a.neg || b.neg, k: None, fix: a.fix.or(b.fix), big: a.big || b.big })
 }
 
 #[cfg(test)]
@@ -472,7 +481,7 @@ mod tests {
     }
 
     fn iv(lo: i128, hi: i128) -> RVal {
-        RVal::Int(Iv { lo, hi, lo_sp: sp(), hi_sp: sp(), direct: true, any: false, urange: None, neg: false, k: None, fix: None })
+        RVal::Int(Iv { lo, hi, lo_sp: sp(), hi_sp: sp(), direct: true, any: false, urange: None, neg: false, k: None, fix: None, big: false })
     }
 
     #[test]
@@ -578,7 +587,9 @@ mod tests {
         let k = |v: i128| Iv::lit(v, sp());
         let big = k(u64::MAX as i128);
         let f = fold_konst(Arith::Div, &big, &k(2), sp()).unwrap();
-        assert!(matches!(f.i, Err(KErr::Lit { .. })));
+        // a literal above i64::MAX is a u64 by its own value: one reading, never an i64 operation
+        assert_eq!(f.i, f.u);
+        assert!(f.big);
         assert_eq!(f.u, Ok(i64::MAX as i128));
         assert!(!f.neg);
         let mut m = k(-(1 << 63));

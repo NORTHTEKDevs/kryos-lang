@@ -34,6 +34,11 @@
 # `(3 as i8) << 7` is E0115); chained constant shifts fold step by step; narrow constant `+ - *` is checked in its type
 # (`(255 as u8) + 1`, top-level `B: u8 = 200` then `B + 100` are E0115, in-range results keep their value); the declared u64 slot
 # reaches generic calls in every position that expects one (tail, return, argument, field, assignment, +=, element, operand).
+# Follow-up 11 (fu11_*): a literal is typed from its own value: above i64::MAX it is a u64 wherever it appears (generic T,
+# Option.Some(id(MAX)), a closure -> u64, `k < id(MAX)`, `MAX - B` with B: u8 all work; an unannotated `let a = MAX / 2` is a u64
+# value; MAX + 1 is E0115); in an i64 or narrower slot it is a type mismatch (E0111), above u64::MAX a parse error (E0009). A negative
+# literal cast (`-127 as i8` is `-(127 as i8)`) is a narrow constant (`(-127 as i8) - 2`, `(-2 as i8) << 7` are E0115, in-range
+# results fold); negating the MIN of i8 / i16 / i32 / i64 is E0115; constant casts still truncate (`(-129 as i8)` is 127).
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 K="${KRYOS_BIN:-compiler/target/release/kryos.exe}"; [ -x "$K" ] || K="compiler/target/release/kryos"

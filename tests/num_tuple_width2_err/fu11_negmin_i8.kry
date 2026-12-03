@@ -1,0 +1,7 @@
+// expect: E0115
+// follow-up 11: negating MIN of a named i8 constant
+let N: i8 = -128
+fn main() {
+    let a = -N
+    println("{a}")
+}

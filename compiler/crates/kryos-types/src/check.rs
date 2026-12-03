@@ -205,6 +205,9 @@ pub struct TypeChecker {
     /// let, assignment, return, tail, argument, field, element, operand) and read once, where the
     /// call is inferred.
     call_slots: std::collections::HashMap<Span, Type>,
+    /// The literal token an enclosing unary minus is about to negate: `-9223372036854775808` is
+    /// the i64 MIN, so this one literal is typed i64; every other literal above i64::MAX is a u64.
+    neg_literal: Option<Span>,
     /// Spans of expressions whose resolved type is exported to the MIR even when
     /// it holds no `Result` / `Option` (the `[str]` of an arg-bound `to_array(r)`).
     forced_export_spans: std::collections::HashSet<Span>,
@@ -1031,6 +1034,7 @@ impl TypeChecker {
             cmp_never_warned: 0,
             konst_choice: std::collections::HashMap::new(),
             call_slots: std::collections::HashMap::new(),
+            neg_literal: None,
             forced_export_spans: std::collections::HashSet::new(),
             access_types: std::collections::HashMap::new(),
             call_types: std::collections::HashMap::new(),
@@ -6585,6 +6589,18 @@ impl TypeChecker {
             return;
         }
         let ty_name = format!("{slot:?}").to_lowercase();
+        // A literal token above i64::MAX is a u64 by its own value: in any other slot it is a type mismatch.
+        if direct && v > i64::MAX as i128 && v <= u64::MAX as i128 {
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "type mismatch: integer literal `{v}` is above i64::MAX, so it is a u64, but `{ty_name}` is expected (out of range for `{ty_name}`, valid range: {min}..={max})"
+                ))
+                .with_label(span, "u64 literal where a narrower type is expected")
+                .with_note("a literal above i64::MAX is typed u64: put it in a `u64` slot (`let x: u64 = ...`), or use a smaller value".to_string())
+                .with_code(kryos_errors::codes::E0111),
+            );
+            return;
+        }
         let what = if direct {
             format!("integer literal `{v}`")
         } else {
@@ -6601,6 +6617,22 @@ impl TypeChecker {
     /// An integer value range flowing into the slot type `slot`: E0111 when an extreme does not fit.
     fn check_iv(&mut self, slot: &Type, iv: &Iv) {
         let Some((min, max)) = range::int_range(slot) else { return };
+        // An expression with a literal above i64::MAX in it is a u64: in any other slot it is a type mismatch.
+        if iv.big && !matches!(slot, Type::U64 | Type::U128 | Type::I128) && iv.k.is_some() {
+            let root = iv.k.map_or(iv.lo_sp, |k| k.root);
+            if self.lit_range_reported.insert(root) {
+                let ty_name = format!("{slot:?}").to_lowercase();
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "type mismatch: this integer expression is a u64 (it contains a literal above i64::MAX) but `{ty_name}` is expected (out of range for `{ty_name}`, valid range: {min}..={max})"
+                    ))
+                    .with_label(root, "u64 expression where a narrower type is expected")
+                    .with_note("a literal above i64::MAX is typed u64, so an operation on it is a u64 operation: put it in a `u64` slot, or use smaller values".to_string())
+                    .with_code(kryos_errors::codes::E0111),
+                );
+            }
+            return;
+        }
         // A constant operation lands here: the slot picks the type it is computed in.
         if let Some(k) = iv.k {
             let key = (self.cur_decl_addr, k.root);
@@ -6942,9 +6974,50 @@ impl TypeChecker {
                 Some((if x >= tr.0 && x <= tr.1 { x } else { (x - tr.0).rem_euclid(w) + tr.0 }, t))
             }
             Expr::Identifier { name, .. } if self.env.is_global_var(name) => self.global_narrow_konsts.get(name).cloned(),
-            Expr::BinaryOp { span, .. } => self.narrow_konsts.get(span).cloned(),
+            Expr::BinaryOp { span, .. } | Expr::UnaryOp { span, .. } => self.narrow_konsts.get(span).cloned(),
             _ => None,
         }
+    }
+
+    /// `-x` of a narrow constant. `-127 as i8` parses as `-(127 as i8)` (a prefix minus binds
+    /// like `as`, left to right): when the cast operand is a literal this is the NEGATIVE
+    /// LITERAL CAST, the explicit-truncation route, whose value is `(-127) as i8` (negation
+    /// commutes with truncation, so `-129 as i8` is 127, `-1 as u8` is 255, the same value the
+    /// program computes) and which then is a narrow constant like `let N: i8 = -127`. Any other
+    /// narrow constant (`-N`, `-(-128 as i8)`) is negated exactly: a result outside the type
+    /// (the negation of its MIN) is E0115, never a silent wrap. The value is recorded for the
+    /// next step (`narrow_konsts`, keyed by the span of the negation).
+    fn narrow_neg(&mut self, operand: &Expr, span: Span) {
+        self.narrow_konsts.remove(&span);
+        let Some((v, ty)) = self.narrow_operand(operand) else { return };
+        let Some((min, max)) = range::int_range(&ty) else { return };
+        let n = -v;
+        if matches!(operand, Expr::Cast { expr, .. } if matches!(expr.as_ref(), Expr::IntLiteral { .. })) {
+            let w = max - min + 1;
+            self.narrow_konsts.insert(span, ((n - min).rem_euclid(w) + min, ty));
+            return;
+        }
+        if n >= min && n <= max {
+            self.narrow_konsts.insert(span, (n, ty));
+            return;
+        }
+        if !self.lit_range_reported.insert(span) {
+            return;
+        }
+        let ty_name = format!("{ty:?}").to_lowercase();
+        self.diagnostics.push(
+            Diagnostic::error(format!(
+                "this arithmetic operation will overflow: `-({v})` overflows `{ty_name}` (valid range: {min}..={max})"
+            ))
+            .with_label(span, "negation of the minimum value")
+            .with_note(format!(
+                "constants are folded exactly in the type the operation computes in (`{ty_name}` here) and are never silently wrapped"
+            ))
+            .with_note(format!(
+                "to fix it: compute it in a wider type (`{v} as i64`); or, if wrap-around is intended, do it on a non-constant value and an `as {ty_name}` cast"
+            ))
+            .with_code(kryos_errors::codes::E0115),
+        );
     }
 
     /// A constant operation in a narrow type (`(1 as u8) << 8`, `(255 as u8) + 1`, a top-level
@@ -7739,8 +7812,15 @@ impl TypeChecker {
     /// type.
     fn record_range(&mut self, expr: &Expr) {
         let rv: Option<RVal> = match expr {
-            Expr::IntLiteral { value, span } => Some(RVal::Int(Iv::lit((*value as u64) as i128, *span))),
-            Expr::UnaryOp { op: UnOp::Neg, operand, span } => match { self.neg_u64_cast(operand, *span); self.ranges.get(&operand.span()).cloned() } {
+            Expr::IntLiteral { value, span } => {
+                let mut iv = Iv::lit((*value as u64) as i128, *span);
+                // the magnitude under a unary minus (`-9223372036854775808`) is no u64 value
+                if self.neg_literal == Some(*span) {
+                    (iv.fix, iv.big) = (None, false);
+                }
+                Some(RVal::Int(iv))
+            }
+            Expr::UnaryOp { op: UnOp::Neg, operand, span } => match { self.neg_u64_cast(operand, *span); self.narrow_neg(operand, *span); self.ranges.get(&operand.span()).cloned() } {
                 // The negation of a constant operation, or of a negated constant, is a constant
                 // operation too (`-(-9223372036854775808)` overflows i64). A negated literal
                 // (`-9223372036854775808`) is how a negative constant is written: its value.
@@ -7758,6 +7838,7 @@ impl TypeChecker {
                     neg: true,
                     k: None,
                     fix: iv.fix,
+                    big: iv.big,
                 })),
                 _ => None,
             },
@@ -8096,14 +8177,18 @@ impl TypeChecker {
                 if cmp && iv.konst().is_some() && !range::fits(t, h) && range::fits(range::I64_RANGE, h) {
                     self.warn_cmp_never(op, side == 0, other_ty, iv);
                 }
-                if !widenable || !(range::fits(t, h) || range::fits(range::I64_RANGE, h)) {
+                // A literal above i64::MAX is a u64 (its own type): it widens the operation to
+                // u64, the wider operand, exactly as a literal above the narrow range widens it to i64.
+                let own_u64 = matches!(if side == 0 { &lt } else { &rt }, Type::U64)
+                    && range::int_range(&Type::U64).is_some_and(|u| range::fits(u, h));
+                if !widenable || !(range::fits(t, h) || range::fits(range::I64_RANGE, h) || own_u64) {
                     self.check_iv(other_ty, iv);
                 }
             } else if matches!(other_ty, Type::I64 | Type::U64) {
                 if cmp {
                     // A top-level constant of the other 64-bit type (`K > a`, `K: u64`, `a: i64`) is a
                     // value of its own type, not a literal that must fit this operand: left unjudged as before.
-                    if iv.fix.is_some_and(|u| u != matches!(other_ty, Type::U64)) {
+                    if iv.fix.is_some_and(|u| u != matches!(other_ty, Type::U64)) && !iv.big {
                         continue;
                     }
                     self.check_cmp_iv(other_ty, iv);
@@ -8195,7 +8280,7 @@ impl TypeChecker {
             return None;
         };
         let (lo, hi) = range::interval(aop, eff(&li, &lt, nl_r)?, eff(&ri, &rt, nr_r)?)?;
-        Some(RVal::Int(Iv { lo, hi, lo_sp: src.lo_sp, hi_sp: src.hi_sp, direct: false, any: false, urange: None, neg: false, k: None, fix: None }))
+        Some(RVal::Int(Iv { lo, hi, lo_sp: src.lo_sp, hi_sp: src.hi_sp, direct: false, any: false, urange: None, neg: false, k: None, fix: None, big: false }))
     }
 
     /// The builtin `min` / `max` (not a user function of the same name).
@@ -8353,7 +8438,20 @@ impl TypeChecker {
     fn infer_expr_inner(&mut self, expr: &Expr) -> Type {
         match expr {
             // Literals.
-            Expr::IntLiteral { .. } => Type::I64,
+            // A literal is typed from its own value: above i64::MAX (the parser stores such a
+            // value bit-cast negative) it is a u64 wherever it appears, so a generic `T`, a
+            // comparison or arithmetic beside a u64 all see u64. The operand of a unary minus is
+            // read as a magnitude (the i64 MIN is `-9223372036854775808`).
+            Expr::IntLiteral { value, span } => {
+                if *value < 0 && self.neg_literal != Some(*span) {
+                    // The backends type a bare literal i64; the u64 conversion keeps a generic
+                    // instantiation (and `/ % >> <`) at u64 (`elaborate_u64_casts`).
+                    self.builtin_sugar.insert_u64_cast((self.cur_decl_addr, *span));
+                    Type::U64
+                } else {
+                    Type::I64
+                }
+            }
             Expr::FloatLiteral { .. } => Type::F64,
             Expr::StringLiteral { .. } => Type::Str,
             Expr::InterpolatedString { parts, .. } => {
@@ -8835,7 +8933,11 @@ impl TypeChecker {
 
             // Unary operations.
             Expr::UnaryOp { op, operand, span } => {
+                if matches!((op, operand.as_ref()), (UnOp::Neg, Expr::IntLiteral { .. })) {
+                    self.neg_literal = Some(operand.span());
+                }
                 let operand_ty = self.infer_expr(operand);
+                self.neg_literal = None;
                 match op {
                     UnOp::Neg => {
                         let resolved = self.engine.resolve(&operand_ty);
