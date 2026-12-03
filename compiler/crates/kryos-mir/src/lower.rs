@@ -16490,6 +16490,11 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
                 return MirType::U64;
             }
         }
+        // A call used as the receiver of another method call (`nb.get().get()`): the checker's type.
+        let rkey = kryos_errors::Span::new(kryos_types::TypeChecker::RECV_TYPE_FILE, sp.start, sp.end);
+        if let Some(te) = ctx.let_types.get(&rkey).cloned() {
+            return ctx.resolve_type(&te);
+        }
     }
     match expr {
         ast::Expr::IntLiteral { .. } => MirType::I64,

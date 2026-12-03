@@ -213,6 +213,10 @@ pub struct TypeChecker {
     forced_export_spans: std::collections::HashSet<Span>,
     /// Calls (outside generic bodies) the MIR may need typed u64 (`b.get() / 2` for a `get` that returns a generic `T` bound to u64).
     u64_call_spans: Vec<(Span, Type)>,
+    /// Calls used as the receiver of another method call (`nb.get().get()`), outside generic bodies.
+    recv_call_spans: Vec<(Span, Type)>,
+    /// A `let` span recorded twice with a different type (every module is lexed with file id 0).
+    let_collisions: Vec<(Span, Type)>,
     /// The latest inferred type of every field / index access, so an argument of
     /// that shape can be read back by span (see `bind_to_array_element`).
     access_types: std::collections::HashMap<Span, Type>,
@@ -1039,6 +1043,8 @@ impl TypeChecker {
             neg_literal: None,
             forced_export_spans: std::collections::HashSet::new(),
             u64_call_spans: Vec::new(),
+            recv_call_spans: Vec::new(),
+            let_collisions: Vec::new(),
             access_types: std::collections::HashMap::new(),
             call_types: std::collections::HashMap::new(),
             unbindable_calls: Vec::new(),
@@ -5266,8 +5272,12 @@ impl TypeChecker {
                     if record {
                         self.resolved_let_types.insert(*span, final_ty.clone());
                     } else if pattern.is_none() && value.is_some() {
-                        self.resolved_result_lets
-                            .insert(*span, (final_ty.clone(), self.generic_scope_depth > 0));
+                        if let Some((prev, _)) = self
+                            .resolved_result_lets
+                            .insert(*span, (final_ty.clone(), self.generic_scope_depth > 0))
+                        {
+                            self.let_collisions.push((*span, prev));
+                        }
                     }
 
                     // LEDGER item 40c: a call to a GENERIC free function
@@ -7509,6 +7519,9 @@ impl TypeChecker {
     /// records, which share the map.
     pub const EXPR_TYPE_FILE: u32 = u32::MAX - 7;
 
+    /// File id under which the type of a call used as a method receiver is exported.
+    pub const RECV_TYPE_FILE: u32 = u32::MAX - 8;
+
     /// `std::result::to_array(r)` returns `[T]` with `T` in no parameter (its `r`
     /// is a bare `Result`), so nothing binds `T` -- but the argument's own
     /// `Result<T, E>` says what it is. Bind it, so an index / `for` / formatter
@@ -8500,6 +8513,13 @@ impl TypeChecker {
             && self.generic_scope_depth == 0
         {
             self.u64_call_spans.push((expr.span(), ty.clone()));
+            if let Expr::MethodCall { object, .. } = expr {
+                if matches!(object.as_ref(), Expr::FnCall { .. } | Expr::MethodCall { .. } | Expr::StaticMethodCall { .. }) {
+                    if let Some((oty, false)) = self.call_types.get(&object.span()).cloned() {
+                        self.recv_call_spans.push((object.span(), oty));
+                    }
+                }
+            }
         }
         if call_shaped(expr) {
             self.call_types
@@ -14480,11 +14500,52 @@ fn type_check_with_lambda_params_inner(
             let_types.insert(*span, te);
         }
     }
-    // A call whose checked type is u64 (a generic return bound to u64, `b.get() / 2`).
-    for (span, ty) in checker.u64_call_spans.iter() {
-        if matches!(checker.engine.resolve(ty), Type::U64) {
-            let key = Span::new(TypeChecker::EXPR_TYPE_FILE, span.start, span.end);
-            let_types.entry(key).or_insert(TypeExpr::Simple { name: "u64".to_string(), span: *span });
+    // Two lets at one span that resolve to different types (same offsets in two modules): export neither.
+    for (span, prev) in checker.let_collisions.iter() {
+        let a = format!("{:?}", checker.engine.resolve(prev));
+        if let Some((cur, _)) = checker.resolved_result_lets.get(span) {
+            if format!("{:?}", checker.engine.resolve(cur)) != a {
+                let_types.remove(span);
+            }
+        }
+    }
+    // A call whose checked type is u64 (a generic return bound to u64, `b.get() / 2`), and a call
+    // that is the receiver of another method call (`nb.get().get()`): the MIR types a call from
+    // its own inference, which does not instantiate a generic return. A span with two different
+    // types (two modules) is exported as neither.
+    for (calls, file, u64_only) in [
+        (&checker.u64_call_spans, TypeChecker::EXPR_TYPE_FILE, true),
+        (&checker.recv_call_spans, TypeChecker::RECV_TYPE_FILE, false),
+    ] {
+        let mut seen: std::collections::HashMap<Span, (String, Type)> = std::collections::HashMap::new();
+        let mut amb: std::collections::HashSet<Span> = std::collections::HashSet::new();
+        for (span, ty) in calls.iter() {
+            let r = checker.engine.resolve(ty);
+            let k = format!("{r:?}");
+            match seen.get(span) {
+                Some((k0, _)) if *k0 != k => {
+                    amb.insert(*span);
+                }
+                Some(_) => {}
+                None => {
+                    seen.insert(*span, (k, r));
+                }
+            }
+        }
+        for (span, (_, r)) in seen {
+            if amb.contains(&span) {
+                continue;
+            }
+            let key = Span::new(file, span.start, span.end);
+            if u64_only {
+                if matches!(r, Type::U64) {
+                    let_types.entry(key).or_insert(TypeExpr::Simple { name: "u64".to_string(), span });
+                }
+            } else if exports_checker_type(&r, &checker.actor_names) {
+                if let Some(te) = concrete_type_to_type_expr(&r) {
+                    let_types.entry(key).or_insert(te);
+                }
+            }
         }
     }
     // Every module is lexed with file id 0, so a scrutinee in an imported module

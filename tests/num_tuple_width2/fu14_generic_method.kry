@@ -26,6 +26,9 @@ fn main() {
     let ot = Outer { b: Box { v: 9223372036854775808 } }
     let tw = ot.twice()
     println("{tw} {tw / 2} {tw % 10} {tw > 5}")
+    println("{b.get() / 2} {b.get() > 5} {nb.get().get() % 10} {nb.get().get() / 2}")
+    let ib = Box { v: Box { v: 5 } }
+    println("{ib.get().get() / 2}")
     let small = Box { v: 7 }.get()
     println("{small} {small / 2}")
     let neg = Box { v: -7 }.get()
