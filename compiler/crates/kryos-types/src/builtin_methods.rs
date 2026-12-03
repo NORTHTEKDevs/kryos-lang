@@ -263,7 +263,16 @@ fn elaborate_u64_casts(module: &mut Module, sugar: &BuiltinMethodSugar) -> Vec<D
         }
     };
     walk_module(module, &mut rewrite);
-    let mut missing: Vec<&(usize, Span)> = sugar.u64_casts.iter().filter(|k| !applied.contains(*k)).collect();
+    // A cast inside a constant operation `elaborate_consts` replaced by its value (`id(id(5)) + id(id(MAX))`
+    // folded as one u64 constant) has nothing left to convert: the value is already the u64 one.
+    let inside_folded = |sp: &Span| {
+        sugar
+            .consts
+            .keys()
+            .any(|(_, c)| c.file_id == sp.file_id && c.start <= sp.start && sp.end <= c.end && *c != *sp)
+    };
+    let mut missing: Vec<&(usize, Span)> =
+        sugar.u64_casts.iter().filter(|k| !applied.contains(*k) && !inside_folded(&k.1)).collect();
     missing.sort_by_key(|(_, sp)| (sp.file_id, sp.start, sp.end));
     missing
         .into_iter()

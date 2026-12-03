@@ -30,6 +30,10 @@
 # arithmetic is folded and checked exactly in its declared type (K + 1 with K = u64 MAX, I + 1 with I = i64::MAX, Z - 1 with
 # Z = 0 are E0115; K / 2, K % 10, K >> 60, K > 5, K - 1 keep their values); negating a constant u64 is E0115; a constant u8 /
 # u16 / u32 shifted left past its width is E0115; a narrow integer compared with an out-of-range constant warns.
+# Follow-up 10 (fu10_*): a narrow constant left shift fails only when it drops a set bit (the i64 rule: `(1 as i8) << 7` is -128,
+# `(3 as i8) << 7` is E0115); chained constant shifts fold step by step; narrow constant `+ - *` is checked in its type
+# (`(255 as u8) + 1`, top-level `B: u8 = 200` then `B + 100` are E0115, in-range results keep their value); the declared u64 slot
+# reaches generic calls in every position that expects one (tail, return, argument, field, assignment, +=, element, operand).
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 K="${KRYOS_BIN:-compiler/target/release/kryos.exe}"; [ -x "$K" ] || K="compiler/target/release/kryos"

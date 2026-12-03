@@ -1,0 +1,6 @@
+// expect: E0115
+// follow-up 10: parenthesized chained shift
+fn main() {
+    let a = ((1 as u8) << 4) << 4
+    println("{a}")
+}

@@ -759,6 +759,8 @@ value in that type. The message names the step and its type:
     let k2 = Z - 1                          // `0 - 1` underflows `u64`
     let k3 = -K                             // a u64 has no negation (also `-(5 as u64)`)
     let k4: u8 = (1 as u8) << 8             // a set bit leaves the u8 (also a u8 constant `U << 1`)
+    let k5 = (255 as u8) + 1                // narrow constants are checked in their type (`(0 as u8) - 1`, `(16 as u8) * 16`)
+    let k6 = (1 as u8) << 4 << 4            // a chain folds step by step; `(1 as i8) << 7` is fine (-128), `(3 as i8) << 7` is not
 
 An operand that is not a value of the operation's type (a literal above
 i64::MAX in an i64 operation: `let x: i64 = (18446744073709551615 - 1) / 2`)

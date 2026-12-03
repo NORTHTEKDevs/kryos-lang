@@ -1,0 +1,19 @@
+// Follow-up 10: narrow constant arithmetic is checked in its type; an in-range result folds to its value.
+let B: u8 = 200
+let I: i32 = 2147483646
+let D: i64 = 100
+let A: i32 = 2147483647
+fn main() {
+    let a = (250 as u8) + 5
+    let b = (100 as i8) - 50
+    let c = (-128 as i8) + 1
+    let d = B - 100
+    let e = I + 1
+    let f = (15 as u8) * 17
+    let g = (127 as i8) * 1
+    let h = (200 as u8) - 200
+    println("{a} {b} {c} {d}")
+    println("{e} {f} {g} {h}")
+    let w = D * A
+    println("{w}")
+}

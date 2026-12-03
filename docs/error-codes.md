@@ -545,7 +545,11 @@ type wherever it is used: with `let K: u64 = 18446744073709551615`, `K + 1` and
 initializer that uses a constant (`let L: u64 = K + 1`) is checked the same way.
 Negating a constant `u64` (`-K`, `-(5 as u64)`) has no value and is E0115, and
 so is shifting a constant `u8` / `u16` / `u32` left so a set bit leaves its width
-(`(1 as u8) << 8`, a top-level `let U: u8 = 255` then `U << 1`).
+(`(1 as u8) << 8`, a top-level `let U: u8 = 255` then `U << 1`). A left shift fails only when it drops a set bit,
+the same rule as i64 (`(1 as i8) << 7` is `-128`, `(3 as i8) << 7` is E0115), and a chain folds step by step
+(`(1 as u8) << 4 << 4` is E0115). Narrow constant `+ - *` is checked in its type too (`(255 as u8) + 1`,
+`(0 as u8) - 1`, `(16 as u8) * 16`, a top-level `let B: u8 = 200` then `B + 100`); in-range results keep their value.
+Fix: reorder, widen (`as i64`), or wrap on purpose on a non-constant value with `wrapping_add` / `wrapping_sub` / `wrapping_mul`.
 
 The message names the step that overflowed and its type
 (`` `9223372036854775807 * 2` overflows `i64` ``) and how to fix it: reorder the

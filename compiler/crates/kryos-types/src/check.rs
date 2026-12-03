@@ -193,13 +193,18 @@ pub struct TypeChecker {
     /// A use in arithmetic is a constant operand folded exactly in that type (`range::Iv::fix`).
     global_konsts: std::collections::HashMap<String, (i128, bool)>,
     /// Immutable top-level constants of a narrower integer type: name -> (value, type); only a
-    /// constant shift reads it (`narrow_const_shl`).
+    /// constant shift reads it (`narrow_const_op`).
     global_narrow_konsts: std::collections::HashMap<String, (i128, Type)>,
+    /// The exact value of each narrow constant operation that held (`narrow_const_op`), by the
+    /// span of the operation: the operand of the next step of a chain.
+    narrow_konsts: std::collections::HashMap<Span, (i128, Type)>,
     /// How many always-true / always-false comparison warnings were issued (capped).
     cmp_never_warned: u32,
-    /// The declared slot of the expression being inferred (a `let` annotation), keyed by the
-    /// expression's span: a generic call there with result type `T` takes `T` from it.
-    expected_call_slot: Option<(Span, Type)>,
+    /// The slot each generic-call expression lands in, keyed by the call's span: a call with result
+    /// type `T` takes `T` from it. Filled ONLY by `seed_slot` (every position that expects a type:
+    /// let, assignment, return, tail, argument, field, element, operand) and read once, where the
+    /// call is inferred.
+    call_slots: std::collections::HashMap<Span, Type>,
     /// Spans of expressions whose resolved type is exported to the MIR even when
     /// it holds no `Result` / `Option` (the `[str]` of an arg-bound `to_array(r)`).
     forced_export_spans: std::collections::HashSet<Span>,
@@ -1022,9 +1027,10 @@ impl TypeChecker {
             konst_pending: std::collections::HashMap::new(),
             global_konsts: std::collections::HashMap::new(),
             global_narrow_konsts: std::collections::HashMap::new(),
+            narrow_konsts: std::collections::HashMap::new(),
             cmp_never_warned: 0,
             konst_choice: std::collections::HashMap::new(),
-            expected_call_slot: None,
+            call_slots: std::collections::HashMap::new(),
             forced_export_spans: std::collections::HashSet::new(),
             access_types: std::collections::HashMap::new(),
             call_types: std::collections::HashMap::new(),
@@ -3803,9 +3809,7 @@ impl TypeChecker {
                     // unify, preserving the previously-accepted pattern (the
                     // unannotated branch has the same limitation).
                     let diags_before = self.diagnostics.len();
-                    self.expected_call_slot = Some((value.span(), decl_ty.clone()));
-                    let inferred_ty = self.infer_expr(value);
-                    self.expected_call_slot = None;
+                    let inferred_ty = self.infer_expr_in(value, &decl_ty);
                     if matches!(self.engine.resolve(&inferred_ty), Type::Error) {
                         self.diagnostics.truncate(diags_before);
                     } else if let Err(diag) = self.engine.unify(&decl_ty, &inferred_ty, *span) {
@@ -5100,11 +5104,10 @@ impl TypeChecker {
                     }
                 }
                 // The annotation is the slot a generic call's result lands in (`id(..)` below).
-                if let (Some(d), Some(v)) = (declared_ty.as_ref(), value.as_ref()) {
-                    self.expected_call_slot = Some((v.span(), d.clone()));
-                }
-                let inferred_ty = value.as_ref().map(|v| self.infer_expr(v));
-                self.expected_call_slot = None;
+                let inferred_ty = match (declared_ty.as_ref(), value.as_ref()) {
+                    (Some(d), Some(v)) => Some(self.infer_expr_in(v, d)),
+                    (_, v) => v.map(|v| self.infer_expr(v)),
+                };
 
                 // LEDGER item 24: `any` erases to a bare i64 at codegen with
                 // NO runtime type tag (item 6, ABI-blocked design note --
@@ -5334,7 +5337,7 @@ impl TypeChecker {
                 op,
             } => {
                 let target_ty = self.infer_expr(target);
-                let mut value_ty = self.infer_expr(value);
+                let mut value_ty = self.infer_expr_in(value, &target_ty);
                 self.check_int_literal_range(&target_ty, value, *span);
                 // Float-literal adaptation to an f32 target, mirroring the
                 // `let` path: `m = 2.5` on an f32 var types the literal f32.
@@ -5412,10 +5415,12 @@ impl TypeChecker {
                         }
                     }
                 }
-                let ret_ty = value
-                    .as_ref()
-                    .map(|v| self.infer_expr(v))
-                    .unwrap_or(Type::Void);
+                let ret_slot = self.current_return_type.clone();
+                let ret_ty = match (value.as_ref(), ret_slot.as_ref()) {
+                    (Some(v), Some(slot)) => self.infer_expr_in(v, slot),
+                    (Some(v), None) => self.infer_expr(v),
+                    _ => Type::Void,
+                };
 
                 if let (Some(expected), Some(v)) = (self.current_return_type.clone(), value.as_ref()) {
                     self.flow_lit(&expected, v.span());
@@ -5571,7 +5576,11 @@ impl TypeChecker {
                         kryos_errors::codes::E0110,
                     );
                 }
-                let ty = self.infer_expr(expr);
+                let is_tail = self.fn_tail_stmts.contains(&(stmt as *const Stmt as usize));
+                let ty = match (is_tail, self.current_return_type.clone()) {
+                    (true, Some(slot)) => self.infer_expr_in(expr, &slot),
+                    _ => self.infer_expr(expr),
+                };
                 // LEDGER item 6: the tail statement of a fn / method / handler
                 // body is its implicit return value, which nothing unifies with
                 // the declared return type.
@@ -6912,45 +6921,144 @@ impl TypeChecker {
         );
     }
 
-    /// A constant shifted left in a narrow type (`(1 as u8) << 8`, a top-level `let U: u8 = ..`
-    /// shifted): a set bit pushed out of the type's width is E0115, never silently dropped.
-    fn narrow_const_shl(&mut self, left: &Expr, right: &Expr, span: Span) {
-        let (v, ty) = match left {
-            Expr::Cast { expr, ty, .. } => {
-                let t = match ty {
-                    TypeExpr::Simple { name, .. } => match name.as_str() {
-                        "i8" => Type::I8,
-                        "i16" => Type::I16,
-                        "i32" => Type::I32,
-                        "u8" => Type::U8,
-                        "u16" => Type::U16,
-                        "u32" => Type::U32,
-                        _ => return,
-                    },
-                    _ => return,
+    /// A constant of a narrow integer type, bottom-up: `x as u8` of a constant `x` (the cast
+    /// truncates first: that is the explicit route), a top-level `let U: u8 = ..`, or the result of
+    /// an earlier narrow constant operation (`narrow_konsts`, so a chain folds step by step).
+    fn narrow_operand(&self, e: &Expr) -> Option<(i128, Type)> {
+        match e {
+            Expr::Cast { expr, ty: TypeExpr::Simple { name, .. }, .. } => {
+                let t = match name.as_str() {
+                    "i8" => Type::I8,
+                    "i16" => Type::I16,
+                    "i32" => Type::I32,
+                    "u8" => Type::U8,
+                    "u16" => Type::U16,
+                    "u32" => Type::U32,
+                    _ => return None,
                 };
-                let Some(tr) = range::int_range(&t).filter(|_| range::is_narrow(&t)) else { return };
-                let Some(x) = self.int_val(expr.span()).and_then(|iv| iv.konst()) else { return };
-                // the cast truncates to the type first: that is the explicit route
+                let tr = range::int_range(&t).filter(|_| range::is_narrow(&t))?;
+                let x = self.int_val(expr.span()).and_then(|iv| iv.konst())?;
                 let w = (tr.1 - tr.0) + 1;
-                (if x >= tr.0 && x <= tr.1 { x } else { (x - tr.0).rem_euclid(w) + tr.0 }, t)
+                Some((if x >= tr.0 && x <= tr.1 { x } else { (x - tr.0).rem_euclid(w) + tr.0 }, t))
             }
-            Expr::Identifier { name, .. } if self.env.is_global_var(name) => match self.global_narrow_konsts.get(name) {
-                Some((v, t)) => (*v, t.clone()),
-                None => return,
-            },
+            Expr::Identifier { name, .. } if self.env.is_global_var(name) => self.global_narrow_konsts.get(name).cloned(),
+            Expr::BinaryOp { span, .. } => self.narrow_konsts.get(span).cloned(),
+            _ => None,
+        }
+    }
+
+    /// A constant operation in a narrow type (`(1 as u8) << 8`, `(255 as u8) + 1`, a top-level
+    /// `let B: u8 = 200` then `B + 100`, a chain `(1 as u8) << 4 << 4`): folded exactly in the type
+    /// it computes in, and any step that does not fit is E0115, never a silent wrap. One rule for
+    /// every width, the same as i64: a left shift fails only when it drops a set bit (the shifted
+    /// value must fit the type's two's-complement word, then it is read in the type: `1 << 7` is
+    /// -128 in i8, `(-1) << 7` too, `(3 as i8) << 7` drops a bit); `+ - *` fail when the exact
+    /// result is outside the type. The other operand of `+ - *` is a literal-derived constant that
+    /// fits the type (one that does not widens the operation, D1, and is not judged here). The
+    /// result of a step that holds is recorded for the next one.
+    fn narrow_const_op(&mut self, op: BinOp, left: &Expr, right: &Expr, span: Span) {
+        let shift = matches!(op, BinOp::Shl | BinOp::Shr);
+        if !matches!(
+            op,
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr
+        ) {
+            return;
+        }
+        self.narrow_konsts.remove(&span);
+        // (a top-level i64 / u64 constant is a 64-bit operand: the operation widens, it is not narrow)
+        let lit = |this: &Self, e: &Expr| this.int_val(e.span()).filter(|iv| iv.fix.is_none()).and_then(|iv| iv.konst());
+        let (a, b, ty) = match (self.narrow_operand(left), self.narrow_operand(right)) {
+            (Some((a, ta)), Some((b, tb))) => {
+                if !shift && ta != tb {
+                    return;
+                }
+                (a, b, ta)
+            }
+            (Some((a, ta)), None) => {
+                let Some(b) = lit(self, right) else { return };
+                (a, b, ta)
+            }
+            (None, Some((b, tb))) if !shift => {
+                let Some(a) = lit(self, left) else { return };
+                (a, b, tb)
+            }
             _ => return,
         };
-        let Some(n) = self.int_val(right.span()).and_then(|iv| iv.konst()) else { return };
         let Some((min, max)) = range::int_range(&ty) else { return };
-        if !(0..=63).contains(&n) {
+        if !shift && !(min <= a.min(b) && a.max(b) <= max) {
             return;
         }
-        let shifted = v.checked_mul(1i128 << n);
-        if shifted.is_some_and(|m| m >= min && m <= max) || !self.lit_range_reported.insert(span) {
-            return;
-        }
+        let bits = (max - min + 1).ilog2();
+        let (word_lo, word_hi) = if min < 0 { (min, (1i128 << bits) - 1) } else { (0, max) };
         let ty_name = format!("{ty:?}").to_lowercase();
+        let amount_ok = (0..=63).contains(&b);
+        let (sym, exact) = match op {
+            BinOp::Add => ("+", a.checked_add(b)),
+            BinOp::Sub => ("-", a.checked_sub(b)),
+            BinOp::Mul => ("*", a.checked_mul(b)),
+            BinOp::Div => ("/", (b != 0).then(|| a / b)),
+            BinOp::Mod => ("%", (b != 0).then(|| a % b)),
+            BinOp::BitAnd => ("&", Some(a & b)),
+            BinOp::BitOr => ("|", Some(a | b)),
+            BinOp::BitXor => ("^", Some(a ^ b)),
+            BinOp::Shr => (">>", amount_ok.then(|| a >> b)),
+            _ => ("<<", amount_ok.then(|| a.checked_mul(1i128 << b)).flatten()),
+        };
+        let Some(m) = exact else {
+            // a shift amount outside 0..=63 is judged by the generic constant fold, a zero divisor
+            // by its own check; a left shift whose exact value overflows i128 certainly drops bits
+            if op == BinOp::Shl && amount_ok {
+                self.report_narrow_shl(a, b, &ty_name, (min, max), span);
+            }
+            return;
+        };
+        if op == BinOp::Shl {
+            if m < word_lo || m > word_hi {
+                self.report_narrow_shl(a, b, &ty_name, (min, max), span);
+                return;
+            }
+            let read = if min < 0 && m > max { m - (1i128 << bits) } else { m };
+            self.narrow_konsts.insert(span, (read, ty));
+            return;
+        }
+        if m < min || m > max {
+            if self.lit_range_reported.insert(span) {
+                let wrap = match op {
+                    BinOp::Add => Some("wrapping_add"),
+                    BinOp::Sub => Some("wrapping_sub"),
+                    BinOp::Mul => Some("wrapping_mul"),
+                    _ => None,
+                };
+                let mut fix = format!(
+                    "to fix it: reorder the operations so that no intermediate step leaves `{ty_name}`, or compute it in a wider type (`{a} as i64`)"
+                );
+                match wrap {
+                    Some(w) => fix.push_str(&format!(
+                        "; or, if wrap-around is intended, do it on a non-constant value with `{w}` (an i64 function) and an `as {ty_name}` cast"
+                    )),
+                    None => fix.push_str("; or, if wrap-around is intended, do it on a non-constant value with an `as` cast"),
+                }
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "this arithmetic operation will overflow: `{a} {sym} {b}` overflows `{ty_name}` (valid range: {min}..={max})"
+                    ))
+                    .with_label(span, "this step overflows")
+                    .with_note(format!(
+                        "constants are folded exactly, step by step, in the type the operation computes in (`{ty_name}` here) and are never silently wrapped"
+                    ))
+                    .with_note(fix)
+                    .with_code(kryos_errors::codes::E0115),
+                );
+            }
+            return;
+        }
+        self.narrow_konsts.insert(span, (m, ty));
+    }
+
+    fn report_narrow_shl(&mut self, v: i128, n: i128, ty_name: &str, (min, max): (i128, i128), span: Span) {
+        if !self.lit_range_reported.insert(span) {
+            return;
+        }
         self.diagnostics.push(
             Diagnostic::error(format!(
                 "this shift loses bits: `{v} << {n}` does not fit `{ty_name}` ({min}..={max}) in a constant expression"
@@ -8100,6 +8208,71 @@ impl TypeChecker {
     /// method call (`xs.len()` checked as `len(xs)`) was typed already, as the
     /// receiver; take that type instead of typing the same expression again.
     /// Anything else is typed as usual.
+    /// Infer `expr` where a value of type `slot` is expected: the ONE entry every position that
+    /// expects a type goes through (`let`, assignment, `return`, a fn's tail, an argument, a field).
+    fn infer_expr_in(&mut self, expr: &Expr, slot: &Type) -> Type {
+        self.seed_slot(expr, slot);
+        self.infer_expr(expr)
+    }
+
+    /// Hand the expected type `slot` down to the generic calls `expr` is made of, before it is
+    /// inferred: through `if` / `match` / block tails, arithmetic operands and array / tuple
+    /// elements to each call, which `call_slots` records. A call's own arguments are handed their
+    /// slot where the call is inferred (a nested generic call gets the slot of its own `T`).
+    fn seed_slot(&mut self, expr: &Expr, slot: &Type) {
+        let slot = self.engine.resolve(slot);
+        if matches!(slot, Type::Var(_) | Type::Error) {
+            return;
+        }
+        let int = range::int_range(&slot).is_some();
+        match expr {
+            Expr::FnCall { span, .. } | Expr::StructLiteral { span, .. } => {
+                self.call_slots.insert(*span, slot);
+            }
+            Expr::Block { block, .. } => self.seed_block(block, &slot),
+            Expr::IfExpr { then_branch, else_branch, .. } => {
+                self.seed_block(then_branch, &slot);
+                if let Some(b) = else_branch {
+                    self.seed_block(b, &slot);
+                }
+            }
+            Expr::MatchExpr { arms, .. } => {
+                for a in arms {
+                    self.seed_slot(&a.body, &slot);
+                }
+            }
+            Expr::BinaryOp { op, left, right, .. } if int => match op {
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                    self.seed_slot(left, &slot);
+                    self.seed_slot(right, &slot);
+                }
+                BinOp::Shl | BinOp::Shr => self.seed_slot(left, &slot),
+                _ => {}
+            },
+            Expr::ArrayLiteral { elements, .. } => {
+                if let Type::Array { element, .. } = &slot {
+                    for e in elements {
+                        self.seed_slot(e, element);
+                    }
+                }
+            }
+            Expr::TupleLiteral { elements, .. } => {
+                if let Type::Tuple { elements: tys } = &slot {
+                    for (e, t) in elements.iter().zip(tys.iter()) {
+                        self.seed_slot(e, t);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn seed_block(&mut self, block: &Block, slot: &Type) {
+        if let Some(Stmt::Expr { expr, .. }) = block.stmts.last() {
+            self.seed_slot(expr, slot);
+        }
+    }
+
     fn infer_call_arg(&mut self, arg: &Expr) -> Type {
         let pending = self.pretyped_first_arg.as_ref().map(|(addr, _)| *addr);
         if pending == Some(arg as *const Expr as usize) {
@@ -8718,11 +8891,7 @@ impl TypeChecker {
                 };
                 // The declared slot this call's result lands in, if any (read before the
                 // arguments are inferred: a nested `let` inside one would replace it).
-                let expected_slot: Option<Type> = self
-                    .expected_call_slot
-                    .as_ref()
-                    .filter(|(sp, _)| *sp == *span)
-                    .map(|(_, t)| t.clone());
+                let expected_slot: Option<Type> = self.call_slots.get(span).cloned();
 
                 // Capability-row inference (Stage 1): a direct call to a
                 // GATED BUILTIN charges its capability bit by NAME (the
@@ -8791,7 +8960,7 @@ impl TypeChecker {
                                 }
                                 let mut arg_tys = Vec::with_capacity(args.len());
                                 for (arg, expected_ty) in args.iter().zip(field_types.iter()) {
-                                    let arg_ty = self.infer_expr(arg);
+                                    let arg_ty = self.infer_expr_in(arg, expected_ty);
                                     let expected_instantiated = if var_map.is_empty() {
                                         expected_ty.clone()
                                     } else {
@@ -9028,18 +9197,18 @@ impl TypeChecker {
                                 // an argument that is itself a generic call lands in `T`'s slot, so
                                 // it inherits that slot (at any nesting depth: each level hands
                                 // the next one the slot its own parameter has).
-                                let slot_before = self.expected_call_slot.clone();
-                                if let (Expr::FnCall { span: asp, .. }, Some(es)) = (arg, expected_slot.as_ref()) {
-                                    let unbound_param = matches!(param_ty, Type::Var(_)) && matches!(self.engine.resolve(param_ty), Type::Var(_));
-                                    if unbound_param {
+                                let unbound_param = matches!(param_ty, Type::Var(_)) && matches!(self.engine.resolve(param_ty), Type::Var(_));
+                                if unbound_param {
+                                    if let Some(es) = expected_slot.as_ref() {
                                         let es = self.engine.resolve(es);
                                         if let Some(t) = Self::bind_from(ret, &es, param_ty) {
-                                            self.expected_call_slot = Some((*asp, t));
+                                            self.seed_slot(arg, &t);
                                         }
                                     }
+                                } else {
+                                    self.seed_slot(arg, param_ty);
                                 }
                                 let arg_ty = self.infer_call_arg(arg);
-                                self.expected_call_slot = slot_before;
                                 // LEDGER root R4 (spawn family). MIR `lower_coop_spawn` RUNS a
                                 // closure-literal argument's body on the cooperative task, so like
                                 // `spawn <lambda>` its row is charged to the enclosing frame (a plain
@@ -9334,7 +9503,7 @@ impl TypeChecker {
                                         for (arg, (_, param_ty)) in
                                             args.iter().zip(expected_params.iter())
                                         {
-                                            let arg_ty = self.infer_expr(arg);
+                                            let arg_ty = self.infer_expr_in(arg, param_ty);
                                             // LEDGER item 40: last point a concrete type exists before `any` erasure.
                                             self.note_arg_store(param_ty, &arg_ty, arg.span(), None);
                                             if let Err(diag) =
@@ -9413,7 +9582,7 @@ impl TypeChecker {
                             } else {
                                 for (arg, (_, param_ty)) in args.iter().zip(expected_params.iter())
                                 {
-                                    let arg_ty = self.infer_expr(arg);
+                                    let arg_ty = self.infer_expr_in(arg, param_ty);
                                     // LEDGER item 40: last point a concrete type exists before `any` erasure.
                                     self.note_arg_store(param_ty, &arg_ty, arg.span(), None);
                                     if let Err(diag) =
@@ -9564,7 +9733,7 @@ impl TypeChecker {
                             }
                             let mut arg_tys = Vec::with_capacity(args.len());
                             for (arg, expected_ty) in args.iter().zip(field_types.iter()) {
-                                let arg_ty = self.infer_expr(arg);
+                                let arg_ty = self.infer_expr_in(arg, expected_ty);
                                 let expected_instantiated = if var_map.is_empty() {
                                     expected_ty.clone()
                                 } else {
@@ -9663,7 +9832,7 @@ impl TypeChecker {
                             );
                         } else {
                             for (arg, param_ty) in args.iter().zip(expected_params.iter()) {
-                                let arg_ty = self.infer_expr(arg);
+                                let arg_ty = self.infer_expr_in(arg, param_ty);
                                 // LEDGER item 40: last point a concrete type exists before `any` erasure.
                                 self.note_arg_store(param_ty, &arg_ty, arg.span(), None);
                                 if let Err(diag) = self.engine.unify(param_ty, &arg_ty, arg.span())
@@ -9795,7 +9964,7 @@ impl TypeChecker {
                             );
                         } else {
                             for (arg, param_ty) in args.iter().zip(fn_params.iter()) {
-                                let arg_ty = self.infer_expr(arg);
+                                let arg_ty = self.infer_expr_in(arg, param_ty);
                                 // LEDGER item 40: last point a concrete type exists before `any` erasure.
                                 self.note_arg_store(param_ty, &arg_ty, arg.span(), None);
                                 if let Err(diag) = self.engine.unify(param_ty, &arg_ty, arg.span())
@@ -9863,7 +10032,7 @@ impl TypeChecker {
                         }
                         let mut arg_tys = Vec::with_capacity(args.len());
                         for (arg, expected_ty) in args.iter().zip(field_types.iter()) {
-                            let arg_ty = self.infer_expr(arg);
+                            let arg_ty = self.infer_expr_in(arg, expected_ty);
                             let expected_instantiated = if var_map.is_empty() {
                                 expected_ty.clone()
                             } else {
@@ -9951,7 +10120,7 @@ impl TypeChecker {
                         );
                     } else {
                         for (arg, param_ty) in args.iter().zip(expected_params.iter()) {
-                            let arg_ty = self.infer_expr(arg);
+                            let arg_ty = self.infer_expr_in(arg, param_ty);
                             // LEDGER item 40: last point a concrete type exists before `any` erasure.
                             self.note_arg_store(param_ty, &arg_ty, arg.span(), None);
                             if let Err(diag) = self.engine.unify(param_ty, &arg_ty, arg.span()) {
@@ -10016,7 +10185,7 @@ impl TypeChecker {
                         );
                     } else {
                         for (i, (arg, param_ty)) in args.iter().zip(params.iter()).enumerate() {
-                            let arg_ty = self.infer_expr(arg);
+                            let arg_ty = self.infer_expr_in(arg, param_ty);
                             // LEDGER item 40: last point a concrete type exists before `any` erasure.
                             // A module-qualified call names the plain function, so the stdlib's own
                             // `any` bridge API (`result::unwrap_or(r, "d")`) is classified as such.
@@ -10171,8 +10340,26 @@ impl TypeChecker {
                     // lookup once, O(n), and reuse it for every literal field.
                     let field_map: std::collections::HashMap<&str, &Type> =
                         def.fields.iter().map(|(n, t)| (n.as_str(), t)).collect();
+                    // A generic literal landing in a declared `Box2<u64>` slot: its type arguments are
+                    // the slot's, so each field expects the instantiated field type.
+                    if let Some(Type::Struct { name: sn, generics: sg }) = self.call_slots.get(span).map(|t| self.engine.resolve(t)) {
+                        if sn == *name && sg.len() == fresh_generics.len() {
+                            for (f, g) in fresh_generics.iter().zip(sg.iter()) {
+                                if !matches!(self.engine.resolve(g), Type::Var(_) | Type::Error) {
+                                    let _ = self.engine.unify(f, g, *span);
+                                }
+                            }
+                        }
+                    }
                     for (fname, fexpr) in fields {
-                        let expr_ty = self.infer_expr(fexpr);
+                        let expr_ty = match field_map.get(fname.as_str()).copied() {
+                            Some(t) if var_map.is_empty() => self.infer_expr_in(fexpr, t),
+                            Some(t) => {
+                                let inst = self.engine.instantiate(t, &var_map);
+                                self.infer_expr_in(fexpr, &inst)
+                            }
+                            None => self.infer_expr(fexpr),
+                        };
                         if let Some(expected_ty) = field_map.get(fname.as_str()).copied()
                         {
                             let expected_instantiated = if var_map.is_empty() {
@@ -11056,7 +11243,14 @@ impl TypeChecker {
             }
         }
         let left_ty = self.infer_expr(left);
-        let right_ty = self.infer_expr(right);
+        // A generic call beside a u64 operand lands in u64 (`x + id(id(MAX))`).
+        let right_ty = if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor)
+            && matches!(self.engine.resolve(&left_ty), Type::U64)
+        {
+            self.infer_expr_in(right, &left_ty)
+        } else {
+            self.infer_expr(right)
+        };
         // The range rule for a binary operator (D1): a literal-derived operand meets the OTHER
         // operand's type (`a + 300` with `a: u8`); one that does not fit a narrow operand WIDENS
         // arithmetic and comparison (never truncated; the widened arithmetic carries its computed
@@ -11068,9 +11262,7 @@ impl TypeChecker {
                 self.ranges.insert(span, rv);
             }
         }
-        if op == BinOp::Shl {
-            self.narrow_const_shl(left, right, span);
-        }
+        self.narrow_const_op(op, left, right, span);
 
         match op {
             // Arithmetic: both sides must be the same numeric type.

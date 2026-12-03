@@ -1,0 +1,19 @@
+// Follow-up 10: a narrow constant left shift is rejected only when it drops a set bit (same rule as i64:
+// the shifted value must fit the type's two's-complement word, then it is read in the type).
+let SH: i32 = 1
+let SH8: i8 = 3
+fn main() {
+    let a = (1 as i8) << 7
+    let b = (1 as i32) << 31
+    let c = (1 as i16) << 15
+    let d = (3 as i8) << 6
+    let e = SH << 31
+    let f = (1 as u8) << 7
+    let g = (-1 as i8) << 7
+    let h = SH8 << 5
+    let i = (1 as i64) << 63
+    let j = (-1 as i64) << 63
+    println("{a} {b} {c} {d}")
+    println("{e} {f} {g} {h}")
+    println("{i} {j}")
+}

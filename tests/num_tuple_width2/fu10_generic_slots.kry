@@ -1,0 +1,47 @@
+// Follow-up 10: the declared u64 slot reaches a literal through generic calls in EVERY position that
+// expects a u64 (tail, return, argument, struct field, assignment, +=, array element, arithmetic operand).
+fn id<T>(x: T) -> T {
+    x
+}
+fn two<A, B>(a: A, b: B) -> B {
+    b
+}
+fn takes(a: u64) -> u64 {
+    a
+}
+struct P {
+    a: u64,
+}
+struct Box2<T> {
+    v: T,
+}
+fn tail() -> u64 { id(18446744073709551615) }
+fn tail2() -> u64 { id(id(18446744073709551615)) }
+fn early() -> u64 {
+    return id(id(18446744073709551615))
+}
+fn nested() -> u64 { two(1, id(two(2, 18446744073709551615))) }
+fn main() {
+    println("{tail()} {tail2()} {early()} {nested()}")
+    println("{takes(id(id(id(18446744073709551615))))}")
+    let p = P { a: id(id(18446744073709551615)) }
+    println("{p.a}")
+    let mut x: u64 = 0
+    x = id(id(18446744073709551615))
+    println("{x}")
+    let mut y: u64 = 1
+    y += id(id(18446744073709551614))
+    println("{y}")
+    let arr: [u64] = [id(18446744073709551615), id(9223372036854775808)]
+    println("{arr[0]} {arr[1]}")
+    let s: u64 = id(id(5)) + id(id(18446744073709551610))
+    println("{s}")
+    let t: u64 = id(18446744073709551615) - id(id(1))
+    println("{t}")
+    let w: u64 = id(two(1, 18446744073709551615) / 2)
+    println("{w}")
+    let b: Box2<u64> = Box2 { v: id(18446744073709551615) }
+    println("{b.v}")
+    let q: i64 = id(id(5)) - 10
+    println("{q}")
+}
