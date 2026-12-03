@@ -1292,6 +1292,27 @@ impl TypeChecker {
         safe > 0 && safe == total
     }
 
+    /// Follow-up 18: a body's implicit value is its return value, so it must have the declared
+    /// return type, exactly like `return v` (`fn f() -> f64 { 2 }` and `fn f() -> i64 { "s" }`
+    /// compiled and returned the raw bits). A void tail (a call, `panic`, a statement-like
+    /// expression) is not a value and is left to the missing-return checks.
+    fn check_implicit_return(&mut self, ret: &Type, ty: &Type, sp: Span) {
+        if matches!(self.engine.resolve(ret), Type::Void) || matches!(self.engine.resolve(ty), Type::Void) {
+            return;
+        }
+        if let Err(mut diag) = self.engine.unify(ret, ty, sp) {
+            if let Some(ref fn_name) = self.current_function_name {
+                let (e, f) = (self.engine.resolve(ret), self.engine.resolve(ty));
+                diag = Diagnostic::error(format!(
+                    "function `{fn_name}` declared to return `{e}`, but body evaluates to `{f}`"
+                ))
+                .with_code(kryos_errors::codes::E0100)
+                .with_label(sp, format!("expected `{e}`, found `{f}`"));
+            }
+            self.diagnostics.push(diag);
+        }
+    }
+
     /// The statements that yield a body's implicit value (see `fn_tail_stmts`):
     /// the last statement, recursing through a trailing if/elif/else or
     /// try/catch.
@@ -5573,6 +5594,7 @@ impl TypeChecker {
                 if self.fn_tail_stmts.contains(&(stmt as *const Stmt as usize)) {
                     if let Some(ret) = self.current_return_type.clone() {
                         self.flow_lit(&ret, expr.span());
+                        self.check_implicit_return(&ret, &ty, expr.span());
                     }
                 }
                 if self.fn_tail_stmts.contains(&(stmt as *const Stmt as usize)) && !self.any_ret_exempt {

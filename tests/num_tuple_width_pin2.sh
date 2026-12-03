@@ -60,6 +60,8 @@
 # literal-only branches take the typed branch's type and must fit it (E0111); two typed integer branches is E0100, once.
 # Follow-up 18 (fu18_*): a trailing if-else statement is its block's value expression (Stmt::as_value_if_expr), typed
 # by the same join at any depth: nested if / match branches, let-initialiser blocks, fn bodies and closures.
+# The implicit tail of a fn body is checked against the return type like `return` (fu18_implicit_ret_*, fu18_f64_tail_ret),
+# and an LLVM switch on an unsigned narrow subject zero-extends it (fu18_match_narrow_lit).
 # Follow-up 15 (fu15_*): every module has its own file id in its spans, and the empty-array / block `let` exports are under
 # the same collision rule as the others (fu15_span_*, generated at the stdlib's real offsets); a module-level unannotated
 # `let` takes the checker's type (joins at the widest literal); array element typing is order-independent (literals take

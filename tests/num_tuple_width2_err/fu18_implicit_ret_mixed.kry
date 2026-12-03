@@ -1,0 +1,7 @@
+// expect: E0100
+// expect-msg: declared to return `u8`, but body evaluates to `i8`
+// Follow-up 18 (verify20): the implicit tail of a fn body is checked against the return type like `return`.
+fn f1(b: u8, i: i8, c: bool) -> u8 { if c { b } else { i } }
+fn main() {
+    println("{f1(1, -2, false)}")
+}
