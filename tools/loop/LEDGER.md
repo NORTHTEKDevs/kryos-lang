@@ -13233,3 +13233,11 @@ Ledger (identical on the old binary or out of scope): generic `pick(true, 5, b)`
     All correct E0100s, count only.
   - Out of scope (parse limits): range patterns, char literal patterns, `let [a, b] = ..`, `loop { return 3 }` as a
     fn's only statement (E0110), `-> any { "s" }` (E0110).
+
+- A20 liveness map blowup (found by accept.sh parser_nesting_gate on the A5 merge 7b44de8a): `lv_block`
+  (from 73b1fd7e) collected and cloned every nested if-branch block at every depth, then recursed into each
+  clone, so an elif chain n deep cost ~n^3 work and n^2 live clones (8-13 GB at 1500; master 3 s). Fixed:
+  `lv_expr_blocks` collects only the blocks directly under a statement's own expressions, by reference;
+  deeper blocks come from the existing recursion with a superset live set, so the map is unchanged.
+  1500-deep chain: 1.4 s, prints -1. parser_nesting_gate PASS; pin2 809/0, conformance 129/129,
+  bootstrap 16/16, oracle A4/A5/A20 ALL PASS.
