@@ -1,0 +1,31 @@
+// Follow-up 18 (verify20): a branch block's own `let`s are in scope when its trailing if-else is
+// typed, so a shadowing `let b` is the inner binding, not the outer `b: u8`.
+fn main() {
+    let b: u8 = 200
+    let c = true
+    let w1 = if !c { 7 } else {
+        let b: i64 = 5000000000
+        if !c { 1 } else { b }
+    }
+    let w2 = if !c { 7 } else {
+        let b = 5000000000
+        if !c { 1 } else { b }
+    }
+    let w3 = if c {
+        let b = 5000000000
+        if !c { 1 } else { b }
+    } else { 3 }
+    let w4 = match c {
+        true => {
+            let b: u64 = 18446744073709551615
+            if !c { 1 } else { b }
+        }
+        _ => 2
+    }
+    println("{w1} {w2} {w3} {w4 / 2}")
+    let w5 = if !c { 7 } else {
+        let k: u8 = 250
+        if !c { 1 } else { k }
+    }
+    println("{w5 + 10} {b}")
+}

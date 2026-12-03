@@ -16399,8 +16399,15 @@ fn is_copy_type(ctx: &LoweringContext, ty: &MirType) -> bool {
 /// tail isn't such an identifier, so the caller keeps its existing inference.
 fn block_tail_let_type(ctx: &mut LoweringContext, block: &ast::Block) -> Option<MirType> {
     let last = block.stmts.last()?;
+    // Follow-up 18: a trailing if-else is the block's value expression, typed with the block's
+    // own `let`s in scope like any other tail (unless every branch diverges).
+    let synth;
     let tail_expr = match last {
         ast::Stmt::Expr { expr, .. } => expr,
+        ast::Stmt::If { .. } if !block_tail_diverges(block) => {
+            synth = last.as_value_if_expr()?;
+            &synth
+        }
         _ => return None,
     };
     // If the block declares no `let`s, its tail can't reference a block-local,
@@ -16495,11 +16502,6 @@ fn infer_branch_value_type(ctx: &mut LoweringContext, block: &ast::Block) -> Opt
     let last = block.stmts.last()?;
     match last {
         ast::Stmt::Expr { expr, .. } => Some(infer_expr_type(ctx, expr)),
-        // Follow-up 18: a trailing if-else is the block's value expression; type it as that
-        // `if` expression (the checker's join), unless every branch diverges.
-        ast::Stmt::If { .. } if !block_tail_diverges(block) => {
-            last.as_value_if_expr().map(|e| infer_expr_type(ctx, &e))
-        }
         // `return`/`throw` DIVERGE -- they exit the function/unwind and never
         // yield the block's VALUE, so they contribute no type. An if/match whose
         // one branch diverges must take its result type from the LIVE sibling
