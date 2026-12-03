@@ -58,6 +58,8 @@
 # kryos_ast::is_int_literal_like); a mixed-integer array reports one E0100 (`// expect-count: N` pins the count).
 # Follow-up 17 (fu17_*): if / match joins are order-independent like arrays (kryos_ast::typed_join_part in checker and MIR):
 # literal-only branches take the typed branch's type and must fit it (E0111); two typed integer branches is E0100, once.
+# Follow-up 18 (fu18_*): a trailing if-else statement is its block's value expression (Stmt::as_value_if_expr), typed
+# by the same join at any depth: nested if / match branches, let-initialiser blocks, fn bodies and closures.
 # Follow-up 15 (fu15_*): every module has its own file id in its spans, and the empty-array / block `let` exports are under
 # the same collision rule as the others (fu15_span_*, generated at the stdlib's real offsets); a module-level unannotated
 # `let` takes the checker's type (joins at the widest literal); array element typing is order-independent (literals take

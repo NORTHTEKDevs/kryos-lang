@@ -4999,73 +4999,12 @@ impl TypeChecker {
                 if let Stmt::Expr { expr, .. } = stmt {
                     return self.infer_expr(expr);
                 }
-                // An if-else as the last statement can produce a value just like
-                // an if expression.  We infer the branch types without emitting
-                // diagnostics for the stmt itself here (check_stmt does that).
-                if let Stmt::If {
-                    condition,
-                    then_block,
-                    elif_clauses,
-                    else_block: Some(else_blk),
-                    span,
-                } = stmt
-                {
-                    let cond_ty = self.infer_expr(condition);
-                    if let Err(diag) = self.engine.unify(&Type::Bool, &cond_ty, *span) {
-                        self.diagnostics.push(diag);
-                    }
-                    self.env.push_scope();
-                    let mut branch_ty = self.infer_block_as_expr(then_block);
-                    self.env.pop_scope();
-                    // A branch whose control flow always diverges
-                    // (throw/return) never yields a value -- it must not be
-                    // unified against, or override, a real branch type (see
-                    // the matching fix in `Expr::IfExpr`).
-                    let mut branch_diverges = block_diverges(then_block);
-                    // Walk elif clauses; their branch type must match unless
-                    // one side is divergent.
-                    for (elif_cond, elif_block) in elif_clauses {
-                        let ec_ty = self.infer_expr(elif_cond);
-                        if let Err(diag) = self.engine.unify(&Type::Bool, &ec_ty, *span) {
-                            self.diagnostics.push(diag);
-                        }
-                        self.env.push_scope();
-                        let elif_ty = self.infer_block_as_expr(elif_block);
-                        self.env.pop_scope();
-                        let elif_diverges = block_diverges(elif_block);
-                        if elif_diverges {
-                            // Diverging elif contributes nothing; keep the
-                            // accumulated branch type/divergence as-is.
-                        } else if branch_diverges {
-                            branch_ty = elif_ty;
-                            branch_diverges = false;
-                        } else {
-                            if let Err(diag) = self.engine.unify(&branch_ty, &elif_ty, *span) {
-                                self.diagnostics.push(diag);
-                            }
-                            let erv = self.block_rv(elif_block);
-                            branch_ty = self.widen_join(&branch_ty, &elif_ty, &erv);
-                        }
-                    }
-                    self.env.push_scope();
-                    let else_ty = self.infer_block_as_expr(else_blk);
-                    self.env.pop_scope();
-                    let else_diverges = block_diverges(else_blk);
-                    if else_diverges {
-                        // Diverging else contributes nothing; branch_ty (or
-                        // Void if every branch diverged) stands as-is.
-                    } else if branch_diverges {
-                        branch_ty = else_ty;
-                    } else if let Err(diag) = self.engine.unify(&branch_ty, &else_ty, *span) {
-                        self.diagnostics.push(diag);
-                        // If unification fails return the else type so the outer
-                        // expression still gets a concrete (non-void) type.
-                        branch_ty = else_ty;
-                    } else {
-                        let erv = self.block_rv(else_blk);
-                        branch_ty = self.widen_join(&branch_ty, &else_ty, &erv);
-                    }
-                    return branch_ty;
+                // Follow-up 18: an if-else as the last statement is the block's value
+                // expression. It is typed as that `if` expression (`as_value_if_expr`, elifs
+                // folded into nested `if`s), so its branches go through the same
+                // order-independent integer join as any other `if`, at any depth.
+                if let Some(if_expr) = stmt.as_value_if_expr() {
+                    return self.infer_expr(&if_expr);
                 }
                 // A trailing `try { .. } catch e { .. }` is the block's tail
                 // VALUE too, same as the if-else case just above. Without

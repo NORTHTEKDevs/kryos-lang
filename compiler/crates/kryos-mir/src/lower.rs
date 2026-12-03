@@ -16495,11 +16495,30 @@ fn infer_branch_value_type(ctx: &mut LoweringContext, block: &ast::Block) -> Opt
     let last = block.stmts.last()?;
     match last {
         ast::Stmt::Expr { expr, .. } => Some(infer_expr_type(ctx, expr)),
+        // Follow-up 18: a trailing if-else is the block's value expression; type it as that
+        // `if` expression (the checker's join), unless every branch diverges.
+        ast::Stmt::If { .. } if !block_tail_diverges(block) => {
+            last.as_value_if_expr().map(|e| infer_expr_type(ctx, &e))
+        }
         // `return`/`throw` DIVERGE -- they exit the function/unwind and never
         // yield the block's VALUE, so they contribute no type. An if/match whose
         // one branch diverges must take its result type from the LIVE sibling
         // branch (`let x = if c { throw } else { "s" }` is a str, not void/i64).
         _ => None,
+    }
+}
+
+/// The block never yields a value: it ends in `return` / `throw`, or in an if-else whose every
+/// branch does.
+fn block_tail_diverges(block: &ast::Block) -> bool {
+    match block.stmts.last() {
+        Some(ast::Stmt::Return { .. }) | Some(ast::Stmt::Throw { .. }) => true,
+        Some(ast::Stmt::If { then_block, elif_clauses, else_block: Some(else_block), .. }) => {
+            block_tail_diverges(then_block)
+                && elif_clauses.iter().all(|(_, b)| block_tail_diverges(b))
+                && block_tail_diverges(else_block)
+        }
+        _ => false,
     }
 }
 

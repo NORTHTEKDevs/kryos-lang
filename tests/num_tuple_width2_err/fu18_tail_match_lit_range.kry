@@ -1,0 +1,7 @@
+// expect: E0111
+// Follow-up 18: a literal branch beside a trailing `match` of type u8 must fit u8.
+fn main() {
+    let b: u8 = 2
+    let z = if b > 1 { 300 } else { match b { 0 => 1, _ => b } }
+    println("{z}")
+}
