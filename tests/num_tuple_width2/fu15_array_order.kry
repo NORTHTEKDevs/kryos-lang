@@ -1,0 +1,22 @@
+// Follow-up 15: array element typing is order-independent. Integer literals take the type of the
+// typed element, so `[1, b]` and `[b, 1]` with `b: u8` are both `[u8]` (the `+ 100` results wrap at
+// the element width under the existing runtime rule, which is deferred and the same for both orders).
+fn first(xs: [u8]) -> u8 { return xs[0] }
+fn main() {
+    let b: u8 = 200
+    let a1 = [1, b]
+    let a2 = [b, 1]
+    println("{a1[1]} {a2[0]} {a1[0]} {a2[1]}")
+    println("{a1[1] + 100} {a2[0] + 100}")
+    let s: i8 = -100
+    let a3 = [5, s, -3]
+    let a4 = [s, 5, -3]
+    println("{a3[1] - 100} {a4[0] - 100} {a3[2]}")
+    println("{[1, b][1] + 100} {[b, 1][0] + 100}")
+    let w: u16 = 65000
+    let a5 = [1, 2, w]
+    println("{a5[2] + 1000} {first(a1)} {first(a2)}")
+    let x: i64 = 5
+    let a6: [i64] = [x, b]
+    println("{a6[0] + a6[1]}")
+}

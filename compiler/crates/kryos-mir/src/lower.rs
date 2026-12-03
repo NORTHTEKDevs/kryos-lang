@@ -2273,10 +2273,13 @@ pub fn lower_module_with_lambda_params(
                     .insert(name.clone(), state_field_layout);
             }
             ast::Decl::Const {
-                name, ty, value, mutable, ..
+                name, ty, value, mutable, span, ..
             } => {
                 let mir_ty = if let Some(t) = ty {
                     lower_type_expr(t)
+                } else if let Some(te) = ctx.let_types.get(span).cloned() {
+                    // The checker's type for an unannotated module-level `let` (follow-up 15).
+                    ctx.resolve_type(&te)
                 } else {
                     infer_expr_type(&mut ctx, value)
                 };
@@ -16484,14 +16487,14 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
         ast::Expr::FnCall { .. } | ast::Expr::MethodCall { .. } | ast::Expr::StaticMethodCall { .. }
     ) {
         let sp = expr.span();
-        let key = kryos_errors::Span::new(kryos_types::TypeChecker::EXPR_TYPE_FILE, sp.start, sp.end);
+        let key = kryos_types::TypeChecker::export_key(kryos_types::TypeChecker::EXPR_TYPE_FILE, sp);
         if let Some(ast::TypeExpr::Simple { name, .. }) = ctx.let_types.get(&key) {
             if name == "u64" {
                 return MirType::U64;
             }
         }
         // A call used as the receiver of another method call (`nb.get().get()`): the checker's type.
-        let rkey = kryos_errors::Span::new(kryos_types::TypeChecker::RECV_TYPE_FILE, sp.start, sp.end);
+        let rkey = kryos_types::TypeChecker::export_key(kryos_types::TypeChecker::RECV_TYPE_FILE, sp);
         if let Some(te) = ctx.let_types.get(&rkey).cloned() {
             return ctx.resolve_type(&te);
         }
@@ -17076,9 +17079,12 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
             if let Some(t) = exported_subject_type(ctx, expr) {
                 return t;
             }
-            // Infer element type from the first element.
+            // The element type comes from the first element that is not an integer literal (the
+            // literals take the typed elements' type, follow-up 15), else from the first element.
             let elem_ty = elements
-                .first()
+                .iter()
+                .find(|e| !int_literal_like(e))
+                .or(elements.first())
                 .map(|e| infer_expr_type(ctx, e))
                 .unwrap_or(MirType::I64);
             MirType::Array(Box::new(elem_ty), Some(elements.len() as u64))
@@ -25551,9 +25557,34 @@ fn exported_subject_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> Option<
         return None;
     }
     let sp = expr.span();
-    let key = kryos_errors::Span::new(kryos_types::TypeChecker::EXPR_TYPE_FILE, sp.start, sp.end);
+    let key = kryos_types::TypeChecker::export_key(kryos_types::TypeChecker::EXPR_TYPE_FILE, sp);
     let te = ctx.let_types.get(&key).cloned()?;
     Some(ctx.resolve_type(&te))
+}
+
+/// An integer literal, a negated one, or arithmetic made only of those (the checker's `is_int_literal_like`).
+fn int_literal_like(e: &ast::Expr) -> bool {
+    match e {
+        ast::Expr::IntLiteral { .. } => true,
+        ast::Expr::UnaryOp { op: ast::UnOp::Neg, operand, .. } => int_literal_like(operand),
+        ast::Expr::BinaryOp { op, left, right, .. } => {
+            matches!(
+                op,
+                ast::BinOp::Add
+                    | ast::BinOp::Sub
+                    | ast::BinOp::Mul
+                    | ast::BinOp::Div
+                    | ast::BinOp::Mod
+                    | ast::BinOp::BitAnd
+                    | ast::BinOp::BitOr
+                    | ast::BinOp::BitXor
+                    | ast::BinOp::Shl
+                    | ast::BinOp::Shr
+            ) && int_literal_like(left)
+                && int_literal_like(right)
+        }
+        _ => false,
+    }
 }
 
 fn monomorphize_enum(ctx: &mut LoweringContext, enum_name: &str, type_args: &[MirType]) -> String {

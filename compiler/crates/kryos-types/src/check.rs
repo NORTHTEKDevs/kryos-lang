@@ -215,8 +215,10 @@ pub struct TypeChecker {
     u64_call_spans: Vec<(Span, Type)>,
     /// Calls used as the receiver of another method call (`nb.get().get()`), outside generic bodies.
     recv_call_spans: Vec<(Span, Type)>,
-    /// A `let` span recorded twice with a different type (every module is lexed with file id 0).
+    /// A `let` span recorded twice with a different type.
     let_collisions: Vec<(Span, Type)>,
+    /// Same for `resolved_let_types` (empty-array / empty-map / block `let`s, `any` refinements).
+    let_type_collisions: Vec<(Span, Type)>,
     /// The latest inferred type of every field / index access, so an argument of
     /// that shape can be read back by span (see `bind_to_array_element`).
     access_types: std::collections::HashMap<Span, Type>,
@@ -281,6 +283,9 @@ pub struct TypeChecker {
     /// (e.g. a plain unknown-type-name annotation over a genuinely
     /// mismatched array literal must keep BOTH diagnostics).
     suppress_array_elem_unify: std::collections::HashSet<Span>,
+    /// Array literals whose element type the context gives (an annotation, a parameter):
+    /// `typed_int_elem` does not judge them.
+    typed_array_lits: std::collections::HashSet<Span>,
     /// `(function_name, param_index)` pairs whose DECLARED param type was
     /// rejected by `reject_dyn_in_container` (a `[dyn Trait]`/`(dyn Trait,
     /// ..)` container annotation, already reported as E0110 at the
@@ -311,8 +316,7 @@ pub struct TypeChecker {
     /// handler body's IMPLICIT value (the last statement of the body, recursing
     /// through a trailing if/elif/else or try/catch). The tail is never unified
     /// against the declared return type, so a `str` tail of a `-> any` fn needs
-    /// its own record. Addresses, not spans: every module is lexed with file id
-    /// 0, so two modules' statements can share a span.
+    /// its own record. Keyed by address.
     fn_tail_stmts: std::collections::HashSet<usize>,
     /// LEDGER item 6: every store into a slot that is, or contains, `any`.
     any_events: Vec<AnyEvent>,
@@ -1045,6 +1049,7 @@ impl TypeChecker {
             u64_call_spans: Vec::new(),
             recv_call_spans: Vec::new(),
             let_collisions: Vec::new(),
+            let_type_collisions: Vec::new(),
             access_types: std::collections::HashMap::new(),
             call_types: std::collections::HashMap::new(),
             unbindable_calls: Vec::new(),
@@ -1058,6 +1063,7 @@ impl TypeChecker {
             pending_self_recursive_name: None,
             pattern_dup_seen: None,
             suppress_array_elem_unify: std::collections::HashSet::new(),
+            typed_array_lits: std::collections::HashSet::new(),
             dyn_container_reject_params: std::collections::HashSet::new(),
             any_str_safe_params: std::collections::HashSet::new(),
             fn_tail_stmts: std::collections::HashSet::new(),
@@ -3837,7 +3843,12 @@ impl TypeChecker {
                     self.check_int_literal_range(&decl_ty, value, *span);
                     decl_ty
                 } else {
-                    self.infer_expr(value)
+                    let t = self.infer_expr(value);
+                    // Follow-up 15: the MIR takes the checker's type for a module-level `let`, as for a local one.
+                    if let Some((prev, _)) = self.resolved_result_lets.insert(*span, (t.clone(), false)) {
+                        self.let_collisions.push((*span, prev));
+                    }
+                    t
                 };
                 self.global_konsts.remove(name);
                 self.global_narrow_konsts.remove(name);
@@ -5231,7 +5242,7 @@ impl TypeChecker {
                             self.note_any_store(&decl, &inferred, *span, AnyStore::LetAnn);
                         }
                         if refined {
-                            self.resolved_let_types.insert(*span, Type::Str);
+                            self.record_let_type(*span, Type::Str);
                             Type::Str
                         } else {
                             decl
@@ -5270,7 +5281,7 @@ impl TypeChecker {
                         _ => false,
                     };
                     if record {
-                        self.resolved_let_types.insert(*span, final_ty.clone());
+                        self.record_let_type(*span, final_ty.clone());
                     } else if pattern.is_none() && value.is_some() {
                         if let Some((prev, _)) = self
                             .resolved_result_lets
@@ -7514,13 +7525,18 @@ impl TypeChecker {
         }
     }
 
-    /// File id under which an expression's checked type is exported to the MIR
-    /// (see `exported_expr_types`); keeps those records apart from the `let`
-    /// records, which share the map.
-    pub const EXPR_TYPE_FILE: u32 = u32::MAX - 7;
+    /// Tag OR-ed into the file id under which an expression's checked type is exported to the
+    /// MIR (see `exported_expr_types`); keeps those records apart from the `let` records, which
+    /// share the map, while the module's own file id keeps two modules apart.
+    pub const EXPR_TYPE_FILE: u32 = 1 << 31;
 
-    /// File id under which the type of a call used as a method receiver is exported.
-    pub const RECV_TYPE_FILE: u32 = u32::MAX - 8;
+    /// Tag OR-ed into the file id under which the type of a call used as a method receiver is exported.
+    pub const RECV_TYPE_FILE: u32 = 1 << 30;
+
+    /// The map key of an exported record for the expression at `sp` under `tag`.
+    pub fn export_key(tag: u32, sp: Span) -> Span {
+        Span::new(sp.file_id | tag, sp.start, sp.end)
+    }
 
     /// `std::result::to_array(r)` returns `[T]` with `T` in no parameter (its `r`
     /// is a bare `Result`), so nothing binds `T` -- but the argument's own
@@ -7809,6 +7825,56 @@ impl TypeChecker {
             return slot.clone();
         }
         self.widen_big(slot, next)
+    }
+
+    fn record_let_type(&mut self, span: Span, ty: Type) {
+        if let Some(prev) = self.resolved_let_types.insert(span, ty) {
+            self.let_type_collisions.push((span, prev));
+        }
+    }
+
+    /// Follow-up 15: array element typing is order-independent. The integer elements that are
+    /// not literals decide the element type and the literals take it (each must fit, E0111), so
+    /// `[1, b]` and `[b, 1]` with `b: u8` are both `[u8]`. Two different integer types among those
+    /// elements, with no annotation for the array, is E0100. `None`: no typed integer element, or
+    /// the error was reported.
+    fn typed_int_elem(&mut self, elements: &[Expr], tys: &[Type]) -> Option<Type> {
+        let mut found: Option<(Type, Span)> = None;
+        for (e, t) in elements.iter().zip(tys.iter()) {
+            if is_int_literal_like(e) {
+                continue;
+            }
+            let r = self.engine.resolve(t);
+            if !r.is_integer() {
+                continue;
+            }
+            match &found {
+                None => found = Some((r, e.span())),
+                Some((f, fsp)) if *f != r => {
+                    let (a, b) = (format!("{f:?}").to_lowercase(), format!("{r:?}").to_lowercase());
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "type mismatch: array elements have different integer types `{a}` and `{b}`; annotate the array's element type"
+                        ))
+                        .with_label(e.span(), format!("this element is `{b}`"))
+                        .with_label(*fsp, format!("this element is `{a}`"))
+                        .with_note(format!(
+                            "write the element type (`let xs: [{a}] = ...` or `let xs: [{b}] = ...`), or convert one element with `as`"
+                        ))
+                        .with_code(kryos_errors::codes::E0100),
+                    );
+                    return None;
+                }
+                Some(_) => {}
+            }
+        }
+        let (t, _) = found?;
+        for e in elements {
+            if is_int_literal_like(e) {
+                self.check_int_literal_range(&t, e, e.span());
+            }
+        }
+        Some(t)
     }
 
     fn widen_big(&self, slot: &Type, next: &Type) -> Type {
@@ -8451,8 +8517,11 @@ impl TypeChecker {
                 BinOp::Shl | BinOp::Shr => self.seed_slot(left, &slot),
                 _ => {}
             },
-            Expr::ArrayLiteral { elements, .. } => {
+            Expr::ArrayLiteral { elements, span } => {
                 if let Type::Array { element, .. } = &slot {
+                    if self.engine.resolve(element).is_integer() {
+                        self.typed_array_lits.insert(*span);
+                    }
                     for e in elements {
                         self.seed_slot(e, element);
                     }
@@ -10513,8 +10582,10 @@ impl TypeChecker {
                     } else {
                         self.engine.literal_slot_type(&first_ty)
                     };
+                    let mut elem_tys = vec![first_ty.clone()];
                     for elem in &elements[1..] {
                         let elem_ty = self.infer_expr(elem);
+                        elem_tys.push(elem_ty.clone());
                         if !skip_unify {
                             if let Err(diag) = self.engine.unify(&first_ty, &elem_ty, *span) {
                                 self.diagnostics.push(diag);
@@ -10522,6 +10593,11 @@ impl TypeChecker {
                             // the widest literal type wins: `[5, 18446744073709551615]` is `[u64]`
                             let erv = Some(self.rv_at(elem.span()));
                             first_ty = self.widen_join(&first_ty, &elem_ty, &erv);
+                        }
+                    }
+                    if !skip_unify && !self.typed_array_lits.contains(span) {
+                        if let Some(t) = self.typed_int_elem(elements, &elem_tys) {
+                            first_ty = t;
                         }
                     }
                     Type::Array {
@@ -11791,6 +11867,23 @@ fn type_has_u64_payload(ty: &Type) -> bool {
 /// `b: u8` is a u8 for the program, an i64 for the engine; `max(a, 300)` the reverse), so the MIR's
 /// own inference stays the judge of those. A u64 is exported: a literal above i64::MAX, a join, a
 /// generic return bound to u64 are decided by the checker and the MIR cannot see them.
+/// An integer literal, a negated one, or arithmetic made only of those: an element that takes
+/// the type of the typed elements beside it (follow-up 15).
+fn is_int_literal_like(e: &Expr) -> bool {
+    match e {
+        Expr::IntLiteral { .. } => true,
+        Expr::UnaryOp { op: UnOp::Neg, operand, .. } => is_int_literal_like(operand),
+        Expr::BinaryOp { op, left, right, .. } => {
+            matches!(
+                op,
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr
+            ) && is_int_literal_like(left)
+                && is_int_literal_like(right)
+        }
+        _ => false,
+    }
+}
+
 fn exports_checker_type(ty: &Type, actors: &std::collections::HashSet<String>) -> bool {
     (!ty.is_integer() || matches!(ty, Type::U64)) && !type_mentions_actor(ty, actors)
 }
@@ -11957,8 +12050,8 @@ fn concrete_type_to_type_expr(ty: &Type) -> Option<TypeExpr> {
 
 thread_local! {
     /// Names (as merged into the compiled module) of the functions that came
-    /// from the stdlib, filled by the driver's import resolution. Spans cannot
-    /// tell stdlib code from user code (every module is lexed with file id 0).
+    /// from the stdlib, filled by the driver's import resolution. (A span's file
+    /// id tells modules apart, not which of them is the stdlib.)
     static STDLIB_FNS: std::cell::RefCell<std::collections::HashSet<String>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
 }
@@ -14500,7 +14593,23 @@ fn type_check_with_lambda_params_inner(
             let_types.insert(*span, te);
         }
     }
-    // Two lets at one span that resolve to different types (same offsets in two modules): export neither.
+    // Two lets at one span that resolve to different types: export neither. (Every module has its own
+    // file id, so two modules no longer share a span; this guards a span recorded twice in one module.)
+    for (span, prev) in checker.let_type_collisions.iter() {
+        let a = format!("{:?}", checker.engine.resolve(prev));
+        if let Some(cur) = checker.resolved_let_types.get(span) {
+            if format!("{:?}", checker.engine.resolve(cur)) != a {
+                let_types.remove(span);
+            }
+        }
+    }
+    for (span, ty) in checker.resolved_let_types.iter() {
+        if let Some((cur, _)) = checker.resolved_result_lets.get(span) {
+            if format!("{:?}", checker.engine.resolve(cur)) != format!("{:?}", checker.engine.resolve(ty)) {
+                let_types.remove(span);
+            }
+        }
+    }
     for (span, prev) in checker.let_collisions.iter() {
         let a = format!("{:?}", checker.engine.resolve(prev));
         if let Some((cur, _)) = checker.resolved_result_lets.get(span) {
@@ -14536,7 +14645,7 @@ fn type_check_with_lambda_params_inner(
             if amb.contains(&span) {
                 continue;
             }
-            let key = Span::new(file, span.start, span.end);
+            let key = TypeChecker::export_key(file, span);
             if u64_only {
                 if matches!(r, Type::U64) {
                     let_types.entry(key).or_insert(TypeExpr::Simple { name: "u64".to_string(), span });
@@ -14548,9 +14657,7 @@ fn type_check_with_lambda_params_inner(
             }
         }
     }
-    // Every module is lexed with file id 0, so a scrutinee in an imported module
-    // can share a span with one in the user's file. Two records at one span that
-    // resolve to different types are ambiguous: export neither.
+    // Two records at one span that resolve to different types are ambiguous: export neither.
     {
         let mut seen: std::collections::HashMap<Span, (String, Option<TypeExpr>)> =
             std::collections::HashMap::new();
@@ -14581,7 +14688,7 @@ fn type_check_with_lambda_params_inner(
         }
         for (span, (_, te)) in seen {
             if let (Some(te), false) = (te, ambiguous.contains(&span)) {
-                let key = Span::new(TypeChecker::EXPR_TYPE_FILE, span.start, span.end);
+                let key = TypeChecker::export_key(TypeChecker::EXPR_TYPE_FILE, span);
                 let_types.entry(key).or_insert(te);
             }
         }

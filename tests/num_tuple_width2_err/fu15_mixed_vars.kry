@@ -1,0 +1,8 @@
+// expect: E0100
+// expect-msg: different integer types .* annotate
+fn main() {
+    let w: i64 = 5
+    let b: u8 = 2
+    let a = [w, b]
+    println("{a[0]}")
+}

@@ -54,6 +54,11 @@
 # a literal above i64::MAX, and a minus on a literal above 9223372036854775808, are E0111 (`-9223372036854775808` is i64::MIN,
 # parens do not matter: the AST has none); an LLVM closure taking an enum (`Option`) parameter gets the enum by value from its
 # thunk. Red on kryos-a5v14pre.exe (.scratch-a5/red14.txt).
+# Follow-up 15 (fu15_*): every module has its own file id in its spans, and the empty-array / block `let` exports are under
+# the same collision rule as the others (fu15_span_*, generated at the stdlib's real offsets); a module-level unannotated
+# `let` takes the checker's type (joins at the widest literal); array element typing is order-independent (literals take
+# the typed elements' type and must fit it, two different typed integer elements without an annotation are E0100).
+# Red on kryos-a5v15pre.exe (.scratch-a5/red15.txt).
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 K="${KRYOS_BIN:-compiler/target/release/kryos.exe}"; [ -x "$K" ] || K="compiler/target/release/kryos"
@@ -137,6 +142,41 @@ for f in tests/num_tuple_width2_warn/${ONLY:-}*.kry; do
     if printf '%s' "$out" | grep -qE -- "warning: this comparison is $pat" && printf '%s' "$out" | grep -q 'check passed'; then echo "  ok   $name warning"; else
         echo "  FAIL: $name expected a warning matching: $pat"; printf '%s\n' "$out" | sed 's/^/    got: /' | head -6; fail=1; fi
 done
+# Follow-up 15: every module has its own file id in its source positions, so a `let` in the user's file that sits at
+# the same byte offsets as a `let` in a reachable stdlib function keeps its own type (it was exported as neither, or as the
+# stdlib one: a `str` typed `[i64]` segfaulted). The probe is generated against the stdlib in use: the user `let` is padded
+# to the stdlib `let`'s offset and length. Each case runs on the JIT, Cranelift AOT and LLVM AOT.
+span_case() { # name module import call-line needle user-name user-rhs use-line expected
+    local name="$1" mod="$2" imp="$3" call="$4" needle="$5" uname="$6" urhs="$7" use="$8" want="$9"
+    local src="$KRYOS_STDLIB_DIR/$mod.kry" off line head pad body f="$TMP/$name.kry"
+    off="$(LC_ALL=C grep -boF -- "$needle" "$src" | head -1 | cut -d: -f1)"
+    if [ -z "$off" ]; then echo "  FAIL: $name needle not found in $mod.kry"; fail=1; return; fi
+    line="$(tail -c +$((off + 1)) "$src" | head -1 | tr -d '\r')"
+    head=$'use std::'"$mod::{$imp}"$'\nfn main() {\n    '"$call"$'\n    // '
+    body="$uname = $urhs"
+    pad=$(( off - $(LC_ALL=C; echo ${#head}) - 1 )); local gap=$(( ${#line} - ${#body} ))
+    if [ "$pad" -lt 0 ] || [ "$gap" -lt 0 ]; then echo "  FAIL: $name cannot align (pad=$pad gap=$gap)"; fail=1; return; fi
+    { printf '%s' "$head"; printf '%*s' "$pad" ''; printf '\n%s%*s = %s\n    %s\n}\n' "$uname" "$gap" '' "$urhs" "$use"; } > "$f"
+    local got
+    got="$(timeout 120 "$K" run "$f" 2>&1 | tr -d '\r')"
+    if [ "$got" = "$want" ]; then echo "  ok   $name JIT"; else echo "  FAIL: $name JIT"; printf '%s\n' "$got" | sed 's/^/    got: /' | head -6; fail=1; fi
+    for leg in CL LL; do
+        if [ "$leg" = CL ]; then bflag=""; else bflag="--release"; fi
+        if timeout 300 "$K" build $bflag "$f" -o "$TMP/$name.$leg.exe" >"$TMP/$name.$leg.log" 2>&1; then
+            got="$(timeout 120 "$TMP/$name.$leg.exe" 2>&1 | tr -d '\r')"
+            if [ "$got" = "$want" ]; then echo "  ok   $name $leg"; else echo "  FAIL: $name $leg"; printf '%s\n' "$got" | sed 's/^/    got: /' | head -6; fail=1; fi
+        else echo "  FAIL: $name $leg build"; head -4 "$TMP/$name.$leg.log"; fail=1; fi
+    done
+}
+if [ -z "${ONLY:-}" ] || [ "${ONLY:-}" = fu15_span ]; then
+    span_case fu15_span_lcm math lcm 'println("{lcm(4, 6)}")' 'let absa = if a < 0' 'let a' '[5, 18446744073709551615]' \
+        'println("{a[1]} {a[1] / 2}")' $'12\n18446744073709551615 9223372036854775807'
+    span_case fu15_span_range_str iter range 'println("{len(range(0, 3))}")' 'let mut result = []' 'let s' '"hi"' \
+        'println("{s} {len(s)}")' $'3\nhi 2'
+    span_case fu15_span_empty_array math lcm 'println("{lcm(4, 6)}")' 'let absa = if a < 0' 'let mut e' '[]' \
+        'e.push("x")
+    println("{e[0]} {len(e)}")' $'12\nx 1'
+fi
 # Follow-up 8: `kryos explain E0115` resolves (it was written but never registered) and names the fixes.
 if [ -z "${ONLY:-}" ] || [ "${ONLY:-}" = explain ]; then
     ex="$("$K" explain E0115 2>&1 | tr -d '\r')"
