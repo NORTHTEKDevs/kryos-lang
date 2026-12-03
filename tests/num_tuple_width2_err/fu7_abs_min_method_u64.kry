@@ -1,0 +1,6 @@
+// expect: E0115
+// abs(i64::MIN) overflows i64 (method form, u64 slot)
+fn main() {
+    let a: u64 = (-9223372036854775808).abs()
+    println("{a}")
+}

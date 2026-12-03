@@ -1,0 +1,81 @@
+fn main() {
+    let mut n = 0
+    for i in 5..=4 {
+        n = n + 1
+        if n > 5 {
+            break
+        }
+    }
+    println("5..=4 {n}")
+    let a: u64 = 18446744073709551615
+    let b: u64 = 18446744073709551614
+    let mut n2 = 0
+    for i in a..=b {
+        n2 = n2 + 1
+        if n2 > 5 {
+            break
+        }
+    }
+    println("max..=max-1 {n2}")
+    let mut n3 = 0
+    for i in 18446744073709551615..=18446744073709551614 {
+        n3 = n3 + 1
+        if n3 > 5 {
+            break
+        }
+    }
+    println("lit max..=max-1 {n3}")
+    let mut n4 = 0
+    for i in 9223372036854775808..=9223372036854775807 {
+        n4 = n4 + 1
+        if n4 > 5 {
+            break
+        }
+    }
+    println("2^63..=2^63-1 {n4}")
+    let mut n5 = 0
+    for i in 9223372036854775807..=-9223372036854775808 {
+        n5 = n5 + 1
+        if n5 > 5 {
+            break
+        }
+    }
+    println("i64 max..=min {n5}")
+    let mut n6 = 0
+    let mut v6 = 0
+    for i in 7..=7 {
+        n6 = n6 + 1
+        v6 = i
+        if n6 > 5 {
+            break
+        }
+    }
+    println("7..=7 {n6} {v6}")
+    let mut n7 = 0
+    let mut v7: u64 = 0
+    for i in a..=a {
+        n7 = n7 + 1
+        v7 = i
+        if n7 > 5 {
+            break
+        }
+    }
+    println("max..=max {n7} {v7}")
+    let mut n8 = 0
+    for i in 18446744073709551615..=18446744073709551615 {
+        n8 = n8 + 1
+        if n8 > 5 {
+            break
+        }
+    }
+    println("lit max..=max {n8}")
+    let mut n9 = 0
+    let h: i64 = 9223372036854775807
+    for i in h..=h {
+        n9 = n9 + 1
+        if n9 > 5 {
+            break
+        }
+    }
+    println("i64max..=i64max {n9}")
+}

@@ -1,0 +1,5 @@
+// follow-up 11
+fn main() {
+    let y: u8 = 18446744073709551615
+    println("{y}")
+}

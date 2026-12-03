@@ -112,6 +112,9 @@ pub struct LoweringContext {
     /// a generic param TypeExpr (`Boxed<T>`) against an already-mangled
     /// concrete struct/enum name.
     mono_instance_args: HashMap<String, Vec<MirType>>,
+    /// Mangled monomorphized struct/enum name -> the generic template it
+    /// instantiates (`W____i32__i32_` -> `W`); see `merge_tuple_width_instances`.
+    mono_base: HashMap<String, String>,
     /// (base struct, method) -> (impl generic names, self-param TypeExpr,
     /// return TypeExpr). Lets a generic method's return be resolved to the
     /// receiver's CONCRETE type at an inference site: bind the impl generics
@@ -572,6 +575,7 @@ impl LoweringContext {
             pending_dyn_instances: Vec::new(),
             generic_struct_templates: HashMap::new(),
             mono_instance_args: HashMap::new(),
+            mono_base: HashMap::new(),
             impl_method_generic_info: HashMap::new(),
             generic_enum_templates: HashMap::new(),
             monomorphized: HashMap::new(),
@@ -2269,10 +2273,13 @@ pub fn lower_module_with_lambda_params(
                     .insert(name.clone(), state_field_layout);
             }
             ast::Decl::Const {
-                name, ty, value, mutable, ..
+                name, ty, value, mutable, span, ..
             } => {
                 let mir_ty = if let Some(t) = ty {
                     lower_type_expr(t)
+                } else if let Some(te) = ctx.let_types.get(span).cloned() {
+                    // The checker's type for an unannotated module-level `let` (follow-up 15).
+                    ctx.resolve_type(&te)
                 } else {
                     infer_expr_type(&mut ctx, value)
                 };
@@ -2705,6 +2712,16 @@ pub fn lower_module_with_lambda_params(
     // (`shared` handles: `kryos_mir::shared_own::own_shared_refs_module`, run by
     // the driver on the finished module.)
     widen_unsigned_map_keys(&mut functions);
+    coerce_sinks(&mut functions, &ctx.struct_defs, &ctx.enum_defs);
+    canonicalize_tuple_int_slots(&mut functions, &mut ctx.struct_defs, &mut ctx.enum_defs);
+    merge_tuple_width_instances(
+        &mut functions,
+        &mut ctx.struct_defs,
+        &mut ctx.enum_defs,
+        &ctx.mono_base,
+        &ctx.impl_map,
+        &ctx.copy_structs,
+    );
 
     MirModule {
         functions,
@@ -2712,6 +2729,1151 @@ pub fn lower_module_with_lambda_params(
         enum_defs: ctx.enum_defs,
         trait_vtables: ctx.impl_map,
         copy_structs: ctx.copy_structs,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The single coercion step.
+//
+// Kryos converts integer widths implicitly where the checker lets a value of
+// one integer type flow into a slot of another (`is_int_widening`, any depth).
+// MIR carries no conversion for it, and a tuple integer element lives in a
+// 64-bit slot, so the conversion has to be MADE where the slot is entered or
+// the slot keeps the wrong bits. This is that one place: `coerce_sinks` visits
+// every typed slot an instruction applies an expected type to (`inst_slots`),
+// and `coerce_operand` converts the operand for that slot.
+//
+//   * An unsigned narrow integer entering a wider integer slot is ZERO-extended
+//     by an explicit Cast (the backends sign-extend an implicit widening).
+//   * A tuple entering a tuple slot of narrower integer width is rebuilt element
+//     by element through a generated `__kryos_narrow_<A>_to_<B>` helper: each
+//     integer element is truncated to the declared width, and
+//     `canonicalize_tuple_int_slots` then re-extends it into its 64-bit slot by
+//     the TARGET's signedness. Elements that are floats, bools or nested tuples
+//     are carried through (nested tuples recursively).
+//   * A freshly built aggregate (struct / enum / array / map / tuple literal in a
+//     temp) takes the type of the first slot it flows into (`expected`), so its
+//     fields are coerced against that slot's declared instance (`G<(i32, i32)>`)
+//     and not against the literal's own inferred one.
+//
+// Slots: `let` / assignment (`Use`), call and closure-call arguments (callee
+// parameter types, and the 64-bit operands of the `min` / `max` builtins),
+// container stores (`push`, element / map-value stores), array / map / tuple /
+// struct / enum literals, `StoreField`, and `return`; a call or field result
+// assigned to a narrower or wider local.
+// ---------------------------------------------------------------------------
+
+fn nt_local_ty(locals: &[MirLocal], op: &Operand) -> Option<MirType> {
+    match op {
+        Operand::Local(id) => locals
+            .get(id.0 as usize)
+            .filter(|l| l.id == *id)
+            .or_else(|| locals.iter().find(|l| l.id == *id))
+            .map(|l| l.ty.clone()),
+        Operand::Constant(_) => None,
+    }
+}
+
+/// (width, signed) of a 8..64-bit integer type.
+fn nt_int(t: &MirType) -> Option<(u32, bool)> {
+    match t {
+        MirType::I8 => Some((8, true)),
+        MirType::I16 => Some((16, true)),
+        MirType::I32 => Some((32, true)),
+        MirType::I64 => Some((64, true)),
+        MirType::U8 => Some((8, false)),
+        MirType::U16 => Some((16, false)),
+        MirType::U32 => Some((32, false)),
+        MirType::U64 => Some((64, false)),
+        _ => None,
+    }
+}
+
+/// True when every value of integer type `a`, converted to `b` by the scalar
+/// rule (extend by the SOURCE signedness, truncate when narrower), is already
+/// in range of `b`, so a slot holding it needs no re-normalizing. A 64-bit
+/// target holds every converted value (i64 <-> u64 is a bit-cast).
+fn nt_in_range(a: &MirType, b: &MirType) -> bool {
+    match (nt_int(a), nt_int(b)) {
+        (Some((ab, asg)), Some((bb, bsg))) => a == b || bb == 64 || (bb > ab && (!asg || bsg)),
+        _ => true,
+    }
+}
+
+/// A plain scalar leaf: an 8..64-bit integer, a float or a bool (copying one
+/// needs no reference counting); a `str` is carried with one retain.
+fn nt_scalar(t: &MirType) -> bool {
+    nt_int(t).is_some() || matches!(t, MirType::F64 | MirType::F32 | MirType::Bool | MirType::Str)
+}
+
+/// A tuple whose every leaf is a plain scalar, nested tuples allowed.
+fn nt_plain_tuple(t: &MirType) -> bool {
+    match t {
+        MirType::Tuple(es) => !es.is_empty() && es.iter().all(|e| nt_scalar(e) || nt_plain_tuple(e)),
+        _ => false,
+    }
+}
+
+fn nt_base(name: &str) -> &str {
+    name.split("___").next().unwrap_or(name)
+}
+
+/// The field types of a struct, or of every variant of an enum, when `t` is an
+/// instance whose fields are all plain (scalars and plain tuples).
+fn nt_plain_fields(env: &CoerceEnv, t: &MirType) -> Option<Vec<Vec<MirType>>> {
+    let ok = |ts: &[MirType]| ts.iter().all(|e| nt_scalar(e) || nt_plain_tuple(e));
+    match t {
+        MirType::Struct(n) => {
+            let defs = env.struct_defs.get(n.as_str())?;
+            let tys: Vec<MirType> = defs.iter().map(|(_, t)| t.clone()).collect();
+            ok(&tys).then(|| vec![tys])
+        }
+        MirType::Enum(n) => {
+            let vs = env.enum_defs.get(n.as_str())?;
+            vs.iter().all(|v| ok(&v.fields)).then(|| vs.iter().map(|v| v.fields.clone()).collect())
+        }
+        _ => None,
+    }
+}
+
+/// Moving a value of type `a` into a slot declared `b` can leave an integer
+/// inside it out of range of its declared width: a tuple, or a struct / enum
+/// instance of the same generic whose fields are plain scalars and tuples.
+fn nt_needs(env: &CoerceEnv, a: &MirType, b: &MirType) -> bool {
+    match (a, b) {
+        (MirType::Tuple(ae), MirType::Tuple(be)) if ae.len() == be.len() && nt_plain_tuple(a) && nt_plain_tuple(b) => {
+            ae.iter().zip(be.iter()).any(|(x, y)| nt_field_needs(env, x, y))
+        }
+        (MirType::Struct(an), MirType::Struct(bn)) | (MirType::Enum(an), MirType::Enum(bn))
+            if an != bn && nt_base(an) == nt_base(bn) =>
+        {
+            match (nt_plain_fields(env, a), nt_plain_fields(env, b)) {
+                (Some(af), Some(bf)) if af.len() == bf.len() => af
+                    .iter()
+                    .zip(bf.iter())
+                    .any(|(x, y)| x.len() == y.len() && x.iter().zip(y.iter()).any(|(p, q)| nt_field_needs(env, p, q))),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn nt_field_needs(env: &CoerceEnv, x: &MirType, y: &MirType) -> bool {
+    match (x, y) {
+        (MirType::Tuple(_), MirType::Tuple(_)) => nt_needs(env, x, y),
+        _ => nt_int(x).is_some() && nt_int(y).is_some() && !nt_in_range(x, y),
+    }
+}
+
+/// Emit the conversion of the local `e` (type `a`) into type `b` inside a generated
+/// helper; returns the local holding the result.
+fn nt_conv_field(
+    env: &CoerceEnv,
+    e: LocalId,
+    a: &MirType,
+    b: &MirType,
+    locals: &mut Vec<MirLocal>,
+    insts: &mut Vec<Instruction>,
+    generated: &mut Vec<MirFunction>,
+    seen: &mut HashSet<String>,
+) -> LocalId {
+    let fresh = |locals: &mut Vec<MirLocal>, ty: &MirType| {
+        let id = LocalId(locals.len() as u32);
+        locals.push(MirLocal { id, name: None, ty: ty.clone(), mutable: false });
+        id
+    };
+    if matches!((a, b), (MirType::Tuple(_), MirType::Tuple(_))) && nt_needs(env, a, b) {
+        let inner = nt_conv_fn(env, a, b, generated, seen);
+        let c = fresh(locals, b);
+        insts.push(Instruction::Assign { dest: c, value: RValue::Call { func: inner, args: vec![Operand::Local(e)] } });
+        return c;
+    }
+    if a != b && nt_int(a).is_some() && nt_int(b).is_some() {
+        let c = fresh(locals, b);
+        insts.push(Instruction::Assign { dest: c, value: RValue::Cast { operand: Operand::Local(e), ty: b.clone() } });
+        return c;
+    }
+    if matches!(a, MirType::Tuple(_) | MirType::Str) {
+        // Carried through: the new value takes its own reference.
+        let sh = fresh(locals, &MirType::I64);
+        let func = if matches!(a, MirType::Str) { "kryos_string_retain_opt" } else { STRUCT_SHARE_FN };
+        insts.push(Instruction::Assign {
+            dest: sh,
+            value: RValue::Call { func: func.to_string(), args: vec![Operand::Local(e)] },
+        });
+    }
+    e
+}
+
+fn nt_new_fn(
+    name: &str,
+    a: &MirType,
+    b: &MirType,
+    locals: Vec<MirLocal>,
+    blocks: Vec<BasicBlock>,
+    generated: &mut Vec<MirFunction>,
+) {
+    generated.push(MirFunction {
+        name: name.to_string(),
+        params: vec![MirParam { local: LocalId(0), ty: a.clone() }],
+        ret_ty: b.clone(),
+        blocks,
+        locals,
+        attributes: MirAttributes::default(),
+        source_file: None,
+        source_line: 0,
+    });
+}
+
+/// `__kryos_narrow_<A>_to_<B>(v: A) -> B`: rebuild the value element by element
+/// with an explicit Cast to the declared element type (truncate, or extend by
+/// the source signedness). `canonicalize_tuple_int_slots` then re-extends each
+/// tuple element into its 64-bit slot by the TARGET's signedness, so the slot
+/// holds the value in range of its declared width. Returns a fresh value.
+fn nt_conv_fn(env: &CoerceEnv, a: &MirType, b: &MirType, generated: &mut Vec<MirFunction>, seen: &mut HashSet<String>) -> String {
+    let mangle = |t: &MirType| -> String {
+        format!("{t}").chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect()
+    };
+    let name = format!("__kryos_narrow_{}_to_{}", mangle(a), mangle(b));
+    if !seen.insert(name.clone()) {
+        return name;
+    }
+    let mut locals = vec![MirLocal { id: LocalId(0), name: Some("__nt_v".to_string()), ty: a.clone(), mutable: false }];
+    match (a, b) {
+        (MirType::Tuple(ae), MirType::Tuple(be)) => {
+            let mut insts: Vec<Instruction> = Vec::new();
+            let mut ops: Vec<Operand> = Vec::new();
+            for i in 0..ae.len() {
+                let e = LocalId(locals.len() as u32);
+                locals.push(MirLocal { id: e, name: None, ty: ae[i].clone(), mutable: false });
+                insts.push(Instruction::Assign {
+                    dest: e,
+                    value: RValue::Field { object: Operand::Local(LocalId(0)), field: i.to_string() },
+                });
+                let c = nt_conv_field(env, e, &ae[i], &be[i], &mut locals, &mut insts, generated, seen);
+                ops.push(Operand::Local(c));
+            }
+            let r = LocalId(locals.len() as u32);
+            locals.push(MirLocal { id: r, name: None, ty: b.clone(), mutable: false });
+            insts.push(Instruction::Assign { dest: r, value: RValue::Tuple(ops) });
+            let blocks = vec![BasicBlock {
+                id: BlockId(0),
+                instructions: insts,
+                terminator: Terminator::Return(Some(Operand::Local(r))),
+            }];
+            nt_new_fn(&name, a, b, locals, blocks, generated);
+        }
+        (MirType::Struct(an), MirType::Struct(bn)) => {
+            let (Some(ad), Some(bd)) = (env.struct_defs.get(an.as_str()), env.struct_defs.get(bn.as_str())) else {
+                return name;
+            };
+            let mut insts: Vec<Instruction> = Vec::new();
+            let mut fields: Vec<(String, Operand)> = Vec::new();
+            for (k, (fname, fa)) in ad.iter().enumerate() {
+                let Some((_, fb)) = bd.get(k) else { continue };
+                let e = LocalId(locals.len() as u32);
+                locals.push(MirLocal { id: e, name: None, ty: fa.clone(), mutable: false });
+                insts.push(Instruction::Assign {
+                    dest: e,
+                    value: RValue::Field { object: Operand::Local(LocalId(0)), field: fname.clone() },
+                });
+                let c = nt_conv_field(env, e, fa, fb, &mut locals, &mut insts, generated, seen);
+                fields.push((fname.clone(), Operand::Local(c)));
+            }
+            let r = LocalId(locals.len() as u32);
+            locals.push(MirLocal { id: r, name: None, ty: b.clone(), mutable: false });
+            insts.push(Instruction::Assign { dest: r, value: RValue::Struct { name: bn.clone(), fields } });
+            let blocks = vec![BasicBlock {
+                id: BlockId(0),
+                instructions: insts,
+                terminator: Terminator::Return(Some(Operand::Local(r))),
+            }];
+            nt_new_fn(&name, a, b, locals, blocks, generated);
+        }
+        (MirType::Enum(an), MirType::Enum(bn)) => {
+            let (Some(av), Some(bv)) = (env.enum_defs.get(an.as_str()), env.enum_defs.get(bn.as_str())) else {
+                return name;
+            };
+            let tag = LocalId(locals.len() as u32);
+            locals.push(MirLocal { id: tag, name: None, ty: MirType::I64, mutable: false });
+            let nv = av.len();
+            let mut blocks = vec![BasicBlock {
+                id: BlockId(0),
+                instructions: vec![Instruction::Assign { dest: tag, value: RValue::EnumTag { operand: Operand::Local(LocalId(0)) } }],
+                terminator: Terminator::Switch {
+                    value: Operand::Local(tag),
+                    targets: (0..nv).map(|k| (k as i64, BlockId(k as u32 + 1))).collect(),
+                    default: BlockId(nv as u32 + 1),
+                },
+            }];
+            for k in 0..nv {
+                let mut insts: Vec<Instruction> = Vec::new();
+                let mut ops: Vec<Operand> = Vec::new();
+                for (i, fa) in av[k].fields.iter().enumerate() {
+                    let Some(fb) = bv.get(k).and_then(|v| v.fields.get(i)) else { continue };
+                    let e = LocalId(locals.len() as u32);
+                    locals.push(MirLocal { id: e, name: None, ty: fa.clone(), mutable: false });
+                    insts.push(Instruction::Assign {
+                        dest: e,
+                        value: RValue::EnumPayload {
+                            operand: Operand::Local(LocalId(0)),
+                            enum_name: an.clone(),
+                            variant_idx: k as u32,
+                            field_idx: i as u32,
+                        },
+                    });
+                    let c = nt_conv_field(env, e, fa, fb, &mut locals, &mut insts, generated, seen);
+                    ops.push(Operand::Local(c));
+                }
+                let r = LocalId(locals.len() as u32);
+                locals.push(MirLocal { id: r, name: None, ty: b.clone(), mutable: false });
+                insts.push(Instruction::Assign {
+                    dest: r,
+                    value: RValue::EnumVariant { enum_name: bn.clone(), variant_idx: k as u32, fields: ops },
+                });
+                blocks.push(BasicBlock {
+                    id: BlockId(k as u32 + 1),
+                    instructions: insts,
+                    terminator: Terminator::Return(Some(Operand::Local(r))),
+                });
+            }
+            blocks.push(BasicBlock { id: BlockId(nv as u32 + 1), instructions: vec![], terminator: Terminator::Unreachable });
+            nt_new_fn(&name, a, b, locals, blocks, generated);
+        }
+        _ => {}
+    }
+    name
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum NtSink {
+    /// The callee only reads the value (call argument): the converted copy is
+    /// dropped after the instruction.
+    Borrow,
+    /// The consumer keeps the value (container / field / payload store,
+    /// return): the converted copy is handed over, and the reference the
+    /// lowering took for the original (`kryos_struct_share(src)` right before
+    /// the instruction) is not needed.
+    Transfer,
+}
+
+/// Where in an instruction a typed slot sits.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum SlotAt {
+    CallArg(usize),
+    IndirectArg(usize),
+    ArrayElem(usize),
+    MapVal(usize),
+    TupleElem(usize),
+    StructField(usize),
+    VariantField(usize),
+    StoreVal,
+    /// A store into a tuple element (`t.0 = v`): the element is a 64-bit slot of a declared width.
+    TupleStore,
+}
+
+#[derive(Clone)]
+struct Slot {
+    at: SlotAt,
+    /// The declared type of the slot.
+    target: MirType,
+    kind: NtSink,
+    /// A container element / map value is also a 64-bit slot: an unsigned
+    /// narrow integer is zero-extended into it whatever the element type.
+    wide_slot: bool,
+    /// An operand of the `min` / `max` builtins: every narrower integer is
+    /// extended (by its own signedness) to the 64-bit compare width.
+    to_i64: bool,
+}
+
+struct CoerceEnv<'a> {
+    sigs: &'a HashMap<String, (Vec<MirType>, MirType)>,
+    struct_defs: &'a HashMap<String, Vec<(String, MirType)>>,
+    enum_defs: &'a HashMap<String, Vec<EnumVariantDef>>,
+}
+
+fn nt_is_share_of(inst: &Instruction, src: LocalId) -> bool {
+    matches!(
+        inst,
+        Instruction::Assign { value: RValue::Call { func, args }, .. }
+            if func == STRUCT_SHARE_FN && args.len() == 1 && matches!(&args[0], Operand::Local(l) if *l == src)
+    )
+}
+
+fn nt_is_fresh_aggregate(v: &RValue) -> bool {
+    matches!(
+        v,
+        RValue::Struct { .. } | RValue::EnumVariant { .. } | RValue::Array(_) | RValue::Map(_) | RValue::Tuple(_)
+    )
+}
+
+/// The struct / enum instance a literal in a slot of type `declared` is built
+/// as: the slot's own instance when it has the literal's shape, else the
+/// literal's own name.
+fn nt_literal_struct<'a>(env: &'a CoerceEnv, declared: Option<&'a MirType>, own: &'a str, nfields: usize) -> &'a str {
+    match declared {
+        Some(MirType::Struct(dn))
+            if nt_base(dn) == nt_base(own) && env.struct_defs.get(dn.as_str()).is_some_and(|d| d.len() == nfields) =>
+        {
+            dn.as_str()
+        }
+        _ => own,
+    }
+}
+
+fn nt_literal_enum<'a>(env: &'a CoerceEnv, declared: Option<&'a MirType>, own: &'a str, variant_idx: u32, nfields: usize) -> &'a str {
+    match declared {
+        Some(MirType::Enum(dn))
+            if nt_base(dn) == nt_base(own)
+                && env
+                    .enum_defs
+                .get(dn.as_str())
+                .and_then(|vs| vs.get(variant_idx as usize))
+                .is_some_and(|v| v.fields.len() == nfields) =>
+        {
+            dn.as_str()
+        }
+        _ => own,
+    }
+}
+
+/// The type a freshly built aggregate temp is known to have: the first slot it
+/// flows into when it has none of its own; any other destination keeps its own type.
+fn nt_declared(inst: &Instruction, locals: &[MirLocal], expected: &HashMap<LocalId, MirType>) -> Option<MirType> {
+    match inst {
+        Instruction::Assign { dest, value } => {
+            let own = nt_local_ty(locals, &Operand::Local(*dest));
+            let named = locals.iter().find(|l| l.id == *dest).is_some_and(|l| l.name.is_some());
+            match (nt_is_fresh_aggregate(value) && !named, expected.get(dest)) {
+                (true, Some(e)) => Some(e.clone()),
+                _ => own,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Every typed slot of `inst`. `declared` is the type the instruction's
+/// destination is known to have: the local's own type, or, for a freshly built
+/// aggregate temp, the type of the slot it flows into.
+fn inst_slots(inst: &Instruction, locals: &[MirLocal], declared: Option<&MirType>, env: &CoerceEnv) -> Vec<Slot> {
+    let mut out: Vec<Slot> = Vec::new();
+    let mk = |at, target: MirType, kind, wide_slot, to_i64| Slot { at, target, kind, wide_slot, to_i64 };
+    match inst {
+        Instruction::Assign { value, .. } => match value {
+            RValue::Call { func, args } => {
+                if let Some((ptys, _)) = env.sigs.get(func.as_str()) {
+                    for (k, pt) in ptys.iter().enumerate().take(args.len()) {
+                        out.push(mk(SlotAt::CallArg(k), pt.clone(), NtSink::Borrow, false, false));
+                    }
+                } else if is_container_store_fn(func) {
+                    let vi = if func == "push" { 1 } else { 2 };
+                    let elem = args.first().and_then(|c| nt_local_ty(locals, c)).and_then(|t| match t {
+                        MirType::Array(e, _) => Some(*e),
+                        MirType::Map { value, .. } => Some(*value),
+                        _ => None,
+                    });
+                    out.push(mk(SlotAt::CallArg(vi), elem.unwrap_or(MirType::I64), NtSink::Transfer, true, false));
+                } else if matches!(func.as_str(), "min" | "max") && args.len() == 2 {
+                    for k in 0..2 {
+                        out.push(mk(SlotAt::CallArg(k), MirType::I64, NtSink::Borrow, false, true));
+                    }
+                }
+            }
+            RValue::CallIndirect { callee, args } => {
+                if let Some(MirType::Function { params, .. }) = nt_local_ty(locals, callee) {
+                    for (k, pt) in params.iter().enumerate().take(args.len()) {
+                        out.push(mk(SlotAt::IndirectArg(k), pt.clone(), NtSink::Borrow, false, false));
+                    }
+                }
+            }
+            RValue::Array(ops) => {
+                if let Some(MirType::Array(e, _)) = declared {
+                    for k in 0..ops.len() {
+                        out.push(mk(SlotAt::ArrayElem(k), (**e).clone(), NtSink::Transfer, true, false));
+                    }
+                } else {
+                    for k in 0..ops.len() {
+                        out.push(mk(SlotAt::ArrayElem(k), MirType::I64, NtSink::Transfer, true, false));
+                    }
+                }
+            }
+            RValue::Map(pairs) => {
+                let vt = match declared {
+                    Some(MirType::Map { value, .. }) => (**value).clone(),
+                    _ => MirType::I64,
+                };
+                for k in 0..pairs.len() {
+                    out.push(mk(SlotAt::MapVal(k), vt.clone(), NtSink::Transfer, true, false));
+                }
+            }
+            RValue::Tuple(ops) => {
+                if let Some(MirType::Tuple(bs)) = declared {
+                    for k in 0..ops.len() {
+                        if let Some(bt) = bs.get(k) {
+                            out.push(mk(SlotAt::TupleElem(k), bt.clone(), NtSink::Transfer, false, false));
+                        }
+                    }
+                }
+            }
+            RValue::Struct { name, fields } => {
+                let sname = nt_literal_struct(env, declared, name.as_str(), fields.len());
+                if let Some(defs) = env.struct_defs.get(sname) {
+                    for (k, (fname, _)) in fields.iter().enumerate() {
+                        if let Some((_, ft)) = defs.iter().find(|(n, _)| n == fname) {
+                            out.push(mk(SlotAt::StructField(k), ft.clone(), NtSink::Transfer, false, false));
+                        }
+                    }
+                }
+            }
+            RValue::EnumVariant { enum_name, variant_idx, fields } => {
+                let ename = nt_literal_enum(env, declared, enum_name.as_str(), *variant_idx, fields.len());
+                if let Some(v) = env.enum_defs.get(ename).and_then(|vs| vs.get(*variant_idx as usize)) {
+                    for k in 0..fields.len() {
+                        if let Some(ft) = v.fields.get(k) {
+                            out.push(mk(SlotAt::VariantField(k), ft.clone(), NtSink::Transfer, false, false));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        },
+        Instruction::StoreField { object, field, .. } => match nt_local_ty(locals, object) {
+            Some(MirType::Struct(sn)) => {
+                if let Some((_, ft)) =
+                    env.struct_defs.get(sn.as_str()).and_then(|defs| defs.iter().find(|(n, _)| n == field))
+                {
+                    out.push(mk(SlotAt::StoreVal, ft.clone(), NtSink::Transfer, false, false));
+                }
+            }
+            Some(MirType::Tuple(bs)) => {
+                if let Some(bt) = field.parse::<usize>().ok().and_then(|ix| bs.get(ix)) {
+                    out.push(mk(SlotAt::TupleStore, bt.clone(), NtSink::Transfer, false, false));
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    out
+}
+
+fn slot_operand<'a>(inst: &'a mut Instruction, at: SlotAt) -> Option<&'a mut Operand> {
+    match (inst, at) {
+        (Instruction::Assign { value: RValue::Call { args, .. }, .. }, SlotAt::CallArg(k)) => args.get_mut(k),
+        (Instruction::Assign { value: RValue::CallIndirect { args, .. }, .. }, SlotAt::IndirectArg(k)) => args.get_mut(k),
+        (Instruction::Assign { value: RValue::Array(ops), .. }, SlotAt::ArrayElem(k)) => ops.get_mut(k),
+        (Instruction::Assign { value: RValue::Map(pairs), .. }, SlotAt::MapVal(k)) => pairs.get_mut(k).map(|p| &mut p.1),
+        (Instruction::Assign { value: RValue::Tuple(ops), .. }, SlotAt::TupleElem(k)) => ops.get_mut(k),
+        (Instruction::Assign { value: RValue::Struct { fields, .. }, .. }, SlotAt::StructField(k)) => {
+            fields.get_mut(k).map(|f| &mut f.1)
+        }
+        (Instruction::Assign { value: RValue::EnumVariant { fields, .. }, .. }, SlotAt::VariantField(k)) => fields.get_mut(k),
+        (Instruction::StoreField { value, .. }, SlotAt::StoreVal | SlotAt::TupleStore) => Some(value),
+        _ => None,
+    }
+}
+
+/// An unsigned narrow integer entering a wider integer slot (or any narrower
+/// integer entering a 64-bit compare slot) is converted by an explicit Cast.
+fn coerce_scalar(
+    locals: &mut Vec<MirLocal>,
+    pre: &mut Vec<Instruction>,
+    op: &mut Operand,
+    a: &MirType,
+    target: &MirType,
+    to_i64: bool,
+) {
+    let (Some((ab, asg)), Some((tb, _))) = (nt_int(a), nt_int(target)) else { return };
+    let widen = tb > ab && (!asg || to_i64);
+    if widen {
+        let tmp = LocalId(locals.len() as u32);
+        locals.push(MirLocal { id: tmp, name: None, ty: target.clone(), mutable: false });
+        pre.push(Instruction::Assign {
+            dest: tmp,
+            value: RValue::Cast { operand: std::mem::replace(op, Operand::Local(tmp)), ty: target.clone() },
+        });
+    }
+}
+
+/// The scalar counterpart for a tuple element: an integer local entering a
+/// narrower integer tuple element is cut to that width first.
+fn nt_scalar_cut(locals: &mut Vec<MirLocal>, pre: &mut Vec<Instruction>, op: &mut Operand, a: &MirType, target: &MirType) {
+    if nt_int(a).is_some() && nt_int(target).is_some() && !nt_in_range(a, target) {
+        let tmp = LocalId(locals.len() as u32);
+        locals.push(MirLocal { id: tmp, name: None, ty: target.clone(), mutable: false });
+        pre.push(Instruction::Assign {
+            dest: tmp,
+            value: RValue::Cast { operand: std::mem::replace(op, Operand::Local(tmp)), ty: target.clone() },
+        });
+    }
+}
+
+/// THE coercion: convert the operand `op` for the slot `slot`.
+#[allow(clippy::too_many_arguments)]
+fn coerce_operand(
+    env: &CoerceEnv,
+    locals: &mut Vec<MirLocal>,
+    out: &mut Vec<Instruction>,
+    pre: &mut Vec<Instruction>,
+    post: &mut Vec<Instruction>,
+    op: &mut Operand,
+    slot: &Slot,
+    in_tuple: bool,
+    generated: &mut Vec<MirFunction>,
+    seen: &mut HashSet<String>,
+) {
+    let Operand::Local(src) = *op else { return };
+    let Some(a) = nt_local_ty(locals, op) else { return };
+    if nt_int(&a).is_some() {
+        if in_tuple {
+            nt_scalar_cut(locals, pre, op, &a, &slot.target);
+        } else {
+            // A container element / map value of a narrow integer type holds the value
+            // CUT to that width (truncated, then extended by the element's signedness), as a
+            // tuple element does: `push(bytes, wide)` stores `wide as u8`.
+            if slot.wide_slot && nt_int(&slot.target).is_some() {
+                nt_scalar_cut(locals, pre, op, &a, &slot.target);
+            }
+            let a = nt_local_ty(locals, op).unwrap_or(a);
+            if slot.wide_slot {
+                coerce_scalar(locals, pre, op, &a, &MirType::I64, false);
+            }
+            if nt_int(&slot.target).is_some() {
+                let Operand::Local(_) = *op else { return };
+                let cur = nt_local_ty(locals, op).unwrap_or(a.clone());
+                coerce_scalar(locals, pre, op, &cur, &slot.target, slot.to_i64);
+            }
+        }
+        return;
+    }
+    if !nt_needs(env, &a, &slot.target) {
+        return;
+    }
+    let conv = nt_conv_fn(env, &a, &slot.target, generated, seen);
+    let tmp = LocalId(locals.len() as u32);
+    locals.push(MirLocal { id: tmp, name: None, ty: slot.target.clone(), mutable: false });
+    pre.push(Instruction::Assign { dest: tmp, value: RValue::Call { func: conv, args: vec![Operand::Local(src)] } });
+    match slot.kind {
+        NtSink::Borrow => post.push(Instruction::Drop { local: tmp }),
+        NtSink::Transfer => {
+            let mut removed = false;
+            let mut k = out.len();
+            while k > 0 {
+                k -= 1;
+                if matches!(
+                    &out[k],
+                    Instruction::Assign { value: RValue::Call { func, .. }, .. } if func == STRUCT_SHARE_FN
+                ) {
+                    if nt_is_share_of(&out[k], src) {
+                        out.remove(k);
+                        removed = true;
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let named = locals.iter().find(|l| l.id == src).is_some_and(|l| l.name.is_some());
+            if !removed && !named {
+                // A fresh temp handed over without a share: its reference was the
+                // one being transferred, now orphaned by the copy.
+                pre.push(Instruction::Drop { local: src });
+            }
+        }
+    }
+    *op = Operand::Local(tmp);
+}
+
+/// See the section comment: the one pass that makes every implicit integer
+/// width conversion explicit where the slot is entered.
+fn coerce_sinks(
+    functions: &mut Vec<MirFunction>,
+    struct_defs: &HashMap<String, Vec<(String, MirType)>>,
+    enum_defs: &HashMap<String, Vec<EnumVariantDef>>,
+) {
+    let sigs: HashMap<String, (Vec<MirType>, MirType)> = functions
+        .iter()
+        .map(|f| (f.name.clone(), (f.params.iter().map(|p| p.ty.clone()).collect(), f.ret_ty.clone())))
+        .collect();
+    let env = CoerceEnv { sigs: &sigs, struct_defs, enum_defs };
+    let mut generated: Vec<MirFunction> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for f in functions.iter_mut() {
+        let ret_ty = f.ret_ty.clone();
+        for bi in 0..f.blocks.len() {
+            let mut old = std::mem::take(&mut f.blocks[bi].instructions);
+
+            // Expected types of freshly built aggregate temps: the type of the
+            // first slot each flows into, found last instruction first so that a
+            // literal inside a literal sees its parent's instance.
+            let mut expected: HashMap<LocalId, MirType> = HashMap::new();
+            if let Terminator::Return(Some(Operand::Local(l))) = &f.blocks[bi].terminator {
+                expected.insert(*l, ret_ty.clone());
+            }
+            for inst in old.iter().rev() {
+                let declared = nt_declared(inst, &f.locals, &expected);
+                let mut probe = inst.clone();
+                for s in inst_slots(inst, &f.locals, declared.as_ref(), &env) {
+                    if let Some(Operand::Local(l)) = slot_operand(&mut probe, s.at).map(|o| o.clone()) {
+                        expected.entry(l).or_insert_with(|| s.target.clone());
+                    }
+                }
+            }
+
+            let mut out: Vec<Instruction> = Vec::with_capacity(old.len());
+            let mut i = 0;
+            while i < old.len() {
+                let mut inst = std::mem::replace(&mut old[i], Instruction::Nop);
+                i += 1;
+                let mut pre: Vec<Instruction> = Vec::new();
+                let mut post: Vec<Instruction> = Vec::new();
+                let mut skip_share_of: Option<LocalId> = None;
+
+                let declared = nt_declared(&inst, &f.locals, &expected);
+
+                // The slots of the operands.
+                for s in inst_slots(&inst, &f.locals, declared.as_ref(), &env) {
+                    let in_tuple = matches!(s.at, SlotAt::TupleElem(_) | SlotAt::TupleStore);
+                    if let Some(op) = slot_operand(&mut inst, s.at) {
+                        coerce_operand(&env, &mut f.locals, &mut out, &mut pre, &mut post, op, &s, in_tuple, &mut generated, &mut seen);
+                    }
+                }
+
+                // A literal built as a different instance than the slot it flows into
+                // is built AS the slot's instance (its field widths are the slot's, so a
+                // `K { v: u8v, w: u32v }` bound to `K<i64>` stores 64-bit fields).
+                if let Instruction::Assign { dest, value } = &mut inst {
+                    let retarget = match (&*value, &declared) {
+                        (RValue::Struct { name, fields }, Some(MirType::Struct(dn))) => {
+                            (nt_literal_struct(&env, declared.as_ref(), name.as_str(), fields.len()) == dn.as_str()
+                                && dn != name
+                                && struct_defs.get(dn.as_str()) != struct_defs.get(name.as_str()))
+                            .then(|| (declared.clone().unwrap(), Some(dn.clone()), None))
+                        }
+                        (RValue::EnumVariant { enum_name, variant_idx, fields }, Some(MirType::Enum(dn))) => {
+                            let vf = |n: &str| enum_defs.get(n).and_then(|vs| vs.get(*variant_idx as usize)).map(|v| v.fields.clone());
+                            (nt_literal_enum(&env, declared.as_ref(), enum_name.as_str(), *variant_idx, fields.len()) == dn.as_str()
+                                && dn != enum_name
+                                && vf(dn.as_str()) != vf(enum_name.as_str()))
+                            .then(|| (declared.clone().unwrap(), None, Some(dn.clone())))
+                        }
+                        _ => None,
+                    };
+                    if let Some((ty, sname, ename)) = retarget {
+                        match value {
+                            RValue::Struct { name, .. } => *name = sname.unwrap(),
+                            RValue::EnumVariant { enum_name, .. } => *enum_name = ename.unwrap(),
+                            _ => {}
+                        }
+                        if let Some(l) = f.locals.iter_mut().find(|l| l.id == *dest) {
+                            l.ty = ty;
+                        }
+                    }
+                }
+
+                if let Instruction::Assign { dest, value } = &mut inst {
+                    let dest_ty = nt_local_ty(&f.locals, &Operand::Local(*dest));
+                    // `let` / assign: the value enters the destination's slot here.
+                    if let RValue::Use(op) = value {
+                        if let (Some(dt), Some(a)) = (&dest_ty, nt_local_ty(&f.locals, op)) {
+                            if nt_needs(&env, &a, dt) {
+                                let conv = nt_conv_fn(&env, &a, dt, &mut generated, &mut seen);
+                                let RValue::Use(op) = value.clone() else { unreachable!() };
+                                *value = RValue::Call { func: conv, args: vec![op] };
+                                skip_share_of = Some(*dest);
+                            } else if nt_int(&a).is_some() {
+                                coerce_scalar(&mut f.locals, &mut pre, op, &a, dt, false);
+                            }
+                        }
+                    } else {
+                        // A call / field result assigned to a local of another width:
+                        // compute it into a temp of its own type, then convert into
+                        // `dest`.
+                        let natural: Option<MirType> = match &*value {
+                            RValue::Call { func, .. } => env.sigs.get(func.as_str()).map(|(_, r)| r.clone()),
+                            RValue::CallIndirect { callee, .. } => match nt_local_ty(&f.locals, callee) {
+                                Some(MirType::Function { ret, .. }) => Some(*ret),
+                                _ => None,
+                            },
+                            RValue::Field { object, field } => match nt_local_ty(&f.locals, object) {
+                                Some(MirType::Struct(sn)) => struct_defs
+                                    .get(sn.as_str())
+                                    .and_then(|defs| defs.iter().find(|(n, _)| n == field))
+                                    .map(|(_, t)| t.clone()),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let (Some(nt), Some(dt)) = (natural, dest_ty) {
+                            if nt_needs(&env, &nt, &dt) && !matches!(value, RValue::Field { .. }) {
+                                let conv = nt_conv_fn(&env, &nt, &dt, &mut generated, &mut seen);
+                                let tmp = LocalId(f.locals.len() as u32);
+                                f.locals.push(MirLocal { id: tmp, name: None, ty: nt, mutable: false });
+                                let real_dest = *dest;
+                                *dest = tmp;
+                                post.push(Instruction::Assign {
+                                    dest: real_dest,
+                                    value: RValue::Call { func: conv, args: vec![Operand::Local(tmp)] },
+                                });
+                                post.push(Instruction::Drop { local: tmp });
+                            } else if matches!((nt_int(&nt), nt_int(&dt)), (Some((nb, false)), Some((db, _))) if db > nb) {
+                                // A narrow unsigned result assigned to a wider local.
+                                let tmp = LocalId(f.locals.len() as u32);
+                                f.locals.push(MirLocal { id: tmp, name: None, ty: nt, mutable: false });
+                                let real_dest = *dest;
+                                *dest = tmp;
+                                post.push(Instruction::Assign {
+                                    dest: real_dest,
+                                    value: RValue::Cast { operand: Operand::Local(tmp), ty: dt },
+                                });
+                            }
+                        }
+                    }
+                }
+
+                out.extend(pre);
+                out.push(inst);
+                out.extend(post);
+                if let Some(d) = skip_share_of {
+                    if i < old.len() && nt_is_share_of(&old[i], d) {
+                        i += 1;
+                    }
+                }
+            }
+            if let Terminator::Return(Some(op)) = &mut f.blocks[bi].terminator {
+                let mut pre: Vec<Instruction> = Vec::new();
+                let mut post: Vec<Instruction> = Vec::new();
+                let slot = Slot { at: SlotAt::StoreVal, target: ret_ty.clone(), kind: NtSink::Transfer, wide_slot: false, to_i64: false };
+                coerce_operand(&env, &mut f.locals, &mut out, &mut pre, &mut post, op, &slot, false, &mut generated, &mut seen);
+                out.extend(pre);
+            }
+            f.blocks[bi].instructions = out;
+        }
+    }
+    functions.extend(generated);
+}
+
+
+// A tuple integer element is one 64-bit slot, whatever its declared width.
+///
+/// `unify` lets any integer width flow into any other inside a tuple
+/// (`is_int_widening`, both directions, at any depth), but the two backends
+/// laid `(i32, i32)` and `(i64, i64)` out differently (LLVM `{ i32, i32 }` vs
+/// `{ i64, i64 }`; the JIT sign-extended every narrow element into its slot),
+/// so a tuple (or an array of tuples, a struct field, an enum payload, a map
+/// value, ...) moved between slots of different widths was reinterpreted
+/// (A5: `0 0` / `17179869187 0`, LLVM type errors). Earlier fixes converted
+/// the value at each move site they listed and every unlisted site stayed
+/// wrong. This pass removes the difference instead: every MIR type, wherever
+/// it occurs (locals, params, returns, struct/enum definitions, casts, nested
+/// types), has its tuple integer elements replaced by the 64-bit slot type of
+/// the same signedness (`I8..I64` -> `I64`, `U8..U64` -> `U64`), so two tuples
+/// that differ only in integer widths are the SAME type and need no
+/// conversion at any site. The scalar boundary is then explicit: a scalar
+/// stored into an element is cast to the slot type (sign- or zero-extending
+/// by the SOURCE type's signedness, so the slot always holds the canonical
+/// 64-bit value), and a scalar read out of an element is cast to the width of
+/// the local that receives it (a truncation). 128-bit integers keep their
+/// own slot type.
+fn canonicalize_tuple_int_slots(
+    functions: &mut [MirFunction],
+    struct_defs: &mut HashMap<String, Vec<(String, MirType)>>,
+    enum_defs: &mut HashMap<String, Vec<EnumVariantDef>>,
+) {
+    fn slot(t: &MirType) -> MirType {
+        match t {
+            MirType::I8 | MirType::I16 | MirType::I32 | MirType::I64 => MirType::I64,
+            MirType::U8 | MirType::U16 | MirType::U32 | MirType::U64 => MirType::U64,
+            other => canon(other),
+        }
+    }
+    fn canon(t: &MirType) -> MirType {
+        match t {
+            MirType::Tuple(es) => MirType::Tuple(es.iter().map(slot).collect()),
+            MirType::Ptr(i) => MirType::Ptr(Box::new(canon(i))),
+            MirType::Ref { inner, mutable } => MirType::Ref { inner: Box::new(canon(inner)), mutable: *mutable },
+            MirType::Shared(i) => MirType::Shared(Box::new(canon(i))),
+            MirType::Array(e, n) => MirType::Array(Box::new(canon(e)), *n),
+            MirType::Function { params, ret } => MirType::Function {
+                params: params.iter().map(canon).collect(),
+                ret: Box::new(canon(ret)),
+            },
+            MirType::Map { key, value } => MirType::Map { key: Box::new(canon(key)), value: Box::new(canon(value)) },
+            other => other.clone(),
+        }
+    }
+    fn is_small_int(t: &MirType) -> bool {
+        matches!(
+            t,
+            MirType::I8
+                | MirType::I16
+                | MirType::I32
+                | MirType::I64
+                | MirType::U8
+                | MirType::U16
+                | MirType::U32
+                | MirType::U64
+        )
+    }
+    // I64 and U64 share one machine representation; every other pair of
+    // differing integer types needs an explicit extension or truncation.
+    fn needs_cast(from: &MirType, to: &MirType) -> bool {
+        is_small_int(from)
+            && is_small_int(to)
+            && from != to
+            && !matches!((from, to), (MirType::I64, MirType::U64) | (MirType::U64, MirType::I64))
+    }
+    fn tuple_slots(t: &MirType) -> Option<&Vec<MirType>> {
+        match t {
+            MirType::Tuple(es) => Some(es),
+            MirType::Ptr(i) | MirType::Shared(i) => tuple_slots(i),
+            MirType::Ref { inner, .. } => tuple_slots(inner),
+            _ => None,
+        }
+    }
+    fn local_ty(locals: &[MirLocal], op: &Operand) -> Option<MirType> {
+        match op {
+            Operand::Local(id) => locals
+                .get(id.0 as usize)
+                .filter(|l| l.id == *id)
+                .or_else(|| locals.iter().find(|l| l.id == *id))
+                .map(|l| l.ty.clone()),
+            Operand::Constant(_) => None,
+        }
+    }
+    fn new_temp(locals: &mut Vec<MirLocal>, ty: &MirType) -> LocalId {
+        let tmp = LocalId(locals.len() as u32);
+        locals.push(MirLocal { id: tmp, name: None, ty: ty.clone(), mutable: false });
+        tmp
+    }
+
+    for fields in struct_defs.values_mut() {
+        for (_, t) in fields.iter_mut() {
+            *t = canon(t);
+        }
+    }
+    for variants in enum_defs.values_mut() {
+        for v in variants.iter_mut() {
+            for t in v.fields.iter_mut() {
+                *t = canon(t);
+            }
+        }
+    }
+
+    for f in functions.iter_mut() {
+        f.ret_ty = canon(&f.ret_ty);
+        for p in f.params.iter_mut() {
+            p.ty = canon(&p.ty);
+        }
+        for l in f.locals.iter_mut() {
+            l.ty = canon(&l.ty);
+        }
+        for bi in 0..f.blocks.len() {
+            let old = std::mem::take(&mut f.blocks[bi].instructions);
+            let mut out = Vec::with_capacity(old.len());
+            for mut inst in old {
+                // Casts of a scalar into its slot, placed before the instruction.
+                let mut pre: Vec<(LocalId, Operand, MirType)> = Vec::new();
+                // Cast of a slot into the narrower local that receives it, placed after.
+                let mut post: Option<(LocalId, LocalId, MirType)> = None;
+                match &mut inst {
+                    Instruction::Assign { dest, value } => match value {
+                        RValue::Tuple(ops) => {
+                            let dest_slots = local_ty(&f.locals, &Operand::Local(*dest))
+                                .and_then(|t| tuple_slots(&t).cloned());
+                            if let Some(slots) = dest_slots {
+                                for (i, op) in ops.iter_mut().enumerate() {
+                                    let (Some(sl), Some(ot)) = (slots.get(i), local_ty(&f.locals, op)) else {
+                                        continue;
+                                    };
+                                    if needs_cast(&ot, sl) {
+                                        let tmp = new_temp(&mut f.locals, sl);
+                                        pre.push((tmp, std::mem::replace(op, Operand::Local(tmp)), sl.clone()));
+                                    }
+                                }
+                            }
+                        }
+                        RValue::Field { object, field } => {
+                            if let (Ok(idx), Some(ot)) = (field.parse::<usize>(), local_ty(&f.locals, object)) {
+                                if let Some(sl) = tuple_slots(&ot).and_then(|s| s.get(idx)).cloned() {
+                                    if let Some(dt) = local_ty(&f.locals, &Operand::Local(*dest)) {
+                                        if needs_cast(&sl, &dt) {
+                                            let tmp = new_temp(&mut f.locals, &sl);
+                                            post = Some((*dest, tmp, dt));
+                                            *dest = tmp;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        RValue::Cast { ty, .. } => *ty = canon(ty),
+                        RValue::VtableCall { return_ty, .. } => *return_ty = canon(return_ty),
+                        _ => {}
+                    },
+                    Instruction::StoreField { object, field, value } => {
+                        if let (Ok(idx), Some(ot)) = (field.parse::<usize>(), local_ty(&f.locals, object)) {
+                            if let (Some(sl), Some(vt)) =
+                                (tuple_slots(&ot).and_then(|s| s.get(idx)).cloned(), local_ty(&f.locals, value))
+                            {
+                                if needs_cast(&vt, &sl) {
+                                    let tmp = new_temp(&mut f.locals, &sl);
+                                    pre.push((tmp, std::mem::replace(value, Operand::Local(tmp)), sl));
+                                }
+                            }
+                        }
+                    }
+                    Instruction::DropIfNe { ty, .. } => *ty = canon(ty),
+                    _ => {}
+                }
+                for (tmp, src, ty) in pre {
+                    out.push(Instruction::Assign { dest: tmp, value: RValue::Cast { operand: src, ty } });
+                }
+                out.push(inst);
+                if let Some((dest, tmp, ty)) = post {
+                    out.push(Instruction::Assign { dest, value: RValue::Cast { operand: Operand::Local(tmp), ty } });
+                }
+            }
+            f.blocks[bi].instructions = out;
+        }
+    }
+}
+
+/// Generic instances that differ only in tuple integer widths are one MIR type.
+///
+/// `canonicalize_tuple_int_slots` gives every tuple one storage shape whatever
+/// its declared integer widths, but a generic struct / enum instantiated at
+/// `(i32, i32)` and at `(i64, i64)` is still two NAMED types (`W____i32__i32_`,
+/// `W____i64__i64_`), and a move between them (`let b: W<(i64, i64)> = a`, a
+/// return, an argument, a field, an array element) failed the AOT build
+/// ("defined with type %W____i32__i32_ but expected %W____i64__i64_"). The
+/// instances must stay separate while the program is lowered (a field read in
+/// `W<(u8, u8)>` has to keep narrowing to u8: the instance's own field types
+/// type the read), so they are merged here, after lowering, when and only when
+/// the merge is invisible: same generic template, and field lists (variant
+/// lists) that are IDENTICAL once tuple slots are canonical and nested
+/// instance names are merged. One representative (the smallest name) keeps the
+/// definition. An instance with a trait impl (it can be boxed as `dyn`, and
+/// the vtable is keyed by the concrete name) is never merged. A group that
+/// differs in any field stays as it is (a loud AOT build error, as before).
+fn merge_tuple_width_instances(
+    functions: &mut [MirFunction],
+    struct_defs: &mut HashMap<String, Vec<(String, MirType)>>,
+    enum_defs: &mut HashMap<String, Vec<EnumVariantDef>>,
+    mono_base: &HashMap<String, String>,
+    impl_map: &HashMap<(String, String), Vec<String>>,
+    copy_structs: &HashSet<String>,
+) {
+    fn rn(t: &MirType, m: &HashMap<String, String>) -> MirType {
+        match t {
+            MirType::Struct(n) => MirType::Struct(m.get(n).cloned().unwrap_or_else(|| n.clone())),
+            MirType::Enum(n) => MirType::Enum(m.get(n).cloned().unwrap_or_else(|| n.clone())),
+            MirType::Tuple(es) => MirType::Tuple(es.iter().map(|e| rn(e, m)).collect()),
+            MirType::Ptr(i) => MirType::Ptr(Box::new(rn(i, m))),
+            MirType::Ref { inner, mutable } => MirType::Ref { inner: Box::new(rn(inner, m)), mutable: *mutable },
+            MirType::Shared(i) => MirType::Shared(Box::new(rn(i, m))),
+            MirType::Array(e, n) => MirType::Array(Box::new(rn(e, m)), *n),
+            MirType::Function { params, ret } => MirType::Function {
+                params: params.iter().map(|p| rn(p, m)).collect(),
+                ret: Box::new(rn(ret, m)),
+            },
+            MirType::Map { key, value } => MirType::Map { key: Box::new(rn(key, m)), value: Box::new(rn(value, m)) },
+            other => other.clone(),
+        }
+    }
+    // A 64-bit signed and unsigned slot are one machine representation, so the
+    // merge key does not tell them apart (`W<(u8, u8)>` vs `W<(i64, i64)>`).
+    fn sg(t: &MirType) -> MirType {
+        match t {
+            MirType::U64 => MirType::I64,
+            MirType::Tuple(es) => MirType::Tuple(es.iter().map(sg).collect()),
+            MirType::Ptr(i) => MirType::Ptr(Box::new(sg(i))),
+            MirType::Ref { inner, mutable } => MirType::Ref { inner: Box::new(sg(inner)), mutable: *mutable },
+            MirType::Shared(i) => MirType::Shared(Box::new(sg(i))),
+            MirType::Array(e, n) => MirType::Array(Box::new(sg(e)), *n),
+            MirType::Function { params, ret } => MirType::Function {
+                params: params.iter().map(sg).collect(),
+                ret: Box::new(sg(ret)),
+            },
+            MirType::Map { key, value } => MirType::Map { key: Box::new(sg(key)), value: Box::new(sg(value)) },
+            other => other.clone(),
+        }
+    }
+    let boxed: HashSet<&String> = impl_map.keys().map(|(c, _)| c).collect();
+    let mut cands: Vec<&String> = mono_base
+        .keys()
+        .filter(|n| (struct_defs.contains_key(*n) || enum_defs.contains_key(*n)) && !boxed.contains(n))
+        .collect();
+    cands.sort();
+    let mut repr: HashMap<String, String> = cands.iter().map(|n| ((*n).clone(), (*n).clone())).collect();
+    for _ in 0..16 {
+        let mut groups: HashMap<String, String> = HashMap::new();
+        let mut next: HashMap<String, String> = HashMap::new();
+        for n in &cands {
+            let shape = if let Some(fs) = struct_defs.get(*n) {
+                format!("S {:?} {:?} {}", mono_base[*n], fs.iter().map(|(fname, t)| (fname.clone(), sg(&rn(t, &repr)))).collect::<Vec<_>>(), copy_structs.contains(*n))
+            } else {
+                let vs = &enum_defs[*n];
+                format!("E {:?} {:?}", mono_base[*n], vs.iter().map(|v| (v.name.clone(), v.fields.iter().map(|t| sg(&rn(t, &repr))).collect::<Vec<_>>())).collect::<Vec<_>>())
+            };
+            let r = groups.entry(shape).or_insert_with(|| (*n).clone()).clone();
+            next.insert((*n).clone(), r);
+        }
+        if next == repr {
+            break;
+        }
+        repr = next;
+    }
+    repr.retain(|k, v| k != v);
+    if repr.is_empty() {
+        return;
+    }
+    for fields in struct_defs.values_mut() {
+        for (_, t) in fields.iter_mut() {
+            *t = rn(t, &repr);
+        }
+    }
+    for variants in enum_defs.values_mut() {
+        for v in variants.iter_mut() {
+            for t in v.fields.iter_mut() {
+                *t = rn(t, &repr);
+            }
+        }
+    }
+    for gone in repr.keys() {
+        struct_defs.remove(gone);
+        enum_defs.remove(gone);
+    }
+    let nm = |n: &mut String| {
+        if let Some(r) = repr.get(n.as_str()) {
+            *n = r.clone();
+        }
+    };
+    for f in functions.iter_mut() {
+        f.ret_ty = rn(&f.ret_ty, &repr);
+        for p in f.params.iter_mut() {
+            p.ty = rn(&p.ty, &repr);
+        }
+        for l in f.locals.iter_mut() {
+            l.ty = rn(&l.ty, &repr);
+        }
+        for b in f.blocks.iter_mut() {
+            for inst in b.instructions.iter_mut() {
+                match inst {
+                    Instruction::Assign { value, .. } => match value {
+                        RValue::Struct { name, .. } => nm(name),
+                        RValue::EnumVariant { enum_name, .. } | RValue::EnumPayload { enum_name, .. } => nm(enum_name),
+                        RValue::Cast { ty, .. } => *ty = rn(ty, &repr),
+                        RValue::VtableCall { return_ty, .. } => *return_ty = rn(return_ty, &repr),
+                        _ => {}
+                    },
+                    Instruction::DropIfNe { ty, .. } => *ty = rn(ty, &repr),
+                    _ => {}
+                }
+            }
+        }
     }
 }
 
@@ -2770,7 +3932,7 @@ fn widen_unsigned_map_keys(functions: &mut [MirFunction]) {
     }
 }
 
-/// A closure passed to a user function is borrowed by it and dropped by the
+// A closure passed to a user function is borrowed by it and dropped by the
 /// caller -- unless the callee lets that parameter ESCAPE (pushes it, stores
 /// it in a map, returns it): those stores take no reference of their own, so
 /// the caller's drop would leave the container holding a freed env
@@ -11232,19 +12394,29 @@ fn lower_for_range(
     // leaves the outer `i` resolving to the loop's i64 var (a segfault when
     // the types differ). The body's OWN locals are hidden by lower_block_stmts.
     let for_scope_start = ctx.locals.len();
+    // A u64 bound makes the whole range u64: the index, the bound and the loop variable are
+    // u64 locals, so the header compare is unsigned (a bound above i64::MAX is negative as i64
+    // and ran the loop zero times). Every other range stays i64.
+    let range_ty = if matches!(infer_expr_type(ctx, start_expr), MirType::U64)
+        || matches!(infer_expr_type(ctx, end_expr), MirType::U64)
+    {
+        MirType::U64
+    } else {
+        MirType::I64
+    };
     // Lower start and end bounds.
     let start_op = lower_expr_to_operand(ctx, start_expr);
     let end_op = lower_expr_to_operand(ctx, end_expr);
 
     // Store end in a local so it's only evaluated once.
-    let end_local = ctx.alloc_temp(MirType::I64);
+    let end_local = ctx.alloc_temp(range_ty.clone());
     ctx.emit(Instruction::Assign {
         dest: end_local,
         value: RValue::Use(end_op),
     });
 
     // let _idx = start
-    let idx_local = ctx.alloc_local(Some("_idx".into()), MirType::I64, true);
+    let idx_local = ctx.alloc_local(Some("_idx".into()), range_ty.clone(), true);
     ctx.emit(Instruction::Assign {
         dest: idx_local,
         value: RValue::Use(start_op),
@@ -11254,6 +12426,11 @@ fn lower_for_range(
     let body_bb = ctx.alloc_block();
     let increment_bb = ctx.alloc_block();
     let exit_bb = ctx.alloc_block();
+    // Inclusive `..=` only: `continue` and the end of the body land here, test
+    // `_idx == end` and leave BEFORE the increment. Incrementing first and
+    // re-testing `_idx <= end` wraps at the type's MAX (u64::MAX + 1 = 0,
+    // i64::MAX + 1 = i64::MIN) and never ends.
+    let check_bb = if inclusive { Some(ctx.alloc_block()) } else { None };
 
     // Jump to header.
     ctx.finish_block(Terminator::Goto(header_bb), header_bb);
@@ -11261,6 +12438,8 @@ fn lower_for_range(
     // Header: `_idx < end` (exclusive `..`) or `_idx <= end` (inclusive `..=`).
     // The parser records the `..=` form in RangeExpr.inclusive; dropping it
     // here made `for i in 0..=5` iterate as 0..5 -- silently wrong sums.
+    // For `..=` the header runs ONCE (the lo > hi emptiness test, in the range's
+    // own signedness); the back-edge goes check_bb -> increment_bb -> body_bb.
     let cond_temp = ctx.alloc_temp(MirType::Bool);
     ctx.emit(Instruction::Assign {
         dest: cond_temp,
@@ -11284,14 +12463,16 @@ fn lower_for_range(
         ast::Pattern::Ident { name, .. } => name.clone(),
         _ => "_anon".into(),
     };
-    let loop_var = ctx.alloc_local(Some(loop_var_name), MirType::I64, false);
+    let loop_var = ctx.alloc_local(Some(loop_var_name), range_ty, false);
     ctx.emit(Instruction::Assign {
         dest: loop_var,
         value: RValue::Use(Operand::Local(idx_local)),
     });
 
-    // `continue` must jump to increment_bb so _idx advances.
-    ctx.loop_headers.push(increment_bb);
+    // `continue` must jump to increment_bb so _idx advances (exclusive), or to
+    // check_bb so the `_idx == end` exit test runs first (inclusive).
+    let continue_bb = check_bb.unwrap_or(increment_bb);
+    ctx.loop_headers.push(continue_bb);
     ctx.loop_exits.push(exit_bb);
     ctx.loop_scope_starts.push(ctx.locals.len());
     lower_block_stmts(ctx, &body.stmts);
@@ -11299,8 +12480,30 @@ fn lower_for_range(
     ctx.loop_exits.pop();
     ctx.loop_scope_starts.pop();
 
-    // Fall through to increment block.
-    ctx.finish_block(Terminator::Goto(increment_bb), increment_bb);
+    if let Some(check_bb) = check_bb {
+        // Fall through to the inclusive end test: `if _idx == end { exit }`.
+        ctx.finish_block(Terminator::Goto(check_bb), check_bb);
+        let at_end = ctx.alloc_temp(MirType::Bool);
+        ctx.emit(Instruction::Assign {
+            dest: at_end,
+            value: RValue::BinOp {
+                op: MirBinOp::Eq,
+                left: Operand::Local(idx_local),
+                right: Operand::Local(end_local),
+            },
+        });
+        ctx.finish_block(
+            Terminator::Branch {
+                cond: Operand::Local(at_end),
+                then_block: exit_bb,
+                else_block: increment_bb,
+            },
+            increment_bb,
+        );
+    } else {
+        // Fall through to increment block.
+        ctx.finish_block(Terminator::Goto(increment_bb), increment_bb);
+    }
 
     // Increment block: _idx += 1, then back-edge to header.
     ctx.emit(Instruction::Assign {
@@ -11311,7 +12514,8 @@ fn lower_for_range(
             right: Operand::Constant(Constant::Int(1)),
         },
     });
-    ctx.finish_block(Terminator::Goto(header_bb), exit_bb);
+    let back_edge = if check_bb.is_some() { body_bb } else { header_bb };
+    ctx.finish_block(Terminator::Goto(back_edge), exit_bb);
     hide_scope_locals(ctx, for_scope_start);
 }
 
@@ -12412,6 +13616,20 @@ fn is_narrow_int_ty(t: &MirType) -> bool {
     )
 }
 
+/// True when the integer literal `v` (a parsed `i64`; above `i64::MAX` it arrives negative) is
+/// a value of the narrow integer type `t`.
+fn lit_fits_narrow(t: &MirType, v: i64) -> bool {
+    match t {
+        MirType::I8 => i8::try_from(v).is_ok(),
+        MirType::I16 => i16::try_from(v).is_ok(),
+        MirType::I32 => i32::try_from(v).is_ok(),
+        MirType::U8 => u8::try_from(v).is_ok(),
+        MirType::U16 => u16::try_from(v).is_ok(),
+        MirType::U32 => u32::try_from(v).is_ok(),
+        _ => true,
+    }
+}
+
 fn wider_int_type(lty: &MirType, rty: &MirType) -> MirType {
     fn rank(t: &MirType) -> Option<u8> {
         match t {
@@ -13384,6 +14602,17 @@ fn infer_match_arm_type(
     subject: &ast::Expr,
     arms: &[ast::MatchArm],
 ) -> MirType {
+    // Follow-up 17: the arm that decides the join's integer type is the first live arm that is
+    // not literal-only (the checker's join); the literal-only arms before it take its type.
+    let live: Vec<&ast::MatchArm> = arms.iter().filter(|a| !arm_body_diverges(&a.body)).collect();
+    let parts: Vec<ast::JoinPart<'_>> = live.iter().map(|a| ast::JoinPart::Expr(&a.body)).collect();
+    let ctx_typed = arms.first().is_some_and(|a| join_ctx_typed(ctx, a.span));
+    if let Some(i) = ast::typed_join_part(&parts).filter(|i| *i > 0 && !ctx_typed) {
+        let t = infer_one_arm_type(ctx, subject, live[i]);
+        if is_int_mir(&t) {
+            return t;
+        }
+    }
     arms.iter()
         .find(|a| !arm_body_diverges(&a.body))
         .or_else(|| arms.first())
@@ -15170,8 +16399,15 @@ fn is_copy_type(ctx: &LoweringContext, ty: &MirType) -> bool {
 /// tail isn't such an identifier, so the caller keeps its existing inference.
 fn block_tail_let_type(ctx: &mut LoweringContext, block: &ast::Block) -> Option<MirType> {
     let last = block.stmts.last()?;
+    // Follow-up 18: a trailing if-else is the block's value expression, typed with the block's
+    // own `let`s in scope like any other tail (unless every branch diverges).
+    let synth;
     let tail_expr = match last {
         ast::Stmt::Expr { expr, .. } => expr,
+        ast::Stmt::If { .. } if !block_tail_diverges(block) => {
+            synth = last.as_value_if_expr()?;
+            &synth
+        }
         _ => return None,
     };
     // If the block declares no `let`s, its tail can't reference a block-local,
@@ -15230,6 +16466,18 @@ fn infer_if_value_type(
     then_branch: &ast::Block,
     else_branch: Option<&ast::Block>,
 ) -> MirType {
+    // Follow-up 17: a literal-only then-branch takes the else-branch's integer type, so
+    // `if c { 5 } else { b }` is typed like `if c { b } else { 5 }` (the checker's join).
+    if let Some(eb) = else_branch.filter(|_| !join_ctx_typed(ctx, then_branch.span)) {
+        let parts = [ast::JoinPart::Block(then_branch), ast::JoinPart::Block(eb)];
+        if ast::typed_join_part(&parts) == Some(1) {
+            if let Some(t) = infer_branch_value_type(ctx, eb) {
+                if is_int_mir(&t) {
+                    return t;
+                }
+            }
+        }
+    }
     let t = infer_branch_value_type(ctx, then_branch);
     match t {
         // Only a stub then-branch needs the else branch's say; every other
@@ -15262,7 +16510,39 @@ fn infer_branch_value_type(ctx: &mut LoweringContext, block: &ast::Block) -> Opt
     }
 }
 
+/// The block never yields a value: it ends in `return` / `throw`, or in an if-else whose every
+/// branch does.
+fn block_tail_diverges(block: &ast::Block) -> bool {
+    match block.stmts.last() {
+        Some(ast::Stmt::Return { .. }) | Some(ast::Stmt::Throw { .. }) => true,
+        Some(ast::Stmt::If { then_block, elif_clauses, else_block: Some(else_block), .. }) => {
+            block_tail_diverges(then_block)
+                && elif_clauses.iter().all(|(_, b)| block_tail_diverges(b))
+                && block_tail_diverges(else_block)
+        }
+        _ => false,
+    }
+}
+
 fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
+    // A call whose checked type is u64 (a generic return bound to u64, `b.get() / 2`).
+    if matches!(
+        expr,
+        ast::Expr::FnCall { .. } | ast::Expr::MethodCall { .. } | ast::Expr::StaticMethodCall { .. }
+    ) {
+        let sp = expr.span();
+        let key = kryos_types::TypeChecker::export_key(kryos_types::TypeChecker::EXPR_TYPE_FILE, sp);
+        if let Some(ast::TypeExpr::Simple { name, .. }) = ctx.let_types.get(&key) {
+            if name == "u64" {
+                return MirType::U64;
+            }
+        }
+        // A call used as the receiver of another method call (`nb.get().get()`): the checker's type.
+        let rkey = kryos_types::TypeChecker::export_key(kryos_types::TypeChecker::RECV_TYPE_FILE, sp);
+        if let Some(te) = ctx.let_types.get(&rkey).cloned() {
+            return ctx.resolve_type(&te);
+        }
+    }
     match expr {
         ast::Expr::IntLiteral { .. } => MirType::I64,
         ast::Expr::FloatLiteral { .. } => MirType::F64,
@@ -15449,13 +16729,15 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
                 // not the wrapped 0. Keeping the narrow type makes the result
                 // temp narrow, so the store-time ireduce masks it consistently,
                 // matching the documented narrow-int truncation-on-overflow.
+                // A literal that does NOT fit the narrow type (`u8 + 300`) widens the
+                // operation instead (D1): it falls through to the mixed-width promotion.
                 _ if is_narrow_int_ty(&lty)
-                    && matches!(right.as_ref(), ast::Expr::IntLiteral { .. }) =>
+                    && matches!(right.as_ref(), ast::Expr::IntLiteral { value, .. } if lit_fits_narrow(&lty, *value)) =>
                 {
                     lty.clone()
                 }
                 _ if is_narrow_int_ty(&rty)
-                    && matches!(left.as_ref(), ast::Expr::IntLiteral { .. }) =>
+                    && matches!(left.as_ref(), ast::Expr::IntLiteral { value, .. } if lit_fits_narrow(&rty, *value)) =>
                 {
                     rty.clone()
                 }
@@ -15510,6 +16792,14 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
                             let arg_ty = infer_expr_type(ctx, first_arg);
                             if arg_ty == MirType::F64 {
                                 return MirType::F64;
+                            }
+                            // `min` / `max` of `u64` compare and print unsigned, whichever
+                            // argument (a literal first, `max(9223372036854775808, c64)`) is it.
+                            if matches!(name.as_str(), "min" | "max")
+                                && (arg_ty == MirType::U64
+                                    || args.get(1).is_some_and(|a| infer_expr_type(ctx, a) == MirType::U64))
+                            {
+                                return MirType::U64;
                             }
                         }
                     }
@@ -15833,9 +17123,12 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
             if let Some(t) = exported_subject_type(ctx, expr) {
                 return t;
             }
-            // Infer element type from the first element.
-            let elem_ty = elements
-                .first()
+            // The element type comes from the element that decides the join (the first that is
+            // not literal-only; the literals take its type, follow-up 15), else the first element.
+            let parts: Vec<ast::JoinPart<'_>> = elements.iter().map(ast::JoinPart::Expr).collect();
+            let elem_ty = ast::typed_join_part(&parts)
+                .map(|i| &elements[i])
+                .or(elements.first())
                 .map(|e| infer_expr_type(ctx, e))
                 .unwrap_or(MirType::I64);
             MirType::Array(Box::new(elem_ty), Some(elements.len() as u64))
@@ -16110,9 +17403,11 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
 /// tuple projection is lowered as one: with `X.k` the deepest tuple projection
 /// on the target path and `rest` the path below it,
 ///
-///     X.k rest <op>= v   ==>   { let mut e = <value copy of X.k>
-///                                e rest <op>= v
-///                                X = (X.0, .., e, .., X.n) }
+/// ```text
+/// X.k rest <op>= v   ==>   { let mut e = <value copy of X.k>
+///                            e rest <op>= v
+///                            X = (X.0, .., e, .., X.n) }
+/// ```
 ///
 /// The last assignment is lowered again, so a projection higher on the path
 /// (`n.1.0 = v`, `m[k].1.0 = v`) rebuilds its tuple the same way, up to the
@@ -17986,6 +19281,42 @@ fn coerce_to_dyn_if_needed(
     operand
 }
 
+/// A top-level constant of a declared integer type other than `i64`: inlined bare, its value
+/// would be an `i64` constant at the use site, and `K / 2`, `K % 10`, `K >> 60`, `K > 5` with
+/// `let K: u64 = 18446744073709551615` would compute signed (0, -1, -1, false).
+/// The checker marked this `if` (then-block span) / `match` (first arm span) as typed by its
+/// context (an annotation, a parameter): it keeps that typing, not the order-independent join.
+fn join_ctx_typed(ctx: &LoweringContext, sp: kryos_errors::Span) -> bool {
+    let key = kryos_types::TypeChecker::export_key(kryos_types::TypeChecker::JOIN_CTX_FILE, sp);
+    ctx.let_types.contains_key(&key)
+}
+
+fn is_int_mir(ty: &MirType) -> bool {
+    matches!(
+        ty,
+        MirType::I8 | MirType::I16 | MirType::I32 | MirType::I64 | MirType::U8 | MirType::U16 | MirType::U32 | MirType::U64
+    )
+}
+
+fn const_needs_typed_use(ty: &MirType) -> bool {
+    matches!(ty, MirType::I8 | MirType::I16 | MirType::I32 | MirType::U8 | MirType::U16 | MirType::U32 | MirType::U64)
+}
+
+/// The value of the immutable top-level constant `name` at a use site, typed as declared: its
+/// value expression is inlined, and an integer constant of a type other than `i64` is held in
+/// a temporary of that type, so every operation on it computes in the declared type exactly as
+/// it does on a local of that type. None when `name` is not such a constant.
+fn lower_const_use(ctx: &mut LoweringContext, name: &str) -> Option<Operand> {
+    let (ty, const_expr) = ctx.const_defs.get(name).cloned()?;
+    let op = lower_expr_to_operand(ctx, &const_expr);
+    if !const_needs_typed_use(&ty) {
+        return Some(op);
+    }
+    let tmp = ctx.alloc_temp(ty.clone());
+    ctx.emit(Instruction::Assign { dest: tmp, value: RValue::Cast { operand: op, ty } });
+    Some(Operand::Local(tmp))
+}
+
 fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand {
     match expr {
         ast::Expr::IntLiteral { value, .. } => Operand::Constant(Constant::Int(*value)),
@@ -18005,10 +19336,10 @@ fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand
                     return Operand::Local(emit_global_load(ctx, name, mir_ty));
                 }
             }
-            // Immutable constant: inline its value expression at the use site.
+            // Immutable constant: inline its value expression at the use site, as its type.
             if !is_local {
-                if let Some((_, const_expr)) = ctx.const_defs.get(name.as_str()).cloned() {
-                    return lower_expr_to_operand(ctx, &const_expr);
+                if let Some(op) = lower_const_use(ctx, name) {
+                    return op;
                 }
             }
             // Function name used as a value (function pointer).
@@ -18160,9 +19491,14 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     return RValue::Use(Operand::Local(local));
                 }
             }
-            // Immutable constant: inline its value expression at the use site.
+            // Immutable constant: inline its value expression at the use site, as its type.
             if !is_local {
-                if let Some((_, const_expr)) = ctx.const_defs.get(name.as_str()).cloned() {
+                if let Some((ty, const_expr)) = ctx.const_defs.get(name.as_str()).cloned() {
+                    if const_needs_typed_use(&ty) {
+                        if let Some(op) = lower_const_use(ctx, name) {
+                            return RValue::Use(op);
+                        }
+                    }
                     return lower_expr_to_rvalue(ctx, &const_expr);
                 }
             }
@@ -24172,6 +25508,8 @@ fn monomorphize_struct(
         .entry(mangled.clone())
         .or_insert_with(|| concrete_ordered.clone());
 
+    ctx.mono_base.entry(mangled.clone()).or_insert_with(|| struct_name.to_string());
+
     // If already monomorphized, just return the name.
     if ctx.struct_defs.contains_key(&mangled) {
         return mangled;
@@ -24277,7 +25615,7 @@ fn exported_subject_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> Option<
         return None;
     }
     let sp = expr.span();
-    let key = kryos_errors::Span::new(kryos_types::TypeChecker::EXPR_TYPE_FILE, sp.start, sp.end);
+    let key = kryos_types::TypeChecker::export_key(kryos_types::TypeChecker::EXPR_TYPE_FILE, sp);
     let te = ctx.let_types.get(&key).cloned()?;
     Some(ctx.resolve_type(&te))
 }
@@ -24321,6 +25659,8 @@ fn monomorphize_enum(ctx: &mut LoweringContext, enum_name: &str, type_args: &[Mi
     ctx.mono_instance_args
         .entry(mangled.clone())
         .or_insert_with(|| concrete_ordered.clone());
+
+    ctx.mono_base.entry(mangled.clone()).or_insert_with(|| enum_name.to_string());
 
     // If already monomorphized, just return the name.
     if ctx.enum_defs.contains_key(&mangled) {

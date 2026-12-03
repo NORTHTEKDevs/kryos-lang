@@ -1,0 +1,6 @@
+// Follow-up 17: a literal-only branch takes the typed branch's type, so it must fit it.
+fn main() {
+    let b: u8 = 2
+    let x = if b > 1 { 300 } else { b }
+    println("{x}")
+}

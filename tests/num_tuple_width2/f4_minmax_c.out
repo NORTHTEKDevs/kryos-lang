@@ -1,0 +1,5 @@
+assign 250
+assign i32 5
+loop const 5
+i64 5
+let 250

@@ -515,6 +515,61 @@ reports E0114 and points at `std::process` (the `Command` struct). `env_get`
 and `abort` ARE builtins (`abort()` terminates the process with exit status
 134, ambient like `exit`).
 
+### E0115 -- constant expression error
+
+An arithmetic expression whose operands are all integer constants is evaluated
+at compile time in the type the generated code computes it in, step by step,
+with checked arithmetic: u64 when it lands in a u64 context (a `u64` slot, a
+generic parameter `T` that the slot or another argument decides as `u64`, a
+comparison or match guard next to a varying `u64` value, the amount of a shift
+of a `u64` value) and contains no negated constant, i64 everywhere else. It is
+an error when a step has no value in that type: i64 overflow
+(`9223372036854775807 + 1`, `-9223372036854775808 / -1`,
+`-9223372036854775808 % -1`, `abs(-9223372036854775808)`), u64 overflow or
+underflow at ANY intermediate step (`18446744073709551615 + 1`,
+`let x: u64 = 0 - 1`, `let x: u64 = 3 - 5 + 10`, as in Rust), division or
+remainder by the constant zero (`5 / 0`), a constant shift amount outside
+`0..=63` (`1 << 64`, and beside a value: `x >> 64`, `a << 100` with `a: u8`),
+or set bits shifted out of 64 bits (`5 << 62`). An `as` cast does not change
+the type its constant operand computes in: `(9223372036854775807 + 1) as u64`
+is an i64 operation and E0115. Constants are never wrapped silently. An operand
+that is not a value of the operation's type
+(`let x: i64 = (18446744073709551615 - 1) / 2`), or a value that does not fit
+the slot it lands in (`let x: u8 = 1 << 8`), is E0111 instead.
+
+A top-level constant of a declared 64-bit type is a constant operand of that
+type wherever it is used: with `let K: u64 = 18446744073709551615`, `K + 1` and
+`K * 2` are E0115 (never `0`), with `let Z: u64 = 0`, `Z - 1` is E0115, and with
+`let I: i64 = 9223372036854775807`, `I + 1` is E0115 (never `i64::MIN`); `K / 2`,
+`K % 10`, `K >> 60`, `K > 5` and `K - 1` keep their values. A top-level
+initializer that uses a constant (`let L: u64 = K + 1`) is checked the same way.
+Negating a constant `u64` (`-K`, `-(5 as u64)`) has no value and is E0115, and
+so is shifting a constant `u8` / `u16` / `u32` left so a set bit leaves its width
+(`(1 as u8) << 8`, a top-level `let U: u8 = 255` then `U << 1`). A left shift fails only when it drops a set bit,
+the same rule as i64 (`(1 as i8) << 7` is `-128`, `(3 as i8) << 7` is E0115), and a chain folds step by step
+(`(1 as u8) << 4 << 4` is E0115). Narrow constant `+ - *` is checked in its type too (`(255 as u8) + 1`,
+`(0 as u8) - 1`, `(16 as u8) * 16`, a top-level `let B: u8 = 200` then `B + 100`); in-range results keep their value.
+Fix: reorder, widen (`as i64`), or wrap on purpose on a non-constant value with `wrapping_add` / `wrapping_sub` / `wrapping_mul`.
+
+A literal is typed from its own value: one above `i64::MAX` is a `u64` wherever it
+appears (so `id(id(18446744073709551615))`, `k < id(18446744073709551615)` with
+`k: u64` and `18446744073709551615 - B` with `B: u8` are u64 operations), one above
+`u64::MAX` is a compile error, and one where an `i64` or narrower type is expected
+is E0111 (a type mismatch: the literal is a `u64`). A cast of a negative literal to
+a narrow type (`-127 as i8`, parsed `-(127 as i8)`) is a narrow constant:
+`(-127 as i8) - 2`, `(-1 as i8) * -128`, `(-128 as i8) / -1`,
+`(-2147483648 as i32) - 1`, `(-2 as i8) << 7` are E0115, and so is negating the
+MIN of a narrow type or of i64 (`-N` with `let N: i8 = -128`, `-(-128 as i8)`). Constant casts
+truncate by design (`(-129 as i8)` is `127`): the truncated value is the constant.
+
+The message names the step that overflowed and its type
+(`` `9223372036854775807 * 2` overflows `i64` ``) and how to fix it: reorder the
+operations so no step leaves the type (add before you subtract in u64), compute
+in u64 when no step is negative (a `u64` slot: `let x: u64 = 9223372036854775807 * 2`),
+or wrap on purpose with the i64 builtins `wrapping_add` / `wrapping_sub` /
+`wrapping_mul` (or an `as` cast on a non-constant value). `kryos explain E0115`
+shows examples.
+
 ---
 
 ## Resolution errors (E02xx)

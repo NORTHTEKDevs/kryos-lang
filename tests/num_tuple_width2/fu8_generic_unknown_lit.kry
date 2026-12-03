@@ -1,0 +1,8 @@
+// follow-up 11: a literal above i64::MAX binds a generic T to u64 (was E0111 in follow-up 10, when such a literal was an i64)
+fn id<T>(x: T) -> T {
+    x
+}
+fn main() {
+    let z = id(9223372036854775809)
+    println("{z}")
+}

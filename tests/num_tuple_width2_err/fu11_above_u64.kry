@@ -1,0 +1,6 @@
+// expect: E0009
+// follow-up 11: above u64::MAX
+fn main() {
+    let z = 18446744073709551616
+    println("{z}")
+}

@@ -1,0 +1,19 @@
+use std::iter::{sort, min, max, min_by_key, max_by_key}
+// iter::sort, min, max, min_by_key, max_by_key order unsigned arrays unsigned and signed arrays signed.
+// (sort_by_key is NOT here: its comparator lambda is lowered type-erased inside the generic fn, a separate
+// open item recorded in the ledger.)
+fn key8(x: u8) -> u8 { return x }
+fn key64(x: u64) -> u64 { return x }
+fn main() {
+    let g: [u8] = [244, 4, 200, 7]
+    let gs = sort(g)
+    println("iter u8 {gs[0]} {gs[1]} {gs[2]} {gs[3]} {g[0]}")
+    let h: [u64] = [18446744073709551615, 4, 9223372036854775808, 7]
+    let hs = sort(h)
+    println("iter u64 {hs[0]} {hs[1]} {hs[2]} {hs[3]}")
+    let k: [i8] = [-1, 4, -100, 7]
+    let ks = sort(k)
+    println("iter i8 {ks[0]} {ks[1]} {ks[2]} {ks[3]}")
+    println("minmax {min(g)} {max(g)} {min(h)} {max(h)} {min(k)} {max(k)}")
+    println("mbk {min_by_key(g, key8)} {max_by_key(g, key8)} {min_by_key(h, key64)} {max_by_key(h, key64)}")
+}

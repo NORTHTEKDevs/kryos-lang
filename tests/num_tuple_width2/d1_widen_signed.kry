@@ -1,0 +1,12 @@
+fn main() {
+    let x: i8 = -5
+    let y: i32 = -5
+    let z: u32 = 7
+    let w: u16 = 9
+    println("i8 {x + 1000} {x == 1000} {x < 1000} {x > -1000}")
+    println("i32 {y + 5000000000} {y < 5000000000} {y == 5000000000}")
+    println("u32 {z + 5000000000} {z * 5000000000} fits-wraps {z * 1000000000}")
+    println("u16 {w + 70000} {w == 70000} {w < 70000}")
+    let big: i64 = y + 5000000000
+    println("let {big}")
+}

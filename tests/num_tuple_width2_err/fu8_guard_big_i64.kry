@@ -1,0 +1,10 @@
+// expect: E0111
+// an i64 binding compared against a literal no i64 can equal
+fn main() {
+    let w: i64 = 7
+    let r = match w {
+        n if n < 18446744073709551615 => 1
+        _ => 2
+    }
+    println("{r}")
+}

@@ -1,0 +1,18 @@
+struct W<T> { v: T }
+fn main() {
+    let a: u8 = 250
+    let b: u8 = 10
+    let w = W { v: (a, b) }
+    let x: W<(i64, i64)> = W { v: (5, 6) }
+    println("{w.v.0 + w.v.1} {x.v.0 + x.v.1}")
+    let w2: W<(i64, i64)> = w
+    println("{w2.v.0 + w2.v.1} {w.v.0 + w.v.1}")
+    let big: u64 = 18446744073709551615
+    let wu = W { v: (big, big) }
+    let wi: W<(i64, i64)> = wu
+    println("{wi.v.0} {wu.v.0 == big}")
+    let k: i32 = 2147483647
+    let wk = W { v: (k, 1) }
+    let wl: W<(i64, i64)> = wk
+    println("{wk.v.0 + 1} {wl.v.0 + 1}")
+}

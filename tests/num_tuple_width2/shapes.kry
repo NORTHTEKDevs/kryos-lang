@@ -1,0 +1,26 @@
+use std::option::{Option, Some, None}
+fn mk() -> (i32, i32) { let a: i32 = -3  let b: i32 = 40  return (a, b) }
+fn mko() -> Option<(i32, i32)> { return Some(mk()) }
+fn apply(f: fn((i64, i64)) -> i64, t: (i64, i64)) -> i64 { return f(t) }
+struct Cell { t: (u8, u16) }
+fn main() {
+    let o: Option<(i64, i64)> = mko()
+    match o {
+        Some(t) => println("{t.0} {t.1}"),
+        None => println("none"),
+    }
+    let (a, b): (i64, i64) = mk()
+    println("{a} {b}")
+    let cl = |t: (i64, i64)| -> i64 { return t.0 * 100 + t.1 }
+    println("{cl(mk())}")
+    println("{apply(cl, mk())}")
+    let x: u8 = 200
+    let y: u16 = 60000
+    let c = Cell { t: (x, y) }
+    let w: (i64, i64) = c.t
+    println("{w.0} {w.1}")
+    let big: (i64, i64) = (5000000000, 6)
+    let nar: (i32, i32) = big
+    let nar2: (i32, i32) = (705032704, 6)
+    println("{nar.0} {nar.1} {nar == nar2}")
+}

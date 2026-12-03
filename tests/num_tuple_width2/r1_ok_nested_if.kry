@@ -1,0 +1,27 @@
+fn pass<T>(x: T) -> T { return x }
+fn f(a: u8) -> u8 { return if a > 0 { if a > 5 { 200 } else { 2 } } else { 1 } }
+struct S { v: u8 }
+fn main() {
+ let a: u8 = 9
+ let n: u8 = if a > 0 { if a < 15 { 200 } else { 2 } } else { 1 }
+ println("{n}")
+ let b: u8 = { if a > 0 { 200 } else { 1 } }
+ println("{b}")
+ let c: u8 = { { 255 } }
+ println("{c}")
+ let s = S { v: if a > 0 { if a > 3 { 250 } else { 1 } } else { 2 } }
+ println("{s.v}")
+ let mut xs: [u8] = []
+ xs = push(xs, if a > 0 { if a > 3 { 201 } else { 1 } } else { 2 })
+ println("{xs[0]}")
+ let mut m: u8 = 0
+ m = if a > 0 { if a > 3 { 202 } else { 1 } } else { 2 }
+ println("{m}")
+ println("{f(9)}")
+ let i: i8 = if a > 0 { if a > 3 { -100 } else { 1 } } else { 2 }
+ println("{i}")
+ let p: u8 = pass(if a > 0 { if a > 5 { 203 } else { 2 } } else { 1 })
+ println("{p}")
+ let q: u8 = match a { 9 => match a { 9 => 204, _ => 2 }, _ => 1 }
+ println("{q}")
+}

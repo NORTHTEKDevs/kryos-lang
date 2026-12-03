@@ -1,0 +1,98 @@
+use std::option::{Option, Some, None}
+use std::result::{Result, Ok, Err}
+enum Box2<T> {
+    V(T)
+    N
+}
+struct W<T> {
+    v: T
+}
+fn id<T>(x: T) -> T {
+    x
+}
+fn main() {
+    // Option.Some, both literals, match / / % > print
+    let o = Option.Some(18446744073709551615)
+    match o {
+        Option.Some(v) => println("a {v} {v / 2} {v % 10} {v > 1}")
+        Option.None => println("none")
+    }
+    let o2 = Option.Some(9223372036854775808)
+    match o2 {
+        Option.Some(v) => println("b {v} {v / 2} {v % 10} {v > 1}")
+        Option.None => println("none")
+    }
+    let o3 = Option.Some(id(18446744073709551615))
+    match o3 {
+        Option.Some(v) => println("c {v} {v / 2} {v > 1}")
+        Option.None => println("none")
+    }
+    // Result Ok / Err payloads
+    let r = Result.Ok(18446744073709551615)
+    match r {
+        Result.Ok(v) => println("d {v} {v / 2} {v > 1}")
+        Result.Err(e) => println("err")
+    }
+    let r2 = Result.Err(9223372036854775808)
+    match r2 {
+        Result.Ok(v) => println("ok")
+        Result.Err(e) => println("e {e} {e / 2} {e > 1}")
+    }
+    // user generic enum
+    let b = Box2.V(18446744073709551615)
+    match b {
+        Box2.V(v) => println("f {v} {v / 2} {v % 10} {v > 1}")
+        Box2.N => println("n")
+    }
+    let b2 = Box2.V(9223372036854775808)
+    match b2 {
+        Box2.V(v) => println("g {v} {v / 2} {v > 1}")
+        Box2.N => println("n")
+    }
+    // generic struct literal
+    let w = W { v: 18446744073709551615 }
+    println("h {w.v} {w.v / 2} {w.v > 1}")
+    let w2 = W { v: 9223372036854775808 }
+    println("i {w2.v} {w2.v / 2} {w2.v % 10} {w2.v > 1}")
+    // nested
+    let n = Option.Some(Option.Some(18446744073709551615))
+    match n {
+        Option.Some(inner) => match inner {
+            Option.Some(v) => println("j {v} {v / 2} {v > 1}")
+            Option.None => println("none")
+        }
+        Option.None => println("none")
+    }
+    let wn = W { v: Option.Some(9223372036854775808) }
+    match wn.v {
+        Option.Some(v) => println("k {v} {v / 2} {v > 1}")
+        Option.None => println("none")
+    }
+    // direct scrutinee
+    match Option.Some(18446744073709551615) {
+        Option.Some(v) => println("l {v} {v / 2} {v > 1}")
+        Option.None => println("none")
+    }
+    // other spellings
+    let s = Some(18446744073709551615)
+    match s {
+        Option.Some(v) => println("m {v} {v / 2} {v > 1}")
+        Option.None => println("none")
+    }
+    let k = Ok(9223372036854775808)
+    match k {
+        Result.Ok(v) => println("p {v} {v / 2} {v > 1}")
+        Result.Err(e) => println("err")
+    }
+    let sc = Box2::V(18446744073709551615)
+    match sc {
+        Box2.V(v) => println("q {v} {v / 2} {v > 1}")
+        Box2.N => println("n")
+    }
+    // control: i64 stays i64
+    let c = Option.Some(5)
+    match c {
+        Option.Some(v) => println("z {v / 2} {v > 1}")
+        Option.None => println("none")
+    }
+}

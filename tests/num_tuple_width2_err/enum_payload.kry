@@ -1,0 +1,5 @@
+enum E { A(u8), B }
+fn main() {
+    let e = E.A(300)
+    match e { E.A(v) => println("{v}") E.B => println("b") }
+}

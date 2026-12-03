@@ -1,0 +1,5 @@
+fn main() {
+    let a: u8 = 1
+    let x: u8 = min(300, a)
+    println("{x}")
+}

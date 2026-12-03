@@ -917,6 +917,7 @@ impl LlvmCodegen {
         self.emit_line("declare void @kryos_builtin_sort(i64)");
         self.emit_line("declare void @kryos_builtin_sort_str(i64)");
         self.emit_line("declare void @kryos_builtin_sort_f64(i64)");
+        self.emit_line("declare void @kryos_builtin_sort_u64(i64)");
         self.emit_line("declare void @kryos_builtin_reverse(i64)");
         self.emit_line("declare i64 @kryos_builtin_file_read(i64)");
         self.emit_line("declare void @kryos_builtin_file_write(i64, i64)");
@@ -1994,7 +1995,22 @@ impl LlvmCodegen {
                     // crashed the AOT binary (the Cranelift JIT tolerated it).
                     let p = self.next_temp();
                     self.emit_line(&format!("  {p} = inttoptr i64 {raw} to ptr"));
-                    call_args.push(format!("ptr byval({expected_ty}) {p}"));
+                    // A Struct / Tuple param is byval-pointer; an ENUM param is the inline
+                    // aggregate `{ i64, .. }` BY VALUE (`func_sig_aggs` is None for it), so
+                    // load it out of the caller's box. Passing `ptr byval` to a by-value
+                    // callee read the box address as the tag: every `|o: Option<T>|` closure
+                    // called through its thunk matched the wrong arm.
+                    let by_value_enum = self
+                        .func_sig_aggs
+                        .get(func_name.as_str())
+                        .is_some_and(|(_, aggs)| aggs.get(idx).is_some_and(|a| a.is_none()));
+                    if by_value_enum && expected_ty.starts_with('{') {
+                        let v = self.next_temp();
+                        self.emit_line(&format!("  {v} = load {expected_ty}, ptr {p}"));
+                        call_args.push(format!("{expected_ty} {v}"));
+                    } else {
+                        call_args.push(format!("ptr byval({expected_ty}) {p}"));
+                    }
                 } else {
                     let coerced = self.coerce_value(&raw, "i64", &expected_ty);
                     call_args.push(format!("{expected_ty} {coerced}"));
@@ -7187,15 +7203,22 @@ impl LlvmCodegen {
                                 self.emit_line(&format!("  {sm} = ashr i64 {v}, 63"));
                                 let xr = self.next_temp();
                                 self.emit_line(&format!("  {xr} = xor i64 {v}, {sm}"));
-                                if is_mutable {
-                                    let tmp = self.next_temp();
-                                    self.emit_line(&format!("  {tmp} = sub i64 {xr}, {sm}"));
-                                    self.emit_line(&format!("  store i64 {tmp}, ptr %_{}.addr", dest.0));
+                                // A narrow destination (`let x: u8 = abs(-5)`) takes the i64 result
+                                // truncated to ITS width (a fresh `%_N` of the wrong type failed
+                                // clang's type check), as `min` / `max` do.
+                                let tmp = self.next_temp();
+                                self.emit_line(&format!("  {tmp} = sub i64 {xr}, {sm}"));
+                                let (picked, pty) = if matches!(dest_ty.as_str(), "i8" | "i16" | "i32") {
+                                    let t2 = self.next_temp();
+                                    self.emit_line(&format!("  {t2} = trunc i64 {tmp} to {dest_ty}"));
+                                    (t2, dest_ty.clone())
                                 } else {
-                                    self.emit_line(&format!(
-                                        "  %_{} = sub i64 {xr}, {sm}",
-                                        dest.0
-                                    ));
+                                    (tmp, "i64".to_string())
+                                };
+                                if is_mutable {
+                                    self.emit_line(&format!("  store {pty} {picked}, ptr %_{}.addr", dest.0));
+                                } else {
+                                    self.emit_line(&format!("  %_{} = add {pty} {picked}, 0", dest.0));
                                 }
                             }
                         }
@@ -7339,18 +7362,41 @@ impl LlvmCodegen {
                             } else {
                                 let a = self.coerce_value(&a_val, &a_ty, "i64");
                                 let b = self.coerce_value(&b_val, &b_ty, "i64");
-                                let cmp_op = if is_min { "slt" } else { "sgt" };
+                                // `u64` operands compare unsigned (an `i64` and a `u64` share the
+                                // LLVM type; only the MIR type tells them apart).
+                                let unsigned = args.iter().any(|x| match x {
+                                    Operand::Local(id) => func
+                                        .locals
+                                        .iter()
+                                        .find(|l| l.id == *id)
+                                        .is_some_and(|l| l.ty == MirType::U64),
+                                    _ => false,
+                                });
+                                let cmp_op = match (is_min, unsigned) {
+                                    (true, false) => "slt",
+                                    (false, false) => "sgt",
+                                    (true, true) => "ult",
+                                    (false, true) => "ugt",
+                                };
                                 let cmp = self.next_temp();
                                 self.emit_line(&format!("  {cmp} = icmp {cmp_op} i64 {a}, {b}"));
-                                if is_mutable {
-                                    let tmp = self.next_temp();
-                                    self.emit_line(&format!("  {tmp} = select i1 {cmp}, i64 {a}, i64 {b}"));
-                                    self.emit_line(&format!("  store i64 {tmp}, ptr %_{}.addr", dest.0));
+                                // The pick is an i64; a narrow destination (`m = max(m, a)` on a
+                                // `u8`) takes it truncated to ITS width. Storing the i64 into the
+                                // i8 slot overran it, and a fresh `%_N` of the wrong type failed
+                                // clang's type check.
+                                let tmp = self.next_temp();
+                                self.emit_line(&format!("  {tmp} = select i1 {cmp}, i64 {a}, i64 {b}"));
+                                let (picked, pty) = if matches!(dest_ty.as_str(), "i8" | "i16" | "i32") {
+                                    let t2 = self.next_temp();
+                                    self.emit_line(&format!("  {t2} = trunc i64 {tmp} to {dest_ty}"));
+                                    (t2, dest_ty.clone())
                                 } else {
-                                    self.emit_line(&format!(
-                                        "  %_{} = select i1 {cmp}, i64 {a}, i64 {b}",
-                                        dest.0
-                                    ));
+                                    (tmp, "i64".to_string())
+                                };
+                                if is_mutable {
+                                    self.emit_line(&format!("  store {pty} {picked}, ptr %_{}.addr", dest.0));
+                                } else {
+                                    self.emit_line(&format!("  %_{} = add {pty} {picked}, 0", dest.0));
                                 }
                             }
                         }
@@ -7427,6 +7473,7 @@ impl LlvmCodegen {
                                         Some(MirType::F64) | Some(MirType::F32) => {
                                             "kryos_builtin_sort_f64"
                                         }
+                                        Some(MirType::U64) => "kryos_builtin_sort_u64",
                                         _ => "kryos_builtin_sort",
                                     }
                                 }
@@ -10864,6 +10911,12 @@ impl LlvmCodegen {
                         "  {tag} = extractvalue {ty} {val}, 0"
                     ));
                     ("i64".to_string(), tag)
+                } else if ty != "i64" && Self::operand_is_unsigned(value, func) && matches!(ty.as_str(), "i8" | "i16" | "i32") {
+                    // Follow-up 18: an unsigned subject widens with zext, so a u8 200 meets the case
+                    // constant 200 (coerce_value sign-extends: 200 became -56 and took `_`).
+                    let wide = self.next_temp();
+                    self.emit_line(&format!("  {wide} = zext {ty} {val} to i64"));
+                    ("i64".to_string(), wide)
                 } else if ty != "i64" {
                     let coerced = self.coerce_value(&val, &ty, "i64");
                     ("i64".to_string(), coerced)

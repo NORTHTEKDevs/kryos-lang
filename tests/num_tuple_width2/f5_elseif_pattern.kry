@@ -1,0 +1,14 @@
+enum E { B(i64), C }
+fn pick(n: i64) -> i64 {
+    let c = n > 5
+    let d = n > 2
+    let x: u8 = if c { 200 } else if d { 100 } else { 7 }
+    let y: i64 = if c { 5000000000 } else if d { 300 } else { -1 }
+    return x + y
+}
+fn ns(i: i64) -> E { return match E.B(i) { B(-1) => B(0) e => e } }
+fn main() {
+    println("{pick(9)} {pick(4)} {pick(1)}")
+    match ns(-1) { B(v) => println("b {v}") C => println("c") }
+    match ns(3) { B(v) => println("b {v}") C => println("c") }
+}

@@ -1,0 +1,6 @@
+// expect: E0115
+// -(i64::MIN) overflows i64
+fn main() {
+    let a: i64 = -(-9223372036854775807 - 1)
+    println("{a}")
+}

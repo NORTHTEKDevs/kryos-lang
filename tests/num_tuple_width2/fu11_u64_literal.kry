@@ -1,0 +1,22 @@
+// Follow-up 11: a literal above i64::MAX is a u64 from the start, so generic T, comparisons and arithmetic see u64.
+use std::option::{Option, Some, None}
+let B: u8 = 200
+fn id<T>(x: T) -> T { x }
+fn opt() -> Option<u64> { Option.Some(id(18446744073709551615)) }
+fn main() {
+    let a: u64 = id(id(id(18446744073709551615)))
+    println("{a}")
+    match opt() { Option.Some(v) => println("{v}") Option.None => println("none") }
+    let c = |z: u64| -> u64 { id(18446744073709551615) }
+    println("{c(0)}")
+    let k: u64 = 5
+    println("{k < id(18446744073709551615)}")
+    println("{id(18446744073709551615) > k}")
+    let x: u64 = 18446744073709551615 - B
+    println("{x}")
+    let r = id(18446744073709551615) as u64
+    println("{r}")
+    let mut w: u64 = 0
+    while w < id(18446744073709551615) { w = id(18446744073709551615) }
+    println("{w}")
+}

@@ -1,0 +1,9 @@
+// expect: E0102
+// an undefined function in a guard of a match in statement position
+fn main() {
+    let v: i64 = 7
+    match v {
+        n if missing(n) => println("a")
+        _ => println("b")
+    }
+}

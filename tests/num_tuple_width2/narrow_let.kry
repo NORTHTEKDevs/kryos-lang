@@ -1,0 +1,42 @@
+// A wide tuple moved into a narrower declared tuple slot is truncated THERE, so every later read,
+// widening move or typed let sees the in-range value (same as the scalar `let s2: i32 = s1`).
+// big() = (5000000000, 1); 5000000000 mod 2^32 = 705032704, mod 2^16 = 61952, mod 2^8 = 0.
+fn big() -> (i64, i64) { return (5000000000, 1) }
+fn neg() -> (i64, i64) { return (-5000000000, 300) }
+fn main() {
+    let s1: i64 = 5000000000
+    let s2: i32 = s1
+    let s3: i64 = s2
+    println("scalar {s3}")
+    let n: (i32, i32) = big()
+    let w: (i64, i64) = n
+    println("let {n.0} {n.1} {w.0} {w.1}")
+    let kk: i64 = n.0
+    println("read {kk}")
+    let mut m: (i32, i32) = (7, 8)
+    m = big()
+    let w2: (i64, i64) = m
+    println("assign {m.0} {w2.0}")
+    let (a, b): (i32, i32) = big()
+    let a2: i64 = a
+    println("destr {a} {b} {a2}")
+    let un: (u8, u8) = big()
+    let uw: (i64, i64) = un
+    println("u8 {un.0} {un.1} {uw.0} {uw.1}")
+    let u16t: (u16, u16) = big()
+    let u16w: (u64, u64) = u16t
+    println("u16 {u16t.0} {u16w.0}")
+    let ng: (i32, i32) = neg()
+    let ngw: (i64, i64) = ng
+    println("neg {ng.0} {ngw.0} {ng.1} {ngw.1}")
+    let i8t: (i8, i8) = neg()
+    let i8w: (i64, i64) = i8t
+    println("i8 {i8t.0} {i8w.0} {i8t.1} {i8w.1}")
+    let u32t: (u32, u32) = neg()
+    let u32w: (i64, i64) = u32t
+    println("u32 {u32t.0} {u32w.0} {u32t.1} {u32w.1}")
+    let mid: (i32, i32) = big()
+    let mid2: (i16, i16) = mid
+    let mid3: (i64, i64) = mid2
+    println("chain {mid.0} {mid2.0} {mid3.0}")
+}

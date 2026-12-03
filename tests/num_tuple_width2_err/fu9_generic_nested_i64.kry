@@ -1,0 +1,9 @@
+// expect: E0111
+// nested generic calls into an i64 slot keep the i64 range
+fn id<T>(x: T) -> T {
+    x
+}
+fn main() {
+    let a: i64 = id(id(18446744073709551615))
+    println("{a}")
+}

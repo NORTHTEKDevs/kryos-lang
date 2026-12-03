@@ -1,0 +1,27 @@
+use std::option::{Option, some}
+use std::result::{Result}
+enum G<T> { Has(T), Empty }
+fn big() -> (i64, i64) { return (5000000000, -5000000000) }
+fn gsome<T>(v: T) -> G<T> { return G.Has(v) }
+fn r1() -> Result<(i32, i32), str> { return Result.Ok(big()) }
+fn o1() -> Option<(i32, i32)> { return Option.Some(big()) }
+fn g1() -> G<(i32, i32)> { return G.Has(big()) }
+fn g2() -> G<(i32, i32)> { return gsome(big()) }
+fn main() {
+    let a: Option<(i32, i32)> = Option.Some(big())
+    match a { Option.Some(t) => { let w: (i64, i64) = t println("A direct Option.Some {w.0} {w.1}") } Option.None => println("none") }
+    let b: Option<(i32, i32)> = some(big())
+    match b { Option.Some(t) => { let w: (i64, i64) = t println("B some() {w.0} {w.1}") } Option.None => println("none") }
+    let c: Result<(i32, i32), str> = Result.Ok(big())
+    match c { Result.Ok(t) => { let w: (i64, i64) = t println("C direct Ok {w.0} {w.1}") } Result.Err(e) => println("err") }
+    let d: G<(i32, i32)> = G.Has(big())
+    match d { G.Has(t) => { let w: (i64, i64) = t println("D G.Has {w.0} {w.1}") } G.Empty => println("none") }
+    let e: G<(i32, i32)> = gsome(big())
+    match e { G.Has(t) => { let w: (i64, i64) = t println("E gsome {w.0} {w.1}") } G.Empty => println("none") }
+    match r1() { Result.Ok(t) => { let w: (i64, i64) = t println("F ret Ok {w.0} {w.1}") } Result.Err(e) => println("err") }
+    match o1() { Option.Some(t) => { let w: (i64, i64) = t println("G ret Some {w.0} {w.1}") } Option.None => println("none") }
+    match g1() { G.Has(t) => { let w: (i64, i64) = t println("H ret G.Has {w.0} {w.1}") } G.Empty => println("none") }
+    match g2() { G.Has(t) => { let w: (i64, i64) = t println("I ret gsome {w.0} {w.1}") } G.Empty => println("none") }
+    // read payload as i32 elementwise
+    match b { Option.Some(t) => println("B elem {t.0} {t.1}") Option.None => println("none") }
+}

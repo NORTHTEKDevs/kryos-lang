@@ -1,0 +1,6 @@
+// expect: E0115
+// follow-up 10: a set bit is dropped by (3 as i8) << 7
+fn main() {
+    let a = (3 as i8) << 7
+    println("{a}")
+}

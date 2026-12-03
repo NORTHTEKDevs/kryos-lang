@@ -1,0 +1,21 @@
+// Follow-up 16: an `if`, block or `match` whose every result is literal-only counts as a literal
+// element (nested if / else-if / match / blocks, unary minus, literal arithmetic), so it takes the
+// type of the typed element beside it in either order instead of being a typed i64 (E0100).
+fn first(xs: [u8]) -> u8 { return xs[0] }
+fn sfirst(xs: [i8]) -> i8 { return xs[0] }
+fn main() {
+    let b: u8 = 2
+    let a1 = [if b > 1 { 3 } else { 4 }, b]
+    let a2 = [b, { 4 }]
+    let a3 = [b, match 2 { 2 => 5, _ => 6 }]
+    let a4 = [match b { 1 => 7, _ => 8 }, b, { 9 }]
+    println("{a1[0]} {a1[1]} {a2[1]} {a3[1]} {a4[0]} {a4[2]}")
+    println("{first(a1)} {first(a2)} {first(a3)} {first(a4)}")
+    let s: i8 = -5
+    let a5 = [s, if s < 0 { -(2 + 3) } else if s > 10 { { 7 } } else { match 1 { 1 => -1, _ => 2 * 3 } }]
+    let a6 = [{ { -(1 + 1) } }, s]
+    println("{a5[0]} {a5[1]} {a6[0]} {sfirst(a5)} {sfirst(a6)}")
+    let w: u16 = 60000
+    let a7 = [if w > 5 { 65535 } else { 0 }, w]
+    println("{a7[0]} {a7[1]}")
+}

@@ -1,0 +1,32 @@
+use std::option::{Option, Some, None}
+fn half(o: Option<u64>) -> u64 {
+    match o {
+        Option.Some(v) => v / 2,
+        Option.None => 0
+    }
+}
+fn main() {
+    let h = |o: Option<u64>| -> u64 { match o { Option.Some(v) => v / 2, Option.None => 0 } }
+    println("{h(Option.Some(100))}")
+    println("{h(Option.Some(18446744073709551615))}")
+    println("{h(Option.None)}")
+    let k = |o: Option<u64>| -> u64 { half(o) }
+    println("{k(Option.Some(18446744073709551615))}")
+    let hi = |o: Option<i64>| -> i64 { match o { Option.Some(v) => v / 2, Option.None => -1 } }
+    println("{hi(Option.Some(100))} {hi(Option.None)}")
+    let two = |a: Option<i64>, b: Option<i64>| -> i64 {
+        match a {
+            Option.Some(x) => match b {
+                Option.Some(y) => x + y
+                Option.None => x
+            }
+            Option.None => 0
+        }
+    }
+    println("{two(Option.Some(40), Option.Some(2))} {two(Option.Some(7), Option.None)} {two(Option.None, Option.Some(1))}")
+    let t = |p: (i64, i64)| -> i64 { p.0 + p.1 }
+    println("{t((3, 4))}")
+    let x: u64 = 18446744073709551615
+    let h3 = |o: Option<u64>| -> u64 { match o { Option.Some(v) => v % 10, Option.None => 0 } }
+    println("{h3(Option.Some(x))}")
+}

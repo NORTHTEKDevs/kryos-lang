@@ -1,0 +1,5 @@
+// expect-warn: always true.*3000000000
+fn main() {
+    let y: i32 = 5
+    println("{y != 3000000000}")
+}

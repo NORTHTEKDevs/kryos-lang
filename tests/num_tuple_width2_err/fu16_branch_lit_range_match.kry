@@ -1,0 +1,6 @@
+// Follow-up 16: a literal-only match element in front of the typed element must fit it too.
+fn main() {
+    let s: i8 = 2
+    let a = [match s { 1 => { -200 }, _ => 0 }, s]
+    println("{a[0]}")
+}

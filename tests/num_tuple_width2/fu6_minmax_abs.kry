@@ -1,0 +1,14 @@
+// abs / min / max over constants are exact (free and method forms); only a varying operand is a range.
+fn main() {
+    let a: u8 = abs(0 - 100)
+    let b: u8 = min(300, 200) + 5
+    let c: u8 = min(250, 100) + 100
+    let d: u8 = abs(-(300 - 200))
+    let e: u8 = min(200, 300)
+    let f: u8 = abs(-100)
+    let g: u8 = max(250, 100)
+    let h: u8 = max(1, 2) * 100
+    let i: u8 = (-100).abs()
+    let l: i8 = abs(-100 - 20) - 20
+    println("{a} {b} {c} {d} {e} {f} {g} {h} {i} {l}")
+}

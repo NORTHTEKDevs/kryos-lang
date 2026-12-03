@@ -1,0 +1,9 @@
+5..=4 0
+max..=max-1 0
+lit max..=max-1 0
+2^63..=2^63-1 0
+i64 max..=min 0
+7..=7 1 7
+max..=max 1 18446744073709551615
+lit max..=max 1
+i64max..=i64max 1

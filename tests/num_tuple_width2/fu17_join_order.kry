@@ -1,0 +1,30 @@
+// Follow-up 17: `if` / `match` joins are order-independent like array literals: literal-only
+// branches take the type of the typed branch, in any order and at any depth. So
+// `if c { 5 } else { b }` with `b: u8` is u8 like `if c { b } else { 5 }` (its arithmetic then follows
+// the deferred runtime-wrapping rule), and an annotation on the `let` still decides.
+fn takes(xs: [u8]) -> u8 { return xs[0] }
+fn id8(v: u8) -> u8 { return v }
+fn main() {
+    let b: u8 = 2
+    let x = if b > 1 { 5 } else { b }
+    let y = if b > 1 { b } else { 5 }
+    println("{x + 255} {y + 255} {id8(x)} {id8(y)}")
+    let m1 = match b { 1 => 7, 2 => b, _ => 9 }
+    let m2 = match b { 1 => b, 2 => 7, _ => 9 }
+    let m3 = match b { 1 => 7, 2 => 9, _ => b }
+    println("{m1 + 255} {m2 + 255} {m3 + 255}")
+    let n = if b > 5 { { match b { 0 => 1, _ => 2 } } } else if b > 1 { b } else { -(0) }
+    println("{n + 255}")
+    let s: i8 = -5
+    let t = if s < 0 { -100 } else { s }
+    let t2 = match s { 0 => s, _ => -100 }
+    println("{t - 100} {t2 - 100}")
+    let a = [b, if b > 1 { 5 } else { b }]
+    println("{a[0]} {a[1]} {takes([if b > 1 { 5 } else { b }])}")
+    let u: u64 = 18446744073709551615
+    let v = if b > 5 { 1 } else { u }
+    let v2 = match b { 0 => 1, _ => u }
+    println("{v / 2} {v2 / 2}")
+    let z: i64 = if b > 1 { 5 } else { b }
+    println("{z + 255}")
+}

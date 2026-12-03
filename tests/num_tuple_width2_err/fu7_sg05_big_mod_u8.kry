@@ -1,0 +1,6 @@
+// expect: E0111
+// a literal above i64::MAX in an i64 operation (a u8 slot computes in i64)
+fn main() {
+    let a: u8 = 9223372036854775808 % 10
+    println("{a}")
+}

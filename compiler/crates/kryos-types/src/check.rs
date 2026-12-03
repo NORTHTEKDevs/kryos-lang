@@ -4,7 +4,7 @@
 //! checks function bodies, binary ops, calls, field access, etc.
 //! Reports mismatches as `Diagnostic` errors.
 
-use kryos_ast::{BinOp, Block, Decl, Expr, Module, Pattern, Stmt, TypeExpr, UnOp};
+use kryos_ast::{BinOp, Block, Decl, Expr, JoinPart, Module, Pattern, Stmt, TypeExpr, UnOp};
 use kryos_errors::{Diagnostic, Span};
 
 use crate::builtin_methods::{
@@ -13,6 +13,7 @@ use crate::builtin_methods::{
 };
 use crate::env::{EnumDef, FunctionSig, StructDef, TypeEnv};
 use crate::infer::InferenceEngine;
+use crate::range::{self, Arith, Iv, RVal};
 use crate::ty::Type;
 
 /// Names of compiler-only pseudo-calls: MIR emits and the backends match them
@@ -166,9 +167,58 @@ pub struct TypeChecker {
     /// already knew and bound `Ok(p)` as an i64 (a `str` printed as a raw
     /// pointer).
     exported_expr_types: Vec<(Span, Type, bool)>,
+    /// The literal shape of every integer / tuple / array / map / struct literal and
+    /// `Some` / `Ok` / `Err` constructor the checker has typed, keyed by span (the
+    /// latest inference wins; a non-literal expression clears its span). The integer
+    /// width rule is applied at the one place a value meets its declared slot
+    /// (`flow_lit`, called from every store hook), which needs the literal VALUES
+    /// that the type alone (`i64`) has lost.
+    ranges: std::collections::HashMap<Span, RVal>,
+    /// The D1 type of an integer binary operation (`u8 + 1` is a `u8` here although the type
+    /// engine unifies the bare literal to `i64`): what the MIR types it as, so the range rule
+    /// sees the same operand width the runtime computes at.
+    d1_types: std::collections::HashMap<Span, Type>,
+    /// The `min..=max` of every integer-typed expression the checker typed (the type of the
+    /// "any value" part of a join with a literal arm).
+    int_tys: std::collections::HashMap<Span, (i128, i128)>,
+    /// Spans an out-of-range literal was already reported at.
+    lit_range_reported: std::collections::HashSet<Span>,
+    /// Constant operations (keyed by declaration and root span) whose value has not met a context
+    /// yet; what is left at the end of the check is an i64 operation (`resolve_konst`).
+    konst_pending: std::collections::HashMap<(usize, Span), range::Konst>,
+    /// The reading each constant operation took (true: u64), so a value seen twice (a tuple
+    /// projection, a generic passthrough) is judged one way.
+    konst_choice: std::collections::HashMap<(usize, Span), bool>,
+    /// Immutable top-level integer constants of a declared 64-bit type: name -> (value, is u64).
+    /// A use in arithmetic is a constant operand folded exactly in that type (`range::Iv::fix`).
+    global_konsts: std::collections::HashMap<String, (i128, bool)>,
+    /// Immutable top-level constants of a narrower integer type: name -> (value, type); only a
+    /// constant shift reads it (`narrow_const_op`).
+    global_narrow_konsts: std::collections::HashMap<String, (i128, Type)>,
+    /// The exact value of each narrow constant operation that held (`narrow_const_op`), by the
+    /// span of the operation: the operand of the next step of a chain.
+    narrow_konsts: std::collections::HashMap<Span, (i128, Type)>,
+    /// How many always-true / always-false comparison warnings were issued (capped).
+    cmp_never_warned: u32,
+    /// The slot each generic-call expression lands in, keyed by the call's span: a call with result
+    /// type `T` takes `T` from it. Filled ONLY by `seed_slot` (every position that expects a type:
+    /// let, assignment, return, tail, argument, field, element, operand) and read once, where the
+    /// call is inferred.
+    call_slots: std::collections::HashMap<Span, Type>,
+    /// The literal token an enclosing unary minus is about to negate: `-9223372036854775808` is
+    /// the i64 MIN, so this one literal is typed i64; every other literal above i64::MAX is a u64.
+    neg_literal: Option<Span>,
     /// Spans of expressions whose resolved type is exported to the MIR even when
     /// it holds no `Result` / `Option` (the `[str]` of an arg-bound `to_array(r)`).
     forced_export_spans: std::collections::HashSet<Span>,
+    /// Calls (outside generic bodies) the MIR may need typed u64 (`b.get() / 2` for a `get` that returns a generic `T` bound to u64).
+    u64_call_spans: Vec<(Span, Type)>,
+    /// Calls used as the receiver of another method call (`nb.get().get()`), outside generic bodies.
+    recv_call_spans: Vec<(Span, Type)>,
+    /// A `let` span recorded twice with a different type.
+    let_collisions: Vec<(Span, Type)>,
+    /// Same for `resolved_let_types` (empty-array / empty-map / block `let`s, `any` refinements).
+    let_type_collisions: Vec<(Span, Type)>,
     /// The latest inferred type of every field / index access, so an argument of
     /// that shape can be read back by span (see `bind_to_array_element`).
     access_types: std::collections::HashMap<Span, Type>,
@@ -233,6 +283,14 @@ pub struct TypeChecker {
     /// (e.g. a plain unknown-type-name annotation over a genuinely
     /// mismatched array literal must keep BOTH diagnostics).
     suppress_array_elem_unify: std::collections::HashSet<Span>,
+    /// Array literals, `if`s and `match`es whose integer type the context gives (an annotation,
+    /// a parameter): `typed_int_join` does not judge them.
+    typed_join_lits: std::collections::HashSet<Span>,
+    /// The `if`s (keyed by their then-block span) and `match`es (keyed by their first arm's span)
+    /// whose integer type the context gives: exported under `JOIN_CTX_FILE` so the MIR keeps the
+    /// context's typing for them instead of the order-independent join (the MIR lowers a match
+    /// from its arms, without the match's own span).
+    ctx_join_keys: std::collections::HashSet<Span>,
     /// `(function_name, param_index)` pairs whose DECLARED param type was
     /// rejected by `reject_dyn_in_container` (a `[dyn Trait]`/`(dyn Trait,
     /// ..)` container annotation, already reported as E0110 at the
@@ -263,8 +321,7 @@ pub struct TypeChecker {
     /// handler body's IMPLICIT value (the last statement of the body, recursing
     /// through a trailing if/elif/else or try/catch). The tail is never unified
     /// against the declared return type, so a `str` tail of a `-> any` fn needs
-    /// its own record. Addresses, not spans: every module is lexed with file id
-    /// 0, so two modules' statements can share a span.
+    /// its own record. Keyed by address.
     fn_tail_stmts: std::collections::HashSet<usize>,
     /// LEDGER item 6: every store into a slot that is, or contains, `any`.
     any_events: Vec<AnyEvent>,
@@ -981,7 +1038,23 @@ impl TypeChecker {
             resolved_lambda_params: std::collections::HashMap::new(),
             resolved_let_types: std::collections::HashMap::new(),
             exported_expr_types: Vec::new(),
+            ranges: std::collections::HashMap::new(),
+            d1_types: std::collections::HashMap::new(),
+            int_tys: std::collections::HashMap::new(),
+            lit_range_reported: std::collections::HashSet::new(),
+            konst_pending: std::collections::HashMap::new(),
+            global_konsts: std::collections::HashMap::new(),
+            global_narrow_konsts: std::collections::HashMap::new(),
+            narrow_konsts: std::collections::HashMap::new(),
+            cmp_never_warned: 0,
+            konst_choice: std::collections::HashMap::new(),
+            call_slots: std::collections::HashMap::new(),
+            neg_literal: None,
             forced_export_spans: std::collections::HashSet::new(),
+            u64_call_spans: Vec::new(),
+            recv_call_spans: Vec::new(),
+            let_collisions: Vec::new(),
+            let_type_collisions: Vec::new(),
             access_types: std::collections::HashMap::new(),
             call_types: std::collections::HashMap::new(),
             unbindable_calls: Vec::new(),
@@ -995,6 +1068,8 @@ impl TypeChecker {
             pending_self_recursive_name: None,
             pattern_dup_seen: None,
             suppress_array_elem_unify: std::collections::HashSet::new(),
+            typed_join_lits: std::collections::HashSet::new(),
+            ctx_join_keys: std::collections::HashSet::new(),
             dyn_container_reject_params: std::collections::HashSet::new(),
             any_str_safe_params: std::collections::HashSet::new(),
             fn_tail_stmts: std::collections::HashSet::new(),
@@ -1215,6 +1290,27 @@ impl TypeChecker {
             }
         }
         safe > 0 && safe == total
+    }
+
+    /// Follow-up 18: a body's implicit value is its return value, so it must have the declared
+    /// return type, exactly like `return v` (`fn f() -> f64 { 2 }` and `fn f() -> i64 { "s" }`
+    /// compiled and returned the raw bits). A void tail (a call, `panic`, a statement-like
+    /// expression) is not a value and is left to the missing-return checks.
+    fn check_implicit_return(&mut self, ret: &Type, ty: &Type, sp: Span) {
+        if matches!(self.engine.resolve(ret), Type::Void) || matches!(self.engine.resolve(ty), Type::Void) {
+            return;
+        }
+        if let Err(mut diag) = self.engine.unify(ret, ty, sp) {
+            if let Some(ref fn_name) = self.current_function_name {
+                let (e, f) = (self.engine.resolve(ret), self.engine.resolve(ty));
+                diag = Diagnostic::error(format!(
+                    "function `{fn_name}` declared to return `{e}`, but body evaluates to `{f}`"
+                ))
+                .with_code(kryos_errors::codes::E0100)
+                .with_label(sp, format!("expected `{e}`, found `{f}`"));
+            }
+            self.diagnostics.push(diag);
+        }
     }
 
     /// The statements that yield a body's implicit value (see `fn_tail_stmts`):
@@ -1456,6 +1552,9 @@ impl TypeChecker {
     /// (a no-op unless the slot is, or contains, `any`). Judged at the end of
     /// the check, when every type var has had its chance to bind.
     fn note_any_store(&mut self, slot: &Type, val: &Type, span: Span, kind: AnyStore) {
+        // The integer width rule: the value at `span` meets its declared slot here, as at
+        // every store (let, assignment, return, field, payload, argument).
+        self.flow_lit(slot, span);
         // The stdlib's own bodies are the trusted bridge: `Result`/`Option` carry
         // an `any` payload by design (typed through `stdlib_bridge_generics`).
         // Free functions only: the stdlib marks its functions by name, and a user
@@ -2973,6 +3072,9 @@ impl TypeChecker {
             }
         }
 
+        // A constant operation no typed context consumed is an i64 operation.
+        self.resolve_pending_konsts();
+
         // Every `deny!` block is judged on the row its body was charged, and the
         // row mentions vars that only a later declaration, a later store or a
         // reference binds. Now nothing can bind any more: take the verdict
@@ -3753,7 +3855,7 @@ impl TypeChecker {
                     // unify, preserving the previously-accepted pattern (the
                     // unannotated branch has the same limitation).
                     let diags_before = self.diagnostics.len();
-                    let inferred_ty = self.infer_expr(value);
+                    let inferred_ty = self.infer_expr_in(value, &decl_ty);
                     if matches!(self.engine.resolve(&inferred_ty), Type::Error) {
                         self.diagnostics.truncate(diags_before);
                     } else if let Err(diag) = self.engine.unify(&decl_ty, &inferred_ty, *span) {
@@ -3768,8 +3870,28 @@ impl TypeChecker {
                     self.check_int_literal_range(&decl_ty, value, *span);
                     decl_ty
                 } else {
-                    self.infer_expr(value)
+                    let t = self.infer_expr(value);
+                    // Follow-up 15: the MIR takes the checker's type for a module-level `let`, as for a local one.
+                    if let Some((prev, _)) = self.resolved_result_lets.insert(*span, (t.clone(), false)) {
+                        self.let_collisions.push((*span, prev));
+                    }
+                    t
                 };
+                self.global_konsts.remove(name);
+                self.global_narrow_konsts.remove(name);
+                if !*mutable {
+                    let nt = self.engine.resolve(&resolved_ty);
+                    if let (true, Some(RVal::Int(iv)), Some(tr)) =
+                        (range::is_narrow(&nt), self.ranges.get(&value.span()), range::int_range(&nt))
+                    {
+                        if let Some(v) = iv.konst().filter(|v| range::fits(tr, (*v, *v))) {
+                            self.global_narrow_konsts.insert(name.clone(), (v, nt));
+                        }
+                    }
+                    if let Some(kv) = self.global_konst_value(&resolved_ty, value.span()) {
+                        self.global_konsts.insert(name.clone(), kv);
+                    }
+                }
                 if *mutable {
                     self.env.define_var_mut(name.clone(), resolved_ty);
                 } else {
@@ -4898,66 +5020,12 @@ impl TypeChecker {
                 if let Stmt::Expr { expr, .. } = stmt {
                     return self.infer_expr(expr);
                 }
-                // An if-else as the last statement can produce a value just like
-                // an if expression.  We infer the branch types without emitting
-                // diagnostics for the stmt itself here (check_stmt does that).
-                if let Stmt::If {
-                    condition,
-                    then_block,
-                    elif_clauses,
-                    else_block: Some(else_blk),
-                    span,
-                } = stmt
-                {
-                    let cond_ty = self.infer_expr(condition);
-                    if let Err(diag) = self.engine.unify(&Type::Bool, &cond_ty, *span) {
-                        self.diagnostics.push(diag);
-                    }
-                    self.env.push_scope();
-                    let mut branch_ty = self.infer_block_as_expr(then_block);
-                    self.env.pop_scope();
-                    // A branch whose control flow always diverges
-                    // (throw/return) never yields a value -- it must not be
-                    // unified against, or override, a real branch type (see
-                    // the matching fix in `Expr::IfExpr`).
-                    let mut branch_diverges = block_diverges(then_block);
-                    // Walk elif clauses; their branch type must match unless
-                    // one side is divergent.
-                    for (elif_cond, elif_block) in elif_clauses {
-                        let ec_ty = self.infer_expr(elif_cond);
-                        if let Err(diag) = self.engine.unify(&Type::Bool, &ec_ty, *span) {
-                            self.diagnostics.push(diag);
-                        }
-                        self.env.push_scope();
-                        let elif_ty = self.infer_block_as_expr(elif_block);
-                        self.env.pop_scope();
-                        let elif_diverges = block_diverges(elif_block);
-                        if elif_diverges {
-                            // Diverging elif contributes nothing; keep the
-                            // accumulated branch type/divergence as-is.
-                        } else if branch_diverges {
-                            branch_ty = elif_ty;
-                            branch_diverges = false;
-                        } else if let Err(diag) = self.engine.unify(&branch_ty, &elif_ty, *span) {
-                            self.diagnostics.push(diag);
-                        }
-                    }
-                    self.env.push_scope();
-                    let else_ty = self.infer_block_as_expr(else_blk);
-                    self.env.pop_scope();
-                    let else_diverges = block_diverges(else_blk);
-                    if else_diverges {
-                        // Diverging else contributes nothing; branch_ty (or
-                        // Void if every branch diverged) stands as-is.
-                    } else if branch_diverges {
-                        branch_ty = else_ty;
-                    } else if let Err(diag) = self.engine.unify(&branch_ty, &else_ty, *span) {
-                        self.diagnostics.push(diag);
-                        // If unification fails return the else type so the outer
-                        // expression still gets a concrete (non-void) type.
-                        branch_ty = else_ty;
-                    }
-                    return branch_ty;
+                // Follow-up 18: an if-else as the last statement is the block's value
+                // expression. It is typed as that `if` expression (`as_value_if_expr`, elifs
+                // folded into nested `if`s), so its branches go through the same
+                // order-independent integer join as any other `if`, at any depth.
+                if let Some(if_expr) = stmt.as_value_if_expr() {
+                    return self.infer_expr(&if_expr);
                 }
                 // A trailing `try { .. } catch e { .. }` is the block's tail
                 // VALUE too, same as the if-else case just above. Without
@@ -5032,7 +5100,11 @@ impl TypeChecker {
                         self.suppress_array_elem_unify.insert(*arr_span);
                     }
                 }
-                let inferred_ty = value.as_ref().map(|v| self.infer_expr(v));
+                // The annotation is the slot a generic call's result lands in (`id(..)` below).
+                let inferred_ty = match (declared_ty.as_ref(), value.as_ref()) {
+                    (Some(d), Some(v)) => Some(self.infer_expr_in(v, d)),
+                    (_, v) => v.map(|v| self.infer_expr(v)),
+                };
 
                 // LEDGER item 24: `any` erases to a bare i64 at codegen with
                 // NO runtime type tag (item 6, ABI-blocked design note --
@@ -5136,7 +5208,7 @@ impl TypeChecker {
                             self.note_any_store(&decl, &inferred, *span, AnyStore::LetAnn);
                         }
                         if refined {
-                            self.resolved_let_types.insert(*span, Type::Str);
+                            self.record_let_type(*span, Type::Str);
                             Type::Str
                         } else {
                             decl
@@ -5175,10 +5247,14 @@ impl TypeChecker {
                         _ => false,
                     };
                     if record {
-                        self.resolved_let_types.insert(*span, final_ty.clone());
+                        self.record_let_type(*span, final_ty.clone());
                     } else if pattern.is_none() && value.is_some() {
-                        self.resolved_result_lets
-                            .insert(*span, (final_ty.clone(), self.generic_scope_depth > 0));
+                        if let Some((prev, _)) = self
+                            .resolved_result_lets
+                            .insert(*span, (final_ty.clone(), self.generic_scope_depth > 0))
+                        {
+                            self.let_collisions.push((*span, prev));
+                        }
                     }
 
                     // LEDGER item 40c: a call to a GENERIC free function
@@ -5262,7 +5338,7 @@ impl TypeChecker {
                 op,
             } => {
                 let target_ty = self.infer_expr(target);
-                let mut value_ty = self.infer_expr(value);
+                let mut value_ty = self.infer_expr_in(value, &target_ty);
                 self.check_int_literal_range(&target_ty, value, *span);
                 // Float-literal adaptation to an f32 target, mirroring the
                 // `let` path: `m = 2.5` on an f32 var types the literal f32.
@@ -5340,11 +5416,16 @@ impl TypeChecker {
                         }
                     }
                 }
-                let ret_ty = value
-                    .as_ref()
-                    .map(|v| self.infer_expr(v))
-                    .unwrap_or(Type::Void);
+                let ret_slot = self.current_return_type.clone();
+                let ret_ty = match (value.as_ref(), ret_slot.as_ref()) {
+                    (Some(v), Some(slot)) => self.infer_expr_in(v, slot),
+                    (Some(v), None) => self.infer_expr(v),
+                    _ => Type::Void,
+                };
 
+                if let (Some(expected), Some(v)) = (self.current_return_type.clone(), value.as_ref()) {
+                    self.flow_lit(&expected, v.span());
+                }
                 // LEDGER item 6: the store into the declared return slot.
                 if let (Some(expected), false) = (self.current_return_type.clone(), self.any_ret_exempt) {
                     self.note_any_store(&expected, &ret_ty, *span, AnyStore::Ret);
@@ -5430,7 +5511,13 @@ impl TypeChecker {
                     // `range(a,b)` returns `[i64]`; a bare `a..b` infers to the
                     // `Range` struct. Both are special-cased in MIR lowering to a
                     // counter loop with an i64 element.
-                    Type::Struct { name, .. } if name == "Range" => Type::I64,
+                    // A u64 range (`s..e` with a u64 bound) iterates u64 values, unsigned.
+                    Type::Struct { name, generics } if name == "Range" => {
+                        match generics.first().map(|g| self.engine.resolve(g)) {
+                            Some(Type::U64) => Type::U64,
+                            _ => Type::I64,
+                        }
+                    }
                     // Unresolved (still-generic) iterables are left permissive so
                     // we never reject legitimately-inferred code -- default the
                     // element to i64 so ordinary uses in the body still check.
@@ -5496,10 +5583,20 @@ impl TypeChecker {
                         kryos_errors::codes::E0110,
                     );
                 }
-                let ty = self.infer_expr(expr);
+                let is_tail = self.fn_tail_stmts.contains(&(stmt as *const Stmt as usize));
+                let ty = match (is_tail, self.current_return_type.clone()) {
+                    (true, Some(slot)) => self.infer_expr_in(expr, &slot),
+                    _ => self.infer_expr(expr),
+                };
                 // LEDGER item 6: the tail statement of a fn / method / handler
                 // body is its implicit return value, which nothing unifies with
                 // the declared return type.
+                if self.fn_tail_stmts.contains(&(stmt as *const Stmt as usize)) {
+                    if let Some(ret) = self.current_return_type.clone() {
+                        self.flow_lit(&ret, expr.span());
+                        self.check_implicit_return(&ret, &ty, expr.span());
+                    }
+                }
                 if self.fn_tail_stmts.contains(&(stmt as *const Stmt as usize)) && !self.any_ret_exempt {
                     if let Some(ret) = self.current_return_type.clone() {
                         self.note_any_store(&ret, &ty, expr.span(), AnyStore::Ret);
@@ -6449,55 +6546,678 @@ impl TypeChecker {
     /// silent data corruption at the source level. Explicit casts
     /// (`999 as u8`) keep their documented truncation semantics.
     fn check_int_literal_range(&mut self, declared: &Type, expr: &Expr, span: Span) {
-        let (min, max): (i128, i128) = match self.engine.resolve(declared) {
-            Type::I8 => (i8::MIN as i128, i8::MAX as i128),
-            Type::I16 => (i16::MIN as i128, i16::MAX as i128),
-            Type::I32 => (i32::MIN as i128, i32::MAX as i128),
-            Type::U8 => (0, u8::MAX as i128),
-            Type::U16 => (0, u16::MAX as i128),
-            Type::U32 => (0, u32::MAX as i128),
-            Type::U64 => (0, u64::MAX as i128),
-            _ => return,
-        };
-        // Unsigned targets have min == 0; only they may hold values above
-        // i64::MAX. A bare integer literal is stored as an i64 bit-pattern
-        // (the parser bit-casts u64 values above i64::MAX to a negative i64),
-        // so for an unsigned target reinterpret those bits as unsigned - 
-        // otherwise u64::MAX reads back as -1 and is wrongly rejected. A
-        // NEGATED literal (`-5`) stays negative and is still rejected for
-        // unsigned types, as intended.
-        let unsigned_target = min == 0;
-        let value: Option<i128> = match expr {
+        // The ranges `infer_expr` recorded cover every expression that was typed (tuples,
+        // arrays, maps, payloads, `if` / `match` / block / arithmetic results included). A
+        // pattern literal is never typed as an expression, so it is read directly.
+        if self.ranges.contains_key(&expr.span()) {
+            self.flow_lit(declared, expr.span());
+            return;
+        }
+        let slot = self.engine.resolve(declared);
+        match expr {
             Expr::IntLiteral { value, .. } => {
-                if unsigned_target && *value < 0 {
-                    Some(*value as u64 as i128)
-                } else {
-                    Some(*value as i128)
+                self.range_check_value_ex(&slot, *value as i128, Some(*value), span, false)
+            }
+            Expr::UnaryOp { op: UnOp::Neg, operand, .. } => {
+                if let Expr::IntLiteral { value, .. } = operand.as_ref() {
+                    self.range_check_value_ex(&slot, -((*value as u64) as i128), None, span, false)
                 }
             }
-            Expr::UnaryOp {
-                op: UnOp::Neg,
-                operand,
-                ..
-            } => match operand.as_ref() {
-                Expr::IntLiteral { value, .. } => Some(-(*value as i128)),
-                _ => None,
-            },
-            _ => None,
+            _ => {}
+        }
+    }
+
+    /// E0111 when the pattern literal value `v` does not fit the narrow integer type `slot`.
+    /// `raw` is the parsed `i64` of a non-negated literal: the parser bit-casts a `u64` above
+    /// `i64::MAX` to a negative `i64`, which an unsigned slot reads back as unsigned. A NEGATED
+    /// literal stays negative and is rejected for an unsigned slot. Reported once per span.
+    /// (Source expressions go through `flow_lit` / `check_iv`, which also judge an `i64` slot.)
+    fn range_check_value_ex(&mut self, slot: &Type, v: i128, raw: Option<i64>, span: Span, strict_i64: bool) {
+        let Some((min, max)) = range::int_range(slot) else { return };
+        if matches!(slot, Type::I64) && !strict_i64 {
+            return;
+        }
+        let v = match raw {
+            Some(r) if r < 0 && (min == 0 || strict_i64) => r as u64 as i128,
+            _ => v,
         };
-        if let Some(v) = value {
-            if v < min || v > max {
-                let ty_name = format!("{:?}", self.engine.resolve(declared)).to_lowercase();
+        if v < min || v > max {
+            self.report_range(slot, v, span, true);
+        }
+    }
+
+    /// The one E0111 report of the range rule. `direct`: the value is a literal token.
+    fn report_range(&mut self, slot: &Type, v: i128, span: Span, direct: bool) {
+        let Some((min, max)) = range::int_range(slot) else { return };
+        if !self.lit_range_reported.insert(span) {
+            return;
+        }
+        let ty_name = format!("{slot:?}").to_lowercase();
+        // A literal token above i64::MAX is a u64 by its own value: in any other slot it is a type mismatch.
+        if direct && v > i64::MAX as i128 && v <= u64::MAX as i128 {
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "type mismatch: integer literal `{v}` is above i64::MAX, so it is a u64, but `{ty_name}` is expected (out of range for `{ty_name}`, valid range: {min}..={max})"
+                ))
+                .with_label(span, "u64 literal where a narrower type is expected")
+                .with_note("a literal above i64::MAX is typed u64: put it in a `u64` slot (`let x: u64 = ...`), or use a smaller value".to_string())
+                .with_code(kryos_errors::codes::E0111),
+            );
+            return;
+        }
+        let what = if direct {
+            format!("integer literal `{v}`")
+        } else {
+            format!("integer value `{v}` (computed from integer literals)")
+        };
+        self.diagnostics.push(
+            Diagnostic::error(format!("{what} is out of range for `{ty_name}` (valid range: {min}..={max})"))
+                .with_label(span, "out-of-range literal")
+                .with_note(format!("use a wider type, or `as {ty_name}` if truncation is intended"))
+                .with_code(kryos_errors::codes::E0111),
+        );
+    }
+
+    /// An integer value range flowing into the slot type `slot`: E0111 when an extreme does not fit.
+    fn check_iv(&mut self, slot: &Type, iv: &Iv) {
+        let Some((min, max)) = range::int_range(slot) else { return };
+        // An expression with a literal above i64::MAX in it is a u64: in any other slot it is a type mismatch.
+        if iv.big && !matches!(slot, Type::U64 | Type::U128 | Type::I128) && iv.k.is_some() {
+            let root = iv.k.map_or(iv.lo_sp, |k| k.root);
+            if self.lit_range_reported.insert(root) {
+                let ty_name = format!("{slot:?}").to_lowercase();
                 self.diagnostics.push(
                     Diagnostic::error(format!(
-                        "integer literal `{v}` is out of range for `{ty_name}` (valid range: {min}..={max})"
+                        "type mismatch: this integer expression is a u64 (it contains a literal above i64::MAX) but `{ty_name}` is expected (out of range for `{ty_name}`, valid range: {min}..={max})"
                     ))
-                    .with_label(span, "out-of-range literal")
-                    .with_note(format!(
-                        "use a wider type, or `as {ty_name}` if truncation is intended"
-                    ))
+                    .with_label(root, "u64 expression where a narrower type is expected")
+                    .with_note("a literal above i64::MAX is typed u64, so an operation on it is a u64 operation: put it in a `u64` slot, or use smaller values".to_string())
                     .with_code(kryos_errors::codes::E0111),
                 );
+            }
+            return;
+        }
+        // A constant operation lands here: the slot picks the type it is computed in.
+        if let Some(k) = iv.k {
+            let key = (self.cur_decl_addr, k.root);
+            if let Some(v) = self.resolve_konst(key, &k, matches!(slot, Type::U64)) {
+                if v < min || v > max {
+                    self.report_range(slot, v, k.root, false);
+                }
+            }
+            return;
+        }
+        for (v, sp) in [(iv.lo, iv.lo_sp), (iv.hi, iv.hi_sp)] {
+            if v < min || v > max {
+                self.report_range(slot, v, sp, iv.direct);
+                return;
+            }
+        }
+    }
+
+    /// The value of a constant operation in the context that consumes it: computed as u64 when
+    /// `unsigned` (a u64 slot, operand or comparison) and no constant in it is negated, as i64
+    /// otherwise; the first context decides for good. The u64 value replaces the operation in the
+    /// program (`BuiltinMethodSugar::consts`), so every backend computes exactly the folded value
+    /// (the generated code would otherwise compute a literal-only `/ % >>` signed). No value in
+    /// the chosen type is E0111 (an operand that is not a value of it) or E0115 (the operation).
+    fn resolve_konst(&mut self, key: (usize, Span), k: &range::Konst, unsigned: bool) -> Option<i128> {
+        let use_u = *self.konst_choice.entry(key).or_insert(k.fix.unwrap_or(unsigned && !k.neg));
+        self.konst_pending.remove(&key);
+        match if use_u { k.u } else { k.i } {
+            Ok(v) => {
+                if use_u {
+                    self.builtin_sugar.insert_const(key, v as u64 as i64);
+                    if k.fix == Some(true) {
+                        self.builtin_sugar.mark_const_u64(key);
+                    }
+                }
+                Some(v)
+            }
+            Err(e) => {
+                self.report_konst_err(e, use_u);
+                None
+            }
+        }
+    }
+
+    /// Is `arg` a constant (a literal or a constant operation) passed for a bare generic parameter
+    /// `T` (or an array literal of constants passed for `[T]`) of a user generic function, with
+    /// `T` not decided yet? Its literal type (`i64`) would decide `T` on the spot, before another
+    /// argument or the call's slot can say `u64`. Some((`T`, the constants' spans)).
+    fn undecided_generic_konst(&self, callee: Option<&str>, param_ty: &Type, arg: &Expr, arg_ty: &Type) -> Option<(Type, Vec<Span>)> {
+        let name = callee?;
+        if self.env.lookup_var(name).is_some() {
+            return None;
+        }
+        let generic_user_fn = self
+            .env
+            .lookup_function(name)
+            .is_some_and(|s| !s.generic_var_ids.is_empty() && s.own_cap_var != self.builtin_cap_var);
+        if !generic_user_fn {
+            return None;
+        }
+        let is_konst = |sp: Span| matches!(self.ranges.get(&sp), Some(RVal::Int(iv)) if iv.k.is_some() || iv.konst().is_some());
+        let unbound = |t: &Type| matches!(t, Type::Var(_)) && matches!(self.engine.resolve(t), Type::Var(_));
+        match (param_ty, arg) {
+            (Type::Var(_), _) if unbound(param_ty) && matches!(self.engine.resolve(arg_ty), Type::I64) && is_konst(arg.span()) => {
+                Some((param_ty.clone(), vec![arg.span()]))
+            }
+            (Type::Array { element, .. }, Expr::ArrayLiteral { elements, .. })
+                if unbound(element)
+                    && !elements.is_empty()
+                    && matches!(self.engine.resolve(arg_ty), Type::Array { element: e, .. } if matches!(*e, Type::I64))
+                    && elements.iter().all(|e| is_konst(e.span())) =>
+            {
+                Some(((**element).clone(), elements.iter().map(|e| e.span()).collect()))
+            }
+            _ => None,
+        }
+    }
+
+    /// The type `var` takes when the type `ret` (which mentions it) is the type `slot`.
+    fn bind_from(ret: &Type, slot: &Type, var: &Type) -> Option<Type> {
+        if ret == var {
+            return Some(slot.clone());
+        }
+        match (ret, slot) {
+            (Type::Array { element: a, .. }, Type::Array { element: b, .. })
+            | (Type::Option { inner: a }, Type::Option { inner: b }) => Self::bind_from(a, b, var),
+            (Type::Tuple { elements: a }, Type::Tuple { elements: b }) if a.len() == b.len() => {
+                a.iter().zip(b.iter()).find_map(|(x, y)| Self::bind_from(x, y, var))
+            }
+            (Type::Struct { name: n1, generics: a }, Type::Struct { name: n2, generics: b })
+            | (Type::Enum { name: n1, generics: a }, Type::Enum { name: n2, generics: b })
+                if n1 == n2 && a.len() == b.len() =>
+            {
+                a.iter().zip(b.iter()).find_map(|(x, y)| Self::bind_from(x, y, var))
+            }
+            _ => None,
+        }
+    }
+
+    /// The constant arguments `undecided_generic_konst` held back, once every other argument
+    /// is typed. `T` is u64 when another argument made it u64, or when the call's result lands in
+    /// a slot that makes it u64 (`let a: u64 = id(1 << 63)`): the constant is then a u64 value
+    /// (folded as u64) and the argument is converted `as u64`, so the call is instantiated at u64
+    /// and its body computes in u64. Otherwise the argument decides `T` as before (an i64, judged
+    /// as one: a value with no i64 reading is rejected, never wrapped).
+    fn settle_generic_konsts(
+        &mut self,
+        deferred: &[(usize, Type, Type, Type, Vec<Span>)],
+        args: &[Expr],
+        ret: &Type,
+        expected: Option<&Type>,
+        callee: Option<&str>,
+    ) {
+        for (i, param_ty, arg_ty, var, konsts) in deferred {
+            let arg = &args[*i];
+            let decided = self.engine.resolve(var);
+            let unsigned = match decided {
+                Type::Var(_) => expected
+                    .map(|e| self.engine.resolve(e))
+                    .and_then(|e| Self::bind_from(ret, &e, var))
+                    .is_some_and(|t| matches!(self.engine.resolve(&t), Type::U64)),
+                t => matches!(t, Type::U64),
+            };
+            let val_ty = if unsigned {
+                if let Err(diag) = self.engine.unify(var, &Type::U64, arg.span()) {
+                    self.diagnostics.push(diag);
+                }
+                for sp in konsts {
+                    self.builtin_sugar.insert_u64_cast((self.cur_decl_addr, *sp));
+                }
+                self.engine.resolve(param_ty)
+            } else {
+                arg_ty.clone()
+            };
+            self.note_arg_store(param_ty, &val_ty, arg.span(), callee.map(|n| (n, *i)));
+            if let Err(diag) = self.engine.unify(param_ty, &val_ty, arg.span()) {
+                self.diagnostics.push(diag);
+            }
+            self.check_int_literal_range(param_ty, arg, arg.span());
+        }
+    }
+
+    /// Every constant operation that never met a typed context (a `println` argument, an
+    /// unannotated binding's initializer that was not judged) is an i64 operation.
+    fn resolve_pending_konsts(&mut self) {
+        let mut left: Vec<((usize, Span), range::Konst)> = self.konst_pending.drain().collect();
+        left.sort_by_key(|((d, sp), _)| (*d, sp.file_id, sp.start, sp.end));
+        for (key, k) in left {
+            self.resolve_konst(key, &k, false);
+        }
+    }
+
+    fn report_konst_err(&mut self, e: range::KErr, unsigned: bool) {
+        let ty = if unsigned { Type::U64 } else { Type::I64 };
+        let (op, a, b, why, span) = match e {
+            range::KErr::Lit { v, span, direct } => {
+                self.report_range(&ty, v, span, direct);
+                return;
+            }
+            range::KErr::Op { op, a, b, why, span } => (op, a, b, why, span),
+        };
+        if !self.lit_range_reported.insert(span) {
+            return;
+        }
+        let ty_name = if unsigned { "u64" } else { "i64" };
+        let (min, max) = range::int_range(&ty).unwrap_or((0, 0));
+        let expr = match op {
+            range::KOp::Neg => format!("-({a})"),
+            range::KOp::Abs => format!("abs({a})"),
+            range::KOp::Bin(o) => {
+                let sym = match o {
+                    Arith::Add => "+",
+                    Arith::Sub => "-",
+                    Arith::Mul => "*",
+                    Arith::Div => "/",
+                    Arith::Mod => "%",
+                    Arith::And => "&",
+                    Arith::Or => "|",
+                    Arith::Xor => "^",
+                    Arith::Shl => "<<",
+                    Arith::Shr => ">>",
+                };
+                format!("{a} {sym} {b}")
+            }
+        };
+        let (msg, label, note) = match why {
+            range::FoldErr::DivZero => (
+                format!("this operation will panic: `{expr}` divides by zero in a constant expression"),
+                "division by zero",
+                "a divisor that is the constant zero is never valid; use a variable if a runtime check is intended".to_string(),
+            ),
+            range::FoldErr::BadShift => (
+                format!("shift amount `{b}` is out of range for a 64-bit shift in `{expr}` (valid range: 0..=63)"),
+                "shift amount outside 0..=63",
+                "shift by an amount below the bit width".to_string(),
+            ),
+            range::FoldErr::Overflow => (
+                format!(
+                    "this arithmetic operation will overflow: `{expr}` overflows `{ty_name}` (valid range: {min}..={max})"
+                ),
+                "this step overflows",
+                format!(
+                    "constants are folded exactly, step by step, in the type the operation computes in (`{ty_name}` here) and are never silently wrapped"
+                ),
+            ),
+        };
+        let mut d = Diagnostic::error(msg).with_label(span, label).with_note(note);
+        if matches!(why, range::FoldErr::Overflow) {
+            // The ways out that exist: reorder, compute in u64, or wrap on purpose. The wrapping
+            // builtins are i64 functions (`wrapping_add` / `wrapping_sub` / `wrapping_mul`).
+            let wrap = match op {
+                range::KOp::Bin(Arith::Add) => Some(format!("wrapping_add({a}, {b})")),
+                range::KOp::Bin(Arith::Sub) => Some(format!("wrapping_sub({a}, {b})")),
+                range::KOp::Bin(Arith::Mul) => Some(format!("wrapping_mul({a}, {b})")),
+                _ => None,
+            };
+            let mut fix = String::from("to fix it: reorder the operations so that no intermediate step leaves ");
+            fix.push_str(&format!("`{ty_name}`"));
+            if unsigned {
+                if matches!(op, range::KOp::Bin(Arith::Sub)) {
+                    fix.push_str(" (add before you subtract)");
+                }
+                fix.push_str("; `u64` is the widest integer type, so there is no wider type to compute it in");
+            } else {
+                fix.push_str(
+                    "; or compute it as `u64` when no step is negative (land it in a `u64` slot such as `let x: u64 = ..`, or beside a `u64` value)",
+                );
+            }
+            match (&wrap, unsigned) {
+                (Some(w), false) => fix.push_str(&format!("; or wrap on purpose with `{w}`")),
+                _ => fix.push_str(
+                    "; or, if wrap-around is intended, compute it on a non-constant value with an `as` cast or `wrapping_add` / `wrapping_sub` / `wrapping_mul` (i64)",
+                ),
+            }
+            d = d.with_note(fix);
+        }
+        self.diagnostics.push(d.with_code(kryos_errors::codes::E0115));
+    }
+
+    /// The value of the initializer at `span` of an immutable top-level constant of type `ty`,
+    /// when `ty` is i64 or u64 and the initializer is one constant that fits it (anything else
+    /// was reported where the initializer met its slot).
+    fn global_konst_value(&mut self, ty: &Type, span: Span) -> Option<(i128, bool)> {
+        let unsigned = match self.engine.resolve(ty) {
+            Type::U64 => true,
+            Type::I64 => false,
+            _ => return None,
+        };
+        let Some(RVal::Int(iv)) = self.ranges.get(&span) else { return None };
+        let v = match iv.k {
+            Some(k) => if unsigned { k.u } else { k.i }.ok()?,
+            None => iv.konst()?,
+        };
+        let dom = if unsigned { range::U64_RANGE } else { range::I64_RANGE };
+        range::fits(dom, (v, v)).then_some((v, unsigned))
+    }
+
+    /// The value of a new constant operation `k`, whose operands `parts` are consumed by it (an
+    /// operand that was itself an operation is now judged only as part of this one).
+    fn konst_rv(&mut self, k: range::Konst, parts: &[&Iv]) -> RVal {
+        for p in parts {
+            if let Some(pk) = p.k {
+                self.konst_pending.remove(&(self.cur_decl_addr, pk.root));
+            }
+        }
+        self.konst_pending.insert((self.cur_decl_addr, k.root), k);
+        RVal::Int(Iv::of_konst(k))
+    }
+
+    /// The builtin `abs` / `min` / `max` over literal-derived ranges (exact for constants), free
+    /// form. None when it is not one of them or an operand has no literal-derived range.
+    fn fold_builtin(&mut self, name: &str, argv: &[RVal], span: Span) -> Option<RVal> {
+        let builtin = self.env.lookup_function(name).is_some_and(|s| s.own_cap_var == self.builtin_cap_var);
+        if !builtin {
+            return None;
+        }
+        if let Some(rv) = self.fold_builtin_konst(name, argv, span) {
+            return Some(rv);
+        }
+        match (name, argv) {
+            ("abs", [RVal::Int(a)]) => Some(RVal::Int(range::abs_iv(a))),
+            ("min" | "max", [RVal::Int(a), RVal::Int(b)]) => {
+                range::minmax_iv(name == "min", a, b).map(RVal::Int)
+            }
+            _ => None,
+        }
+    }
+
+    /// `abs` / `min` / `max` of constant operands: a constant operation (exact in each reading).
+    fn fold_builtin_konst(&mut self, name: &str, argv: &[RVal], span: Span) -> Option<RVal> {
+        match (name, argv) {
+            ("abs", [RVal::Int(a)]) => {
+                let k = range::fold_unary(range::KOp::Abs, a, span)?;
+                Some(self.konst_rv(k, &[a]))
+            }
+            ("min" | "max", [RVal::Int(a), RVal::Int(b)]) => {
+                let k = range::fold_minmax(name == "min", a, b, span)?;
+                Some(self.konst_rv(k, &[a, b]))
+            }
+            _ => None,
+        }
+    }
+
+    /// `-(5 as u64)`: negating a constant u64 has no value (E0115, never a silent wrap).
+    fn neg_u64_cast(&mut self, operand: &Expr, span: Span) {
+        let Expr::Cast { expr: inner, ty: TypeExpr::Simple { name, .. }, .. } = operand else { return };
+        let Some(v) = self.int_val(inner.span()).and_then(|iv| iv.konst()).filter(|v| *v != 0 && name == "u64") else { return };
+        if !self.lit_range_reported.insert(span) {
+            return;
+        }
+        self.diagnostics.push(
+            Diagnostic::error(format!(
+                "this arithmetic operation will overflow: `-({v})` overflows `u64` (valid range: 0..=18446744073709551615)"
+            ))
+            .with_label(span, "negation of a constant u64")
+            .with_note("a u64 has no negative values; use an i64 value if a signed result is meant".to_string())
+            .with_code(kryos_errors::codes::E0115),
+        );
+    }
+
+    /// A constant of a narrow integer type, bottom-up: `x as u8` of a constant `x` (the cast
+    /// truncates first: that is the explicit route), a top-level `let U: u8 = ..`, or the result of
+    /// an earlier narrow constant operation (`narrow_konsts`, so a chain folds step by step).
+    fn narrow_operand(&self, e: &Expr) -> Option<(i128, Type)> {
+        match e {
+            Expr::Cast { expr, ty: TypeExpr::Simple { name, .. }, .. } => {
+                let t = match name.as_str() {
+                    "i8" => Type::I8,
+                    "i16" => Type::I16,
+                    "i32" => Type::I32,
+                    "u8" => Type::U8,
+                    "u16" => Type::U16,
+                    "u32" => Type::U32,
+                    _ => return None,
+                };
+                let tr = range::int_range(&t).filter(|_| range::is_narrow(&t))?;
+                let x = self.int_val(expr.span()).and_then(|iv| iv.konst())?;
+                let w = (tr.1 - tr.0) + 1;
+                Some((if x >= tr.0 && x <= tr.1 { x } else { (x - tr.0).rem_euclid(w) + tr.0 }, t))
+            }
+            Expr::Identifier { name, .. } if self.env.is_global_var(name) => self.global_narrow_konsts.get(name).cloned(),
+            Expr::BinaryOp { span, .. } | Expr::UnaryOp { span, .. } => self.narrow_konsts.get(span).cloned(),
+            _ => None,
+        }
+    }
+
+    /// `-x` of a narrow constant. `-127 as i8` parses as `-(127 as i8)` (a prefix minus binds
+    /// like `as`, left to right): when the cast operand is a literal this is the NEGATIVE
+    /// LITERAL CAST, the explicit-truncation route, whose value is `(-127) as i8` (negation
+    /// commutes with truncation, so `-129 as i8` is 127, `-1 as u8` is 255, the same value the
+    /// program computes) and which then is a narrow constant like `let N: i8 = -127`. Any other
+    /// narrow constant (`-N`, `-(-128 as i8)`) is negated exactly: a result outside the type
+    /// (the negation of its MIN) is E0115, never a silent wrap. The value is recorded for the
+    /// next step (`narrow_konsts`, keyed by the span of the negation).
+    fn narrow_neg(&mut self, operand: &Expr, span: Span) {
+        self.narrow_konsts.remove(&span);
+        let Some((v, ty)) = self.narrow_operand(operand) else { return };
+        let Some((min, max)) = range::int_range(&ty) else { return };
+        let n = -v;
+        if matches!(operand, Expr::Cast { expr, .. } if matches!(expr.as_ref(), Expr::IntLiteral { .. })) {
+            let w = max - min + 1;
+            self.narrow_konsts.insert(span, ((n - min).rem_euclid(w) + min, ty));
+            return;
+        }
+        if n >= min && n <= max {
+            self.narrow_konsts.insert(span, (n, ty));
+            return;
+        }
+        if !self.lit_range_reported.insert(span) {
+            return;
+        }
+        let ty_name = format!("{ty:?}").to_lowercase();
+        self.diagnostics.push(
+            Diagnostic::error(format!(
+                "this arithmetic operation will overflow: `-({v})` overflows `{ty_name}` (valid range: {min}..={max})"
+            ))
+            .with_label(span, "negation of the minimum value")
+            .with_note(format!(
+                "constants are folded exactly in the type the operation computes in (`{ty_name}` here) and are never silently wrapped"
+            ))
+            .with_note(format!(
+                "to fix it: compute it in a wider type (`{v} as i64`); or, if wrap-around is intended, do it on a non-constant value and an `as {ty_name}` cast"
+            ))
+            .with_code(kryos_errors::codes::E0115),
+        );
+    }
+
+    /// A constant operation in a narrow type (`(1 as u8) << 8`, `(255 as u8) + 1`, a top-level
+    /// `let B: u8 = 200` then `B + 100`, a chain `(1 as u8) << 4 << 4`): folded exactly in the type
+    /// it computes in, and any step that does not fit is E0115, never a silent wrap. One rule for
+    /// every width, the same as i64: a left shift fails only when it drops a set bit (the shifted
+    /// value must fit the type's two's-complement word, then it is read in the type: `1 << 7` is
+    /// -128 in i8, `(-1) << 7` too, `(3 as i8) << 7` drops a bit); `+ - *` fail when the exact
+    /// result is outside the type. The other operand of `+ - *` is a literal-derived constant that
+    /// fits the type (one that does not widens the operation, D1, and is not judged here). The
+    /// result of a step that holds is recorded for the next one.
+    fn narrow_const_op(&mut self, op: BinOp, left: &Expr, right: &Expr, span: Span) {
+        let shift = matches!(op, BinOp::Shl | BinOp::Shr);
+        if !matches!(
+            op,
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr
+        ) {
+            return;
+        }
+        self.narrow_konsts.remove(&span);
+        // (a top-level i64 / u64 constant is a 64-bit operand: the operation widens, it is not narrow)
+        let lit = |this: &Self, e: &Expr| this.int_val(e.span()).filter(|iv| iv.fix.is_none()).and_then(|iv| iv.konst());
+        let (a, b, ty) = match (self.narrow_operand(left), self.narrow_operand(right)) {
+            (Some((a, ta)), Some((b, tb))) => {
+                if !shift && ta != tb {
+                    return;
+                }
+                (a, b, ta)
+            }
+            (Some((a, ta)), None) => {
+                let Some(b) = lit(self, right) else { return };
+                (a, b, ta)
+            }
+            (None, Some((b, tb))) if !shift => {
+                let Some(a) = lit(self, left) else { return };
+                (a, b, tb)
+            }
+            _ => return,
+        };
+        let Some((min, max)) = range::int_range(&ty) else { return };
+        if !shift && !(min <= a.min(b) && a.max(b) <= max) {
+            return;
+        }
+        let bits = (max - min + 1).ilog2();
+        let (word_lo, word_hi) = if min < 0 { (min, (1i128 << bits) - 1) } else { (0, max) };
+        let ty_name = format!("{ty:?}").to_lowercase();
+        let amount_ok = (0..=63).contains(&b);
+        let (sym, exact) = match op {
+            BinOp::Add => ("+", a.checked_add(b)),
+            BinOp::Sub => ("-", a.checked_sub(b)),
+            BinOp::Mul => ("*", a.checked_mul(b)),
+            BinOp::Div => ("/", (b != 0).then(|| a / b)),
+            BinOp::Mod => ("%", (b != 0).then(|| a % b)),
+            BinOp::BitAnd => ("&", Some(a & b)),
+            BinOp::BitOr => ("|", Some(a | b)),
+            BinOp::BitXor => ("^", Some(a ^ b)),
+            BinOp::Shr => (">>", amount_ok.then(|| a >> b)),
+            _ => ("<<", amount_ok.then(|| a.checked_mul(1i128 << b)).flatten()),
+        };
+        let Some(m) = exact else {
+            // a shift amount outside 0..=63 is judged by the generic constant fold, a zero divisor
+            // by its own check; a left shift whose exact value overflows i128 certainly drops bits
+            if op == BinOp::Shl && amount_ok {
+                self.report_narrow_shl(a, b, &ty_name, (min, max), span);
+            }
+            return;
+        };
+        if op == BinOp::Shl {
+            if m < word_lo || m > word_hi {
+                self.report_narrow_shl(a, b, &ty_name, (min, max), span);
+                return;
+            }
+            let read = if min < 0 && m > max { m - (1i128 << bits) } else { m };
+            self.narrow_konsts.insert(span, (read, ty));
+            return;
+        }
+        if m < min || m > max {
+            if self.lit_range_reported.insert(span) {
+                let wrap = match op {
+                    BinOp::Add => Some("wrapping_add"),
+                    BinOp::Sub => Some("wrapping_sub"),
+                    BinOp::Mul => Some("wrapping_mul"),
+                    _ => None,
+                };
+                let mut fix = format!(
+                    "to fix it: reorder the operations so that no intermediate step leaves `{ty_name}`, or compute it in a wider type (`{a} as i64`)"
+                );
+                match wrap {
+                    Some(w) => fix.push_str(&format!(
+                        "; or, if wrap-around is intended, do it on a non-constant value with `{w}` (an i64 function) and an `as {ty_name}` cast"
+                    )),
+                    None => fix.push_str("; or, if wrap-around is intended, do it on a non-constant value with an `as` cast"),
+                }
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "this arithmetic operation will overflow: `{a} {sym} {b}` overflows `{ty_name}` (valid range: {min}..={max})"
+                    ))
+                    .with_label(span, "this step overflows")
+                    .with_note(format!(
+                        "constants are folded exactly, step by step, in the type the operation computes in (`{ty_name}` here) and are never silently wrapped"
+                    ))
+                    .with_note(fix)
+                    .with_code(kryos_errors::codes::E0115),
+                );
+            }
+            return;
+        }
+        self.narrow_konsts.insert(span, (m, ty));
+    }
+
+    fn report_narrow_shl(&mut self, v: i128, n: i128, ty_name: &str, (min, max): (i128, i128), span: Span) {
+        if !self.lit_range_reported.insert(span) {
+            return;
+        }
+        self.diagnostics.push(
+            Diagnostic::error(format!(
+                "this shift loses bits: `{v} << {n}` does not fit `{ty_name}` ({min}..={max}) in a constant expression"
+            ))
+            .with_label(span, "set bits shifted out of the type")
+            .with_note(format!(
+                "use a wider type (`{v} as i64`), or shift on a non-constant value if truncation is intended"
+            ))
+            .with_code(kryos_errors::codes::E0115),
+        );
+    }
+
+    /// A narrow integer compared with a constant outside its range (`x < 300` with `x: u8`): the
+    /// comparison widens and is the same for every value of `x`. Warned (never an error: the
+    /// widened comparison is well defined). `lit_left`: the constant is the left operand.
+    fn warn_cmp_never(&mut self, op: BinOp, lit_left: bool, ty: &Type, iv: &Iv) {
+        if !self.lit_range_reported.insert(iv.lo_sp) {
+            return;
+        }
+        let Some((min, max)) = range::int_range(ty) else { return };
+        // A long chain of such tests must not bury the errors: the first few are shown, one note says the rest are not.
+        self.cmp_never_warned += 1;
+        if self.cmp_never_warned > 8 {
+            if self.cmp_never_warned == 9 {
+                self.diagnostics.push(
+                    Diagnostic::warning("more always-true / always-false comparisons follow; they are not listed")
+                        .with_label(iv.lo_sp, "the same kind of comparison")
+                        .with_note("compare against a value in range, as the first warnings say".to_string()),
+                );
+            }
+            return;
+        }
+        // Judged as `x OP lit`: a left constant mirrors the operator.
+        let op = match (op, lit_left) {
+            (BinOp::Lt, true) => BinOp::Gt,
+            (BinOp::Gt, true) => BinOp::Lt,
+            (BinOp::LtEq, true) => BinOp::GtEq,
+            (BinOp::GtEq, true) => BinOp::LtEq,
+            (o, _) => o,
+        };
+        let above = iv.lo > max;
+        let always = match (op, above) {
+            (BinOp::Neq, _) => true,
+            (BinOp::Eq, _) => false,
+            (BinOp::Lt | BinOp::LtEq, above) => above,
+            (_, above) => !above,
+        };
+        let ty_name = format!("{ty:?}").to_lowercase();
+        self.diagnostics.push(
+            Diagnostic::warning(format!(
+                "this comparison is always {always}: the constant `{}` is outside the range of `{ty_name}` ({min}..={max})",
+                iv.lo
+            ))
+            .with_label(iv.lo_sp, "constant outside the operand's range")
+            .with_note(format!("a `{ty_name}` can never equal or reach it; compare against a value in range, or widen the operand with `as`")),
+        );
+    }
+
+    /// R5: a comparison of a 64-bit operand against a literal no value of that type can equal.
+    /// The one exception to "comparisons never error" (a 64-bit compare converts nothing).
+    fn check_cmp_iv(&mut self, other_ty: &Type, iv: &Iv) {
+        let Some((min, max)) = range::int_range(other_ty) else { return };
+        for (v, sp) in [(iv.lo, iv.lo_sp), (iv.hi, iv.hi_sp)] {
+            if v < min || v > max {
+                if !self.lit_range_reported.insert(sp) {
+                    return;
+                }
+                let ty_name = format!("{other_ty:?}").to_lowercase();
+                let hint = if matches!(other_ty, Type::U64) {
+                    "compare as `i64` (`x as i64`) or drop the comparison"
+                } else {
+                    "compare as `u64` (`x as u64`) or drop the comparison"
+                };
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "integer literal `{v}` is out of range for `{ty_name}` (valid range: {min}..={max}) and for every other 64-bit integer type that could hold it next to a `{ty_name}`: a comparison with a `{ty_name}` value can never be equal to or ordered against it by value"
+                    ))
+                    .with_label(sp, "comparison literal outside the operand's range")
+                    .with_note(hint.to_string())
+                    .with_code(kryos_errors::codes::E0111),
+                );
+                return;
             }
         }
     }
@@ -6772,10 +7492,22 @@ impl TypeChecker {
         }
     }
 
-    /// File id under which an expression's checked type is exported to the MIR
-    /// (see `exported_expr_types`); keeps those records apart from the `let`
-    /// records, which share the map.
-    pub const EXPR_TYPE_FILE: u32 = u32::MAX - 7;
+    /// Tag OR-ed into the file id under which an expression's checked type is exported to the
+    /// MIR (see `exported_expr_types`); keeps those records apart from the `let` records, which
+    /// share the map, while the module's own file id keeps two modules apart.
+    pub const EXPR_TYPE_FILE: u32 = 1 << 31;
+
+    /// Tag OR-ed into the file id under which the type of a call used as a method receiver is exported.
+    pub const RECV_TYPE_FILE: u32 = 1 << 30;
+
+    /// Tag OR-ed into the file id under which an `if` / `match` whose integer type the context
+    /// gives is marked (follow-up 17, see `ctx_join_keys`).
+    pub const JOIN_CTX_FILE: u32 = 1 << 29;
+
+    /// The map key of an exported record for the expression at `sp` under `tag`.
+    pub fn export_key(tag: u32, sp: Span) -> Span {
+        Span::new(sp.file_id | tag, sp.start, sp.end)
+    }
 
     /// `std::result::to_array(r)` returns `[T]` with `T` in no parameter (its `r`
     /// is a bare `Result`), so nothing binds `T` -- but the argument's own
@@ -7027,10 +7759,810 @@ impl TypeChecker {
             .map(|def| NameShadow::Variant(def.name.clone()))
     }
 
+    /// The recorded range of the expression at `span` (`Unk` when there is none).
+    fn rv_at(&self, span: Span) -> RVal {
+        if let Some(rv) = self.ranges.get(&span) {
+            return rv.clone();
+        }
+        // No literal in it: any value of its integer type (the D1 type of a binary operation
+        // first: `u8 + 1` is a `u8` here although the type engine says `i64`).
+        let r = match self.d1_types.get(&span) {
+            Some(t) => range::int_range(t),
+            None => self.int_tys.get(&span).copied(),
+        };
+        match r {
+            Some(r) => RVal::UnkInt(r),
+            None => RVal::Unk,
+        }
+    }
+
+    fn int_val(&self, span: Span) -> Option<Iv> {
+        match self.ranges.get(&span) {
+            Some(RVal::Int(iv)) => Some(iv.clone()),
+            _ => None,
+        }
+    }
+
+    /// The value of a block: its last statement when that is an expression (`Unk` when the
+    /// expression has no recorded range), a trailing `if` / `else` or `try` / `catch` statement
+    /// (the join of its branches: such a tail is a statement node, never typed as an expression),
+    /// `None` for a block that ends in another statement or diverges.
+    /// The widest literal type at a join (array elements, `if` / `match` arms): when the value
+    /// joined into `slot` carries a literal above i64::MAX (a u64 by its own value), every i64
+    /// position of `slot` that `next` has as a u64 becomes u64, structurally (`[i64]` + `[u64]`,
+    /// `Option<i64>` + `Option<u64>`). A join with no such literal keeps the first arm's type.
+    fn widen_join(&mut self, slot: &Type, next: &Type, next_rv: &Option<RVal>) -> Type {
+        if !next_rv.as_ref().is_some_and(range::has_big) {
+            return slot.clone();
+        }
+        self.widen_big(slot, next)
+    }
+
+    fn record_let_type(&mut self, span: Span, ty: Type) {
+        if let Some(prev) = self.resolved_let_types.insert(span, ty) {
+            self.let_type_collisions.push((span, prev));
+        }
+    }
+
+    /// Follow-ups 15 and 17: the integer type of a join (array elements, `if` branches, `match`
+    /// arms) is order-independent. The parts that are not literal-only decide it and the
+    /// literal-only parts take it (each literal must fit, E0111), so `[1, b]`, `[b, 1]`,
+    /// `if c { 5 } else { b }` and `if c { b } else { 5 }` with `b: u8` are all u8. Two different
+    /// integer types among the deciding parts, with no annotation, is E0100. `None`: no typed
+    /// integer part, or the error was reported.
+    fn typed_int_join(&mut self, kind: JoinKind, parts: &[JoinPart<'_>], tys: &[Type]) -> Option<Type> {
+        let mut found: Option<(Type, Span)> = None;
+        for (p, t) in parts.iter().zip(tys.iter()) {
+            if p.is_int_literal_like() {
+                continue;
+            }
+            let r = self.engine.resolve(t);
+            if !r.is_integer() {
+                continue;
+            }
+            match &found {
+                None => found = Some((r, p.span())),
+                Some((f, fsp)) if *f != r => {
+                    let (a, b) = (format!("{f:?}").to_lowercase(), format!("{r:?}").to_lowercase());
+                    let (what, one, target) = match kind {
+                        JoinKind::Array => ("array elements", "element", "the array's element type"),
+                        JoinKind::If => ("`if` branches", "branch", "the binding's type"),
+                        JoinKind::Match => ("`match` arms", "arm", "the binding's type"),
+                    };
+                    let note = match kind {
+                        JoinKind::Array => format!(
+                            "write the element type (`let xs: [{a}] = ...` or `let xs: [{b}] = ...`), or convert one element with `as`"
+                        ),
+                        _ => format!(
+                            "write the type (`let x: {a} = ...` or `let x: {b} = ...`), or convert one {one} with `as`"
+                        ),
+                    };
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "type mismatch: {what} have different integer types `{a}` and `{b}`; annotate {target}"
+                        ))
+                        .with_label(p.span(), format!("this {one} is `{b}`"))
+                        .with_label(*fsp, format!("this {one} is `{a}`"))
+                        .with_note(note)
+                        .with_code(kryos_errors::codes::E0100),
+                    );
+                    return None;
+                }
+                Some(_) => {}
+            }
+        }
+        let (t, _) = found?;
+        for p in parts {
+            if p.is_int_literal_like() {
+                match p {
+                    JoinPart::Expr(e) => self.check_int_literal_range(&t, e, e.span()),
+                    JoinPart::Block(b) => self.check_block_lit_range(&t, b),
+                }
+            }
+        }
+        Some(t)
+    }
+
+    /// E0111 for the literal value of a literal-only block that takes the integer type `t`.
+    fn check_block_lit_range(&mut self, t: &Type, b: &Block) {
+        match b.stmts.last() {
+            Some(Stmt::Expr { expr, .. }) => self.check_int_literal_range(t, expr, expr.span()),
+            Some(Stmt::If { then_block, elif_clauses, else_block: Some(else_block), .. }) => {
+                self.check_block_lit_range(t, then_block);
+                for (_, eb) in elif_clauses {
+                    self.check_block_lit_range(t, eb);
+                }
+                self.check_block_lit_range(t, else_block);
+            }
+            _ => {}
+        }
+    }
+
+    fn widen_big(&self, slot: &Type, next: &Type) -> Type {
+        let a = self.engine.resolve(slot);
+        let b = self.engine.resolve(next);
+        match (&a, &b) {
+            (Type::I64, Type::U64) => Type::U64,
+            (Type::Array { element: e1, size }, Type::Array { element: e2, .. }) => {
+                Type::Array { element: Box::new(self.widen_big(e1, e2)), size: *size }
+            }
+            (Type::Set { element: e1 }, Type::Set { element: e2 }) => {
+                Type::Set { element: Box::new(self.widen_big(e1, e2)) }
+            }
+            (Type::Option { inner: i1 }, Type::Option { inner: i2 }) => {
+                Type::Option { inner: Box::new(self.widen_big(i1, i2)) }
+            }
+            (Type::Result { ok: o1, err: r1 }, Type::Result { ok: o2, err: r2 }) => Type::Result {
+                ok: Box::new(self.widen_big(o1, o2)),
+                err: Box::new(self.widen_big(r1, r2)),
+            },
+            (Type::Tuple { elements: x }, Type::Tuple { elements: y }) if x.len() == y.len() => Type::Tuple {
+                elements: x.iter().zip(y.iter()).map(|(p, q)| self.widen_big(p, q)).collect(),
+            },
+            (Type::Map { key: k1, value: v1 }, Type::Map { key: k2, value: v2 }) => Type::Map {
+                key: Box::new(self.widen_big(k1, k2)),
+                value: Box::new(self.widen_big(v1, v2)),
+            },
+            (Type::Enum { name: n1, generics: g1 }, Type::Enum { name: n2, generics: g2 })
+                if n1 == n2 && g1.len() == g2.len() =>
+            {
+                Type::Enum {
+                    name: n1.clone(),
+                    generics: g1.iter().zip(g2.iter()).map(|(p, q)| self.widen_big(p, q)).collect(),
+                }
+            }
+            (Type::Struct { name: n1, generics: g1 }, Type::Struct { name: n2, generics: g2 })
+                if n1 == n2 && g1.len() == g2.len() =>
+            {
+                Type::Struct {
+                    name: n1.clone(),
+                    generics: g1.iter().zip(g2.iter()).map(|(p, q)| self.widen_big(p, q)).collect(),
+                }
+            }
+            _ => slot.clone(),
+        }
+    }
+
+    fn block_rv(&mut self, block: &Block) -> Option<RVal> {
+        if block_diverges(block) {
+            return None;
+        }
+        match block.stmts.last()? {
+            Stmt::Expr { expr, .. } => Some(self.rv_at(expr.span())),
+            Stmt::If { then_block, elif_clauses, else_block: Some(else_blk), .. } => {
+                let mut acc = self.block_rv(then_block);
+                for (_, b) in elif_clauses {
+                    let v = self.block_rv(b);
+                    acc = Self::join_opt(acc, v);
+                }
+                let v = self.block_rv(else_blk);
+                Self::join_opt(acc, v)
+            }
+            Stmt::TryCatch { try_block, catch_block, .. } => {
+                let a = self.block_rv(try_block);
+                let b = self.block_rv(catch_block);
+                Self::join_opt(a, b)
+            }
+            _ => None,
+        }
+    }
+
+    fn join_opt(acc: Option<RVal>, next: Option<RVal>) -> Option<RVal> {
+        match (acc, next) {
+            (Some(a), Some(b)) => Some(range::join(a, b)),
+            (a, None) => a,
+            (None, b) => b,
+        }
+    }
+
+    /// THE range rule (see `range.rs`): record, bottom-up, the literal-derived values the freshly
+    /// typed expression can produce. The kinds that carry a value: literals, `-`, containers, struct
+    /// literals, constructors, blocks, `if` / `match` (the join of their arms), a call of a generic
+    /// function (its arguments pass through), an index / field read of such a value. Binary
+    /// operators record theirs in `check_binary_op`, which knows the operand types. Everything else
+    /// (variables, other calls, an `as` cast: explicit truncation) has no range: any value of its
+    /// type.
+    fn record_range(&mut self, expr: &Expr) {
+        let rv: Option<RVal> = match expr {
+            Expr::IntLiteral { value, span } => {
+                let mut iv = Iv::lit((*value as u64) as i128, *span);
+                // the magnitude under a unary minus (`-9223372036854775808`) is no u64 value
+                if self.neg_literal == Some(*span) {
+                    (iv.fix, iv.big) = (None, false);
+                }
+                Some(RVal::Int(iv))
+            }
+            Expr::UnaryOp { op: UnOp::Neg, operand, span } => match { self.neg_u64_cast(operand, *span); self.narrow_neg(operand, *span); self.ranges.get(&operand.span()).cloned() } {
+                // The negation of a constant operation, or of a negated constant, is a constant
+                // operation too (`-(-9223372036854775808)` overflows i64). A negated literal
+                // (`-9223372036854775808`) is how a negative constant is written: its value.
+                Some(RVal::Int(iv)) if iv.k.is_some() || iv.fix.is_some() || (iv.neg && iv.konst().is_some()) => {
+                    range::fold_unary(range::KOp::Neg, &iv, *span).map(|k| self.konst_rv(k, &[&iv]))
+                }
+                Some(RVal::Int(iv)) => Some(RVal::Int(Iv {
+                    lo: -iv.hi,
+                    hi: -iv.lo,
+                    lo_sp: iv.hi_sp,
+                    hi_sp: iv.lo_sp,
+                    direct: iv.direct,
+                    any: iv.any,
+                    urange: iv.urange.map(|(l, h)| (-h, -l)),
+                    neg: true,
+                    k: None,
+                    fix: iv.fix,
+                    big: iv.big,
+                })),
+                _ => None,
+            },
+            Expr::Lambda { body, .. } => self.ranges.get(&body.span()).cloned().map(|r| RVal::Closure(Box::new(r))),
+            // A top-level integer constant is a constant operand of its declared type.
+            Expr::Identifier { name, span } if self.env.is_global_var(name) => {
+                self.global_konsts.get(name).map(|&(v, u)| RVal::Int(Iv::of_const(v, u, *span)))
+            }
+            // A binary operator's range is computed where its operand types are known.
+            Expr::BinaryOp { .. } => return,
+            Expr::TupleLiteral { elements, .. } => {
+                Some(RVal::Tup(elements.iter().map(|e| self.rv_at(e.span())).collect()))
+            }
+            Expr::ArrayLiteral { elements, .. } => {
+                let mut acc: Option<RVal> = None;
+                for e in elements {
+                    acc = Self::join_opt(acc, Some(self.rv_at(e.span())));
+                }
+                Some(RVal::Arr(Box::new(acc.unwrap_or(RVal::Unk))))
+            }
+            Expr::MapLiteral { entries, .. } => {
+                let (mut k, mut v): (Option<RVal>, Option<RVal>) = (None, None);
+                for (ke, ve) in entries {
+                    k = Self::join_opt(k, Some(self.rv_at(ke.span())));
+                    v = Self::join_opt(v, Some(self.rv_at(ve.span())));
+                }
+                Some(RVal::Map(Box::new(k.unwrap_or(RVal::Unk)), Box::new(v.unwrap_or(RVal::Unk))))
+            }
+            Expr::StructLiteral { name, fields, .. } => Some(RVal::Struct(
+                name.clone(),
+                fields.iter().map(|(n, e)| (n.clone(), self.rv_at(e.span()))).collect(),
+            )),
+            Expr::FnCall { callee, args, .. } => {
+                let argv: Vec<RVal> = args.iter().map(|e| self.rv_at(e.span())).collect();
+                match callee.as_ref() {
+                    Expr::Identifier { name, .. } => {
+                        if matches!(name.as_str(), "Some" | "some" | "Ok" | "Err")
+                            || self.env.lookup_function(name).is_none()
+                        {
+                            Some(RVal::Ctor(name.clone(), argv))
+                        } else if let Some(rv) = self.fold_builtin(name, &argv, expr.span()) {
+                            Some(rv)
+                        } else {
+                            self.passthrough(name, &argv)
+                        }
+                    }
+                    Expr::FieldAccess { object, field, .. }
+                        if matches!(field.as_str(), "Some" | "Ok" | "Err")
+                            && matches!(object.as_ref(), Expr::Identifier { name, .. } if name == "Option" || name == "Result") =>
+                    {
+                        Some(RVal::Ctor(field.clone(), argv))
+                    }
+                    _ => None,
+                }
+            }
+            Expr::StaticMethodCall { method, args, .. } => {
+                Some(RVal::Ctor(method.clone(), args.iter().map(|e| self.rv_at(e.span())).collect()))
+            }
+            // `Enum.Variant(x)` parses as a method call on the capitalized enum name.
+            Expr::MethodCall { object, method, args, .. }
+                if matches!(object.as_ref(), Expr::Identifier { name, .. } if name.starts_with(|c: char| c.is_ascii_uppercase())) =>
+            {
+                Some(RVal::Ctor(method.clone(), args.iter().map(|e| self.rv_at(e.span())).collect()))
+            }
+            // The builtin method spelling of a passthrough builtin (`x.abs()` is `abs(x)`,
+            // `x.min(y)` is `min(x, y)`): the receiver's range is the call's.
+            Expr::MethodCall { object, method, args, .. }
+                if matches!(self.ranges.get(&object.span()), Some(RVal::Int(_)))
+                    && ((method == "abs" && args.is_empty()) || (matches!(method.as_str(), "min" | "max") && args.len() == 1)) =>
+            {
+                let mut rv = self.rv_at(object.span());
+                let mut argv = vec![rv.clone()];
+                argv.extend(args.iter().map(|a| self.rv_at(a.span())));
+                if let Some(k) = self.fold_builtin_konst(method, &argv, expr.span()) {
+                    rv = k;
+                } else if method == "abs" {
+                    if let RVal::Int(iv) = &rv {
+                        rv = RVal::Int(range::abs_iv(iv));
+                    }
+                } else {
+                    let other = self.rv_at(args[0].span());
+                    rv = match (&rv, &other) {
+                        (RVal::Int(a), RVal::Int(b)) => match range::minmax_iv(method == "min", a, b) {
+                            Some(iv) => RVal::Int(iv),
+                            None => range::join(rv, other),
+                        },
+                        _ => range::join(rv, other),
+                    };
+                }
+                Some(rv)
+            }
+            Expr::Block { block, .. } | Expr::UnsafeBlock { body: block, .. } => self.block_rv(block),
+            Expr::IfExpr { then_branch, else_branch: Some(else_blk), .. } => {
+                Self::join_opt(self.block_rv(then_branch), self.block_rv(else_blk))
+            }
+            Expr::MatchExpr { arms, .. } => {
+                let mut acc: Option<RVal> = None;
+                for a in arms {
+                    if arm_body_diverges(&a.body) {
+                        continue;
+                    }
+                    acc = Self::join_opt(acc, Some(self.rv_at(a.body.span())));
+                }
+                acc
+            }
+            Expr::IndexAccess { object, .. } => self.ranges.get(&object.span()).and_then(proj_elem),
+            Expr::FieldAccess { object, field, .. } => {
+                self.ranges.get(&object.span()).and_then(|rv| proj_field(rv, field))
+            }
+            _ => None,
+        };
+        // A negative constant joined with a literal above i64::MAX at one position (array
+        // element, `if` / `match` arm): no integer type holds both.
+        if let (Some(rv), true) = (
+            &rv,
+            matches!(expr, Expr::ArrayLiteral { .. } | Expr::IfExpr { .. } | Expr::MatchExpr { .. }),
+        ) {
+            if range::mixes_neg_big(rv) {
+                let kid_rvs: Vec<Option<RVal>> = match expr {
+                    Expr::ArrayLiteral { elements, .. } => {
+                        elements.iter().map(|e| self.ranges.get(&e.span()).cloned()).collect()
+                    }
+                    Expr::IfExpr { then_branch, else_branch: Some(else_blk), .. } => {
+                        vec![self.block_rv(then_branch), self.block_rv(else_blk)]
+                    }
+                    Expr::MatchExpr { arms, .. } => {
+                        arms.iter().map(|a| self.ranges.get(&a.body.span()).cloned()).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                let kids_mix = kid_rvs.iter().any(|k| k.as_ref().is_some_and(range::mixes_neg_big));
+                if !kids_mix && self.lit_range_reported.insert(expr.span()) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "type mismatch: a negative constant is joined with an integer literal above i64::MAX (a u64): no integer type holds both (out of range for `u64` and for `i64`)".to_string(),
+                        )
+                        .with_label(expr.span(), "negative value and u64 literal in one join")
+                        .with_note("give every element / branch the same signedness: drop the minus, or use a value that fits i64".to_string())
+                        .with_code(kryos_errors::codes::E0111),
+                    );
+                }
+            }
+        }
+        match rv {
+            Some(RVal::Unk) | None => {
+                self.ranges.remove(&expr.span());
+            }
+            Some(rv) => {
+                self.ranges.insert(expr.span(), rv);
+            }
+        }
+    }
+
+    /// The value of a call of the generic function `name`: each generic parameter `T` of the
+    /// declaration is bound to the join of what the arguments pass for it (directly, or through
+    /// array / tuple / map / `Option` / `Result` elements), and the return type is rebuilt from
+    /// those bindings (`fn pass<T>(x: T) -> T`, `fn lst<T>(xs: [T]) -> T`, `min` / `max`).
+    fn passthrough(&self, name: &str, argv: &[RVal]) -> Option<RVal> {
+        let sig = self.env.lookup_function(name)?;
+        if sig.generic_var_ids.is_empty() {
+            return None;
+        }
+        let gen = sig.generic_var_ids.clone();
+        let ret = sig.ret.clone();
+        let mut binds: std::collections::HashMap<u32, RVal> = std::collections::HashMap::new();
+        for (i, (_, pt)) in sig.params.iter().enumerate() {
+            if let Some(rv) = argv.get(i) {
+                extract_binds(pt, rv, &gen, &mut binds);
+            }
+        }
+        build_ret(&ret, &binds)
+    }
+
+    /// The integer width rule at its one place: the expression at `span` flows into a slot of
+    /// type `slot`. Its recorded range is compared to the slot type; an integer value that does not
+    /// fit a narrower slot is E0111, wherever the slot is (tuple element, array / map element,
+    /// struct field, payload, argument, return, operand). Walks the recorded shape against the
+    /// slot's shape with an explicit worklist, so no nesting depth can overflow the native stack
+    /// or be skipped.
+    fn flow_lit(&mut self, slot: &Type, span: Span) {
+        let Some(root) = self.ranges.get(&span).cloned() else { return };
+        let mut work: Vec<(Type, &RVal)> = vec![(slot.clone(), &root)];
+        while let Some((t, rv)) = work.pop() {
+            let slot = self.engine.resolve(&t);
+            match rv {
+                RVal::Unk | RVal::UnkInt(_) | RVal::Closure(_) => {}
+                RVal::Int(iv) => self.check_iv(&slot, iv),
+                RVal::Alt(alts) => {
+                    for a in alts {
+                        work.push((slot.clone(), a));
+                    }
+                }
+                RVal::Arr(e) => {
+                    if let Type::Array { element, .. } = &slot {
+                        work.push(((**element).clone(), e));
+                    }
+                }
+                RVal::Tup(elems) => match &slot {
+                    Type::Tuple { elements } if elements.len() == elems.len() => {
+                        for (t, e) in elements.iter().zip(elems.iter()) {
+                            work.push((t.clone(), e));
+                        }
+                    }
+                    Type::Array { element, .. } => {
+                        for e in elems.iter() {
+                            work.push(((**element).clone(), e));
+                        }
+                    }
+                    _ => {}
+                },
+                RVal::Map(k, v) => {
+                    if let Type::Map { key, value } = &slot {
+                        work.push(((**key).clone(), k));
+                        work.push(((**value).clone(), v));
+                    }
+                }
+                RVal::Struct(name, fields) => {
+                    if let Type::Struct { name: sn, generics } = &slot {
+                        if sn == name && !generics.is_empty() {
+                            let def_fields: Vec<(String, Type)> =
+                                self.env.lookup_struct(name).map(|d| d.fields.clone()).unwrap_or_default();
+                            for (fname, fv) in fields.iter() {
+                                if let Some((_, fty)) = def_fields.iter().find(|(n, _)| n == fname) {
+                                    let inst = self.substitute_struct_generics(name, generics, fty);
+                                    work.push((inst, fv));
+                                }
+                            }
+                        }
+                    }
+                }
+                RVal::Ctor(variant, args) => {
+                    let inner = match (&slot, variant.as_str()) {
+                        (Type::Option { inner }, "Some" | "some") => Some((**inner).clone()),
+                        (Type::Result { ok, .. }, "Ok") => Some((**ok).clone()),
+                        (Type::Result { err, .. }, "Err") => Some((**err).clone()),
+                        _ => None,
+                    };
+                    if let (Some(t), Some(a)) = (inner, args.first()) {
+                        work.push((t, a));
+                    } else if let Type::Enum { name, generics } = &slot {
+                        // A user (or stdlib) enum payload constructor: each argument meets its
+                        // payload type under the slot's instance.
+                        let variant = variant.rsplit("::").next().unwrap_or(variant).to_string();
+                        let ftys: Option<Vec<Type>> = self
+                            .env
+                            .lookup_enum(name)
+                            .and_then(|d| d.variants.iter().find(|(vn, _)| *vn == variant).map(|(_, f)| f.clone()));
+                        if let Some(ftys) = ftys {
+                            if ftys.len() == args.len() {
+                                for (fty, a) in ftys.iter().zip(args.iter()) {
+                                    let inst = self.substitute_enum_generics(name, generics, fty);
+                                    work.push((inst, a));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// D1 for one binary operator: judge each literal-derived operand against the other operand's
+    /// type, and compute the range of an arithmetic result. The result type follows D1: a literal
+    /// that fits the narrow operand keeps its width (ordinary arithmetic: no range, it wraps like
+    /// any `u8` sum); one that does not fit widens the operation to 64 bits, so the result is the
+    /// interval of the operands' values, which the slot check compares to the slot. Two
+    /// literal-derived operands combine exactly. A result no `i64` holds is ordinary 64-bit overflow.
+    fn binop_range(&mut self, op: BinOp, span: Span, l: Span, r: Span, lt: &Type, rt: &Type) -> Option<RVal> {
+        let cmp = matches!(op, BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq);
+        let aop = match op {
+            BinOp::Add => Some(Arith::Add),
+            BinOp::Sub => Some(Arith::Sub),
+            BinOp::Mul => Some(Arith::Mul),
+            BinOp::Div => Some(Arith::Div),
+            BinOp::Mod => Some(Arith::Mod),
+            BinOp::BitAnd => Some(Arith::And),
+            BinOp::BitOr => Some(Arith::Or),
+            BinOp::BitXor => Some(Arith::Xor),
+            BinOp::Shl => Some(Arith::Shl),
+            BinOp::Shr => Some(Arith::Shr),
+            _ => None,
+        };
+        let shift = matches!(aop, Some(Arith::Shl | Arith::Shr));
+        let widenable = cmp || matches!(aop, Some(Arith::Add | Arith::Sub | Arith::Mul | Arith::Div | Arith::Mod));
+        let lt = match self.d1_types.get(&l) {
+            Some(t) => t.clone(),
+            None => self.engine.resolve(lt),
+        };
+        let rt = match self.d1_types.get(&r) {
+            Some(t) => t.clone(),
+            None => self.engine.resolve(rt),
+        };
+        let mut li = self.int_val(l);
+        let mut ri = self.int_val(r);
+        let is_k = |iv: &Option<Iv>| iv.as_ref().is_some_and(|i| i.konst().is_some());
+        let both_konst = aop.is_some() && is_k(&li) && is_k(&ri);
+        if !both_konst {
+            // A constant operation next to a varying operand takes that operand's type: computed
+            // as u64 beside a u64 (`x + 18446744073709551615 / 2`, `x == ..`), as i64 otherwise.
+            // A shift's AMOUNT beside a u64 value is a u64 operation too (`x >> (2^64-1 % 64)`);
+            // the shifted value never takes the amount's type. From here on it is its value.
+            for (side, (iv, other_ty)) in [(&mut li, &rt), (&mut ri, &lt)].into_iter().enumerate() {
+                let Some(k) = iv.as_ref().and_then(|i| i.k) else { continue };
+                let key = (self.cur_decl_addr, k.root);
+                let unsigned = (!shift || side == 1) && matches!(other_ty, Type::U64);
+                let v = self.resolve_konst(key, &k, unsigned);
+                if let Some(i) = iv.as_mut() {
+                    if let Some(v) = v {
+                        (i.lo, i.hi) = (v, v);
+                    }
+                    i.k = None;
+                }
+            }
+        }
+        // The D1 type of an arithmetic result (as the MIR types it): a literal-derived operand
+        // that fits the other (narrow) operand's type adapts to it, otherwise the wider operand.
+        if aop.is_some() && !shift {
+            let bits = |t: &Type| match t {
+                Type::I8 | Type::U8 => 8u8,
+                Type::I16 | Type::U16 => 16,
+                Type::I32 | Type::U32 => 32,
+                Type::I64 | Type::U64 => 64,
+                _ => 0,
+            };
+            let adapts = |iv: &Option<Iv>, t: &Type| match (iv, range::int_range(t)) {
+                (Some(i), Some(tr)) if !i.any => range::fits(tr, (i.lo, i.hi)),
+                _ => false,
+            };
+            let res = if range::is_narrow(&lt) && adapts(&ri, &lt) {
+                Some(lt.clone())
+            } else if range::is_narrow(&rt) && adapts(&li, &rt) {
+                Some(rt.clone())
+            } else if bits(&lt) > 0 && bits(&rt) > 0 {
+                Some(if bits(&rt) > bits(&lt) { rt.clone() } else { lt.clone() })
+            } else {
+                None
+            };
+            if let Some(t) = res {
+                self.d1_types.insert(span, t);
+            }
+        }
+        if li.is_none() && ri.is_none() {
+            return None;
+        }
+        // Every operand a known constant: a constant operation, folded in both types it can be
+        // computed in; the context it lands in picks one (`resolve_konst`).
+        if both_konst {
+            if let (Some(o), Some(a), Some(b)) = (aop, li.as_ref(), ri.as_ref()) {
+                let k = range::fold_konst(o, a, b, span)?;
+                return Some(self.konst_rv(k, &[a, b]));
+            }
+        }
+        for (side, (iv, other_ty, other_iv)) in [(&li, &rt, &ri), (&ri, &lt, &li)].into_iter().enumerate() {
+            let Some(iv) = iv else { continue };
+            // A shift result has the type of the value being shifted: only its amount is judged
+            // against that type (`a << 300` with `a: u8`), never the shifted literal against the amount's.
+            if shift && side == 0 {
+                continue;
+            }
+            if other_iv.is_some() {
+                // Two literal-derived operands: no 64-bit type holds a value past the `i64` range
+                // (a u64 constant beside them is a u64 comparison).
+                let both = if iv.fix == Some(true) || other_iv.as_ref().and_then(|o| o.fix) == Some(true) { Type::U64 } else { Type::I64 };
+                self.check_iv(&both, iv);
+            } else if range::is_narrow(other_ty) {
+                let t = range::int_range(other_ty)?;
+                let h = (iv.lo, iv.hi);
+                if cmp && iv.konst().is_some() && !range::fits(t, h) && range::fits(range::I64_RANGE, h) {
+                    self.warn_cmp_never(op, side == 0, other_ty, iv);
+                }
+                // A literal above i64::MAX is a u64 (its own type): it widens the operation to
+                // u64, the wider operand, exactly as a literal above the narrow range widens it to i64.
+                let own_u64 = matches!(if side == 0 { &lt } else { &rt }, Type::U64)
+                    && range::int_range(&Type::U64).is_some_and(|u| range::fits(u, h));
+                if !widenable || !(range::fits(t, h) || range::fits(range::I64_RANGE, h) || own_u64) {
+                    self.check_iv(other_ty, iv);
+                }
+            } else if matches!(other_ty, Type::I64 | Type::U64) {
+                if cmp {
+                    // A top-level constant of the other 64-bit type (`K > a`, `K: u64`, `a: i64`) is a
+                    // value of its own type, not a literal that must fit this operand: left unjudged as before.
+                    if iv.fix.is_some_and(|u| u != matches!(other_ty, Type::U64)) && !iv.big {
+                        continue;
+                    }
+                    self.check_cmp_iv(other_ty, iv);
+                } else {
+                    self.check_iv(other_ty, iv);
+                }
+            }
+        }
+        // A constant shift amount (a literal or a folded constant) beside a varying value must be
+        // within 0..=63, exactly as in a fully constant shift: the operation computes at 64 bits,
+        // and a larger amount has no defined result (the hardware masks it).
+        if shift {
+            if let Some(v) = ri.as_ref().and_then(Iv::konst) {
+                if !(0..=63).contains(&v) && self.lit_range_reported.insert(r) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "shift amount `{v}` is out of range for a 64-bit shift (valid range: 0..=63)"
+                        ))
+                        .with_label(r, "shift amount outside 0..=63")
+                        .with_note("a shift computes at 64 bits; shift by an amount below 64".to_string())
+                        .with_code(kryos_errors::codes::E0115),
+                    );
+                }
+            }
+        }
+        if cmp {
+            return None;
+        }
+        let aop = aop?;
+        if shift {
+            return None;
+        }
+        // The narrow range of an operand's "any value" part, when it has one: an operand with no
+        // literal in it is its type; one that joins a literal with other values is that other part.
+        let narrow_rng = |iv: &Option<Iv>, t: &Type| -> Option<(i128, i128)> {
+            let from_ty = || if range::is_narrow(t) { range::int_range(t) } else { None };
+            match iv {
+                None => from_ty(),
+                Some(i) if i.any => match i.urange {
+                    Some(u) if range::fits((i32::MIN as i128, u32::MAX as i128), u) => Some(u),
+                    Some(_) => None,
+                    None => from_ty(),
+                },
+                Some(_) => None,
+            }
+        };
+        let (nl_r, nr_r) = (narrow_rng(&li, &lt), narrow_rng(&ri, &rt));
+        let eff = |iv: &Option<Iv>, t: &Type, nar: Option<(i128, i128)>| -> Option<(i128, i128)> {
+            match iv {
+                None => nar.or_else(|| range::int_range(t)),
+                Some(i) => {
+                    let h = (i.lo, i.hi);
+                    if !i.any {
+                        return Some(h);
+                    }
+                    match i.urange.or(nar).or_else(|| range::int_range(t)) {
+                        Some(u) => Some((h.0.min(u.0), h.1.max(u.1))),
+                        None => Some(h),
+                    }
+                }
+            }
+        };
+        // A hull that does not fit the narrow range it sits next to widens the operation (D1).
+        let out_of = |iv: &Option<Iv>, nar: Option<(i128, i128)>| -> bool {
+            match (iv, nar) {
+                (Some(v), Some(n)) => !range::fits(n, (v.lo, v.hi)) && range::fits(range::I64_RANGE, (v.lo, v.hi)),
+                _ => false,
+            }
+        };
+        let (own_l, own_r) = (out_of(&li, nl_r), out_of(&ri, nr_r));
+        let src = if nl_r.is_some() && nr_r.is_none() {
+            if !(out_of(&ri, nl_r) || own_l) {
+                return None;
+            }
+            if own_l && !out_of(&ri, nl_r) { li.as_ref()? } else { ri.as_ref()? }
+        } else if nr_r.is_some() && nl_r.is_none() {
+            if !(out_of(&li, nr_r) || own_r) {
+                return None;
+            }
+            if own_r && !out_of(&li, nr_r) { ri.as_ref()? } else { li.as_ref()? }
+        } else if nl_r.is_some() && nr_r.is_some() {
+            if !(own_l || own_r) {
+                return None;
+            }
+            if own_l { li.as_ref()? } else { ri.as_ref()? }
+        } else if li.is_some() && ri.is_some() {
+            li.as_ref()?
+        } else {
+            return None;
+        };
+        let (lo, hi) = range::interval(aop, eff(&li, &lt, nl_r)?, eff(&ri, &rt, nr_r)?)?;
+        Some(RVal::Int(Iv { lo, hi, lo_sp: src.lo_sp, hi_sp: src.hi_sp, direct: false, any: false, urange: None, neg: false, k: None, fix: None, big: false }))
+    }
+
+    /// The builtin `min` / `max` (not a user function of the same name).
+    fn is_builtin_minmax(&self, name: Option<&str>) -> bool {
+        matches!(name, Some("min" | "max"))
+            && self.env.lookup_function(name.unwrap_or("")).is_some_and(|s| s.own_cap_var == self.builtin_cap_var)
+    }
+
     /// Type one argument of a call. The first argument of a sugared builtin
     /// method call (`xs.len()` checked as `len(xs)`) was typed already, as the
     /// receiver; take that type instead of typing the same expression again.
     /// Anything else is typed as usual.
+    /// Infer `expr` where a value of type `slot` is expected: the ONE entry every position that
+    /// expects a type goes through (`let`, assignment, `return`, a fn's tail, an argument, a field).
+    fn infer_expr_in(&mut self, expr: &Expr, slot: &Type) -> Type {
+        self.seed_slot(expr, slot);
+        self.infer_expr(expr)
+    }
+
+    /// Hand the expected type `slot` down to the generic calls `expr` is made of, before it is
+    /// inferred: through `if` / `match` / block tails, arithmetic operands and array / tuple
+    /// elements to each call, which `call_slots` records. A call's own arguments are handed their
+    /// slot where the call is inferred (a nested generic call gets the slot of its own `T`).
+    fn seed_slot(&mut self, expr: &Expr, slot: &Type) {
+        let slot = self.engine.resolve(slot);
+        if matches!(slot, Type::Var(_) | Type::Error) {
+            return;
+        }
+        let int = range::int_range(&slot).is_some();
+        match expr {
+            Expr::FnCall { span, .. } | Expr::StructLiteral { span, .. } => {
+                self.call_slots.insert(*span, slot);
+            }
+            Expr::Block { block, .. } => self.seed_block(block, &slot),
+            Expr::IfExpr { then_branch, else_branch, span, .. } => {
+                if int {
+                    self.typed_join_lits.insert(*span);
+                    self.ctx_join_keys.insert(then_branch.span);
+                }
+                self.seed_block(then_branch, &slot);
+                if let Some(b) = else_branch {
+                    self.seed_block(b, &slot);
+                }
+            }
+            Expr::MatchExpr { arms, span, .. } => {
+                if int {
+                    self.typed_join_lits.insert(*span);
+                    if let Some(a) = arms.first() {
+                        self.ctx_join_keys.insert(a.span);
+                    }
+                }
+                for a in arms {
+                    self.seed_slot(&a.body, &slot);
+                }
+            }
+            Expr::BinaryOp { op, left, right, .. } if int => match op {
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                    self.seed_slot(left, &slot);
+                    self.seed_slot(right, &slot);
+                }
+                BinOp::Shl | BinOp::Shr => self.seed_slot(left, &slot),
+                _ => {}
+            },
+            Expr::ArrayLiteral { elements, span } => {
+                if let Type::Array { element, .. } = &slot {
+                    if self.engine.resolve(element).is_integer() {
+                        self.typed_join_lits.insert(*span);
+                    }
+                    for e in elements {
+                        self.seed_slot(e, element);
+                    }
+                }
+            }
+            Expr::TupleLiteral { elements, .. } => {
+                if let Type::Tuple { elements: tys } = &slot {
+                    for (e, t) in elements.iter().zip(tys.iter()) {
+                        self.seed_slot(e, t);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn seed_block(&mut self, block: &Block, slot: &Type) {
+        match block.stmts.last() {
+            Some(Stmt::Expr { expr, .. }) => self.seed_slot(expr, slot),
+            // A trailing `if ... else ...` is the block's value; it is typed as the IfExpr it
+            // synthesizes (same span), so the slot reaches its join the same way.
+            Some(st) => {
+                if let Some(e) = st.as_value_if_expr() {
+                    self.seed_slot(&e, slot);
+                }
+            }
+            None => {}
+        }
+    }
+
     fn infer_call_arg(&mut self, arg: &Expr) -> Type {
         let pending = self.pretyped_first_arg.as_ref().map(|(addr, _)| *addr);
         if pending == Some(arg as *const Expr as usize) {
@@ -7043,6 +8575,15 @@ impl TypeChecker {
 
     pub fn infer_expr(&mut self, expr: &Expr) -> Type {
         let ty = self.infer_expr_inner(expr);
+        match range::int_range(&self.engine.resolve(&ty)) {
+            Some(r) => {
+                self.int_tys.insert(expr.span(), r);
+            }
+            None => {
+                self.int_tys.remove(&expr.span());
+            }
+        }
+        self.record_range(expr);
         if matches!(expr, Expr::FieldAccess { .. } | Expr::IndexAccess { .. }) {
             self.access_types.insert(expr.span(), ty.clone());
         }
@@ -7056,6 +8597,18 @@ impl TypeChecker {
                     | Expr::ArrayLiteral { .. }
             )
         };
+        if matches!(expr, Expr::FnCall { .. } | Expr::MethodCall { .. } | Expr::StaticMethodCall { .. })
+            && self.generic_scope_depth == 0
+        {
+            self.u64_call_spans.push((expr.span(), ty.clone()));
+            if let Expr::MethodCall { object, .. } = expr {
+                if matches!(object.as_ref(), Expr::FnCall { .. } | Expr::MethodCall { .. } | Expr::StaticMethodCall { .. }) {
+                    if let Some((oty, false)) = self.call_types.get(&object.span()).cloned() {
+                        self.recv_call_spans.push((object.span(), oty));
+                    }
+                }
+            }
+        }
         if call_shaped(expr) {
             self.call_types
                 .insert(expr.span(), (ty.clone(), self.generic_scope_depth > 0));
@@ -7102,7 +8655,20 @@ impl TypeChecker {
     fn infer_expr_inner(&mut self, expr: &Expr) -> Type {
         match expr {
             // Literals.
-            Expr::IntLiteral { .. } => Type::I64,
+            // A literal is typed from its own value: above i64::MAX (the parser stores such a
+            // value bit-cast negative) it is a u64 wherever it appears, so a generic `T`, a
+            // comparison or arithmetic beside a u64 all see u64. The operand of a unary minus is
+            // read as a magnitude (the i64 MIN is `-9223372036854775808`).
+            Expr::IntLiteral { value, span } => {
+                if *value < 0 && self.neg_literal != Some(*span) {
+                    // The backends type a bare literal i64; the u64 conversion keeps a generic
+                    // instantiation (and `/ % >> <`) at u64 (`elaborate_u64_casts`).
+                    self.builtin_sugar.insert_u64_cast((self.cur_decl_addr, *span));
+                    Type::U64
+                } else {
+                    Type::I64
+                }
+            }
             Expr::FloatLiteral { .. } => Type::F64,
             Expr::StringLiteral { .. } => Type::Str,
             Expr::InterpolatedString { parts, .. } => {
@@ -7584,7 +9150,27 @@ impl TypeChecker {
 
             // Unary operations.
             Expr::UnaryOp { op, operand, span } => {
+                if let (UnOp::Neg, Expr::IntLiteral { value, span: lit_span }) = (op, operand.as_ref()) {
+                    self.neg_literal = Some(*lit_span);
+                    // The parser stores a literal above i64::MAX bit-cast negative. Only the
+                    // magnitude 9223372036854775808 (the i64 MIN) can sit under a minus: any
+                    // larger one is a u64 value, and its negation fits no 64-bit type.
+                    if *value < 0 && *value != i64::MIN && self.lit_range_reported.insert(*span) {
+                        let mag = *value as u64;
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "type mismatch: `-{mag}` negates an integer literal above i64::MAX, so it is a u64 and cannot be negated (out of range for `i64`, valid range: {}..={})",
+                                i64::MIN,
+                                i64::MAX
+                            ))
+                            .with_label(*span, "negated u64 literal")
+                            .with_note("only `-9223372036854775808` (the i64 minimum) can follow a minus sign; use a smaller magnitude".to_string())
+                            .with_code(kryos_errors::codes::E0111),
+                        );
+                    }
+                }
                 let operand_ty = self.infer_expr(operand);
+                self.neg_literal = None;
                 match op {
                     UnOp::Neg => {
                         let resolved = self.engine.resolve(&operand_ty);
@@ -7638,6 +9224,9 @@ impl TypeChecker {
                     Expr::Identifier { name, .. } => Some(name.clone()),
                     _ => None,
                 };
+                // The declared slot this call's result lands in, if any (read before the
+                // arguments are inferred: a nested `let` inside one would replace it).
+                let expected_slot: Option<Type> = self.call_slots.get(span).cloned();
 
                 // Capability-row inference (Stage 1): a direct call to a
                 // GATED BUILTIN charges its capability bit by NAME (the
@@ -7706,7 +9295,7 @@ impl TypeChecker {
                                 }
                                 let mut arg_tys = Vec::with_capacity(args.len());
                                 for (arg, expected_ty) in args.iter().zip(field_types.iter()) {
-                                    let arg_ty = self.infer_expr(arg);
+                                    let arg_ty = self.infer_expr_in(arg, expected_ty);
                                     let expected_instantiated = if var_map.is_empty() {
                                         expected_ty.clone()
                                     } else {
@@ -7880,6 +9469,7 @@ impl TypeChecker {
                             // First argument's type, kept for the builtin
                             // `contains` shape gate after its needle is typed.
                             let mut contains_first: Option<Type> = None;
+                            let mut deferred_konst: Vec<(usize, Type, Type, Type, Vec<Span>)> = Vec::new();
                             for (i, (arg, param_ty)) in
                                 args.iter().zip(params.iter()).enumerate()
                             {
@@ -7938,6 +9528,21 @@ impl TypeChecker {
                                         self.suppress_array_elem_unify.insert(*arr_span);
                                     }
                                 }
+                                // The slot this call's result lands in decides an undecided `T`;
+                                // an argument that is itself a generic call lands in `T`'s slot, so
+                                // it inherits that slot (at any nesting depth: each level hands
+                                // the next one the slot its own parameter has).
+                                let unbound_param = matches!(param_ty, Type::Var(_)) && matches!(self.engine.resolve(param_ty), Type::Var(_));
+                                if unbound_param {
+                                    if let Some(es) = expected_slot.as_ref() {
+                                        let es = self.engine.resolve(es);
+                                        if let Some(t) = Self::bind_from(ret, &es, param_ty) {
+                                            self.seed_slot(arg, &t);
+                                        }
+                                    }
+                                } else {
+                                    self.seed_slot(arg, param_ty);
+                                }
                                 let arg_ty = self.infer_call_arg(arg);
                                 // LEDGER root R4 (spawn family). MIR `lower_coop_spawn` RUNS a
                                 // closure-literal argument's body on the cooperative task, so like
@@ -7950,6 +9555,24 @@ impl TypeChecker {
                                         self.accumulate_caps(&caps);
                                     }
                                 }
+                                // D1: a literal argument of the builtin `min` / `max` that does not
+                                // fit the other (narrow) argument widens the call -- the builtin
+                                // compares at 64 bits -- so it is not checked against the narrow
+                                // parameter type; the call's RESULT carries it to the slot it
+                                // flows into (`passthrough`).
+                                let widen_arg = self.is_builtin_minmax(callee_name_str.as_deref())
+                                    && matches!(self.ranges.get(&arg.span()), Some(RVal::Int(_)));
+                                // A constant argument of a bare generic parameter `T` that nothing
+                                // decided yet: its literal type (i64) must not decide `T` before the
+                                // other arguments and the result's slot have had their say.
+                                if let Some((var, konsts)) = (!widen_arg)
+                                    .then(|| self.undecided_generic_konst(callee_name_str.as_deref(), param_ty, arg, &arg_ty))
+                                    .flatten()
+                                {
+                                    deferred_konst.push((i, param_ty.clone(), arg_ty.clone(), var, konsts));
+                                    continue;
+                                }
+                                let held = if widen_arg { self.ranges.remove(&arg.span()) } else { None };
                                 // LEDGER items 40 / 6: last point a concrete type exists before `any` erasure.
                                 self.note_arg_store(
                                     param_ty,
@@ -7957,11 +9580,16 @@ impl TypeChecker {
                                     arg.span(),
                                     callee_name_str.as_deref().map(|n| (n, i)),
                                 );
+                                if let Some(sh) = held {
+                                    self.ranges.insert(arg.span(), sh);
+                                }
                                 if let Err(diag) = self.engine.unify(param_ty, &arg_ty, arg.span())
                                 {
                                     self.diagnostics.push(diag);
                                 }
-                                self.check_int_literal_range(param_ty, arg, arg.span());
+                                if !widen_arg {
+                                    self.check_int_literal_range(param_ty, arg, arg.span());
+                                }
                                 // A polymorphic builtin's opaque `Type::Error`
                                 // param is DESIGNED to unify with any real
                                 // value type (`unify`'s "Error unifies with
@@ -8057,6 +9685,7 @@ impl TypeChecker {
                                     }
                                 }
                             }
+                            self.settle_generic_konsts(&deferred_konst, args, ret, expected_slot.as_ref(), callee_name_str.as_deref());
                         }
                         *ret.clone()
                     }
@@ -8209,7 +9838,7 @@ impl TypeChecker {
                                         for (arg, (_, param_ty)) in
                                             args.iter().zip(expected_params.iter())
                                         {
-                                            let arg_ty = self.infer_expr(arg);
+                                            let arg_ty = self.infer_expr_in(arg, param_ty);
                                             // LEDGER item 40: last point a concrete type exists before `any` erasure.
                                             self.note_arg_store(param_ty, &arg_ty, arg.span(), None);
                                             if let Err(diag) =
@@ -8288,7 +9917,7 @@ impl TypeChecker {
                             } else {
                                 for (arg, (_, param_ty)) in args.iter().zip(expected_params.iter())
                                 {
-                                    let arg_ty = self.infer_expr(arg);
+                                    let arg_ty = self.infer_expr_in(arg, param_ty);
                                     // LEDGER item 40: last point a concrete type exists before `any` erasure.
                                     self.note_arg_store(param_ty, &arg_ty, arg.span(), None);
                                     if let Err(diag) =
@@ -8439,7 +10068,7 @@ impl TypeChecker {
                             }
                             let mut arg_tys = Vec::with_capacity(args.len());
                             for (arg, expected_ty) in args.iter().zip(field_types.iter()) {
-                                let arg_ty = self.infer_expr(arg);
+                                let arg_ty = self.infer_expr_in(arg, expected_ty);
                                 let expected_instantiated = if var_map.is_empty() {
                                     expected_ty.clone()
                                 } else {
@@ -8520,6 +10149,31 @@ impl TypeChecker {
                                     // impl's `T` to `any` through the receiver.
                                     self.note_arg_witnesses(self_ty, &obj_ty, *span);
                                     let _ = self.engine.unify(self_ty, &obj_ty, *span);
+                                } else if let (
+                                    Type::Struct { name: a, generics: ga },
+                                    Type::Struct { name: b, generics: gb },
+                                )
+                                | (
+                                    Type::Enum { name: a, generics: ga },
+                                    Type::Enum { name: b, generics: gb },
+                                ) = (self_ty, &obj_ty)
+                                {
+                                    // A bare `self` of `impl<T> Box<T>` carries no generics
+                                    // (the AST keeps no impl target arguments), so the impl's
+                                    // `T` was never bound to the receiver's and `-> T` came
+                                    // back an open variable. The impl generics line up
+                                    // positionally with the receiver's type arguments.
+                                    if a == b
+                                        && ga.is_empty()
+                                        && !gb.is_empty()
+                                        && sig.generic_var_ids.len() == gb.len()
+                                    {
+                                        for (old, arg) in sig.generic_var_ids.iter().zip(gb.iter()) {
+                                            if let Some(new) = var_map.get(old) {
+                                                let _ = self.engine.unify(&Type::Var(*new), arg, *span);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             inst_params.iter().skip(1).cloned().collect()
@@ -8538,7 +10192,7 @@ impl TypeChecker {
                             );
                         } else {
                             for (arg, param_ty) in args.iter().zip(expected_params.iter()) {
-                                let arg_ty = self.infer_expr(arg);
+                                let arg_ty = self.infer_expr_in(arg, param_ty);
                                 // LEDGER item 40: last point a concrete type exists before `any` erasure.
                                 self.note_arg_store(param_ty, &arg_ty, arg.span(), None);
                                 if let Err(diag) = self.engine.unify(param_ty, &arg_ty, arg.span())
@@ -8670,7 +10324,7 @@ impl TypeChecker {
                             );
                         } else {
                             for (arg, param_ty) in args.iter().zip(fn_params.iter()) {
-                                let arg_ty = self.infer_expr(arg);
+                                let arg_ty = self.infer_expr_in(arg, param_ty);
                                 // LEDGER item 40: last point a concrete type exists before `any` erasure.
                                 self.note_arg_store(param_ty, &arg_ty, arg.span(), None);
                                 if let Err(diag) = self.engine.unify(param_ty, &arg_ty, arg.span())
@@ -8738,7 +10392,7 @@ impl TypeChecker {
                         }
                         let mut arg_tys = Vec::with_capacity(args.len());
                         for (arg, expected_ty) in args.iter().zip(field_types.iter()) {
-                            let arg_ty = self.infer_expr(arg);
+                            let arg_ty = self.infer_expr_in(arg, expected_ty);
                             let expected_instantiated = if var_map.is_empty() {
                                 expected_ty.clone()
                             } else {
@@ -8826,7 +10480,7 @@ impl TypeChecker {
                         );
                     } else {
                         for (arg, param_ty) in args.iter().zip(expected_params.iter()) {
-                            let arg_ty = self.infer_expr(arg);
+                            let arg_ty = self.infer_expr_in(arg, param_ty);
                             // LEDGER item 40: last point a concrete type exists before `any` erasure.
                             self.note_arg_store(param_ty, &arg_ty, arg.span(), None);
                             if let Err(diag) = self.engine.unify(param_ty, &arg_ty, arg.span()) {
@@ -8891,7 +10545,7 @@ impl TypeChecker {
                         );
                     } else {
                         for (i, (arg, param_ty)) in args.iter().zip(params.iter()).enumerate() {
-                            let arg_ty = self.infer_expr(arg);
+                            let arg_ty = self.infer_expr_in(arg, param_ty);
                             // LEDGER item 40: last point a concrete type exists before `any` erasure.
                             // A module-qualified call names the plain function, so the stdlib's own
                             // `any` bridge API (`result::unwrap_or(r, "d")`) is classified as such.
@@ -8942,18 +10596,40 @@ impl TypeChecker {
                     // the pure row and the privileged element's row was
                     // dropped (LEDGER root R2). Every element unifies into
                     // the slot and widens it.
-                    let first_ty = if skip_unify {
+                    let mut first_ty = if skip_unify {
                         first_ty
                     } else {
                         self.engine.literal_slot_type(&first_ty)
                     };
+                    let mut elem_tys = vec![first_ty.clone()];
+                    // Two integer elements that do not unify are held back: the element-type
+                    // check below reports them once, asking for an annotation (follow-up 16).
+                    let mut int_mismatches = Vec::new();
                     for elem in &elements[1..] {
                         let elem_ty = self.infer_expr(elem);
+                        elem_tys.push(elem_ty.clone());
                         if !skip_unify {
                             if let Err(diag) = self.engine.unify(&first_ty, &elem_ty, *span) {
-                                self.diagnostics.push(diag);
+                                if self.engine.resolve(&first_ty).is_integer() && self.engine.resolve(&elem_ty).is_integer() {
+                                    int_mismatches.push(diag);
+                                } else {
+                                    self.diagnostics.push(diag);
+                                }
                             }
+                            // the widest literal type wins: `[5, 18446744073709551615]` is `[u64]`
+                            let erv = Some(self.rv_at(elem.span()));
+                            first_ty = self.widen_join(&first_ty, &elem_ty, &erv);
                         }
+                    }
+                    let before = self.diagnostics.len();
+                    if !skip_unify && !self.typed_join_lits.contains(span) {
+                        let parts: Vec<JoinPart<'_>> = elements.iter().map(JoinPart::Expr).collect();
+                        if let Some(t) = self.typed_int_join(JoinKind::Array, &parts, &elem_tys) {
+                            first_ty = t;
+                        }
+                    }
+                    if self.diagnostics.len() == before {
+                        self.diagnostics.extend(int_mismatches);
                     }
                     Type::Array {
                         element: Box::new(first_ty),
@@ -9046,8 +10722,26 @@ impl TypeChecker {
                     // lookup once, O(n), and reuse it for every literal field.
                     let field_map: std::collections::HashMap<&str, &Type> =
                         def.fields.iter().map(|(n, t)| (n.as_str(), t)).collect();
+                    // A generic literal landing in a declared `Box2<u64>` slot: its type arguments are
+                    // the slot's, so each field expects the instantiated field type.
+                    if let Some(Type::Struct { name: sn, generics: sg }) = self.call_slots.get(span).map(|t| self.engine.resolve(t)) {
+                        if sn == *name && sg.len() == fresh_generics.len() {
+                            for (f, g) in fresh_generics.iter().zip(sg.iter()) {
+                                if !matches!(self.engine.resolve(g), Type::Var(_) | Type::Error) {
+                                    let _ = self.engine.unify(f, g, *span);
+                                }
+                            }
+                        }
+                    }
                     for (fname, fexpr) in fields {
-                        let expr_ty = self.infer_expr(fexpr);
+                        let expr_ty = match field_map.get(fname.as_str()).copied() {
+                            Some(t) if var_map.is_empty() => self.infer_expr_in(fexpr, t),
+                            Some(t) => {
+                                let inst = self.engine.instantiate(t, &var_map);
+                                self.infer_expr_in(fexpr, &inst)
+                            }
+                            None => self.infer_expr(fexpr),
+                        };
                         if let Some(expected_ty) = field_map.get(fname.as_str()).copied()
                         {
                             let expected_instantiated = if var_map.is_empty() {
@@ -9344,10 +11038,29 @@ impl TypeChecker {
                             // typing the whole `if` by its first arm dropped the
                             // other arm's row.
                             let joined = self.engine.literal_slot_type(&then_ty);
+                            // Two integer branches that do not unify are held back: the join
+                            // check below reports them once, asking for an annotation.
+                            let mut int_mismatch = None;
                             if let Err(diag) = self.engine.unify(&joined, &else_ty, *span) {
-                                self.diagnostics.push(diag);
+                                if self.engine.resolve(&joined).is_integer() && self.engine.resolve(&else_ty).is_integer() {
+                                    int_mismatch = Some(diag);
+                                } else {
+                                    self.diagnostics.push(diag);
+                                }
                             }
-                            joined
+                            let else_rv = self.block_rv(else_blk);
+                            let mut out = self.widen_join(&joined, &else_ty, &else_rv);
+                            let before = self.diagnostics.len();
+                            if !self.typed_join_lits.contains(span) {
+                                let parts = [JoinPart::Block(then_branch), JoinPart::Block(else_blk)];
+                                if let Some(t) = self.typed_int_join(JoinKind::If, &parts, &[then_ty.clone(), else_ty.clone()]) {
+                                    out = t;
+                                }
+                            }
+                            if self.diagnostics.len() == before {
+                                self.diagnostics.extend(int_mismatch);
+                            }
+                            out
                         }
                     }
                 } else {
@@ -9473,10 +11186,23 @@ impl TypeChecker {
                     }
                 }
                 let mut result_ty: Option<Type> = None;
+                // The non-diverging arms and their types, for the order-independent join below.
+                let mut join_parts: Vec<JoinPart<'_>> = Vec::new();
+                let mut join_tys: Vec<Type> = Vec::new();
+                let mut int_mismatches = Vec::new();
                 for arm in arms {
                     self.env.push_scope();
                     self.check_arm_variant_typo(&arm.pattern, &subject_ty);
                     self.bind_pattern(&arm.pattern, &subject_ty);
+                    // The guard is an expression like any other, typed with the pattern's
+                    // bindings in scope: an undefined name is an error, it must be `bool`, and
+                    // the range and constant-folding rules apply inside it.
+                    if let Some(g) = &arm.guard {
+                        let gty = self.infer_expr(g);
+                        if let Err(diag) = self.engine.unify(&Type::Bool, &gty, g.span()) {
+                            self.diagnostics.push(diag);
+                        }
+                    }
                     let arm_ty = self.infer_expr(&arm.body);
                     // An arm body that diverges (always returns/throws) does
                     // not contribute to the match expression's type.  This
@@ -9490,15 +11216,32 @@ impl TypeChecker {
                         continue;
                     }
 
-                    if let Some(ref first) = result_ty {
-                        if let Err(diag) = self.engine.unify(first, &arm_ty, *span) {
-                            self.diagnostics.push(diag);
+                    join_parts.push(JoinPart::Expr(&arm.body));
+                    join_tys.push(arm_ty.clone());
+                    if let Some(first) = result_ty.clone() {
+                        if let Err(diag) = self.engine.unify(&first, &arm_ty, *span) {
+                            if self.engine.resolve(&first).is_integer() && self.engine.resolve(&arm_ty).is_integer() {
+                                int_mismatches.push(diag);
+                            } else {
+                                self.diagnostics.push(diag);
+                            }
                         }
+                        let arv = Some(self.rv_at(arm.body.span()));
+                        result_ty = Some(self.widen_join(&first, &arm_ty, &arv));
                     } else {
                         // The value is ONE OF the arms: a function value's row
                         // is the union of all of them (LEDGER root R2).
                         result_ty = Some(self.engine.literal_slot_type(&arm_ty));
                     }
+                }
+                let before = self.diagnostics.len();
+                if !self.typed_join_lits.contains(span) {
+                    if let Some(t) = self.typed_int_join(JoinKind::Match, &join_parts, &join_tys) {
+                        result_ty = Some(t);
+                    }
+                }
+                if self.diagnostics.len() == before {
+                    self.diagnostics.extend(int_mismatches);
                 }
 
                 // --- Exhaustiveness check ---
@@ -9922,7 +11665,26 @@ impl TypeChecker {
             }
         }
         let left_ty = self.infer_expr(left);
-        let right_ty = self.infer_expr(right);
+        // A generic call beside a u64 operand lands in u64 (`x + id(id(MAX))`).
+        let right_ty = if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor)
+            && matches!(self.engine.resolve(&left_ty), Type::U64)
+        {
+            self.infer_expr_in(right, &left_ty)
+        } else {
+            self.infer_expr(right)
+        };
+        // The range rule for a binary operator (D1): a literal-derived operand meets the OTHER
+        // operand's type (`a + 300` with `a: u8`); one that does not fit a narrow operand WIDENS
+        // arithmetic and comparison (never truncated; the widened arithmetic carries its computed
+        // range to the slot it flows into); everywhere else it is E0111.
+        self.ranges.remove(&span);
+        self.d1_types.remove(&span);
+        if !matches!(op, BinOp::Pow | BinOp::And | BinOp::Or | BinOp::Pipe | BinOp::MatMul) {
+            if let Some(rv) = self.binop_range(op, span, left.span(), right.span(), &left_ty, &right_ty) {
+                self.ranges.insert(span, rv);
+            }
+        }
+        self.narrow_const_op(op, left, right, span);
 
         match op {
             // Arithmetic: both sides must be the same numeric type.
@@ -10139,6 +11901,75 @@ fn is_flowable_param_type(ty: &Type) -> bool {
 
 /// Does a (fully resolved) type contain a `Result<T, E>` anywhere -- itself, or
 /// as an array / map / tuple / `Option` / generic-argument element?
+/// Does `ty` carry a `u64` as a payload type argument (`Option<u64>`, `Box2<u64>`, `[Option<u64>]`)?
+/// The MIR types an exported EXPRESSION (a `match` scrutinee, an interpolated part, an argument) from its
+/// own inference, which reads a literal above i64::MAX as i64: such an expression needs the checker's type.
+/// (An unannotated `let` no longer needs this: every let takes the checker's type, see `exports_checker_type`.)
+fn type_has_u64_payload(ty: &Type) -> bool {
+    fn has_u64(t: &Type) -> bool {
+        match t {
+            Type::U64 => true,
+            Type::Option { inner } => has_u64(inner),
+            Type::Result { ok, err } => has_u64(ok) || has_u64(err),
+            Type::Enum { generics, .. } | Type::Struct { generics, .. } => generics.iter().any(has_u64),
+            Type::Array { element, .. } | Type::Set { element } => has_u64(element),
+            Type::Tuple { elements } => elements.iter().any(has_u64),
+            Type::Map { key, value } => has_u64(key) || has_u64(value),
+            _ => false,
+        }
+    }
+    match ty {
+        Type::Option { inner } => has_u64(inner),
+        Type::Result { ok, err } => has_u64(ok) || has_u64(err),
+        Type::Enum { generics, .. } | Type::Struct { generics, .. } => generics.iter().any(has_u64),
+        Type::Array { element, .. } | Type::Set { element } => type_has_u64_payload(element),
+        Type::Tuple { elements } => elements.iter().any(type_has_u64_payload),
+        Type::Map { key, value } => type_has_u64_payload(key) || type_has_u64_payload(value),
+        _ => false,
+    }
+}
+
+/// Does the checker's resolved type of an unannotated `let` (or of an exported expression) go
+/// to the MIR? Every type does, except an integer other than u64: the type engine unifies integer
+/// types loosely and does not apply the D1 widening of constant operands (`let f = b + 100` with
+/// `b: u8` is a u8 for the program, an i64 for the engine; `max(a, 300)` the reverse), so the MIR's
+/// own inference stays the judge of those. A u64 is exported: a literal above i64::MAX, a join, a
+/// generic return bound to u64 are decided by the checker and the MIR cannot see them.
+/// Which join `typed_int_join` judges, for its diagnostic.
+#[derive(Clone, Copy)]
+enum JoinKind {
+    Array,
+    If,
+    Match,
+}
+
+fn exports_checker_type(ty: &Type, actors: &std::collections::HashSet<String>) -> bool {
+    (!ty.is_integer() || matches!(ty, Type::U64)) && !type_mentions_actor(ty, actors)
+}
+
+/// An actor handle is erased to an i64 in the MIR (its calls dispatch by that erased type), so a
+/// type that names an actor is never exported.
+fn type_mentions_actor(ty: &Type, actors: &std::collections::HashSet<String>) -> bool {
+    match ty {
+        Type::Struct { name, generics } | Type::Enum { name, generics } => {
+            actors.contains(name) || generics.iter().any(|g| type_mentions_actor(g, actors))
+        }
+        Type::Array { element, .. } | Type::Set { element } | Type::Option { inner: element } => {
+            type_mentions_actor(element, actors)
+        }
+        Type::Tuple { elements } => elements.iter().any(|e| type_mentions_actor(e, actors)),
+        Type::Map { key, value } => type_mentions_actor(key, actors) || type_mentions_actor(value, actors),
+        Type::Result { ok, err } => type_mentions_actor(ok, actors) || type_mentions_actor(err, actors),
+        Type::Function { params, ret, .. } => {
+            params.iter().any(|p| type_mentions_actor(p, actors)) || type_mentions_actor(ret, actors)
+        }
+        Type::Reference { inner, .. } | Type::Shared { inner } | Type::Weak { inner } | Type::Pointer { inner, .. } => {
+            type_mentions_actor(inner, actors)
+        }
+        _ => false,
+    }
+}
+
 fn type_mentions_result(ty: &Type) -> bool {
     match ty {
         Type::Result { .. } => true,
@@ -10278,8 +12109,8 @@ fn concrete_type_to_type_expr(ty: &Type) -> Option<TypeExpr> {
 
 thread_local! {
     /// Names (as merged into the compiled module) of the functions that came
-    /// from the stdlib, filled by the driver's import resolution. Spans cannot
-    /// tell stdlib code from user code (every module is lexed with file id 0).
+    /// from the stdlib, filled by the driver's import resolution. (A span's file
+    /// id tells modules apart, not which of them is the stdlib.)
     static STDLIB_FNS: std::cell::RefCell<std::collections::HashSet<String>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
 }
@@ -12811,19 +14642,85 @@ fn type_check_with_lambda_params_inner(
             continue;
         }
         let mut resolved = checker.engine.resolve(ty);
-        if !type_mentions_result(&resolved) {
-            continue;
-        }
         if !*in_generic {
             resolved = default_open_vars(&resolved, &open_roots);
+        }
+        if !exports_checker_type(&resolved, &checker.actor_names) {
+            continue;
         }
         if let Some(te) = concrete_type_to_type_expr(&resolved) {
             let_types.insert(*span, te);
         }
     }
-    // Every module is lexed with file id 0, so a scrutinee in an imported module
-    // can share a span with one in the user's file. Two records at one span that
-    // resolve to different types are ambiguous: export neither.
+    // Two lets at one span that resolve to different types: export neither. (Every module has its own
+    // file id, so two modules no longer share a span; this guards a span recorded twice in one module.)
+    for (span, prev) in checker.let_type_collisions.iter() {
+        let a = format!("{:?}", checker.engine.resolve(prev));
+        if let Some(cur) = checker.resolved_let_types.get(span) {
+            if format!("{:?}", checker.engine.resolve(cur)) != a {
+                let_types.remove(span);
+            }
+        }
+    }
+    for (span, ty) in checker.resolved_let_types.iter() {
+        if let Some((cur, _)) = checker.resolved_result_lets.get(span) {
+            if format!("{:?}", checker.engine.resolve(cur)) != format!("{:?}", checker.engine.resolve(ty)) {
+                let_types.remove(span);
+            }
+        }
+    }
+    for (span, prev) in checker.let_collisions.iter() {
+        let a = format!("{:?}", checker.engine.resolve(prev));
+        if let Some((cur, _)) = checker.resolved_result_lets.get(span) {
+            if format!("{:?}", checker.engine.resolve(cur)) != a {
+                let_types.remove(span);
+            }
+        }
+    }
+    // A call whose checked type is u64 (a generic return bound to u64, `b.get() / 2`), and a call
+    // that is the receiver of another method call (`nb.get().get()`): the MIR types a call from
+    // its own inference, which does not instantiate a generic return. A span with two different
+    // types (two modules) is exported as neither.
+    for (calls, file, u64_only) in [
+        (&checker.u64_call_spans, TypeChecker::EXPR_TYPE_FILE, true),
+        (&checker.recv_call_spans, TypeChecker::RECV_TYPE_FILE, false),
+    ] {
+        let mut seen: std::collections::HashMap<Span, (String, Type)> = std::collections::HashMap::new();
+        let mut amb: std::collections::HashSet<Span> = std::collections::HashSet::new();
+        for (span, ty) in calls.iter() {
+            let r = checker.engine.resolve(ty);
+            let k = format!("{r:?}");
+            match seen.get(span) {
+                Some((k0, _)) if *k0 != k => {
+                    amb.insert(*span);
+                }
+                Some(_) => {}
+                None => {
+                    seen.insert(*span, (k, r));
+                }
+            }
+        }
+        for (span, (_, r)) in seen {
+            if amb.contains(&span) {
+                continue;
+            }
+            let key = TypeChecker::export_key(file, span);
+            if u64_only {
+                if matches!(r, Type::U64) {
+                    let_types.entry(key).or_insert(TypeExpr::Simple { name: "u64".to_string(), span });
+                }
+            } else if exports_checker_type(&r, &checker.actor_names) {
+                if let Some(te) = concrete_type_to_type_expr(&r) {
+                    let_types.entry(key).or_insert(te);
+                }
+            }
+        }
+    }
+    for sp in checker.ctx_join_keys.iter() {
+        let key = TypeChecker::export_key(TypeChecker::JOIN_CTX_FILE, *sp);
+        let_types.insert(key, TypeExpr::Simple { name: "i64".to_string(), span: *sp });
+    }
+    // Two records at one span that resolve to different types are ambiguous: export neither.
     {
         let mut seen: std::collections::HashMap<Span, (String, Option<TypeExpr>)> =
             std::collections::HashMap::new();
@@ -12834,7 +14731,10 @@ fn type_check_with_lambda_params_inner(
                 resolved = default_open_vars(&resolved, &open_roots);
             }
             let key = format!("{resolved:?}");
-            let te = if type_mentions_result(&resolved) || checker.forced_export_spans.contains(span) {
+            let te = if type_mentions_result(&resolved)
+                || checker.forced_export_spans.contains(span)
+                || type_has_u64_payload(&resolved)
+            {
                 concrete_type_to_type_expr(&resolved)
             } else {
                 None
@@ -12851,7 +14751,7 @@ fn type_check_with_lambda_params_inner(
         }
         for (span, (_, te)) in seen {
             if let (Some(te), false) = (te, ambiguous.contains(&span)) {
-                let key = Span::new(TypeChecker::EXPR_TYPE_FILE, span.start, span.end);
+                let key = TypeChecker::export_key(TypeChecker::EXPR_TYPE_FILE, span);
                 let_types.entry(key).or_insert(te);
             }
         }
@@ -13131,6 +15031,104 @@ fn block_returns(block: &Block) -> bool {
 /// non-diverging arm supplies the result type).
 fn arm_body_diverges(body: &Expr) -> bool {
     expr_diverges(body)
+}
+
+/// The element of an indexed value: an array's element, a map's value, any tuple element.
+fn proj_elem(rv: &RVal) -> Option<RVal> {
+    match rv {
+        RVal::Arr(e) => Some((**e).clone()),
+        RVal::Map(_, v) => Some((**v).clone()),
+        RVal::Tup(v) => v.iter().cloned().fold(None, |a, b| match a {
+            None => Some(b),
+            Some(a) => Some(range::join(a, b)),
+        }),
+        RVal::Alt(alts) => alts.iter().filter_map(proj_elem).fold(None, |a, b| match a {
+            None => Some(b),
+            Some(a) => Some(range::join(a, b)),
+        }),
+        _ => None,
+    }
+}
+
+/// A field (`t.0`, `s.name`) of a tuple / struct value.
+fn proj_field(rv: &RVal, field: &str) -> Option<RVal> {
+    match rv {
+        RVal::Tup(v) => field.parse::<usize>().ok().and_then(|i| v.get(i).cloned()),
+        RVal::Struct(_, fs) => fs.iter().find(|(n, _)| n == field).map(|(_, v)| v.clone()),
+        RVal::Alt(alts) => alts.iter().filter_map(|a| proj_field(a, field)).fold(None, |a, b| match a {
+            None => Some(b),
+            Some(a) => Some(range::join(a, b)),
+        }),
+        _ => None,
+    }
+}
+
+fn bind_generic(binds: &mut std::collections::HashMap<u32, RVal>, id: u32, rv: RVal) {
+    let next = match binds.remove(&id) {
+        Some(prev) => range::join(prev, rv),
+        None => rv,
+    };
+    binds.insert(id, next);
+}
+
+/// Bind the generic parameters of the declared parameter type `pt` from the value `rv` passed for it.
+fn extract_binds(pt: &Type, rv: &RVal, gen: &[u32], binds: &mut std::collections::HashMap<u32, RVal>) {
+    match (pt, rv) {
+        (Type::Var(id), _) if gen.contains(id) => bind_generic(binds, *id, rv.clone()),
+        (_, RVal::Alt(alts)) => {
+            for a in alts {
+                extract_binds(pt, a, gen, binds);
+            }
+        }
+        (Type::Function { ret, .. }, RVal::Closure(r)) => extract_binds(ret, r, gen, binds),
+        (Type::Array { element, .. }, RVal::Arr(e)) | (Type::Set { element }, RVal::Arr(e)) => {
+            extract_binds(element, e, gen, binds)
+        }
+        (Type::Tuple { elements }, RVal::Tup(v)) if elements.len() == v.len() => {
+            for (t, e) in elements.iter().zip(v.iter()) {
+                extract_binds(t, e, gen, binds);
+            }
+        }
+        (Type::Map { key, value }, RVal::Map(k, v)) => {
+            extract_binds(key, k, gen, binds);
+            extract_binds(value, v, gen, binds);
+        }
+        (Type::Option { inner }, RVal::Ctor(n, a)) if matches!(n.as_str(), "Some" | "some") && a.len() == 1 => {
+            extract_binds(inner, &a[0], gen, binds)
+        }
+        (Type::Result { ok, .. }, RVal::Ctor(n, a)) if n == "Ok" && a.len() == 1 => extract_binds(ok, &a[0], gen, binds),
+        (Type::Result { err, .. }, RVal::Ctor(n, a)) if n == "Err" && a.len() == 1 => extract_binds(err, &a[0], gen, binds),
+        _ => {}
+    }
+}
+
+/// The value of a generic function's result: its return type with the bound parameters substituted.
+fn build_ret(rt: &Type, binds: &std::collections::HashMap<u32, RVal>) -> Option<RVal> {
+    match rt {
+        Type::Var(id) => binds.get(id).cloned(),
+        Type::Array { element, .. } | Type::Set { element } => {
+            build_ret(element, binds).map(|e| RVal::Arr(Box::new(e)))
+        }
+        Type::Tuple { elements } => {
+            let parts: Vec<Option<RVal>> = elements.iter().map(|t| build_ret(t, binds)).collect();
+            if parts.iter().all(|p| p.is_none()) {
+                None
+            } else {
+                Some(RVal::Tup(parts.into_iter().map(|p| p.unwrap_or(RVal::Unk)).collect()))
+            }
+        }
+        Type::Map { key, value } => match (build_ret(key, binds), build_ret(value, binds)) {
+            (None, None) => None,
+            (k, v) => Some(RVal::Map(Box::new(k.unwrap_or(RVal::Unk)), Box::new(v.unwrap_or(RVal::Unk)))),
+        },
+        Type::Option { inner } => build_ret(inner, binds).map(|x| RVal::Ctor("Some".to_string(), vec![x])),
+        Type::Result { ok, err } => {
+            let a = build_ret(ok, binds).map(|x| RVal::Ctor("Ok".to_string(), vec![x]));
+            let b = build_ret(err, binds).map(|x| RVal::Ctor("Err".to_string(), vec![x]));
+            TypeChecker::join_opt(a, b)
+        }
+        _ => None,
+    }
 }
 
 /// Returns true if a block's control flow always diverges (throws or

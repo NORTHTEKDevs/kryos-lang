@@ -1,0 +1,43 @@
+// A wide tuple entering a narrower tuple slot through a call argument, a return, a closure
+// parameter, a method, an `if` join: truncated at the entry, so widening afterwards keeps it.
+fn big() -> (i64, i64) { return (5000000000, 1) }
+fn ret_n() -> (i32, i32) { return big() }
+fn ret_u() -> (u8, u8) { return big() }
+fn arg_n(t: (i32, i32)) -> (i64, i64) {
+    let w: (i64, i64) = t
+    return w
+}
+fn arg_k(t: (i32, i32)) -> i64 {
+    let k: i64 = t.0
+    return k
+}
+fn arg_u(t: (u8, u8)) -> (i64, i64) {
+    let w: (i64, i64) = t
+    return w
+}
+fn pick(c: bool) -> (i32, i32) {
+    if c { return big() }
+    return (3, 4)
+}
+fn main() {
+    let a = arg_n(big())
+    println("arg {a.0} {a.1}")
+    println("argk {arg_k(big())}")
+    let au = arg_u(big())
+    println("argu {au.0} {au.1}")
+    let r: (i64, i64) = ret_n()
+    println("ret {r.0}")
+    let ru: (i64, i64) = ret_u()
+    println("retu {ru.0}")
+    let cl = |t: (i32, i32)| -> (i64, i64) {
+        let w: (i64, i64) = t
+        return w
+    }
+    let c1 = cl(big())
+    println("closure {c1.0}")
+    let p: (i64, i64) = pick(true)
+    println("join {p.0}")
+    let q = ret_n()
+    let qk: i64 = q.0
+    println("retread {q.0} {qk}")
+}

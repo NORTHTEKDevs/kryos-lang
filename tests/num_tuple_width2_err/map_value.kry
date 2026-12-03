@@ -1,0 +1,4 @@
+fn main() {
+    let m: map<str, u8> = {"k": 300}
+    println("{m["k"]}")
+}

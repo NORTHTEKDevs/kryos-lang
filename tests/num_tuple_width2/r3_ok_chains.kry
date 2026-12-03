@@ -1,0 +1,26 @@
+fn g() -> u8 { return 1 }
+fn main() {
+ let a: u8 = 1
+ let x: i64 = a + 1 + 200
+ println("{x}")
+ let y: i64 = a + 1 + 300
+ println("{y}")
+ let z: i64 = (a + 1) + 300
+ println("{z}")
+ let w: i64 = 300 + (a + 1)
+ println("{w}")
+ let v: i64 = (a * 2) + 300
+ println("{v}")
+ let u: u16 = a + 1 + 300
+ println("{u}")
+ let t: i64 = g() + 1 + 300
+ println("{t}")
+ let s: u8 = a + 1 + 200
+ println("{s}")
+ let r: i64 = (a + 300) + 1
+ println("{r}")
+ let q = a + 1 + 300
+ println("{q}")
+ let o: u8 = a + 250 + 4
+ println("{o}")
+}

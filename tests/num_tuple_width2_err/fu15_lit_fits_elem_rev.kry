@@ -1,0 +1,5 @@
+fn main() {
+    let b: u8 = 2
+    let a = [300, b]
+    println("{a[0]}")
+}

@@ -1,0 +1,6 @@
+// expect: E0115
+// unary minus on a constant cast to u64 has no value
+fn main() {
+    let a: u64 = -(5 as u64)
+    println("{a}")
+}

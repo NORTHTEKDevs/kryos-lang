@@ -1,0 +1,6 @@
+// expect: E0115
+// a constant shift amount of 64 beside a varying u64 has no defined result (was: hardware-masked)
+fn main() {
+    let x: u64 = 18446744073709551615
+    println("{x >> 64}")
+}

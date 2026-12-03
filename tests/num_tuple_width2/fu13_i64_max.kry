@@ -1,0 +1,44 @@
+fn main() {
+    let mut vals = []
+    let mut n = 0
+    for i in 9223372036854775805..=9223372036854775807 {
+        n = n + 1
+        if n > 6 {
+            break
+        }
+        vals.push(i)
+    }
+    println("lit {n} {vals[0]} {vals[1]} {vals[2]} {len(vals)}")
+    let hi: i64 = 9223372036854775807
+    let lo: i64 = hi - 2
+    let mut n2 = 0
+    let mut last: i64 = 0
+    for i in lo..=hi {
+        n2 = n2 + 1
+        last = i
+        if n2 > 6 {
+            break
+        }
+    }
+    println("var {n2} {last}")
+    let mut n3 = 0
+    for i in -9223372036854775808..=-9223372036854775806 {
+        n3 = n3 + 1
+        if n3 > 6 {
+            break
+        }
+        println("min {i}")
+    }
+    println("minn {n3}")
+    let mn: i64 = -9223372036854775807 - 1
+    let mut n4 = 0
+    let mut s = 0
+    for i in mn..=mn + 2 {
+        n4 = n4 + 1
+        if n4 > 6 {
+            break
+        }
+        s = s + (i % 10)
+    }
+    println("minvar {n4} {s}")
+}

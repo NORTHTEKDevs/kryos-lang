@@ -9,7 +9,7 @@
 //!
 //! When you add or rename an error code in `codes.rs`, add or update its entry
 //! here too. The `explain()` function returns `None` for codes without a
-//! long-form article — those still print the short diagnostic in compiler
+//! long-form article - those still print the short diagnostic in compiler
 //! output, they just lack a `--explain` page.
 
 /// Look up the long-form explanation for an error code. Code lookup is
@@ -35,6 +35,7 @@ pub fn explain(code: &str) -> Option<&'static str> {
         "E0112" => Some(E0112),
         "E0113" => Some(E0113),
         "E0114" => Some(E0114),
+        "E0115" => Some(E0115),
         "E0100" => Some(E0100),
         "E0101" => Some(E0101),
         "E0102" => Some(E0102),
@@ -90,6 +91,7 @@ pub fn list() -> Vec<(&'static str, &'static str)> {
         ("E0112", "non-exhaustive match"),
         ("E0113", "generic monomorphization resource limit exceeded"),
         ("E0114", "capability-modelled name that is not a callable builtin"),
+        ("E0115", "constant expression error"),
         ("E0100", "type mismatch"),
         ("E0101", "unknown type"),
         ("E0102", "undefined variable"),
@@ -728,6 +730,58 @@ Fixes:
 
 Exhaustiveness makes adding a new enum variant a compile error at every
 match that must handle it, rather than a silent fall-through at runtime.
+"#;
+
+const E0115: &str = r#"E0115: constant expression error
+
+An arithmetic expression whose operands are all integer constants is evaluated
+by the compiler in the type the program computes it in, step by step, with
+checked arithmetic: u64 when it lands in a u64 context (a `u64` slot, a `u64`
+parameter of a generic call decided as u64, a match guard or comparison next
+to a varying `u64` value, the amount of a shift of a `u64` value) and contains
+no negated constant, i64 everywhere else. It is an error when a step has no
+value in that type. The message names the step and its type:
+
+    let a = 5 / 0                           // division (or remainder) by zero
+    let b: i64 = 9223372036854775807 + 1    // `9223372036854775807 + 1` overflows `i64`
+    let c: i64 = (9223372036854775807 * 2) / 4  // the step `9223372036854775807 * 2` overflows
+    let d: i64 = -9223372036854775808 / -1  // i64::MIN / -1 (also % -1, abs, -)
+    let e: u64 = 18446744073709551615 + 1   // `18446744073709551615 + 1` overflows `u64`
+    let f: u64 = 3 - 5 + 10                 // `3 - 5` underflows u64 (as in Rust)
+    let g = (9223372036854775807 + 1) as u64  // `as` does not change the type inside
+    let h: i64 = 1 << 64                    // shift amount outside 0..=63
+    let i: i64 = 5 << 62                    // set bits are shifted out of 64 bits
+    let x: u64 = 7
+    let j = x >> 64                         // a constant amount beside a value, too
+    let K: u64 = 18446744073709551615       // a top-level constant keeps its type:
+    let k1 = K + 1                          // `18446744073709551615 + 1` overflows `u64` (also K * 2)
+    let Z: u64 = 0
+    let k2 = Z - 1                          // `0 - 1` underflows `u64`
+    let k3 = -K                             // a u64 has no negation (also `-(5 as u64)`)
+    let k4: u8 = (1 as u8) << 8             // a set bit leaves the u8 (also a u8 constant `U << 1`)
+    let k5 = (255 as u8) + 1                // narrow constants are checked in their type (`(0 as u8) - 1`, `(16 as u8) * 16`)
+    let k6 = (1 as u8) << 4 << 4            // a chain folds step by step; `(1 as i8) << 7` is fine (-128), `(3 as i8) << 7` is not
+    let k7 = (-127 as i8) - 2               // `-127 as i8` is a narrow constant (`-(127 as i8)`); also `(-2 as i8) << 7`
+    let k8 = -(-128 as i8)                  // negating the minimum of a type (also `-N` with `let N: i8 = -128`)
+
+An operand that is not a value of the operation's type (a literal above
+i64::MAX in an i64 operation: `let x: i64 = (18446744073709551615 - 1) / 2`)
+and a value that does not fit the slot it lands in (`let x: u8 = 1 << 8`) are
+E0111. `let x: u64 = 18446744073709551615 / 2` is 9223372036854775807.
+A literal is typed from its own value: above i64::MAX it is a u64 wherever it
+appears (`id(18446744073709551615)` binds `T` to u64), above u64::MAX it is an
+error, and in an i64 or narrower slot it is E0111 (a type mismatch).
+Constants are never silently wrapped.
+
+Fixes:
+  - reorder the operations so no intermediate step leaves the type
+    (`3 + 10 - 5` instead of `3 - 5 + 10` in u64);
+  - compute in u64 when no step is negative: land the value in a `u64` slot
+    (`let x: u64 = 9223372036854775807 * 2` is 18446744073709551614);
+  - wrap on purpose: `wrapping_add(a, b)`, `wrapping_sub(a, b)` and
+    `wrapping_mul(a, b)` are the i64 wrapping builtins
+    (`wrapping_mul(9223372036854775807, 2)` is -2), or an `as` cast on a
+    non-constant value.
 "#;
 
 const E0114: &str = r#"E0114: capability-modelled name that is not a callable builtin

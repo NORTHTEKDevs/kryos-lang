@@ -1,0 +1,21 @@
+// Follow-up 9: the u64 slot a generic call lands in passes through nested generic calls at any
+// depth (each level hands its argument the slot its own parameter has).
+fn id<T>(x: T) -> T {
+    x
+}
+fn half<T>(x: T) -> T {
+    x / 2
+}
+fn main() {
+    let a: u64 = id(id(18446744073709551615))
+    let b: u64 = id(id(id(18446744073709551615)))
+    let c: u64 = id(id(id(9223372036854775808 + 5)))
+    let d: u64 = id(id(id(id(id(id(id(id(18446744073709551615))))))))
+    println("{a} {b}")
+    println("{c} {d}")
+    let e: i64 = id(id(id(7)))
+    println("{e}")
+    let h: u64 = half(half(18446744073709551615))
+    let h3: u64 = half(half(half(18446744073709551615)))
+    println("{h} {h3}")
+}

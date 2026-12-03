@@ -1,0 +1,9 @@
+// Follow-up 10: chained constant shifts fold step by step; a chain whose every step keeps its bits is valid.
+let S: u8 = 2
+fn main() {
+    let a = (1 as u8) << 3 << 4
+    let b = ((1 as u8) << 3) << 4
+    let c = (S << 2) << 4
+    let d = (1 as i8) << 3 << 4
+    println("{a} {b} {c} {d}")
+}

@@ -1,0 +1,5 @@
+fn first<A, B>(p: (A, B)) -> A { return p.0 }
+fn main() {
+ let q: u8 = first((300, 1))
+ println("{q}")
+}

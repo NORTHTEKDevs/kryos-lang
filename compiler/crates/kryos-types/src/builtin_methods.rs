@@ -144,6 +144,16 @@ pub(crate) struct SugarKey {
 #[derive(Clone, Debug, Default)]
 pub struct BuiltinMethodSugar {
     sites: HashSet<SugarKey>,
+    /// Constant operations the checker folded as u64 (keyed by declaration and span), with
+    /// their value: each is replaced by that literal, so the backends (which compute a
+    /// literal-only `/ % >>` signed) produce exactly the folded value.
+    consts: std::collections::HashMap<(usize, Span), i64>,
+    /// The folded operations among `consts` whose operand is a top-level u64 constant: their
+    /// value is a u64 wherever it lands (`println("{K - 1}")`), so the replacement is `value as u64`.
+    typed_u64: HashSet<(usize, Span)>,
+    /// Constant arguments of a generic parameter the checker decided as u64 (keyed by
+    /// declaration and span): each is converted `as u64`, so the call is instantiated at u64.
+    u64_casts: HashSet<(usize, Span)>,
 }
 
 impl BuiltinMethodSugar {
@@ -164,6 +174,18 @@ impl BuiltinMethodSugar {
     pub(crate) fn remove(&mut self, key: &SugarKey) {
         self.sites.remove(key);
     }
+
+    pub(crate) fn insert_const(&mut self, key: (usize, Span), value: i64) {
+        self.consts.insert(key, value);
+    }
+
+    pub(crate) fn mark_const_u64(&mut self, key: (usize, Span)) {
+        self.typed_u64.insert(key);
+    }
+
+    pub(crate) fn insert_u64_cast(&mut self, key: (usize, Span)) {
+        self.u64_casts.insert(key);
+    }
 }
 
 /// Rewrite every call site in `sugar` from `recv.f(args)` into `f(recv, args)`,
@@ -172,9 +194,99 @@ impl BuiltinMethodSugar {
 /// capability / ownership / lowering passes with an accepted call still spelled
 /// as a method call.
 pub fn elaborate_builtin_methods(module: &mut Module, sugar: &BuiltinMethodSugar) -> Vec<Diagnostic> {
+    let mut diags = elaborate_consts(module, sugar);
+    diags.extend(elaborate_u64_casts(module, sugar));
     if sugar.is_empty() {
+        return diags;
+    }
+    diags.extend(elaborate_sites(module, sugar));
+    diags
+}
+
+/// Replace every constant operation the checker folded as u64 by its value (same span). A
+/// recorded operation that is not found is an internal error: the program must not reach the
+/// backends computing it another way.
+fn elaborate_consts(module: &mut Module, sugar: &BuiltinMethodSugar) -> Vec<Diagnostic> {
+    if sugar.consts.is_empty() {
         return Vec::new();
     }
+    let mut applied: HashSet<(usize, Span)> = HashSet::new();
+    let mut rewrite = |decl: usize, e: &mut Expr| {
+        let span = e.span();
+        let key = if sugar.consts.contains_key(&(decl, span)) { (decl, span) } else { (0, span) };
+        if let Some(&value) = sugar.consts.get(&key) {
+            if !matches!(e, Expr::IntLiteral { .. }) {
+                let lit = Expr::IntLiteral { value, span };
+                *e = if sugar.typed_u64.contains(&key) {
+                    Expr::Cast { expr: Box::new(lit), ty: kryos_ast::TypeExpr::Simple { name: "u64".to_string(), span }, span }
+                } else {
+                    lit
+                };
+            }
+            applied.insert(key);
+        }
+    };
+    walk_module(module, &mut rewrite);
+    let mut missing: Vec<&(usize, Span)> = sugar.consts.keys().filter(|k| !applied.contains(*k)).collect();
+    missing.sort_by_key(|(_, sp)| (sp.file_id, sp.start, sp.end));
+    missing
+        .into_iter()
+        .map(|(_, sp)| {
+            Diagnostic::error(
+                "internal compiler error: a constant operation folded as u64 could not be replaced by its value; stopping so no backend computes it another way".to_string(),
+            )
+            .with_label(*sp, "here")
+            .with_code(kryos_errors::codes::E0110)
+        })
+        .collect()
+}
+
+/// Convert every generic-call constant argument the checker decided as u64 into `arg as u64`
+/// (same span), after `elaborate_consts` replaced a folded operation by its value. A recorded
+/// argument that is not found is an internal error: the call must not be instantiated at i64.
+fn elaborate_u64_casts(module: &mut Module, sugar: &BuiltinMethodSugar) -> Vec<Diagnostic> {
+    if sugar.u64_casts.is_empty() {
+        return Vec::new();
+    }
+    let mut applied: HashSet<(usize, Span)> = HashSet::new();
+    let mut rewrite = |decl: usize, e: &mut Expr| {
+        let span = e.span();
+        let key = if sugar.u64_casts.contains(&(decl, span)) { (decl, span) } else { (0, span) };
+        // Post-order: the first node with the span is the innermost one; wrap it once.
+        if sugar.u64_casts.contains(&key) && applied.insert(key) {
+            let inner = std::mem::replace(e, Expr::IntLiteral { value: 0, span });
+            *e = Expr::Cast {
+                expr: Box::new(inner),
+                ty: kryos_ast::TypeExpr::Simple { name: "u64".to_string(), span },
+                span,
+            };
+        }
+    };
+    walk_module(module, &mut rewrite);
+    // A cast inside a constant operation `elaborate_consts` replaced by its value (`id(id(5)) + id(id(MAX))`
+    // folded as one u64 constant) has nothing left to convert: the value is already the u64 one.
+    let inside_folded = |sp: &Span| {
+        sugar
+            .consts
+            .keys()
+            .any(|(_, c)| c.file_id == sp.file_id && c.start <= sp.start && sp.end <= c.end && *c != *sp)
+    };
+    let mut missing: Vec<&(usize, Span)> =
+        sugar.u64_casts.iter().filter(|k| !applied.contains(*k) && !inside_folded(&k.1)).collect();
+    missing.sort_by_key(|(_, sp)| (sp.file_id, sp.start, sp.end));
+    missing
+        .into_iter()
+        .map(|(_, sp)| {
+            Diagnostic::error(
+                "internal compiler error: a constant argument decided as u64 could not be converted; stopping so the call is not instantiated at i64".to_string(),
+            )
+            .with_label(*sp, "here")
+            .with_code(kryos_errors::codes::E0110)
+        })
+        .collect()
+}
+
+fn elaborate_sites(module: &mut Module, sugar: &BuiltinMethodSugar) -> Vec<Diagnostic> {
     let mut applied: HashSet<SugarKey> = HashSet::new();
     let mut rewrite = |decl: usize, e: &mut Expr| {
         let key = match e {

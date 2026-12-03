@@ -431,6 +431,24 @@ pub fn stdlib_dir_fingerprint(importing_file: &Path) -> String {
         .unwrap_or_else(|| "none".to_string())
 }
 
+thread_local! {
+    static MODULE_FILE_IDS: RefCell<std::collections::HashMap<PathBuf, u32>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+/// File ids of imported modules start here, clear of the ids a compilation's own `SourceMap`
+/// hands out (0 for the file being compiled) and of the checker's export tags (the top bits).
+pub const MODULE_FILE_ID_BASE: u32 = 1 << 20;
+
+fn module_file_id(path: &Path) -> u32 {
+    let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    MODULE_FILE_IDS.with(|m| {
+        let mut m = m.borrow_mut();
+        let next = MODULE_FILE_ID_BASE + m.len() as u32;
+        *m.entry(key).or_insert(next)
+    })
+}
+
 /// Parse a module file and return its AST.
 fn parse_module_file(path: &Path) -> Result<(Module, kryos_errors::SourceMap), ResolveError> {
     let source = crate::read_source(path).map_err(|e| ResolveError::ReadError {
@@ -440,7 +458,11 @@ fn parse_module_file(path: &Path) -> Result<(Module, kryos_errors::SourceMap), R
     record_read_source(path, &source);
 
     let mut source_map = kryos_errors::SourceMap::default();
-    let file_id = source_map.add_file(path.to_string_lossy().to_string(), source.clone());
+    source_map.add_file(path.to_string_lossy().to_string(), source.clone());
+    // Every module gets its own file id in its source positions: the checker exports types to the
+    // MIR keyed by span, and two modules lexed with one id shared spans (a user `let` took the type
+    // of a stdlib `let` at the same offsets). The id is stable per path within a process.
+    let file_id = module_file_id(path);
     let tokens = Lexer::new(&source, file_id).tokenize();
 
     let module = parse(tokens).map_err(|diags| ResolveError::ParseError {

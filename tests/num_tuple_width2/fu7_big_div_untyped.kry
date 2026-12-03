@@ -1,0 +1,5 @@
+// follow-up 11: an unannotated let of a u64 operation is a u64 (was E0111 in follow-up 10, when such a literal was an i64)
+fn main() {
+    let a = 18446744073709551615 / 2
+    println("{a}")
+}

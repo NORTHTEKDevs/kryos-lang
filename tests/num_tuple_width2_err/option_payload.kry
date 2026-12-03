@@ -1,0 +1,5 @@
+use std::option::{Option}
+fn main() {
+    let o: Option<u8> = Option.Some(300)
+    match o { Option.Some(v) => println("{v}") Option.None => println("n") }
+}

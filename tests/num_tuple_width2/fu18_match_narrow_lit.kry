@@ -1,0 +1,22 @@
+// Follow-up 18 (verify20): an integer literal pattern is compared at the scrutinee's type on every
+// backend, so `200` matches a u8 200 (and -1 an i8 -1, 65535 a u16 65535, the u64 maximum a u64).
+fn main() {
+    let b: u8 = 200
+    let m = match b { 200 => 5, _ => 3 }
+    let m2 = match b { 1 => 1, 200 => 2, 255 => 3, _ => 4 }
+    let x: u8 = 255
+    let m3 = match x { 255 => 1, _ => 0 }
+    let s: i8 = -1
+    let m4 = match s { -1 => 1, 127 => 2, _ => 0 }
+    let s2: i8 = -128
+    let m5 = match s2 { -128 => 1, _ => 0 }
+    let w: u16 = 65535
+    let m6 = match w { 65535 => 1, _ => 0 }
+    let v: u32 = 4000000000
+    let m7 = match v { 4000000000 => 1, _ => 0 }
+    let u: u64 = 18446744073709551615
+    let m8 = match u { 18446744073709551615 => 1, _ => 0 }
+    let i: i16 = -300
+    let m9 = match i { -300 => 1, _ => 0 }
+    println("{m} {m2} {m3} {m4} {m5} {m6} {m7} {m8} {m9}")
+}

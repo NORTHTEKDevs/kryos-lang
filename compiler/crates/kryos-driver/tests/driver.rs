@@ -213,6 +213,41 @@ fn check_narrow_int_literal_out_of_range_is_error() {
     d = 70000 }", "u16 assign"),
         ("let G: u8 = 300
 fn main() { println(\"{G}\") }", "u8 module const"),
+        ("fn main() { let t: (i32, i32) = (5000000000, 1) }", "tuple element"),
+        ("fn main() { let t: ((u8, i8), i64) = ((1, 200), 5) }", "nested tuple element"),
+        ("fn main() { let t: (u8, i8) = (-1, 0) }", "negative into unsigned tuple element"),
+        ("struct P { a: u8, b: u16 }
+fn main() { let p = P { a: 1, b: 70000 } }", "struct field literal"),
+        ("fn f() -> u8 { return 300 }
+fn main() { f() }", "return literal"),
+        ("fn f() -> u8 { 300 }
+fn main() { f() }", "tail literal"),
+        ("fn main() { let a: [u8] = [1, 2, 256] }", "array element"),
+        ("fn main() { let m: map<str, u8> = {\"k\": 300} }", "map value"),
+        ("enum E { A(u8), B }
+fn main() { let e = E.A(300) }", "enum payload"),
+        ("fn main() { let a: u8 = 5
+    let b = a & 300 }", "bitwise operand"),
+        ("fn main() { let a: u8 = 5
+    let c: u8 = a + 300 }", "widened arithmetic into u8"),
+        ("fn main() { let a: u8 = 5
+    let c: u16 = a + 70000 }", "widened arithmetic into u16"),
+        ("fn main() { let a: u8 = 5
+    let c: u8 = a + 300 + 1 }", "widened arithmetic chain into u8"),
+        ("fn main() { let mut a: u8 = 5
+    a += 300 }", "compound assignment"),
+        ("fn main() { let c = true
+    let x: u8 = if c { 300 } else { 1 } }", "if arm"),
+        ("fn main() { let a: u8 = 1
+    let x: u8 = match a { 1 => 300, _ => 1 } }", "match arm"),
+        ("fn main() { let x: u8 = { 300 } }", "block tail"),
+        ("fn g<T>(x: T) -> T { return x }
+fn main() { let x: u8 = g(300) }", "generic call"),
+        ("fn main() { let a: u8 = 1
+    let x: u8 = min(300, a) }", "min literal first"),
+        ("fn main() { let a: u8 = 1
+    let x: u8 = max(a, 300) }", "max literal second"),
+        ("fn main() { let x: i64 = 9223372036854775808 }", "above i64 max"),
     ] {
         let (diags, _) = check_source(src, "range.kry");
         assert!(
@@ -230,6 +265,20 @@ fn check_narrow_int_literal_in_range_is_ok() {
         "fn main() { let c: u16 = 65535 }",
         // Explicit cast keeps truncation semantics.
         "fn main() { let e: u8 = (999 as u8) }",
+        // D1: a literal that does not fit a narrow operand widens arithmetic and comparison.
+        "fn main() { let a: u8 = 5
+    let c: i64 = a + 300 }",
+        "fn main() { let a: u8 = 5
+    let c = a + 300 }",
+        "fn main() { let a: u8 = 5
+    let c: u16 = a + 300 }",
+        "fn main() { let a: u8 = 5
+    let c = a == 300 }",
+        "fn main() { let a: u8 = 5
+    let c = 1000 > a }",
+        "fn main() { let a: u8 = 5
+    let x: i64 = min(300, a) }",
+        "fn main() { let lo: i64 = -9223372036854775808 }",
     ] {
         let (diags, _) = check_source(src, "range_ok.kry");
         let errs: Vec<_> = diags

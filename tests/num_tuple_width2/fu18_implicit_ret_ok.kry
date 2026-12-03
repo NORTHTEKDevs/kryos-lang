@@ -1,0 +1,14 @@
+// Follow-up 18: implicit fn-body tails that have the declared return type are unchanged by the
+// implicit-return check (literals take the slot, nested ifs, str / f64 / Option / void tails).
+use std::option::{Option, Some, None}
+fn a(c: bool) -> u8 { if c { 7 } else { 250 } }
+fn f(c: bool) -> f64 { if c { 1.5 } else { if !c { 2.0 } else { 0.25 } } }
+fn s(c: bool) -> str { if c { "y" } else { "n" } }
+fn o(c: bool) -> Option<i64> { if c { Option.Some(3) } else { Option.None } }
+fn n(c: bool) -> i8 { if c { -128 } else { 127 } }
+fn v(x: i64) { println("v{x}") }
+fn main() {
+    v(1)
+    let r = match o(true) { Option.Some(k) => k, Option.None => 0 }
+    println("{a(true) + 255} {f(false)} {s(true)} {r} {n(true)}")
+}

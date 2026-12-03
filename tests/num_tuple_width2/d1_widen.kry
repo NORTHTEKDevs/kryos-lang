@@ -1,0 +1,19 @@
+fn take(x: i64) -> i64 { return x }
+fn main() {
+    let a: u8 = 1
+    let b: u8 = 200
+    let c: i64 = a + 300
+    println("into i64 {c}")
+    println("eq {a == 300} {300 == a} {a != 300}")
+    println("ord {b < 1000} {b > 300} {300 > b} {b <= 300} {b >= 1000}")
+    let d = a + 300
+    println("infer {d}")
+    let e: u16 = a + 300
+    println("u16 {e}")
+    println("arg {take(a + 300)}")
+    let f = b + 100
+    println("fits {f}")
+    println("fits-cmp {b + 100 == 300}")
+    println("sub {b - 300} mul {b * 1000} chain {a + 300 + 1}")
+    println("arith-cmp {a + 300 > 300}")
+}

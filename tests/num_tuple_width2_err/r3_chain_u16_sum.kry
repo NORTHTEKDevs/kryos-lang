@@ -1,0 +1,5 @@
+fn main() {
+ let a: u8 = 1
+ let x: u16 = a + 60000 + 6000
+ println("{x}")
+}

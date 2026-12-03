@@ -4440,7 +4440,7 @@ fn parse_int_literal_checked(text: &str) -> Result<i64, &'static str> {
         Err(_) => match u64::from_str_radix(body, radix) {
             Ok(v) => Ok(v as i64),
             Err(_) => Err(match label {
-                "decimal" => "integer literal overflows i64",
+                "decimal" => "integer literal overflows u64 (the largest integer literal is 18446744073709551615; one above i64::MAX is a u64)",
                 "hex" => "hex literal overflows 64 bits",
                 "binary" => "binary literal overflows 64 bits",
                 "octal" => "octal literal overflows 64 bits",

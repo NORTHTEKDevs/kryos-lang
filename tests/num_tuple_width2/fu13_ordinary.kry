@@ -1,0 +1,69 @@
+fn main() {
+    let mut a = 0
+    for i in 0..5 {
+        a = a + i
+    }
+    println("0..5 {a}")
+    let mut b = 0
+    for i in 0..=5 {
+        b = b + i
+    }
+    println("0..=5 {b}")
+    let mut c = 0
+    for i in -3..2 {
+        c = c + i
+    }
+    println("-3..2 {c}")
+    let mut d = 0
+    for i in -3..=2 {
+        d = d + i
+    }
+    println("-3..=2 {d}")
+    let n = 4
+    let mut e = 0
+    for i in range(0, n) {
+        e = e + i
+    }
+    println("range {e}")
+    let mut f = 0
+    let mut last: u64 = 0
+    for i in 9223372036854775806..9223372036854775810 {
+        f = f + 1
+        last = i
+    }
+    println("cross {f} {last}")
+    let mut g = 0
+    for i in 0..0 {
+        g = g + 1
+    }
+    println("0..0 {g}")
+    let mut h = 0
+    for i in 3..=3 {
+        h = h + i
+    }
+    println("3..=3 {h}")
+    let mut k = 0
+    let hi: u64 = 10
+    for i in 0..=hi {
+        k = k + i
+    }
+    println("u64 0..=10 {k}")
+    let mut m = 0
+    for i in 0..=n {
+        m = m + i
+        if i == 2 {
+            continue
+        }
+    }
+    println("0..=n {m}")
+    let mut p = 0
+    let mut skipped = 0
+    for i in 1..=10 {
+        if i % 2 == 0 {
+            skipped = skipped + 1
+            continue
+        }
+        p = p + i
+    }
+    println("odd {p} {skipped}")
+}

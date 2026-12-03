@@ -1,0 +1,6 @@
+// expect: E0115
+// finding 5 (kept, as in Rust): u64 underflow at an intermediate step
+fn main() {
+    let w: u64 = 3 - 5 + 10
+    println("{w}")
+}

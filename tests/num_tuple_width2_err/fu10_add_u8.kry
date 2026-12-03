@@ -1,0 +1,6 @@
+// expect: E0115
+// follow-up 10: u8 constant overflow
+fn main() {
+    let a = (255 as u8) + 1
+    println("{a}")
+}
