@@ -365,7 +365,7 @@ pub fn is_int_literal_like(e: &Expr) -> bool {
 
 /// A block whose value (its last statement) is literal-only; an `if` statement with `else`
 /// counts when every branch is.
-fn block_is_int_literal_like(b: &Block) -> bool {
+pub fn block_is_int_literal_like(b: &Block) -> bool {
     match b.stmts.last() {
         Some(Stmt::Expr { expr, .. }) => is_int_literal_like(expr),
         Some(Stmt::If { then_block, elif_clauses, else_block: Some(else_block), .. }) => {
@@ -375,4 +375,47 @@ fn block_is_int_literal_like(b: &Block) -> bool {
         }
         _ => false,
     }
+}
+
+/// One value of a join: an array element, an `if` branch or a `match` arm.
+#[derive(Clone, Copy)]
+pub enum JoinPart<'a> {
+    Expr(&'a Expr),
+    Block(&'a Block),
+}
+
+impl JoinPart<'_> {
+    pub fn is_int_literal_like(&self) -> bool {
+        match self {
+            JoinPart::Expr(e) => is_int_literal_like(e),
+            JoinPart::Block(b) => block_is_int_literal_like(b),
+        }
+    }
+
+    pub fn span(&self) -> Span {
+        match self {
+            JoinPart::Expr(e) => e.span(),
+            JoinPart::Block(b) => b.span,
+        }
+    }
+}
+
+/// The parts of a join that share one integer type (follow-up 17): the elements of an array
+/// literal, both branches of an `if` with `else`, every arm of a `match`. Empty for anything else.
+pub fn join_parts(e: &Expr) -> Vec<JoinPart<'_>> {
+    match e {
+        Expr::ArrayLiteral { elements, .. } => elements.iter().map(JoinPart::Expr).collect(),
+        Expr::IfExpr { then_branch, else_branch: Some(else_branch), .. } => {
+            vec![JoinPart::Block(then_branch), JoinPart::Block(else_branch)]
+        }
+        Expr::MatchExpr { arms, .. } => arms.iter().map(|a| JoinPart::Expr(&a.body)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The part that decides a join's integer type: the first that is not literal-only (the
+/// literal-only parts take its type, in any order). `None` when every part is literal-only, and
+/// then the widest literal decides. The checker and the MIR both ask this, so they agree.
+pub fn typed_join_part(parts: &[JoinPart<'_>]) -> Option<usize> {
+    parts.iter().position(|p| !p.is_int_literal_like())
 }

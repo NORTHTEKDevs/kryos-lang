@@ -4,7 +4,7 @@
 //! checks function bodies, binary ops, calls, field access, etc.
 //! Reports mismatches as `Diagnostic` errors.
 
-use kryos_ast::{BinOp, Block, Decl, Expr, Module, Pattern, Stmt, TypeExpr, UnOp};
+use kryos_ast::{BinOp, Block, Decl, Expr, JoinPart, Module, Pattern, Stmt, TypeExpr, UnOp};
 use kryos_errors::{Diagnostic, Span};
 
 use crate::builtin_methods::{
@@ -283,9 +283,14 @@ pub struct TypeChecker {
     /// (e.g. a plain unknown-type-name annotation over a genuinely
     /// mismatched array literal must keep BOTH diagnostics).
     suppress_array_elem_unify: std::collections::HashSet<Span>,
-    /// Array literals whose element type the context gives (an annotation, a parameter):
-    /// `typed_int_elem` does not judge them.
-    typed_array_lits: std::collections::HashSet<Span>,
+    /// Array literals, `if`s and `match`es whose integer type the context gives (an annotation,
+    /// a parameter): `typed_int_join` does not judge them.
+    typed_join_lits: std::collections::HashSet<Span>,
+    /// The `if`s (keyed by their then-block span) and `match`es (keyed by their first arm's span)
+    /// whose integer type the context gives: exported under `JOIN_CTX_FILE` so the MIR keeps the
+    /// context's typing for them instead of the order-independent join (the MIR lowers a match
+    /// from its arms, without the match's own span).
+    ctx_join_keys: std::collections::HashSet<Span>,
     /// `(function_name, param_index)` pairs whose DECLARED param type was
     /// rejected by `reject_dyn_in_container` (a `[dyn Trait]`/`(dyn Trait,
     /// ..)` container annotation, already reported as E0110 at the
@@ -1063,7 +1068,8 @@ impl TypeChecker {
             pending_self_recursive_name: None,
             pattern_dup_seen: None,
             suppress_array_elem_unify: std::collections::HashSet::new(),
-            typed_array_lits: std::collections::HashSet::new(),
+            typed_join_lits: std::collections::HashSet::new(),
+            ctx_join_keys: std::collections::HashSet::new(),
             dyn_container_reject_params: std::collections::HashSet::new(),
             any_str_safe_params: std::collections::HashSet::new(),
             fn_tail_stmts: std::collections::HashSet::new(),
@@ -7533,6 +7539,10 @@ impl TypeChecker {
     /// Tag OR-ed into the file id under which the type of a call used as a method receiver is exported.
     pub const RECV_TYPE_FILE: u32 = 1 << 30;
 
+    /// Tag OR-ed into the file id under which an `if` / `match` whose integer type the context
+    /// gives is marked (follow-up 17, see `ctx_join_keys`).
+    pub const JOIN_CTX_FILE: u32 = 1 << 29;
+
     /// The map key of an exported record for the expression at `sp` under `tag`.
     pub fn export_key(tag: u32, sp: Span) -> Span {
         Span::new(sp.file_id | tag, sp.start, sp.end)
@@ -7833,15 +7843,16 @@ impl TypeChecker {
         }
     }
 
-    /// Follow-up 15: array element typing is order-independent. The integer elements that are
-    /// not literals decide the element type and the literals take it (each must fit, E0111), so
-    /// `[1, b]` and `[b, 1]` with `b: u8` are both `[u8]`. Two different integer types among those
-    /// elements, with no annotation for the array, is E0100. `None`: no typed integer element, or
-    /// the error was reported.
-    fn typed_int_elem(&mut self, elements: &[Expr], tys: &[Type]) -> Option<Type> {
+    /// Follow-ups 15 and 17: the integer type of a join (array elements, `if` branches, `match`
+    /// arms) is order-independent. The parts that are not literal-only decide it and the
+    /// literal-only parts take it (each literal must fit, E0111), so `[1, b]`, `[b, 1]`,
+    /// `if c { 5 } else { b }` and `if c { b } else { 5 }` with `b: u8` are all u8. Two different
+    /// integer types among the deciding parts, with no annotation, is E0100. `None`: no typed
+    /// integer part, or the error was reported.
+    fn typed_int_join(&mut self, kind: JoinKind, parts: &[JoinPart<'_>], tys: &[Type]) -> Option<Type> {
         let mut found: Option<(Type, Span)> = None;
-        for (e, t) in elements.iter().zip(tys.iter()) {
-            if kryos_ast::is_int_literal_like(e) {
+        for (p, t) in parts.iter().zip(tys.iter()) {
+            if p.is_int_literal_like() {
                 continue;
             }
             let r = self.engine.resolve(t);
@@ -7849,18 +7860,29 @@ impl TypeChecker {
                 continue;
             }
             match &found {
-                None => found = Some((r, e.span())),
+                None => found = Some((r, p.span())),
                 Some((f, fsp)) if *f != r => {
                     let (a, b) = (format!("{f:?}").to_lowercase(), format!("{r:?}").to_lowercase());
+                    let (what, one, target) = match kind {
+                        JoinKind::Array => ("array elements", "element", "the array's element type"),
+                        JoinKind::If => ("`if` branches", "branch", "the binding's type"),
+                        JoinKind::Match => ("`match` arms", "arm", "the binding's type"),
+                    };
+                    let note = match kind {
+                        JoinKind::Array => format!(
+                            "write the element type (`let xs: [{a}] = ...` or `let xs: [{b}] = ...`), or convert one element with `as`"
+                        ),
+                        _ => format!(
+                            "write the type (`let x: {a} = ...` or `let x: {b} = ...`), or convert one {one} with `as`"
+                        ),
+                    };
                     self.diagnostics.push(
                         Diagnostic::error(format!(
-                            "type mismatch: array elements have different integer types `{a}` and `{b}`; annotate the array's element type"
+                            "type mismatch: {what} have different integer types `{a}` and `{b}`; annotate {target}"
                         ))
-                        .with_label(e.span(), format!("this element is `{b}`"))
-                        .with_label(*fsp, format!("this element is `{a}`"))
-                        .with_note(format!(
-                            "write the element type (`let xs: [{a}] = ...` or `let xs: [{b}] = ...`), or convert one element with `as`"
-                        ))
+                        .with_label(p.span(), format!("this {one} is `{b}`"))
+                        .with_label(*fsp, format!("this {one} is `{a}`"))
+                        .with_note(note)
                         .with_code(kryos_errors::codes::E0100),
                     );
                     return None;
@@ -7869,12 +7891,30 @@ impl TypeChecker {
             }
         }
         let (t, _) = found?;
-        for e in elements {
-            if kryos_ast::is_int_literal_like(e) {
-                self.check_int_literal_range(&t, e, e.span());
+        for p in parts {
+            if p.is_int_literal_like() {
+                match p {
+                    JoinPart::Expr(e) => self.check_int_literal_range(&t, e, e.span()),
+                    JoinPart::Block(b) => self.check_block_lit_range(&t, b),
+                }
             }
         }
         Some(t)
+    }
+
+    /// E0111 for the literal value of a literal-only block that takes the integer type `t`.
+    fn check_block_lit_range(&mut self, t: &Type, b: &Block) {
+        match b.stmts.last() {
+            Some(Stmt::Expr { expr, .. }) => self.check_int_literal_range(t, expr, expr.span()),
+            Some(Stmt::If { then_block, elif_clauses, else_block: Some(else_block), .. }) => {
+                self.check_block_lit_range(t, then_block);
+                for (_, eb) in elif_clauses {
+                    self.check_block_lit_range(t, eb);
+                }
+                self.check_block_lit_range(t, else_block);
+            }
+            _ => {}
+        }
     }
 
     fn widen_big(&self, slot: &Type, next: &Type) -> Type {
@@ -8498,13 +8538,23 @@ impl TypeChecker {
                 self.call_slots.insert(*span, slot);
             }
             Expr::Block { block, .. } => self.seed_block(block, &slot),
-            Expr::IfExpr { then_branch, else_branch, .. } => {
+            Expr::IfExpr { then_branch, else_branch, span, .. } => {
+                if int {
+                    self.typed_join_lits.insert(*span);
+                    self.ctx_join_keys.insert(then_branch.span);
+                }
                 self.seed_block(then_branch, &slot);
                 if let Some(b) = else_branch {
                     self.seed_block(b, &slot);
                 }
             }
-            Expr::MatchExpr { arms, .. } => {
+            Expr::MatchExpr { arms, span, .. } => {
+                if int {
+                    self.typed_join_lits.insert(*span);
+                    if let Some(a) = arms.first() {
+                        self.ctx_join_keys.insert(a.span);
+                    }
+                }
                 for a in arms {
                     self.seed_slot(&a.body, &slot);
                 }
@@ -8520,7 +8570,7 @@ impl TypeChecker {
             Expr::ArrayLiteral { elements, span } => {
                 if let Type::Array { element, .. } = &slot {
                     if self.engine.resolve(element).is_integer() {
-                        self.typed_array_lits.insert(*span);
+                        self.typed_join_lits.insert(*span);
                     }
                     for e in elements {
                         self.seed_slot(e, element);
@@ -8539,8 +8589,16 @@ impl TypeChecker {
     }
 
     fn seed_block(&mut self, block: &Block, slot: &Type) {
-        if let Some(Stmt::Expr { expr, .. }) = block.stmts.last() {
-            self.seed_slot(expr, slot);
+        match block.stmts.last() {
+            Some(Stmt::Expr { expr, .. }) => self.seed_slot(expr, slot),
+            // A trailing `if ... else ...` is the block's value; it is typed as the IfExpr it
+            // synthesizes (same span), so the slot reaches its join the same way.
+            Some(st) => {
+                if let Some(e) = st.as_value_if_expr() {
+                    self.seed_slot(&e, slot);
+                }
+            }
+            None => {}
         }
     }
 
@@ -10603,8 +10661,9 @@ impl TypeChecker {
                         }
                     }
                     let before = self.diagnostics.len();
-                    if !skip_unify && !self.typed_array_lits.contains(span) {
-                        if let Some(t) = self.typed_int_elem(elements, &elem_tys) {
+                    if !skip_unify && !self.typed_join_lits.contains(span) {
+                        let parts: Vec<JoinPart<'_>> = elements.iter().map(JoinPart::Expr).collect();
+                        if let Some(t) = self.typed_int_join(JoinKind::Array, &parts, &elem_tys) {
                             first_ty = t;
                         }
                     }
@@ -11018,11 +11077,29 @@ impl TypeChecker {
                             // typing the whole `if` by its first arm dropped the
                             // other arm's row.
                             let joined = self.engine.literal_slot_type(&then_ty);
+                            // Two integer branches that do not unify are held back: the join
+                            // check below reports them once, asking for an annotation.
+                            let mut int_mismatch = None;
                             if let Err(diag) = self.engine.unify(&joined, &else_ty, *span) {
-                                self.diagnostics.push(diag);
+                                if self.engine.resolve(&joined).is_integer() && self.engine.resolve(&else_ty).is_integer() {
+                                    int_mismatch = Some(diag);
+                                } else {
+                                    self.diagnostics.push(diag);
+                                }
                             }
                             let else_rv = self.block_rv(else_blk);
-                            self.widen_join(&joined, &else_ty, &else_rv)
+                            let mut out = self.widen_join(&joined, &else_ty, &else_rv);
+                            let before = self.diagnostics.len();
+                            if !self.typed_join_lits.contains(span) {
+                                let parts = [JoinPart::Block(then_branch), JoinPart::Block(else_blk)];
+                                if let Some(t) = self.typed_int_join(JoinKind::If, &parts, &[then_ty.clone(), else_ty.clone()]) {
+                                    out = t;
+                                }
+                            }
+                            if self.diagnostics.len() == before {
+                                self.diagnostics.extend(int_mismatch);
+                            }
+                            out
                         }
                     }
                 } else {
@@ -11148,6 +11225,10 @@ impl TypeChecker {
                     }
                 }
                 let mut result_ty: Option<Type> = None;
+                // The non-diverging arms and their types, for the order-independent join below.
+                let mut join_parts: Vec<JoinPart<'_>> = Vec::new();
+                let mut join_tys: Vec<Type> = Vec::new();
+                let mut int_mismatches = Vec::new();
                 for arm in arms {
                     self.env.push_scope();
                     self.check_arm_variant_typo(&arm.pattern, &subject_ty);
@@ -11174,9 +11255,15 @@ impl TypeChecker {
                         continue;
                     }
 
+                    join_parts.push(JoinPart::Expr(&arm.body));
+                    join_tys.push(arm_ty.clone());
                     if let Some(first) = result_ty.clone() {
                         if let Err(diag) = self.engine.unify(&first, &arm_ty, *span) {
-                            self.diagnostics.push(diag);
+                            if self.engine.resolve(&first).is_integer() && self.engine.resolve(&arm_ty).is_integer() {
+                                int_mismatches.push(diag);
+                            } else {
+                                self.diagnostics.push(diag);
+                            }
                         }
                         let arv = Some(self.rv_at(arm.body.span()));
                         result_ty = Some(self.widen_join(&first, &arm_ty, &arv));
@@ -11185,6 +11272,15 @@ impl TypeChecker {
                         // is the union of all of them (LEDGER root R2).
                         result_ty = Some(self.engine.literal_slot_type(&arm_ty));
                     }
+                }
+                let before = self.diagnostics.len();
+                if !self.typed_join_lits.contains(span) {
+                    if let Some(t) = self.typed_int_join(JoinKind::Match, &join_parts, &join_tys) {
+                        result_ty = Some(t);
+                    }
+                }
+                if self.diagnostics.len() == before {
+                    self.diagnostics.extend(int_mismatches);
                 }
 
                 // --- Exhaustiveness check ---
@@ -11878,6 +11974,14 @@ fn type_has_u64_payload(ty: &Type) -> bool {
 /// `b: u8` is a u8 for the program, an i64 for the engine; `max(a, 300)` the reverse), so the MIR's
 /// own inference stays the judge of those. A u64 is exported: a literal above i64::MAX, a join, a
 /// generic return bound to u64 are decided by the checker and the MIR cannot see them.
+/// Which join `typed_int_join` judges, for its diagnostic.
+#[derive(Clone, Copy)]
+enum JoinKind {
+    Array,
+    If,
+    Match,
+}
+
 fn exports_checker_type(ty: &Type, actors: &std::collections::HashSet<String>) -> bool {
     (!ty.is_integer() || matches!(ty, Type::U64)) && !type_mentions_actor(ty, actors)
 }
@@ -14650,6 +14754,10 @@ fn type_check_with_lambda_params_inner(
                 }
             }
         }
+    }
+    for sp in checker.ctx_join_keys.iter() {
+        let key = TypeChecker::export_key(TypeChecker::JOIN_CTX_FILE, *sp);
+        let_types.insert(key, TypeExpr::Simple { name: "i64".to_string(), span: *sp });
     }
     // Two records at one span that resolve to different types are ambiguous: export neither.
     {

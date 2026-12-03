@@ -14602,6 +14602,17 @@ fn infer_match_arm_type(
     subject: &ast::Expr,
     arms: &[ast::MatchArm],
 ) -> MirType {
+    // Follow-up 17: the arm that decides the join's integer type is the first live arm that is
+    // not literal-only (the checker's join); the literal-only arms before it take its type.
+    let live: Vec<&ast::MatchArm> = arms.iter().filter(|a| !arm_body_diverges(&a.body)).collect();
+    let parts: Vec<ast::JoinPart<'_>> = live.iter().map(|a| ast::JoinPart::Expr(&a.body)).collect();
+    let ctx_typed = arms.first().is_some_and(|a| join_ctx_typed(ctx, a.span));
+    if let Some(i) = ast::typed_join_part(&parts).filter(|i| *i > 0 && !ctx_typed) {
+        let t = infer_one_arm_type(ctx, subject, live[i]);
+        if is_int_mir(&t) {
+            return t;
+        }
+    }
     arms.iter()
         .find(|a| !arm_body_diverges(&a.body))
         .or_else(|| arms.first())
@@ -16448,6 +16459,18 @@ fn infer_if_value_type(
     then_branch: &ast::Block,
     else_branch: Option<&ast::Block>,
 ) -> MirType {
+    // Follow-up 17: a literal-only then-branch takes the else-branch's integer type, so
+    // `if c { 5 } else { b }` is typed like `if c { b } else { 5 }` (the checker's join).
+    if let Some(eb) = else_branch.filter(|_| !join_ctx_typed(ctx, then_branch.span)) {
+        let parts = [ast::JoinPart::Block(then_branch), ast::JoinPart::Block(eb)];
+        if ast::typed_join_part(&parts) == Some(1) {
+            if let Some(t) = infer_branch_value_type(ctx, eb) {
+                if is_int_mir(&t) {
+                    return t;
+                }
+            }
+        }
+    }
     let t = infer_branch_value_type(ctx, then_branch);
     match t {
         // Only a stub then-branch needs the else branch's say; every other
@@ -17079,11 +17102,11 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
             if let Some(t) = exported_subject_type(ctx, expr) {
                 return t;
             }
-            // The element type comes from the first element that is not an integer literal (the
-            // literals take the typed elements' type, follow-up 15), else from the first element.
-            let elem_ty = elements
-                .iter()
-                .find(|e| !ast::is_int_literal_like(e))
+            // The element type comes from the element that decides the join (the first that is
+            // not literal-only; the literals take its type, follow-up 15), else the first element.
+            let parts: Vec<ast::JoinPart<'_>> = elements.iter().map(ast::JoinPart::Expr).collect();
+            let elem_ty = ast::typed_join_part(&parts)
+                .map(|i| &elements[i])
                 .or(elements.first())
                 .map(|e| infer_expr_type(ctx, e))
                 .unwrap_or(MirType::I64);
@@ -19240,6 +19263,20 @@ fn coerce_to_dyn_if_needed(
 /// A top-level constant of a declared integer type other than `i64`: inlined bare, its value
 /// would be an `i64` constant at the use site, and `K / 2`, `K % 10`, `K >> 60`, `K > 5` with
 /// `let K: u64 = 18446744073709551615` would compute signed (0, -1, -1, false).
+/// The checker marked this `if` (then-block span) / `match` (first arm span) as typed by its
+/// context (an annotation, a parameter): it keeps that typing, not the order-independent join.
+fn join_ctx_typed(ctx: &LoweringContext, sp: kryos_errors::Span) -> bool {
+    let key = kryos_types::TypeChecker::export_key(kryos_types::TypeChecker::JOIN_CTX_FILE, sp);
+    ctx.let_types.contains_key(&key)
+}
+
+fn is_int_mir(ty: &MirType) -> bool {
+    matches!(
+        ty,
+        MirType::I8 | MirType::I16 | MirType::I32 | MirType::I64 | MirType::U8 | MirType::U16 | MirType::U32 | MirType::U64
+    )
+}
+
 fn const_needs_typed_use(ty: &MirType) -> bool {
     matches!(ty, MirType::I8 | MirType::I16 | MirType::I32 | MirType::U8 | MirType::U16 | MirType::U32 | MirType::U64)
 }
