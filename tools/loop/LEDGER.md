@@ -13196,3 +13196,21 @@ Fix: if/match joins use the array join through one kryos-ast helper (`join_parts
 1.4 RELEASE NOTE (for Kristian): `let x = if b > 1 { 5 } else { b }` with `b: u8` is now u8 (was i64), same as `if b > 1 { b } else { 5 }`; its arithmetic follows the deferred runtime-wrapping rule (`x + 255` prints 4, was 260). Literal branches that do not fit the typed branch are E0111; `if c { b } else { w }` with u8/u16 branches, which compiled silently before, is E0100 asking for an annotation.
 REFUTED (verify19, reproduced, in scope): a branch whose value is an `if` STATEMENT (`if b > 1 { 7 } else { if b > 5 { 1 } else { b } }`) is not joined: z1 + 255 prints 262 on all 3 backends while `else { { if .. } }` and `else if` print 6; same for the nested if in the then-branch, a u16 inner branch, inside an array, and `300` in the outer branch is accepted (should be E0111), mixed u8/u16 inner branches print 700 (should be E0100). Cause: a block tail `if` parses as Stmt::If; the checker types it in infer_block_as_expr with its own order-dependent join (not the IfExpr arm), and the MIR's infer_branch_value_type returns None for a Stmt::If tail. Checker and codegen agree (no crash).
 Ledger (identical on the old binary or out of scope): generic `pick(true, 5, b)` binds T = i64 by argument order (260 vs 4); a `panic(..)` arm is void, so `match b { 0 => panic(..), 1 => 7, _ => b }` is E0100; a bare `return` arm without a value is a parse error; `x + 300` with `x: u8` gives 305 (D1 widening, not E0111); a block arm `{ let k = 3  k + 1 }` beside a u8 arm is E0100 (k is i64). Kept from earlier rounds: generic `[x, b]` with T=str AOT segfault MEMORY-SAFETY/HIGH; duplicate diagnostics (str arrays, annotated mixed arrays, u64 join E0111 twice); `3..=9` range patterns E0009.
+
+## A5 follow-up 18 (001b5891, shadow fix in the next commit)
+
+- Fix: a trailing if-else statement is its block's value expression (Stmt::as_value_if_expr) in the checker
+  (infer_block_as_expr) and the MIR (block_tail_let_type), so nested if branches join like follow-up 17.
+  Fixtures fu18_tail_join, fu18_tail_shadow, fu18_tail_* (E0111 / E0100 once).
+- verify20 REFUTED 001b5891 (in-scope, this round): a shadowing `let` inside a branch block was not in scope when the
+  tail if was typed (5000000000 printed 0). Fixed by routing the tail if through block_tail_let_type; chain green
+  (pin2 794/0, conformance 129/129, bootstrap 16/16, A4/A5/A20 ALL PASS). Needs a fresh verifier before merge.
+- Ledger (pre-existing, identical on kryos-a5v15pre.exe):
+  - Implicit fn-body tail `fn f(b: u8, i: i8, c: bool) -> u8 { if c { b } else { i } }` gives no E0100 (prints 254);
+    `return if ...` does. The return slot is not applied to an implicit tail if. (.scratch-a5/verify20/e2.kry)
+  - An elif chain with mixed u8/i8 reports E0100 once per nested if (3 for one chain). (e1.kry)
+  - `panic(..)` in a branch is void and gives E0100 against u8 (p7.kry), same as the earlier match-arm item.
+  - `let z = 300` returned from `-> u8` truncates to 44 silently (p9.kry): a let's i64 value into a u8 return.
+  - LLVM only: `match b { 200 => 5, _ => 3 }` with `b: u8 = 200` takes `_` (prints 3; JIT/Cranelift 5) (s2.kry).
+    Silent wrong value, backend-divergent: flag for Kristian.
+  - An int literal branch in an f64 tail prints a denormal 1e-323 (p5.kry).
