@@ -39,6 +39,11 @@
 # value; MAX + 1 is E0115); in an i64 or narrower slot it is a type mismatch (E0111), above u64::MAX a parse error (E0009). A negative
 # literal cast (`-127 as i8` is `-(127 as i8)`) is a narrow constant (`(-127 as i8) - 2`, `(-2 as i8) << 7` are E0115, in-range
 # results fold); negating the MIN of i8 / i16 / i32 / i64 is E0115; constant casts still truncate (`(-129 as i8)` is 127).
+# Follow-up 12 (fu12_*): an unannotated generic constructor takes its type parameter from a literal above i64::MAX like
+# `id(MAX)` does (Option.Some, Result.Ok / Err, a user generic enum, a generic struct literal, nested forms, `Some(x)`,
+# `E::V(x)`): match, `/`, `%`, `>` and printing see a u64 (the checker exports the let type, the MIR no longer reads the
+# literal as i64); a for-range with a u64 bound (literal or variable, start above i64::MAX, `..=`) compares unsigned and
+# its loop variable is a u64; i64 ranges are unchanged. Red on kryos-a5v12pre.exe: 9 of 9 rows FAIL (.scratch-a5/red12.txt).
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 K="${KRYOS_BIN:-compiler/target/release/kryos.exe}"; [ -x "$K" ] || K="compiler/target/release/kryos"

@@ -12391,19 +12391,29 @@ fn lower_for_range(
     // leaves the outer `i` resolving to the loop's i64 var (a segfault when
     // the types differ). The body's OWN locals are hidden by lower_block_stmts.
     let for_scope_start = ctx.locals.len();
+    // A u64 bound makes the whole range u64: the index, the bound and the loop variable are
+    // u64 locals, so the header compare is unsigned (a bound above i64::MAX is negative as i64
+    // and ran the loop zero times). Every other range stays i64.
+    let range_ty = if matches!(infer_expr_type(ctx, start_expr), MirType::U64)
+        || matches!(infer_expr_type(ctx, end_expr), MirType::U64)
+    {
+        MirType::U64
+    } else {
+        MirType::I64
+    };
     // Lower start and end bounds.
     let start_op = lower_expr_to_operand(ctx, start_expr);
     let end_op = lower_expr_to_operand(ctx, end_expr);
 
     // Store end in a local so it's only evaluated once.
-    let end_local = ctx.alloc_temp(MirType::I64);
+    let end_local = ctx.alloc_temp(range_ty.clone());
     ctx.emit(Instruction::Assign {
         dest: end_local,
         value: RValue::Use(end_op),
     });
 
     // let _idx = start
-    let idx_local = ctx.alloc_local(Some("_idx".into()), MirType::I64, true);
+    let idx_local = ctx.alloc_local(Some("_idx".into()), range_ty.clone(), true);
     ctx.emit(Instruction::Assign {
         dest: idx_local,
         value: RValue::Use(start_op),
@@ -12443,7 +12453,7 @@ fn lower_for_range(
         ast::Pattern::Ident { name, .. } => name.clone(),
         _ => "_anon".into(),
     };
-    let loop_var = ctx.alloc_local(Some(loop_var_name), MirType::I64, false);
+    let loop_var = ctx.alloc_local(Some(loop_var_name), range_ty, false);
     ctx.emit(Instruction::Assign {
         dest: loop_var,
         value: RValue::Use(Operand::Local(idx_local)),

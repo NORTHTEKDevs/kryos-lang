@@ -5514,7 +5514,13 @@ impl TypeChecker {
                     // `range(a,b)` returns `[i64]`; a bare `a..b` infers to the
                     // `Range` struct. Both are special-cased in MIR lowering to a
                     // counter loop with an i64 element.
-                    Type::Struct { name, .. } if name == "Range" => Type::I64,
+                    // A u64 range (`s..e` with a u64 bound) iterates u64 values, unsigned.
+                    Type::Struct { name, generics } if name == "Range" => {
+                        match generics.first().map(|g| self.engine.resolve(g)) {
+                            Some(Type::U64) => Type::U64,
+                            _ => Type::I64,
+                        }
+                    }
                     // Unresolved (still-generic) iterables are left permissive so
                     // we never reject legitimately-inferred code -- default the
                     // element to i64 so ordinary uses in the body still check.
@@ -11581,6 +11587,33 @@ fn is_flowable_param_type(ty: &Type) -> bool {
 
 /// Does a (fully resolved) type contain a `Result<T, E>` anywhere -- itself, or
 /// as an array / map / tuple / `Option` / generic-argument element?
+/// Does `ty` carry a `u64` as a payload type argument (`Option<u64>`, `Box2<u64>`, `[Option<u64>]`)?
+/// The MIR types an unannotated constructor from its argument expression, which it reads as i64
+/// for a literal above i64::MAX, so such a binding needs the checker's type exported.
+fn type_has_u64_payload(ty: &Type) -> bool {
+    fn has_u64(t: &Type) -> bool {
+        match t {
+            Type::U64 => true,
+            Type::Option { inner } => has_u64(inner),
+            Type::Result { ok, err } => has_u64(ok) || has_u64(err),
+            Type::Enum { generics, .. } | Type::Struct { generics, .. } => generics.iter().any(has_u64),
+            Type::Array { element, .. } | Type::Set { element } => has_u64(element),
+            Type::Tuple { elements } => elements.iter().any(has_u64),
+            Type::Map { key, value } => has_u64(key) || has_u64(value),
+            _ => false,
+        }
+    }
+    match ty {
+        Type::Option { inner } => has_u64(inner),
+        Type::Result { ok, err } => has_u64(ok) || has_u64(err),
+        Type::Enum { generics, .. } | Type::Struct { generics, .. } => generics.iter().any(has_u64),
+        Type::Array { element, .. } | Type::Set { element } => type_has_u64_payload(element),
+        Type::Tuple { elements } => elements.iter().any(type_has_u64_payload),
+        Type::Map { key, value } => type_has_u64_payload(key) || type_has_u64_payload(value),
+        _ => false,
+    }
+}
+
 fn type_mentions_result(ty: &Type) -> bool {
     match ty {
         Type::Result { .. } => true,
@@ -14253,7 +14286,7 @@ fn type_check_with_lambda_params_inner(
             continue;
         }
         let mut resolved = checker.engine.resolve(ty);
-        if !type_mentions_result(&resolved) {
+        if !type_mentions_result(&resolved) && !type_has_u64_payload(&resolved) {
             continue;
         }
         if !*in_generic {
@@ -14276,7 +14309,10 @@ fn type_check_with_lambda_params_inner(
                 resolved = default_open_vars(&resolved, &open_roots);
             }
             let key = format!("{resolved:?}");
-            let te = if type_mentions_result(&resolved) || checker.forced_export_spans.contains(span) {
+            let te = if type_mentions_result(&resolved)
+                || type_has_u64_payload(&resolved)
+                || checker.forced_export_spans.contains(span)
+            {
                 concrete_type_to_type_expr(&resolved)
             } else {
                 None
