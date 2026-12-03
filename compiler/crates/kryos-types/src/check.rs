@@ -7841,7 +7841,7 @@ impl TypeChecker {
     fn typed_int_elem(&mut self, elements: &[Expr], tys: &[Type]) -> Option<Type> {
         let mut found: Option<(Type, Span)> = None;
         for (e, t) in elements.iter().zip(tys.iter()) {
-            if is_int_literal_like(e) {
+            if kryos_ast::is_int_literal_like(e) {
                 continue;
             }
             let r = self.engine.resolve(t);
@@ -7870,7 +7870,7 @@ impl TypeChecker {
         }
         let (t, _) = found?;
         for e in elements {
-            if is_int_literal_like(e) {
+            if kryos_ast::is_int_literal_like(e) {
                 self.check_int_literal_range(&t, e, e.span());
             }
         }
@@ -10583,22 +10583,33 @@ impl TypeChecker {
                         self.engine.literal_slot_type(&first_ty)
                     };
                     let mut elem_tys = vec![first_ty.clone()];
+                    // Two integer elements that do not unify are held back: the element-type
+                    // check below reports them once, asking for an annotation (follow-up 16).
+                    let mut int_mismatches = Vec::new();
                     for elem in &elements[1..] {
                         let elem_ty = self.infer_expr(elem);
                         elem_tys.push(elem_ty.clone());
                         if !skip_unify {
                             if let Err(diag) = self.engine.unify(&first_ty, &elem_ty, *span) {
-                                self.diagnostics.push(diag);
+                                if self.engine.resolve(&first_ty).is_integer() && self.engine.resolve(&elem_ty).is_integer() {
+                                    int_mismatches.push(diag);
+                                } else {
+                                    self.diagnostics.push(diag);
+                                }
                             }
                             // the widest literal type wins: `[5, 18446744073709551615]` is `[u64]`
                             let erv = Some(self.rv_at(elem.span()));
                             first_ty = self.widen_join(&first_ty, &elem_ty, &erv);
                         }
                     }
+                    let before = self.diagnostics.len();
                     if !skip_unify && !self.typed_array_lits.contains(span) {
                         if let Some(t) = self.typed_int_elem(elements, &elem_tys) {
                             first_ty = t;
                         }
+                    }
+                    if self.diagnostics.len() == before {
+                        self.diagnostics.extend(int_mismatches);
                     }
                     Type::Array {
                         element: Box::new(first_ty),
@@ -11867,23 +11878,6 @@ fn type_has_u64_payload(ty: &Type) -> bool {
 /// `b: u8` is a u8 for the program, an i64 for the engine; `max(a, 300)` the reverse), so the MIR's
 /// own inference stays the judge of those. A u64 is exported: a literal above i64::MAX, a join, a
 /// generic return bound to u64 are decided by the checker and the MIR cannot see them.
-/// An integer literal, a negated one, or arithmetic made only of those: an element that takes
-/// the type of the typed elements beside it (follow-up 15).
-fn is_int_literal_like(e: &Expr) -> bool {
-    match e {
-        Expr::IntLiteral { .. } => true,
-        Expr::UnaryOp { op: UnOp::Neg, operand, .. } => is_int_literal_like(operand),
-        Expr::BinaryOp { op, left, right, .. } => {
-            matches!(
-                op,
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr
-            ) && is_int_literal_like(left)
-                && is_int_literal_like(right)
-        }
-        _ => false,
-    }
-}
-
 fn exports_checker_type(ty: &Type, actors: &std::collections::HashSet<String>) -> bool {
     (!ty.is_integer() || matches!(ty, Type::U64)) && !type_mentions_actor(ty, actors)
 }

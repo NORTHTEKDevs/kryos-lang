@@ -17083,7 +17083,7 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
             // literals take the typed elements' type, follow-up 15), else from the first element.
             let elem_ty = elements
                 .iter()
-                .find(|e| !int_literal_like(e))
+                .find(|e| !ast::is_int_literal_like(e))
                 .or(elements.first())
                 .map(|e| infer_expr_type(ctx, e))
                 .unwrap_or(MirType::I64);
@@ -25560,31 +25560,6 @@ fn exported_subject_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> Option<
     let key = kryos_types::TypeChecker::export_key(kryos_types::TypeChecker::EXPR_TYPE_FILE, sp);
     let te = ctx.let_types.get(&key).cloned()?;
     Some(ctx.resolve_type(&te))
-}
-
-/// An integer literal, a negated one, or arithmetic made only of those (the checker's `is_int_literal_like`).
-fn int_literal_like(e: &ast::Expr) -> bool {
-    match e {
-        ast::Expr::IntLiteral { .. } => true,
-        ast::Expr::UnaryOp { op: ast::UnOp::Neg, operand, .. } => int_literal_like(operand),
-        ast::Expr::BinaryOp { op, left, right, .. } => {
-            matches!(
-                op,
-                ast::BinOp::Add
-                    | ast::BinOp::Sub
-                    | ast::BinOp::Mul
-                    | ast::BinOp::Div
-                    | ast::BinOp::Mod
-                    | ast::BinOp::BitAnd
-                    | ast::BinOp::BitOr
-                    | ast::BinOp::BitXor
-                    | ast::BinOp::Shl
-                    | ast::BinOp::Shr
-            ) && int_literal_like(left)
-                && int_literal_like(right)
-        }
-        _ => false,
-    }
 }
 
 fn monomorphize_enum(ctx: &mut LoweringContext, enum_name: &str, type_args: &[MirType]) -> String {

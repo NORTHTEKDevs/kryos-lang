@@ -1,0 +1,9 @@
+// expect: E0100
+// expect-msg: different integer types .* annotate
+// Follow-up 16: a branch that yields a typed value is not literal-only; u8 beside u16 needs an annotation.
+fn main() {
+    let b: u8 = 2
+    let w: u16 = 7
+    let a = [b, if b > 1 { w } else { 4 }]
+    println("{a[0]}")
+}

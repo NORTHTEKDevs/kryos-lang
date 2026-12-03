@@ -1,4 +1,4 @@
-use crate::stmt::Block;
+use crate::stmt::{Block, Stmt};
 use crate::types::TypeExpr;
 use kryos_errors::Span;
 
@@ -327,5 +327,52 @@ impl Expr {
             | Self::Block { span, .. }
             | Self::Await { span, .. } => *span,
         }
+    }
+}
+
+/// An integer element that has no type of its own: an integer literal, a negated one, arithmetic
+/// made only of those, or an `if` (with `else`) / `match` / block whose every result is one of
+/// those, at any depth. In an array literal such an element takes the type of the typed integer
+/// elements beside it. The checker and the MIR both decide this here, so they cannot disagree.
+pub fn is_int_literal_like(e: &Expr) -> bool {
+    match e {
+        Expr::IntLiteral { .. } => true,
+        Expr::UnaryOp { op: UnOp::Neg, operand, .. } => is_int_literal_like(operand),
+        Expr::BinaryOp { op, left, right, .. } => {
+            matches!(
+                op,
+                BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::Div
+                    | BinOp::Mod
+                    | BinOp::BitAnd
+                    | BinOp::BitOr
+                    | BinOp::BitXor
+                    | BinOp::Shl
+                    | BinOp::Shr
+            ) && is_int_literal_like(left)
+                && is_int_literal_like(right)
+        }
+        Expr::IfExpr { then_branch, else_branch: Some(else_branch), .. } => {
+            block_is_int_literal_like(then_branch) && block_is_int_literal_like(else_branch)
+        }
+        Expr::MatchExpr { arms, .. } => !arms.is_empty() && arms.iter().all(|a| is_int_literal_like(&a.body)),
+        Expr::Block { block, .. } => block_is_int_literal_like(block),
+        _ => false,
+    }
+}
+
+/// A block whose value (its last statement) is literal-only; an `if` statement with `else`
+/// counts when every branch is.
+fn block_is_int_literal_like(b: &Block) -> bool {
+    match b.stmts.last() {
+        Some(Stmt::Expr { expr, .. }) => is_int_literal_like(expr),
+        Some(Stmt::If { then_block, elif_clauses, else_block: Some(else_block), .. }) => {
+            block_is_int_literal_like(then_block)
+                && elif_clauses.iter().all(|(_, b)| block_is_int_literal_like(b))
+                && block_is_int_literal_like(else_block)
+        }
+        _ => false,
     }
 }

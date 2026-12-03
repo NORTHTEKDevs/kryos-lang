@@ -54,6 +54,8 @@
 # a literal above i64::MAX, and a minus on a literal above 9223372036854775808, are E0111 (`-9223372036854775808` is i64::MIN,
 # parens do not matter: the AST has none); an LLVM closure taking an enum (`Option`) parameter gets the enum by value from its
 # thunk. Red on kryos-a5v14pre.exe (.scratch-a5/red14.txt).
+# Follow-up 16 (fu16_*): an if / block / match whose every result is literal-only is a literal element (one shared helper,
+# kryos_ast::is_int_literal_like); a mixed-integer array reports one E0100 (`// expect-count: N` pins the count).
 # Follow-up 15 (fu15_*): every module has its own file id in its spans, and the empty-array / block `let` exports are under
 # the same collision rule as the others (fu15_span_*, generated at the stdlib's real offsets); a module-level unannotated
 # `let` takes the checker's type (joins at the widest literal); array element typing is order-independent (literals take
@@ -98,6 +100,13 @@ for f in tests/num_tuple_width2_err/${ONLY:-}*.kry; do
     if [ -n "$msg" ]; then
         if printf '%s' "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -qE -- "$msg"; then echo "  ok   $name message"; else
             echo "  FAIL: $name message does not match: $msg"; printf '%s\n' "$out" | sed 's/^/    got: /' | head -6; fail=1; fi
+    fi
+    # An optional `// expect-count: N` header pins how many `error[CODE]` lines check prints (follow-up 16, no duplicates).
+    want="$(sed -n 's|^// expect-count: \([0-9]*\).*|\1|p' "$f" | head -1 | tr -d '\r')"
+    if [ -n "$want" ]; then
+        got="$(printf '%s' "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -c "^error\[$code\]")"
+        if [ "$got" = "$want" ]; then echo "  ok   $name count $want"; else
+            echo "  FAIL: $name expected $want $code diagnostics, got $got"; fail=1; fi
     fi
     if timeout 120 "$K" build "$f" -o "$TMP/$name.err.exe" >"$TMP/$name.err.log" 2>&1; then
         echo "  FAIL: $name build succeeded, expected $code"; fail=1
