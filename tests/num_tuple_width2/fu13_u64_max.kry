@@ -1,0 +1,43 @@
+fn main() {
+    let lo: u64 = 18446744073709551613
+    let hi: u64 = 18446744073709551615
+    let mut vals = []
+    let mut n = 0
+    for i in lo..=hi {
+        n = n + 1
+        if n > 6 {
+            break
+        }
+        vals.push(i)
+    }
+    println("var {n} {vals[0]} {vals[1]} {vals[2]} {len(vals)}")
+    let mut vals2 = []
+    let mut n2 = 0
+    for i in 18446744073709551613..=18446744073709551615 {
+        n2 = n2 + 1
+        if n2 > 6 {
+            break
+        }
+        vals2.push(i)
+    }
+    println("lit {n2} {vals2[0]} {vals2[1]} {vals2[2]} {len(vals2)}")
+    let m: u64 = 18446744073709551615
+    let mut n3 = 0
+    let mut last: u64 = 0
+    for i in m - 2..=m {
+        n3 = n3 + 1
+        last = i
+        if n3 > 6 {
+            break
+        }
+    }
+    println("expr {n3} {last} {last / 2} {last > 5}")
+    let mut n4 = 0
+    for i in 9223372036854775808..=18446744073709551615 {
+        n4 = n4 + 1
+        if n4 > 3 {
+            break
+        }
+    }
+    println("half {n4}")
+}

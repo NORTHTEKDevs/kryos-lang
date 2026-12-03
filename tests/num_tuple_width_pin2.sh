@@ -44,6 +44,9 @@
 # `E::V(x)`): match, `/`, `%`, `>` and printing see a u64 (the checker exports the let type, the MIR no longer reads the
 # literal as i64); a for-range with a u64 bound (literal or variable, start above i64::MAX, `..=`) compares unsigned and
 # its loop variable is a u64; i64 ranges are unchanged. Red on kryos-a5v12pre.exe: 9 of 9 rows FAIL (.scratch-a5/red12.txt).
+# Follow-up 13 (fu13_*): an inclusive `..=` range ends when the index equals the end (tested after the body and on `continue`,
+# before the increment), so a range ending at u64::MAX or i64::MAX terminates; lo > hi (range signedness) runs zero times;
+# `..` ranges are unchanged. Red on kryos-a5v13pre.exe (.scratch-a5/red13.txt).
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 K="${KRYOS_BIN:-compiler/target/release/kryos.exe}"; [ -x "$K" ] || K="compiler/target/release/kryos"

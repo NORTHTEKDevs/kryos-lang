@@ -12423,6 +12423,11 @@ fn lower_for_range(
     let body_bb = ctx.alloc_block();
     let increment_bb = ctx.alloc_block();
     let exit_bb = ctx.alloc_block();
+    // Inclusive `..=` only: `continue` and the end of the body land here, test
+    // `_idx == end` and leave BEFORE the increment. Incrementing first and
+    // re-testing `_idx <= end` wraps at the type's MAX (u64::MAX + 1 = 0,
+    // i64::MAX + 1 = i64::MIN) and never ends.
+    let check_bb = if inclusive { Some(ctx.alloc_block()) } else { None };
 
     // Jump to header.
     ctx.finish_block(Terminator::Goto(header_bb), header_bb);
@@ -12430,6 +12435,8 @@ fn lower_for_range(
     // Header: `_idx < end` (exclusive `..`) or `_idx <= end` (inclusive `..=`).
     // The parser records the `..=` form in RangeExpr.inclusive; dropping it
     // here made `for i in 0..=5` iterate as 0..5 -- silently wrong sums.
+    // For `..=` the header runs ONCE (the lo > hi emptiness test, in the range's
+    // own signedness); the back-edge goes check_bb -> increment_bb -> body_bb.
     let cond_temp = ctx.alloc_temp(MirType::Bool);
     ctx.emit(Instruction::Assign {
         dest: cond_temp,
@@ -12459,8 +12466,10 @@ fn lower_for_range(
         value: RValue::Use(Operand::Local(idx_local)),
     });
 
-    // `continue` must jump to increment_bb so _idx advances.
-    ctx.loop_headers.push(increment_bb);
+    // `continue` must jump to increment_bb so _idx advances (exclusive), or to
+    // check_bb so the `_idx == end` exit test runs first (inclusive).
+    let continue_bb = check_bb.unwrap_or(increment_bb);
+    ctx.loop_headers.push(continue_bb);
     ctx.loop_exits.push(exit_bb);
     ctx.loop_scope_starts.push(ctx.locals.len());
     lower_block_stmts(ctx, &body.stmts);
@@ -12468,8 +12477,30 @@ fn lower_for_range(
     ctx.loop_exits.pop();
     ctx.loop_scope_starts.pop();
 
-    // Fall through to increment block.
-    ctx.finish_block(Terminator::Goto(increment_bb), increment_bb);
+    if let Some(check_bb) = check_bb {
+        // Fall through to the inclusive end test: `if _idx == end { exit }`.
+        ctx.finish_block(Terminator::Goto(check_bb), check_bb);
+        let at_end = ctx.alloc_temp(MirType::Bool);
+        ctx.emit(Instruction::Assign {
+            dest: at_end,
+            value: RValue::BinOp {
+                op: MirBinOp::Eq,
+                left: Operand::Local(idx_local),
+                right: Operand::Local(end_local),
+            },
+        });
+        ctx.finish_block(
+            Terminator::Branch {
+                cond: Operand::Local(at_end),
+                then_block: exit_bb,
+                else_block: increment_bb,
+            },
+            increment_bb,
+        );
+    } else {
+        // Fall through to increment block.
+        ctx.finish_block(Terminator::Goto(increment_bb), increment_bb);
+    }
 
     // Increment block: _idx += 1, then back-edge to header.
     ctx.emit(Instruction::Assign {
@@ -12480,7 +12511,8 @@ fn lower_for_range(
             right: Operand::Constant(Constant::Int(1)),
         },
     });
-    ctx.finish_block(Terminator::Goto(header_bb), exit_bb);
+    let back_edge = if check_bb.is_some() { body_bb } else { header_bb };
+    ctx.finish_block(Terminator::Goto(back_edge), exit_bb);
     hide_scope_locals(ctx, for_scope_start);
 }
 

@@ -1,0 +1,56 @@
+fn main() {
+    let mut outer = 0
+    let mut inner = 0
+    for i in 18446744073709551614..=18446744073709551615 {
+        outer = outer + 1
+        if outer > 5 {
+            break
+        }
+        for j in 18446744073709551614..=18446744073709551615 {
+            inner = inner + 1
+            if inner > 10 {
+                break
+            }
+        }
+    }
+    println("nested u64 {outer} {inner}")
+    let mut o2 = 0
+    let mut i2 = 0
+    for i in 9223372036854775806..=9223372036854775807 {
+        o2 = o2 + 1
+        if o2 > 5 {
+            break
+        }
+        for j in 0..=2 {
+            i2 = i2 + 1
+            if i2 > 20 {
+                break
+            }
+        }
+    }
+    println("nested mixed {o2} {i2}")
+    let mut o3 = 0
+    let mut i3 = 0
+    for i in 0..=3 {
+        o3 = o3 + 1
+        for j in i..=3 {
+            i3 = i3 + 1
+        }
+    }
+    println("tri {o3} {i3}")
+    let mut o4 = 0
+    let mut i4 = 0
+    for i in 18446744073709551614..=18446744073709551615 {
+        o4 = o4 + 1
+        if o4 > 5 {
+            break
+        }
+        for j in 0..=2 {
+            if j == 2 {
+                continue
+            }
+            i4 = i4 + 1
+        }
+    }
+    println("cont in nested {o4} {i4}")
+}
