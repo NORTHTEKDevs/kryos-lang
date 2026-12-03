@@ -13214,3 +13214,22 @@ Ledger (identical on the old binary or out of scope): generic `pick(true, 5, b)`
   - LLVM only: `match b { 200 => 5, _ => 3 }` with `b: u8 = 200` takes `_` (prints 3; JIT/Cranelift 5) (s2.kry).
     Silent wrong value, backend-divergent: flag for Kristian.
   - An int literal branch in an f64 tail prints a denormal 1e-323 (p5.kry).
+
+## A5 follow-up 18, part 2 (cbe00b4f, 2bb838e4): verify21 NOT REFUTED
+
+- Brought into the round (Kristian 2026-12-03), fixtures red first on all three backends:
+  - cbe00b4f: a fn body's implicit tail was never checked against the declared return type (`fn f() -> i64 { "s" }`
+    returned the pointer, `fn f() -> f64 { 2 }` the raw bits 1e-323, a u8 fn an i8 branch). Now E0100 like `return v`.
+    No int-to-f64 promotion (as `let a: f64 = 2`), so an int literal in an f64 result is E0100. Closes the ledgered
+    implicit-return E0100 item. verify21 corpus sweep: 0 new errors over 1943 valid .kry files.
+  - 2bb838e4: LLVM switch sign-extended an unsigned narrow subject (u8 200 took `_`); now zext.
+- Chain: pin2 809/0, conformance 129/129, bootstrap 16/16, A4/A5/A20 ALL PASS.
+- Still ledgered (pre-existing, identical on kryos-a5v15pre.exe):
+  - HIGH (Kristian, 1.5 hard error): implicit integer narrowing at a return / let / tail: `let z = 300` returned from
+    `-> u8` gives 44; an i64 or u8 value returned as u8 / u64 passes silently (verify21 bad/b5, c1, c4, g11).
+  - An elif chain with mixed integer types reports E0100 once per nested if.
+  - `panic(..)` in a branch is void and gives E0100 against the other branch type.
+  - Duplicate diagnostics: `let a: f64 = if c { 2 } else { 1.5 }` reports 2 errors (old 1); a nested-if f64 join 3 (old 1).
+    All correct E0100s, count only.
+  - Out of scope (parse limits): range patterns, char literal patterns, `let [a, b] = ..`, `loop { return 3 }` as a
+    fn's only statement (E0110), `-> any { "s" }` (E0110).
