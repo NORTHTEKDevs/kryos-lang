@@ -10911,6 +10911,12 @@ impl LlvmCodegen {
                         "  {tag} = extractvalue {ty} {val}, 0"
                     ));
                     ("i64".to_string(), tag)
+                } else if ty != "i64" && Self::operand_is_unsigned(value, func) && matches!(ty.as_str(), "i8" | "i16" | "i32") {
+                    // Follow-up 18: an unsigned subject widens with zext, so a u8 200 meets the case
+                    // constant 200 (coerce_value sign-extends: 200 became -56 and took `_`).
+                    let wide = self.next_temp();
+                    self.emit_line(&format!("  {wide} = zext {ty} {val} to i64"));
+                    ("i64".to_string(), wide)
                 } else if ty != "i64" {
                     let coerced = self.coerce_value(&val, &ty, "i64");
                     ("i64".to_string(), coerced)
