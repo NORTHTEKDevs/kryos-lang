@@ -18125,6 +18125,7 @@ fn lv_block(stmts: &[ast::Stmt], live_out: &HashSet<String>, map: &mut HashMap<k
             if let ast::Expr::Identifier { name, .. } = e {
                 names.insert(name.clone());
             }
+            true
         });
         // Statements nested in this one may be followed by anything this
         // statement references (a loop body runs again; the rest of an
@@ -18150,25 +18151,57 @@ fn lv_block(stmts: &[ast::Stmt], live_out: &HashSet<String>, map: &mut HashMap<k
         for b in nested {
             lv_block(&b.stmts, &inner_out, map);
         }
-        let mut expr_blocks: Vec<ast::Block> = Vec::new();
-        vc_walk_stmt(st, &mut |e| match e {
-            ast::Expr::Block { block, .. } => expr_blocks.push(block.clone()),
-            ast::Expr::IfExpr { then_branch, else_branch, .. } => {
-                expr_blocks.push(then_branch.clone());
-                if let Some(b) = else_branch {
-                    expr_blocks.push(b.clone());
-                }
-            }
-            ast::Expr::ComptimeBlock { body, .. } | ast::Expr::QuantumBlock { body, .. } | ast::Expr::UnsafeBlock { body, .. } => {
-                expr_blocks.push(body.clone())
-            }
-            _ => {}
-        });
-        for b in &expr_blocks {
+        for b in lv_expr_blocks(st) {
             lv_block(&b.stmts, &inner_out, map);
         }
         live = inner_out;
     }
+}
+
+/// The expression blocks directly under `st`'s own expressions. The walk stops at each block, so
+/// a block nested inside another is reached by `lv_block`'s recursion into the outer one (with a
+/// superset of these live names), not collected again here: collecting every depth at every level
+/// cloned an `elif` chain n deep n^2 times (10 GB at 1500 in `parser_nesting_gate`). Nested
+/// statement bodies are `lv_block`'s `nested` list, so only the statement's own expressions are roots.
+fn lv_expr_blocks(st: &ast::Stmt) -> Vec<&ast::Block> {
+    let mut work: Vec<&ast::Expr> = Vec::new();
+    match st {
+        ast::Stmt::Let { value: Some(v), .. } | ast::Stmt::Return { value: Some(v), .. } => work.push(v),
+        ast::Stmt::Assign { target, value, .. } => {
+            work.push(target);
+            work.push(value);
+        }
+        ast::Stmt::Expr { expr, .. } | ast::Stmt::Spawn { expr, .. } | ast::Stmt::Throw { expr, .. } => work.push(expr),
+        ast::Stmt::If { condition, elif_clauses, .. } => {
+            work.push(condition);
+            work.extend(elif_clauses.iter().map(|(c, _)| c));
+        }
+        ast::Stmt::While { condition, .. } => work.push(condition),
+        ast::Stmt::For { iterable, .. } => work.push(iterable),
+        ast::Stmt::Select { branches, .. } => work.extend(branches.iter().map(|b| &b.channel)),
+        _ => {}
+    }
+    let mut blocks = Vec::new();
+    while let Some(root) = work.pop() {
+        vc_walk_expr(root, &mut |e| match e {
+            ast::Expr::Block { block, .. } => {
+                blocks.push(block);
+                false
+            }
+            ast::Expr::IfExpr { condition, then_branch, else_branch, .. } => {
+                blocks.push(then_branch);
+                blocks.extend(else_branch.iter());
+                work.push(condition);
+                false
+            }
+            ast::Expr::ComptimeBlock { body, .. } | ast::Expr::QuantumBlock { body, .. } | ast::Expr::UnsafeBlock { body, .. } => {
+                blocks.push(body);
+                false
+            }
+            _ => true,
+        });
+    }
+    blocks
 }
 
 /// Every name referenced inside a closure body of these statements.
@@ -18179,6 +18212,7 @@ fn vcopy_lambda_names(stmts: &[ast::Stmt]) -> HashSet<String> {
             if let ast::Expr::Lambda { body, .. } = e {
                 lambdas.push((**body).clone());
             }
+            true
         });
     }
     let mut out = HashSet::new();
@@ -18187,20 +18221,21 @@ fn vcopy_lambda_names(stmts: &[ast::Stmt]) -> HashSet<String> {
             if let ast::Expr::Identifier { name, .. } = e {
                 out.insert(name.clone());
             }
+            true
         });
     }
     out
 }
 
-fn vc_walk_block(b: &ast::Block, f: &mut dyn FnMut(&ast::Expr)) {
+fn vc_walk_block<'a>(b: &'a ast::Block, f: &mut dyn FnMut(&'a ast::Expr) -> bool) {
     for s in &b.stmts {
         vc_walk_stmt(s, f);
     }
 }
 
 /// Call `f` on every expression inside `st` (nested statements, closure
-/// bodies and match arms included).
-fn vc_walk_stmt(st: &ast::Stmt, f: &mut dyn FnMut(&ast::Expr)) {
+/// bodies and match arms included). `f` returning false skips that expression's children.
+fn vc_walk_stmt<'a>(st: &'a ast::Stmt, f: &mut dyn FnMut(&'a ast::Expr) -> bool) {
     match st {
         ast::Stmt::Let { value: Some(v), .. } => vc_walk_expr(v, f),
         ast::Stmt::Assign { target, value, .. } => {
@@ -18243,8 +18278,10 @@ fn vc_walk_stmt(st: &ast::Stmt, f: &mut dyn FnMut(&ast::Expr)) {
     }
 }
 
-fn vc_walk_expr(e: &ast::Expr, f: &mut dyn FnMut(&ast::Expr)) {
-    f(e);
+fn vc_walk_expr<'a>(e: &'a ast::Expr, f: &mut dyn FnMut(&'a ast::Expr) -> bool) {
+    if !f(e) {
+        return;
+    }
     match e {
         ast::Expr::Block { block, .. } => vc_walk_block(block, f),
         ast::Expr::IfExpr { condition, then_branch, else_branch, .. } => {
