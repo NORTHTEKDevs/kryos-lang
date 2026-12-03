@@ -211,6 +211,8 @@ pub struct TypeChecker {
     /// Spans of expressions whose resolved type is exported to the MIR even when
     /// it holds no `Result` / `Option` (the `[str]` of an arg-bound `to_array(r)`).
     forced_export_spans: std::collections::HashSet<Span>,
+    /// Calls (outside generic bodies) the MIR may need typed u64 (`b.get() / 2` for a `get` that returns a generic `T` bound to u64).
+    u64_call_spans: Vec<(Span, Type)>,
     /// The latest inferred type of every field / index access, so an argument of
     /// that shape can be read back by span (see `bind_to_array_element`).
     access_types: std::collections::HashMap<Span, Type>,
@@ -1036,6 +1038,7 @@ impl TypeChecker {
             call_slots: std::collections::HashMap::new(),
             neg_literal: None,
             forced_export_spans: std::collections::HashSet::new(),
+            u64_call_spans: Vec::new(),
             access_types: std::collections::HashMap::new(),
             call_types: std::collections::HashMap::new(),
             unbindable_calls: Vec::new(),
@@ -5013,8 +5016,12 @@ impl TypeChecker {
                         } else if branch_diverges {
                             branch_ty = elif_ty;
                             branch_diverges = false;
-                        } else if let Err(diag) = self.engine.unify(&branch_ty, &elif_ty, *span) {
-                            self.diagnostics.push(diag);
+                        } else {
+                            if let Err(diag) = self.engine.unify(&branch_ty, &elif_ty, *span) {
+                                self.diagnostics.push(diag);
+                            }
+                            let erv = self.block_rv(elif_block);
+                            branch_ty = self.widen_join(&branch_ty, &elif_ty, &erv);
                         }
                     }
                     self.env.push_scope();
@@ -5031,6 +5038,9 @@ impl TypeChecker {
                         // If unification fails return the else type so the outer
                         // expression still gets a concrete (non-void) type.
                         branch_ty = else_ty;
+                    } else {
+                        let erv = self.block_rv(else_blk);
+                        branch_ty = self.widen_join(&branch_ty, &else_ty, &erv);
                     }
                     return branch_ty;
                 }
@@ -7777,6 +7787,62 @@ impl TypeChecker {
     /// expression has no recorded range), a trailing `if` / `else` or `try` / `catch` statement
     /// (the join of its branches: such a tail is a statement node, never typed as an expression),
     /// `None` for a block that ends in another statement or diverges.
+    /// The widest literal type at a join (array elements, `if` / `match` arms): when the value
+    /// joined into `slot` carries a literal above i64::MAX (a u64 by its own value), every i64
+    /// position of `slot` that `next` has as a u64 becomes u64, structurally (`[i64]` + `[u64]`,
+    /// `Option<i64>` + `Option<u64>`). A join with no such literal keeps the first arm's type.
+    fn widen_join(&mut self, slot: &Type, next: &Type, next_rv: &Option<RVal>) -> Type {
+        if !next_rv.as_ref().is_some_and(range::has_big) {
+            return slot.clone();
+        }
+        self.widen_big(slot, next)
+    }
+
+    fn widen_big(&self, slot: &Type, next: &Type) -> Type {
+        let a = self.engine.resolve(slot);
+        let b = self.engine.resolve(next);
+        match (&a, &b) {
+            (Type::I64, Type::U64) => Type::U64,
+            (Type::Array { element: e1, size }, Type::Array { element: e2, .. }) => {
+                Type::Array { element: Box::new(self.widen_big(e1, e2)), size: *size }
+            }
+            (Type::Set { element: e1 }, Type::Set { element: e2 }) => {
+                Type::Set { element: Box::new(self.widen_big(e1, e2)) }
+            }
+            (Type::Option { inner: i1 }, Type::Option { inner: i2 }) => {
+                Type::Option { inner: Box::new(self.widen_big(i1, i2)) }
+            }
+            (Type::Result { ok: o1, err: r1 }, Type::Result { ok: o2, err: r2 }) => Type::Result {
+                ok: Box::new(self.widen_big(o1, o2)),
+                err: Box::new(self.widen_big(r1, r2)),
+            },
+            (Type::Tuple { elements: x }, Type::Tuple { elements: y }) if x.len() == y.len() => Type::Tuple {
+                elements: x.iter().zip(y.iter()).map(|(p, q)| self.widen_big(p, q)).collect(),
+            },
+            (Type::Map { key: k1, value: v1 }, Type::Map { key: k2, value: v2 }) => Type::Map {
+                key: Box::new(self.widen_big(k1, k2)),
+                value: Box::new(self.widen_big(v1, v2)),
+            },
+            (Type::Enum { name: n1, generics: g1 }, Type::Enum { name: n2, generics: g2 })
+                if n1 == n2 && g1.len() == g2.len() =>
+            {
+                Type::Enum {
+                    name: n1.clone(),
+                    generics: g1.iter().zip(g2.iter()).map(|(p, q)| self.widen_big(p, q)).collect(),
+                }
+            }
+            (Type::Struct { name: n1, generics: g1 }, Type::Struct { name: n2, generics: g2 })
+                if n1 == n2 && g1.len() == g2.len() =>
+            {
+                Type::Struct {
+                    name: n1.clone(),
+                    generics: g1.iter().zip(g2.iter()).map(|(p, q)| self.widen_big(p, q)).collect(),
+                }
+            }
+            _ => slot.clone(),
+        }
+    }
+
     fn block_rv(&mut self, block: &Block) -> Option<RVal> {
         if block_diverges(block) {
             return None;
@@ -7956,6 +8022,38 @@ impl TypeChecker {
             }
             _ => None,
         };
+        // A negative constant joined with a literal above i64::MAX at one position (array
+        // element, `if` / `match` arm): no integer type holds both.
+        if let (Some(rv), true) = (
+            &rv,
+            matches!(expr, Expr::ArrayLiteral { .. } | Expr::IfExpr { .. } | Expr::MatchExpr { .. }),
+        ) {
+            if range::mixes_neg_big(rv) {
+                let kid_rvs: Vec<Option<RVal>> = match expr {
+                    Expr::ArrayLiteral { elements, .. } => {
+                        elements.iter().map(|e| self.ranges.get(&e.span()).cloned()).collect()
+                    }
+                    Expr::IfExpr { then_branch, else_branch: Some(else_blk), .. } => {
+                        vec![self.block_rv(then_branch), self.block_rv(else_blk)]
+                    }
+                    Expr::MatchExpr { arms, .. } => {
+                        arms.iter().map(|a| self.ranges.get(&a.body.span()).cloned()).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                let kids_mix = kid_rvs.iter().any(|k| k.as_ref().is_some_and(range::mixes_neg_big));
+                if !kids_mix && self.lit_range_reported.insert(expr.span()) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "type mismatch: a negative constant is joined with an integer literal above i64::MAX (a u64): no integer type holds both (out of range for `u64` and for `i64`)".to_string(),
+                        )
+                        .with_label(expr.span(), "negative value and u64 literal in one join")
+                        .with_note("give every element / branch the same signedness: drop the minus, or use a value that fits i64".to_string())
+                        .with_code(kryos_errors::codes::E0111),
+                    );
+                }
+            }
+        }
         match rv {
             Some(RVal::Unk) | None => {
                 self.ranges.remove(&expr.span());
@@ -8398,6 +8496,11 @@ impl TypeChecker {
                     | Expr::ArrayLiteral { .. }
             )
         };
+        if matches!(expr, Expr::FnCall { .. } | Expr::MethodCall { .. } | Expr::StaticMethodCall { .. })
+            && self.generic_scope_depth == 0
+        {
+            self.u64_call_spans.push((expr.span(), ty.clone()));
+        }
         if call_shaped(expr) {
             self.call_types
                 .insert(expr.span(), (ty.clone(), self.generic_scope_depth > 0));
@@ -8939,8 +9042,24 @@ impl TypeChecker {
 
             // Unary operations.
             Expr::UnaryOp { op, operand, span } => {
-                if matches!((op, operand.as_ref()), (UnOp::Neg, Expr::IntLiteral { .. })) {
-                    self.neg_literal = Some(operand.span());
+                if let (UnOp::Neg, Expr::IntLiteral { value, span: lit_span }) = (op, operand.as_ref()) {
+                    self.neg_literal = Some(*lit_span);
+                    // The parser stores a literal above i64::MAX bit-cast negative. Only the
+                    // magnitude 9223372036854775808 (the i64 MIN) can sit under a minus: any
+                    // larger one is a u64 value, and its negation fits no 64-bit type.
+                    if *value < 0 && *value != i64::MIN && self.lit_range_reported.insert(*span) {
+                        let mag = *value as u64;
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "type mismatch: `-{mag}` negates an integer literal above i64::MAX, so it is a u64 and cannot be negated (out of range for `i64`, valid range: {}..={})",
+                                i64::MIN,
+                                i64::MAX
+                            ))
+                            .with_label(*span, "negated u64 literal")
+                            .with_note("only `-9223372036854775808` (the i64 minimum) can follow a minus sign; use a smaller magnitude".to_string())
+                            .with_code(kryos_errors::codes::E0111),
+                        );
+                    }
                 }
                 let operand_ty = self.infer_expr(operand);
                 self.neg_literal = None;
@@ -9922,6 +10041,31 @@ impl TypeChecker {
                                     // impl's `T` to `any` through the receiver.
                                     self.note_arg_witnesses(self_ty, &obj_ty, *span);
                                     let _ = self.engine.unify(self_ty, &obj_ty, *span);
+                                } else if let (
+                                    Type::Struct { name: a, generics: ga },
+                                    Type::Struct { name: b, generics: gb },
+                                )
+                                | (
+                                    Type::Enum { name: a, generics: ga },
+                                    Type::Enum { name: b, generics: gb },
+                                ) = (self_ty, &obj_ty)
+                                {
+                                    // A bare `self` of `impl<T> Box<T>` carries no generics
+                                    // (the AST keeps no impl target arguments), so the impl's
+                                    // `T` was never bound to the receiver's and `-> T` came
+                                    // back an open variable. The impl generics line up
+                                    // positionally with the receiver's type arguments.
+                                    if a == b
+                                        && ga.is_empty()
+                                        && !gb.is_empty()
+                                        && sig.generic_var_ids.len() == gb.len()
+                                    {
+                                        for (old, arg) in sig.generic_var_ids.iter().zip(gb.iter()) {
+                                            if let Some(new) = var_map.get(old) {
+                                                let _ = self.engine.unify(&Type::Var(*new), arg, *span);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             inst_params.iter().skip(1).cloned().collect()
@@ -10344,7 +10488,7 @@ impl TypeChecker {
                     // the pure row and the privileged element's row was
                     // dropped (LEDGER root R2). Every element unifies into
                     // the slot and widens it.
-                    let first_ty = if skip_unify {
+                    let mut first_ty = if skip_unify {
                         first_ty
                     } else {
                         self.engine.literal_slot_type(&first_ty)
@@ -10355,6 +10499,9 @@ impl TypeChecker {
                             if let Err(diag) = self.engine.unify(&first_ty, &elem_ty, *span) {
                                 self.diagnostics.push(diag);
                             }
+                            // the widest literal type wins: `[5, 18446744073709551615]` is `[u64]`
+                            let erv = Some(self.rv_at(elem.span()));
+                            first_ty = self.widen_join(&first_ty, &elem_ty, &erv);
                         }
                     }
                     Type::Array {
@@ -10767,7 +10914,8 @@ impl TypeChecker {
                             if let Err(diag) = self.engine.unify(&joined, &else_ty, *span) {
                                 self.diagnostics.push(diag);
                             }
-                            joined
+                            let else_rv = self.block_rv(else_blk);
+                            self.widen_join(&joined, &else_ty, &else_rv)
                         }
                     }
                 } else {
@@ -10919,10 +11067,12 @@ impl TypeChecker {
                         continue;
                     }
 
-                    if let Some(ref first) = result_ty {
-                        if let Err(diag) = self.engine.unify(first, &arm_ty, *span) {
+                    if let Some(first) = result_ty.clone() {
+                        if let Err(diag) = self.engine.unify(&first, &arm_ty, *span) {
                             self.diagnostics.push(diag);
                         }
+                        let arv = Some(self.rv_at(arm.body.span()));
+                        result_ty = Some(self.widen_join(&first, &arm_ty, &arv));
                     } else {
                         // The value is ONE OF the arms: a function value's row
                         // is the union of all of them (LEDGER root R2).
@@ -11588,8 +11738,9 @@ fn is_flowable_param_type(ty: &Type) -> bool {
 /// Does a (fully resolved) type contain a `Result<T, E>` anywhere -- itself, or
 /// as an array / map / tuple / `Option` / generic-argument element?
 /// Does `ty` carry a `u64` as a payload type argument (`Option<u64>`, `Box2<u64>`, `[Option<u64>]`)?
-/// The MIR types an unannotated constructor from its argument expression, which it reads as i64
-/// for a literal above i64::MAX, so such a binding needs the checker's type exported.
+/// The MIR types an exported EXPRESSION (a `match` scrutinee, an interpolated part, an argument) from its
+/// own inference, which reads a literal above i64::MAX as i64: such an expression needs the checker's type.
+/// (An unannotated `let` no longer needs this: every let takes the checker's type, see `exports_checker_type`.)
 fn type_has_u64_payload(ty: &Type) -> bool {
     fn has_u64(t: &Type) -> bool {
         match t {
@@ -11610,6 +11761,39 @@ fn type_has_u64_payload(ty: &Type) -> bool {
         Type::Array { element, .. } | Type::Set { element } => type_has_u64_payload(element),
         Type::Tuple { elements } => elements.iter().any(type_has_u64_payload),
         Type::Map { key, value } => type_has_u64_payload(key) || type_has_u64_payload(value),
+        _ => false,
+    }
+}
+
+/// Does the checker's resolved type of an unannotated `let` (or of an exported expression) go
+/// to the MIR? Every type does, except an integer other than u64: the type engine unifies integer
+/// types loosely and does not apply the D1 widening of constant operands (`let f = b + 100` with
+/// `b: u8` is a u8 for the program, an i64 for the engine; `max(a, 300)` the reverse), so the MIR's
+/// own inference stays the judge of those. A u64 is exported: a literal above i64::MAX, a join, a
+/// generic return bound to u64 are decided by the checker and the MIR cannot see them.
+fn exports_checker_type(ty: &Type, actors: &std::collections::HashSet<String>) -> bool {
+    (!ty.is_integer() || matches!(ty, Type::U64)) && !type_mentions_actor(ty, actors)
+}
+
+/// An actor handle is erased to an i64 in the MIR (its calls dispatch by that erased type), so a
+/// type that names an actor is never exported.
+fn type_mentions_actor(ty: &Type, actors: &std::collections::HashSet<String>) -> bool {
+    match ty {
+        Type::Struct { name, generics } | Type::Enum { name, generics } => {
+            actors.contains(name) || generics.iter().any(|g| type_mentions_actor(g, actors))
+        }
+        Type::Array { element, .. } | Type::Set { element } | Type::Option { inner: element } => {
+            type_mentions_actor(element, actors)
+        }
+        Type::Tuple { elements } => elements.iter().any(|e| type_mentions_actor(e, actors)),
+        Type::Map { key, value } => type_mentions_actor(key, actors) || type_mentions_actor(value, actors),
+        Type::Result { ok, err } => type_mentions_actor(ok, actors) || type_mentions_actor(err, actors),
+        Type::Function { params, ret, .. } => {
+            params.iter().any(|p| type_mentions_actor(p, actors)) || type_mentions_actor(ret, actors)
+        }
+        Type::Reference { inner, .. } | Type::Shared { inner } | Type::Weak { inner } | Type::Pointer { inner, .. } => {
+            type_mentions_actor(inner, actors)
+        }
         _ => false,
     }
 }
@@ -14286,14 +14470,21 @@ fn type_check_with_lambda_params_inner(
             continue;
         }
         let mut resolved = checker.engine.resolve(ty);
-        if !type_mentions_result(&resolved) && !type_has_u64_payload(&resolved) {
-            continue;
-        }
         if !*in_generic {
             resolved = default_open_vars(&resolved, &open_roots);
         }
+        if !exports_checker_type(&resolved, &checker.actor_names) {
+            continue;
+        }
         if let Some(te) = concrete_type_to_type_expr(&resolved) {
             let_types.insert(*span, te);
+        }
+    }
+    // A call whose checked type is u64 (a generic return bound to u64, `b.get() / 2`).
+    for (span, ty) in checker.u64_call_spans.iter() {
+        if matches!(checker.engine.resolve(ty), Type::U64) {
+            let key = Span::new(TypeChecker::EXPR_TYPE_FILE, span.start, span.end);
+            let_types.entry(key).or_insert(TypeExpr::Simple { name: "u64".to_string(), span: *span });
         }
     }
     // Every module is lexed with file id 0, so a scrutinee in an imported module
@@ -14310,8 +14501,8 @@ fn type_check_with_lambda_params_inner(
             }
             let key = format!("{resolved:?}");
             let te = if type_mentions_result(&resolved)
-                || type_has_u64_payload(&resolved)
                 || checker.forced_export_spans.contains(span)
+                || type_has_u64_payload(&resolved)
             {
                 concrete_type_to_type_expr(&resolved)
             } else {

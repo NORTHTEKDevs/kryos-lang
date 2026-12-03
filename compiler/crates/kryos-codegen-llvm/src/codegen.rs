@@ -1995,7 +1995,22 @@ impl LlvmCodegen {
                     // crashed the AOT binary (the Cranelift JIT tolerated it).
                     let p = self.next_temp();
                     self.emit_line(&format!("  {p} = inttoptr i64 {raw} to ptr"));
-                    call_args.push(format!("ptr byval({expected_ty}) {p}"));
+                    // A Struct / Tuple param is byval-pointer; an ENUM param is the inline
+                    // aggregate `{ i64, .. }` BY VALUE (`func_sig_aggs` is None for it), so
+                    // load it out of the caller's box. Passing `ptr byval` to a by-value
+                    // callee read the box address as the tag: every `|o: Option<T>|` closure
+                    // called through its thunk matched the wrong arm.
+                    let by_value_enum = self
+                        .func_sig_aggs
+                        .get(func_name.as_str())
+                        .is_some_and(|(_, aggs)| aggs.get(idx).is_some_and(|a| a.is_none()));
+                    if by_value_enum && expected_ty.starts_with('{') {
+                        let v = self.next_temp();
+                        self.emit_line(&format!("  {v} = load {expected_ty}, ptr {p}"));
+                        call_args.push(format!("{expected_ty} {v}"));
+                    } else {
+                        call_args.push(format!("ptr byval({expected_ty}) {p}"));
+                    }
                 } else {
                     let coerced = self.coerce_value(&raw, "i64", &expected_ty);
                     call_args.push(format!("{expected_ty} {coerced}"));

@@ -235,6 +235,36 @@ fn join_d(a: RVal, b: RVal, d: u32) -> RVal {
     }
 }
 
+/// Does the value carry a literal above i64::MAX (a u64 by its own value) anywhere in it?
+pub fn has_big(rv: &RVal) -> bool {
+    match rv {
+        RVal::Int(iv) => iv.big,
+        RVal::Arr(x) => has_big(x),
+        RVal::Tup(v) | RVal::Ctor(_, v) | RVal::Alt(v) => v.iter().any(has_big),
+        RVal::Map(k, v) => has_big(k) || has_big(v),
+        RVal::Struct(_, f) => f.iter().any(|(_, x)| has_big(x)),
+        _ => false,
+    }
+}
+
+/// Is a negative constant joined, at ONE position (array element, `if` / `match` arm), with a
+/// literal above i64::MAX? No integer type holds both, so the join is an error.
+pub fn mixes_neg_big(rv: &RVal) -> bool {
+    match rv {
+        RVal::Int(iv) => iv.lo < 0 && iv.big,
+        RVal::Alt(v) => {
+            let neg = v.iter().any(|x| matches!(x, RVal::Int(iv) if iv.lo < 0));
+            let big = v.iter().any(|x| matches!(x, RVal::Int(iv) if iv.big));
+            (neg && big) || v.iter().any(mixes_neg_big)
+        }
+        RVal::Arr(x) => mixes_neg_big(x),
+        RVal::Tup(v) | RVal::Ctor(_, v) => v.iter().any(mixes_neg_big),
+        RVal::Map(k, v) => mixes_neg_big(k) || mixes_neg_big(v),
+        RVal::Struct(_, f) => f.iter().any(|(_, x)| mixes_neg_big(x)),
+        _ => false,
+    }
+}
+
 /// `min..=max` of a standard fixed-width integer type (the slots the range rule judges).
 pub fn int_range(t: &Type) -> Option<(i128, i128)> {
     Some(match t {

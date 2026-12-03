@@ -47,6 +47,13 @@
 # Follow-up 13 (fu13_*): an inclusive `..=` range ends when the index equals the end (tested after the body and on `continue`,
 # before the increment), so a range ending at u64::MAX or i64::MAX terminates; lo > hi (range signedness) runs zero times;
 # `..` ranges are unchanged. Red on kryos-a5v13pre.exe (.scratch-a5/red13.txt).
+# Follow-up 14 (fu14_*): the MIR takes the checker's type for every unannotated `let` (an integer other than u64 stays with
+# the MIR's D1 inference), so a generic method return bound to u64 (`Box { v: MAX }.get()`, through two layers, a method
+# calling a method) and a call used inline (`b.get() / 2`) are u64; array elements, `if` arms and `match` arms join at the
+# widest literal type (`[5, MAX]`, `if c { 5 } else { MAX }`, nested arrays, arrays of Option); a negative constant joined with
+# a literal above i64::MAX, and a minus on a literal above 9223372036854775808, are E0111 (`-9223372036854775808` is i64::MIN,
+# parens do not matter: the AST has none); an LLVM closure taking an enum (`Option`) parameter gets the enum by value from its
+# thunk. Red on kryos-a5v14pre.exe (.scratch-a5/red14.txt).
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 K="${KRYOS_BIN:-compiler/target/release/kryos.exe}"; [ -x "$K" ] || K="compiler/target/release/kryos"

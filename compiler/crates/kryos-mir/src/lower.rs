@@ -16478,6 +16478,19 @@ fn infer_branch_value_type(ctx: &mut LoweringContext, block: &ast::Block) -> Opt
 }
 
 fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
+    // A call whose checked type is u64 (a generic return bound to u64, `b.get() / 2`).
+    if matches!(
+        expr,
+        ast::Expr::FnCall { .. } | ast::Expr::MethodCall { .. } | ast::Expr::StaticMethodCall { .. }
+    ) {
+        let sp = expr.span();
+        let key = kryos_errors::Span::new(kryos_types::TypeChecker::EXPR_TYPE_FILE, sp.start, sp.end);
+        if let Some(ast::TypeExpr::Simple { name, .. }) = ctx.let_types.get(&key) {
+            if name == "u64" {
+                return MirType::U64;
+            }
+        }
+    }
     match expr {
         ast::Expr::IntLiteral { .. } => MirType::I64,
         ast::Expr::FloatLiteral { .. } => MirType::F64,

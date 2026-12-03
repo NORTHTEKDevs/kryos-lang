@@ -1,0 +1,5 @@
+// expect: E0111
+fn show(x: i64) { println("{x}") }
+fn main() {
+    show(-9223372036854775810)
+}
