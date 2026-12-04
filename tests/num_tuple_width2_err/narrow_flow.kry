@@ -1,3 +1,6 @@
+// expect: E0100
+// v1.4 decision 1: every implicit narrowing of a wide tuple below is a compile error (was a
+// truncate-at-store runtime pin); `as` per element is the explicit route.
 // A wide tuple entering a narrower tuple slot through a call argument, a return, a closure
 // parameter, a method, an `if` join: truncated at the entry, so widening afterwards keeps it.
 fn big() -> (i64, i64) { return (5000000000, 1) }

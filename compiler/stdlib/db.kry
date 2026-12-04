@@ -301,7 +301,7 @@ fn query_flat(conn: Connection, sql: str, sep: str) -> [str] {
         let mut c = 0
         while c < ncols {
             if c > 0 { row = row + sep }
-            row = row + col_text(cursor, c)
+            row = row + col_text(cursor, c as i32)
             c = c + 1
         }
         rows = rows + [row]

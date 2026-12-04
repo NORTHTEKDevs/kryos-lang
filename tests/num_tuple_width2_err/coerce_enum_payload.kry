@@ -1,3 +1,5 @@
+// expect: E0100
+// v1.4 decision 1: a wide tuple into a narrower Ok / Some / generic enum payload is a compile error.
 use std::option::{Option, some}
 use std::result::{Result}
 enum G<T> { Has(T), Empty }

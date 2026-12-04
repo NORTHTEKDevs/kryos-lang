@@ -1,0 +1,6 @@
+// expect-check: E0100
+fn main() {
+    let c: [i64] = [5, 300]
+    let d: [u8] = c
+    println("{d[1]}")
+}

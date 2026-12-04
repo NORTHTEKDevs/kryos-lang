@@ -1,0 +1,42 @@
+// ============================================================
+// std.num -- checked integer arithmetic (v1.4)
+//
+// Plain `+ - *` on integers trap on overflow. For code that wants to
+// handle overflow as a value, `checked_add/sub/mul` return `None()` when
+// the result does not fit the operands' type and `Some(result)` otherwise.
+// They work at every integer width (i8..i64, u8..u64); both arguments are
+// one type T. For wrap-around use the global `wrapping_*`, for clamping
+// `saturating_*`, and for a bare test `add_overflows` / `sub_overflows` /
+// `mul_overflows`.
+//
+// Usage:
+//   use std::num::{checked_add}
+//   use std::option::{Option, Some, None}
+//   match checked_add(a, b) { Some(v) => .., None() => .. }
+// ============================================================
+
+use std::option::{Option, Some, None}
+
+/// `a + b`, or `None()` when it does not fit T.
+fn checked_add<T>(a: T, b: T) -> Option<T> {
+    if add_overflows(a, b) {
+        return None()
+    }
+    return Some(wrapping_add(a, b))
+}
+
+/// `a - b`, or `None()` when it does not fit T.
+fn checked_sub<T>(a: T, b: T) -> Option<T> {
+    if sub_overflows(a, b) {
+        return None()
+    }
+    return Some(wrapping_sub(a, b))
+}
+
+/// `a * b`, or `None()` when it does not fit T.
+fn checked_mul<T>(a: T, b: T) -> Option<T> {
+    if mul_overflows(a, b) {
+        return None()
+    }
+    return Some(wrapping_mul(a, b))
+}

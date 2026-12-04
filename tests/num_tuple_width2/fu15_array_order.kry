@@ -7,16 +7,16 @@ fn main() {
     let a1 = [1, b]
     let a2 = [b, 1]
     println("{a1[1]} {a2[0]} {a1[0]} {a2[1]}")
-    println("{a1[1] + 100} {a2[0] + 100}")
+    println("{wrapping_add(a1[1], 100)} {wrapping_add(a2[0], 100)}")
     let s: i8 = -100
     let a3 = [5, s, -3]
     let a4 = [s, 5, -3]
-    println("{a3[1] - 100} {a4[0] - 100} {a3[2]}")
-    println("{[1, b][1] + 100} {[b, 1][0] + 100}")
+    println("{wrapping_sub(a3[1], 100)} {wrapping_sub(a4[0], 100)} {a3[2]}")
+    println("{wrapping_add([1, b][1], 100)} {wrapping_add([b, 1][0], 100)}")
     let w: u16 = 65000
     let a5 = [1, 2, w]
-    println("{a5[2] + 1000} {first(a1)} {first(a2)}")
+    println("{wrapping_add(a5[2], 1000)} {first(a1)} {first(a2)}")
     let x: i64 = 5
     let a6: [i64] = [x, b]
-    println("{a6[0] + a6[1]}")
+    println("{wrapping_add(a6[0], a6[1])}")
 }

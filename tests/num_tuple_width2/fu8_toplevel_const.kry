@@ -26,7 +26,7 @@ fn main() {
     let i: i64 = 10
     println("{A * i} {A / 2} {A % 3} {A >> 1}")
     let u: u8 = 100
-    let s: u8 = B + u
+    let s: u8 = wrapping_add(B, u)
     println("{s} {B / 3} {B > u}")
     let c: i32 = 1
     println("{C - c} {C / 2}")

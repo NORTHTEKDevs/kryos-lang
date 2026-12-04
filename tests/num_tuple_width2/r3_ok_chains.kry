@@ -3,23 +3,23 @@ fn main() {
  let a: u8 = 1
  let x: i64 = a + 1 + 200
  println("{x}")
- let y: i64 = a + 1 + 300
+ let y: i64 = (a as i64) + 1 + 300
  println("{y}")
- let z: i64 = (a + 1) + 300
+ let z: i64 = ((a + 1) as i64) + 300
  println("{z}")
- let w: i64 = 300 + (a + 1)
+ let w: i64 = 300 + ((a + 1) as i64)
  println("{w}")
- let v: i64 = (a * 2) + 300
+ let v: i64 = ((a * 2) as i64) + 300
  println("{v}")
- let u: u16 = a + 1 + 300
+ let u: u16 = (a as u16) + 1 + 300
  println("{u}")
- let t: i64 = g() + 1 + 300
+ let t: i64 = (g() as i64) + 1 + 300
  println("{t}")
  let s: u8 = a + 1 + 200
  println("{s}")
- let r: i64 = (a + 300) + 1
+ let r: i64 = ((a as i64) + 300) + 1
  println("{r}")
- let q = a + 1 + 300
+ let q = (a as i64) + 1 + 300
  println("{q}")
  let o: u8 = a + 250 + 4
  println("{o}")

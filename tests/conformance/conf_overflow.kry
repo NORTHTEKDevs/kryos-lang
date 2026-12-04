@@ -3,10 +3,15 @@
 // symbol map, so JIT worked but AOT failed to link (`use of undefined value
 // @wrapping_add`). They share one runtime (kryos_*_i64) -- the LLVM dispatch
 // just needed the cases. Semantics: wrapping = two's complement wrap,
-// saturating = clamp to i64::MIN/MAX, checked = plain i64 on success (panics on
-// overflow). This file exercises the non-panicking paths on BOTH backends.
+// saturating = clamp to i64::MIN/MAX. v1.4: checked_* moved to std::num and
+// return Option<T> (None on overflow); plain `+ - *` trap on overflow, so every
+// intended wrap below goes through wrapping_* explicitly.
 
 use std::hash::{crc32}
+
+use std::num::{checked_add, checked_sub, checked_mul}
+
+use std::option::{Option, Some, None, unwrap_or}
 
 use std::crypto::{hmac_sha256}
 
@@ -48,10 +53,11 @@ fn main() {
     expect(saturating_mul(imin, 2) == imin, "saturating_mul clamps to MIN")
     expect(saturating_add(10, 20) == 30, "saturating_add normal")
 
-    // checked: plain i64 on the non-overflow path
-    expect(checked_add(5, 3) == 8, "checked_add non-overflow")
-    expect(checked_sub(10, 4) == 6, "checked_sub non-overflow")
-    expect(checked_mul(6, 7) == 42, "checked_mul non-overflow")
+    // checked: Some on the non-overflow path, None on overflow
+    expect(unwrap_or(checked_add(5, 3), 0) == 8, "checked_add non-overflow")
+    expect(unwrap_or(checked_sub(10, 4), 0) == 6, "checked_sub non-overflow")
+    expect(unwrap_or(checked_mul(6, 7), 0) == 42, "checked_mul non-overflow")
+    expect(unwrap_or(checked_add(imax, 1), 7) == 7, "checked_add overflow is None")
 
     // mixed with normal arithmetic
     let r = 100 + wrapping_add(1, 2) + saturating_mul(3, 4)
@@ -185,28 +191,27 @@ fn main() {
     // narrow operand -> i8(-5)+u16(1000) gave 1251 not 995).
     let mw_s: i8 = 0 - 5
     let mw_u: u16 = 1000
-    expect(mw_s + mw_u == 995, "i8(-5) + u16(1000) sign-extends the signed operand")
+    // v1.4: i8 and u16 share no integer type, so the operation's type is chosen explicitly.
+    expect((mw_s as i32) + (mw_u as i32) == 995, "i8(-5) + u16(1000) sign-extends the signed operand")
     let mw_s2: i8 = 0 - 2
     let mw_u2: u16 = 100
-    expect(mw_s2 * mw_u2 == 65336, "i8(-2) * u16(100) = -200 wrapped into u16 (65336)")
+    expect(wrapping_mul(mw_s2 as u16, mw_u2) == 65336, "i8(-2) * u16(100) wraps into u16 (65336) explicitly")
 
-    // A narrow-int operand combined with a bare LITERAL keeps the narrow width,
-    // so overflow WRAPS consistently whether the result is stored to a narrow
-    // slot OR used directly (comparison / to_string / call). Was: `u8 255 + 1`
-    // gave the unmasked 256 inline (corrupting control flow -- `if (g+1) > 100`
-    // took the true branch) but 0 when stored to a u8; the SAME subexpression
-    // yielded two different values.
+    // A narrow-int operand combined with a bare LITERAL keeps the narrow width.
+    // v1.4: overflow there traps; an intended wrap is wrapping_* and yields the
+    // same value whether stored or used inline.
     let ni_g: u8 = 255
-    expect(ni_g + 1 == 0, "u8 255 + 1 wraps to 0 inline (not the unmasked 256)")
-    let ni_over: bool = (ni_g + 1) > 100
-    expect(ni_over == false, "u8 overflow does not corrupt a comparison")
-    expect(to_string(ni_g + 1) == "0", "u8 overflow through to_string prints wrapped 0")
+    expect(wrapping_add(ni_g, 1) == 0, "u8 255 wrapping_add 1 is 0 inline")
+    let ni_over: bool = wrapping_add(ni_g, 1) > 100
+    expect(ni_over == false, "u8 wrap does not corrupt a comparison")
+    expect(to_string(wrapping_add(ni_g, 1)) == "0", "u8 wrap through to_string prints 0")
     let ni_h: u8 = 200
-    expect(ni_h + 100 == 44, "u8 200 + 100 wraps to 44 inline")
+    expect(wrapping_add(ni_h, 100) == 44, "u8 200 wrapping_add 100 is 44")
     let ni_i: i8 = 127
-    expect(ni_i + 1 == 0 - 128, "i8 127 + 1 wraps to -128 inline")
+    expect(wrapping_add(ni_i, 1) == 0 - 128, "i8 127 wrapping_add 1 is -128")
     let ni_j: u16 = 65535
-    expect(ni_j + 1 == 0, "u16 65535 + 1 wraps to 0 inline")
+    expect(wrapping_add(ni_j, 1) == 0, "u16 65535 wrapping_add 1 is 0")
+    expect(ni_j - 1 == 65534, "u16 in-range arithmetic unchanged")
     // ...and a narrow var promoted via an explicit i64 cast still computes wide.
     let ni_k: u8 = 255
     expect((ni_k as i64) + 1 == 256, "u8-as-i64 + 1 is NOT masked (explicit widen)")

@@ -1,3 +1,6 @@
+// expect: E0100
+// v1.4 decision 1: a wide value stored into a narrower declared slot (scalar or tuple) is an
+// implicit narrowing, a compile error; `as` is the explicit truncation route (was a runtime pin).
 // A wide tuple moved into a narrower declared tuple slot is truncated THERE, so every later read,
 // widening move or typed let sees the in-range value (same as the scalar `let s2: i32 = s1`).
 // big() = (5000000000, 1); 5000000000 mod 2^32 = 705032704, mod 2^16 = 61952, mod 2^8 = 0.

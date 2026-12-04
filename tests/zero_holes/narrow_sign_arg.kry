@@ -1,0 +1,9 @@
+// expect-check: E0100
+// Z03: -1 as an i64 into a u64 parameter became u64::MAX.
+fn g(b: u64) -> u64 {
+    return b
+}
+fn main() {
+    let x: i64 = -1
+    println("{g(x)}")
+}

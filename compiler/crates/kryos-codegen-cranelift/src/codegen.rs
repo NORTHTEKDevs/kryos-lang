@@ -2177,7 +2177,6 @@ pub fn compile_module_with_options(
                     borrow_slots: HashMap::new(),
                     mir_module_trait_methods: &module.trait_vtables,
                     next_is_mir_exc_check: false,
-                    checked_arithmetic: options.checked_arithmetic,
                     copy_structs: &module.copy_structs,
                     user_func_names: &user_func_names,
                     closure_needs_lock: &closure_needs_lock_set,
@@ -2386,7 +2385,6 @@ pub fn compile_module_with_options(
                                     borrow_slots: HashMap::new(),
                                     mir_module_trait_methods: &module.trait_vtables,
                                     next_is_mir_exc_check: false,
-                                    checked_arithmetic: options.checked_arithmetic,
                                     copy_structs: &module.copy_structs,
                                     user_func_names: &user_func_names,
                                     closure_needs_lock: &closure_needs_lock_set,
@@ -2550,7 +2548,6 @@ pub fn compile_module_with_options(
                                 borrow_slots: HashMap::new(),
                                 mir_module_trait_methods: &module.trait_vtables,
                                 next_is_mir_exc_check: false,
-                                checked_arithmetic: options.checked_arithmetic,
                                 copy_structs: &module.copy_structs,
                                 user_func_names: &user_func_names,
                                 closure_needs_lock: &closure_needs_lock_set,
@@ -3003,8 +3000,6 @@ struct FuncTranslator<'a> {
     /// keep the net, so a pending exception propagates immediately rather
     /// than being misattributed to a later unrelated try/catch.
     next_is_mir_exc_check: bool,
-    /// Emit overflow checks for integer arithmetic.
-    checked_arithmetic: bool,
     /// Structs annotated with `@copy` - assignment deep-copies the struct.
     copy_structs: &'a HashSet<String>,
     /// Names of functions defined by the user (or imported user modules).
@@ -3434,7 +3429,9 @@ pub fn translate_function<M: Module>(
     string_counter: &mut u32,
     string_constants: &mut HashMap<String, DataId>,
     trait_vtables: &HashMap<(String, String), Vec<String>>,
-    checked_arithmetic: bool,
+    // v1.4: integer `+ - *`, negation and shifts always trap on overflow
+    // (`emit_checked_int_op`), so this option no longer changes the code.
+    _checked_arithmetic: bool,
     copy_structs: &HashSet<String>,
     user_func_names: &HashSet<String>,
     closure_needs_lock: &HashSet<String>,
@@ -3453,7 +3450,6 @@ pub fn translate_function<M: Module>(
         borrow_slots: HashMap::new(),
         mir_module_trait_methods: trait_vtables,
         next_is_mir_exc_check: false,
-        checked_arithmetic,
         copy_structs,
         user_func_names,
         closure_needs_lock,
@@ -4836,6 +4832,8 @@ fn translate_rvalue<M: Module>(
         RValue::BinOp { op, left, right } => {
             let mut lhs = translate_operand(left, builder, translator, module)?;
             let mut rhs = translate_operand(right, builder, translator, module)?;
+            let lhs_bits0 = builder.func.dfg.value_type(lhs).bits();
+            let rhs_bits0 = builder.func.dfg.value_type(rhs).bits();
             let lhs_ty = type_of_operand_hint(left, &translator.mir_func.locals);
             let rhs_ty = type_of_operand_hint(right, &translator.mir_func.locals);
             let is_float = is_float_type(lhs_ty);
@@ -5049,15 +5047,37 @@ fn translate_rvalue<M: Module>(
                 }
             }
 
-            let val = translate_binop(
-                *op,
-                lhs,
-                rhs,
-                is_float,
-                is_unsigned,
-                builder,
-                translator.checked_arithmetic,
-            )?;
+            if !is_float
+                && !is_string
+                && matches!(op, MirBinOp::Add | MirBinOp::Sub | MirBinOp::Mul | MirBinOp::Shl | MirBinOp::Shr)
+            {
+                // v1.4 decision 2: integer `+ - *` trap on overflow and a shift by
+                // the width or more traps, at the type the result is held in.
+                let lhs_unsigned_k = is_unsigned_operand(left, &translator.mir_func.locals);
+                let rhs_unsigned_k = is_unsigned_operand(right, &translator.mir_func.locals);
+                let op_unsigned = if lhs_bits0 > rhs_bits0 {
+                    lhs_unsigned_k
+                } else if rhs_bits0 > lhs_bits0 {
+                    rhs_unsigned_k
+                } else {
+                    lhs_unsigned_k || rhs_unsigned_k
+                };
+                let dest_shape = dest
+                    .and_then(|d| translator.mir_func.locals.iter().find(|l| l.id == d))
+                    .and_then(|l| mir_int_shape_cl(&l.ty));
+                // Two constants carry no signedness of their own: the slot's decides
+                // (`9223372036854775808 + 7` into a u64).
+                let op_unsigned = match dest_shape {
+                    Some((_, du)) if matches!(left, Operand::Constant(_)) && matches!(right, Operand::Constant(_)) => du,
+                    _ => op_unsigned,
+                };
+                let val = emit_checked_int_op(
+                    *op, lhs, rhs, lhs_bits0, op_unsigned, dest_shape, builder, translator, module,
+                )?;
+                return Ok(Some(val));
+            }
+
+            let val = translate_binop(*op, lhs, rhs, is_float, is_unsigned, builder, false)?;
             Ok(Some(val))
         }
 
@@ -5066,6 +5086,20 @@ fn translate_rvalue<M: Module>(
             let val_ty = type_of_operand_hint(operand, &translator.mir_func.locals);
             let is_float = is_float_type(val_ty);
 
+            if *op == MirUnOp::Neg && !is_float && builder.func.dfg.value_type(val).is_int() {
+                // v1.4 decision 2: negating MIN of a signed type, or any nonzero
+                // unsigned value, traps.
+                let vt = builder.func.dfg.value_type(val);
+                let unsigned = is_unsigned_operand(operand, &translator.mir_func.locals);
+                let bits = vt.bits();
+                let bad = if unsigned {
+                    builder.ins().icmp_imm(IntCC::NotEqual, val, 0)
+                } else {
+                    let min = if bits >= 64 { i64::MIN } else { -(1i64 << (bits - 1)) };
+                    builder.ins().icmp_imm(IntCC::Equal, val, min)
+                };
+                emit_overflow_trap_if(bad, 3, i64::from(bits), unsigned, builder, translator, module)?;
+            }
             let result = translate_unop(*op, val, is_float, val_ty, builder)?;
             Ok(Some(result))
         }
@@ -5872,15 +5906,6 @@ fn translate_rvalue<M: Module>(
                 "canvas_clear" => ("kryos_canvas_clear_ks", 1),
                 "fetch_text" => ("kryos_fetch_text_ks", 1),
                 // Overflow-aware integer arithmetic.
-                "wrapping_add" => ("kryos_wrapping_add_i64", 2),
-                "wrapping_sub" => ("kryos_wrapping_sub_i64", 2),
-                "wrapping_mul" => ("kryos_wrapping_mul_i64", 2),
-                "checked_add" => ("kryos_checked_add_i64", 2),
-                "checked_sub" => ("kryos_checked_sub_i64", 2),
-                "checked_mul" => ("kryos_checked_mul_i64", 2),
-                "saturating_add" => ("kryos_saturating_add_i64", 2),
-                "saturating_sub" => ("kryos_saturating_sub_i64", 2),
-                "saturating_mul" => ("kryos_saturating_mul_i64", 2),
                 _ => (func.as_str(), args.len()),
             } };
 
@@ -7634,6 +7659,137 @@ fn translate_operand<M: Module>(
 // ---------------------------------------------------------------------------
 // Binary operations
 // ---------------------------------------------------------------------------
+
+/// Width and signedness of a MIR integer type (None for anything else).
+fn mir_int_shape_cl(t: &MirType) -> Option<(u32, bool)> {
+    Some(match t {
+        MirType::I8 => (8, false),
+        MirType::I16 => (16, false),
+        MirType::I32 => (32, false),
+        MirType::I64 => (64, false),
+        MirType::U8 => (8, true),
+        MirType::U16 => (16, true),
+        MirType::U32 => (32, true),
+        MirType::U64 => (64, true),
+        _ => return None,
+    })
+}
+
+/// Branch to a cold block that reports the overflow and stops when `cond` is set.
+fn emit_overflow_trap_if<M: Module>(
+    cond: cranelift_codegen::ir::Value,
+    op_code: i64,
+    bits: i64,
+    unsigned: bool,
+    builder: &mut FunctionBuilder,
+    translator: &mut FuncTranslator,
+    module: &mut M,
+) -> Result<(), CodegenError> {
+    let trap_block = builder.create_block();
+    let ok_block = builder.create_block();
+    builder.set_cold_block(trap_block);
+    builder.ins().brif(cond, trap_block, &[], ok_block, &[]);
+    builder.switch_to_block(trap_block);
+    builder.seal_block(trap_block);
+    let panic_ref = ensure_func_ref_with_args("kryos_overflow_panic", builder, translator, module, 3)?;
+    let a = builder.ins().iconst(types::I64, op_code);
+    let b = builder.ins().iconst(types::I64, bits);
+    let c = builder.ins().iconst(types::I64, i64::from(unsigned));
+    builder.ins().call(panic_ref, &[a, b, c]);
+    builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(2));
+    builder.switch_to_block(ok_block);
+    builder.seal_block(ok_block);
+    Ok(())
+}
+
+fn emit_overflow_op(
+    op: MirBinOp,
+    unsigned: bool,
+    lhs: cranelift_codegen::ir::Value,
+    rhs: cranelift_codegen::ir::Value,
+    builder: &mut FunctionBuilder,
+) -> (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value) {
+    match (op, unsigned) {
+        (MirBinOp::Add, false) => builder.ins().sadd_overflow(lhs, rhs),
+        (MirBinOp::Add, true) => builder.ins().uadd_overflow(lhs, rhs),
+        (MirBinOp::Sub, false) => builder.ins().ssub_overflow(lhs, rhs),
+        (MirBinOp::Sub, true) => builder.ins().usub_overflow(lhs, rhs),
+        (_, false) => builder.ins().smul_overflow(lhs, rhs),
+        (_, true) => builder.ins().umul_overflow(lhs, rhs),
+    }
+}
+
+/// `lhs op rhs` for `+ - * << >>` on integers, trapping on overflow (v1.4
+/// decision 2). The operands are already unified to one Cranelift type. The
+/// operation's type is the result slot's integer type when there is one (a
+/// narrower slot range-checks the wider result), otherwise the operands'.
+#[allow(clippy::too_many_arguments)]
+fn emit_checked_int_op<M: Module>(
+    op: MirBinOp,
+    lhs: cranelift_codegen::ir::Value,
+    rhs: cranelift_codegen::ir::Value,
+    lhs_bits0: u32,
+    op_unsigned: bool,
+    dest_shape: Option<(u32, bool)>,
+    builder: &mut FunctionBuilder,
+    translator: &mut FuncTranslator,
+    module: &mut M,
+) -> Result<cranelift_codegen::ir::Value, CodegenError> {
+    let op_bits = builder.func.dfg.value_type(lhs).bits();
+    let (chk_bits, chk_unsigned) = match dest_shape {
+        Some((db, du)) if db <= op_bits => (db, du),
+        _ => (op_bits, op_unsigned),
+    };
+    let code = match op {
+        MirBinOp::Add => 0,
+        MirBinOp::Sub => 1,
+        MirBinOp::Mul => 2,
+        MirBinOp::Shl => 4,
+        _ => 5,
+    };
+    if matches!(op, MirBinOp::Shl | MirBinOp::Shr) {
+        // The shifted value's own width bounds the amount; a constant shifted into a narrower
+        // slot (`let k: i8 = (1 << 63) >> 60`) is an i64 operation judged by its value.
+        let limit = lhs_bits0.min(op_bits);
+        let bad = builder.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, rhs, i64::from(limit));
+        emit_overflow_trap_if(bad, code, i64::from(limit), chk_unsigned, builder, translator, module)?;
+        let v = if op == MirBinOp::Shl {
+            builder.ins().ishl(lhs, rhs)
+        } else if op_unsigned {
+            builder.ins().ushr(lhs, rhs)
+        } else {
+            builder.ins().sshr(lhs, rhs)
+        };
+        return Ok(v);
+    }
+    if chk_bits == op_bits {
+        let (v, of) = emit_overflow_op(op, op_unsigned, lhs, rhs, builder);
+        // A slot of the same width but the other signedness (`let j: u64 = -(5) + 10`): the
+        // operation computes in its operands' signedness and the result must fit the slot.
+        let bad = if chk_unsigned == op_unsigned {
+            of
+        } else {
+            let neg = builder.ins().icmp_imm(IntCC::SignedLessThan, v, 0);
+            builder.ins().bor(of, neg)
+        };
+        emit_overflow_trap_if(bad, code, i64::from(chk_bits), chk_unsigned, builder, translator, module)?;
+        return Ok(v);
+    }
+    // The result is held in a narrower slot: compute at the operands' width
+    // (checked there too), then require the value to fit the slot type.
+    let (v, of) = emit_overflow_op(op, op_unsigned, lhs, rhs, builder);
+    let (lo, hi): (i64, i64) = if chk_unsigned {
+        (0, ((1u64 << chk_bits) - 1) as i64)
+    } else {
+        (-(1i64 << (chk_bits - 1)), (1i64 << (chk_bits - 1)) - 1)
+    };
+    let below = builder.ins().icmp_imm(IntCC::SignedLessThan, v, lo);
+    let above = builder.ins().icmp_imm(IntCC::SignedGreaterThan, v, hi);
+    let out = builder.ins().bor(below, above);
+    let bad = builder.ins().bor(out, of);
+    emit_overflow_trap_if(bad, code, i64::from(chk_bits), chk_unsigned, builder, translator, module)?;
+    Ok(v)
+}
 
 fn translate_binop(
     op: MirBinOp,

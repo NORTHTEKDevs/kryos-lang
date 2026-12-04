@@ -1,3 +1,6 @@
+// expect: E0100
+// v1.4 decision 1: every implicit narrowing of a wide tuple below is a compile error (was a
+// truncate-at-store runtime pin); `as` per element is the explicit route.
 use std::option::{Option, Some, None}
 // A wide tuple stored into a narrower tuple slot of a container (generic instance, array
 // literal, push, map value, struct field, enum and Option payload) is truncated at the

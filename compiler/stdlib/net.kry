@@ -377,7 +377,7 @@ fn parse_http_response(raw: str) -> HttpResponse {
     let body = substr(raw, body_start, raw_len)
 
     return HttpResponse {
-        status_code: status_code,
+        status_code: status_code as i32,
         status_text: status_text,
         headers: headers,
         body: body,
@@ -489,14 +489,14 @@ fn http_get(url: str) -> HttpResponse {
                   "\r\n"
 
     if scheme == "https" {
-        let tls = connect_tls(host, port)
+        let tls = connect_tls(host, port as i32)
         tls.write_all(request)
         let raw = tls.read_all()
         tls.close()
         return parse_http_response(raw)
     }
 
-    let stream = connect(host, port)
+    let stream = connect(host, port as i32)
     stream.write_all(request)
     let raw = stream.read_all()
     stream.close()
@@ -524,14 +524,14 @@ fn http_post(url: str, body: str, content_type: str) -> HttpResponse {
                   body
 
     if scheme == "https" {
-        let tls = connect_tls(host, port)
+        let tls = connect_tls(host, port as i32)
         tls.write_all(request)
         let raw = tls.read_all()
         tls.close()
         return parse_http_response(raw)
     }
 
-    let stream = connect(host, port)
+    let stream = connect(host, port as i32)
     stream.write_all(request)
     let raw = stream.read_all()
     stream.close()

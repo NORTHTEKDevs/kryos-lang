@@ -1133,6 +1133,113 @@ pub extern "C" fn kryos_check_div_zero_f64(_divisor: f64) {
     // No-op: float division by zero produces inf/nan per IEEE 754.
 }
 
+// ── v1.4 integer arithmetic at a declared width ───────────────────
+//
+// Plain `+ - *`, negation and shifts trap on overflow (v1.4 decision 2): the
+// backends emit the overflow test inline and call `kryos_overflow_panic` on the
+// cold path. The explicit alternatives (`wrapping_*`, `saturating_*`,
+// `*_overflows`) go through `kryos_int_arith`, which takes the operands
+// sign- or zero-extended to i64 plus the type's width and signedness.
+
+fn int_type_name(bits: i64, unsigned: i64) -> &'static str {
+    match (bits, unsigned != 0) {
+        (8, false) => "i8",
+        (16, false) => "i16",
+        (32, false) => "i32",
+        (8, true) => "u8",
+        (16, true) => "u16",
+        (32, true) => "u32",
+        (_, true) => "u64",
+        _ => "i64",
+    }
+}
+
+/// Exact result of `a op b` (op 0 add, 1 sub, 2 mul) in i128, the operands
+/// read at the given width and signedness.
+fn int_exact(op: i64, a: i64, b: i64, bits: i64, unsigned: i64) -> i128 {
+    let rd = |v: i64| -> i128 {
+        if unsigned != 0 {
+            if bits >= 64 { v as u64 as i128 } else { (v as u64 & ((1u64 << bits) - 1)) as i128 }
+        } else if bits >= 64 {
+            v as i128
+        } else {
+            let sh = 64 - bits;
+            ((v << sh) >> sh) as i128
+        }
+    };
+    let (x, y) = (rd(a), rd(b));
+    match op {
+        0 => x + y,
+        1 => x - y,
+        _ => x * y,
+    }
+}
+
+fn int_bounds(bits: i64, unsigned: i64) -> (i128, i128) {
+    let bits = bits.clamp(8, 64) as u32;
+    if unsigned != 0 {
+        (0, (1i128 << bits) - 1)
+    } else {
+        (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+    }
+}
+
+/// Re-encode an in-type value as the i64 the backends hold (sign- or
+/// zero-extended from the width).
+fn int_encode(v: i128, bits: i64, unsigned: i64) -> i64 {
+    let w = v as u64;
+    if bits >= 64 {
+        return w as i64;
+    }
+    let mask = (1u64 << bits) - 1;
+    let low = w & mask;
+    if unsigned != 0 {
+        low as i64
+    } else {
+        let sh = 64 - bits;
+        ((low << sh) as i64) >> sh
+    }
+}
+
+/// `kind`: 0..=2 wrapping add/sub/mul, 3..=5 saturating add/sub/mul,
+/// 6..=8 "would add/sub/mul overflow" (returns 0 or 1).
+#[no_mangle]
+pub extern "C" fn kryos_int_arith(kind: i64, a: i64, b: i64, bits: i64, unsigned: i64) -> i64 {
+    let op = kind % 3;
+    let exact = int_exact(op, a, b, bits, unsigned);
+    let (lo, hi) = int_bounds(bits, unsigned);
+    match kind / 3 {
+        0 => int_encode(exact, bits, unsigned),
+        1 => int_encode(exact.clamp(lo, hi), bits, unsigned),
+        _ => i64::from(exact < lo || exact > hi),
+    }
+}
+
+/// The cold path of a trapping operation. `op`: 0 `+`, 1 `-`, 2 `*`,
+/// 3 negation, 4 `<<`, 5 `>>`.
+#[no_mangle]
+pub extern "C" fn kryos_overflow_panic(op: i64, bits: i64, unsigned: i64) -> ! {
+    let ty = int_type_name(bits, unsigned);
+    let msg = match op {
+        0..=2 => {
+            let (sym, name) = match op {
+                0 => ("+", "add"),
+                1 => ("-", "sub"),
+                _ => ("*", "mul"),
+            };
+            format!(
+                "integer overflow: `{sym}` on {ty} (use wrapping_{name}, saturating_{name} or std::num::checked_{name} for intended wrap-around)"
+            )
+        }
+        3 => format!("integer overflow: negation of {ty}"),
+        _ => {
+            let sym = if op == 4 { "<<" } else { ">>" };
+            format!("shift amount out of range: `{sym}` on {ty} by {bits} or more bits (or a negative amount)")
+        }
+    };
+    crate::panic::kryos_panic(msg.as_ptr(), msg.len());
+}
+
 // ── Overflow-aware integer arithmetic ─────────────────────────────
 //
 // Kryos default behaviour: 2's-complement wrap on overflow for all

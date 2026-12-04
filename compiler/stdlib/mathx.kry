@@ -43,7 +43,7 @@ fn isqrt(n: i64) -> i64 {
     let mut lo: i64 = 1
     let mut hi: i64 = n
     while lo < hi {
-        let mid = (lo + hi + 1) / 2
+        let mid = lo + (hi - lo + 1) / 2
         if mid <= n / mid {
             lo = mid
         } else {

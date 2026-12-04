@@ -1,0 +1,7 @@
+// expect-check: E0111
+// Z05: x + 300 with x: u8 gave 305; a literal that does not fit the operand is rejected.
+fn main() {
+    let x: u8 = 5
+    let y = x + 300
+    println("{y}")
+}

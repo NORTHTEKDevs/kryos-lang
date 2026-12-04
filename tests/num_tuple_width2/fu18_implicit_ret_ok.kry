@@ -10,5 +10,5 @@ fn v(x: i64) { println("v{x}") }
 fn main() {
     v(1)
     let r = match o(true) { Option.Some(k) => k, Option.None => 0 }
-    println("{a(true) + 255} {f(false)} {s(true)} {r} {n(true)}")
+    println("{wrapping_add(a(true), 255)} {f(false)} {s(true)} {r} {n(true)}")
 }

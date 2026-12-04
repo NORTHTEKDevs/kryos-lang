@@ -71,7 +71,7 @@ fn hash_fnv(s: str, salt: i64) -> i64 {
     while i < n {
         let c = char_code(substr(s, i, i + 1))
         h = h ^ c
-        h = h * 1099511628211
+        h = wrapping_mul(h, 1099511628211)
         i = i + 1
     }
     return h

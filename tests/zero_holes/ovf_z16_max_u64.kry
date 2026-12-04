@@ -1,0 +1,8 @@
+// expect-out: 9223372036854775809 | 9223372036854775809
+// Z16: max of a u64-sized literal and a small one picked the small one.
+fn main() {
+    let a: u64 = max(9223372036854775809, 5)
+    println("{a}")
+    let b: u64 = max(5, 9223372036854775809)
+    println("{b}")
+}

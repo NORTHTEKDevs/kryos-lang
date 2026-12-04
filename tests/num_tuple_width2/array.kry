@@ -36,6 +36,6 @@ fn main() {
     let z = lam(9)
     println("{z.0} {z.1}")
     let big: (i64, i64) = (5000000000, 6)
-    let nar: (i32, i32) = big
+    let nar: (i32, i32) = (big.0 as i32, big.1 as i32)
     println("{nar.0} {nar.1}")
 }

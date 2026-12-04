@@ -392,7 +392,7 @@ fn read_key() -> KeyEvent {
     }
 
     // Printable character
-    return KeyEvent { code: first_byte, char: raw[0], is_special: false }
+    return KeyEvent { code: first_byte as i32, char: raw[0], is_special: false }
 }
 
 // --- Terminal write helpers -------------------------------------------------
@@ -425,7 +425,7 @@ fn draw_hline(col: i32, row: i32, ch: str, length: i32) -> bool {
 fn draw_vline(col: i32, row: i32, ch: str, height: i32) -> bool {
     let mut i = 0
     while i < height {
-        cursor_move(col, row + i)
+        cursor_move(col, (row + i) as i32)
         kryos_stdout_write(str_to_ptr(ch), len(ch))
         i = i + 1
     }
@@ -449,8 +449,8 @@ fn draw_box(col: i32, row: i32, w: i32, h: i32) -> bool {
     // Sides
     i = 1
     while i < h - 1 {
-        write_at(col, row + i, "\u2502")
-        write_at(col + w - 1, row + i, "\u2502")
+        write_at(col, (row + i) as i32, "\u2502")
+        write_at(col + w - 1, (row + i) as i32, "\u2502")
         i = i + 1
     }
 

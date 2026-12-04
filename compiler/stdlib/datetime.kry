@@ -262,7 +262,7 @@ fn _pad_left(s: str, width: i32, pad_char: str) -> str {
 }
 
 // Days in each month (non-leap year).
-fn _days_in_month(month: i32, is_leap: bool) -> i32 {
+fn _days_in_month(month: i64, is_leap: bool) -> i64 {
     let days = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
     if month == 2 and is_leap {
         return 29
@@ -271,7 +271,7 @@ fn _days_in_month(month: i32, is_leap: bool) -> i32 {
 }
 
 // Check if a year is a leap year.
-fn _is_leap_year(year: i32) -> bool {
+fn _is_leap_year(year: i64) -> bool {
     if year % 400 == 0 {
         return true
     }
@@ -399,12 +399,12 @@ fn from_timestamp(epoch_secs: i64) -> DateTime {
     let second = remaining % 60
 
     return DateTime {
-        year: year,
-        month: month,
-        day: day,
-        hour: hour,
-        minute: minute,
-        second: second
+        year: year as i32,
+        month: month as i32,
+        day: day as i32,
+        hour: hour as i32,
+        minute: minute as i32,
+        second: second as i32
     }
 }
 

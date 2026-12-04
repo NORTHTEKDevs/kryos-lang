@@ -27,5 +27,5 @@ fn main() {
         let k: u8 = 250
         if !c { 1 } else { k }
     }
-    println("{w5 + 10} {b}")
+    println("{wrapping_add(w5, 10)} {b}")
 }

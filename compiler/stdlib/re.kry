@@ -368,7 +368,7 @@ impl Regex {
     // Count the number of non-overlapping matches.
     fn count(self: Regex, text: str) -> i32 {
         let matches = self.find_all(text)
-        return len(matches)
+        return len(matches) as i32
     }
 
     // Drop (free) the compiled regex.

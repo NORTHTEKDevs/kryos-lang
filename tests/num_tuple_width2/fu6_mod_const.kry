@@ -17,9 +17,9 @@ fn main() {
     let n: i8 = 7 % -3
     let xs: [u8] = [1000 % 300, 5]
     let v: u8 = 200
-    let t: u8 = v % 300
+    let t: u8 = ((v as i64) % 300) as u8
     let w: u8 = 1
-    let r: u8 = (w + 300) % 300
+    let r: u8 = (((w as i64) + 300) % 300) as u8
     println("{t} {r}")
     println("{a} {b} {c} {d} {e} {f} {g} {h} {i} {l} {m} {n}")
     println("{takes(1000 % 300)} {ret()} {xs[0]} {xs[1]}")

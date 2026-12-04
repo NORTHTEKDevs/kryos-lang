@@ -15,7 +15,7 @@ fn fnv1a64(s: str) -> i64 {
         let c = char_code(substr(s, i, i + 1))
         h = h ^ c
         // Multiply by FNV prime 0x100000001b3 = 1099511628211
-        h = h * 1099511628211
+        h = wrapping_mul(h, 1099511628211)
         i = i + 1
     }
     return h

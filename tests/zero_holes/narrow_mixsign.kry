@@ -1,0 +1,7 @@
+// expect-check: E0100
+// u64 + i64 gave 18446744073709551614 for 3 + -5.
+fn main() {
+    let a: u64 = 3
+    let b: i64 = -5
+    println("{a + b}")
+}

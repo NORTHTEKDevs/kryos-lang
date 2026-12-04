@@ -1,0 +1,19 @@
+// expect-out: 200 | 200 | -5 | 44 | 200
+// Widening stays implicit; an explicit as still truncates.
+fn w(v: i64) -> i64 {
+    return v
+}
+fn main() {
+    let x: u8 = 200
+    let a: i64 = x
+    println("{a}")
+    let b: u16 = x
+    println("{b}")
+    let s: i8 = -5
+    println("{w(s)}")
+    let big: i64 = 300
+    let t: u8 = big as u8
+    println("{t}")
+    let c: u32 = x
+    println("{c}")
+}

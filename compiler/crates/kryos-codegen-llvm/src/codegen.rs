@@ -28,6 +28,21 @@ pub(crate) enum DebugInfoFormat {
 }
 
 /// LLVM IR text emitter.
+/// Width and signedness of a MIR integer type (None for anything else).
+fn ll_int_shape(t: &MirType) -> Option<(u32, bool)> {
+    Some(match t {
+        MirType::I8 => (8, false),
+        MirType::I16 => (16, false),
+        MirType::I32 => (32, false),
+        MirType::I64 => (64, false),
+        MirType::U8 => (8, true),
+        MirType::U16 => (16, true),
+        MirType::U32 => (32, true),
+        MirType::U64 => (64, true),
+        _ => return None,
+    })
+}
+
 pub struct LlvmCodegen {
     /// Accumulated LLVM IR output.
     output: String,
@@ -43,6 +58,13 @@ pub struct LlvmCodegen {
     string_constants: HashMap<String, String>,
     /// Counter for generating unique temporaries (`%t0`, `%t1`, ...).
     temp_counter: u32,
+    /// v1.4 decision 2: the trapping context of the integer `+ - * << >>`
+    /// about to be emitted -- (result slot's (bits, unsigned), the operation's
+    /// signedness by its wider operand, the left operand's own width). Set by
+    /// the BinOp dispatch, taken by `emit_binop_to`.
+    pending_arith: Option<(Option<(u32, bool)>, bool, u32)>,
+    /// Signedness of the operand of the integer negation about to be emitted.
+    pending_neg_unsigned: Option<bool>,
     /// Counter for generating unique string global names.
     string_counter: u32,
     /// Emission options (target triple, opt level, etc.).
@@ -155,6 +177,8 @@ impl LlvmCodegen {
             cur_emit_fn: String::new(),
             string_constants: HashMap::new(),
             temp_counter: 0,
+            pending_arith: None,
+            pending_neg_unsigned: None,
             string_counter: 0,
             options,
             needs_arc_runtime: false,
@@ -834,6 +858,13 @@ impl LlvmCodegen {
         // toolchain happened to tolerate the omission; macOS did not.
         self.emit_line("declare double @llvm.minnum.f64(double, double)");
         self.emit_line("declare double @llvm.maxnum.f64(double, double)");
+        for sg in ["s", "u"] {
+            for nm in ["add", "sub", "mul"] {
+                for w in ["i8", "i16", "i32", "i64"] {
+                    self.emit_line(&format!("declare {{{w}, i1}} @llvm.{sg}{nm}.with.overflow.{w}({w}, {w})"));
+                }
+            }
+        }
         self.emit_blank();
     }
 
@@ -1282,6 +1313,8 @@ impl LlvmCodegen {
         self.emit_line("declare void @kryos_check_div_zero_f64(double)");
         self.emit_line("declare void @kryos_check_div_zero_i64(i64)");
         self.emit_line("declare void @kryos_check_sdiv_i64(i64, i64, i64)");
+        self.emit_line("declare i64 @kryos_int_arith(i64, i64, i64, i64, i64)");
+        self.emit_line("declare void @kryos_overflow_panic(i64, i64, i64) noreturn cold");
         self.emit_line("declare i64 @kryos_checked_add_i64(i64, i64)");
         self.emit_line("declare i64 @kryos_checked_mul_i64(i64, i64)");
         self.emit_line("declare i64 @kryos_checked_sub_i64(i64, i64)");
@@ -5836,6 +5869,27 @@ impl LlvmCodegen {
                     let is_float = self.operand_is_float(left, func);
                     let mut operand_ty = self.operand_type(left, func);
                     let mut right_ty = self.operand_type(right, func);
+                    {
+                        let bits_of = |t: &str| -> u32 {
+                            match t {
+                                "i8" => 8,
+                                "i16" => 16,
+                                "i32" => 32,
+                                "i1" => 1,
+                                _ => 64,
+                            }
+                        };
+                        let (lb, rb) = (bits_of(&operand_ty), bits_of(&right_ty));
+                        let (lu, ru) = (Self::operand_is_unsigned(left, func), Self::operand_is_unsigned(right, func));
+                        let op_unsigned = if lb > rb { lu } else if rb > lb { ru } else { lu || ru };
+                        let dest_shape = func.locals.iter().find(|l| l.id == dest).and_then(|l| ll_int_shape(&l.ty));
+                        // Two constants carry no signedness of their own: the slot's decides.
+                        let op_unsigned = match dest_shape {
+                            Some((_, du)) if matches!(left, Operand::Constant(_)) && matches!(right, Operand::Constant(_)) => du,
+                            _ => op_unsigned,
+                        };
+                        self.pending_arith = Some((dest_shape, op_unsigned, lb));
+                    }
                     // Mixed integer widths widen to the WIDEST side (never
                     // truncate): coercing an i64 mask constant down to the
                     // i8 of a u8 operand made `x & 255` a no-op and defined
@@ -5950,6 +6004,7 @@ impl LlvmCodegen {
                 let val = self.operand_to_llvm(operand, func);
                 let operand_ty = self.operand_type(operand, func);
                 let is_float = self.operand_is_float(operand, func);
+                self.pending_neg_unsigned = Some(Self::operand_is_unsigned(operand, func));
 
                 if is_mutable {
                     let tmp = self.next_temp();
@@ -7693,15 +7748,6 @@ impl LlvmCodegen {
                                 // at link time (the runtime declares are already
                                 // present above; the call site names alone were
                                 // wrong). Only the call-site name was missing here.
-                                "wrapping_add" => "kryos_wrapping_add_i64",
-                                "wrapping_sub" => "kryos_wrapping_sub_i64",
-                                "wrapping_mul" => "kryos_wrapping_mul_i64",
-                                "checked_add" => "kryos_checked_add_i64",
-                                "checked_sub" => "kryos_checked_sub_i64",
-                                "checked_mul" => "kryos_checked_mul_i64",
-                                "saturating_add" => "kryos_saturating_add_i64",
-                                "saturating_sub" => "kryos_saturating_sub_i64",
-                                "saturating_mul" => "kryos_saturating_mul_i64",
                                 other => other,
                             };
                             // User-defined shadow wins over builtin mapping.
@@ -9953,6 +9999,13 @@ impl LlvmCodegen {
         // POISON for a shift >= bit width, so `1024 >> 66` produced garbage on
         // AOT while the JIT gave 256 - a silent AOT/JIT divergence (backlog
         // #100/#108/#120).
+        let pending = self.pending_arith.take();
+        if !is_float
+            && matches!(ty, "i8" | "i16" | "i32" | "i64")
+            && matches!(op, MirBinOp::Add | MirBinOp::Sub | MirBinOp::Mul | MirBinOp::Shl | MirBinOp::Shr)
+        {
+            return self.emit_checked_int_op(target, op, left, right, ty, is_unsigned, pending);
+        }
         let right_owned2;
         let mut right = right;
         if matches!(op, MirBinOp::Shl | MirBinOp::Shr) {
@@ -10038,6 +10091,110 @@ impl LlvmCodegen {
     // Unary operations
     // -----------------------------------------------------------------------
 
+    /// v1.4 decision 2: integer `+ - *` trap on overflow and a shift by the
+    /// width or more traps, at the type the result is held in (the same rule
+    /// as the Cranelift `emit_checked_int_op`). The cold path calls
+    /// `kryos_overflow_panic`, which does not return.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_checked_int_op(
+        &mut self,
+        target: &str,
+        op: MirBinOp,
+        left: &str,
+        right: &str,
+        ty: &str,
+        is_unsigned: bool,
+        pending: Option<(Option<(u32, bool)>, bool, u32)>,
+    ) -> Result<(), CodegenError> {
+        let op_bits: u32 = match ty {
+            "i8" => 8,
+            "i16" => 16,
+            "i32" => 32,
+            _ => 64,
+        };
+        let (dest_shape, op_unsigned, lhs_bits0) = pending.unwrap_or((None, is_unsigned, op_bits));
+        let (chk_bits, chk_unsigned) = match dest_shape {
+            Some((db, du)) if db <= op_bits => (db, du),
+            _ => (op_bits, op_unsigned),
+        };
+        let code = match op {
+            MirBinOp::Add => 0,
+            MirBinOp::Sub => 1,
+            MirBinOp::Mul => 2,
+            MirBinOp::Shl => 4,
+            _ => 5,
+        };
+        let n = self.temp_counter;
+        self.temp_counter += 1;
+        let (ovf, ok) = (format!("ovf_{n}"), format!("ovfok_{n}"));
+        let emit_trap = |this: &mut Self, cond: &str, bits: u32, uns: bool| {
+            this.emit_line(&format!("  br i1 {cond}, label %{ovf}, label %{ok}"));
+            this.emit_line(&format!("{ovf}:"));
+            this.emit_line(&format!(
+                "  call void @kryos_overflow_panic(i64 {code}, i64 {bits}, i64 {})",
+                i64::from(uns)
+            ));
+            this.emit_line("  unreachable");
+            this.emit_line(&format!("{ok}:"));
+        };
+        if matches!(op, MirBinOp::Shl | MirBinOp::Shr) {
+            // The shifted value's own width bounds the amount (as in the Cranelift backend).
+            let limit = lhs_bits0.min(op_bits);
+            let bad = self.next_temp();
+            self.emit_line(&format!("  {bad} = icmp uge {ty} {right}, {limit}"));
+            emit_trap(self, &bad, limit, chk_unsigned);
+            let inst = if op == MirBinOp::Shl {
+                "shl"
+            } else if op_unsigned {
+                "lshr"
+            } else {
+                "ashr"
+            };
+            self.emit_line(&format!("  {target} = {inst} {ty} {left}, {right}"));
+            return Ok(());
+        }
+        let name = match op {
+            MirBinOp::Add => "add",
+            MirBinOp::Sub => "sub",
+            _ => "mul",
+        };
+        let wide_signed = !op_unsigned;
+        let intr = format!("llvm.{}{name}.with.overflow.{ty}", if wide_signed { "s" } else { "u" });
+        let pair = self.next_temp();
+        self.emit_line(&format!("  {pair} = call {{{ty}, i1}} @{intr}({ty} {left}, {ty} {right})"));
+        self.emit_line(&format!("  {target} = extractvalue {{{ty}, i1}} {pair}, 0"));
+        let of = self.next_temp();
+        self.emit_line(&format!("  {of} = extractvalue {{{ty}, i1}} {pair}, 1"));
+        if chk_bits == op_bits {
+            if chk_unsigned == op_unsigned {
+                emit_trap(self, &of, chk_bits, chk_unsigned);
+            } else {
+                // Same width, other signedness: the result must also fit the slot's type.
+                let neg = self.next_temp();
+                self.emit_line(&format!("  {neg} = icmp slt {ty} {target}, 0"));
+                let bad = self.next_temp();
+                self.emit_line(&format!("  {bad} = or i1 {of}, {neg}"));
+                emit_trap(self, &bad, chk_bits, chk_unsigned);
+            }
+            return Ok(());
+        }
+        let (lo, hi): (i64, i64) = if chk_unsigned {
+            (0, ((1u64 << chk_bits) - 1) as i64)
+        } else {
+            (-(1i64 << (chk_bits - 1)), (1i64 << (chk_bits - 1)) - 1)
+        };
+        let below = self.next_temp();
+        self.emit_line(&format!("  {below} = icmp slt {ty} {target}, {lo}"));
+        let above = self.next_temp();
+        self.emit_line(&format!("  {above} = icmp sgt {ty} {target}, {hi}"));
+        let out = self.next_temp();
+        self.emit_line(&format!("  {out} = or i1 {below}, {above}"));
+        let bad = self.next_temp();
+        self.emit_line(&format!("  {bad} = or i1 {out}, {of}"));
+        emit_trap(self, &bad, chk_bits, chk_unsigned);
+        Ok(())
+    }
+
     fn emit_unop(
         &mut self,
         dest: LocalId,
@@ -10058,6 +10215,29 @@ impl LlvmCodegen {
         ty: &str,
         is_float: bool,
     ) -> Result<(), CodegenError> {
+        if op == MirUnOp::Neg && !is_float && matches!(ty, "i8" | "i16" | "i32" | "i64") {
+            let unsigned = self.pending_neg_unsigned.take().unwrap_or(false);
+            let bits: u32 = match ty {
+                "i8" => 8,
+                "i16" => 16,
+                "i32" => 32,
+                _ => 64,
+            };
+            let bad = self.next_temp();
+            if unsigned {
+                self.emit_line(&format!("  {bad} = icmp ne {ty} {val}, 0"));
+            } else {
+                let min = if bits >= 64 { i64::MIN } else { -(1i64 << (bits - 1)) };
+                self.emit_line(&format!("  {bad} = icmp eq {ty} {val}, {min}"));
+            }
+            let n = self.temp_counter;
+            self.temp_counter += 1;
+            self.emit_line(&format!("  br i1 {bad}, label %ovf_{n}, label %ovfok_{n}"));
+            self.emit_line(&format!("ovf_{n}:"));
+            self.emit_line(&format!("  call void @kryos_overflow_panic(i64 3, i64 {bits}, i64 {})", i64::from(unsigned)));
+            self.emit_line("  unreachable");
+            self.emit_line(&format!("ovfok_{n}:"));
+        }
         let line = match op {
             MirUnOp::Neg if is_float => format!("  {target} = fneg {ty} {val}"),
             MirUnOp::Neg => format!("  {target} = sub {ty} 0, {val}"),

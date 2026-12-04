@@ -1,0 +1,11 @@
+// expect-out: before
+// expect-rc: 98
+// expect-err: integer overflow
+fn id(x: i64) -> i64 { return x }
+fn main() {
+    let mut a = id(9223372036854775806)
+    a += 1
+    println("before")
+    a += 1
+    println(a)
+}

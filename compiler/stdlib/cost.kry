@@ -100,20 +100,17 @@ impl Budget {
         if cost.tokens_used < 0 or cost.api_calls < 0 or cost.money_usd < 0.0 {
             throw "cost error: negative charge is not allowed"
         }
+        // Overflow guard: a total past i64::MAX means the budget is definitively
+        // exceeded (checked before the add, which would otherwise trap).
+        if add_overflows(self.spent_tokens, cost.tokens_used) {
+            throw "BudgetExceeded: token limit (" + to_string(self.max_tokens) + ") exceeded"
+        }
+        if add_overflows(self.spent_api_calls, cost.api_calls) {
+            throw "BudgetExceeded: API call limit (" + to_string(self.max_api_calls) + ") exceeded"
+        }
         let new_usd = self.spent_usd + cost.money_usd
         let new_tokens = self.spent_tokens + cost.tokens_used
         let new_calls = self.spent_api_calls + cost.api_calls
-
-        // Overflow guard: adding a non-negative charge that DECREASES the total
-        // means it wrapped past i64::MAX -- the budget is definitively exceeded.
-        // Without this, the wrapped-negative sum slipped under the `> max` check
-        // and the cap was silently defeated.
-        if cost.tokens_used >= 0 and new_tokens < self.spent_tokens {
-            throw "BudgetExceeded: token limit (" + to_string(self.max_tokens) + ") exceeded"
-        }
-        if cost.api_calls >= 0 and new_calls < self.spent_api_calls {
-            throw "BudgetExceeded: API call limit (" + to_string(self.max_api_calls) + ") exceeded"
-        }
 
         if new_usd > self.max_usd {
             let max_usd_int: i64 = (self.max_usd * 1000000.0) as i64

@@ -1,0 +1,12 @@
+// expect-out: start
+// expect-rc: 98
+// expect-err: integer overflow
+// Z19: a u8 counter compared with 300 used to wrap forever; it now traps at 255 + 1.
+fn main() {
+    println("start")
+    let mut a: u8 = 250
+    while a < 300 {
+        a = a + 1
+    }
+    println("unreachable {a}")
+}

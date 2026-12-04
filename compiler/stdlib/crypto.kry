@@ -18,7 +18,7 @@ extern {
 
 // --- Internal hex encoding --------------------------------------------------
 
-fn _byte_to_hex(byte: i32) -> str {
+fn _byte_to_hex(byte: i64) -> str {
     let hex_chars = "0123456789abcdef"
     let high = byte / 16
     let low = byte % 16

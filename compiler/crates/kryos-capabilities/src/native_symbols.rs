@@ -355,6 +355,7 @@ pub const AMBIENT_NATIVES: &[&str] = &[
     "math_min_f64", "math_min_i64", "math_pi", "math_pow", "math_round", "math_sin", "math_sqrt",
     "math_tan", "saturating_add_i64", "saturating_mul_i64", "saturating_sub_i64",
     "wrapping_add_i64", "wrapping_mul_i64", "wrapping_sub_i64",
+    "int_arith", "overflow_panic",
     // process: exit and own argv (args() is ambient)
     "builtin_abort", "builtin_args", "builtin_exit", "env_args_count", "env_platform", "process_argc",
     "process_argv", "process_exit",

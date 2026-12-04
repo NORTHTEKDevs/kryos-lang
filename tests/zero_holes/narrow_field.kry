@@ -1,0 +1,9 @@
+// expect-check: E0100
+struct P {
+    b: u8,
+}
+fn main() {
+    let x: i64 = 300
+    let p = P { b: x }
+    println("{p.b}")
+}

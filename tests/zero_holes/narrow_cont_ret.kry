@@ -1,0 +1,6 @@
+// expect-check: E0100
+fn up(t: (u64, u64)) -> (i64, i64) { return t }
+fn main() {
+    let v = up((1, 2))
+    println("{v.0}")
+}

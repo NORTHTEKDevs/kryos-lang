@@ -436,8 +436,8 @@ const KNOWN_BUILTIN_NAMES: &[&str] = &[
     "coop_order", "coop_record", "mutex_new", "mutex_lock", "mutex_unlock", "mutex_drop",
     "handle_to_str", "mem_copy", "mem_read_byte", "mem_write_byte", "mem_read_i64",
     "mem_write_i64", "str_data_ptr", "str_byte_len", "str_from_bytes",
-    "wrapping_add", "wrapping_sub", "wrapping_mul", "checked_add", "checked_sub",
-    "checked_mul", "saturating_add", "saturating_sub", "saturating_mul",
+    "wrapping_add", "wrapping_sub", "wrapping_mul", "add_overflows", "sub_overflows",
+    "mul_overflows", "saturating_add", "saturating_sub", "saturating_mul",
     "syscall1", "syscall2", "syscall3", "syscall6",
     "dom_get_value", "dom_set_text", "alert", "canvas_clear", "canvas_fill_rect",
     // Gated builtins (`required_capability_for_builtin`'s `Some(..)` arms) —

@@ -1408,13 +1408,14 @@ pub fn lower_module_with_lambda_params(
         ("log10", MirType::F64),
         ("parse_int", MirType::I64),
         ("parse_float", MirType::F64),
-        // Overflow-aware integer arithmetic (operate on i64).
+        // Integer-arithmetic builtins: typed by int_arith_join_type at the
+        // call; this i64 entry only marks the names as builtins.
         ("wrapping_add", MirType::I64),
         ("wrapping_sub", MirType::I64),
         ("wrapping_mul", MirType::I64),
-        ("checked_add", MirType::I64),
-        ("checked_sub", MirType::I64),
-        ("checked_mul", MirType::I64),
+        ("add_overflows", MirType::Bool),
+        ("sub_overflows", MirType::Bool),
+        ("mul_overflows", MirType::Bool),
         ("saturating_add", MirType::I64),
         ("saturating_sub", MirType::I64),
         ("saturating_mul", MirType::I64),
@@ -16807,6 +16808,11 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
                 if ctx.actor_defs.contains_key(name.as_str()) {
                     return MirType::Struct(name.clone());
                 }
+                if let Some(kind) = int_arith_builtin_kind(name) {
+                    if args.len() == 2 && !ctx.user_fn_names.contains(name.as_str()) {
+                        return if kind >= 6 { MirType::Bool } else { int_arith_join_type(ctx, args) };
+                    }
+                }
                 // For generic functions, the return type depends on argument types.
                 if let Some(ret) = infer_generic_fn_call_ret(ctx, name.as_str(), args) {
                     return ret;
@@ -19512,6 +19518,111 @@ fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand
     }
 }
 
+/// The `kryos_int_arith` kind of a v1.4 integer-arithmetic builtin.
+fn int_arith_builtin_kind(name: &str) -> Option<i64> {
+    Some(match name {
+        "wrapping_add" => 0,
+        "wrapping_sub" => 1,
+        "wrapping_mul" => 2,
+        "saturating_add" => 3,
+        "saturating_sub" => 4,
+        "saturating_mul" => 5,
+        "add_overflows" => 6,
+        "sub_overflows" => 7,
+        "mul_overflows" => 8,
+        _ => return None,
+    })
+}
+
+/// Width in bits and signedness of a MIR integer type.
+fn mir_int_shape(t: &MirType) -> Option<(i64, bool)> {
+    Some(match t {
+        MirType::I8 => (8, false),
+        MirType::I16 => (16, false),
+        MirType::I32 => (32, false),
+        MirType::I64 => (64, false),
+        MirType::U8 => (8, true),
+        MirType::U16 => (16, true),
+        MirType::U32 => (32, true),
+        MirType::U64 => (64, true),
+        _ => return None,
+    })
+}
+
+fn is_int_literal_expr(e: &ast::Expr) -> bool {
+    match e {
+        ast::Expr::IntLiteral { .. } => true,
+        ast::Expr::UnaryOp { op: ast::UnOp::Neg, operand, .. } => is_int_literal_expr(operand),
+        _ => false,
+    }
+}
+
+/// The one integer type both arguments of an integer-arithmetic builtin join
+/// into: a literal takes the other argument's type, otherwise the wider one
+/// (the checker rejects a lossy mix).
+fn int_arith_join_type(ctx: &mut LoweringContext, args: &[ast::Expr]) -> MirType {
+    let ta = infer_expr_type(ctx, &args[0]);
+    let tb = infer_expr_type(ctx, &args[1]);
+    let (la, lb) = (is_int_literal_expr(&args[0]), is_int_literal_expr(&args[1]));
+    let pick = match (la, lb) {
+        (true, false) => tb.clone(),
+        (false, true) => ta.clone(),
+        _ => match (mir_int_shape(&ta), mir_int_shape(&tb)) {
+            (Some((wa, ua)), Some((wb, ub))) => {
+                if wa > wb {
+                    ta.clone()
+                } else if wb > wa {
+                    tb.clone()
+                } else if ub && !ua {
+                    tb.clone()
+                } else {
+                    ta.clone()
+                }
+            }
+            (Some(_), None) => ta.clone(),
+            (None, Some(_)) => tb.clone(),
+            _ => MirType::I64,
+        },
+    };
+    if mir_int_shape(&pick).is_some() { pick } else { MirType::I64 }
+}
+
+fn lower_int_arith_builtin(ctx: &mut LoweringContext, name: &str, args: &[ast::Expr]) -> RValue {
+    let kind = int_arith_builtin_kind(name).unwrap_or(0);
+    let ty = int_arith_join_type(ctx, args);
+    let (bits, uns) = mir_int_shape(&ty).unwrap_or((64, false));
+    let mut wide = Vec::with_capacity(2);
+    for a in args {
+        let op = lower_expr_to_operand(ctx, a);
+        // Read the operand at the joined type first (a literal or a narrower
+        // argument), then extend it to the i64 the runtime takes.
+        let at = ctx.alloc_temp(ty.clone());
+        ctx.emit(Instruction::Assign { dest: at, value: RValue::Cast { operand: op, ty: ty.clone() } });
+        let w = ctx.alloc_temp(MirType::I64);
+        ctx.emit(Instruction::Assign { dest: w, value: RValue::Cast { operand: Operand::Local(at), ty: MirType::I64 } });
+        wide.push(Operand::Local(w));
+    }
+    let r = ctx.alloc_temp(MirType::I64);
+    ctx.emit(Instruction::Assign {
+        dest: r,
+        value: RValue::Call {
+            func: "kryos_int_arith".to_string(),
+            args: vec![
+                Operand::Constant(Constant::Int(kind)),
+                wide[0].clone(),
+                wide[1].clone(),
+                Operand::Constant(Constant::Int(bits)),
+                Operand::Constant(Constant::Int(i64::from(uns))),
+            ],
+        },
+    });
+    if kind >= 6 {
+        RValue::BinOp { op: MirBinOp::Neq, left: Operand::Local(r), right: Operand::Constant(Constant::Int(0)) }
+    } else {
+        RValue::Cast { operand: Operand::Local(r), ty }
+    }
+}
+
 fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
     // A value stored into a literal or pushed is a value copy when the rule
     // says so (finish item A20 family, see `vcopy_rewrite_stmt`).
@@ -19798,6 +19909,25 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
         }
 
         ast::Expr::UnaryOp { op, operand, .. } => {
+            // A negated integer literal is a constant (the checker already
+            // range-checked it): `-9223372036854775808` must not reach the
+            // trapping runtime negation of its i64::MIN-wrapped magnitude.
+            if let (ast::UnOp::Neg, ast::Expr::IntLiteral { value, .. }) = (op, operand.as_ref()) {
+                return RValue::Use(Operand::Constant(Constant::Int(value.wrapping_neg())));
+            }
+            // `-1 as u8` parses as `-(1 as u8)` but is the narrow constant `(-1) as u8`
+            // (the checker folds it that way, documented: `(-129 as i8)` is 127), so it
+            // is the cast of the negated literal, never a trapping runtime negation.
+            if let (ast::UnOp::Neg, ast::Expr::Cast { expr: inner_e, ty, span }) = (op, operand.as_ref()) {
+                if let ast::Expr::IntLiteral { value, span: lsp } = inner_e.as_ref() {
+                    let folded = ast::Expr::Cast {
+                        expr: Box::new(ast::Expr::IntLiteral { value: value.wrapping_neg(), span: *lsp }),
+                        ty: ty.clone(),
+                        span: *span,
+                    };
+                    return lower_expr_to_rvalue(ctx, &folded);
+                }
+            }
             let inner = lower_expr_to_operand(ctx, operand);
             RValue::UnOp {
                 op: lower_unop(*op),
@@ -19835,6 +19965,15 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             if func_name == "coop_spawn" && args.len() == 1 {
                 lower_coop_spawn(ctx, &args[0]);
                 return RValue::Use(Operand::Constant(Constant::Int(0)));
+            }
+
+            // v1.4 integer-arithmetic builtins at the operands' own width:
+            // `wrapping_*` / `saturating_*` / `*_overflows` (see kryos_int_arith).
+            if args.len() == 2
+                && int_arith_builtin_kind(&func_name).is_some()
+                && !ctx.user_fn_names.contains(func_name.as_str())
+            {
+                return lower_int_arith_builtin(ctx, &func_name, args);
             }
 
             // The builtin `assert_eq(a, b)` compares the two values' STRING

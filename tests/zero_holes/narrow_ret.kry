@@ -1,0 +1,9 @@
+// expect-check: E0100
+// Z03: an i64 local returned as u8 was silently 44.
+fn f() -> u8 {
+    let z = 300
+    return z
+}
+fn main() {
+    println("{f()}")
+}

@@ -20,7 +20,7 @@ fn main() {
     let w: (i64, i64) = c.t
     println("{w.0} {w.1}")
     let big: (i64, i64) = (5000000000, 6)
-    let nar: (i32, i32) = big
+    let nar: (i32, i32) = (big.0 as i32, big.1 as i32)
     let nar2: (i32, i32) = (705032704, 6)
     println("{nar.0} {nar.1} {nar == nar2}")
 }

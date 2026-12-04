@@ -1,0 +1,7 @@
+// expect-check: E0100
+use std::option::{Option, Some, None}
+fn main() {
+    let o: Option<u64> = Option.Some(18446744073709551615)
+    let p: Option<i64> = o
+    match p { Option.Some(v) => println("{v}") Option.None => println("none") }
+}

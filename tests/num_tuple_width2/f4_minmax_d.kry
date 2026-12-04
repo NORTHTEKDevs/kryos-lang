@@ -1,7 +1,7 @@
 fn src() -> i64 { return 4886719437 }
 fn main() {
-    let a: u8 = src()
-    let mx: u8 = max(src(), a)
+    let a: u8 = src() as u8
+    let mx: u8 = max(src(), a) as u8
     let w: i64 = mx
     println("{w}")
 }

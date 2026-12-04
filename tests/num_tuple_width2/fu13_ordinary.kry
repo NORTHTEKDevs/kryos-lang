@@ -42,7 +42,7 @@ fn main() {
         h = h + i
     }
     println("3..=3 {h}")
-    let mut k = 0
+    let mut k: u64 = 0
     let hi: u64 = 10
     for i in 0..=hi {
         k = k + i

@@ -1,0 +1,11 @@
+// G1a decision 2: i64 + overflow traps on every backend
+// expect-out: before
+// expect-rc: 98
+// expect-err: integer overflow
+fn id(x: i64) -> i64 { return x }
+fn main() {
+    let a = id(9223372036854775807)
+    println("before")
+    let b = a + id(1)
+    println(b)
+}

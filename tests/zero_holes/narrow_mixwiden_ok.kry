@@ -1,0 +1,13 @@
+// expect-out: 1000127 | 250 | 995
+// Lossless mixed widths still promote.
+fn main() {
+    let a: i8 = 127
+    let b: i64 = 1000000
+    println("{a + b}")
+    let g: u8 = 200
+    let h: i64 = 50
+    println("{g + h}")
+    let s: i8 = -5
+    let u: i32 = 1000
+    println("{s + u}")
+}

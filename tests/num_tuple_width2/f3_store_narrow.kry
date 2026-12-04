@@ -18,255 +18,255 @@ fn s_u32_1() -> i64 { return -4886719437 }
 fn s_u32_2() -> i64 { return 3000000000 }
 fn main() {
  let mut ar_i80: [i8] = []
- push(ar_i80, s_i8_0())
+ push(ar_i80, (s_i8_0() as i8))
  let w1_i80: i64 = ar_i80[0]
- let al_i80: [i8] = [s_i8_0(), s_i8_0()]
+ let al_i80: [i8] = [(s_i8_0() as i8), (s_i8_0() as i8)]
  let w2_i80: i64 = al_i80[1]
  let mut ai_i80: [i8] = [1]
- ai_i80[0] = s_i8_0()
+ ai_i80[0] = (s_i8_0() as i8)
  let w3_i80: i64 = ai_i80[0]
  let mut m_i80: map<str, i8> = {}
- m_i80["k"] = s_i8_0()
+ m_i80["k"] = (s_i8_0() as i8)
  let w4_i80: i64 = m_i80["k"]
- let ml_i80: map<str, i8> = {"z": s_i8_0()}
+ let ml_i80: map<str, i8> = {"z": (s_i8_0() as i8)}
  let w5_i80: i64 = ml_i80["z"]
  println("i8#0 {w1_i80} {w2_i80} {w3_i80} {w4_i80} {w5_i80}")
  let mut ar_i81: [i8] = []
- push(ar_i81, s_i8_1())
+ push(ar_i81, (s_i8_1() as i8))
  let w1_i81: i64 = ar_i81[0]
- let al_i81: [i8] = [s_i8_1(), s_i8_1()]
+ let al_i81: [i8] = [(s_i8_1() as i8), (s_i8_1() as i8)]
  let w2_i81: i64 = al_i81[1]
  let mut ai_i81: [i8] = [1]
- ai_i81[0] = s_i8_1()
+ ai_i81[0] = (s_i8_1() as i8)
  let w3_i81: i64 = ai_i81[0]
  let mut m_i81: map<str, i8> = {}
- m_i81["k"] = s_i8_1()
+ m_i81["k"] = (s_i8_1() as i8)
  let w4_i81: i64 = m_i81["k"]
- let ml_i81: map<str, i8> = {"z": s_i8_1()}
+ let ml_i81: map<str, i8> = {"z": (s_i8_1() as i8)}
  let w5_i81: i64 = ml_i81["z"]
  println("i8#1 {w1_i81} {w2_i81} {w3_i81} {w4_i81} {w5_i81}")
  let mut ar_i82: [i8] = []
- push(ar_i82, s_i8_2())
+ push(ar_i82, (s_i8_2() as i8))
  let w1_i82: i64 = ar_i82[0]
- let al_i82: [i8] = [s_i8_2(), s_i8_2()]
+ let al_i82: [i8] = [(s_i8_2() as i8), (s_i8_2() as i8)]
  let w2_i82: i64 = al_i82[1]
  let mut ai_i82: [i8] = [1]
- ai_i82[0] = s_i8_2()
+ ai_i82[0] = (s_i8_2() as i8)
  let w3_i82: i64 = ai_i82[0]
  let mut m_i82: map<str, i8> = {}
- m_i82["k"] = s_i8_2()
+ m_i82["k"] = (s_i8_2() as i8)
  let w4_i82: i64 = m_i82["k"]
- let ml_i82: map<str, i8> = {"z": s_i8_2()}
+ let ml_i82: map<str, i8> = {"z": (s_i8_2() as i8)}
  let w5_i82: i64 = ml_i82["z"]
  println("i8#2 {w1_i82} {w2_i82} {w3_i82} {w4_i82} {w5_i82}")
  let mut ar_i160: [i16] = []
- push(ar_i160, s_i16_0())
+ push(ar_i160, (s_i16_0() as i16))
  let w1_i160: i64 = ar_i160[0]
- let al_i160: [i16] = [s_i16_0(), s_i16_0()]
+ let al_i160: [i16] = [(s_i16_0() as i16), (s_i16_0() as i16)]
  let w2_i160: i64 = al_i160[1]
  let mut ai_i160: [i16] = [1]
- ai_i160[0] = s_i16_0()
+ ai_i160[0] = (s_i16_0() as i16)
  let w3_i160: i64 = ai_i160[0]
  let mut m_i160: map<str, i16> = {}
- m_i160["k"] = s_i16_0()
+ m_i160["k"] = (s_i16_0() as i16)
  let w4_i160: i64 = m_i160["k"]
- let ml_i160: map<str, i16> = {"z": s_i16_0()}
+ let ml_i160: map<str, i16> = {"z": (s_i16_0() as i16)}
  let w5_i160: i64 = ml_i160["z"]
  println("i16#0 {w1_i160} {w2_i160} {w3_i160} {w4_i160} {w5_i160}")
  let mut ar_i161: [i16] = []
- push(ar_i161, s_i16_1())
+ push(ar_i161, (s_i16_1() as i16))
  let w1_i161: i64 = ar_i161[0]
- let al_i161: [i16] = [s_i16_1(), s_i16_1()]
+ let al_i161: [i16] = [(s_i16_1() as i16), (s_i16_1() as i16)]
  let w2_i161: i64 = al_i161[1]
  let mut ai_i161: [i16] = [1]
- ai_i161[0] = s_i16_1()
+ ai_i161[0] = (s_i16_1() as i16)
  let w3_i161: i64 = ai_i161[0]
  let mut m_i161: map<str, i16> = {}
- m_i161["k"] = s_i16_1()
+ m_i161["k"] = (s_i16_1() as i16)
  let w4_i161: i64 = m_i161["k"]
- let ml_i161: map<str, i16> = {"z": s_i16_1()}
+ let ml_i161: map<str, i16> = {"z": (s_i16_1() as i16)}
  let w5_i161: i64 = ml_i161["z"]
  println("i16#1 {w1_i161} {w2_i161} {w3_i161} {w4_i161} {w5_i161}")
  let mut ar_i162: [i16] = []
- push(ar_i162, s_i16_2())
+ push(ar_i162, (s_i16_2() as i16))
  let w1_i162: i64 = ar_i162[0]
- let al_i162: [i16] = [s_i16_2(), s_i16_2()]
+ let al_i162: [i16] = [(s_i16_2() as i16), (s_i16_2() as i16)]
  let w2_i162: i64 = al_i162[1]
  let mut ai_i162: [i16] = [1]
- ai_i162[0] = s_i16_2()
+ ai_i162[0] = (s_i16_2() as i16)
  let w3_i162: i64 = ai_i162[0]
  let mut m_i162: map<str, i16> = {}
- m_i162["k"] = s_i16_2()
+ m_i162["k"] = (s_i16_2() as i16)
  let w4_i162: i64 = m_i162["k"]
- let ml_i162: map<str, i16> = {"z": s_i16_2()}
+ let ml_i162: map<str, i16> = {"z": (s_i16_2() as i16)}
  let w5_i162: i64 = ml_i162["z"]
  println("i16#2 {w1_i162} {w2_i162} {w3_i162} {w4_i162} {w5_i162}")
  let mut ar_i320: [i32] = []
- push(ar_i320, s_i32_0())
+ push(ar_i320, (s_i32_0() as i32))
  let w1_i320: i64 = ar_i320[0]
- let al_i320: [i32] = [s_i32_0(), s_i32_0()]
+ let al_i320: [i32] = [(s_i32_0() as i32), (s_i32_0() as i32)]
  let w2_i320: i64 = al_i320[1]
  let mut ai_i320: [i32] = [1]
- ai_i320[0] = s_i32_0()
+ ai_i320[0] = (s_i32_0() as i32)
  let w3_i320: i64 = ai_i320[0]
  let mut m_i320: map<str, i32> = {}
- m_i320["k"] = s_i32_0()
+ m_i320["k"] = (s_i32_0() as i32)
  let w4_i320: i64 = m_i320["k"]
- let ml_i320: map<str, i32> = {"z": s_i32_0()}
+ let ml_i320: map<str, i32> = {"z": (s_i32_0() as i32)}
  let w5_i320: i64 = ml_i320["z"]
  println("i32#0 {w1_i320} {w2_i320} {w3_i320} {w4_i320} {w5_i320}")
  let mut ar_i321: [i32] = []
- push(ar_i321, s_i32_1())
+ push(ar_i321, (s_i32_1() as i32))
  let w1_i321: i64 = ar_i321[0]
- let al_i321: [i32] = [s_i32_1(), s_i32_1()]
+ let al_i321: [i32] = [(s_i32_1() as i32), (s_i32_1() as i32)]
  let w2_i321: i64 = al_i321[1]
  let mut ai_i321: [i32] = [1]
- ai_i321[0] = s_i32_1()
+ ai_i321[0] = (s_i32_1() as i32)
  let w3_i321: i64 = ai_i321[0]
  let mut m_i321: map<str, i32> = {}
- m_i321["k"] = s_i32_1()
+ m_i321["k"] = (s_i32_1() as i32)
  let w4_i321: i64 = m_i321["k"]
- let ml_i321: map<str, i32> = {"z": s_i32_1()}
+ let ml_i321: map<str, i32> = {"z": (s_i32_1() as i32)}
  let w5_i321: i64 = ml_i321["z"]
  println("i32#1 {w1_i321} {w2_i321} {w3_i321} {w4_i321} {w5_i321}")
  let mut ar_i322: [i32] = []
- push(ar_i322, s_i32_2())
+ push(ar_i322, (s_i32_2() as i32))
  let w1_i322: i64 = ar_i322[0]
- let al_i322: [i32] = [s_i32_2(), s_i32_2()]
+ let al_i322: [i32] = [(s_i32_2() as i32), (s_i32_2() as i32)]
  let w2_i322: i64 = al_i322[1]
  let mut ai_i322: [i32] = [1]
- ai_i322[0] = s_i32_2()
+ ai_i322[0] = (s_i32_2() as i32)
  let w3_i322: i64 = ai_i322[0]
  let mut m_i322: map<str, i32> = {}
- m_i322["k"] = s_i32_2()
+ m_i322["k"] = (s_i32_2() as i32)
  let w4_i322: i64 = m_i322["k"]
- let ml_i322: map<str, i32> = {"z": s_i32_2()}
+ let ml_i322: map<str, i32> = {"z": (s_i32_2() as i32)}
  let w5_i322: i64 = ml_i322["z"]
  println("i32#2 {w1_i322} {w2_i322} {w3_i322} {w4_i322} {w5_i322}")
  let mut ar_u80: [u8] = []
- push(ar_u80, s_u8_0())
+ push(ar_u80, (s_u8_0() as u8))
  let w1_u80: i64 = ar_u80[0]
- let al_u80: [u8] = [s_u8_0(), s_u8_0()]
+ let al_u80: [u8] = [(s_u8_0() as u8), (s_u8_0() as u8)]
  let w2_u80: i64 = al_u80[1]
  let mut ai_u80: [u8] = [1]
- ai_u80[0] = s_u8_0()
+ ai_u80[0] = (s_u8_0() as u8)
  let w3_u80: i64 = ai_u80[0]
  let mut m_u80: map<str, u8> = {}
- m_u80["k"] = s_u8_0()
+ m_u80["k"] = (s_u8_0() as u8)
  let w4_u80: i64 = m_u80["k"]
- let ml_u80: map<str, u8> = {"z": s_u8_0()}
+ let ml_u80: map<str, u8> = {"z": (s_u8_0() as u8)}
  let w5_u80: i64 = ml_u80["z"]
  println("u8#0 {w1_u80} {w2_u80} {w3_u80} {w4_u80} {w5_u80}")
  let mut ar_u81: [u8] = []
- push(ar_u81, s_u8_1())
+ push(ar_u81, (s_u8_1() as u8))
  let w1_u81: i64 = ar_u81[0]
- let al_u81: [u8] = [s_u8_1(), s_u8_1()]
+ let al_u81: [u8] = [(s_u8_1() as u8), (s_u8_1() as u8)]
  let w2_u81: i64 = al_u81[1]
  let mut ai_u81: [u8] = [1]
- ai_u81[0] = s_u8_1()
+ ai_u81[0] = (s_u8_1() as u8)
  let w3_u81: i64 = ai_u81[0]
  let mut m_u81: map<str, u8> = {}
- m_u81["k"] = s_u8_1()
+ m_u81["k"] = (s_u8_1() as u8)
  let w4_u81: i64 = m_u81["k"]
- let ml_u81: map<str, u8> = {"z": s_u8_1()}
+ let ml_u81: map<str, u8> = {"z": (s_u8_1() as u8)}
  let w5_u81: i64 = ml_u81["z"]
  println("u8#1 {w1_u81} {w2_u81} {w3_u81} {w4_u81} {w5_u81}")
  let mut ar_u82: [u8] = []
- push(ar_u82, s_u8_2())
+ push(ar_u82, (s_u8_2() as u8))
  let w1_u82: i64 = ar_u82[0]
- let al_u82: [u8] = [s_u8_2(), s_u8_2()]
+ let al_u82: [u8] = [(s_u8_2() as u8), (s_u8_2() as u8)]
  let w2_u82: i64 = al_u82[1]
  let mut ai_u82: [u8] = [1]
- ai_u82[0] = s_u8_2()
+ ai_u82[0] = (s_u8_2() as u8)
  let w3_u82: i64 = ai_u82[0]
  let mut m_u82: map<str, u8> = {}
- m_u82["k"] = s_u8_2()
+ m_u82["k"] = (s_u8_2() as u8)
  let w4_u82: i64 = m_u82["k"]
- let ml_u82: map<str, u8> = {"z": s_u8_2()}
+ let ml_u82: map<str, u8> = {"z": (s_u8_2() as u8)}
  let w5_u82: i64 = ml_u82["z"]
  println("u8#2 {w1_u82} {w2_u82} {w3_u82} {w4_u82} {w5_u82}")
  let mut ar_u160: [u16] = []
- push(ar_u160, s_u16_0())
+ push(ar_u160, (s_u16_0() as u16))
  let w1_u160: i64 = ar_u160[0]
- let al_u160: [u16] = [s_u16_0(), s_u16_0()]
+ let al_u160: [u16] = [(s_u16_0() as u16), (s_u16_0() as u16)]
  let w2_u160: i64 = al_u160[1]
  let mut ai_u160: [u16] = [1]
- ai_u160[0] = s_u16_0()
+ ai_u160[0] = (s_u16_0() as u16)
  let w3_u160: i64 = ai_u160[0]
  let mut m_u160: map<str, u16> = {}
- m_u160["k"] = s_u16_0()
+ m_u160["k"] = (s_u16_0() as u16)
  let w4_u160: i64 = m_u160["k"]
- let ml_u160: map<str, u16> = {"z": s_u16_0()}
+ let ml_u160: map<str, u16> = {"z": (s_u16_0() as u16)}
  let w5_u160: i64 = ml_u160["z"]
  println("u16#0 {w1_u160} {w2_u160} {w3_u160} {w4_u160} {w5_u160}")
  let mut ar_u161: [u16] = []
- push(ar_u161, s_u16_1())
+ push(ar_u161, (s_u16_1() as u16))
  let w1_u161: i64 = ar_u161[0]
- let al_u161: [u16] = [s_u16_1(), s_u16_1()]
+ let al_u161: [u16] = [(s_u16_1() as u16), (s_u16_1() as u16)]
  let w2_u161: i64 = al_u161[1]
  let mut ai_u161: [u16] = [1]
- ai_u161[0] = s_u16_1()
+ ai_u161[0] = (s_u16_1() as u16)
  let w3_u161: i64 = ai_u161[0]
  let mut m_u161: map<str, u16> = {}
- m_u161["k"] = s_u16_1()
+ m_u161["k"] = (s_u16_1() as u16)
  let w4_u161: i64 = m_u161["k"]
- let ml_u161: map<str, u16> = {"z": s_u16_1()}
+ let ml_u161: map<str, u16> = {"z": (s_u16_1() as u16)}
  let w5_u161: i64 = ml_u161["z"]
  println("u16#1 {w1_u161} {w2_u161} {w3_u161} {w4_u161} {w5_u161}")
  let mut ar_u162: [u16] = []
- push(ar_u162, s_u16_2())
+ push(ar_u162, (s_u16_2() as u16))
  let w1_u162: i64 = ar_u162[0]
- let al_u162: [u16] = [s_u16_2(), s_u16_2()]
+ let al_u162: [u16] = [(s_u16_2() as u16), (s_u16_2() as u16)]
  let w2_u162: i64 = al_u162[1]
  let mut ai_u162: [u16] = [1]
- ai_u162[0] = s_u16_2()
+ ai_u162[0] = (s_u16_2() as u16)
  let w3_u162: i64 = ai_u162[0]
  let mut m_u162: map<str, u16> = {}
- m_u162["k"] = s_u16_2()
+ m_u162["k"] = (s_u16_2() as u16)
  let w4_u162: i64 = m_u162["k"]
- let ml_u162: map<str, u16> = {"z": s_u16_2()}
+ let ml_u162: map<str, u16> = {"z": (s_u16_2() as u16)}
  let w5_u162: i64 = ml_u162["z"]
  println("u16#2 {w1_u162} {w2_u162} {w3_u162} {w4_u162} {w5_u162}")
  let mut ar_u320: [u32] = []
- push(ar_u320, s_u32_0())
+ push(ar_u320, (s_u32_0() as u32))
  let w1_u320: i64 = ar_u320[0]
- let al_u320: [u32] = [s_u32_0(), s_u32_0()]
+ let al_u320: [u32] = [(s_u32_0() as u32), (s_u32_0() as u32)]
  let w2_u320: i64 = al_u320[1]
  let mut ai_u320: [u32] = [1]
- ai_u320[0] = s_u32_0()
+ ai_u320[0] = (s_u32_0() as u32)
  let w3_u320: i64 = ai_u320[0]
  let mut m_u320: map<str, u32> = {}
- m_u320["k"] = s_u32_0()
+ m_u320["k"] = (s_u32_0() as u32)
  let w4_u320: i64 = m_u320["k"]
- let ml_u320: map<str, u32> = {"z": s_u32_0()}
+ let ml_u320: map<str, u32> = {"z": (s_u32_0() as u32)}
  let w5_u320: i64 = ml_u320["z"]
  println("u32#0 {w1_u320} {w2_u320} {w3_u320} {w4_u320} {w5_u320}")
  let mut ar_u321: [u32] = []
- push(ar_u321, s_u32_1())
+ push(ar_u321, (s_u32_1() as u32))
  let w1_u321: i64 = ar_u321[0]
- let al_u321: [u32] = [s_u32_1(), s_u32_1()]
+ let al_u321: [u32] = [(s_u32_1() as u32), (s_u32_1() as u32)]
  let w2_u321: i64 = al_u321[1]
  let mut ai_u321: [u32] = [1]
- ai_u321[0] = s_u32_1()
+ ai_u321[0] = (s_u32_1() as u32)
  let w3_u321: i64 = ai_u321[0]
  let mut m_u321: map<str, u32> = {}
- m_u321["k"] = s_u32_1()
+ m_u321["k"] = (s_u32_1() as u32)
  let w4_u321: i64 = m_u321["k"]
- let ml_u321: map<str, u32> = {"z": s_u32_1()}
+ let ml_u321: map<str, u32> = {"z": (s_u32_1() as u32)}
  let w5_u321: i64 = ml_u321["z"]
  println("u32#1 {w1_u321} {w2_u321} {w3_u321} {w4_u321} {w5_u321}")
  let mut ar_u322: [u32] = []
- push(ar_u322, s_u32_2())
+ push(ar_u322, (s_u32_2() as u32))
  let w1_u322: i64 = ar_u322[0]
- let al_u322: [u32] = [s_u32_2(), s_u32_2()]
+ let al_u322: [u32] = [(s_u32_2() as u32), (s_u32_2() as u32)]
  let w2_u322: i64 = al_u322[1]
  let mut ai_u322: [u32] = [1]
- ai_u322[0] = s_u32_2()
+ ai_u322[0] = (s_u32_2() as u32)
  let w3_u322: i64 = ai_u322[0]
  let mut m_u322: map<str, u32> = {}
- m_u322["k"] = s_u32_2()
+ m_u322["k"] = (s_u32_2() as u32)
  let w4_u322: i64 = m_u322["k"]
- let ml_u322: map<str, u32> = {"z": s_u32_2()}
+ let ml_u322: map<str, u32> = {"z": (s_u32_2() as u32)}
  let w5_u322: i64 = ml_u322["z"]
  println("u32#2 {w1_u322} {w2_u322} {w3_u322} {w4_u322} {w5_u322}")
 }

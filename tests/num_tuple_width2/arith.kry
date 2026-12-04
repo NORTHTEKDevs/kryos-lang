@@ -4,28 +4,28 @@ fn main() {
     let a: u8 = 250
     let b: u8 = 10
     let w = W { v: (a, b) }
-    println("{w.v.0 + w.v.1}")
+    println("{wrapping_add(w.v.0, w.v.1)}")
     let c: i32 = 2147483647
     let d: i32 = 1
     let w2 = W { v: (c, d) }
-    println("{w2.v.0 + w2.v.1}")
+    println("{wrapping_add(w2.v.0, w2.v.1)}")
     let e: u32 = 4000000000
     let f: u32 = 1
     let w3 = W { v: (e, f) }
-    println("{w3.v.0 * 2}")
+    println("{wrapping_mul(w3.v.0, 2)}")
     let g: u32 = 1
     let h: u32 = 2
     let w4 = W { v: (g, h) }
-    println("{w4.v.0 - w4.v.1}")
+    println("{wrapping_sub(w4.v.0, w4.v.1)}")
     let p = P { t: (a, b) }
-    println("{p.t.0 + p.t.1}")
+    println("{wrapping_add(p.t.0, p.t.1)}")
     let t = (a, b)
-    println("{t.0 + t.1}")
+    println("{wrapping_add(t.0, t.1)}")
     let u: (u8, u8) = (a, b)
     let (x, y) = u
-    println("{x + y}")
+    println("{wrapping_add(x, y)}")
     let i1: i32 = 2000000000
     let i2: i32 = 2000000000
     let w5 = W { v: (i1, i2) }
-    println("{w5.v.0 + w5.v.1}")
+    println("{wrapping_add(w5.v.0, w5.v.1)}")
 }

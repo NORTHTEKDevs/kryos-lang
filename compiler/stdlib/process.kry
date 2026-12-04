@@ -114,7 +114,7 @@ fn args() -> Args {
         items = push(items, argv(i))
         i = i + 1
     }
-    return Args { items: items, count: count }
+    return Args { items: items, count: count as i32 }
 }
 
 struct Args {
@@ -204,7 +204,7 @@ fn parse_args(arg_string: str) -> Args {
         items = push(items, current)
     }
 
-    return Args { items: items, count: len(items) }
+    return Args { items: items, count: len(items) as i32 }
 }
 
 // --- Command builder (subprocess execution) ---------------------------------
@@ -312,7 +312,7 @@ impl Command {
         let stderr_handle = ptr_read_i64(result_ptr, 2)
         let ok = exit_code == 0
         return CommandResult {
-            exit_code: exit_code,
+            exit_code: exit_code as i32,
             stdout: handle_to_str(stdout_handle),
             stderr: handle_to_str(stderr_handle),
             success: ok

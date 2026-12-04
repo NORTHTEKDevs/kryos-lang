@@ -1,0 +1,29 @@
+// wrapping_* / saturating_* / checked_* at the operand type
+use std::num::{checked_add, checked_sub, checked_mul}
+// expect-out: -9223372036854775808 | 9223372036854775807 | none | 3 | 44 | 255 | 0 | none | 250
+use std::option::{Option, Some, None}
+fn u8id(x: u8) -> u8 { return x }
+fn id(x: i64) -> i64 { return x }
+fn show(o: Option<i64>) -> str {
+    match o {
+        Some(v) => return to_string(v),
+        None() => return "none",
+    }
+}
+fn showu(o: Option<u8>) -> str {
+    match o {
+        Some(v) => return to_string(v),
+        None() => return "none",
+    }
+}
+fn main() {
+    println(wrapping_add(id(9223372036854775807), id(1)))
+    println(saturating_add(id(9223372036854775807), id(1)))
+    println(show(checked_add(id(9223372036854775807), id(1))))
+    println(show(checked_add(id(1), id(2))))
+    println(wrapping_add(u8id(200), u8id(100)))
+    println(saturating_add(u8id(200), u8id(100)))
+    println(saturating_sub(u8id(5), u8id(9)))
+    println(showu(checked_mul(u8id(16), u8id(16))))
+    println(showu(checked_mul(u8id(25), u8id(10))))
+}

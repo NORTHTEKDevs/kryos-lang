@@ -1,0 +1,15 @@
+// expect-out: 1 200 | 3 4 | 9223372036854775810
+// Containers widen implicitly; a u64 range's loop variable is a u64.
+fn main() {
+    let q: (u8, u8) = (1, 200)
+    let r: (i64, i64) = q
+    println("{r.0} {r.1}")
+    let a: [u16] = [3, 4]
+    let b: [u64] = a
+    println("{b[0]} {b[1]}")
+    let mut big: u64 = 0
+    for i in 9223372036854775807..9223372036854775811 {
+        big = i
+    }
+    println("{big}")
+}

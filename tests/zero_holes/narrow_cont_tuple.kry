@@ -1,0 +1,8 @@
+// expect-check: E0100
+// A whole tuple of u64 into an (i64, i64) slot reinterprets values above i64::MAX.
+fn main() {
+    let big: u64 = 18446744073709551615
+    let u = (big, big)
+    let s: (i64, i64) = u
+    println("{s.0}")
+}

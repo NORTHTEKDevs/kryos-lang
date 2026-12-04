@@ -222,6 +222,18 @@ pub struct TypeChecker {
     /// The latest inferred type of every field / index access, so an argument of
     /// that shape can be read back by span (see `bind_to_array_element`).
     access_types: std::collections::HashMap<Span, Type>,
+    /// Argument spans of the integer-arithmetic builtins (`wrapping_*`, ...)
+    /// whose inferred types `check_int_arith_builtin` reads.
+    int_arith_args: std::collections::HashMap<Span, Option<Type>>,
+    /// Spans of literal-like integer expressions (`5`, `-1`, `2 * 3`): their range check is
+    /// `check_iv`'s, never the narrowing rule's.
+    lit_like_spans: std::collections::HashSet<Span>,
+    /// The types of container-valued expressions (tuple, array, map, Option, Result) that hold
+    /// integers: `flow_lit` judges their elements against a slot when no literal range is known.
+    cont_tys: std::collections::HashMap<Span, Type>,
+    /// Argument spans of calls to builtins: their `i64` parameters stand for any integer
+    /// (`min`, `max`, `abs`, ...), so the narrowing rule does not judge them.
+    builtin_arg_spans: std::collections::HashSet<Span>,
     /// The latest inferred type of every call-shaped expression (and whether
     /// it sits in a generic declaration), so an argument's type can be read
     /// back by span after the call that consumes it has been checked.
@@ -1056,6 +1068,10 @@ impl TypeChecker {
             let_collisions: Vec::new(),
             let_type_collisions: Vec::new(),
             access_types: std::collections::HashMap::new(),
+            int_arith_args: std::collections::HashMap::new(),
+            lit_like_spans: std::collections::HashSet::new(),
+            cont_tys: std::collections::HashMap::new(),
+            builtin_arg_spans: std::collections::HashSet::new(),
             call_types: std::collections::HashMap::new(),
             unbindable_calls: Vec::new(),
             call_callee_spans: std::collections::HashSet::new(),
@@ -6549,7 +6565,7 @@ impl TypeChecker {
         // The ranges `infer_expr` recorded cover every expression that was typed (tuples,
         // arrays, maps, payloads, `if` / `match` / block / arithmetic results included). A
         // pattern literal is never typed as an expression, so it is read directly.
-        if self.ranges.contains_key(&expr.span()) {
+        if self.ranges.contains_key(&expr.span()) || !kryos_ast::is_int_literal_like(expr) {
             self.flow_lit(declared, expr.span());
             return;
         }
@@ -6619,6 +6635,135 @@ impl TypeChecker {
     }
 
     /// An integer value range flowing into the slot type `slot`: E0111 when an extreme does not fit.
+    /// v1.4 decision 3: a generic parameter `T` binds from every argument passed directly for
+    /// it, with the array / `if` join: literals adapt, equal types agree, and two different typed
+    /// integer types are E0100 whatever their order (`pick(true, x_i64, b_u8)` used to bind
+    /// `T` to the first one and silently convert the other).
+    fn check_generic_int_join(&mut self, name: &str, args: &[Expr], span: Span) {
+        let Some(sig) = self.env.lookup_function(name) else { return };
+        if sig.generic_var_ids.is_empty() || sig.own_cap_var == self.builtin_cap_var {
+            return;
+        }
+        let gen = sig.generic_var_ids.clone();
+        let params: Vec<Type> = sig.params.iter().map(|(_, t)| t.clone()).collect();
+        let mut seen: std::collections::HashMap<u32, (i128, i128)> = std::collections::HashMap::new();
+        for (pt, arg) in params.iter().zip(args.iter()) {
+            let Type::Var(id) = pt else { continue };
+            if !gen.contains(id) || self.lit_like_spans.contains(&arg.span()) {
+                continue;
+            }
+            let Some(r) = self.d1_types.get(&arg.span()).and_then(range::int_range).or_else(|| self.int_tys.get(&arg.span()).copied()) else {
+                continue;
+            };
+            match seen.get(id) {
+                None => {
+                    seen.insert(*id, r);
+                }
+                Some(prev) if *prev != r => {
+                    if self.lit_range_reported.insert(span) {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "type mismatch: the arguments of `{name}` give one generic parameter two different integer types"
+                            ))
+                            .with_label(arg.span(), "this argument's integer type differs from an earlier one for the same parameter")
+                            .with_note("convert the arguments to one integer type with `as`".to_string())
+                            .with_code(kryos_errors::codes::E0100),
+                        );
+                    }
+                    return;
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// v1.4 decision 1: a non-literal integer of range `src` (its type's whole range) into an
+    /// integer slot that cannot hold all of it -- narrower, or the other signedness -- is E0100.
+    /// Widening (`u8` into `i64`, `i32` into `i64`, `u8` into `u16`) is implicit.
+    /// Whether the type variable `v` occurs anywhere inside `t`.
+    fn type_mentions_var(t: &Type, v: u32) -> bool {
+        match t {
+            Type::Var(id) => *id == v,
+            Type::Array { element, .. } => Self::type_mentions_var(element, v),
+            Type::Option { inner } => Self::type_mentions_var(inner, v),
+            Type::Result { ok, err } => Self::type_mentions_var(ok, v) || Self::type_mentions_var(err, v),
+            Type::Map { key, value } => Self::type_mentions_var(key, v) || Self::type_mentions_var(value, v),
+            Type::Set { element } => Self::type_mentions_var(element, v),
+            Type::Tuple { elements } => elements.iter().any(|e| Self::type_mentions_var(e, v)),
+            _ => false,
+        }
+    }
+
+    /// `rv` with every position that carries no range filled in from the value's type `t`.
+    fn fill_rv(rv: RVal, t: &Type, depth: u32) -> RVal {
+        if depth > 32 {
+            return rv;
+        }
+        match (rv, t) {
+            (RVal::Unk, t) => Self::rv_of_type(t, depth + 1),
+            (RVal::Tup(es), Type::Tuple { elements }) if es.len() == elements.len() => {
+                RVal::Tup(es.into_iter().zip(elements.iter()).map(|(e, t)| Self::fill_rv(e, t, depth + 1)).collect())
+            }
+            (RVal::Arr(e), Type::Array { element, .. }) => RVal::Arr(Box::new(Self::fill_rv(*e, element, depth + 1))),
+            (rv, _) => rv,
+        }
+    }
+
+    /// Any value of type `t`, as a range value: an integer is its whole range, a container is
+    /// built from its element types.
+    fn rv_of_type(t: &Type, depth: u32) -> RVal {
+        if depth > 32 {
+            return RVal::Unk;
+        }
+        if let Some(r) = range::int_range(t) {
+            return RVal::UnkInt(r);
+        }
+        match t {
+            Type::Tuple { elements } => RVal::Tup(elements.iter().map(|e| Self::rv_of_type(e, depth + 1)).collect()),
+            Type::Array { element, .. } => RVal::Arr(Box::new(Self::rv_of_type(element, depth + 1))),
+            Type::Map { key, value } => RVal::Map(
+                Box::new(Self::rv_of_type(key, depth + 1)),
+                Box::new(Self::rv_of_type(value, depth + 1)),
+            ),
+            Type::Option { inner } => RVal::Ctor("Some".to_string(), vec![Self::rv_of_type(inner, depth + 1)]),
+            Type::Result { ok, err } => RVal::Alt(vec![
+                RVal::Ctor("Ok".to_string(), vec![Self::rv_of_type(ok, depth + 1)]),
+                RVal::Ctor("Err".to_string(), vec![Self::rv_of_type(err, depth + 1)]),
+            ]),
+            _ => RVal::Unk,
+        }
+    }
+
+    fn check_narrowing(&mut self, slot: &Type, src: (i128, i128), span: Span) {
+        let Some(dst) = range::int_range(slot) else { return };
+        if range::fits(dst, src) || !self.lit_range_reported.insert(span) {
+            return;
+        }
+        let name_of = |r: (i128, i128)| -> &'static str {
+            match r {
+                (-128, 127) => "i8",
+                (-32768, 32767) => "i16",
+                (-2147483648, 2147483647) => "i32",
+                (0, 255) => "u8",
+                (0, 65535) => "u16",
+                (0, 4294967295) => "u32",
+                (0, _) => "u64",
+                _ => "i64",
+            }
+        };
+        let (from, to) = (name_of(src), name_of(dst));
+        self.diagnostics.push(
+            Diagnostic::error(format!(
+                "type mismatch: implicit integer narrowing from `{from}` to `{to}` (a `{from}` value may not fit `{to}`)"
+            ))
+            .with_label(span, format!("`{from}` value where `{to}` is expected"))
+            .with_note(format!(
+                "use `as {to}` to convert explicitly (it truncates), or give the slot a type that holds every `{from}` value"
+            ))
+            .with_code(kryos_errors::codes::E0100),
+        );
+    }
+
     fn check_iv(&mut self, slot: &Type, iv: &Iv) {
         let Some((min, max)) = range::int_range(slot) else { return };
         // An expression with a literal above i64::MAX in it is a u64: in any other slot it is a type mismatch.
@@ -7772,7 +7917,12 @@ impl TypeChecker {
         };
         match r {
             Some(r) => RVal::UnkInt(r),
-            None => RVal::Unk,
+            // A container with no literal in it: any value of its own type, element by element
+            // (a call's `(i64, i64)` result inside `{"k": big()}` or `Some(big())`).
+            None => match self.cont_tys.get(&span) {
+                Some(t) => Self::rv_of_type(&self.engine.resolve(t), 0),
+                None => RVal::Unk,
+            },
         }
     }
 
@@ -8171,12 +8321,25 @@ impl TypeChecker {
     /// slot's shape with an explicit worklist, so no nesting depth can overflow the native stack
     /// or be skipped.
     fn flow_lit(&mut self, slot: &Type, span: Span) {
-        let Some(root) = self.ranges.get(&span).cloned() else { return };
+        // v1.4 decision 1: a value with no literal in it carries its whole type's range, so a
+        // slot that cannot hold every value of that type is an implicit narrowing (E0100).
+        let root = match self.ranges.get(&span) {
+            Some(rv) => rv.clone(),
+            None if self.lit_like_spans.contains(&span) || self.builtin_arg_spans.contains(&span) => return,
+            None => self.rv_at(span),
+        };
+        // A container value: every element position with no literal range is any value of its
+        // element type, so `(u64, u64)` into `(i64, i64)` is the same narrowing as a scalar.
+        let root = match self.cont_tys.get(&span).map(|t| self.engine.resolve(t)) {
+            Some(t) => Self::fill_rv(root, &t, 0),
+            None => root,
+        };
         let mut work: Vec<(Type, &RVal)> = vec![(slot.clone(), &root)];
         while let Some((t, rv)) = work.pop() {
             let slot = self.engine.resolve(&t);
             match rv {
-                RVal::Unk | RVal::UnkInt(_) | RVal::Closure(_) => {}
+                RVal::UnkInt(r) => self.check_narrowing(&slot, *r, span),
+                RVal::Unk | RVal::Closure(_) => {}
                 RVal::Int(iv) => self.check_iv(&slot, iv),
                 RVal::Alt(alts) => {
                     for a in alts {
@@ -8274,7 +8437,10 @@ impl TypeChecker {
             _ => None,
         };
         let shift = matches!(aop, Some(Arith::Shl | Arith::Shr));
-        let widenable = cmp || matches!(aop, Some(Arith::Add | Arith::Sub | Arith::Mul | Arith::Div | Arith::Mod));
+        // v1.4 decision 1: only a comparison widens past a narrow operand (`a == 300` is a
+        // 64-bit compare); arithmetic with a literal that does not fit the operand is E0111
+        // (`x + 300` with `x: u8`), never a silent widening.
+        let widenable = cmp;
         let lt = match self.d1_types.get(&l) {
             Some(t) => t.clone(),
             None => self.engine.resolve(lt),
@@ -8285,6 +8451,23 @@ impl TypeChecker {
         };
         let mut li = self.int_val(l);
         let mut ri = self.int_val(r);
+        // v1.4 decision 1: two typed integer operands meet in the wider type only when that
+        // type holds every value of both (`i8 + i64`, `u8 + i64`); `u64 + i64` or `i8 + u16`
+        // has no such type and would silently reinterpret one side (E0100).
+        if !shift && (cmp || aop.is_some()) && li.is_none() && ri.is_none() {
+            if let (Some(a), Some(b)) = (range::int_range(&lt), range::int_range(&rt)) {
+                if !range::fits(a, b) && !range::fits(b, a) && self.lit_range_reported.insert(span) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "type mismatch: `{lt}` and `{rt}` operands have no common integer type (each has values the other cannot hold)"
+                        ))
+                        .with_label(span, format!("`{lt}` combined with `{rt}`"))
+                        .with_note("convert one side explicitly with `as`, choosing the type the operation should use".to_string())
+                        .with_code(kryos_errors::codes::E0100),
+                    );
+                }
+            }
+        }
         let is_k = |iv: &Option<Iv>| iv.as_ref().is_some_and(|i| i.konst().is_some());
         let both_konst = aop.is_some() && is_k(&li) && is_k(&ri);
         if !both_konst {
@@ -8319,6 +8502,22 @@ impl TypeChecker {
                 (Some(i), Some(tr)) if !i.any => range::fits(tr, (i.lo, i.hi)),
                 _ => false,
             };
+            // An operand that joins literals with a narrow typed value (`if c { 200 } else { x }`,
+            // `x: u8`) is that narrow type when the literals fit it, whatever the engine says.
+            let joined_ty = |iv: &Option<Iv>, t: &Type| -> Type {
+                if let Some(i) = iv {
+                    if let (true, Some(u)) = (i.any, i.urange) {
+                        let hull = (i.lo.min(u.0), i.hi.max(u.1));
+                        for c in [Type::I8, Type::U8, Type::I16, Type::U16, Type::I32, Type::U32] {
+                            if range::int_range(&c).is_some_and(|r| range::fits(r, hull)) {
+                                return c;
+                            }
+                        }
+                    }
+                }
+                t.clone()
+            };
+            let (lt, rt) = (joined_ty(&li, &lt), joined_ty(&ri, &rt));
             let res = if range::is_narrow(&lt) && adapts(&ri, &lt) {
                 Some(lt.clone())
             } else if range::is_narrow(&rt) && adapts(&li, &rt) {
@@ -8467,6 +8666,45 @@ impl TypeChecker {
         Some(RVal::Int(Iv { lo, hi, lo_sp: src.lo_sp, hi_sp: src.hi_sp, direct: false, any: false, urange: None, neg: false, k: None, fix: None, big: false }))
     }
 
+    /// The integer-arithmetic builtins (`wrapping_*`, `saturating_*`,
+    /// `*_overflows`) take two integers of one type: a float, a bool, a str or
+    /// a container is E0100 (the builtin itself, not a user function that
+    /// shadows the name). A generic `T` is judged at its instantiation.
+    fn check_int_arith_builtin(&mut self, name: &str, args: &[Expr], span: Span) {
+        let tys: Vec<Option<Type>> = args
+            .iter()
+            .map(|a| self.int_arith_args.remove(&a.span()).flatten())
+            .collect();
+        if !self.env.lookup_function(name).is_some_and(|s| s.own_cap_var == self.builtin_cap_var) || args.len() != 2 {
+            return;
+        }
+        for t in tys.into_iter().flatten() {
+            let t = self.engine.resolve(&t);
+            if matches!(
+                t,
+                Type::F32
+                    | Type::F64
+                    | Type::Bool
+                    | Type::Char
+                    | Type::Str
+                    | Type::Void
+                    | Type::Array { .. }
+                    | Type::Tuple { .. }
+                    | Type::Map { .. }
+                    | Type::Set { .. }
+                    | Type::Option { .. }
+                    | Type::Result { .. }
+            ) {
+                self.error_with_code(
+                    format!("`{name}` takes two integers of one type (i8..i64, u8..u64), not `{t}`"),
+                    span,
+                    kryos_errors::codes::E0100,
+                );
+                return;
+            }
+        }
+    }
+
     /// The builtin `min` / `max` (not a user function of the same name).
     fn is_builtin_minmax(&self, name: Option<&str>) -> bool {
         matches!(name, Some("min" | "max"))
@@ -8574,14 +8812,77 @@ impl TypeChecker {
     }
 
     pub fn infer_expr(&mut self, expr: &Expr) -> Type {
+        if let Expr::FnCall { callee, args, .. } = expr {
+            if let Expr::Identifier { name, .. } = callee.as_ref() {
+                // A builtin's plain integer parameter (`min`, `max`, `abs`, an index) stands for
+                // any integer; a generic one (`push(arr, v)`'s `T`) is a real slot and is judged.
+                if self.env.lookup_var(name).is_none() {
+                    let anyint: Vec<bool> = match self.env.lookup_function(name) {
+                        Some(s) if s.own_cap_var == self.builtin_cap_var => {
+                            // A bare `T` is "any integer" too (`max(a, b)`), unless `T` is also the
+                            // element of a container parameter (`push(arr: [T], v: T)`): then `v` is
+                            // stored into that container and must fit its element type.
+                            let in_container = |v: u32| {
+                                s.params.iter().any(|(_, p)| !matches!(p, Type::Var(_)) && Self::type_mentions_var(p, v))
+                            };
+                            s.params
+                                .iter()
+                                .map(|(_, t)| match t {
+                                    Type::Var(v) => !in_container(*v),
+                                    t => range::int_range(t).is_some(),
+                                })
+                                .collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    for (a, any) in args.iter().zip(anyint) {
+                        if any {
+                            self.builtin_arg_spans.insert(a.span());
+                        }
+                    }
+                }
+            }
+        }
+        let arith_call = match expr {
+            Expr::FnCall { callee, args, span } => match callee.as_ref() {
+                Expr::Identifier { name, .. } if is_int_arith_builtin_name(name) => {
+                    for a in args {
+                        self.int_arith_args.insert(a.span(), None);
+                    }
+                    Some((name.clone(), args, *span))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         let ty = self.infer_expr_inner(expr);
-        match range::int_range(&self.engine.resolve(&ty)) {
+        if kryos_ast::is_int_literal_like(expr) {
+            self.lit_like_spans.insert(expr.span());
+        }
+        if let Some(slot) = self.int_arith_args.get_mut(&expr.span()) {
+            *slot = Some(ty.clone());
+        }
+        if let Some((name, args, span)) = arith_call {
+            self.check_int_arith_builtin(&name, args, span);
+        }
+        if let Expr::FnCall { callee, args, span } = expr {
+            if let Expr::Identifier { name, .. } = callee.as_ref() {
+                self.check_generic_int_join(name, args, *span);
+            }
+        }
+        let rty = self.engine.resolve(&ty);
+        match range::int_range(&rty) {
             Some(r) => {
                 self.int_tys.insert(expr.span(), r);
             }
             None => {
                 self.int_tys.remove(&expr.span());
             }
+        }
+        if matches!(rty, Type::Tuple { .. } | Type::Array { .. } | Type::Map { .. } | Type::Option { .. } | Type::Result { .. }) {
+            self.cont_tys.insert(expr.span(), ty.clone());
+        } else {
+            self.cont_tys.remove(&expr.span());
         }
         self.record_range(expr);
         if matches!(expr, Expr::FieldAccess { .. } | Expr::IndexAccess { .. }) {
@@ -11310,10 +11611,16 @@ impl TypeChecker {
                 if let Err(diag) = self.engine.unify(&start_ty, &end_ty, *span) {
                     self.diagnostics.push(diag);
                 }
-                // Range type is a struct-like type.
+                // A bound that is a u64 (a u64 value, or a literal above i64::MAX) makes the
+                // range a u64 range, as MIR lowers it: the loop variable is a u64.
+                let elem = if [&start_ty, &end_ty].iter().any(|t| matches!(self.engine.resolve(t), Type::U64)) {
+                    Type::U64
+                } else {
+                    start_ty
+                };
                 Type::Struct {
                     name: "Range".to_string(),
-                    generics: vec![start_ty],
+                    generics: vec![elem],
                 }
             }
 
@@ -12862,32 +13169,38 @@ fn type_check_with_lambda_params_inner(
         ret: Type::F64,
     });
 
-    // Overflow-aware integer arithmetic. All currently operate on i64.
-    // wrapping_*  : explicit 2's-complement wrap (same as default behavior)
-    // checked_*   : panic on overflow with a clear message
-    // saturating_*: clamp to INT64_MIN / INT64_MAX on overflow
+    // Overflow-aware integer arithmetic at the operands' own integer type
+    // (v1.4 decision 2: plain `+ - *` trap on overflow, these are the explicit
+    // alternatives). `wrapping_*` wrap at the type's width, `saturating_*` clamp
+    // to its MIN / MAX, `add/sub/mul_overflows` answer whether the plain
+    // operation would trap. `checked_*` (-> Option<T>) live in `std::num`.
+    // Both arguments join into one integer type T (non-integers are E0100,
+    // see `check_int_arith_builtin`).
     for op in [
         "wrapping_add",
         "wrapping_sub",
         "wrapping_mul",
-        "checked_add",
-        "checked_sub",
-        "checked_mul",
         "saturating_add",
         "saturating_sub",
         "saturating_mul",
+        "add_overflows",
+        "sub_overflows",
+        "mul_overflows",
     ] {
+        let tv = checker.engine.fresh_var();
+        let var_ids = if let Type::Var(id) = &tv { vec![*id] } else { vec![] };
+        let ret = if op.ends_with("_overflows") { Type::Bool } else { tv.clone() };
         checker.env.define_function(FunctionSig {
             name: op.to_string(),
-            generic_params: vec![],
-            generic_var_ids: vec![],
+            generic_params: vec!["T".to_string()],
+            generic_var_ids: var_ids,
             generic_cap_var_ids: vec![],
             own_cap_var: checker.builtin_cap_var,
             params: vec![
-                ("a".to_string(), Type::I64),
-                ("b".to_string(), Type::I64),
+                ("a".to_string(), tv.clone()),
+                ("b".to_string(), tv),
             ],
-            ret: Type::I64,
+            ret,
         });
     }
 
@@ -15219,4 +15532,20 @@ fn stmt_returns(stmt: &Stmt) -> bool {
         Stmt::DenyBlock { body, .. } => block_returns(body),
         _ => false,
     }
+}
+
+/// The integer-arithmetic builtin names (v1.4 decision 2).
+fn is_int_arith_builtin_name(name: &str) -> bool {
+    matches!(
+        name,
+        "wrapping_add"
+            | "wrapping_sub"
+            | "wrapping_mul"
+            | "saturating_add"
+            | "saturating_sub"
+            | "saturating_mul"
+            | "add_overflows"
+            | "sub_overflows"
+            | "mul_overflows"
+    )
 }

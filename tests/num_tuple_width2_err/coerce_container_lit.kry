@@ -1,3 +1,6 @@
+// expect: E0100
+// v1.4 decision 1: every implicit narrowing of a wide tuple below is a compile error (was a
+// truncate-at-store runtime pin); `as` per element is the explicit route.
 struct A { xs: [(i32, i32)], m: map<str, (i32, i32)> }
 fn big() -> (i64, i64) { return (5000000000, -5000000000) }
 fn wa(xs: [(i32, i32)]) -> (i64, i64) { let t: (i32, i32) = xs[0] let w: (i64, i64) = t return w }

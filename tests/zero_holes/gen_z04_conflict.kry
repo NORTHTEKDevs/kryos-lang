@@ -1,0 +1,11 @@
+// expect-check: E0100
+// Z04: pick(true, x_i64, b_u8) bound T by argument order and returned 260 through a u8.
+fn pick<T>(c: bool, a: T, b: T) -> T {
+    if c { return a }
+    return b
+}
+fn main() {
+    let x: i64 = 260
+    let b: u8 = 4
+    println("{pick(true, x, b)}")
+}

@@ -1,5 +1,5 @@
 struct S { p: (i64, i64) }
-fn up(t: (u64, u64)) -> (i64, i64) { return t }
+fn up(t: (u64, u64)) -> (i64, i64) { return (t.0 as i64, t.1 as i64) }
 fn neg() -> (i8, i16) {
     let a: i8 = -5
     let b: i16 = -300
@@ -14,12 +14,12 @@ fn neg3() -> (i8, i16, i32) {
 fn main() {
     let big: u64 = 18446744073709551615
     let u = (big, big - 1)
-    let s: (i64, i64) = u
+    let s: (i64, i64) = (u.0 as i64, u.1 as i64)
     println("{s.0} {s.1}")
     let v = up(u)
     println("{v.0} {v.1}")
     let h: u64 = 9223372036854775808
-    let hs = S { p: (h, 1) }
+    let hs = S { p: (h as i64, 1) }
     println("{hs.p.0}")
     let n = neg()
     let m: (i64, i64) = n
