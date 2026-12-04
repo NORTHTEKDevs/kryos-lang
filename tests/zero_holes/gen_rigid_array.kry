@@ -1,0 +1,6 @@
+// expect-check: E0100
+fn gen<T>(x: T, b: u8) -> [T] { return [x, b] }
+fn main() {
+    let a = gen("hi", 3)
+    println("{len(a)}")
+}

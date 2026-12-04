@@ -1,0 +1,13 @@
+// expect-out: 3 hi 2 1
+fn first<T>(xs: [T], d: T) -> T {
+    let mut r: T = d
+    if len(xs) > 0 { r = xs[0] }
+    return r
+}
+fn pair<T, U>(a: T, b: U) -> (U, T) { return (b, a) }
+fn main() {
+    let n = first([3, 4], 0)
+    let s = first(["hi"], "x")
+    let p = pair(1, 2)
+    println("{n} {s} {p.0} {p.1}")
+}

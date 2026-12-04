@@ -1,0 +1,13 @@
+// expect-out: 7 s 8
+struct Box<T> { v: T }
+impl<T> Box<T> {
+    fn get(self) -> T { return self.v }
+    fn put(self, w: T) -> Box<T> { return Box { v: w } }
+}
+fn main() {
+    let a = Box { v: 7 }
+    let b = Box { v: "s" }
+    let c = a.put(8)
+    let n = a.v + 0
+    println("{a.get()} {b.get()} {c.get()}")
+}

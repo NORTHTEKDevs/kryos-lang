@@ -1,0 +1,16 @@
+// expect-out: 7 s | s | 2.5 true
+// A generic impl method's result printed directly (`println(b.get())`, `"{b.get()}"`)
+// was typed by the MIR from the method's placeholder return: a str printed as a raw pointer.
+struct Box<T> { v: T }
+impl<T> Box<T> {
+    fn get(self) -> T { return self.v }
+}
+fn main() {
+    let a = Box { v: 7 }
+    let b = Box { v: "s" }
+    let c = Box { v: 2.5 }
+    let d = Box { v: true }
+    println("{a.get()} {b.get()}")
+    println(b.get())
+    println("{c.get()} {d.get()}")
+}

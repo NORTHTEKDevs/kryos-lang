@@ -1,0 +1,9 @@
+// expect-check: E0100
+fn gen<T>(x: T, b: u8) -> T {
+    if b > 0 { return b }
+    return x
+}
+fn main() {
+    let a = gen("s", 3)
+    println("{a}")
+}

@@ -262,6 +262,10 @@ pub struct TypeChecker {
     /// Number of enclosing generic declarations (fn / impl / trait): inside
     /// one, an unresolved var may be a type parameter, never defaulted.
     generic_scope_depth: u32,
+    /// The type-parameter vars of the generic body being checked (body-local and
+    /// signature ids). Arithmetic does not default them to i64 and an integer
+    /// literal beside one adopts it (`check_generic_params_rigid`).
+    rigid_generic_ids: Vec<u32>,
     /// Nesting depth of enclosing `unsafe { }` blocks. Raw-pointer dereference
     /// is only permitted when this is > 0 (else E0500).
     unsafe_depth: u32,
@@ -1088,6 +1092,7 @@ impl TypeChecker {
             resolved_result_lets: std::collections::HashMap::new(),
             bridge_open_vars: Vec::new(),
             generic_scope_depth: 0,
+            rigid_generic_ids: Vec::new(),
             unsafe_depth: 0,
             actor_nonvoid_handlers: std::collections::HashMap::new(),
             pending_self_recursive_name: None,
@@ -4206,6 +4211,51 @@ impl TypeChecker {
         }
     }
 
+    /// A generic body must hold for EVERY instantiation, so after it is checked
+    /// each type parameter must still be an unbound variable of its own: a body
+    /// that bound `T` to `u8` (`return b`, `[x, b]`) or merged `T` with `U`
+    /// (`fn f<T, U>(x: T) -> U { x }`) would be monomorphized with a value of
+    /// the wrong type in a `T`-typed slot. E0100 at the declaration.
+    fn is_rigid_generic(&self, t: &Type) -> bool {
+        match self.engine.resolve(t) {
+            Type::Var(root) => self
+                .rigid_generic_ids
+                .iter()
+                .any(|id| self.engine.resolve(&Type::Var(*id)) == Type::Var(root)),
+            _ => false,
+        }
+    }
+
+    fn check_generic_params_rigid(&mut self, fn_name: &str, groups: &[(String, Vec<u32>)], span: Span) {
+        let mut seen: Vec<(u32, &str)> = Vec::new();
+        for (pname, ids) in groups {
+            for id in ids {
+                match self.engine.resolve(&Type::Var(*id)) {
+                    Type::Var(root) => {
+                        if let Some((_, other)) = seen.iter().find(|(r, o)| *r == root && *o != pname.as_str()) {
+                            self.error_with_code(
+                                format!("generic parameters `{other}` and `{pname}` of `{fn_name}` are used as one type in its body; a generic body must hold for every choice of each parameter"),
+                                span,
+                                kryos_errors::codes::E0100,
+                            );
+                            return;
+                        }
+                        seen.push((root, pname.as_str()));
+                    }
+                    Type::Error => {}
+                    t => {
+                        self.error_with_code(
+                            format!("generic parameter `{pname}` of `{fn_name}` is used as `{t}` in its body; a generic body must hold for every `{pname}` (take a `{t}` parameter, or convert explicitly)"),
+                            span,
+                            kryos_errors::codes::E0100,
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     /// Check a declaration's body (second pass).
     fn check_decl(&mut self, decl: &Decl) {
         let generic = match decl {
@@ -4325,7 +4375,26 @@ impl TypeChecker {
                     self.engine.mark_returned_fn_storage(&s.ret);
                 }
                 self.cap_accum_stack.push(crate::ty::CapRow::empty());
+                let prev_rigid = std::mem::take(&mut self.rigid_generic_ids);
+                self.rigid_generic_ids.extend(body_tv_ids.iter().copied());
+                if let Some(s) = &sig {
+                    self.rigid_generic_ids.extend(s.generic_var_ids.iter().copied());
+                }
                 self.check_block(body);
+                self.rigid_generic_ids = prev_rigid;
+                if let Some(s) = &sig {
+                    let groups: Vec<(String, Vec<u32>)> = generics
+                        .iter()
+                        .enumerate()
+                        .map(|(i, gp)| {
+                            let mut ids = vec![];
+                            ids.extend(body_tv_ids.get(i).copied());
+                            ids.extend(s.generic_var_ids.get(i).copied());
+                            (gp.name.clone(), ids)
+                        })
+                        .collect();
+                    self.check_generic_params_rigid(name, &groups, *span);
+                }
                 self.current_any_scope = prev_any_scope;
                 let fn_caps = self.cap_accum_stack.pop().unwrap_or_else(crate::ty::CapRow::empty);
                 if std::env::var("KRYOS_ROW_TRACE").is_ok() {
@@ -4721,6 +4790,7 @@ impl TypeChecker {
                             ret_ty: m_ret,
                             generics: m_generics,
                             annotations: m_annotations,
+                            span: m_span,
                             ..
                         },
                     ) = (&target_ty, method)
@@ -4813,7 +4883,30 @@ impl TypeChecker {
                                 aliases,
                             );
                             self.cap_accum_stack.push(crate::ty::CapRow::empty());
+                            let prev_rigid = std::mem::take(&mut self.rigid_generic_ids);
+                            self.rigid_generic_ids.extend(impl_body_tv_ids.iter().copied());
+                            self.rigid_generic_ids.extend(sig.generic_var_ids.iter().copied());
                             self.check_block(body);
+                            self.rigid_generic_ids = prev_rigid;
+                            let def_ids: Vec<u32> = self
+                                .env
+                                .lookup_struct(target)
+                                .map(|d| d.generic_var_ids.clone())
+                                .or_else(|| self.env.lookup_enum(target).map(|d| d.generic_var_ids.clone()))
+                                .filter(|d| d.len() == impl_generics.len())
+                                .unwrap_or_default();
+                            let groups: Vec<(String, Vec<u32>)> = impl_generics
+                                .iter()
+                                .enumerate()
+                                .map(|(i, gp)| {
+                                    let mut ids = vec![];
+                                    ids.extend(impl_body_tv_ids.get(i).copied());
+                                    ids.extend(sig.generic_var_ids.get(i).copied());
+                                    ids.extend(def_ids.get(i).copied());
+                                    (gp.name.clone(), ids)
+                                })
+                                .collect();
+                            self.check_generic_params_rigid(&format!("{target}.{mname}"), &groups, *m_span);
                             self.current_any_scope = prev_any_scope;
                             let method_caps = self
                                 .cap_accum_stack
@@ -9012,6 +9105,23 @@ impl TypeChecker {
             && self.generic_scope_depth == 0
         {
             self.u64_call_spans.push((expr.span(), ty.clone()));
+            // A method of a generic instance (`Box<str>.get()`): the MIR types the call from
+            // the method's single lowered copy, whose return is a placeholder, so a formatted
+            // `str`/`f64`/`bool` result printed as a raw word. Export the instantiated type.
+            if let Expr::MethodCall { object, .. } = expr {
+                let generic_recv = match self.call_types.get(&object.span()).map(|(t, _)| t.clone())
+                    .or_else(|| self.access_types.get(&object.span()).cloned())
+                    .or_else(|| match object.as_ref() {
+                        Expr::Identifier { name, .. } => self.env.lookup_var(name).cloned(),
+                        _ => None,
+                    }) {
+                    Some(t) => matches!(self.engine.resolve(&t), Type::Struct { generics, .. } | Type::Enum { generics, .. } if !generics.is_empty()),
+                    None => false,
+                };
+                if generic_recv && !matches!(self.engine.resolve(&ty), Type::Var(_) | Type::Error) {
+                    self.forced_export_spans.insert(expr.span());
+                }
+            }
             if let Expr::MethodCall { object, .. } = expr {
                 if matches!(object.as_ref(), Expr::FnCall { .. } | Expr::MethodCall { .. } | Expr::StaticMethodCall { .. }) {
                     if let Some((oty, false)) = self.call_types.get(&object.span()).cloned() {
@@ -12125,6 +12235,20 @@ impl TypeChecker {
         }
         self.narrow_const_op(op, left, right, span);
 
+        // An integer literal beside a type parameter of the generic body being
+        // checked adopts that parameter (`x / 2` in `fn half<T>`): it is folded at
+        // each instantiation's `T`, so it must not bind `T` to i64.
+        if !matches!(op, BinOp::And | BinOp::Or | BinOp::Pipe | BinOp::MatMul) {
+            let l_rigid = self.is_rigid_generic(&left_ty);
+            let r_rigid = self.is_rigid_generic(&right_ty);
+            if (l_rigid && is_int_literal_expr(right)) || (r_rigid && is_int_literal_expr(left)) {
+                if matches!(op, BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq) {
+                    return Type::Bool;
+                }
+                return self.engine.resolve(if l_rigid { &left_ty } else { &right_ty });
+            }
+        }
+
         match op {
             // Arithmetic: both sides must be the same numeric type.
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow => {
@@ -12176,6 +12300,9 @@ impl TypeChecker {
                 // literal pins a type). Default to i64; the operands were
                 // unified above so one binding fixes both.
                 if let Type::Var(_) = resolved {
+                    if self.is_rigid_generic(&resolved) {
+                        return resolved;
+                    }
                     let _ = self.engine.unify(&resolved, &Type::I64, span);
                     return Type::I64;
                 }
@@ -12271,6 +12398,9 @@ impl TypeChecker {
                 // Deferred integer context - same Var-defaulting as the
                 // arithmetic branch (`|n| |x| x & n`).
                 if let Type::Var(_) = resolved {
+                    if self.is_rigid_generic(&resolved) {
+                        return resolved;
+                    }
                     let _ = self.engine.unify(&resolved, &Type::I64, span);
                     return Type::I64;
                 }
@@ -15680,4 +15810,13 @@ fn is_int_arith_builtin_name(name: &str) -> bool {
             | "sub_overflows"
             | "mul_overflows"
     )
+}
+
+/// An integer literal, possibly negated.
+fn is_int_literal_expr(e: &Expr) -> bool {
+    match e {
+        Expr::IntLiteral { .. } => true,
+        Expr::UnaryOp { op: UnOp::Neg, operand, .. } => matches!(operand.as_ref(), Expr::IntLiteral { .. }),
+        _ => false,
+    }
 }
