@@ -1,0 +1,9 @@
+// expect-check: E0110
+fn main() {
+    let r = 0..5
+    let mut s = 0
+    for i in r {
+        s = s + i
+    }
+    print(s)
+}

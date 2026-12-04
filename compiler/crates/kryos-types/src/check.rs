@@ -228,9 +228,16 @@ pub struct TypeChecker {
     /// Spans of literal-like integer expressions (`5`, `-1`, `2 * 3`): their range check is
     /// `check_iv`'s, never the narrowing rule's.
     lit_like_spans: std::collections::HashSet<Span>,
+    /// Range expressions written directly as a `for` iterable: the only place a range is
+    /// lowered (a stored range value iterated zero times, ledger Z02).
+    for_range_spans: std::collections::HashSet<Span>,
     /// The types of container-valued expressions (tuple, array, map, Option, Result) that hold
     /// integers: `flow_lit` judges their elements against a slot when no literal range is known.
     cont_tys: std::collections::HashMap<Span, Type>,
+    /// Key types of every map/set-typed expression, judged once inference is over
+    /// (`check_map_key_types`): the runtime hashes a key as its 64-bit word, so only
+    /// scalar and str keys compare by value (ledger Z07).
+    map_key_tys: Vec<(Span, Type)>,
     /// Argument spans of calls to builtins: their `i64` parameters stand for any integer
     /// (`min`, `max`, `abs`, ...), so the narrowing rule does not judge them.
     builtin_arg_spans: std::collections::HashSet<Span>,
@@ -1070,7 +1077,9 @@ impl TypeChecker {
             access_types: std::collections::HashMap::new(),
             int_arith_args: std::collections::HashMap::new(),
             lit_like_spans: std::collections::HashSet::new(),
+            for_range_spans: std::collections::HashSet::new(),
             cont_tys: std::collections::HashMap::new(),
+            map_key_tys: Vec::new(),
             builtin_arg_spans: std::collections::HashSet::new(),
             call_types: std::collections::HashMap::new(),
             unbindable_calls: Vec::new(),
@@ -1422,19 +1431,20 @@ impl TypeChecker {
             // closure's param types are recorded when its body is checked, so
             // MIR still sees it as unknown). MIR then takes the STRING path, so
             // a str is the only first argument that works. A str needle keeps
-            // that reading (an un-annotated closure param is inferred to be a
-            // str; a later array argument is then a clean type mismatch). Any
-            // other needle cannot belong to a str, so the first argument is an
-            // array or a map and would segfault: reject it and ask for the type.
+            // that reading for a closure param (it is inferred to be a str; a
+            // later array argument is then a clean type mismatch). An `any`, or
+            // any other needle, gives no such proof: reject and ask for the type.
             let needle = self.engine.resolve(needle);
-            if opaque(&needle) {
+            if opaque(&needle) && matches!(first, Type::Var(_)) {
                 return;
             }
-            if needle == Type::Str {
-                if matches!(first, Type::Var(_)) {
-                    if let Err(diag) = self.engine.unify(first, &Type::Str, first_span) {
-                        self.diagnostics.push(diag);
-                    }
+            // An un-annotated closure parameter with a str needle is inferred
+            // to be a str. An `any` cannot be: it has no runtime tag, and the
+            // str path read a `[i64]`'s elements or a map's header as strings
+            // (segfault, ledger A7).
+            if needle == Type::Str && matches!(first, Type::Var(_)) {
+                if let Err(diag) = self.engine.unify(first, &Type::Str, first_span) {
+                    self.diagnostics.push(diag);
                 }
                 return;
             }
@@ -3090,6 +3100,7 @@ impl TypeChecker {
 
         // A constant operation no typed context consumed is an i64 operation.
         self.resolve_pending_konsts();
+        self.check_map_key_types();
 
         // Every `deny!` block is judged on the row its body was charged, and the
         // row mentions vars that only a later declaration, a later store or a
@@ -5353,6 +5364,23 @@ impl TypeChecker {
                 span,
                 op,
             } => {
+                // A field or element store needs a place underneath: a variable
+                // (or `*p`). Rooted in a call or a literal, it wrote into a
+                // temporary that was dropped right after (ledger A6).
+                if matches!(target, Expr::FieldAccess { .. } | Expr::IndexAccess { .. }) {
+                    let mut root = target;
+                    while let Expr::FieldAccess { object, .. } | Expr::IndexAccess { object, .. } = root {
+                        root = object;
+                    }
+                    if !matches!(root, Expr::Identifier { .. } | Expr::Deref { .. }) {
+                        self.error_with_code(
+                            "this assignment stores into a temporary value (the result of a call or a literal),                              so the write is lost; bind the value to a `let mut` variable and assign through it"
+                                .to_string(),
+                            *span,
+                            kryos_errors::codes::E0110,
+                        );
+                    }
+                }
                 let target_ty = self.infer_expr(target);
                 let mut value_ty = self.infer_expr_in(value, &target_ty);
                 self.check_int_literal_range(&target_ty, value, *span);
@@ -5513,6 +5541,9 @@ impl TypeChecker {
                 ..
             } => {
                 // Infer the iterable type and determine element type.
+                if matches!(iterable, Expr::RangeExpr { .. }) {
+                    self.for_range_spans.insert(iterable.span());
+                }
                 let raw_iter_ty = self.infer_expr(iterable);
                 if Self::is_exportable_expr(iterable) {
                     self.exported_expr_types.push((
@@ -8677,6 +8708,33 @@ impl TypeChecker {
     /// `*_overflows`) take two integers of one type: a float, a bool, a str or
     /// a container is E0100 (the builtin itself, not a user function that
     /// shadows the name). A generic `T` is judged at its instantiation.
+    /// A map or set key is hashed and compared as one 64-bit word: an integer, bool,
+    /// char or float by value, a str by content. Any other key (a tuple, array,
+    /// struct, enum, option, ...) is a heap handle, so two equal keys were two
+    /// different addresses and a lookup silently missed (ledger Z07). Reported once
+    /// per key type, at its first use.
+    fn check_map_key_types(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        for (span, key) in std::mem::take(&mut self.map_key_tys) {
+            let key = self.engine.resolve(&key);
+            let ok = key.is_integer()
+                || matches!(
+                    key,
+                    Type::Bool | Type::Char | Type::Str | Type::F32 | Type::F64 | Type::USize | Type::ISize | Type::Var(_) | Type::Error | Type::Never
+                );
+            if ok || !seen.insert(key.to_string()) {
+                continue;
+            }
+            self.error_with_code(
+                format!(
+                    "`{key}` cannot be a map or set key: keys are compared as integers, bool, char,                      float or str only. Use a str or integer key built from its parts"
+                ),
+                span,
+                kryos_errors::codes::E0100,
+            );
+        }
+    }
+
     fn check_int_arith_builtin(&mut self, name: &str, args: &[Expr], span: Span) {
         let tys: Vec<Option<Type>> = args
             .iter()
@@ -8905,6 +8963,9 @@ impl TypeChecker {
                 self.int_tys.remove(&expr.span());
             }
         }
+        if let Type::Map { key, .. } | Type::Set { element: key } = &rty {
+            self.map_key_tys.push((expr.span(), (**key).clone()));
+        }
         if matches!(rty, Type::Tuple { .. } | Type::Array { .. } | Type::Map { .. } | Type::Option { .. } | Type::Result { .. }) {
             self.cont_tys.insert(expr.span(), ty.clone());
         } else {
@@ -9062,6 +9123,18 @@ impl TypeChecker {
 
             // Identifier lookup.
             Expr::Identifier { name, span } => {
+                // A `@pure` call is assumed to depend on its arguments only, so
+                // the optimizer reuses one result: reading a mutable global
+                // returned the stale value after the global changed (LLVM AOT,
+                // ledger M2).
+                if self.in_pure_function && self.env.is_global_var(name) && self.env.is_mutable(name) {
+                    self.error(
+                        format!(
+                            "`@pure` function cannot read the mutable global `{name}`                              (its result would depend on more than its arguments); pass it in as a parameter, or drop `@pure`"
+                        ),
+                        *span,
+                    );
+                }
                 if let Some(ty) = self.env.lookup_var(name) {
                     ty.clone()
                 } else if let Some(sig) = self.env.lookup_function(name) {
@@ -11626,6 +11699,16 @@ impl TypeChecker {
             Expr::RangeExpr {
                 start, end, span, ..
             } => {
+                // A range is a loop header, not a value: stored, returned, passed or produced by a
+                // block, it was iterated zero times (no backend reads a range value).
+                if !self.for_range_spans.contains(span) {
+                    self.error_with_code(
+                        "a range is only allowed directly as the iterable of a `for` loop (`for i in a..b`);                          it is not a value that can be stored, passed, returned or produced by a block.                          Write the range in the `for` header, or use `range(a, b)` for an array of the values"
+                            .to_string(),
+                        *span,
+                        kryos_errors::codes::E0110,
+                    );
+                }
                 let start_ty = start
                     .as_ref()
                     .map(|e| self.infer_expr(e))

@@ -1346,39 +1346,42 @@ pub unsafe extern "C" fn kryos_buf_new(capacity: i64) -> i64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_write_byte(handle: i64, byte: i64) {
-    let buf = &mut *(handle as *mut KryosBuf);
+    let buf = buf_at(handle);
     buf.data.push(byte as u8);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_write_i16_le(handle: i64, val: i64) {
-    let buf = &mut *(handle as *mut KryosBuf);
+    let buf = buf_at(handle);
     buf.data.extend_from_slice(&(val as i16).to_le_bytes());
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_write_i32_le(handle: i64, val: i64) {
-    let buf = &mut *(handle as *mut KryosBuf);
+    let buf = buf_at(handle);
     buf.data.extend_from_slice(&(val as i32).to_le_bytes());
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_write_i64_le(handle: i64, val: i64) {
-    let buf = &mut *(handle as *mut KryosBuf);
+    let buf = buf_at(handle);
     buf.data.extend_from_slice(&val.to_le_bytes());
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_write_bytes(dst_handle: i64, src_handle: i64, len: i64) {
-    let src = &*(src_handle as *const KryosBuf);
-    let dst = &mut *(dst_handle as *mut KryosBuf);
+    let src = buf_at(src_handle);
+    let dst = buf_at(dst_handle);
+    if len < 0 {
+        buf_oob_panic(len, src.data.len());
+    }
     let n = (len as usize).min(src.data.len());
     dst.data.extend_from_slice(&src.data[..n]);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_write_str(handle: i64, s_handle: i64) {
-    let buf = &mut *(handle as *mut KryosBuf);
+    let buf = buf_at(handle);
     let s = &*(s_handle as *const crate::string::KryosString);
     let slice = std::slice::from_raw_parts(s.data, s.len as usize);
     buf.data.extend_from_slice(slice);
@@ -1386,13 +1389,13 @@ pub unsafe extern "C" fn kryos_buf_write_str(handle: i64, s_handle: i64) {
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_write_zeros(handle: i64, count: i64) {
-    let buf = &mut *(handle as *mut KryosBuf);
+    let buf = buf_at(handle);
     buf.data.resize(buf.data.len() + count.max(0) as usize, 0);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_len(handle: i64) -> i64 {
-    let buf = &*(handle as *const KryosBuf);
+    let buf = buf_at(handle);
     buf.data.len() as i64
 }
 
@@ -1408,59 +1411,66 @@ pub unsafe extern "C" fn kryos_buf_contents_to_str(handle: i64) -> i64 {
     if handle == 0 {
         return crate::string::kryos_string_new(std::ptr::null(), 0) as i64;
     }
-    let buf = &*(handle as *const KryosBuf);
+    let buf = buf_at(handle);
     crate::string::kryos_string_new(buf.data.as_ptr(), buf.data.len() as i64) as i64
+}
+
+/// The buffer behind a handle. A null handle panics (it read address 0).
+unsafe fn buf_at<'a>(handle: i64) -> &'a mut KryosBuf {
+    if handle == 0 {
+        let msg = "null buffer handle";
+        crate::panic::kryos_panic(msg.as_ptr(), msg.len());
+    }
+    &mut *(handle as *mut KryosBuf)
+}
+
+fn buf_oob_panic(offset: i64, len: usize) -> ! {
+    let msg = format!("buffer index out of bounds: index {offset} but length is {len}");
+    crate::panic::kryos_panic(msg.as_ptr(), msg.len())
+}
+
+/// `offset` as an index when `width` bytes from it are inside a buffer of
+/// `len`; out of range panics like `arr[i]`. The setters used to skip the
+/// write silently.
+fn buf_range(offset: i64, width: usize, len: usize) -> usize {
+    match usize::try_from(offset).ok().and_then(|o| o.checked_add(width).map(|e| (o, e))) {
+        Some((o, end)) if end <= len => o,
+        _ => buf_oob_panic(offset, len),
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_get_byte(handle: i64, offset: i64) -> i64 {
-    let buf = &*(handle as *const KryosBuf);
+    let buf = buf_at(handle);
     // Out of range PANICS like `arr[i]` does. It used to return -1, a value
     // indistinguishable from data to any caller that does not test for it.
-    if offset >= 0 && (offset as usize) < buf.data.len() {
-        buf.data[offset as usize] as i64
-    } else {
-        let msg = format!(
-            "buffer index out of bounds: index {} but length is {}",
-            offset,
-            buf.data.len()
-        );
-        crate::panic::kryos_panic(msg.as_ptr(), msg.len());
-    }
+    buf.data[buf_range(offset, 1, buf.data.len())] as i64
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_set_byte(handle: i64, offset: i64, byte: i64) {
-    let buf = &mut *(handle as *mut KryosBuf);
-    let idx = offset as usize;
-    if idx < buf.data.len() {
-        buf.data[idx] = byte as u8;
-    }
+    let buf = buf_at(handle);
+    let idx = buf_range(offset, 1, buf.data.len());
+    buf.data[idx] = byte as u8;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_patch_i32_le(handle: i64, offset: i64, val: i64) {
-    let buf = &mut *(handle as *mut KryosBuf);
-    let idx = offset as usize;
-    let bytes = (val as i32).to_le_bytes();
-    if idx + 4 <= buf.data.len() {
-        buf.data[idx..idx + 4].copy_from_slice(&bytes);
-    }
+    let buf = buf_at(handle);
+    let idx = buf_range(offset, 4, buf.data.len());
+    buf.data[idx..idx + 4].copy_from_slice(&(val as i32).to_le_bytes());
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_patch_i64_le(handle: i64, offset: i64, val: i64) {
-    let buf = &mut *(handle as *mut KryosBuf);
-    let idx = offset as usize;
-    let bytes = val.to_le_bytes();
-    if idx + 8 <= buf.data.len() {
-        buf.data[idx..idx + 8].copy_from_slice(&bytes);
-    }
+    let buf = buf_at(handle);
+    let idx = buf_range(offset, 8, buf.data.len());
+    buf.data[idx..idx + 8].copy_from_slice(&val.to_le_bytes());
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_write_to_file(handle: i64, path_handle: i64) -> i64 {
-    let buf = &*(handle as *const KryosBuf);
+    let buf = buf_at(handle);
     let path_str = &*(path_handle as *const crate::string::KryosString);
     let path_slice = std::slice::from_raw_parts(path_str.data, path_str.len as usize);
     let path = crate::string::utf8_or_panic(path_slice);

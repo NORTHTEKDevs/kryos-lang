@@ -1,0 +1,9 @@
+// expect-check: E0110
+// The store landed in a temporary map that was then dropped (A6).
+fn f() -> map<str, map<str, i64>> {
+    return {"k": {"x": 1}}
+}
+fn main() {
+    f()["k"]["y"] = 5
+    println("done")
+}

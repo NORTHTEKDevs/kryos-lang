@@ -1,0 +1,6 @@
+// expect-out: true false true true
+fn has(a: [str], v: str) -> bool { return contains(a, v) }
+fn main() {
+    let m: map<str, i64> = {"x": 1}
+    println("{has(["x"], "x")} {has([], "x")} {contains("axb", "x")} {contains(m, "x")}")
+}

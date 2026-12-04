@@ -455,13 +455,37 @@ pub unsafe extern "C" fn kryos_array_clone(arr: *const KryosArray) -> *mut Kryos
 #[no_mangle]
 pub unsafe extern "C" fn kryos_array_dup(arr: *const KryosArray, elem_kind: i64) -> *mut KryosArray {
     let result = kryos_array_clone(arr);
+    retain_elements(result, elem_kind);
+    result
+}
+
+/// `a + b` for arrays: a new array holding `a`'s elements then `b`'s, with its
+/// OWN reference to each (retained per `elem_kind`, as in `kryos_array_dup`).
+/// The operands keep theirs. The unretained `kryos_array_concat` made the
+/// result and the operands co-owners of one reference: `ys + ys` freed every
+/// element twice, and `a + [..]` inside a callee freed the caller's elements
+/// (ledger Z28).
+#[no_mangle]
+pub unsafe extern "C" fn kryos_array_concat_owned(
+    a: *const KryosArray,
+    b: *const KryosArray,
+    elem_kind: i64,
+) -> *mut KryosArray {
+    let result = kryos_array_concat(a, b);
+    retain_elements(result, elem_kind);
+    result
+}
+
+/// Give `result` its own reference to each element, per the `kryos_array_dup`
+/// `elem_kind` encoding.
+unsafe fn retain_elements(result: *mut KryosArray, elem_kind: i64) {
     if result.is_null() || elem_kind == 0 {
-        return result;
+        return;
     }
     let len = (*result).len;
     let data = (*result).data;
     if len <= 0 || data.is_null() {
-        return result;
+        return;
     }
     for i in 0..len as usize {
         let slot = data.add(i * ELEM_SIZE) as *const i64;
@@ -483,7 +507,6 @@ pub unsafe extern "C" fn kryos_array_dup(arr: *const KryosArray, elem_kind: i64)
             crate::alloc::kryos_struct_retain(elem as *mut u8);
         }
     }
-    result
 }
 
 /// Clone a KryosArray AND deep-clone each element by applying

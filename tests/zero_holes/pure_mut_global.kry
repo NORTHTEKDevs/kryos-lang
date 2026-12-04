@@ -1,0 +1,10 @@
+// expect-check: E0110
+// A @pure fn reading a mutable global was CSEd on LLVM AOT: `1 1` (M2).
+let mut G: i64 = 1
+@pure
+fn rd() -> i64 { return G }
+fn main() {
+    let a = rd()
+    G = 5
+    println("{a} {rd()}")
+}

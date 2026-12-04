@@ -1,0 +1,13 @@
+// expect-out: 2 1 3 9
+// `a + [..]` inside a callee took over the caller's element arrays and freed
+// them when the result died: the caller then read freed memory (Z28).
+fn mk(a: [[i64]]) -> i64 {
+    let zs = a + [[5]]
+    return len(zs)
+}
+fn main() {
+    let ys: [[i64]] = [[1, 2, 3]]
+    let n = mk(ys)
+    let w: [[i64]] = [[9, 9, 9, 9]]
+    println("{n} {ys[0][0]} {ys[0][2]} {w[0][0]}")
+}

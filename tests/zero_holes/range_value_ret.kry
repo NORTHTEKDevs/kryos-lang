@@ -1,0 +1,11 @@
+// expect-check: E0110
+fn rg(n: i64) {
+    return 0..n
+}
+fn main() {
+    let mut s = 0
+    for i in rg(4) {
+        s = s + i
+    }
+    print(s)
+}

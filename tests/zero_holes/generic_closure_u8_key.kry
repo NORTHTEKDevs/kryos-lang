@@ -1,0 +1,9 @@
+// expect-out: 4 7 200 244 - 3 2 1
+use std::iter::{sort_by_key}
+fn main() {
+    let xs: [u8] = [244, 4, 200, 7]
+    let ys = sort_by_key(xs, |x: u8| -> u8 { x })
+    let ws: [i64] = [30, 10, 20]
+    let zs = sort_by_key(ws, |w: i64| -> u16 { (300 - w) as u16 })
+    println("{ys[0]} {ys[1]} {ys[2]} {ys[3]} - {zs[0] / 10} {zs[1] / 10} {zs[2] / 10}")
+}

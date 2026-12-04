@@ -34,7 +34,9 @@ for f in "$root"/tests/zero_holes/"$prefix"*.kry; do
          "$tmp/$b.$be.exe" >"$tmp/o" 2>"$tmp/e"; rc=$? ;;
     esac
     got=$(tr -d '\r' <"$tmp/o" | paste -sd'|' - | sed 's/|/ | /g')
-    if [ "$rc" != "$want_rc" ] || [ "$got" != "$want_out" ] || { [ -n "$want_err" ] && ! grep -qF "$want_err" "$tmp/e"; }; then
+    # A runtime free diagnostic (double free / bad free) fails the fixture even
+    # when the output is right: the runtime only survived it by ignoring the free.
+    if [ "$rc" != "$want_rc" ] || [ "$got" != "$want_out" ] || { [ -n "$want_err" ] && ! grep -qF "$want_err" "$tmp/e"; }        || grep -q "KRYOS-FREE-DIAG" "$tmp/e"; then
       echo "FAIL $b [$be]: rc=$rc (want $want_rc) out='$got' (want '$want_out') err='$(head -c 200 "$tmp/e" | tr '\n' ' ')'"; fail=1
     fi
   done

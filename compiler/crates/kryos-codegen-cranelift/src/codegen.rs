@@ -140,6 +140,12 @@ fn remap_tuple_dup_kind(func: &str, args: &[Operand]) -> Option<Vec<Operand>> {
     {
         return Some(vec![args[0].clone(), Operand::Constant(Constant::Int(1))]);
     }
+    if func == "kryos_array_concat_owned"
+        && args.len() == 3
+        && matches!(&args[2], Operand::Constant(Constant::Int(k)) if *k == kryos_mir::ir::TUPLE_ELEM_DUP_KIND)
+    {
+        return Some(vec![args[0].clone(), args[1].clone(), Operand::Constant(Constant::Int(1))]);
+    }
     None
 }
 

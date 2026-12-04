@@ -2110,10 +2110,38 @@ pub fn lower_module_with_lambda_params(
                                 name,
                                 ret_ty,
                                 params,
+                                body,
                                 ..
                             } = default_method
                             {
                                 if !explicit_names.contains(name.as_str()) {
+                                    // A default method of a GENERIC impl is a
+                                    // template too: its single erased copy
+                                    // read `self`'s generic fields as i64 and
+                                    // called the erased `self.show()`, so a
+                                    // `Box<str>` printed a pointer through it
+                                    // (dyn and direct alike, ledger A8).
+                                    let has_self = params.iter().any(|p| p.name == "self");
+                                    if !impl_generics.is_empty() && has_self {
+                                        if let Some(body) = body {
+                                            let impl_generic_names: Vec<String> =
+                                                impl_generics.iter().map(|g| g.name.clone()).collect();
+                                            ctx.generic_impl_fn_templates.insert(
+                                                (target.clone(), name.clone()),
+                                                GenericImplFnTemplate {
+                                                    params: generic_self_param_typed(
+                                                        params,
+                                                        target,
+                                                        &impl_generic_names,
+                                                    ),
+                                                    generic_params: impl_generic_names,
+                                                    ret_ty: ret_ty.clone(),
+                                                    body: body.clone(),
+                                                    has_self,
+                                                },
+                                            );
+                                        }
+                                    }
                                     let mangled = format!("{target}__{name}");
                                     let mir_ret = match ret_ty {
                                         Some(ty) => ctx.resolve_type(ty),
@@ -5871,6 +5899,8 @@ const BORROWING_CALL_ARGS: &[&str] = &[
     // rewrite exists to remove (src's fields would leak once per copy).
     "__kryos_struct_index_clone",
     "__kryos_enum_index_clone",
+    // `a + b` on arrays retains every element for the result (ledger Z28).
+    "kryos_array_concat_owned",
     "len",
     "to_string",
     "println",
@@ -7771,45 +7801,6 @@ fn destructure_tuple_let(
 /// returned, or bound from a container read -- keeps the old never-freed
 /// behavior: its Drops become Nops (and it is reported back so the
 /// exception-cleanup path skips it too). Returns those locals.
-/// `xs = xs + ys` lowers to `old = xs; xs = kryos_array_concat(xs, ys);
-/// kryos_array_release_if_ne(old, xs)`: the concatenation took the old
-/// array's elements over (MIR treats `+` as moving its operands; `let c = a + b`
-/// drops only `c`). Its release must then free the old header and buffer
-/// only. The element-aware rewrite below freed the elements the new array
-/// holds: `xs = xs + [..]` read freed strings over `[str]` (master) and freed
-/// struct boxes over `[Struct]` once A10 typed that release, which broke the
-/// self-host bootstrap (stage-1 rc=139 on elf.kry / coff.kry).
-fn released_array_moved_into_concat(insts: &[Instruction], i: usize) -> bool {
-    let Instruction::Assign { value: RValue::Call { func, args }, .. } = &insts[i] else {
-        return false;
-    };
-    if func != "kryos_array_release_if_ne" || args.len() != 2 {
-        return false;
-    }
-    let (Operand::Local(old), Operand::Local(new)) = (&args[0], &args[1]) else {
-        return false;
-    };
-    // The locals that hold the old array: `old` itself and whatever it was
-    // copied from (`old = xs` before the overwrite).
-    let mut sources = vec![*old];
-    for inst in &insts[..i] {
-        if let Instruction::Assign { dest, value: RValue::Use(Operand::Local(src)) } = inst {
-            if dest == old {
-                sources.push(*src);
-            }
-        }
-    }
-    insts[..i].iter().rev().find_map(|inst| match inst {
-        Instruction::Assign { dest, value } if dest == new => Some(matches!(
-            value,
-            RValue::Call { func, args }
-                if func == "kryos_array_concat"
-                    && args.iter().any(|a| matches!(a, Operand::Local(l) if sources.contains(l)))
-        )),
-        _ => None,
-    }) == Some(true)
-}
-
 /// An overwritten `[str]`/`[[T]]`/`[map]` value (`xs = [..]`, `xs[i] = [..]`,
 /// `m[k] = [..]`, a field or global) is released by `kryos_array_release_if_ne`,
 /// which frees the buffer but not the elements -- one leaked element per
@@ -7828,9 +7819,6 @@ fn holds_copy_struct(elem: &MirType, copy_structs: &HashSet<String>) -> bool {
 fn type_array_releases(blocks: &mut [BasicBlock], locals: &[MirLocal], copy_structs: &HashSet<String>) {
     for block in blocks.iter_mut() {
         for i in 0..block.instructions.len() {
-            if released_array_moved_into_concat(&block.instructions, i) {
-                continue;
-            }
             let inst = &mut block.instructions[i];
             let Instruction::Assign { value: RValue::Call { func, args }, .. } = inst else {
                 continue;
@@ -10945,6 +10933,32 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             }
                             let dest = find_local_by_name(ctx, name)
                                 .expect("internal: compound assign target local not found");
+                            // `xs += ys` on arrays is `xs = xs + ys`: the plain
+                            // assign releases the old array, which keeps its own
+                            // element references after the concatenation.
+                            let dest_is_array = ctx
+                                .locals
+                                .iter()
+                                .any(|l| l.id == dest && matches!(l.ty, MirType::Array(_, _)));
+                            if *op == ast::AssignOp::AddAssign
+                                && dest_is_array
+                                && matches!(infer_expr_type(ctx, value), MirType::Array(_, _))
+                            {
+                                let sp = target.span();
+                                let synthetic = ast::Stmt::Assign {
+                                    target: target.clone(),
+                                    op: ast::AssignOp::Assign,
+                                    value: ast::Expr::BinaryOp {
+                                        op: ast::BinOp::Add,
+                                        left: Box::new(target.clone()),
+                                        right: Box::new(value.clone()),
+                                        span: sp,
+                                    },
+                                    span: sp,
+                                };
+                                lower_stmt_inner(ctx, &synthetic);
+                                return;
+                            }
                             let mir_op = match op {
                                 ast::AssignOp::AddAssign => MirBinOp::Add,
                                 ast::AssignOp::SubAssign => MirBinOp::Sub,
@@ -10954,29 +10968,6 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 ast::AssignOp::Assign => unreachable!(),
                             };
                             let rhs = lower_expr_to_operand(ctx, value);
-
-                            // Array += : desugar to kryos_array_concat call.
-                            if *op == ast::AssignOp::AddAssign {
-                                let dest_ty = ctx
-                                    .locals
-                                    .iter()
-                                    .find(|l| l.id == dest)
-                                    .map(|l| l.ty.clone());
-                                let rhs_ty = infer_expr_type(ctx, value);
-                                if matches!(
-                                    (&dest_ty, &rhs_ty),
-                                    (Some(MirType::Array(_, _)), MirType::Array(_, _))
-                                ) {
-                                    ctx.emit(Instruction::Assign {
-                                        dest,
-                                        value: RValue::Call {
-                                            func: "kryos_array_concat".to_string(),
-                                            args: vec![Operand::Local(dest), rhs],
-                                        },
-                                    });
-                                    return;
-                                }
-                            }
 
                             ctx.emit(Instruction::Assign {
                                 dest,
@@ -19794,16 +19785,18 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 return RValue::Use(Operand::Local(result));
             }
 
-            // Array concatenation: a + b → kryos_array_concat(a, b)
+            // Array concatenation: a new array with its own reference to every
+            // element; the operands keep theirs (ledger Z28).
             if *op == ast::BinOp::Add {
                 let lty = infer_expr_type(ctx, left);
                 let rty = infer_expr_type(ctx, right);
-                if matches!((&lty, &rty), (MirType::Array(_, _), MirType::Array(_, _))) {
+                if let (MirType::Array(elem, _), MirType::Array(_, _)) = (&lty, &rty) {
+                    let kind = array_elem_dup_kind(elem);
                     let lhs = lower_expr_to_operand(ctx, left);
                     let rhs = lower_expr_to_operand(ctx, right);
                     return RValue::Call {
-                        func: "kryos_array_concat".to_string(),
-                        args: vec![lhs, rhs],
+                        func: "kryos_array_concat_owned".to_string(),
+                        args: vec![lhs, rhs, Operand::Constant(Constant::Int(kind))],
                     };
                 }
             }
@@ -23012,6 +23005,26 @@ fn mir_type_to_type_expr(ty: &MirType) -> Option<ast::TypeExpr> {
         MirType::I64 => None, // default, no annotation needed
         MirType::F64 => Some(ast::TypeExpr::Simple {
             name: "f64".to_string(),
+            span,
+        }),
+        // A narrow integer, char or f32 fell to the `_ => None` (i64) default, so a
+        // closure capturing a `fn(u8) -> u8` saw `fn(i64) -> i64` and read the
+        // narrow return sign-extended (`sort_by_key` on u8 keys put 200 before 4,
+        // ledger Z12).
+        MirType::I8 | MirType::I16 | MirType::I32 | MirType::U8 | MirType::U16 | MirType::U32 | MirType::U64
+        | MirType::F32 | MirType::Char => Some(ast::TypeExpr::Simple {
+            name: match ty {
+                MirType::I8 => "i8",
+                MirType::I16 => "i16",
+                MirType::I32 => "i32",
+                MirType::U8 => "u8",
+                MirType::U16 => "u16",
+                MirType::U32 => "u32",
+                MirType::U64 => "u64",
+                MirType::F32 => "f32",
+                _ => "char",
+            }
+            .to_string(),
             span,
         }),
         MirType::Bool => Some(ast::TypeExpr::Simple {

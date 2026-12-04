@@ -1617,10 +1617,13 @@ fn main() { let f = |s| contains(s, "x")
 want_pass contains_untyped_closure_param_str '
 fn main() { let f = |s| contains(s, "x")
   if not (f("axb") and not f("abc")) { exit(1) } }'
-want_pass contains_any_param_str '
+# v1.4 (A7): an `any` has no runtime tag, so `contains` on one is rejected even
+# with a str needle -- the str path read a [i64]'s elements or a map header as
+# strings (segfault).
+want_reject_e0100 contains_any_param_str '
 fn has(a: any, v: str) -> bool { return contains(a, v) }
 fn main() { if not has("axb", "x") { exit(1) } }'
-want_pass contains_any_param_str_array '
+want_reject_e0100 contains_any_param_str_array '
 fn has(a: any, v: str) -> bool { return contains(a, v) }
 fn main() {
   let a = ["x", "y"]
@@ -4160,11 +4163,13 @@ fn main() {
     println(len("abc"))
 }
 '
-want_pass any6_k_contains_any_str '
+# v1.4 A7: contains on an `any` is rejected (no runtime tag).
+want_reject_e0100 any6_k_contains_any_str '
 fn has(a: any, v: str) -> bool { return contains(a, v) }
 fn main() { if not has("axb", "x") { exit(1) } }
 '
-want_pass any6_k_contains_any_arr '
+# v1.4 A7: contains on an `any` is rejected (no runtime tag).
+want_reject_e0100 any6_k_contains_any_arr '
 fn has(a: any, v: str) -> bool { return contains(a, v) }
 fn main() {
     let a = ["x", "y"]

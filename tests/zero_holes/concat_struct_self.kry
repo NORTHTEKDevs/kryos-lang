@@ -1,0 +1,7 @@
+// expect-out: 4 7 7
+struct P { x: i64 }
+fn main() {
+    let ps: [P] = [P { x: 7 }, P { x: 8 }]
+    let qs = ps + ps
+    println("{len(qs)} {qs[2].x} {ps[0].x}")
+}

@@ -1,0 +1,11 @@
+// expect-out: 6 a f 1
+fn main() {
+    let mut xs: [str] = []
+    let parts = ["a", "b", "c", "d", "e", "f"]
+    for p in parts {
+        xs = xs + [p + ""]
+    }
+    let mut ws: [[i64]] = [[1]]
+    ws += []
+    println("{len(xs)} {xs[0]} {xs[5]} {ws[0][0]}")
+}

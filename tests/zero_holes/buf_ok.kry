@@ -1,0 +1,8 @@
+// expect-out: 8 5 0 7
+fn main() {
+    let b = buf_new(8)
+    buf_write_i64_le(b, 0)
+    buf_patch_i32_le(b, 4, 5)
+    buf_set_byte(b, 1, 7)
+    println("{buf_len(b)} {buf_get_byte(b, 4)} {buf_get_byte(b, 0)} {buf_get_byte(b, 1)}")
+}
