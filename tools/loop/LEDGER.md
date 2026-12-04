@@ -13255,3 +13255,13 @@ Ledger (identical on the old binary or out of scope): generic `pick(true, 5, b)`
   construction. Bisected on saved binaries: a5v2 4 MB, a5v3 37 MB; MIR differs only in that name. Fix:
   `same_payload_ownership` keeps the retarget only when every field keeps its construction ownership
   (str clone for enums, array dup for both); integer-width retargets are unchanged. Gate PASS, 4 MB.
+
+- Close-out review of 062dcd2d / 55fc8ebb / 5cf33aa0 (code-reviewer 0 CRITICAL/HIGH/MEDIUM; production-certifier
+  9.0, certified with notes). Three LOW items, not blocking: (1) `lv_block` still walks a statement's whole
+  subtree for its `names` set at every nesting level, so time is O(depth x subtree) for a deep elif chain
+  (memory is fixed; parser_nesting_gate passes at 2048). (2) The `same_payload_ownership` doc says only
+  integer widths may differ; f64 / struct / map field differences are admitted too, which is safe since
+  they are all moves. (3) Both MIR fixes are covered by gates (parser_nesting, value_copy pins,
+  mem_enum_nested), not unit tests. Tooling notes: the accept `cargo_test_kryos-capabilities` gate log does
+  not show the `native_symbols` integration test (it passes 8/8 when run directly), and the house
+  code-vibecode-lint scans only JS/TS/Markdown, so it does not cover the Rust changes.
