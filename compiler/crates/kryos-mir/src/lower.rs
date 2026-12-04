@@ -171,6 +171,10 @@ pub struct LoweringContext {
     /// Parameters whose entry copy shares the caller's arrays (`pcopy_wrap`).
     vcopy_pcopied: HashSet<String>,
     vcopy_cur_stmt: Option<kryos_errors::Span>,
+    /// The variable a plain `x = ..` statement being lowered assigns: an array
+    /// concatenation reading `x` itself need not copy its elements (the old
+    /// value is released right after).
+    concat_assign_target: Option<String>,
     /// A binding that was NOT copied out of a named place -> that place's root
     /// (resolved): a `return` of it hands the caller the root's storage.
     vcopy_alias: HashMap<String, String>,
@@ -591,6 +595,7 @@ impl LoweringContext {
             vcopy_captured: HashSet::new(),
             vcopy_pcopied: HashSet::new(),
             vcopy_cur_stmt: None,
+            concat_assign_target: None,
             vcopy_alias: HashMap::new(),
             lambda_counter: 0,
             lambda_param_types: HashMap::new(),
@@ -1093,6 +1098,7 @@ impl LoweringContext {
             vcopy_captured: std::mem::take(&mut self.vcopy_captured),
             vcopy_pcopied: std::mem::take(&mut self.vcopy_pcopied),
             vcopy_cur_stmt: self.vcopy_cur_stmt.take(),
+            concat_assign_target: self.concat_assign_target.take(),
             vcopy_alias: std::mem::take(&mut self.vcopy_alias),
         }
     }
@@ -1130,6 +1136,7 @@ impl LoweringContext {
         self.vcopy_captured = state.vcopy_captured;
         self.vcopy_pcopied = state.vcopy_pcopied;
         self.vcopy_cur_stmt = state.vcopy_cur_stmt;
+        self.concat_assign_target = state.concat_assign_target;
         self.vcopy_alias = state.vcopy_alias;
     }
 }
@@ -1172,6 +1179,10 @@ struct FunctionState {
     /// Parameters whose entry copy shares the caller's arrays (`pcopy_wrap`).
     vcopy_pcopied: HashSet<String>,
     vcopy_cur_stmt: Option<kryos_errors::Span>,
+    /// The variable a plain `x = ..` statement being lowered assigns: an array
+    /// concatenation reading `x` itself need not copy its elements (the old
+    /// value is released right after).
+    concat_assign_target: Option<String>,
     /// A binding that was NOT copied out of a named place -> that place's root
     /// (resolved): a `return` of it hands the caller the root's storage.
     vcopy_alias: HashMap<String, String>,
@@ -5870,7 +5881,13 @@ fn lower_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
     // out of src" -- only the former is safe to reverse.
     let partial_moved_before = ctx.partial_moved_locals.clone();
     let outer_stmt = ctx.vcopy_cur_stmt.replace(stmt.span());
+    let assign_target = match stmt {
+        ast::Stmt::Assign { target: ast::Expr::Identifier { name, .. }, op: ast::AssignOp::Assign, .. } => Some(name.clone()),
+        _ => None,
+    };
+    let outer_target = std::mem::replace(&mut ctx.concat_assign_target, assign_target);
     lower_stmt_inner(ctx, stmt);
+    ctx.concat_assign_target = outer_target;
     ctx.vcopy_cur_stmt = outer_stmt;
     drop_unescaped_str_temps(ctx, inst_mark, block_mark, locals_mark, &partial_moved_before, None);
     // A statement that created blocks is skipped above (its temps need not
@@ -10908,6 +10925,27 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 if let Some((mir_ty, _)) =
                                     ctx.mutable_globals.get(name.as_str()).cloned()
                                 {
+                                    // `G += ys` on a global array is `G = G + ys`
+                                    // (an integer add of the two handles crashed
+                                    // the JIT and failed the LLVM build).
+                                    if *op == ast::AssignOp::AddAssign && matches!(mir_ty, MirType::Array(_, _)) {
+                                        let sp = target.span();
+                                        let synthetic = ast::Stmt::Assign {
+                                            target: target.clone(),
+                                            op: ast::AssignOp::Assign,
+                                            value: ast::Expr::BinaryOp {
+                                                op: ast::BinOp::Add,
+                                                left: Box::new(target.clone()),
+                                                right: Box::new(value.clone()),
+                                                span: sp,
+                                            },
+                                            span: sp,
+                                        };
+                                        let outer = ctx.concat_assign_target.replace(name.clone());
+                                        lower_stmt_inner(ctx, &synthetic);
+                                        ctx.concat_assign_target = outer;
+                                        return;
+                                    }
                                     let mir_op = match op {
                                         ast::AssignOp::AddAssign => MirBinOp::Add,
                                         ast::AssignOp::SubAssign => MirBinOp::Sub,
@@ -10956,7 +10994,9 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     },
                                     span: sp,
                                 };
+                                let outer = ctx.concat_assign_target.replace(name.clone());
                                 lower_stmt_inner(ctx, &synthetic);
+                                ctx.concat_assign_target = outer;
                                 return;
                             }
                             let mir_op = match op {
@@ -19792,8 +19832,25 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 let rty = infer_expr_type(ctx, right);
                 if let (MirType::Array(elem, _), MirType::Array(_, _)) = (&lty, &rty) {
                     let kind = array_elem_dup_kind(elem);
-                    let lhs = lower_expr_to_operand(ctx, left);
-                    let rhs = lower_expr_to_operand(ctx, right);
+                    // Elements the value-copy rule copies (arrays, structs,
+                    // tuples) are copied out of a named operand: the result is
+                    // a new value, and sharing them let `b[0][0] = 9` on
+                    // `let mut b = a + a` write into `a` (ledger Z28b). The
+                    // assigned variable itself (`xs = xs + ..`) is released
+                    // right after, so its elements move over uncopied.
+                    let copy_elems = vcopy_ty(ctx, &vcopy_norm(elem));
+                    let operand = |ctx: &mut LoweringContext, e: &ast::Expr, ty: &MirType| -> ast::Expr {
+                        let is_target = matches!(e, ast::Expr::Identifier { name, .. }
+                            if ctx.concat_assign_target.as_deref() == Some(name.as_str()));
+                        if copy_elems && !is_target && vcopy_is_place(ctx, e) {
+                            vcopy_wrap(ctx, e.clone(), ty)
+                        } else {
+                            e.clone()
+                        }
+                    };
+                    let (left_e, right_e) = (operand(ctx, left, &lty), operand(ctx, right, &rty));
+                    let lhs = lower_expr_to_operand(ctx, &left_e);
+                    let rhs = lower_expr_to_operand(ctx, &right_e);
                     return RValue::Call {
                         func: "kryos_array_concat_owned".to_string(),
                         args: vec![lhs, rhs, Operand::Constant(Constant::Int(kind))],

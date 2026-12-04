@@ -1,0 +1,22 @@
+// expect-out: 1 99 1 - 1 5 - 1 101 - 7 50 7
+// A concatenation shared its nested elements with the operands: writing
+// through the result changed the source (verifier G2 #2).
+struct P { x: i64 }
+fn bump(v: [[i64]]) -> i64 {
+    let mut w = v + [[0]]
+    w[0][0] += 100
+    return w[0][0]
+}
+fn main() {
+    let a: [[i64]] = [[1, 2]]
+    let mut b = a + a
+    b[0][0] = 99
+    let mut c: [[i64]] = [[1]]
+    c += a
+    c[1][0] = 5
+    let r = bump(a)
+    let ps: [P] = [P { x: 7 }]
+    let mut qs = ps + ps
+    qs[0].x = 50
+    println("{a[0][0]} {b[0][0]} {b[1][0]} - {a[0][0]} {c[1][0]} - {a[0][0]} {r} - {ps[0].x} {qs[0].x} {qs[1].x}")
+}

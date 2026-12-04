@@ -4241,13 +4241,14 @@ impl TypeChecker {
                 ret_ty,
                 body: Some(body),
                 span,
+                annotations,
                 ..
             } => {
                 self.env.push_scope();
 
                 // Set @pure flag for the duration of this function body.
                 let was_pure = self.in_pure_function;
-                if self.pure_functions.contains(name) {
+                if self.pure_functions.contains(name) || annotations.iter().any(|a| a.name == "pure") {
                     self.in_pure_function = true;
                 }
 
@@ -4719,6 +4720,7 @@ impl TypeChecker {
                             params: m_params,
                             ret_ty: m_ret,
                             generics: m_generics,
+                            annotations: m_annotations,
                             ..
                         },
                     ) = (&target_ty, method)
@@ -4729,6 +4731,11 @@ impl TypeChecker {
                         // global function (which would shadow same-named
                         // builtins inside the body).
                         self.env.push_scope();
+                        // A `@pure` method is held to the same rules as a `@pure`
+                        // function (it read a mutable global and LLVM reused the
+                        // stale result, ledger M2).
+                        let method_was_pure = self.in_pure_function;
+                        self.in_pure_function = m_annotations.iter().any(|a| a.name == "pure");
                         // Fallback binding: the bare (non-generic) impl target
                         // type. For a generic impl this is a placeholder --
                         // it's overwritten below from the method's own
@@ -4844,6 +4851,7 @@ impl TypeChecker {
                             self.current_return_type = prev_ret;
                         }
 
+                        self.in_pure_function = method_was_pure;
                         self.env.pop_scope();
                     } else {
                         self.check_decl(method);
@@ -5374,7 +5382,7 @@ impl TypeChecker {
                     }
                     if !matches!(root, Expr::Identifier { .. } | Expr::Deref { .. }) {
                         self.error_with_code(
-                            "this assignment stores into a temporary value (the result of a call or a literal),                              so the write is lost; bind the value to a `let mut` variable and assign through it"
+                            "this assignment stores into a temporary value (the result of a call or a literal), so the write is lost; bind the value to a `let mut` variable and assign through it"
                                 .to_string(),
                             *span,
                             kryos_errors::codes::E0110,
@@ -8207,6 +8215,16 @@ impl TypeChecker {
             Expr::FnCall { callee, args, .. } => {
                 let argv: Vec<RVal> = args.iter().map(|e| self.rv_at(e.span())).collect();
                 match callee.as_ref() {
+                    // A call through a function VALUE (a local, a parameter, a field
+                    // read into a local) is no constructor: its result is any value of
+                    // its return type, so `let y: u8 = g(200)` with `g: fn(i64) -> i64`
+                    // is judged like `dbl(200)` (it printed 144, ledger G1-verify-2 #3).
+                    Expr::Identifier { name, .. }
+                        if self.env.lookup_var(name).is_some()
+                            && !matches!(name.as_str(), "Some" | "some" | "Ok" | "Err") =>
+                    {
+                        None
+                    }
                     Expr::Identifier { name, .. } => {
                         if matches!(name.as_str(), "Some" | "some" | "Ok" | "Err")
                             || self.env.lookup_function(name).is_none()
@@ -8715,19 +8733,24 @@ impl TypeChecker {
     /// per key type, at its first use.
     fn check_map_key_types(&mut self) {
         let mut seen = std::collections::HashSet::new();
+        // `any` is the `Type::Error` sentinel: an `any` key carries no tag, so an
+        // array held in it compared by address too. After a real error the
+        // sentinel is the cascade, not a key choice.
+        let had_errors = self.diagnostics.iter().any(|d| d.is_error());
         for (span, key) in std::mem::take(&mut self.map_key_tys) {
             let key = self.engine.resolve(&key);
             let ok = key.is_integer()
                 || matches!(
                     key,
-                    Type::Bool | Type::Char | Type::Str | Type::F32 | Type::F64 | Type::USize | Type::ISize | Type::Var(_) | Type::Error | Type::Never
-                );
+                    Type::Bool | Type::Char | Type::Str | Type::F32 | Type::F64 | Type::USize | Type::ISize | Type::Var(_) | Type::Never
+                )
+                || (matches!(key, Type::Error) && had_errors);
             if ok || !seen.insert(key.to_string()) {
                 continue;
             }
             self.error_with_code(
                 format!(
-                    "`{key}` cannot be a map or set key: keys are compared as integers, bool, char,                      float or str only. Use a str or integer key built from its parts"
+                    "`{key}` cannot be a map or set key: keys are compared as integers, bool, char, float or str only. Use a str or integer key built from its parts"
                 ),
                 span,
                 kryos_errors::codes::E0100,
@@ -9130,7 +9153,7 @@ impl TypeChecker {
                 if self.in_pure_function && self.env.is_global_var(name) && self.env.is_mutable(name) {
                     self.error(
                         format!(
-                            "`@pure` function cannot read the mutable global `{name}`                              (its result would depend on more than its arguments); pass it in as a parameter, or drop `@pure`"
+                            "`@pure` function cannot read the mutable global `{name}` (its result would depend on more than its arguments); pass it in as a parameter, or drop `@pure`"
                         ),
                         *span,
                     );
@@ -11703,7 +11726,7 @@ impl TypeChecker {
                 // block, it was iterated zero times (no backend reads a range value).
                 if !self.for_range_spans.contains(span) {
                     self.error_with_code(
-                        "a range is only allowed directly as the iterable of a `for` loop (`for i in a..b`);                          it is not a value that can be stored, passed, returned or produced by a block.                          Write the range in the `for` header, or use `range(a, b)` for an array of the values"
+                        "a range is only allowed directly as the iterable of a `for` loop (`for i in a..b`); it is not a value that can be stored, passed, returned or produced by a block. Write the range in the `for` header, or use `range(a, b)` (`use std::iter::{range}`) for an array of the values"
                             .to_string(),
                         *span,
                         kryos_errors::codes::E0110,

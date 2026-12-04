@@ -1341,7 +1341,17 @@ pub unsafe extern "C" fn kryos_buf_new(capacity: i64) -> i64 {
     let buf = Box::new(KryosBuf {
         data: Vec::with_capacity(capacity.max(0) as usize),
     });
-    Box::into_raw(buf) as i64
+    let handle = Box::into_raw(buf) as i64;
+    live_bufs().insert(handle);
+    handle
+}
+
+/// Handles `buf_new` returned and `buf_free` has not released. A buffer handle
+/// is a plain i64, so a use after `buf_free` read freed memory and a second
+/// `buf_free` aborted the process (ledger G2-verify #7).
+fn live_bufs() -> std::sync::MutexGuard<'static, std::collections::HashSet<i64>> {
+    static LIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<i64>>> = std::sync::OnceLock::new();
+    LIVE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[no_mangle]
@@ -1415,10 +1425,11 @@ pub unsafe extern "C" fn kryos_buf_contents_to_str(handle: i64) -> i64 {
     crate::string::kryos_string_new(buf.data.as_ptr(), buf.data.len() as i64) as i64
 }
 
-/// The buffer behind a handle. A null handle panics (it read address 0).
+/// The buffer behind a handle. A null, freed or never-allocated handle panics
+/// (it read address 0 or freed memory).
 unsafe fn buf_at<'a>(handle: i64) -> &'a mut KryosBuf {
-    if handle == 0 {
-        let msg = "null buffer handle";
+    if !live_bufs().contains(&handle) {
+        let msg = if handle == 0 { "null buffer handle" } else { "use of a freed or invalid buffer handle" };
         crate::panic::kryos_panic(msg.as_ptr(), msg.len());
     }
     &mut *(handle as *mut KryosBuf)
@@ -1482,9 +1493,14 @@ pub unsafe extern "C" fn kryos_buf_write_to_file(handle: i64, path_handle: i64) 
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_free(handle: i64) {
-    if handle != 0 {
-        let _ = Box::from_raw(handle as *mut KryosBuf);
+    if handle == 0 {
+        return;
     }
+    if !live_bufs().remove(&handle) {
+        let msg = "buffer freed twice (or an invalid buffer handle)";
+        crate::panic::kryos_panic(msg.as_ptr(), msg.len());
+    }
+    let _ = Box::from_raw(handle as *mut KryosBuf);
 }
 
 // ── Process control ───────────────────────────────────────────────

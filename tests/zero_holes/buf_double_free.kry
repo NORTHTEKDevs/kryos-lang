@@ -1,0 +1,8 @@
+// expect-rc: 98
+// expect-err: buffer freed twice
+fn main() {
+    let b = buf_new(4)
+    buf_free(b)
+    buf_free(b)
+    println("not reached")
+}

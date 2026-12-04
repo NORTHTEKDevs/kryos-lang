@@ -1,0 +1,10 @@
+// expect-check: E0100
+fn mk(x: i64) -> any {
+    let a: any = [x, 2]
+    return a
+}
+fn main() {
+    let mut m: map<any, i64> = {}
+    m[mk(1)] = 4
+    println("{len(m)}")
+}
