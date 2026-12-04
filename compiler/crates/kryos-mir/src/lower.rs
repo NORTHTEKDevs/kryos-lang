@@ -3386,6 +3386,26 @@ fn coerce_operand(
     *op = Operand::Local(tmp);
 }
 
+/// Whether building a literal as instance `a` instead of `b` keeps every field's
+/// ownership: the backends clone a `str` payload (enums only) and dup an array
+/// field at construction and move anything else, and the drop pass has already
+/// decided which source temps to drop from the name the literal was lowered
+/// with. Renaming `Result::variant#0(s)` to `Result___str_str` after that turned
+/// a move into a clone, so the `str` temp was never dropped (one leaked string
+/// per `Some(Ok("..{i}"))`, `mem_enum_nested_gate`). Only integer widths may
+/// differ.
+fn same_payload_ownership(a: Option<Vec<MirType>>, b: Option<Vec<MirType>>, str_cloned: bool) -> bool {
+    let kind = |t: &MirType| match t {
+        MirType::Array(..) => 2,
+        MirType::Str if str_cloned => 1,
+        _ => 0,
+    };
+    match (a, b) {
+        (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| kind(x) == kind(y)),
+        _ => false,
+    }
+}
+
 /// See the section comment: the one pass that makes every implicit integer
 /// width conversion explicit where the slot is entered.
 fn coerce_sinks(
@@ -3450,14 +3470,20 @@ fn coerce_sinks(
                         (RValue::Struct { name, fields }, Some(MirType::Struct(dn))) => {
                             (nt_literal_struct(&env, declared.as_ref(), name.as_str(), fields.len()) == dn.as_str()
                                 && dn != name
-                                && struct_defs.get(dn.as_str()) != struct_defs.get(name.as_str()))
+                                && struct_defs.get(dn.as_str()) != struct_defs.get(name.as_str())
+                                && same_payload_ownership(
+                                    struct_defs.get(dn.as_str()).map(|fs| fs.iter().map(|(_, t)| t.clone()).collect()),
+                                    struct_defs.get(name.as_str()).map(|fs| fs.iter().map(|(_, t)| t.clone()).collect()),
+                                    false,
+                                ))
                             .then(|| (declared.clone().unwrap(), Some(dn.clone()), None))
                         }
                         (RValue::EnumVariant { enum_name, variant_idx, fields }, Some(MirType::Enum(dn))) => {
                             let vf = |n: &str| enum_defs.get(n).and_then(|vs| vs.get(*variant_idx as usize)).map(|v| v.fields.clone());
                             (nt_literal_enum(&env, declared.as_ref(), enum_name.as_str(), *variant_idx, fields.len()) == dn.as_str()
                                 && dn != enum_name
-                                && vf(dn.as_str()) != vf(enum_name.as_str()))
+                                && vf(dn.as_str()) != vf(enum_name.as_str())
+                                && same_payload_ownership(vf(dn.as_str()), vf(enum_name.as_str()), true))
                             .then(|| (declared.clone().unwrap(), None, Some(dn.clone())))
                         }
                         _ => None,

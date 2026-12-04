@@ -13246,3 +13246,12 @@ Ledger (identical on the old binary or out of scope): generic `pick(true, 5, b)`
   capability tables, so `every_exported_native_is_classified` failed. Classified AMBIENT beside
   builtin_sort / sort_f64 / sort_str: it sorts the caller's own array in place and touches nothing else.
   kryos-capabilities tests all pass; bypass_gate PASS.
+
+- mem_enum_nested_gate (accept.sh on afce913d, opt_array / push_opt_call 125 MB vs 40 MB ceiling, both
+  backends): A5's `coerce_sinks` (a5v3, bea774ba) retargets a literal to the instance of the slot it flows
+  into, after the drop pass has decided which constructor temps to drop from the name it was lowered with.
+  `Some(Ok("o{i}"))` was lowered as bare `Result::variant#0(s)` (field i64: `s` moved, not dropped) and
+  renamed to `Result___str_str` (field str: both backends clone it), so the source string leaked per
+  construction. Bisected on saved binaries: a5v2 4 MB, a5v3 37 MB; MIR differs only in that name. Fix:
+  `same_payload_ownership` keeps the retarget only when every field keeps its construction ownership
+  (str clone for enums, array dup for both); integer-width retargets are unchanged. Gate PASS, 4 MB.
