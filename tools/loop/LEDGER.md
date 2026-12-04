@@ -13265,3 +13265,17 @@ Ledger (identical on the old binary or out of scope): generic `pick(true, 5, b)`
   mem_enum_nested), not unit tests. Tooling notes: the accept `cargo_test_kryos-capabilities` gate log does
   not show the `native_symbols` integration test (it passes 8/8 when run directly), and the house
   code-vibecode-lint scans only JS/TS/Markdown, so it does not cover the Rust changes.
+
+## 2026-12-04 v1.4 zero holes (branch closeout/zero-holes)
+
+Owner instruction (Kristian, 2026-12-04): v1.4.0 does not ship with known holes. The goal is zero known memory-safety, security or silent-wrong-value bugs, then release. Language decisions: (1) implicit integer narrowing is a hard error in 1.4; (2) runtime integer overflow on + - *, negation, and shifts >= the width traps identically on every backend, with wrapping_*/saturating_*/checked_* (checked returns Option) for code that wants wrap-around; (3) generic parameters bind from all arguments with the order-independent join, and conflicting typed arguments are E0100; (4) nothing may weaken a capability check.
+
+Phase 0: PR #46 merged normally (453c6171, all 9 checks green); master merged into closeout/integration (43758e44).
+
+Phase 1: the plan and the full classified inventory are in docs/plans/v1.4-zero-holes.md (83 open or deferred items; escape_status.sh 0 escaping / 260 rejected). Re-probed live 2026-12-04 on all three backends: a range VALUE in `for` runs 0 times, with no crash (the ledger said JIT segfault); `pick(true, 260, b)` is already E0111, but `pick(true, x_i64, b_u8)` is accepted and gives 260; a tuple-keyed map returns 0/false for every key; narrowing gives 44 / u64::MAX; `u8 + 300` gives 305; i64::MAX + 1 wraps.
+
+Decisions made inside the rules (no owner question needed):
+- Process deviation: plan mode was not entered. Its exit needs an approval prompt, and the owner said not to wait for plan approval. The plan was written read-only first, then execution started.
+- The existing `checked_add/sub/mul` builtins panic and return i64. Under decision 2 they return `Option<T>`, a breaking API change that goes in the 1.4 release notes.
+- B5/B6/B7/41/C02/C06/C07/C09 are documented trust-model choices or over-rejections, not escapes, so they are not blockers. They are listed for the owner in the final report.
+- Toolchain: `~/.cargo/bin` (the rustup proxies) disappeared from this machine between 2026-12-03 20:15 and 22:55. The builds use `~/.rustup/toolchains/stable-x86_64-pc-windows-msvc/bin` (1.95.0) directly. Nothing was reinstalled.
