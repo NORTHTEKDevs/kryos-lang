@@ -367,7 +367,7 @@ pub const AMBIENT_NATIVES: &[&str] = &[
     "builtin_char_code", "builtin_char_from", "builtin_contains", "builtin_ends_with",
     "builtin_index_of", "builtin_join", "builtin_len", "builtin_parse_float", "builtin_parse_int",
     "builtin_pop", "builtin_push", "builtin_replace", "builtin_reverse", "builtin_sort",
-    "builtin_sort_f64", "builtin_sort_str", "builtin_split", "builtin_starts_with",
+    "builtin_sort_f64", "builtin_sort_str", "builtin_sort_u64", "builtin_split", "builtin_starts_with",
     "builtin_substr", "builtin_to_lower", "builtin_to_string", "builtin_to_upper", "builtin_trim",
     "builtin_trim_end", "builtin_trim_start", "builtin_type_of",
     // stdout / stderr / stdin / file handle close: the process's own streams

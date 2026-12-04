@@ -13241,3 +13241,8 @@ Ledger (identical on the old binary or out of scope): generic `pick(true, 5, b)`
   deeper blocks come from the existing recursion with a superset live set, so the map is unchanged.
   1500-deep chain: 1.4 s, prints -1. parser_nesting_gate PASS; pin2 809/0, conformance 129/129,
   bootstrap 16/16, oracle A4/A5/A20 ALL PASS.
+
+- bypass_gate (accept.sh on 7b44de8a): A5's `kryos_builtin_sort_u64` (the unsigned `sort`) was not in the
+  capability tables, so `every_exported_native_is_classified` failed. Classified AMBIENT beside
+  builtin_sort / sort_f64 / sort_str: it sorts the caller's own array in place and touches nothing else.
+  kryos-capabilities tests all pass; bypass_gate PASS.
