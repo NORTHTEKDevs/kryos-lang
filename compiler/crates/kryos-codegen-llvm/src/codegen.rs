@@ -7253,9 +7253,38 @@ impl LlvmCodegen {
                                 }
                             } else {
                                 let v = self.coerce_value(&arg_val, &arg_ty, "i64");
+                                // v1.4 decision 2: abs(i64::MIN) has no i64 magnitude: trap. An
+                                // unsigned value is its own magnitude (no sign bit to read).
+                                let unsigned_arg = Self::operand_is_unsigned(&args[0], func);
+                                // An unsigned narrow value widens with zero extension (u8 200 is 200).
+                                let v = if unsigned_arg && matches!(arg_ty.as_str(), "i8" | "i16" | "i32") {
+                                    let z = self.next_temp();
+                                    self.emit_line(&format!("  {z} = zext {arg_ty} {arg_val} to i64"));
+                                    z
+                                } else {
+                                    v
+                                };
+                                let ismin = self.next_temp();
+                                if unsigned_arg {
+                                    self.emit_line(&format!("  {ismin} = icmp eq i64 0, 1"));
+                                } else {
+                                    self.emit_line(&format!("  {ismin} = icmp eq i64 {v}, -9223372036854775808"));
+                                }
+                                let n = self.temp_counter;
+                                self.temp_counter += 1;
+                                self.emit_line(&format!("  br i1 {ismin}, label %ovf_{n}, label %ovfok_{n}"));
+                                self.emit_line(&format!("ovf_{n}:"));
+                                self.emit_line("  call void @kryos_overflow_panic(i64 6, i64 64, i64 0)");
+                                self.emit_line("  unreachable");
+                                self.emit_line(&format!("ovfok_{n}:"));
                                 // Branchless: (v ^ (v >> 63)) - (v >> 63)
                                 let sm = self.next_temp();
-                                self.emit_line(&format!("  {sm} = ashr i64 {v}, 63"));
+                                if unsigned_arg {
+                                    // sign mask 0: the result below is `v` itself
+                                    self.emit_line(&format!("  {sm} = add i64 0, 0"));
+                                } else {
+                                    self.emit_line(&format!("  {sm} = ashr i64 {v}, 63"));
+                                }
                                 let xr = self.next_temp();
                                 self.emit_line(&format!("  {xr} = xor i64 {v}, {sm}"));
                                 // A narrow destination (`let x: u8 = abs(-5)`) takes the i64 result

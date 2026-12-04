@@ -5334,7 +5334,17 @@ fn translate_rvalue<M: Module>(
                     };
                     return Ok(Some(result));
                 } else if func == "abs" {
-                    // Integer abs: if val < 0 then -val else val.
+                    // Integer abs: if val < 0 then -val else val. An unsigned value is its
+                    // own magnitude; the minimum of a signed type traps (v1.4 decision 2).
+                    if is_unsigned_operand(&args[0], &translator.mir_func.locals) {
+                        // zero-extended to the i64 result (a sign extension made u8 200 -56)
+                        let v = if val_ty.bits() < 64 { builder.ins().uextend(types::I64, val) } else { val };
+                        return Ok(Some(v));
+                    }
+                    let bits = val_ty.bits();
+                    let min = if bits >= 64 { i64::MIN } else { -(1i64 << (bits - 1)) };
+                    let bad = builder.ins().icmp_imm(IntCC::Equal, val, min);
+                    emit_overflow_trap_if(bad, 6, i64::from(bits), false, builder, translator, module)?;
                     let zero = builder.ins().iconst(val_ty, 0);
                     let neg = builder.ins().ineg(val);
                     let is_neg = builder.ins().icmp(IntCC::SignedLessThan, val, zero);

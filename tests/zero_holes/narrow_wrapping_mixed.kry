@@ -1,0 +1,6 @@
+// expect-check: E0100
+fn main() {
+    let a: u8 = 200
+    let b: i64 = 300
+    println("{wrapping_add(a, b)}")
+}

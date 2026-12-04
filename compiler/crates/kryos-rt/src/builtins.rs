@@ -1232,6 +1232,7 @@ pub extern "C" fn kryos_overflow_panic(op: i64, bits: i64, unsigned: i64) -> ! {
             )
         }
         3 => format!("integer overflow: negation of {ty}"),
+        6 => format!("integer overflow: abs of the minimum {ty} (its magnitude does not fit {ty})"),
         _ => {
             let sym = if op == 4 { "<<" } else { ">>" };
             format!("shift amount out of range: `{sym}` on {ty} by {bits} or more bits (or a negative amount)")
@@ -1242,13 +1243,13 @@ pub extern "C" fn kryos_overflow_panic(op: i64, bits: i64, unsigned: i64) -> ! {
 
 // ── Overflow-aware integer arithmetic ─────────────────────────────
 //
-// Kryos default behaviour: 2's-complement wrap on overflow for all
-// integer operations (`a + b`, `a * b`, etc). Matches C, Rust release,
-// Go, and Java semantics.
+// Kryos 1.4 behaviour: integer `+ - *`, negation, abs and out-of-range
+// shifts trap on overflow on every backend (`kryos_overflow_panic`).
 //
 // These builtins give the programmer explicit control:
-//   wrapping_*    : same as default — explicit wrap on overflow
-//   checked_*     : panic with a clear message on overflow
+//   wrapping_*    : explicit 2's-complement wrap on overflow
+//   checked_*     : the i64 runtime helpers below panic; the language-level
+//                   std::num checked_* return Option
 //   saturating_*  : clamp to INT64_MIN / INT64_MAX on overflow
 //
 // All currently operate on i64. Smaller integer types can use these
@@ -1864,7 +1865,10 @@ fn http_get_impl(url: &str) -> Option<Vec<u8>> {
 /// `abs(x)` — Absolute value for i64.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_abs(x: i64) -> i64 {
-    x.abs()
+    match x.checked_abs() {
+        Some(v) => v,
+        None => kryos_overflow_panic(6, 64, 0),
+    }
 }
 
 /// `abs_f(x)` — Absolute value for f64.

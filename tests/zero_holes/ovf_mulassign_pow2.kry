@@ -1,0 +1,8 @@
+// expect-rc: 98
+// expect-err: integer overflow
+fn id(x: i64) -> i64 { return x }
+fn main() {
+    let mut x = id(9223372036854775807)
+    x *= 2
+    println("{x}")
+}

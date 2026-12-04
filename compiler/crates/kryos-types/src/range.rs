@@ -28,8 +28,8 @@ pub struct Iv {
     /// The expression may ALSO produce an arbitrary value of its own type (`if c { 300 } else { x }`).
     pub any: bool,
     /// The full range of that arbitrary part when its integer type is known (`x: u8` is 0..=255):
-    /// arithmetic on the expression includes it (the literal arm widens the value, D1), the slot
-    /// check never judges it (a variable cannot be range-checked).
+    /// arithmetic on the expression includes it, and a slot judges it like any typed value
+    /// (v1.4 decision 1: a narrower slot is E0100).
     pub urange: Option<(i128, i128)>,
     /// A unary minus was applied to a constant in it (`-5`, `-(3 + 4)`): the expression is never
     /// a u64 operation (see `Konst`).

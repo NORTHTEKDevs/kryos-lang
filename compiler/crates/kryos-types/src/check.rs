@@ -8340,7 +8340,14 @@ impl TypeChecker {
             match rv {
                 RVal::UnkInt(r) => self.check_narrowing(&slot, *r, span),
                 RVal::Unk | RVal::Closure(_) => {}
-                RVal::Int(iv) => self.check_iv(&slot, iv),
+                RVal::Int(iv) => {
+                    // v1.4 decision 1: the non-literal part of a join (`if c { x } else { 1 }`) is
+                    // any value of its own type, judged like any other value.
+                    if let (true, Some(u)) = (iv.any, iv.urange) {
+                        self.check_narrowing(&slot, u, span);
+                    }
+                    self.check_iv(&slot, iv)
+                }
                 RVal::Alt(alts) => {
                     for a in alts {
                         work.push((slot.clone(), a));
@@ -8677,6 +8684,25 @@ impl TypeChecker {
             .collect();
         if !self.env.lookup_function(name).is_some_and(|s| s.own_cap_var == self.builtin_cap_var) || args.len() != 2 {
             return;
+        }
+        // Two typed integer arguments of different types (`wrapping_add(u8, i64)`) have no one
+        // type to wrap in: E0100, as for std::num checked_*. A literal adapts to the other side.
+        let typed: Vec<Type> = args
+            .iter()
+            .zip(tys.iter())
+            .filter(|(a, _)| !self.lit_like_spans.contains(&a.span()))
+            .filter_map(|(_, t)| t.as_ref().map(|t| self.engine.resolve(t)))
+            .filter(|t| range::int_range(t).is_some())
+            .collect();
+        if let [a, b] = typed.as_slice() {
+            if a != b {
+                self.error_with_code(
+                    format!("`{name}` takes two integers of one type, but got `{a}` and `{b}`; convert one with `as`"),
+                    span,
+                    kryos_errors::codes::E0100,
+                );
+                return;
+            }
         }
         for t in tys.into_iter().flatten() {
             let t = self.engine.resolve(&t);
