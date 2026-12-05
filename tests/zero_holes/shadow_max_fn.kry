@@ -1,0 +1,14 @@
+// expect-out: USER MAX | 1 | 3
+// G4 round 7: the JIT substituted the builtin `max` for a program `max` (rc 139).
+fn max(a: i64, b: i64) -> [[i64]] {
+    println("USER MAX")
+    return [[1, 2, 3]]
+}
+
+fn main() {
+    let xs: [i64] = [4096, 2, 3]
+    let a = xs[0]
+    let h = max(a, a + 4)
+    println(len(h))
+    println(len(h[0]))
+}

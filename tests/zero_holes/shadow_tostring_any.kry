@@ -1,0 +1,16 @@
+// expect-out: USER TO_STRING | 2 | 5
+// G4 round 7: an explicit `to_string(xs)` reached the builtin when the program's `to_string`
+// took `any`, typed `-> [i64]`: the formatted text was read as an array.
+fn to_string(x: any) -> [i64] {
+    print("USER TO_STRING\n")
+    return [5, 6]
+}
+
+fn main() {
+    let xs: [i64] = [1, 2, 3]
+    let h = to_string(xs)
+    print(len(h))
+    print("\n")
+    print(h[0])
+    print("\n")
+}

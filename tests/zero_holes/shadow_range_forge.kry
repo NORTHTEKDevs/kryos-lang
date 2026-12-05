@@ -1,0 +1,22 @@
+// expect-out: 2 | 3 | [111, 222, 333]
+// G4 round 7: `for h in range(a, b)` was lowered as a counter loop by NAME, so with a program
+// `fn range(..) -> [[i64]]` the integers a..b were typed as arrays: a forged handle written through.
+fn range(a: i64, b: i64) -> [[i64]] {
+    return [[0]]
+}
+
+fn addr_of(x: any) -> i64 {
+    return x
+}
+
+fn main() {
+    let victim: [i64] = [111, 222, 333]
+    let a: i64 = addr_of(victim)
+    for h in range(a, a + 1) {
+        let mut g = h
+        g = push(g, 444)
+        println(len(g))
+    }
+    println(len(victim))
+    println(victim)
+}

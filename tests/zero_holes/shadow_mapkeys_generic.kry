@@ -1,0 +1,21 @@
+// expect-out: [0] | [111, 222, 333]
+// G4 round 7: a program `map_keys<T>` (generic first parameter) lost to the builtin map dispatch,
+// typed by the program's `-> [[i64]]`: a map key equal to an array's address became that array.
+fn map_keys<T>(m: T) -> [[i64]] {
+    return [[0]]
+}
+
+fn addr_of(x: any) -> i64 {
+    return x
+}
+
+fn main() {
+    let victim: [i64] = [111, 222, 333]
+    let mut m: map<i64, i64> = {}
+    m[addr_of(victim)] = 1
+    let ks = map_keys(m)
+    let mut h = ks[0]
+    println(h)
+    h = push(h, 444)
+    println(victim)
+}

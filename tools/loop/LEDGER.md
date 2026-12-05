@@ -13643,3 +13643,61 @@ Verifier probes b1..b5, a1..a1j, a2..a4 re-run: no hijack; a1c/a3 (effects in a 
 are E0507 in the default mode.
 Evidence (chain_o): pin2 803/0, conformance 129/129, bootstrap 16/16, oracle ALL PASS, all 21 gates rc=0,
 zero_holes 259/259 on 3 backends, cargo test 287 passed / 0 failed.
+
+### G4 verifier round 7 (9 findings, all reproduced independently, fixed RED->GREEN on 3 backends)
+- R7-1 CRITICAL (MS/CAP/SWV): R6 hid builtin names only inside generated code; the lowering and
+  both backends still intercepted a CALL by name in user code. A program `fn range(..) -> [[i64]]`
+  made `for h in range(a, b)` a counter loop typed as arrays (an integer became an array handle:
+  push through it wrote to another array); `fn int(a) -> str` became an identity cast (integer to
+  str handle); a program `max`/`println`/`type_of`/`coop_spawn` was never called (rc 139, missing
+  effects, AOT link failure); a generic `map_keys<T>`, `keys(m: any)` and `to_string(x: any)` lost
+  to the builtin map/format dispatch (the R6 `program_fn_takes` type check missed `T`/`any`);
+  an imported `std::math::min/max` lost its NaN/-0 handling on the JIT.
+  Fix (root cause, driver): `isolate_builtin_shadows` now runs on every compile path (also
+  `compile_source_impl`) and renames EVERY program function whose name is a builtin
+  (`builtin_function_names()` from the checker's own builtin environment, plus the backend-only
+  names `BACKEND_SPECIAL_NAMES`) to `__kry_shadow_<name>` before type checking, together with
+  every reference in the modules where it is visible. No backend or lowering path can see the name
+  any more. Diagnostics strip the prefix; `xs.len()` method spelling still reports the shadow
+  (E0107 + note) through `mark_shadowed_builtin`.
+  Ruling: rename-before-check for all builtin-named program functions (not per-call-site
+  interception) -- the per-site approach failed three rounds running because every new lowering
+  shortcut re-opened it -- cost if wrong: a diagnostic or `kryos doc` path that does not render
+  through `render_diagnostic_impl` would show `__kry_shadow_` (none found in the gates).
+- R7-2 HIGH (MS/SWV): a `spawn` capture and an actor message argument of a nested type
+  (`[[i64]]`, `[[str]]`) was a shallow copy -- the thread/handler shared inner arrays with the
+  sender, which kept writing them (torn reads; replacing an inner array freed it under the reader:
+  rc 98/139/127). The spawn array dup also passed elem_kind 2/3 (wrong encoding) for array/map
+  elements. Fix: spawn captures (not cooperative `coop_spawn`) and actor message arguments are
+  deep snapshots (`vcopy_wrap`); both backends use `array_dup_kind()`.
+  Ruling: spawn and actor messages have snapshot (value) semantics -- matches the documented
+  actor model and the A20 value-copy rule -- cost if wrong: a program that relied on a spawned
+  thread seeing later writes to a captured nested array now sees the capture-time value (use a
+  channel, Mutex or actor, as documented).
+- R7-3 HIGH (MS): `for v in self.items` inside an actor handler dropped the iterable after the
+  loop, but an actor state read (`ActorStateLoad`) is a borrow with no retain: the actor's own
+  array was freed. Fix: an actor `self.field` iterable is not owned by the loop.
+- R7-4 MEDIUM (SWV): `println(p)` of a struct printed its address on the JIT and its first field
+  on AOT; enums likewise. Fix: the print rewrite covers non-actor structs and enums.
+- R7-5 MEDIUM (SEC/SWV): `Command.arg`/`Command.env` pushed into the shared argument buffer, so
+  `base.arg("echo SAFE")` and `base.arg("del IMPORTANT")` built the SAME command; `Agent.add_tool`
+  pushed into the tool and capability arrays that `spawn_child` shares, so a tool added to a parent
+  was granted to every child; `AgentSwarm.add` and `CostTracker.record` the same. Fix: copy before
+  push in these stdlib builders.
+  Ruling: `std::collections` List/Stack/Queue push aliasing stays as documented (gotcha 22, perf:
+  a copy per push is O(n^2)); it carries no authority -- cost if wrong: a program branching two
+  collections off one parent still aliases, as the docs say.
+- Side note (not a security issue, ledgered for docs): user `Drop` impls never run, contrary to
+  docs section 7.3. Post-1.4 doc/behavior item.
+Fixtures (15): shadow_range_forge, shadow_mapkeys_generic, shadow_keys_any, shadow_int_forge,
+shadow_max_fn, shadow_println_fn, shadow_tostring_any, shadow_coop_spawn_fn, math_minmax_nan,
+spawn_nested_snapshot, spawn_nested_uaf, actor_msg_nested, actor_for_state, println_struct_enum,
+command_arg_branch. RED evidence is the verifier's reproduced probes (a03..a21, t03/t05/t07/t09,
+s04/s05, n10, f01) on the pre-fix build; all GREEN on 3 backends after.
+Evidence (chain_q): pin2 803/0, conformance 129/129, bootstrap 16/16, oracle ALL PASS, all gates rc=0,
+zero_holes 275/275 on 3 backends, cargo test 287 passed / 0 failed.
+Areas round 7 did not probe (moved to round 8): process/fs/net hostile arguments, set ops,
+struct/tuple map keys, array insert/remove boundaries.
+Found by the round-7 chain (conformance conf_errors_concurrency RED on the JIT): the actor-message
+snapshot deep-copied an ACTOR argument (`d.wire(w)`) as a struct. Actors are shared handles and are
+now excluded from the value-copy rule (fixture actor_msg_actor_arg).

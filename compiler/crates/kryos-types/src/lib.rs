@@ -20,7 +20,8 @@ pub use builtin_methods::{
     BuiltinMethodSugar, BUILTIN_METHOD_SUGAR,
 };
 pub use check::{
-    is_stdlib_fn, mark_stdlib_file, mark_stdlib_fn, reserved_name_diagnostics, reset_stdlib_fns, type_check, type_check_elaborated,
+    builtin_function_names, is_stdlib_fn, mark_shadowed_builtin, mark_stdlib_file, mark_stdlib_fn, reserved_name_diagnostics,
+    reset_shadowed_builtins, reset_stdlib_fns, type_check, type_check_elaborated,
     type_check_with_lambda_params, TypeChecker,
 };
 pub use env::TypeEnv;

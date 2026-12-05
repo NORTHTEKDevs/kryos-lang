@@ -1,0 +1,10 @@
+// expect-out: USER COOP_SPAWN | 2
+// G4 round 7: a program `coop_spawn` was never called (the lowering took the name).
+fn coop_spawn(n: i64) -> i64 {
+    println("USER COOP_SPAWN")
+    return n + 1
+}
+
+fn main() {
+    println(coop_spawn(1))
+}

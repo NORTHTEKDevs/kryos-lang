@@ -165,10 +165,13 @@ fn cost_tracker_new(budget: Budget) -> CostTracker {
 impl CostTracker {
     // Record a cost entry.
     fn record(self: CostTracker, cost: ComputeCost) -> CostTracker {
+        // A copy: `push` grows a shared buffer in place (G4 round 7).
+        let mut entries = self.entries
+        entries = push(entries, cost)
         return CostTracker {
             total: cost_add(self.total, cost),
             budget: self.budget.charge(cost),
-            entries: push(self.entries, cost)
+            entries: entries
         }
     }
 

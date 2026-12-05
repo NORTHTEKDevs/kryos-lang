@@ -1,0 +1,12 @@
+// expect-out: cmd /c echo SAFE | cmd /c del IMPORTANT
+// G4 round 7: `Command.arg` pushed into the shared argument buffer, so a sibling command built
+// from the same base got the other's argument.
+use std::process::{command, Command}
+
+fn main() {
+    let base = command("cmd").arg("/c")
+    let a = base.arg("echo SAFE")
+    let b = base.arg("del IMPORTANT")
+    println(a.to_string())
+    println(b.to_string())
+}

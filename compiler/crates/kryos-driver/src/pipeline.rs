@@ -405,7 +405,7 @@ impl CompileResult {
 /// also invoke the backend. Otherwise, compilation stops after MIR.
 ///
 /// When called without a backend (the common case during early development),
-/// the pipeline still validates the source and produces MIR — it just cannot
+/// the pipeline still validates the source and produces MIR - it just cannot
 /// emit object code or LLVM IR.
 pub fn compile_file(path: &Path, config: &BuildConfig) -> CompileResult {
     compile_file_with_backend(path, config, None)
@@ -500,7 +500,7 @@ fn compile_file_impl(
         }
     };
 
-    // 5. Module import resolution — resolve `use` declarations and merge
+    // 5. Module import resolution - resolve `use` declarations and merge
     //    imported declarations into the main module's AST.
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut visited = HashSet::new();
@@ -986,6 +986,13 @@ fn compile_source_impl(
             object_bytes: None,
             llvm_ir: None,
         };
+    }
+    // A program function named like a builtin is renamed here too (no
+    // imports on this path), as the file-based pipeline does.
+    let mut module = module;
+    {
+        resolve::reset_import_origins();
+        resolve::isolate_builtin_shadows(&mut module, &mut []);
     }
 
     // Note: compile_source does not support `use` imports (no file path context).

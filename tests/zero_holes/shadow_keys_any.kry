@@ -1,0 +1,13 @@
+// expect-out: USER KEYS | 1 | 2
+// G4 round 7: a program `keys(m: any)` lost to the builtin map `keys` (rc 139).
+fn keys(m: any) -> [[i64]] {
+    println("USER KEYS")
+    return [[1, 2]]
+}
+
+fn main() {
+    let m: map<str, i64> = {"a": 1}
+    let h = keys(m)
+    println(len(h))
+    println(len(h[0]))
+}

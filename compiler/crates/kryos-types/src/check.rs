@@ -8632,6 +8632,9 @@ impl TypeChecker {
                 return Some(NameShadow::Function);
             }
         }
+        if is_shadowed_builtin(method) {
+            return Some(NameShadow::Function);
+        }
         self.env
             .find_enum_by_variant(method)
             .map(|def| NameShadow::Variant(def.name.clone()))
@@ -13461,6 +13464,43 @@ pub fn is_stdlib_fn(name: &str) -> bool {
     STDLIB_FNS.with(|s| s.borrow().contains(name))
 }
 
+thread_local! {
+    /// Builtin names a function of the program (declared, or imported into the
+    /// root module) shadows; the driver renamed that function before checking,
+    /// so the checker no longer sees it under the builtin's name (G4 round 7).
+    static SHADOWED_BUILTINS: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+    /// Every builtin function name the checker registers (filled once).
+    static BUILTIN_FN_NAMES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Record that the program's root module sees a function of its own named
+/// `name` in place of the builtin (renamed by the driver before checking).
+pub fn mark_shadowed_builtin(name: &str) {
+    SHADOWED_BUILTINS.with(|s| {
+        s.borrow_mut().insert(name.to_string());
+    });
+}
+
+/// Forget the shadowed builtin names of the previous compile.
+pub fn reset_shadowed_builtins() {
+    SHADOWED_BUILTINS.with(|s| s.borrow_mut().clear());
+}
+
+fn is_shadowed_builtin(name: &str) -> bool {
+    SHADOWED_BUILTINS.with(|s| s.borrow().contains(name))
+}
+
+/// Every builtin function name the type checker knows.
+pub fn builtin_function_names() -> Vec<String> {
+    let have = BUILTIN_FN_NAMES.with(|b| !b.borrow().is_empty());
+    if !have {
+        let empty = Module { name: String::new(), declarations: Vec::new(), span: Span::DUMMY };
+        let _ = type_check_with_lambda_params_inner(&empty);
+    }
+    BUILTIN_FN_NAMES.with(|b| b.borrow().clone())
+}
+
 pub fn type_check(module: &Module) -> Vec<Diagnostic> {
     type_check_with_lambda_params(module).0
 }
@@ -15956,6 +15996,14 @@ fn type_check_with_lambda_params_inner(
         generic_params: vec![], generic_var_ids: vec![], generic_cap_var_ids: vec![], own_cap_var: checker.builtin_cap_var,
         params: vec![("m".to_string(), Type::I64)],
         ret: Type::Void,
+    });
+
+    BUILTIN_FN_NAMES.with(|b| {
+        if b.borrow().is_empty() {
+            let mut names = checker.env.function_names();
+            names.sort();
+            *b.borrow_mut() = names;
+        }
     });
 
     checker.check_module(module);

@@ -1,0 +1,20 @@
+// expect-out: spawn sum 18000 expect 18000
+// G4 round 7: a spawn capture of `[[i64]]` was a shallow dup: the thread saw the parent's later
+// `nested[0][0] = 1000` (and the dup used the wrong element kind).
+fn main() {
+    let nested: [[i64]] = [[1, 2, 3]]
+    spawn {
+        let mut s = 0
+        let mut i = 0
+        while i < 3000 {
+            for v in nested[0] { s = s + v }
+            i = i + 1
+        }
+        println("spawn sum {s} expect 18000")
+    }
+    let mut j = 0
+    while j < 3000 {
+        nested[0][0] = 1000
+        j = j + 1
+    }
+}

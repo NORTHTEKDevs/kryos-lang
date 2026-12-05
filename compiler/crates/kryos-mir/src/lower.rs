@@ -12373,7 +12373,14 @@ fn lower_for(
     ctx.loop_scope_starts.push(if loop_var_owned { loop_scope_start } else { ctx.locals.len() });
     // The iterable's own reference (see the drop after the loop below): a
     // `return` inside the body releases it too.
+    // G4 round 7: an actor handler's `self.items` is an ActorStateLoad, a
+    // BORROW of the actor's state (no retain), so releasing it after the loop
+    // freed the actor's own array (the next scan saw it empty).
+    let actor_state_read = ctx.current_actor.is_some()
+        && matches!(iterable, ast::Expr::FieldAccess { object, .. }
+            if matches!(object.as_ref(), ast::Expr::Identifier { name, .. } if name == "self"));
     let iter_owned = matches!(iter_type, MirType::Array(_, _))
+        && !actor_state_read
         && matches!(
             iterable,
             ast::Expr::FnCall { .. }
@@ -12419,17 +12426,7 @@ fn lower_for(
     // and nothing released it -- the whole array leaked once its owner
     // dropped (master too), and a missing map key's fresh empty array leaked
     // on every loop.
-    if matches!(iter_type, MirType::Array(_, _))
-        && matches!(
-            iterable,
-            ast::Expr::FnCall { .. }
-                | ast::Expr::MethodCall { .. }
-                | ast::Expr::StaticMethodCall { .. }
-                | ast::Expr::ArrayLiteral { .. }
-                | ast::Expr::IndexAccess { .. }
-                | ast::Expr::FieldAccess { .. }
-        )
-    {
+    if iter_owned {
         ctx.emit(Instruction::Drop { local: iter_local });
     }
     hide_scope_locals(ctx, for_scope_start);
@@ -12911,12 +12908,32 @@ fn lower_spawn_block_prefixed(ctx: &mut LoweringContext, stmts: &[ast::Stmt], pr
     // capture's type is what lets a method call inside the spawn body
     // (e.g. `w.run()`) resolve to the mangled `Worker__run` instead of a
     // bare unmangled `run` symbol that fails to link (backlog #32).
+    // G4 round 7: an OS-thread spawn takes a SNAPSHOT of each capture. The
+    // backend's dup is shallow, so an array of arrays (or a struct holding
+    // one) still shared its inner arrays: the parent's `nested[0][0] = v`
+    // raced the thread, and replacing an inner element freed one it read.
+    let deep = prefix != "__coopspawn_";
     let capture_ops: Vec<Operand> = captures
         .iter()
         .map(|name| {
             let local =
                 find_local_by_name(ctx, name).expect("internal: spawn capture local not found");
-            Operand::Local(local)
+            let ty = ctx.locals.iter().find(|l| l.id == local).map(|l| l.ty.clone());
+            match ty {
+                Some(t) if deep && vcopy_ty(ctx, &t) => {
+                    let e = ast::Expr::Identifier { name: name.clone(), span: kryos_errors::Span::DUMMY };
+                    let copied = vcopy_wrap(ctx, e, &t);
+                    match lower_expr_to_operand(ctx, &copied) {
+                        Operand::Local(id) => Operand::Local(id),
+                        other => {
+                            let tmp = ctx.alloc_temp(t.clone());
+                            ctx.emit(Instruction::Assign { dest: tmp, value: RValue::Use(other) });
+                            Operand::Local(tmp)
+                        }
+                    }
+                }
+                _ => Operand::Local(local),
+            }
         })
         .collect();
     let capture_tys: Vec<Option<ast::TypeExpr>> = captures
@@ -17873,7 +17890,10 @@ const VCOPY_PREFIX: &str = "__kryos_vcopy_";
 fn vcopy_ty(ctx: &LoweringContext, ty: &MirType) -> bool {
     match ty {
         MirType::Struct(n) => {
+            // An actor is a shared handle (its state is private to its
+            // thread), never a value to copy.
             ctx.struct_defs.contains_key(n.as_str())
+                && !ctx.actor_defs.contains_key(n.as_str())
                 && !ctx.copy_structs.contains(n.as_str())
                 && n.chars().all(|c| c.is_alphanumeric() || c == '_')
         }
@@ -20169,10 +20189,14 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 && args.len() == 1
                 // G3-N9: an array, tuple or map printed directly printed its
                 // address; it prints its contents, as interpolation does.
-                && matches!(
-                    infer_expr_type(ctx, &args[0]),
-                    MirType::Array(..) | MirType::Tuple(..) | MirType::Map { .. }
-                )
+                // G4 round 7: so does a struct or enum value (the JIT printed
+                // its address, AOT its first field). An actor is a handle.
+                && match infer_expr_type(ctx, &args[0]) {
+                    MirType::Array(..) | MirType::Tuple(..) | MirType::Map { .. } => true,
+                    MirType::Struct(n) => !ctx.actor_defs.contains_key(&n),
+                    MirType::Enum(_) => true,
+                    _ => false,
+                }
             {
                 // Synthesized nodes get a span no source expression has: the
                 // exported-type map is keyed by (start, end), so the argument's own
@@ -20922,8 +20946,18 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                                 tmp
                             }
                         };
-                        let send_args: Vec<Operand> =
-                            args.iter().map(|a| lower_expr_to_operand(ctx, a)).collect();
+                        // G4 round 7: a message is a SNAPSHOT. The handler
+                        // runs on the actor's thread while the sender goes on;
+                        // a shared `[[str]]` let the sender replace an inner
+                        // element the handler was reading (use-after-free).
+                        let send_args: Vec<Operand> = args
+                            .iter()
+                            .map(|a| {
+                                let ty = infer_expr_type(ctx, a);
+                                let copied = vcopy_wrap(ctx, a.clone(), &ty);
+                                lower_expr_to_operand(ctx, &copied)
+                            })
+                            .collect();
                         // The handler runs after this frame may have dropped
                         // its arguments (`a.take(s)` then `s` dropped: the
                         // JIT handler segfaulted). Give the message its own

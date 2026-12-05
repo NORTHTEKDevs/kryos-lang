@@ -4679,20 +4679,10 @@ impl LlvmCodegen {
                                 // bare header clone: the parent's elem-typed
                                 // release could otherwise free element strings/
                                 // arrays the spawned OS thread still reads.
-                                let elem_kind: i64 = match elem.as_ref() {
-                                    MirType::Str => 1,
-                                    MirType::Array(_, _) => 2,
-                                    MirType::Map { .. } => 3,
-                                    // A dup of an array of STRUCTS is a header clone that
-                                    // shares the element boxes, so the copy must add an
-                                    // owner or the source's element-free releases boxes the
-                                    // copy still points at.
-                                    MirType::Struct(_) => 4,
-                                    // A tuple element (a counted box): the copy
-                                    // retains it, the parent releases its own.
-                                    t @ MirType::Tuple(_) => array_dup_kind(t),
-                                    _ => 0,
-                                };
+                                // `kryos_array_dup`'s own encoding. G4 round 7: this
+                                // used 2 for an array element (an ARC-box retain on an
+                                // array header) and 3 for a map element (no retain).
+                                let elem_kind: i64 = array_dup_kind(elem.as_ref());
                                 let cl = self.next_temp();
                                 self.emit_line(&format!(
                                     "  {cl} = call ptr @kryos_array_dup(ptr {val}, i64 {elem_kind})"

@@ -166,7 +166,14 @@ impl Agent {
         description: str
     ) -> Agent {
         let tool = AgentTool { name: name, description: description, handler: handler }
-        return Agent { name: self.name, goal: self.goal, alignment: self.alignment, state: self.state, memory: self.memory, tools: push(self.tools, tool), audit_trail: self.audit_trail, action_count: self.action_count, total_cost: self.total_cost, capabilities: push(self.capabilities, name) }
+        // Copies: `push` grows a shared buffer in place, and `spawn_child`
+        // shares its parent's arrays, so a tool added to the parent was
+        // granted to every child (G4 round 7).
+        let mut tools = self.tools
+        tools = push(tools, tool)
+        let mut caps = self.capabilities
+        caps = push(caps, name)
+        return Agent { name: self.name, goal: self.goal, alignment: self.alignment, state: self.state, memory: self.memory, tools: tools, audit_trail: self.audit_trail, action_count: self.action_count, total_cost: self.total_cost, capabilities: caps }
     }
 
     fn use_tool(self: Agent, tool_name: str, input: str) -> str {
@@ -228,7 +235,9 @@ fn agent_swarm(name: str) -> AgentSwarm {
 
 impl AgentSwarm {
     fn add(self: AgentSwarm, agent: Agent) -> AgentSwarm {
-        return AgentSwarm { name: self.name, agents: push(self.agents, agent) }
+        let mut agents = self.agents
+        agents = push(agents, agent)
+        return AgentSwarm { name: self.name, agents: agents }
     }
 
     fn terminate_all(self: AgentSwarm) -> AgentSwarm {

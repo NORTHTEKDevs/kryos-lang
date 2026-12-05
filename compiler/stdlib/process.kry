@@ -223,7 +223,11 @@ struct Command {
 impl Command {
     // Add an argument to the command.
     fn arg(self: Command, argument: str) -> Command {
-        let new_args = push(self.arguments, argument)
+        // A copy: `push` grows the shared buffer in place, so two commands
+        // built from one base (`base.arg(a)`, `base.arg(b)`) got each other's
+        // arguments (G4 round 7).
+        let mut new_args = self.arguments
+        new_args = push(new_args, argument)
         return Command {
             program: self.program,
             arguments: new_args,
@@ -246,7 +250,8 @@ impl Command {
 
     // Set an environment variable for the subprocess.
     fn env(self: Command, key: str, value: str) -> Command {
-        let new_env = push(self.env_vars, key + "=" + value)
+        let mut new_env = self.env_vars
+        new_env = push(new_env, key + "=" + value)
         return Command {
             program: self.program,
             arguments: self.arguments,

@@ -1,0 +1,12 @@
+// expect-out: 1 | 3
+// G4 round 7: the JIT printed instead of calling a program `println`, and AOT failed to compile.
+fn println(a: i64) -> [[i64]] {
+    return [[1, 2, 3]]
+}
+
+fn main() {
+    let xs: [i64] = [4096, 2, 3]
+    let h = println(xs[0])
+    print(to_string(len(h)) + "\n")
+    print(to_string(len(h[0])) + "\n")
+}

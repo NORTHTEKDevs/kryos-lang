@@ -1,0 +1,21 @@
+// expect-out: spawn sum 600000 expect 600000
+// G4 round 7: replacing an inner array the spawned thread was reading freed it (corrupt array
+// header, rc 98 / 139 / 127).
+fn main() {
+    let nested: [[str]] = [["aaaa", "bbbb", "cccc"]]
+    spawn {
+        let mut s = 0
+        let mut i = 0
+        while i < 50000 {
+            let row = nested[0]
+            for v in row { s = s + len(v) }
+            i = i + 1
+        }
+        println("spawn sum {s} expect 600000")
+    }
+    let mut j = 0
+    while j < 50000 {
+        nested[0] = ["x" + to_string(j), "yy", "zz"]
+        j = j + 1
+    }
+}

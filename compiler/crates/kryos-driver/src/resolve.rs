@@ -512,6 +512,8 @@ thread_local! {
     static MODULE_RECORDS: RefCell<Vec<ModuleRecord>> = const { RefCell::new(Vec::new()) };
     /// canonical module path -> every top-level name that module declares.
     static MODULE_DEFS: RefCell<HashMap<PathBuf, HashSet<String>>> = RefCell::new(HashMap::new());
+    /// The root module's `use` lines, in `ModuleRecord::imports` form.
+    static ROOT_IMPORTS: RefCell<Vec<(PathBuf, Vec<String>)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Reset the per-compile import-origin table. Call before a fresh resolve.
@@ -519,6 +521,7 @@ pub fn reset_import_origins() {
     IMPORT_ORIGINS.with(|o| o.borrow_mut().clear());
     MODULE_RECORDS.with(|r| r.borrow_mut().clear());
     MODULE_DEFS.with(|d| d.borrow_mut().clear());
+    ROOT_IMPORTS.with(|r| r.borrow_mut().clear());
     kryos_types::reset_stdlib_fns();
 }
 
@@ -857,6 +860,15 @@ pub fn resolve_imports(
     for decl in &module.declarations {
         mark_stdlib_decl(decl, root_from_stdlib);
     }
+    let root_imports: Vec<(PathBuf, Vec<String>)> = extract_imports(module)
+        .into_iter()
+        .filter_map(|(ip, _)| {
+            let p = resolve_module_path(&ip.segments, importing_file).ok()?;
+            let c = fs::canonicalize(&p).unwrap_or(p);
+            Some((c, ip.items.clone()))
+        })
+        .collect();
+    ROOT_IMPORTS.with(|r| *r.borrow_mut() = root_imports);
     // Pre-scan the whole import graph for per-module selection unions before
     // any module is resolved (see SelectionUnions).
     let mut unions: SelectionUnions = HashMap::new();
@@ -1406,11 +1418,42 @@ fn decl_name_of(decl: &Decl) -> Option<String> {
 /// function is renamed (with every reference that does mean it) and those
 /// modules keep reaching the builtin. Run after `resolve_imports` and
 /// `validate_qualified_calls`, before the declarations are merged.
+///
+/// G4 round 7: a function named like a builtin is ALWAYS renamed, together
+/// with every reference in the modules that see it (declare or import it),
+/// even when no module means the builtin. The checker already binds such a
+/// call to the program's function, but MIR lowering and both backends
+/// special-case builtin names (`for x in range(..)` as a counter loop, the map
+/// `keys`, Cranelift's `int`/`min`/`println`, ...) and ran the builtin with
+/// the program function's types: an integer became a handle. Under its new
+/// name no stage can mistake it for the builtin.
 pub fn isolate_builtin_shadows(root: &mut Module, imported: &mut [Decl]) {
+    kryos_types::reset_shadowed_builtins();
     let recs: Vec<ModuleRecord> = MODULE_RECORDS.with(|r| std::mem::take(&mut *r.borrow_mut()));
-    if recs.is_empty() {
-        return;
-    }
+    let root_imports: Vec<(PathBuf, Vec<String>)> =
+        ROOT_IMPORTS.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    let visible_names = |own: &HashSet<String>, imports: &[(PathBuf, Vec<String>)]| -> HashSet<String> {
+        let mut visible = own.clone();
+        MODULE_DEFS.with(|defs| {
+            let defs = defs.borrow();
+            for (path, items) in imports {
+                if items.is_empty() {
+                    if let Some(names) = defs.get(path) {
+                        visible.extend(names.iter().cloned());
+                    }
+                } else {
+                    visible.extend(items.iter().cloned());
+                }
+            }
+        });
+        visible
+    };
+    let root_own: HashSet<String> = root.declarations.iter().filter_map(decl_name_of).collect();
+    let root_visible = visible_names(&root_own, &root_imports);
+    let rec_visible: Vec<HashSet<String>> =
+        recs.iter().map(|r| visible_names(&r.own_names, &r.imports)).collect();
+    let mut builtins: HashSet<String> = kryos_types::builtin_function_names().into_iter().collect();
+    builtins.extend(BACKEND_SPECIAL_NAMES.iter().map(|s| s.to_string()));
     // name -> (definitions, index in `imported` when imported).
     let mut fn_defs: HashMap<String, (usize, Option<usize>)> = HashMap::new();
     for (i, d) in imported.iter().enumerate() {
@@ -1428,19 +1471,7 @@ pub fn isolate_builtin_shadows(root: &mut Module, imported: &mut [Decl]) {
     // name -> indexes of the modules that mean the BUILTIN of that name.
     let mut builtin_users: HashMap<String, Vec<usize>> = HashMap::new();
     for (ri, rec) in recs.iter().enumerate() {
-        let mut visible: HashSet<String> = rec.own_names.clone();
-        MODULE_DEFS.with(|defs| {
-            let defs = defs.borrow();
-            for (path, items) in &rec.imports {
-                if items.is_empty() {
-                    if let Some(names) = defs.get(path) {
-                        visible.extend(names.iter().cloned());
-                    }
-                } else {
-                    visible.extend(items.iter().cloned());
-                }
-            }
-        });
+        let visible = &rec_visible[ri];
         let range = &imported[rec.start.min(imported.len())..rec.end.min(imported.len())];
         let mut idents: HashSet<String> = HashSet::new();
         for d in range {
@@ -1464,10 +1495,18 @@ pub fn isolate_builtin_shadows(root: &mut Module, imported: &mut [Decl]) {
         }
     }
     let mut names: Vec<String> = builtin_users.keys().cloned().collect();
+    for (name, (count, _)) in &fn_defs {
+        if *count == 1 && builtins.contains(name) && !builtin_users.contains_key(name) {
+            names.push(name.clone());
+        }
+    }
     names.sort();
+    names.dedup();
+    let no_users: Vec<usize> = Vec::new();
     for name in names {
-        let users = &builtin_users[&name];
-        let new = format!("__kry_shadow_{name}");
+        let users = builtin_users.get(&name).unwrap_or(&no_users);
+        let is_builtin = builtins.contains(&name);
+        let new = format!("{}{name}", kryos_errors::SHADOW_PREFIX);
         let mut map: HashMap<String, String> = HashMap::from([(name.clone(), new.clone())]);
         if let Some((_, Some(di))) = fn_defs.get(&name) {
             if let Some(owner) = recs.iter().find(|r| (r.start..r.end).contains(di)) {
@@ -1477,17 +1516,41 @@ pub fn isolate_builtin_shadows(root: &mut Module, imported: &mut [Decl]) {
                 }
             }
         }
-        for (i, d) in imported.iter_mut().enumerate() {
-            if users.iter().any(|&u| (recs[u].start..recs[u].end).contains(&i)) {
-                continue;
-            }
-            rename_idents_in_decl(d, &map);
+        if kryos_types::is_stdlib_fn(&name) {
+            kryos_types::mark_stdlib_fn(&new);
         }
-        for d in root.declarations.iter_mut() {
-            rename_idents_in_decl(d, &map);
+        for (i, d) in imported.iter_mut().enumerate() {
+            let owner = recs.iter().position(|r| (r.start..r.end).contains(&i));
+            let skip = match owner {
+                // A builtin's name means the program's function only where
+                // that function is visible; elsewhere it is the builtin.
+                Some(ri) if is_builtin => !rec_visible[ri].contains(&name),
+                Some(ri) => users.contains(&ri),
+                None => is_builtin,
+            };
+            if !skip {
+                rename_idents_in_decl(d, &map);
+            }
+        }
+        if !is_builtin || root_visible.contains(&name) {
+            if is_builtin {
+                kryos_types::mark_shadowed_builtin(&name);
+            }
+            for d in root.declarations.iter_mut() {
+                rename_idents_in_decl(d, &map);
+            }
         }
     }
 }
+
+/// Names MIR lowering or a backend special-cases beyond the type checker's
+/// builtin table (the checker table is the main source; these are kept here
+/// so a program function of such a name is renamed too).
+const BACKEND_SPECIAL_NAMES: &[&str] = &[
+    "range", "int", "float", "type_of", "typeof", "min", "max", "sleep", "sleep_ms", "println", "print",
+    "eprintln", "coop_spawn", "coop_yield", "coop_run", "coop_reset", "coop_record", "coop_order",
+    "len", "to_string", "keys", "map_keys", "map_has", "map_delete", "contains", "replace", "char_from",
+];
 
 // ─── Identifier collection (selective-import transitive closure) ───────────
 
