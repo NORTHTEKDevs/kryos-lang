@@ -1070,6 +1070,24 @@ impl InferenceEngine {
                 }
             }
         }
+        // C03: stores still waiting for their storage var to bind, and the
+        // stores a lambda body made into its container parameters, are also
+        // state a round can change. Leaving them out let a round that only
+        // changed them read as settled. Adding them can only add rounds.
+        for (tag, map) in [(CapVarId::MAX, &self.deferred_input_stores), (CapVarId::MAX - 1, &self.lambda_input_stores)] {
+            let mut part = Vec::new();
+            for (key, rows) in map {
+                for row in rows {
+                    let mut vars: Vec<CapVarId> =
+                        row.var_ids().iter().copied().filter(|v| *v < watermark).collect();
+                    vars.sort_unstable();
+                    part.push((*key, row.concrete_bits(), vars));
+                }
+            }
+            part.sort_unstable();
+            out.push((tag, Default::default(), Vec::new()));
+            out.extend(part);
+        }
         out
     }
 

@@ -1,0 +1,15 @@
+// expect-check: E0110
+// C04(2): actor state is private; a field write from outside the actor passed
+// check and failed at run time ("StoreField on unknown struct type", rc 5).
+actor Holder {
+    reader: i64
+    fn get(self) -> i64 {
+        return self.reader
+    }
+}
+
+fn main() {
+    let h = Holder()
+    h.reader = 5
+    println("unreachable")
+}

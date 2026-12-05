@@ -1,0 +1,13 @@
+// expect-check: E0110
+// C04(2): reading actor state from outside the actor is rejected like a write.
+actor Holder {
+    reader: i64
+    fn get(self) -> i64 {
+        return self.reader
+    }
+}
+
+fn main() {
+    let h = Holder()
+    println(h.reader)
+}

@@ -5432,6 +5432,14 @@ impl TypeChecker {
                 span,
                 pattern,
             } => {
+                // C04(3): `self` names the receiver; the deny!/actor analyses
+                // assume it is never rebound inside a method or handler.
+                if name == "self" && pattern.is_none() {
+                    self.error(
+                        "`self` cannot be rebound with `let`; bind the value to another name".to_string(),
+                        *span,
+                    );
+                }
                 // A BARE `f32` let-annotation is one of the two legal scalar
                 // f32 positions (with `as f32` casts) -- resolve it directly,
                 // bypassing resolve_type_expr's composite-position rejection.
@@ -9737,6 +9745,21 @@ impl TypeChecker {
                     if let Type::Struct { name, .. } = &inner {
                         let name = name.clone();
                         self.check_opaque_access(&name, &format!("its field `{field}`"), *span);
+                        // C04(2): actor state is private. Reading or writing a
+                        // field from outside the actor's own handlers passed
+                        // check and failed at run time.
+                        let inside_own_actor = matches!(
+                            &self.current_self_type,
+                            Some(Type::Struct { name: n, .. }) if *n == name
+                        );
+                        if self.actor_names.contains(&name) && !inside_own_actor {
+                            self.error(
+                                format!(
+                                    "`{name}` is an actor: its state field `{field}` is private to its handlers; send it a message instead"
+                                ),
+                                *span,
+                            );
+                        }
                     }
                 }
                 // FAIL-CLOSED for fn-bearing ACTOR STATE (LEDGER item 32).

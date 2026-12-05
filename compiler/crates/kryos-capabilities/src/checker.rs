@@ -3390,8 +3390,7 @@ impl CapabilityChecker {
                         // NO receiver slot in its own `params` (unlike a
                         // struct `impl` method, which requires an explicit
                         // `self` as `params[0]`) - see `actor_handler_names`.
-                        let has_self_offset =
-                            *is_method && !self.actor_handler_names.contains(*cname);
+                        let has_self_offset = *is_method && self.has_receiver_slot(cname);
                         let offset = if has_self_offset { 1usize } else { 0usize };
                         for (j, a) in cargs.iter().enumerate() {
                             if let Expr::Identifier { name: an, .. } = a {
@@ -5618,6 +5617,21 @@ impl CapabilityChecker {
     /// CALL, not to `zero_cap_tool`'s own (legitimately empty, like any HOF)
     /// declaration.
     #[allow(clippy::too_many_arguments)]
+    /// Whether the callee's own `params` start with a receiver slot. A struct
+    /// method always declares `self` first; an actor handler may declare it
+    /// or not (bare-field style). C04(1): the explicit-`self` handler was
+    /// treated as receiver-less, so every hot index was off by one and the
+    /// hot argument's charge was dropped.
+    fn has_receiver_slot(&self, callee: &str) -> bool {
+        if !self.actor_handler_names.contains(callee) {
+            return true;
+        }
+        self.fn_params
+            .get(callee)
+            .and_then(|ps| ps.first())
+            .is_some_and(|p| p.name == "self")
+    }
+
     fn accumulate_hot_extra_caps(
         &self,
         callee_name: &str,
@@ -5634,8 +5648,7 @@ impl CapabilityChecker {
         };
         // See `actor_handler_names`: an actor handler has no receiver slot
         // in its own `params`, even though the call syntax is method-shaped.
-        let has_self_offset =
-            is_method_or_static && !self.actor_handler_names.contains(callee_name);
+        let has_self_offset = is_method_or_static && self.has_receiver_slot(callee_name);
         for (&i, paths) in hot_idxs {
             let arg_idx = if has_self_offset {
                 match i.checked_sub(1) {

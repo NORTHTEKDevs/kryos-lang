@@ -1,0 +1,16 @@
+// expect-check: E0110
+// C04(3): `let self = ..` inside a handler rebinds the receiver; the deny!/F1
+// analyses assume `self` is the actor. Rebinding it is rejected.
+actor Holder {
+    n: i64
+    fn bump(self, other: Holder) {
+        let self = other
+        println("unreachable")
+    }
+}
+
+fn main() {
+    let h = Holder()
+    h.bump(Holder())
+    sleep(50)
+}

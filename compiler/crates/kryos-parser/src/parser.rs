@@ -943,8 +943,19 @@ impl Parser {
                 } else {
                     None
                 };
+                // C04(4): a default value parsed but was never applied at a
+                // call, and the capability layer read a missing argument as
+                // the default. Defaults are not part of the language.
+                let eq_span = self.peek().span;
                 let default = if self.eat(TokenKind::Eq) {
-                    Some(Box::new(self.parse_expr()))
+                    let _ = self.parse_expr();
+                    self.error(
+                        format!(
+                            "parameter `{name}` has a default value; default parameter values are not supported (pass the value at every call)"
+                        ),
+                        eq_span,
+                    );
+                    None
                 } else {
                     None
                 };
