@@ -20132,6 +20132,13 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     MirType::Enum(ref n)
                         if n == "Result" || n == "Option"
                             || n.starts_with("Result___") || n.starts_with("Option___")
+                ) || matches!(func_name.as_str(), "println" | "print" | "eprintln" | "eprint")
+                && args.len() == 1
+                // G3-N9: an array, tuple or map printed directly printed its
+                // address; it prints its contents, as interpolation does.
+                && matches!(
+                    infer_expr_type(ctx, &args[0]),
+                    MirType::Array(..) | MirType::Tuple(..) | MirType::Map { .. }
                 )
             {
                 // Synthesized nodes get a span no source expression has: the

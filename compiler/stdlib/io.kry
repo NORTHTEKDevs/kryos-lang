@@ -26,6 +26,7 @@ let MODE_APPEND = 2
 
 // --- File struct & impl -----------------------------------------------------
 
+@opaque
 struct File {
     fd: i64,
     path: str,

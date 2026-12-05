@@ -3931,6 +3931,16 @@ fn translate_instruction<M: Module>(
                         }
                         _ => {}
                     }
+                    // G3-N8: the local is dead and its value released; the
+                    // exception exit block must not release it again. Its
+                    // cleanup slot (only present in a function with exception
+                    // checks) still held the freed pointer, so a block-scoped
+                    // local dropped at its scope end was freed twice by a
+                    // later throw. Normal-path SSA values are untouched.
+                    if translator.exc_slots.contains_key(&local.0) {
+                        let zero = builder.ins().iconst(types::I64, 0);
+                        mirror_exc_slot(builder, translator, local.0, zero);
+                    }
                 }
             }
         }

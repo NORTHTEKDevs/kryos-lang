@@ -1,0 +1,7 @@
+// expect-check: E0111
+// G3-N6: `x + -1` with T = u64: -1 is not a u64.
+fn dec<T>(x: T) -> T { return x + -1 }
+fn main() {
+    let b: u64 = 5
+    println(dec(b))
+}

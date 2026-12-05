@@ -1,0 +1,7 @@
+// expect-check: E0100
+// G3-N4/N6: `x < 0` adopts the integer literal 0, so T must be an integer type.
+fn myabs<T>(x: T) -> T {
+    if x < 0 { return -x }
+    return x
+}
+fn main() { println(myabs(-2.5)) }

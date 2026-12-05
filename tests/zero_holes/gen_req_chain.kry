@@ -1,0 +1,5 @@
+// expect-check: E0100
+// G3-N5: the requirement passes through a generic caller to its own call.
+fn inc<T>(x: T) -> T { return x + 1 }
+fn twice<U>(y: U) -> U { return inc(inc(y)) }
+fn main() { println(twice("s")) }

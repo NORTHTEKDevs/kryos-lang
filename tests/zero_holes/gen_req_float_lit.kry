@@ -1,0 +1,4 @@
+// expect-check: E0100
+// G3-N6: the literal 2 was passed as raw bits into the f64 slot: half(5.0) = inf.
+fn half<T>(x: T) -> T { return x / 2 }
+fn main() { println(half(5.0)) }

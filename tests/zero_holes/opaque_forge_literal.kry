@@ -1,0 +1,9 @@
+// expect-check: E0505
+// B9: a stdlib runtime handle forged from a plain integer (THREAT-MODEL 4.5). AtomicInt.cell
+// is the heap address load()/store() dereference; a struct literal built it from any i64.
+use std::sync::{AtomicInt, atomic_int, mutex_new}
+fn main() {
+    let victim = atomic_int(1111)
+    let forged = AtomicInt { cell: 12345, mu: mutex_new() }
+    println("{forged.load()} {victim.load()}")
+}

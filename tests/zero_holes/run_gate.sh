@@ -12,6 +12,7 @@ K="${KRYOS_BIN:-$root/compiler/target/release/kryos}"; [ -x "$K" ] || K="$root/c
 export NO_COLOR=1
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 fail=0; n=0
+caller_diag="${KRYOS_FREE_DIAG:-}"
 hdr() { sed -n "s|^// $1: ||p" "$2" | head -1 | tr -d '\r'; }
 for f in "$root"/tests/zero_holes/"$prefix"*.kry; do
   [ -e "$f" ] || continue; n=$((n+1)); b=$(basename "$f" .kry)
@@ -24,6 +25,10 @@ for f in "$root"/tests/zero_holes/"$prefix"*.kry; do
     continue
   fi
   want_out=$(hdr expect-out "$f"); want_rc=$(hdr expect-rc "$f"); want_rc=${want_rc:-0}; want_err=$(hdr expect-err "$f")
+  # `// free-diag: 1` runs the fixture with the runtime's free diagnostics on,
+  # so a double free fails it even when the output happens to be right.
+  if [ -n "$(hdr free-diag "$f")" ]; then export KRYOS_FREE_DIAG=1
+  elif [ -z "$caller_diag" ]; then unset KRYOS_FREE_DIAG; fi
   for be in JIT CL LL; do
     case $be in
       JIT) "$K" run "$f" >"$tmp/o" 2>"$tmp/e"; rc=$? ;;

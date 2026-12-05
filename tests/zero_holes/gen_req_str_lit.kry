@@ -1,0 +1,4 @@
+// expect-check: E0100
+// G3-N5: `x + 1` with T = str segfaulted on every backend.
+fn inc<T>(x: T) -> T { return x + 1 }
+fn main() { println(inc("hi")) }

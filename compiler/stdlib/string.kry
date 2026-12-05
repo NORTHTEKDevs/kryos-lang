@@ -502,6 +502,7 @@ fn format(template: str, args: [str]) -> str {
 // `sb.append("a").append("b")`. Call `build()` exactly once; the builder is
 // invalid afterward (its buffer is freed).
 
+@opaque
 struct StringBuilder {
     // A heap CELL (8 bytes) holding the actual KryosBuf handle -- one level of
     // indirection so `build()` can null the SHARED handle. Struct methods take

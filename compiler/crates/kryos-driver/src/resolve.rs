@@ -524,6 +524,11 @@ pub fn reset_import_origins() {
 
 /// Tell the type checker which merged functions are the stdlib's own.
 fn mark_stdlib_decl(decl: &Decl, from_stdlib: bool) {
+    if from_stdlib {
+        // The file a stdlib declaration came from: code in it (functions AND
+        // impl blocks) may touch the fields of the stdlib's `@opaque` handles.
+        kryos_types::mark_stdlib_file(decl.span().file_id);
+    }
     if let (true, Decl::Function { name, .. }) = (from_stdlib, decl) {
         kryos_types::mark_stdlib_fn(name);
     }

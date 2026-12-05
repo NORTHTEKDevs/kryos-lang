@@ -20,6 +20,7 @@ extern {
 
 // --- Mutex ------------------------------------------------------------------
 
+@opaque
 struct Mutex {
     handle: ptr,
     locked: bool,
@@ -116,6 +117,7 @@ fn mutex_new() -> Mutex {
 // A raw pointer is a scalar: every copy/capture/deep-clone carries the SAME
 // address, so all owners genuinely share one cell under every semantics the
 // language has. (True cross-thread atomicity still comes from the Mutex.)
+@opaque
 struct AtomicInt {
     cell: i64,
     mu: Mutex
@@ -200,6 +202,7 @@ fn atomic_int(initial: i64) -> AtomicInt {
     return AtomicInt { cell: c, mu: mutex_new() }
 }
 
+@opaque
 struct AtomicBool {
     cell: i64,
     mu: Mutex

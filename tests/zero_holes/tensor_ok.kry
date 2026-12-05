@@ -1,0 +1,14 @@
+// expect-out: 2 | 4 | 6
+use std::tensor::{tensor_from_data, tensor_matmul, tensor_get, tensor_free, tensor_ndim, tensor_transpose}
+
+fn main() {
+    let a = tensor_from_data([1.0, 2.0, 3.0, 4.0], [2, 2])
+    let t = tensor_transpose(a)
+    println(tensor_ndim(t))
+    println(tensor_get(t, 3))
+    let v = tensor_from_data([1.0, 1.0], [2])
+    let m = tensor_matmul(v, tensor_from_data([2.0, 4.0], [2]))
+    println(tensor_get(m, 0))
+    tensor_free(a)
+    tensor_free(t)
+}

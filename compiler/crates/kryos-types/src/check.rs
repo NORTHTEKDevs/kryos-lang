@@ -266,6 +266,12 @@ pub struct TypeChecker {
     /// signature ids). Arithmetic does not default them to i64 and an integer
     /// literal beside one adopts it (`check_generic_params_rigid`).
     rigid_generic_ids: Vec<u32>,
+    /// G3-N5/N6: what a generic body does with each type parameter, keyed by
+    /// every var id of that parameter (the signature's ids among them).
+    generic_reqs: std::collections::HashMap<u32, Vec<GenReq>>,
+    /// G3-N5/N6: every instantiation of a generic signature: its var map, the
+    /// call span, and the rigid ids of the generic body it sits in (if any).
+    generic_insts: Vec<(std::collections::HashMap<u32, u32>, Span, Vec<u32>)>,
     /// Nesting depth of enclosing `unsafe { }` blocks. Raw-pointer dereference
     /// is only permitted when this is > 0 (else E0500).
     unsafe_depth: u32,
@@ -450,6 +456,12 @@ pub struct TypeChecker {
     /// modules' same-span calls apart. Set by the OUTERMOST `register_decl` /
     /// `check_decl` only.
     cur_decl_addr: usize,
+    /// Span file id of the top-level declaration being checked (B9: is this
+    /// the stdlib's own code?).
+    cur_decl_file: Option<u32>,
+    /// Stdlib structs annotated `@opaque`: runtime handles (a heap address, a
+    /// descriptor, a native token) whose fields only the stdlib may touch.
+    opaque_structs: std::collections::HashSet<String>,
     /// First argument of the call being checked whose type is already known: the
     /// receiver of a sugared method call, typed once as the receiver and not again
     /// as `args[0]` of the call it is rewritten to (typing it twice would double a
@@ -1093,6 +1105,8 @@ impl TypeChecker {
             bridge_open_vars: Vec::new(),
             generic_scope_depth: 0,
             rigid_generic_ids: Vec::new(),
+            generic_reqs: std::collections::HashMap::new(),
+            generic_insts: Vec::new(),
             unsafe_depth: 0,
             actor_nonvoid_handlers: std::collections::HashMap::new(),
             pending_self_recursive_name: None,
@@ -1124,6 +1138,8 @@ impl TypeChecker {
             type_alias_types: std::collections::HashMap::new(),
             builtin_sugar: BuiltinMethodSugar::default(),
             cur_decl_addr: 0,
+            cur_decl_file: None,
+            opaque_structs: std::collections::HashSet::new(),
             pretyped_first_arg: None,
         }
     }
@@ -3106,6 +3122,7 @@ impl TypeChecker {
         // A constant operation no typed context consumed is an i64 operation.
         self.resolve_pending_konsts();
         self.check_map_key_types();
+        self.check_generic_instantiations();
 
         // Every `deny!` block is judged on the row its body was charged, and the
         // row mentions vars that only a later declaration, a later store or a
@@ -3177,13 +3194,36 @@ impl TypeChecker {
             return false;
         }
         self.cur_decl_addr = decl as *const Decl as usize;
+        self.cur_decl_file = Some(decl.span().file_id);
         true
     }
 
     fn leave_decl(&mut self, outermost: bool) {
         if outermost {
             self.cur_decl_addr = 0;
+            self.cur_decl_file = None;
         }
+    }
+
+    /// B9: a field of a stdlib `@opaque` struct (a raw heap address, a file or
+    /// socket descriptor, a native handle) read, written, destructured or set
+    /// by a struct literal outside the stdlib's own code. Built from a plain
+    /// integer, such a struct makes the stdlib dereference any address or
+    /// reach any descriptor with no capability declared.
+    fn check_opaque_access(&mut self, struct_name: &str, what: &str, span: Span) {
+        if !self.opaque_structs.contains(struct_name) {
+            return;
+        }
+        if self.cur_decl_file.is_some_and(is_stdlib_file) {
+            return;
+        }
+        self.error_with_code(
+            format!(
+                "`{struct_name}` is an opaque stdlib runtime handle: {what} is allowed only inside the stdlib (use its functions and methods)"
+            ),
+            span,
+            kryos_errors::codes::E0505,
+        );
     }
 
     /// Register a declaration in the environment (forward declaration pass).
@@ -3324,8 +3364,12 @@ impl TypeChecker {
                 generics,
                 fields,
                 span,
+                annotations,
                 ..
             } => {
+                if annotations.iter().any(|a| a.name == "opaque") && is_stdlib_file(span.file_id) {
+                    self.opaque_structs.insert(name.clone());
+                }
                 // Duplicate field names in the DECLARATION. Fields are stored
                 // positionally in a Vec with no uniqueness check, so which of
                 // two same-named fields a literal/access resolved to was
@@ -4223,6 +4267,126 @@ impl TypeChecker {
                 .iter()
                 .any(|id| self.engine.resolve(&Type::Var(*id)) == Type::Var(root)),
             _ => false,
+        }
+    }
+
+    /// Record that the generic body being checked uses its type parameter `t`
+    /// in a way only some instantiations support (G3-N5/N6).
+    fn note_generic_req(&mut self, t: &Type, kind: GenReqKind, op_span: Span) {
+        let Type::Var(root) = self.engine.resolve(t) else { return };
+        let fn_name = self.current_function_name.clone().unwrap_or_default();
+        let ids: Vec<u32> = self
+            .rigid_generic_ids
+            .iter()
+            .copied()
+            .filter(|id| self.engine.resolve(&Type::Var(*id)) == Type::Var(root))
+            .collect();
+        let req = GenReq { kind, op_span, fn_name };
+        for id in ids {
+            let v = self.generic_reqs.entry(id).or_default();
+            if !v.contains(&req) {
+                v.push(req.clone());
+            }
+        }
+    }
+
+    /// `instantiate_sig`, recording the instantiation for the post-pass check
+    /// of the generic body's requirements (G3-N5/N6).
+    fn inst_sig_at(
+        &mut self,
+        sig: &crate::env::FunctionSig,
+        span: Span,
+    ) -> (Vec<Type>, Type, std::collections::HashMap<u32, u32>, std::collections::HashMap<crate::ty::CapVarId, crate::ty::CapVarId>) {
+        let out = self.engine.instantiate_sig(sig);
+        if !out.2.is_empty() {
+            self.generic_insts.push((out.2.clone(), span, self.rigid_generic_ids.clone()));
+        }
+        out
+    }
+
+    /// G3-N5/N6: every instantiation of a generic function must give each type
+    /// parameter a type its body's operations support. A generic call inside
+    /// another generic body passes the requirement on to that body's own
+    /// parameter, so this runs to a fixpoint before judging concrete types.
+    fn check_generic_instantiations(&mut self) {
+        let insts = std::mem::take(&mut self.generic_insts);
+        loop {
+            let mut changed = false;
+            for (var_map, _, caller_rigid) in &insts {
+                for (old, new) in var_map {
+                    let Some(reqs) = self.generic_reqs.get(old).cloned() else { continue };
+                    let Type::Var(root) = self.engine.resolve(&Type::Var(*new)) else { continue };
+                    let targets: Vec<u32> = caller_rigid
+                        .iter()
+                        .copied()
+                        .filter(|id| self.engine.resolve(&Type::Var(*id)) == Type::Var(root))
+                        .collect();
+                    for id in targets {
+                        let v = self.generic_reqs.entry(id).or_default();
+                        for r in &reqs {
+                            if !v.contains(r) {
+                                v.push(r.clone());
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut reported: std::collections::HashSet<(Span, Span)> = std::collections::HashSet::new();
+        for (var_map, call_span, caller_rigid) in &insts {
+            for (old, new) in var_map {
+                let Some(reqs) = self.generic_reqs.get(old).cloned() else { continue };
+                let mut t = self.engine.resolve(&Type::Var(*new));
+                if let Type::Var(root) = t {
+                    if caller_rigid
+                        .iter()
+                        .any(|id| self.engine.resolve(&Type::Var(*id)) == Type::Var(root))
+                    {
+                        continue; // passed on to the caller's own parameter above
+                    }
+                    t = Type::I64; // an unbound parameter is lowered as i64
+                }
+                if t.is_error() {
+                    continue;
+                }
+                for r in reqs {
+                    let (ok, code, need) = match &r.kind {
+                        GenReqKind::IntLit(v) => {
+                            if !t.is_integer() {
+                                (false, kryos_errors::codes::E0100, format!("the integer literal `{v}` beside it needs an integer type (no implicit int-to-float conversion)"))
+                            } else if !int_literal_fits(*v, &t) {
+                                (false, kryos_errors::codes::E0111, format!("the literal `{v}` beside it is out of range for `{t}`"))
+                            } else {
+                                (true, kryos_errors::codes::E0100, String::new())
+                            }
+                        }
+                        GenReqKind::Numeric(op) => (t.is_numeric(), kryos_errors::codes::E0100, format!("`{op}` on it needs a numeric type")),
+                        GenReqKind::AddOrStr => (t.is_numeric() || t == Type::Str, kryos_errors::codes::E0100, "`+` on it needs a number or `str`".to_string()),
+                        GenReqKind::Ordered(op) => (
+                            t.is_numeric() || matches!(t, Type::Str | Type::Char | Type::Bool | Type::USize | Type::ISize),
+                            kryos_errors::codes::E0100,
+                            format!("`{op}` on it needs a number, `str` or `char`"),
+                        ),
+                        GenReqKind::Integer(op) => (t.is_integer(), kryos_errors::codes::E0100, format!("`{op}` on it needs an integer type")),
+                    };
+                    if ok || !reported.insert((*call_span, r.op_span)) {
+                        continue;
+                    }
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "type mismatch: this call instantiates a type parameter of `{}` with `{t}`, but {need}",
+                            r.fn_name
+                        ))
+                        .with_label(*call_span, format!("type parameter is `{t}` here"))
+                        .with_label(r.op_span, "the generic body's operation")
+                        .with_code(code),
+                    );
+                }
+            }
         }
     }
 
@@ -6062,7 +6226,8 @@ impl TypeChecker {
                 // returning a tuple) has no per-element AST to walk -- see
                 // the doc comment above.
             }
-            Some(Pattern::Struct { fields: pat_fields, .. }) => {
+            Some(Pattern::Struct { name: pat_name, fields: pat_fields, span: pat_span }) => {
+                self.check_opaque_access(pat_name, "a destructuring pattern", *pat_span);
                 // Reachable only NESTED inside a tuple pattern (`let
                 // (Holder { a, n }, x) = (Holder { .. }, 9)`) -- a
                 // top-level `let Name { .. } = ..` does not parse as a
@@ -6325,7 +6490,8 @@ impl TypeChecker {
                     self.bind_pattern_with_mut(elem, &elem_ty, outer_mut);
                 }
             }
-            Pattern::Struct { fields, .. } => {
+            Pattern::Struct { name, fields, span } => {
+                self.check_opaque_access(name, "a destructuring pattern", *span);
                 for (_field_name, pat) in fields {
                     let tv = self.engine.fresh_var();
                     self.bind_pattern_with_mut(pat, &tv, outer_mut);
@@ -9298,7 +9464,7 @@ impl TypeChecker {
                         }
                         return Type::Error;
                     }
-                    let (params, ret, var_map, cap_var_map) = self.engine.instantiate_sig(&sig);
+                    let (params, ret, var_map, cap_var_map) = self.inst_sig_at(&sig, *span);
                     self.track_unbindable_generics(&sig, &var_map, *span);
                     self.note_any_site(&sig, &var_map, None, *span);
                     // Carry the sig's trait bounds onto the fresh call-site
@@ -9484,6 +9650,16 @@ impl TypeChecker {
             } => {
                 let obj_ty = self.infer_expr(object);
                 let obj_ty = self.engine.resolve(&obj_ty);
+                {
+                    let inner = match &obj_ty {
+                        Type::Reference { inner, .. } | Type::Shared { inner } => self.engine.resolve(inner),
+                        t => t.clone(),
+                    };
+                    if let Type::Struct { name, .. } = &inner {
+                        let name = name.clone();
+                        self.check_opaque_access(&name, &format!("its field `{field}`"), *span);
+                    }
+                }
                 // FAIL-CLOSED for fn-bearing ACTOR STATE (LEDGER item 32).
                 // An actor's state is mutable storage that any handler may write
                 // at any prior dispatch, so which closure sits in a fn-bearing
@@ -9708,6 +9884,10 @@ impl TypeChecker {
                     UnOp::Neg => {
                         let resolved = self.engine.resolve(&operand_ty);
                         if resolved.is_numeric() || resolved.is_error() {
+                            operand_ty
+                        } else if self.is_rigid_generic(&resolved) {
+                            // G3-N4: checked at each instantiation instead.
+                            self.note_generic_req(&resolved, GenReqKind::Numeric("unary -"), *span);
                             operand_ty
                         } else {
                             self.error(format!("cannot negate type `{resolved}`"), *span);
@@ -10345,7 +10525,7 @@ impl TypeChecker {
                                     // signature's own params would bind the vars the default body
                                     // (which owns them) is written in to this caller's.
                                     let (inst_params, inst_ret, _vm, cap_var_map) =
-                                        self.engine.instantiate_sig(sig);
+                                        self.inst_sig_at(sig, *span);
                                     let expected_params: Vec<(String, Type)> = {
                                         let skip = usize::from(
                                             sig.params.first().map(|(n, _)| n.as_str())
@@ -10425,7 +10605,7 @@ impl TypeChecker {
                             // Freshen the trait signature's row vars for THIS call (see
                             // the generic-bound arm above).
                             let (inst_params, inst_ret, _vm, cap_var_map) =
-                                self.engine.instantiate_sig(sig);
+                                self.inst_sig_at(sig, *span);
                             // Skip 'self' parameter (first param) if present.
                             let expected_params: Vec<(String, Type)> = {
                                 let skip = usize::from(
@@ -10651,7 +10831,7 @@ impl TypeChecker {
                         //      i64 slot and printed raw bits; the self-unify now
                         //      resolves the return to the real f64.
                         let (inst_params, inst_ret, var_map, cap_var_map) =
-                            self.engine.instantiate_sig(&sig);
+                            self.inst_sig_at(&sig, *span);
                         self.note_any_site(&sig, &var_map, Some(&obj_ty), *span);
                         for (old_id, new_id) in &var_map {
                             if let Some(bounds) = self.generic_var_bounds.get(old_id).cloned() {
@@ -10988,7 +11168,7 @@ impl TypeChecker {
                     // a second call at a different concrete type unified against
                     // an already-bound var and was wrongly rejected with E0100.
                     let (inst_params, inst_ret, var_map, cap_var_map) =
-                        self.engine.instantiate_sig(&sig);
+                        self.inst_sig_at(&sig, *span);
                     self.note_any_site(&sig, &var_map, None, *span);
                     for (old_id, new_id) in &var_map {
                         if let Some(bounds) = self.generic_var_bounds.get(old_id).cloned() {
@@ -11052,7 +11232,7 @@ impl TypeChecker {
                     // so apply the same name-based purity check as a bare call.
                     self.check_pure_free_call(method, *span);
                     let sig = self.env.lookup_function(method).cloned().unwrap();
-                    let (params, ret, var_map, cap_var_map) = self.engine.instantiate_sig(&sig);
+                    let (params, ret, var_map, cap_var_map) = self.inst_sig_at(&sig, *span);
                     self.call_callee_spans.insert(*span);
                     self.track_unbindable_generics(&sig, &var_map, *span);
                     self.note_any_site(&sig, &var_map, None, *span);
@@ -11203,6 +11383,7 @@ impl TypeChecker {
                 }
             }
             Expr::StructLiteral { name, fields, span } => {
+                self.check_opaque_access(name, "a struct literal", *span);
                 // Duplicate field in the LITERAL (`Point { x: 1.0, x: 2.0 }`)
                 // -- classic copy-paste typo; which value won was
                 // implementation-defined before this check.
@@ -12242,6 +12423,13 @@ impl TypeChecker {
             let l_rigid = self.is_rigid_generic(&left_ty);
             let r_rigid = self.is_rigid_generic(&right_ty);
             if (l_rigid && is_int_literal_expr(right)) || (r_rigid && is_int_literal_expr(left)) {
+                let (gen_ty, lit) = if l_rigid { (left_ty.clone(), right) } else { (right_ty.clone(), left) };
+                if let Some(v) = int_literal_value(lit) {
+                    self.note_generic_req(&gen_ty, GenReqKind::IntLit(v), span);
+                }
+                if matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr) {
+                    self.note_generic_req(&gen_ty, GenReqKind::Integer(binop_symbol(op)), span);
+                }
                 if matches!(op, BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq) {
                     return Type::Bool;
                 }
@@ -12301,6 +12489,8 @@ impl TypeChecker {
                 // unified above so one binding fixes both.
                 if let Type::Var(_) = resolved {
                     if self.is_rigid_generic(&resolved) {
+                        let kind = if op == BinOp::Add { GenReqKind::AddOrStr } else { GenReqKind::Numeric(binop_symbol(op)) };
+                        self.note_generic_req(&resolved, kind, span);
                         return resolved;
                     }
                     let _ = self.engine.unify(&resolved, &Type::I64, span);
@@ -12347,6 +12537,9 @@ impl TypeChecker {
                 // (allocation-order dependent, differs across backends/runs).
                 if matches!(op, BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq) {
                     let resolved = self.engine.resolve(&left_ty);
+                    if self.is_rigid_generic(&resolved) {
+                        self.note_generic_req(&resolved, GenReqKind::Ordered(binop_symbol(op)), span);
+                    }
                     let ordered = resolved.is_numeric()
                         || matches!(
                             resolved,
@@ -12399,6 +12592,7 @@ impl TypeChecker {
                 // arithmetic branch (`|n| |x| x & n`).
                 if let Type::Var(_) = resolved {
                     if self.is_rigid_generic(&resolved) {
+                        self.note_generic_req(&resolved, GenReqKind::Integer(binop_symbol(op)), span);
                         return resolved;
                     }
                     let _ = self.engine.unify(&resolved, &Type::I64, span);
@@ -12682,11 +12876,26 @@ thread_local! {
     /// id tells modules apart, not which of them is the stdlib.)
     static STDLIB_FNS: std::cell::RefCell<std::collections::HashSet<String>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
+    /// Span file ids of the stdlib's own modules (B9).
+    static STDLIB_FILES: std::cell::RefCell<std::collections::HashSet<u32>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
 /// Forget the stdlib function names of the previous compile.
 pub fn reset_stdlib_fns() {
     STDLIB_FNS.with(|s| s.borrow_mut().clear());
+    STDLIB_FILES.with(|s| s.borrow_mut().clear());
+}
+
+/// Record that declarations with spans in file `file_id` are the stdlib's own.
+pub fn mark_stdlib_file(file_id: u32) {
+    STDLIB_FILES.with(|s| {
+        s.borrow_mut().insert(file_id);
+    });
+}
+
+fn is_stdlib_file(file_id: u32) -> bool {
+    STDLIB_FILES.with(|s| s.borrow().contains(&file_id))
 }
 
 /// Record that the merged function `name` was imported from the stdlib.
@@ -15813,6 +16022,79 @@ fn is_int_arith_builtin_name(name: &str) -> bool {
 }
 
 /// An integer literal, possibly negated.
+/// What a generic body requires of a type parameter (G3-N5/N6), checked at
+/// every instantiation once all bodies have been checked.
+#[derive(Clone, PartialEq, Debug)]
+enum GenReqKind {
+    /// An integer literal adopted the parameter (`x + 1`, `x < 0`).
+    IntLit(i64),
+    /// `- * / % **` or unary `-`.
+    Numeric(&'static str),
+    /// `+` between two values of the parameter: a number or `str`.
+    AddOrStr,
+    /// `< > <= >=` between two values of the parameter.
+    Ordered(&'static str),
+    /// `& | ^ << >>`.
+    Integer(&'static str),
+}
+
+#[derive(Clone, PartialEq, Debug)]
+struct GenReq {
+    kind: GenReqKind,
+    /// The operation in the generic body.
+    op_span: Span,
+    fn_name: String,
+}
+
+fn binop_symbol(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::Mod => "%",
+        BinOp::Pow => "**",
+        BinOp::Lt => "<",
+        BinOp::Gt => ">",
+        BinOp::LtEq => "<=",
+        BinOp::GtEq => ">=",
+        BinOp::Eq => "==",
+        BinOp::Neq => "!=",
+        BinOp::BitAnd => "&",
+        BinOp::BitOr => "|",
+        BinOp::BitXor => "^",
+        BinOp::Shl => "<<",
+        BinOp::Shr => ">>",
+        _ => "?",
+    }
+}
+
+/// The value of an integer literal, or of a negated one.
+fn int_literal_value(e: &Expr) -> Option<i64> {
+    match e {
+        Expr::IntLiteral { value, .. } => Some(*value),
+        Expr::UnaryOp { op: UnOp::Neg, operand, .. } => match operand.as_ref() {
+            Expr::IntLiteral { value, .. } => Some(value.wrapping_neg()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Does the literal `v` fit the integer type `t`?
+fn int_literal_fits(v: i64, t: &Type) -> bool {
+    match t {
+        Type::I8 => i8::try_from(v).is_ok(),
+        Type::I16 => i16::try_from(v).is_ok(),
+        Type::I32 => i32::try_from(v).is_ok(),
+        Type::U8 => u8::try_from(v).is_ok(),
+        Type::U16 => u16::try_from(v).is_ok(),
+        Type::U32 => u32::try_from(v).is_ok(),
+        Type::U64 | Type::U128 | Type::USize => v >= 0,
+        _ => true,
+    }
+}
+
 fn is_int_literal_expr(e: &Expr) -> bool {
     match e {
         Expr::IntLiteral { .. } => true,

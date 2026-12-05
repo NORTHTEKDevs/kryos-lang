@@ -44,6 +44,7 @@ extern {
 
 use std::string::{string_builder}
 
+@opaque
 struct Regex {
     handle: i64,
     pattern: str,

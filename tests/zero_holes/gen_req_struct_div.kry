@@ -1,0 +1,8 @@
+// expect-check: E0100
+// G3-N5: `x / 2` with a struct T segfaulted (JIT/CL) or failed the LLVM build.
+struct P { a: i64 }
+fn half<T>(x: T) -> T { return x / 2 }
+fn main() {
+    let p = half(P { a: 5 })
+    println("{p.a}")
+}

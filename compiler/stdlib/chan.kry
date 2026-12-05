@@ -25,6 +25,7 @@
 
 // --- Channel struct ----------------------------------------------------------
 
+@opaque
 struct Channel {
     raw: i64,
     capacity: i64,
@@ -280,6 +281,7 @@ fn pipe(source: Channel, dest: Channel) -> void {
 // channel-based mutex making the read-modify-write of the shared count atomic
 // across threads (channels are already thread-safe native queues). The 8-byte
 // cell is not reclaimed (no struct auto-drop) -- a small bounded per-group leak.
+@opaque
 struct ChanWaitGroup {
     count_cell: i64,
     lock_ch: Channel,

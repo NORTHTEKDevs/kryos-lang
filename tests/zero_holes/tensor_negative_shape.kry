@@ -1,0 +1,11 @@
+// expect-rc: 98
+// expect-err: negative dimension
+// B9: shape [-2, -3] has a positive element count (6), and transpose then
+// walked `-2 as usize` rows past the buffer.
+use std::tensor::{tensor_zeros, tensor_transpose}
+
+fn main() {
+    let t = tensor_zeros([-2, -3])
+    let u = tensor_transpose(t)
+    println(u)
+}

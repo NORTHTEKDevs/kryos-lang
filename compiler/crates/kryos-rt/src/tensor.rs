@@ -40,26 +40,77 @@ fn shape_layout(ndim: usize) -> Layout {
     Layout::from_size_align(ndim * 8, 8).unwrap()
 }
 
+/// Every live tensor, by address. A tensor handle is a plain `i64` in the
+/// std::tensor API, so any integer can be passed where one is expected; each
+/// native checks the handle is one this runtime allocated and has not freed
+/// before it dereferences it (LEDGER B9: an unchecked handle read and wrote
+/// arbitrary memory, and freed arbitrary addresses, with no capability).
+fn live_tensors() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
+    static LIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+        std::sync::OnceLock::new();
+    LIVE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn tensor_panic(msg: &str) -> ! {
+    crate::panic::kryos_panic(msg.as_ptr(), msg.len())
+}
+
 /// Allocate a new tensor with given shape. Data is zeroed.
+///
+/// Every dimension must be >= 0 and the element count must fit an
+/// allocation: the ops index the data by the dimensions, so a negative
+/// dimension (whose product can still be positive) or an overflowing
+/// product would let them walk past the buffer.
 unsafe fn alloc_tensor(shape: &[i64]) -> *mut KryosTensor {
     let ndim = shape.len();
-    let numel: i64 = shape.iter().product();
-    let numel_usize = numel.max(0) as usize;
+    let mut numel: i64 = 1;
+    for &d in shape {
+        if d < 0 {
+            tensor_panic(&format!("tensor: negative dimension {d} in shape {shape:?}"));
+        }
+        numel = match numel.checked_mul(d) {
+            Some(n) => n,
+            None => tensor_panic(&format!("tensor: shape {shape:?} has too many elements")),
+        };
+    }
+    let numel_usize = numel as usize;
+    let data_layout = match Layout::array::<f64>(numel_usize) {
+        Ok(l) => l,
+        Err(_) => tensor_panic(&format!("tensor: shape {shape:?} has too many elements")),
+    };
 
     let data = if numel_usize > 0 {
-        alloc_zeroed(tensor_layout(numel_usize)) as *mut f64
+        let d = alloc_zeroed(data_layout) as *mut f64;
+        if d.is_null() {
+            std::alloc::handle_alloc_error(data_layout);
+        }
+        d
     } else {
         ptr::null_mut()
     };
 
-    let shape_ptr = alloc(shape_layout(ndim)) as *mut i64;
-    ptr::copy_nonoverlapping(shape.as_ptr(), shape_ptr, ndim);
+    // A 0-d tensor has no dimensions: a zero-size allocation is undefined
+    // behaviour, so it gets a dangling (never dereferenced, never freed) one.
+    let shape_ptr = if ndim > 0 {
+        let sp = alloc(shape_layout(ndim)) as *mut i64;
+        if sp.is_null() {
+            std::alloc::handle_alloc_error(shape_layout(ndim));
+        }
+        ptr::copy_nonoverlapping(shape.as_ptr(), sp, ndim);
+        sp
+    } else {
+        ptr::NonNull::<i64>::dangling().as_ptr()
+    };
 
     let t = alloc(Layout::new::<KryosTensor>()) as *mut KryosTensor;
+    if t.is_null() {
+        std::alloc::handle_alloc_error(Layout::new::<KryosTensor>());
+    }
     (*t).data = data;
     (*t).shape = shape_ptr;
     (*t).ndim = ndim as i64;
     (*t).numel = numel;
+    live_tensors().lock().unwrap_or_else(|e| e.into_inner()).insert(t as usize);
     t
 }
 
@@ -71,6 +122,10 @@ fn read_shape(shape_ptr: *const i64, ndim: i64) -> Vec<i64> {
 }
 
 fn as_tensor(handle: i64) -> *mut KryosTensor {
+    let live = live_tensors().lock().unwrap_or_else(|e| e.into_inner()).contains(&(handle as usize));
+    if !live {
+        tensor_panic(&format!("tensor: {handle} is not a live tensor handle (never created, or already freed)"));
+    }
     handle as *mut KryosTensor
 }
 
@@ -491,7 +546,7 @@ pub unsafe extern "C" fn kryos_tensor_matmul(a: i64, b: i64) -> i64 {
         let k2 = *(*tb).shape as usize;
         let n = *(*tb).shape.add(1) as usize;
         if k != k2 {
-            return 0;
+            tensor_panic(&format!("tensor_matmul: inner dimensions differ ({k} vs {k2})"));
         }
         let shape = [m as i64, n as i64];
         let out = alloc_tensor(&shape);
@@ -511,6 +566,9 @@ pub unsafe extern "C" fn kryos_tensor_matmul(a: i64, b: i64) -> i64 {
     if a_ndim == 2 && b_ndim == 1 {
         let m = *(*ta).shape as usize;
         let k = *(*ta).shape.add(1) as usize;
+        if (*tb).numel as usize != k {
+            tensor_panic(&format!("tensor_matmul: inner dimensions differ ({k} vs {})", (*tb).numel));
+        }
         let shape = [m as i64];
         let out = alloc_tensor(&shape);
         for i in 0..m {
@@ -526,6 +584,9 @@ pub unsafe extern "C" fn kryos_tensor_matmul(a: i64, b: i64) -> i64 {
     // 1D x 1D: dot product -> scalar (1-element tensor)
     if a_ndim == 1 && b_ndim == 1 {
         let n = (*ta).numel as usize;
+        if (*tb).numel as usize != n {
+            tensor_panic(&format!("tensor_matmul: vector lengths differ ({n} vs {})", (*tb).numel));
+        }
         let shape = [1i64];
         let out = alloc_tensor(&shape);
         let mut sum = 0.0;
@@ -536,7 +597,7 @@ pub unsafe extern "C" fn kryos_tensor_matmul(a: i64, b: i64) -> i64 {
         return out as i64;
     }
 
-    0 // unsupported combination
+    tensor_panic(&format!("tensor_matmul: unsupported operand ranks ({a_ndim}-d x {b_ndim}-d)"))
 }
 
 /// Transpose a 2D tensor.
@@ -589,7 +650,7 @@ pub unsafe extern "C" fn kryos_tensor_reshape(
         if s == -1 {
             infer_idx = Some(i);
         } else {
-            known_prod *= s;
+            known_prod = known_prod.wrapping_mul(s);
         }
     }
     if let Some(idx) = infer_idx {
@@ -648,8 +709,10 @@ pub unsafe extern "C" fn kryos_tensor_softmax(h: i64, _dim: i64) -> i64 {
         }
     } else {
         // Per-row softmax for 2D.
-        let rows = shape[0] as usize;
+        // Every row of the LAST dimension: numel / cols rows (for 3-d and
+        // up, shape[0] rows covered only the first slice).
         let cols = shape[ndim - 1] as usize;
+        let rows = if cols == 0 { 0 } else { n / cols };
         for r in 0..rows {
             let off = r * cols;
             let mut max_val = f64::NEG_INFINITY;
@@ -684,9 +747,17 @@ pub unsafe extern "C" fn kryos_tensor_cross_entropy(logits: i64, targets: i64) -
     // and an out-of-bounds data index -> SIGSEGV. Guard on ndim.
     let (batch, classes) = if (*tl).ndim >= 2 {
         (*(*tl).shape as usize, *(*tl).shape.add(1) as usize)
-    } else {
+    } else if (*tl).ndim == 1 {
         (1usize, *(*tl).shape as usize)
+    } else {
+        (1usize, (*tl).numel as usize)
     };
+    if ((*tt).numel as usize) < batch {
+        tensor_panic(&format!(
+            "tensor_cross_entropy: {} targets for a batch of {batch}",
+            (*tt).numel
+        ));
+    }
     let probs = as_tensor(probs_h);
     let mut loss = 0.0f64;
     for b in 0..batch {
@@ -696,6 +767,7 @@ pub unsafe extern "C" fn kryos_tensor_cross_entropy(logits: i64, targets: i64) -
             loss -= p.max(1e-12).ln();
         }
     }
+    kryos_tensor_free(probs_h);
     (loss / batch as f64).to_bits() as i64
 }
 
@@ -792,6 +864,7 @@ pub unsafe extern "C" fn kryos_tensor_free(h: i64) {
         return;
     }
     let t = as_tensor(h);
+    live_tensors().lock().unwrap_or_else(|e| e.into_inner()).remove(&(h as usize));
     let n = (*t).numel as usize;
     if !(*t).data.is_null() && n > 0 {
         dealloc((*t).data as *mut u8, tensor_layout(n));

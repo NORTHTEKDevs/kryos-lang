@@ -1,0 +1,7 @@
+// expect-check: E0505
+// C05 shape: a Regex handle forged from an integer reached the native with a freed or foreign token.
+use std::re::{Regex, compile}
+fn main() {
+    let r = Regex { handle: 1, pattern: "a", dropped: false }
+    println("{r.pattern}")
+}
