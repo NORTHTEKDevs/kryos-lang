@@ -1,0 +1,8 @@
+// expect-check: E0100
+// G4 round 5: `x as str` with `x: T` skipped the closed cast set (`f(7)` read 7 as a string).
+fn f<T>(x: T) -> str {
+    return x as str
+}
+fn main() {
+    println(f(7))
+}

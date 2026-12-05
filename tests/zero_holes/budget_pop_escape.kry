@@ -1,0 +1,19 @@
+// expect-out: left 1 | try1=0 | try2=1 | after 0 | try3=1
+// G4 round 5: a user `extern` of `kryos_budget_pop_to(0)` deleted the enclosing `@budget(calls = 1)` frame.
+extern {
+    fn kryos_budget_try_call() -> i64
+    fn kryos_budget_pop_to(depth: i64)
+    fn kryos_budget_remaining_calls() -> i64
+}
+@budget(calls = 1)
+fn agent() {
+    println("left " + to_string(kryos_budget_remaining_calls()))
+    println("try1=" + to_string(kryos_budget_try_call()))
+    println("try2=" + to_string(kryos_budget_try_call()))
+    kryos_budget_pop_to(0)
+    println("after " + to_string(kryos_budget_remaining_calls()))
+    println("try3=" + to_string(kryos_budget_try_call()))
+}
+fn main() {
+    agent()
+}

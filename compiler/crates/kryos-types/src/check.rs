@@ -380,6 +380,9 @@ pub struct TypeChecker {
     /// G4 round 4: binary operands; an `any` beside a heap-handle operand
     /// (`"pre" + a`, `s == a`) is used as that handle.
     any_binops: Vec<(Type, Type, Span)>,
+    /// G4 round 5: `as` casts whose source or target was not yet known (or
+    /// was `any`) when checked; judged against the closed cast set at the end.
+    pending_casts: Vec<(Type, Type, Span)>,
     /// LEDGER item 6: what each call-site type var was bound to through the
     /// arguments (see `AnyWitness`).
     any_witnesses: Vec<AnyWitness>,
@@ -1155,6 +1158,7 @@ impl TypeChecker {
             deferred_global_any: Vec::new(),
             any_operands: Vec::new(),
             any_binops: Vec::new(),
+            pending_casts: Vec::new(),
             any_witnesses: Vec::new(),
             current_any_scope: None,
             any_ret_exempt: false,
@@ -2290,6 +2294,48 @@ impl TypeChecker {
             }
         }
         self.diagnostics.extend(out);
+    }
+
+    /// End-of-check (G4 round 5): the `as` casts left open by inference. `any
+    /// as str` (or as an array, map, struct, generic `T`) rebuilt a handle
+    /// from an integer; a cast through a type variable skipped the closed
+    /// cast set entirely.
+    fn judge_pending_casts(&mut self) {
+        let pending = std::mem::take(&mut self.pending_casts);
+        let had_errors = self.diagnostics.iter().any(|d| d.is_error());
+        let scalar = |t: &Type| {
+            matches!(
+                t,
+                Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 | Type::U8 | Type::U16
+                    | Type::U32 | Type::U64 | Type::U128 | Type::F32 | Type::F64 | Type::Bool
+                    | Type::Char | Type::USize | Type::ISize
+            )
+        };
+        let ptr_like = |t: &Type| {
+            matches!(t, Type::Pointer { .. } | Type::Reference { .. } | Type::Shared { .. } | Type::Weak { .. })
+        };
+        let mut seen = std::collections::HashSet::new();
+        for (src, dst, span) in pending {
+            let (s, d) = (self.engine.resolve(&src), self.engine.resolve(&dst));
+            if matches!(d, Type::Error) || !seen.insert(span) {
+                // `x as any`: judged as a store into an `any` slot.
+                continue;
+            }
+            if matches!(s, Type::Error) {
+                if !had_errors && (Self::is_handle_type(&d) || matches!(d, Type::Var(_))) {
+                    self.diagnostics.push(Self::any_operand_diag(&format!("the source of a cast to `{d}`"), span));
+                }
+                continue;
+            }
+            if s == d || ptr_like(&s) || ptr_like(&d) || (scalar(&s) && scalar(&d)) {
+                continue;
+            }
+            self.error_with_code(
+                format!("cannot cast `{s}` to `{d}` -- the cast set is integer<->integer, integer<->float, bool->integer, and char<->integer; a generic type parameter can be instantiated with any type, so a cast from or to one is outside the set"),
+                span,
+                kryos_errors::codes::E0100,
+            );
+        }
     }
 
     fn any_operand_diag(what: &str, span: Span) -> Diagnostic {
@@ -4513,6 +4559,32 @@ impl TypeChecker {
         }
     }
 
+    /// Every requirement recorded on a variable that resolves to the same root
+    /// as `id`. A requirement is keyed by the variable it was noted on, which
+    /// may be a body variable unified with the signature's only later
+    /// (`return n as T` notes `T`'s body variable before the `return` joins
+    /// it to the signature's result), so a lookup by raw id would miss it.
+    fn reqs_for_var(&self, id: u32) -> Option<Vec<GenReq>> {
+        let root = self.engine.resolve(&Type::Var(id));
+        let mut out: Vec<GenReq> = Vec::new();
+        let mut keys: Vec<u32> = self.generic_reqs.keys().copied().collect();
+        keys.sort_unstable();
+        // `id` first, so its own requirements keep their recorded order.
+        keys.retain(|k| *k != id);
+        keys.insert(0, id);
+        for k in keys {
+            let Some(reqs) = self.generic_reqs.get(&k) else { continue };
+            if k == id || self.engine.resolve(&Type::Var(k)) == root {
+                for r in reqs {
+                    if !out.contains(r) {
+                        out.push(r.clone());
+                    }
+                }
+            }
+        }
+        if out.is_empty() { None } else { Some(out) }
+    }
+
     /// `instantiate_sig`, recording the instantiation for the post-pass check
     /// of the generic body's requirements (G3-N5/N6).
     fn inst_sig_at(
@@ -4537,7 +4609,7 @@ impl TypeChecker {
             let mut changed = false;
             for (var_map, _, caller_rigid) in &insts {
                 for (old, new) in var_map {
-                    let Some(reqs) = self.generic_reqs.get(old).cloned() else { continue };
+                    let Some(reqs) = self.reqs_for_var(*old) else { continue };
                     let Type::Var(root) = self.engine.resolve(&Type::Var(*new)) else { continue };
                     let targets: Vec<u32> = caller_rigid
                         .iter()
@@ -4562,7 +4634,7 @@ impl TypeChecker {
         let mut reported: std::collections::HashSet<(Span, Span)> = std::collections::HashSet::new();
         for (var_map, call_span, caller_rigid) in &insts {
             for (old, new) in var_map {
-                let Some(reqs) = self.generic_reqs.get(old).cloned() else { continue };
+                let Some(reqs) = self.reqs_for_var(*old) else { continue };
                 let mut t = self.engine.resolve(&Type::Var(*new));
                 if let Type::Var(root) = t {
                     if caller_rigid
@@ -12641,7 +12713,21 @@ impl TypeChecker {
                 }
                 let inference_pending = matches!(rsrc, Type::Var(_) | Type::Error)
                     || matches!(rdst, Type::Var(_) | Type::Error);
-                if !inference_pending {
+                let rigid_src = self.is_rigid_generic(&rsrc);
+                let rigid_dst = self.is_rigid_generic(&rdst);
+                if rigid_src && is_scalar_castable(&rdst) {
+                    // `x as f64` with `x: T`: reads `x`'s bits as a number. For a
+                    // handle instantiation that discloses an address and grants no
+                    // access (the `handle -> any -> i64` ruling), and an impl's
+                    // requirement would reject every `GmBox<str>` for one unused
+                    // method, so it stays allowed.
+                } else if rigid_dst && is_scalar_castable(&rsrc) {
+                    // `n as T`: a number becomes a `T`; a handle instantiation
+                    // would forge one, so every instantiation must be numeric.
+                    self.note_generic_req(&rdst, GenReqKind::Numeric("as"), *span);
+                } else if inference_pending {
+                    self.pending_casts.push((src.clone(), dst.clone(), *span));
+                } else {
                     let ptr_cast = is_ptr_like(&rsrc) || is_ptr_like(&rdst);
                     let scalar_cast =
                         is_scalar_castable(&rsrc) && is_scalar_castable(&rdst);
@@ -12889,6 +12975,22 @@ impl TypeChecker {
         match op {
             // Arithmetic: both sides must be the same numeric type.
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow => {
+                // G4 round 5: integer `**` is the runtime's i64 `kryos_ipow`;
+                // a narrower operand reached codegen with the wrong width (the
+                // JIT failed to compile), and a type parameter could be any.
+                if op == BinOp::Pow {
+                    for t in [&left_ty, &right_ty] {
+                        let r = self.engine.resolve(t);
+                        if (r.is_integer() && r != Type::I64) || self.is_rigid_var(&r) {
+                            self.error_with_code(
+                                format!("`**` on integers is defined for `i64` only, found `{r}`; convert with `as i64` (and back with an explicit narrowing cast)"),
+                                span,
+                                kryos_errors::codes::E0100,
+                            );
+                            return Type::Error;
+                        }
+                    }
+                }
                 // Special case: array concatenation with +.
                 if op == BinOp::Add {
                     let resolved_left = self.engine.resolve(&left_ty);
@@ -15860,6 +15962,7 @@ fn type_check_with_lambda_params_inner(
     checker.report_unbound_generic_calls();
     checker.judge_deferred_global_any();
     checker.report_any_flows();
+    checker.judge_pending_casts();
     checker.report_any_operands();
 
     // `KRYOS_DUMP_FN_EFFECTS=1` debug dump (Stage 1 -- capability-typed fn

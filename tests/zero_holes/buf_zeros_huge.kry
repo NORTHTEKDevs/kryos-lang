@@ -1,0 +1,8 @@
+// expect-rc: 98
+// expect-err: buf_write_zeros: cannot allocate
+// G4 round 5: a huge `buf_write_zeros` count aborted the process in the allocator.
+fn main() {
+    let b = buf_new(0)
+    buf_write_zeros(b, 1125899906842624)
+    println(to_string(buf_len(b)))
+}

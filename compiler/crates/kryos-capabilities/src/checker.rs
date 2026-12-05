@@ -7192,9 +7192,68 @@ impl CapabilityChecker {
             }
         }
 
+        // Pass 1c (G4 round 5): a `to_string` method runs implicitly.
+        self.check_implicit_to_string(&module.declarations);
+
         // Pass 2: walk the AST and enforce capability rules.
         for decl in &module.declarations {
             self.check_decl(decl);
+        }
+    }
+
+    /// G4 round 5: string interpolation (`"{s}"`), `println(s)`, `print`,
+    /// `assert_eq` and the formatting of a value nested in an array, map,
+    /// tuple or enum call a type's `to_string` method with no call site this
+    /// pass can see (and through a generic `"{v}"`, no type either), so its
+    /// capabilities were never charged to anyone: a `to_string` that wrote a
+    /// file ran from a `main` with no capability, even under
+    /// `--strict-capabilities`. A `to_string` method must therefore need no
+    /// capability at all.
+    fn check_implicit_to_string(&mut self, declarations: &[Decl]) {
+        for decl in declarations {
+            let (methods, owners) = match decl {
+                Decl::Impl { target, generics, methods, .. } => {
+                    (methods, self.impl_method_ctx(target, generics).qowners)
+                }
+                Decl::Trait { name, generics, methods, .. } => {
+                    (methods, self.trait_method_ctx(name, generics).qowners)
+                }
+                _ => continue,
+            };
+            for m in methods {
+                let Decl::Function { name, annotations, span, .. } = m else { continue };
+                if name != "to_string" {
+                    continue;
+                }
+                let mut caps = CapabilitySet::from_annotations(annotations);
+                if owners.is_empty() {
+                    if let Some(c) = self.fn_capabilities.get(name.as_str()) {
+                        caps = caps.union(c);
+                    }
+                }
+                for owner in &owners {
+                    if let Some(c) = self.fn_capabilities.get(&Self::qkey(owner, name)) {
+                        caps = caps.union(c);
+                    }
+                }
+                if caps.is_empty() {
+                    continue;
+                }
+                let names: Vec<String> = caps.iter().map(|c| c.to_string()).collect();
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "a `to_string` method may not use capabilities (this one needs [{}])",
+                        names.join(", ")
+                    ))
+                    .with_label(*span, "`to_string` needs a capability")
+                    .with_note(
+                        "string interpolation, `println`, `print` and `assert_eq` call `to_string` implicitly, \
+                         where no caller's capabilities are checked; do the effect in a separately named method"
+                            .to_string(),
+                    )
+                    .with_code(kryos_errors::codes::E0507),
+                );
+            }
         }
     }
 

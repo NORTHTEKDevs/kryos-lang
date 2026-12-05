@@ -349,6 +349,14 @@ impl JitCompiler {
             kryos_rt::budget::kryos_budget_push_usd as *const u8,
         );
         jit_builder.symbol(
+            "kryos_budget_frame_push",
+            kryos_rt::budget::kryos_budget_frame_push as *const u8,
+        );
+        jit_builder.symbol(
+            "kryos_budget_frame_pop",
+            kryos_rt::budget::kryos_budget_frame_pop as *const u8,
+        );
+        jit_builder.symbol(
             "kryos_budget_charge_usd_micros",
             kryos_rt::budget::kryos_budget_charge_usd_micros as *const u8,
         );
@@ -2464,6 +2472,8 @@ fn declare_runtime_builtins<M: Module>(
     decl!("kryos_budget_remaining_tokens", "kryos_budget_remaining_tokens", sig(0));
     decl!("kryos_budget_remaining_calls", "kryos_budget_remaining_calls", sig(0));
     decl!("kryos_budget_push_usd", "kryos_budget_push_usd", sig(3));
+    decl!("kryos_budget_frame_push", "kryos_budget_frame_push", sig(3));
+    decl!("kryos_budget_frame_pop", "kryos_budget_frame_pop", sig(1));
     decl!("kryos_budget_charge_usd_micros", "kryos_budget_charge_usd_micros", sig(1));
     decl!("kryos_budget_remaining_usd_micros", "kryos_budget_remaining_usd_micros", sig(0));
 

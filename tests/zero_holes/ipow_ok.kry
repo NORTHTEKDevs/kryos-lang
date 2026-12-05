@@ -1,0 +1,9 @@
+// expect-out: 1024 | -27 | 1 | 9223372036854775807
+// G4 round 5: control: in-range `**` (and the largest i64 power) still computes.
+fn main() {
+    let b = 2
+    println(b ** 10)
+    println((0 - 3) ** 3)
+    println(5 ** 0)
+    println(2 ** 62 - 1 + 2 ** 62)
+}

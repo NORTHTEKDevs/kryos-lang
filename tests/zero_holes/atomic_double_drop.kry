@@ -1,0 +1,10 @@
+// expect-rc: 98
+// expect-err: not a live mutex handle
+// G4 round 5: dropping an `AtomicInt` twice freed its cell twice (heap corruption, rc 127).
+use std::sync::{atomic_int, AtomicInt}
+fn main() {
+    let a = atomic_int(5)
+    a.drop()
+    a.drop()
+    println("after double drop")
+}

@@ -1249,7 +1249,7 @@ fn inject_budget_frames(func: &mut MirFunction, annotations: &[ast::Annotation])
         Instruction::Assign {
             dest: depth,
             value: RValue::Call {
-                func: "kryos_budget_push_usd".into(),
+                func: "kryos_budget_frame_push".into(),
                 args: vec![
                     Operand::Constant(Constant::Int(tokens)),
                     Operand::Constant(Constant::Int(calls)),
@@ -1263,7 +1263,7 @@ fn inject_budget_frames(func: &mut MirFunction, annotations: &[ast::Annotation])
             block.instructions.push(Instruction::Assign {
                 dest: scratch,
                 value: RValue::Call {
-                    func: "kryos_budget_pop_to".into(),
+                    func: "kryos_budget_frame_pop".into(),
                     args: vec![Operand::Local(depth)],
                 },
             });
@@ -20087,6 +20087,28 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                         stmts: vec![ast::Stmt::Expr { expr: e, span }],
                         span,
                     };
+                    // G4 round 5: two unequal values can format to the same
+                    // text (a type's own `to_string`); the mismatch branch then
+                    // marks the left text so the string comparison still fails.
+                    let differs = ast::Expr::IfExpr {
+                        condition: Box::new(ast::Expr::BinaryOp {
+                            op: ast::BinOp::Eq,
+                            left: Box::new(ts(&args[0])),
+                            right: Box::new(ts(&args[1])),
+                            span,
+                        }),
+                        then_branch: tail(ast::Expr::BinaryOp {
+                            op: ast::BinOp::Add,
+                            left: Box::new(ts(&args[0])),
+                            right: Box::new(ast::Expr::StringLiteral {
+                                value: " (unequal values with the same text)".to_string(),
+                                span,
+                            }),
+                            span,
+                        }),
+                        else_branch: Some(tail(ts(&args[0]))),
+                        span,
+                    };
                     let left = ast::Expr::IfExpr {
                         condition: Box::new(ast::Expr::BinaryOp {
                             op: ast::BinOp::Eq,
@@ -20095,7 +20117,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                             span,
                         }),
                         then_branch: tail(ts(&args[1])),
-                        else_branch: Some(tail(ts(&args[0]))),
+                        else_branch: Some(tail(differs)),
                         span,
                     };
                     // The two formatted strings are hidden `let`s too, so

@@ -60,7 +60,7 @@ pub extern "C" fn kryos_builtin_len(collection: i64) -> i64 {
     unsafe { *(collection as *const i64) }
 }
 
-/// Generic `to_string()` — converts an i64 value to a KryosString.
+/// Generic `to_string()` - converts an i64 value to a KryosString.
 /// This is the default; callers that know the type should use the
 /// specific variants (kryos_f64_to_string, kryos_bool_to_string).
 #[no_mangle]
@@ -86,15 +86,26 @@ pub extern "C" fn kryos_ipow(base: i64, exp: i64) -> i64 {
             0
         };
     }
+    // v1.4: `**` traps on overflow like `+ - *` (it wrapped: `2 ** 64` was 0).
+    // `b` is squared only while bits of `e` remain, so a final unused square
+    // that overflows does not trap.
     let mut result: i64 = 1;
     let mut b = base;
     let mut e = exp as u64;
     while e > 0 {
         if e & 1 == 1 {
-            result = result.wrapping_mul(b);
+            result = match result.checked_mul(b) {
+                Some(v) => v,
+                None => kryos_overflow_panic(7, 64, 0),
+            };
         }
-        b = b.wrapping_mul(b);
         e >>= 1;
+        if e > 0 {
+            b = match b.checked_mul(b) {
+                Some(v) => v,
+                None => kryos_overflow_panic(7, 64, 0),
+            };
+        }
     }
     result
 }
@@ -169,7 +180,7 @@ pub extern "C" fn kryos_bool_to_string(value: i64) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// Print functions — handle both KryosString pointers and integers
+// Print functions - handle both KryosString pointers and integers
 // ---------------------------------------------------------------------------
 
 /// Print a KryosString followed by a newline.
@@ -199,7 +210,7 @@ pub extern "C" fn kryos_print_str(handle: i64) {
         return;
     }
     print!("{text}");
-    // No newline means the line-buffered stdout may never flush this —
+    // No newline means the line-buffered stdout may never flush this - 
     // and neither exit path (JIT trampoline return, AOT exit()) runs the
     // Rust stdout destructor, so unflushed output would be silently lost.
     let _ = std::io::Write::flush(&mut std::io::stdout());
@@ -265,7 +276,7 @@ pub extern "C" fn kryos_print_int(value: i64) {
 }
 
 // ---------------------------------------------------------------------------
-// Channel wrappers — i64-based API for codegen simplicity
+// Channel wrappers - i64-based API for codegen simplicity
 // ---------------------------------------------------------------------------
 
 /// Create a new channel for i64-sized elements.
@@ -305,7 +316,7 @@ pub extern "C" fn kryos_chan_drop_i64(handle: i64) {
     crate::channel::kryos_chan_drop(handle as *mut u8);
 }
 
-/// Non-blocking receive — status only.
+/// Non-blocking receive - status only.
 /// Returns: 1 = data received (retrieve with `kryos_chan_last_recv_i64`),
 ///          0 = no data available, -1 = channel closed or error.
 /// The received value is stored in thread-local storage.
@@ -343,7 +354,7 @@ std::thread_local! {
 }
 
 // ---------------------------------------------------------------------------
-// Actor runtime wrappers — i64-based API for codegen simplicity
+// Actor runtime wrappers - i64-based API for codegen simplicity
 // ---------------------------------------------------------------------------
 
 /// Spawn an actor. `dispatch_fn_ptr` is the actor's message dispatch loop
@@ -388,7 +399,7 @@ pub extern "C" fn kryos_actor_unlock_i64(actor_id: i64) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// Ergonomic builtins — high-level operations on KryosString handles
+// Ergonomic builtins - high-level operations on KryosString handles
 // ---------------------------------------------------------------------------
 
 /// Read an entire file to a KryosString.
@@ -677,10 +688,10 @@ pub extern "C" fn kryos_builtin_type_of(_value: i64) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// String character builtins — char_code, char_from, substr
+// String character builtins - char_code, char_from, substr
 // ---------------------------------------------------------------------------
 
-/// `char_code(s)` — Return the Unicode code point of the first character
+/// `char_code(s)` - Return the Unicode code point of the first character
 /// of a KryosString. Returns 0 for an empty or null string.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_char_code(s_handle: i64) -> i64 {
@@ -700,7 +711,7 @@ pub extern "C" fn kryos_builtin_char_code(s_handle: i64) -> i64 {
     }
 }
 
-/// `char_from(n)` — Create a single-character KryosString from a Unicode code
+/// `char_from(n)` - Create a single-character KryosString from a Unicode code
 /// point. Returns an empty string if the code point is invalid.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_char_from(code: i64) -> i64 {
@@ -720,7 +731,7 @@ pub extern "C" fn kryos_builtin_char_from(code: i64) -> i64 {
     }
 }
 
-/// `substr(s, start, end)` — Extract a substring [start..end).
+/// `substr(s, start, end)` - Extract a substring [start..end).
 /// Delegates to `kryos_string_slice`.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_substr(s_handle: i64, start: i64, end: i64) -> i64 {
@@ -733,11 +744,11 @@ pub extern "C" fn kryos_builtin_substr(s_handle: i64, start: i64, end: i64) -> i
 }
 
 // ---------------------------------------------------------------------------
-// String utility builtins — contains, starts_with, ends_with, trim,
+// String utility builtins - contains, starts_with, ends_with, trim,
 // to_upper, to_lower, replace
 // ---------------------------------------------------------------------------
 
-/// `contains(haystack, needle)` — Check if haystack contains needle.
+/// `contains(haystack, needle)` - Check if haystack contains needle.
 /// Returns 1 (true) or 0 (false).
 #[no_mangle]
 pub extern "C" fn kryos_builtin_contains(haystack: i64, needle: i64) -> i64 {
@@ -775,7 +786,7 @@ pub extern "C" fn kryos_builtin_contains(haystack: i64, needle: i64) -> i64 {
     unsafe { crate::string::kryos_string_contains(ks_h, ks_n) }
 }
 
-/// `starts_with(s, prefix)` — Check if s starts with prefix.
+/// `starts_with(s, prefix)` - Check if s starts with prefix.
 /// Returns 1 (true) or 0 (false).
 #[no_mangle]
 pub extern "C" fn kryos_builtin_starts_with(s: i64, prefix: i64) -> i64 {
@@ -787,7 +798,7 @@ pub extern "C" fn kryos_builtin_starts_with(s: i64, prefix: i64) -> i64 {
     unsafe { crate::string::kryos_string_starts_with(ks_s, ks_p) }
 }
 
-/// `ends_with(s, suffix)` — Check if s ends with suffix.
+/// `ends_with(s, suffix)` - Check if s ends with suffix.
 /// Returns 1 (true) or 0 (false).
 #[no_mangle]
 pub extern "C" fn kryos_builtin_ends_with(s: i64, suffix: i64) -> i64 {
@@ -799,7 +810,7 @@ pub extern "C" fn kryos_builtin_ends_with(s: i64, suffix: i64) -> i64 {
     unsafe { crate::string::kryos_string_ends_with(ks_s, ks_sf) }
 }
 
-/// `trim(s)` — Trim whitespace from both ends, returning a new string.
+/// `trim(s)` - Trim whitespace from both ends, returning a new string.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_trim(s: i64) -> i64 {
     if s == 0 {
@@ -809,7 +820,7 @@ pub extern "C" fn kryos_builtin_trim(s: i64) -> i64 {
     unsafe { crate::string::kryos_string_trim(ks) as i64 }
 }
 
-/// `to_upper(s)` — Convert string to uppercase, returning a new string.
+/// `to_upper(s)` - Convert string to uppercase, returning a new string.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_to_upper(s: i64) -> i64 {
     if s == 0 {
@@ -819,7 +830,7 @@ pub extern "C" fn kryos_builtin_to_upper(s: i64) -> i64 {
     unsafe { crate::string::kryos_string_to_upper(ks) as i64 }
 }
 
-/// `to_lower(s)` — Convert string to lowercase, returning a new string.
+/// `to_lower(s)` - Convert string to lowercase, returning a new string.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_to_lower(s: i64) -> i64 {
     if s == 0 {
@@ -829,7 +840,7 @@ pub extern "C" fn kryos_builtin_to_lower(s: i64) -> i64 {
     unsafe { crate::string::kryos_string_to_lower(ks) as i64 }
 }
 
-/// `replace(s, from, to)` — Replace all occurrences of `from` with `to`,
+/// `replace(s, from, to)` - Replace all occurrences of `from` with `to`,
 /// returning a new string.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_replace(s: i64, from: i64, to_str: i64) -> i64 {
@@ -846,7 +857,7 @@ pub extern "C" fn kryos_builtin_replace(s: i64, from: i64, to_str: i64) -> i64 {
 // String split / join builtins
 // ---------------------------------------------------------------------------
 
-/// `split(s, delimiter)` — Split a string by delimiter, returning a [str] array.
+/// `split(s, delimiter)` - Split a string by delimiter, returning a [str] array.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_split(s: i64, delimiter: i64) -> i64 {
     if s == 0 || delimiter == 0 {
@@ -868,7 +879,7 @@ pub extern "C" fn kryos_builtin_split(s: i64, delimiter: i64) -> i64 {
     }
 }
 
-/// `join(arr, separator)` — Join an array of strings with a separator, returning a new string.
+/// `join(arr, separator)` - Join an array of strings with a separator, returning a new string.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_join(arr_handle: i64, sep: i64) -> i64 {
     if arr_handle == 0 {
@@ -899,7 +910,7 @@ pub extern "C" fn kryos_builtin_join(arr_handle: i64, sep: i64) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// Math builtins — sin, cos, tan, log, log2, log10
+// Math builtins - sin, cos, tan, log, log2, log10
 // ---------------------------------------------------------------------------
 
 #[no_mangle]
@@ -933,10 +944,10 @@ pub extern "C" fn kryos_builtin_log10(x: f64) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
-// Numeric conversion builtins — int, float
+// Numeric conversion builtins - int, float
 // ---------------------------------------------------------------------------
 
-/// `int(x)` — Identity on integers (everything is i64 at runtime).
+/// `int(x)` - Identity on integers (everything is i64 at runtime).
 /// When called on a float bit-pattern, reinterprets as f64 and truncates.
 /// The type checker will dispatch the correct variant based on the source type.
 #[no_mangle]
@@ -944,29 +955,29 @@ pub extern "C" fn kryos_builtin_int(value: i64) -> i64 {
     value
 }
 
-/// `int` for float arguments — truncate f64 to i64.
+/// `int` for float arguments - truncate f64 to i64.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_int_from_float(value: f64) -> i64 {
     value as i64
 }
 
-/// `float(x)` — Convert an integer to f64, return as bit-pattern i64.
+/// `float(x)` - Convert an integer to f64, return as bit-pattern i64.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_float(value: i64) -> i64 {
     (value as f64).to_bits() as i64
 }
 
-/// `float` for float arguments — identity (already f64 bits).
+/// `float` for float arguments - identity (already f64 bits).
 #[no_mangle]
 pub extern "C" fn kryos_builtin_float_from_float(value: f64) -> i64 {
     value.to_bits() as i64
 }
 
 // ---------------------------------------------------------------------------
-// Array builtins — push, pop
+// Array builtins - push, pop
 // ---------------------------------------------------------------------------
 
-/// `push(arr, val)` — Append a value to an array. Returns the array handle.
+/// `push(arr, val)` - Append a value to an array. Returns the array handle.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_push(arr_handle: i64, val: i64) -> i64 {
     if arr_handle == 0 {
@@ -977,7 +988,7 @@ pub extern "C" fn kryos_builtin_push(arr_handle: i64, val: i64) -> i64 {
     arr_handle
 }
 
-/// `pop(arr)` — Remove and return the last element of an array.
+/// `pop(arr)` - Remove and return the last element of an array.
 /// Returns 0 if the array is empty or null.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_pop(arr_handle: i64) -> i64 {
@@ -998,10 +1009,10 @@ pub extern "C" fn kryos_builtin_pop(arr_handle: i64) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// String indexing — get single character as a new KryosString
+// String indexing - get single character as a new KryosString
 // ---------------------------------------------------------------------------
 
-/// `kryos_string_char_at(s, idx)` — Return a single-character substring at
+/// `kryos_string_char_at(s, idx)` - Return a single-character substring at
 /// the given byte index. Used by `s[i]` on strings.
 #[no_mangle]
 pub extern "C" fn kryos_string_char_at(s_handle: i64, idx: i64) -> i64 {
@@ -1009,7 +1020,7 @@ pub extern "C" fn kryos_string_char_at(s_handle: i64, idx: i64) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// ARC runtime wrappers — i64-based API for codegen simplicity
+// ARC runtime wrappers - i64-based API for codegen simplicity
 // ---------------------------------------------------------------------------
 
 /// Allocate an ARC-managed object. `size` is the payload size in bytes.
@@ -1089,7 +1100,7 @@ pub extern "C" fn kryos_arc_set_drop_i64(ptr: i64, drop_fn: i64) {
 }
 
 // ---------------------------------------------------------------------------
-// Runtime checks — division by zero
+// Runtime checks - division by zero
 // ---------------------------------------------------------------------------
 
 /// Check for integer division by zero at runtime.
@@ -1105,7 +1116,7 @@ pub extern "C" fn kryos_check_div_zero_i64(divisor: i64) {
 
 /// Guard for signed integer division/modulo: panics on a zero divisor and on
 /// the one overflowing case (`MIN(bits) / -1`), which sdiv/srem cannot
-/// represent — without this it raises a hardware exception (silent crash,
+/// represent - without this it raises a hardware exception (silent crash,
 /// no diagnostic) on both backends. `bits` is the operand width (8..64);
 /// operands arrive sign-extended to i64.
 #[no_mangle]
@@ -1126,7 +1137,7 @@ pub extern "C" fn kryos_check_sdiv_i64(dividend: i64, divisor: i64, bits: i64) {
     }
 }
 
-/// Check for float division by zero — intentional no-op.
+/// Check for float division by zero - intentional no-op.
 /// IEEE 754 float division by zero produces inf/nan, which is expected behavior.
 #[no_mangle]
 pub extern "C" fn kryos_check_div_zero_f64(_divisor: f64) {
@@ -1232,6 +1243,7 @@ pub extern "C" fn kryos_overflow_panic(op: i64, bits: i64, unsigned: i64) -> ! {
             )
         }
         3 => format!("integer overflow: negation of {ty}"),
+        7 => format!("integer overflow: `**` on {ty} (compute in f64 with `as f64` for intended large results)"),
         6 => format!("integer overflow: abs of the minimum {ty} (its magnitude does not fit {ty})"),
         _ => {
             let sym = if op == 4 { "<<" } else { ">>" };
@@ -1401,7 +1413,14 @@ pub unsafe extern "C" fn kryos_buf_write_str(handle: i64, s_handle: i64) {
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_write_zeros(handle: i64, count: i64) {
     let mut buf = buf_at(handle);
-    let new_len = buf.data.len() + count.max(0) as usize;
+    let add = count.max(0) as usize;
+    // G4 round 5: a huge count aborted the process in the allocator.
+    if buf.data.try_reserve(add).is_err() {
+        drop(buf);
+        let msg = format!("buf_write_zeros: cannot allocate {add} more bytes");
+        crate::panic::kryos_panic(msg.as_ptr(), msg.len());
+    }
+    let new_len = buf.data.len() + add;
     buf.data.resize(new_len, 0);
 }
 
@@ -1411,7 +1430,7 @@ pub unsafe extern "C" fn kryos_buf_len(handle: i64) -> i64 {
     buf.data.len() as i64
 }
 
-/// `buf_str(handle) -> str` — materialize a KryosBuf's contents as a string.
+/// `buf_str(handle) -> str` - materialize a KryosBuf's contents as a string.
 /// The `buf_new`/`buf_write_*` family operates on a growable KryosBuf struct,
 /// but `buf_to_str(ptr, len)` expects a RAW byte pointer (from `alloc`), so
 /// there was previously no way to turn a growable buffer into a string --
@@ -1639,7 +1658,7 @@ pub extern "C" fn kryos_builtin_create_dir(path_handle: i64) -> i64 {
 // Additional string builtins
 // ---------------------------------------------------------------------------
 
-/// `trim_start(s)` — Trim leading whitespace, returning a new string.
+/// `trim_start(s)` - Trim leading whitespace, returning a new string.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_trim_start(s: i64) -> i64 {
     if s == 0 {
@@ -1652,7 +1671,7 @@ pub extern "C" fn kryos_builtin_trim_start(s: i64) -> i64 {
     }
 }
 
-/// `trim_end(s)` — Trim trailing whitespace, returning a new string.
+/// `trim_end(s)` - Trim trailing whitespace, returning a new string.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_trim_end(s: i64) -> i64 {
     if s == 0 {
@@ -1665,7 +1684,7 @@ pub extern "C" fn kryos_builtin_trim_end(s: i64) -> i64 {
     }
 }
 
-/// `index_of(s, sub)` — Return the first byte offset of `sub` in `s`, or -1.
+/// `index_of(s, sub)` - Return the first byte offset of `sub` in `s`, or -1.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_index_of(s: i64, sub: i64) -> i64 {
     if s == 0 || sub == 0 {
@@ -1680,7 +1699,7 @@ pub extern "C" fn kryos_builtin_index_of(s: i64, sub: i64) -> i64 {
 // Array builtins
 // ---------------------------------------------------------------------------
 
-/// `sort(arr)` — Sort a numeric array in-place (ascending i64 order).
+/// `sort(arr)` - Sort a numeric array in-place (ascending i64 order).
 #[no_mangle]
 pub unsafe extern "C" fn kryos_builtin_sort(arr_handle: i64) {
     if arr_handle == 0 {
@@ -1725,7 +1744,7 @@ unsafe fn kryos_str_bytes<'a>(handle: i64) -> &'a [u8] {
     std::slice::from_raw_parts(data, len)
 }
 
-/// `sort(arr)` on `[str]` — sort in-place by string content (byte-wise
+/// `sort(arr)` on `[str]` - sort in-place by string content (byte-wise
 /// lexicographic). Sorting the raw handles would order by heap address.
 #[no_mangle]
 pub unsafe extern "C" fn kryos_builtin_sort_str(arr_handle: i64) {
@@ -1741,7 +1760,7 @@ pub unsafe extern "C" fn kryos_builtin_sort_str(arr_handle: i64) {
     elems.sort_by(|a, b| kryos_str_bytes(*a).cmp(kryos_str_bytes(*b)));
 }
 
-/// `sort(arr)` on `[f64]` — sort in-place by float value (slots hold the f64
+/// `sort(arr)` on `[f64]` - sort in-place by float value (slots hold the f64
 /// bit pattern; IEEE total order). Sorting the bits as signed i64 reverses
 /// the negative range.
 #[no_mangle]
@@ -1769,7 +1788,7 @@ pub unsafe extern "C" fn kryos_builtin_sort_f64(arr_handle: i64) {
     });
 }
 
-/// `reverse(arr)` — Reverse an array in-place.
+/// `reverse(arr)` - Reverse an array in-place.
 #[no_mangle]
 pub unsafe extern "C" fn kryos_builtin_reverse(arr_handle: i64) {
     if arr_handle == 0 {
@@ -1785,10 +1804,10 @@ pub unsafe extern "C" fn kryos_builtin_reverse(arr_handle: i64) {
 }
 
 // ---------------------------------------------------------------------------
-// Filesystem — append
+// Filesystem - append
 // ---------------------------------------------------------------------------
 
-/// `append_file(path, content)` — Append `content` to a file, creating it if
+/// `append_file(path, content)` - Append `content` to a file, creating it if
 /// it does not exist. Returns 0 on success, -1 on error.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_file_append(path_handle: i64, content_handle: i64) -> i64 {
@@ -1818,10 +1837,10 @@ pub extern "C" fn kryos_builtin_file_append(path_handle: i64, content_handle: i6
 }
 
 // ---------------------------------------------------------------------------
-// Networking — blocking HTTP GET (no TLS, v1)
+// Networking - blocking HTTP GET (no TLS, v1)
 // ---------------------------------------------------------------------------
 
-/// `http_get(url)` — Blocking HTTP GET. Returns the response body as a new
+/// `http_get(url)` - Blocking HTTP GET. Returns the response body as a new
 /// KryosString. Returns an empty string on error. No TLS support in v1.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_http_get(url_handle: i64) -> i64 {
@@ -1887,10 +1906,10 @@ fn http_get_impl(url: &str) -> Option<Vec<u8>> {
 }
 
 // ---------------------------------------------------------------------------
-// Math functions — abs, sqrt, floor, ceil, pow, min, max
+// Math functions - abs, sqrt, floor, ceil, pow, min, max
 // ---------------------------------------------------------------------------
 
-/// `abs(x)` — Absolute value for i64.
+/// `abs(x)` - Absolute value for i64.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_abs(x: i64) -> i64 {
     match x.checked_abs() {
@@ -1899,72 +1918,72 @@ pub extern "C" fn kryos_builtin_abs(x: i64) -> i64 {
     }
 }
 
-/// `abs_f(x)` — Absolute value for f64.
+/// `abs_f(x)` - Absolute value for f64.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_abs_f(x: f64) -> f64 {
     x.abs()
 }
 
-/// `sqrt(x)` — Square root.
+/// `sqrt(x)` - Square root.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_sqrt(x: f64) -> f64 {
     x.sqrt()
 }
 
-/// `floor(x)` — Floor function.
+/// `floor(x)` - Floor function.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_floor(x: f64) -> f64 {
     x.floor()
 }
 
-/// `ceil(x)` — Ceiling function.
+/// `ceil(x)` - Ceiling function.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_ceil(x: f64) -> f64 {
     x.ceil()
 }
 
-/// `pow(base, exp)` — Power function.
+/// `pow(base, exp)` - Power function.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_pow(base: f64, exp: f64) -> f64 {
     base.powf(exp)
 }
 
-/// `min(a, b)` — Minimum of two i64 values.
+/// `min(a, b)` - Minimum of two i64 values.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_min(a: i64, b: i64) -> i64 {
     std::cmp::min(a, b)
 }
 
-/// `max(a, b)` — Maximum of two i64 values.
+/// `max(a, b)` - Maximum of two i64 values.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_max(a: i64, b: i64) -> i64 {
     std::cmp::max(a, b)
 }
 
-/// `min_f(a, b)` — Minimum of two f64 values.
+/// `min_f(a, b)` - Minimum of two f64 values.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_min_f(a: f64, b: f64) -> f64 {
     a.min(b)
 }
 
-/// `max_f(a, b)` — Maximum of two f64 values.
+/// `max_f(a, b)` - Maximum of two f64 values.
 #[no_mangle]
 pub extern "C" fn kryos_builtin_max_f(a: f64, b: f64) -> f64 {
     a.max(b)
 }
 
 // ---------------------------------------------------------------------------
-// FFI helpers — used by stdlib `extern { ... }` blocks that need raw byte
+// FFI helpers - used by stdlib `extern { ... }` blocks that need raw byte
 // buffers and raw pointers into KryosString contents.
 //
 // These accept a KryosString handle (cast to i64; `0` is null) and return a
 // raw `*mut u8` pointer into the heap-allocated byte buffer. The caller must
-// NOT free the returned pointer — it is owned by the KryosString.
+// NOT free the returned pointer - it is owned by the KryosString.
 // ---------------------------------------------------------------------------
 
 use crate::string::KryosString;
 
-/// `str_to_ptr(s) -> i64` — raw data pointer (as i64) of a KryosString.
+/// `str_to_ptr(s) -> i64` - raw data pointer (as i64) of a KryosString.
 /// Returns 0 for a null handle.
 #[no_mangle]
 pub unsafe extern "C" fn kryos_str_to_ptr(handle: i64) -> i64 {
@@ -1975,7 +1994,7 @@ pub unsafe extern "C" fn kryos_str_to_ptr(handle: i64) -> i64 {
     (*s).data as i64
 }
 
-/// `arr_to_ptr(arr) -> i64` — raw handle pointer (as i64) of an array/collection.
+/// `arr_to_ptr(arr) -> i64` - raw handle pointer (as i64) of an array/collection.
 /// Unlike `str_to_ptr` (which returns a string's inner data pointer), an array
 /// handle already IS the pointer to its `{len,cap,elem_size,ref_count,data}`
 /// header, so this is the identity on the handle. `0` (null) stays `0`. Used by
@@ -1986,7 +2005,7 @@ pub extern "C" fn kryos_arr_to_ptr(handle: i64) -> i64 {
     handle
 }
 
-/// `buf_to_str(ptr, len) -> str` — build a KryosString by copying `len` bytes
+/// `buf_to_str(ptr, len) -> str` - build a KryosString by copying `len` bytes
 /// from `ptr`. Returns 0 (null) if `ptr` is null and `len > 0`.
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_to_str(ptr: i64, len: i64) -> i64 {

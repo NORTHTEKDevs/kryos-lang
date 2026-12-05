@@ -1206,6 +1206,8 @@ impl LlvmCodegen {
         self.emit_line("declare i64 @kryos_budget_remaining_tokens()");
         self.emit_line("declare i64 @kryos_budget_remaining_calls()");
         self.emit_line("declare i64 @kryos_budget_push_usd(i64, i64, i64)");
+        self.emit_line("declare i64 @kryos_budget_frame_push(i64, i64, i64)");
+        self.emit_line("declare void @kryos_budget_frame_pop(i64)");
         self.emit_line("declare i64 @kryos_budget_charge_usd_micros(i64)");
         self.emit_line("declare i64 @kryos_budget_remaining_usd_micros()");
         self.emit_line("declare i64 @kryos_string_compare(ptr, ptr)");

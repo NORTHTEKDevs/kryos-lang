@@ -1,0 +1,10 @@
+// expect-rc: 98
+// expect-err: not a live mutex handle
+// G4 round 5: dropping an `AtomicBool` twice freed its cell twice.
+use std::sync::{atomic_bool, AtomicBool}
+fn main() {
+    let a = atomic_bool(true)
+    a.drop()
+    a.drop()
+    println("after double drop")
+}

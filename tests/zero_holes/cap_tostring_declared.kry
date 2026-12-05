@@ -1,0 +1,17 @@
+// expect-check: E0507
+// G4 round 5: a `to_string` declaring `@capabilities(fs:write)` was reached from an `@capabilities()` caller through interpolation.
+struct S { x: i64 }
+impl S {
+    @capabilities(fs:write)
+    fn to_string(self) -> str {
+        file_write("kryos_r5_never_written.txt", "x")
+        return "S"
+    }
+}
+@capabilities()
+fn show(s: S) -> str {
+    return "v={s}"
+}
+fn main() {
+    println(show(S { x: 1 }))
+}

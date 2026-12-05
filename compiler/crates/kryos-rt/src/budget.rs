@@ -14,6 +14,11 @@ use std::cell::RefCell;
 
 #[derive(Clone, Copy)]
 struct Frame {
+    /// Pushed by a user `extern` call of `kryos_budget_push*` (an ecosystem
+    /// package managing its own frame), not by an `@budget` function. User
+    /// code may pop only these (G4 round 5: `kryos_budget_pop_to(0)` from a
+    /// user `extern` deleted the enclosing `@budget` limit).
+    user: bool,
     tokens_left: i64,
     calls_left: i64,
     /// USD ceiling in micro-dollars (1 USD = 1_000_000). `i64::MAX` = unlimited.
@@ -37,10 +42,35 @@ pub extern "C" fn kryos_budget_push(tokens: i64, calls: i64) -> i64 {
 /// "unlimited" for that axis. Returns the depth BEFORE the push.
 #[no_mangle]
 pub extern "C" fn kryos_budget_push_usd(tokens: i64, calls: i64, usd_micros: i64) -> i64 {
+    push_frame(tokens, calls, usd_micros, true)
+}
+
+/// The frame an `@budget` function pushes on entry (compiler-emitted only;
+/// not declarable from user code without `ffi`).
+#[no_mangle]
+pub extern "C" fn kryos_budget_frame_push(tokens: i64, calls: i64, usd_micros: i64) -> i64 {
+    push_frame(tokens, calls, usd_micros, false)
+}
+
+/// Truncate to `depth` on an `@budget` function's return (compiler-emitted
+/// only). Pops every frame above `depth`, so unwinding stays self-healing.
+#[no_mangle]
+pub extern "C" fn kryos_budget_frame_pop(depth: i64) {
+    FRAMES.with(|f| {
+        let mut f = f.borrow_mut();
+        let d = depth.max(0) as usize;
+        if d < f.len() {
+            f.truncate(d);
+        }
+    })
+}
+
+fn push_frame(tokens: i64, calls: i64, usd_micros: i64, user: bool) -> i64 {
     FRAMES.with(|f| {
         let mut f = f.borrow_mut();
         let depth = f.len() as i64;
         f.push(Frame {
+            user,
             tokens_left: if tokens < 0 { i64::MAX } else { tokens },
             calls_left: if calls < 0 { i64::MAX } else { calls },
             usd_micros_left: if usd_micros < 0 { i64::MAX } else { usd_micros },
@@ -49,15 +79,16 @@ pub extern "C" fn kryos_budget_push_usd(tokens: i64, calls: i64, usd_micros: i64
     })
 }
 
-/// Truncate the frame stack back to `depth` (idempotent; tolerates depths
-/// above the current length, which arise after exception unwinds).
+/// Pop user-pushed frames back to `depth` (idempotent; tolerates depths
+/// above the current length, which arise after exception unwinds). Stops at
+/// the first `@budget` frame: user code cannot lift a limit it is under.
 #[no_mangle]
 pub extern "C" fn kryos_budget_pop_to(depth: i64) {
     FRAMES.with(|f| {
         let mut f = f.borrow_mut();
         let d = depth.max(0) as usize;
-        if d < f.len() {
-            f.truncate(d);
+        while f.len() > d && f.last().is_some_and(|fr| fr.user) {
+            f.pop();
         }
     })
 }
@@ -178,6 +209,18 @@ mod tests {
         kryos_budget_pop_to(d0); // outer pop truncates past the leak
         assert_eq!(kryos_budget_active(), 0);
         kryos_budget_pop_to(d0); // idempotent
+        assert_eq!(kryos_budget_active(), 0);
+    }
+
+    #[test]
+    fn user_pop_cannot_lift_budget_frame() {
+        let d0 = kryos_budget_frame_push(-1, 1, -1);
+        let d1 = kryos_budget_push(-1, -1);
+        kryos_budget_pop_to(0); // user pop: removes its own frame, stops at @budget
+        assert_eq!(kryos_budget_active(), 1);
+        assert_eq!(kryos_budget_remaining_calls(), 1);
+        let _ = d1;
+        kryos_budget_frame_pop(d0);
         assert_eq!(kryos_budget_active(), 0);
     }
 

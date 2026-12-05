@@ -13541,3 +13541,67 @@ Decisions made inside the rules (no owner question needed):
   control generic_container_lambda_ok.
   Evidence (chain_l): pin2 803/0, conformance 129/129, bootstrap 16/16, oracle pass, 21 gates rc=0,
   zero_holes 234/234, cargo 287/0, type_soundness all correct.
+
+### G4 verifier round 5 (9 findings, all reproduced by the verifier and re-run independently, fixed RED->GREEN on 3 backends)
+Surface: stdlib handle modules, capability inference, externs, array/string natives, remaining `any`
+routes, integer semantics (~75 probes).
+- R5-1 CRITICAL (CAP): a type's `to_string` runs implicitly from string interpolation (also nested in an
+  array/map/tuple/enum, through a generic `"{v}"`), `println`/`print` and `assert_eq`, with no call
+  site the capability pass sees: a `to_string` doing `file_write` ran from a capability-less `main`
+  (file written, JIT and AOT) and `--strict-capabilities` with `@capabilities()` was bypassed too.
+  Fix: a `to_string` method may need no capability (E0507, its own declared + inferred set).
+  Ruling: forbid effects in `to_string` rather than charge implicit calls -- a generic `"{v}"` has no
+  type at the capability pass, so the implicit call cannot be charged soundly, and `kryos-mir`'s
+  optimizer already treats `to_string` as pure -- cost if wrong: a logging `to_string` must become a
+  separately named method.
+- R5-2 CRITICAL (MS): `x as <handle type>` with `x: any` (str, array, map, struct, generic `T`) rebuilt
+  a handle from an integer (rc 139; a shifted array address was written through). The cast set was
+  skipped whenever a side was `any` or a type variable. Fix: those casts are judged at the end of the
+  check: `any` to a handle or a type parameter is E0110; a cast from or to a type parameter outside
+  the scalar cast set is E0100. `n as T` (a number into a type parameter) records a numeric
+  requirement judged per instantiation, so `f<T>(n: i64) -> T { n as T }` used as `str` is E0100.
+  Found while fixing it: a generic requirement was looked up by the raw id of the variable it was
+  noted on; `T` written in the body is a body variable that the `return` joins to the signature's
+  only afterwards, so the requirement was never found (`reqs_for_var` now matches by resolved root,
+  which also covers any other requirement noted before such a join).
+  Ruling: `x as f64` with `x: T` stays allowed for every instantiation -- for a handle it discloses
+  an address and grants no access (the `handle -> any -> i64` ruling), and an impl-level numeric
+  requirement would reject `GmBox<str>` over one unused method (conformance `conf_generics`) --
+  cost if wrong: a generic body can print a handle's address.
+- R5-3 CRITICAL (MS): `AtomicInt.drop()` / `AtomicBool.drop()` freed the 8-byte cell before dropping the
+  mutex, so a second drop freed it again (heap corruption, rc 127; WaitGroup/Once/SpinLock reach it).
+  Fix: drop releases only the mutex; every operation takes the mutex first, so after a drop it panics
+  "not a live mutex handle" (rc 98) before touching the cell.
+  Ruling: keep the cell rather than free it after the mutex -- freeing it would race a thread still
+  inside an operation -- cost if wrong: 8 bytes leaked per dropped atomic.
+- R5-4 HIGH (SWV): integer `**` wrapped (`2 ** 64` = 0, `3 ** 41` negative); const folding truncated an
+  exponent with `as u32`. Fix: `kryos_ipow` traps on overflow (rc 98, op 7); the fold takes only an
+  exponent that fits u32 and otherwise leaves the trapping runtime call.
+- R5-5 HIGH (SWV): `assert_eq` on unequal aggregates compared their texts, so a custom `to_string`
+  returning the same text passed. Fix: the mismatch branch marks the text "(unequal values with the
+  same text)" when the two texts coincide, so the assertion fails.
+- R5-6 HIGH (authority): `kryos_budget_pop_to` is a user-declarable ambient extern; `pop_to(0)` deleted
+  the enclosing `@budget` frame and lifted the spend limit. Fix: `@budget` functions now use
+  `kryos_budget_frame_push/pop` (ambient but not user-declarable without `ffi`); frames record whether
+  user code pushed them, and the user `pop_to` stops at the first `@budget` frame.
+  Ruling: keep `budget_push/pop_to` user-declarable (two ecosystem packages manage their own frames
+  with them under `@capabilities()`) and restrict what they can pop -- cost if wrong: none for those
+  packages; their own frames still pop.
+- R5-7 MEDIUM: `u8 ** u8` passed the checker and the JIT failed to compile it. Fix: integer `**` is
+  defined for `i64` only (E0100).
+  Ruling: `i64` only rather than per-width pow natives -- `kryos_ipow` is the one runtime entry on
+  both backends -- cost if wrong: narrow-width `**` needs `as i64`.
+- R5-8 MEDIUM: `buf_write_zeros` with a huge count aborted in the allocator. Fix: `try_reserve`, clean
+  kryos panic (rc 98).
+- R5-9 MEDIUM: `std::string::repeat("ab", 1<<62)` looped past the timeout. Fix: an empty string returns
+  at once; a result past 4 Gi characters panics up front (rc 101).
+Coverage with no findings: buffers/channels/mutex/File/TCP/JSON/queue/stack/heap/deque handles; capability
+inference through closures in structs/maps, fn arrays, dyn defaults, generics, spawn, actors; extern
+natives need `ffi`; substr/byte_at/char_at/take/skip/windows/pad bounds; let/tuple/enum/Option/closure/
+generic-struct/`?` any routes; `+= *=`, negation, abs, shifts trap on every width.
+Fixtures: cap_tostring_{interp,declared,nested,ok}, any_cast_{str,array,generic}, generic_cast_{str,str_numeric,numeric_ok},
+atomic_double_drop, atomic_bool_double_drop, ipow_{overflow,const_overflow,ok,u8},
+assert_eq_custom_tostring, budget_pop_escape, buf_zeros_huge, string_repeat_huge; kryos-rt unit test
+budget::user_pop_cannot_lift_budget_frame.
+Evidence (chain_n): pin2 803/0, conformance 129/129, bootstrap 16/16, oracle ALL PASS, all 21 gates rc=0,
+zero_holes 254/254 on 3 backends, cargo test 287 passed / 0 failed.

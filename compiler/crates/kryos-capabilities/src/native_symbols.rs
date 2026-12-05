@@ -355,7 +355,7 @@ pub const AMBIENT_NATIVES: &[&str] = &[
     "global_has", "global_set",
     // @budget accounting (self-scoped counters)
     "budget_active", "budget_charge_tokens", "budget_charge_usd_micros", "budget_pop_to",
-    "budget_push", "budget_push_usd", "budget_remaining_calls", "budget_remaining_tokens",
+    "budget_frame_pop", "budget_frame_push", "budget_push", "budget_push_usd", "budget_remaining_calls", "budget_remaining_tokens",
     "budget_remaining_usd_micros", "budget_try_call",
     // math, numeric and float helpers
     "builtin_abs", "builtin_abs_f", "builtin_ceil", "builtin_cos", "builtin_float",
