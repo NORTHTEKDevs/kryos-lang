@@ -25419,11 +25419,32 @@ fn extract_type_bindings_from_arg(
     generic_params: &[String],
     out: &mut HashMap<String, MirType>,
 ) {
-    if let (ast::TypeExpr::Generic { name: pname, args: pargs, .. }, ast::Expr::FnCall { callee, args: cargs, .. }) =
-        (param_ty, arg_expr)
+    // The constructor may be written `One(x)`, `W.One(x)` or `W::One(x)`
+    // (G4 round 17: only the first was recognized, so `uw(W.One(2.5))`
+    // bound T to the erased i64 and `+ 1.0` printed NaN).
+    let ctor: Option<(String, &[ast::Expr])> = match arg_expr {
+        ast::Expr::FnCall { callee, args, .. } => match callee.as_ref() {
+            ast::Expr::Identifier { name, .. } => Some((name.clone(), args.as_slice())),
+            _ => None,
+        },
+        ast::Expr::MethodCall { object, method, args, .. } => match object.as_ref() {
+            ast::Expr::Identifier { name, .. } if ctx.enum_defs.contains_key(name) => {
+                Some((format!("{name}::{method}"), args.as_slice()))
+            }
+            _ => None,
+        },
+        ast::Expr::StaticMethodCall { type_name, method, args, .. }
+            if ctx.enum_defs.contains_key(type_name) =>
+        {
+            Some((format!("{type_name}::{method}"), args.as_slice()))
+        }
+        _ => None,
+    };
+    if let (ast::TypeExpr::Generic { name: pname, args: pargs, .. }, Some((vname, cargs))) =
+        (param_ty, ctor)
     {
-        if let ast::Expr::Identifier { name: vname, .. } = callee.as_ref() {
-            if let Some((enum_name, variant_idx)) = find_enum_variant(ctx, vname) {
+        {
+            if let Some((enum_name, variant_idx)) = find_enum_variant(ctx, &vname) {
                 // Only trust this recovery when the param's declared generic
                 // name actually matches the constructed enum (or is itself a
                 // known generic enum template) -- avoids misfiring on an

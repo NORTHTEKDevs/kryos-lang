@@ -13960,3 +13960,17 @@ Reproduced on JIT, Cranelift AOT and LLVM AOT, pinned by `tests/zero_holes/r16_*
 - R16-3 (robustness): destructuring a generic `T` as a tuple put no requirement on `T`; with `T = i64` the backend hit an internal error. New `GenReqKind::Tuple(n)`: E0100 at the call unless `T` is an n-tuple.
 
 No rulings this round. Corpus sweep (233 files with an impl): no new rejections.
+
+## v1.4 G4 verifier round 17 (2026-12-05)
+
+Ruling: the first round-17 verifier was stopped by the model provider's safety filter ([cyber] flag) before reporting, most likely on the brief's new top item (hostile arguments to fs/net/process natives, forged handles). The round was re-run once with that surface removed, not reworded; the fs/net/process native review moves to the Phase 3 security audit (SaaS Security Auditor on checker, runtime and natives) - cost if wrong: those natives get one fewer adversarial pass before release, which Phase 3 must cover explicitly.
+
+Reproduced on JIT, Cranelift AOT and LLVM AOT (narrowed verifier, ~100 probes, no capability bypass or forged-pointer dereference found), pinned by `tests/zero_holes/r17_*`:
+
+- R17-1 (SWV, regression from R15/R16): the parameters added to a bare / short-arity impl lived only in the checker; MIR lowering read the impl's AST generics, erased the added one to `i64`, and `to_string(self.b)` printed a heap address (raw float bits for `f64`), string `==` / `<` / map keys compared pointers, `x + x` added pointers. Fix: `pad_impl_generics` writes the missing parameters into the AST in `type_check_elaborated`, the one point every compile path passes before lowering, so checker and lowering see the same impl.
+- R17-2 (SWV): `uw(W.One(2.5)) + 1.0` printed NaN (and a pointer as text, an overflow panic, internal errors): lowering bound `T` from an enum-constructor argument only for the unqualified `One(x)` spelling. `extract_type_bindings_from_arg` now recognizes `W.One(x)` and `W::One(x)` too.
+- R17-3 (robustness): a generic function named as a value (`let t: fn(f64) -> f64 = id`, a field, an argument, an array element) crashed the JIT and left an undefined LLVM symbol. E0110 now, with the closure workaround in the note. Corpus sweep (1975 files): no hits.
+- R17-4 (robustness, SWV once accepted): `-> Self` in a generic impl was rejected (`B` vs `B<?T>`); accepting it exposed that lowering reads `Self` as the erased target. Signatures of a generic impl get `Self` rewritten to `Target<params>` in the AST (same pass as R17-1). Ruling: `Self` inside a generic impl's METHOD BODY is E0110 (write `B<T>`), not supported - a `let c: Self` printed "" / 0 on LLVM after the checker accepted it, and an AST-wide type rewrite of bodies is more than this round warrants; cost if wrong: valid body-`Self` code needs the explicit spelling.
+- Ruling (R17-5): `impl<T: Sh> Sh for Box<T>` calling the bound's method on `self.v` fails to link (unresolved `sh`, both backends), and two impl blocks of one generic type hide each other's methods (E0107; reproduced with the shipped 1.2.0 binary, so pre-existing). Both are loud compile/link failures of valid programs with nothing executed, outside the zero-holes classes (memory safety, security, silent wrong values); deferred post-1.4 and documented in CLAUDE.md. Cost if wrong: users hit a confusing link error / E0107 and must restructure.
+
+Corpus sweeps: impl files (233) and the whole corpus (1975 files) show none of the new rejections.

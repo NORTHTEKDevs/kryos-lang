@@ -2809,6 +2809,23 @@ impl TypeChecker {
             TypeExpr::Simple { name, span } => {
                 // Resolve `Self` to the current impl/trait target type.
                 if name == "Self" {
+                    // G4 round 17: signatures of a generic impl have `Self`
+                    // rewritten to `Target<params>` before checking, so a `Self`
+                    // still seen here is in a method body, where lowering reads
+                    // it as the erased target (a silent wrong value on LLVM).
+                    if let Some(Type::Struct { name: tn, generics } | Type::Enum { name: tn, generics }) =
+                        &self.current_self_type
+                    {
+                        if !generics.is_empty() {
+                            let tn = tn.clone();
+                            self.error_with_code(
+                                format!("`Self` inside a method body of a generic impl is not supported; write `{tn}<..>` with the impl's type parameters"),
+                                *span,
+                                kryos_errors::codes::E0110,
+                            );
+                            return Type::Error;
+                        }
+                    }
                     return if let Some(ref self_ty) = self.current_self_type {
                         self_ty.clone()
                     } else {
@@ -4063,15 +4080,30 @@ impl TypeChecker {
                 }
 
                 // Resolve the impl target type once for binding `self` params.
+                // G4 round 17: in a generic impl `Self` is the target applied to
+                // the impl's own parameters (the R15 target rule makes them
+                // positional), so `fn cp(self) -> Self { B { v: self.v } }`
+                // unifies instead of comparing `B` with `B<?T>`.
+                let target_arity = self
+                    .env
+                    .lookup_struct(target)
+                    .map(|d| d.generic_params.len())
+                    .or_else(|| self.env.lookup_enum(target).map(|d| d.generic_params.len()))
+                    .unwrap_or(0);
+                let self_generics: Vec<Type> = if target_arity > 0 && impl_generic_var_ids.len() >= target_arity {
+                    impl_generic_var_ids[..target_arity].iter().map(|id| Type::Var(*id)).collect()
+                } else {
+                    vec![]
+                };
                 let impl_target_ty = if self.env.lookup_struct(target).is_some() {
                     Some(Type::Struct {
                         name: target.clone(),
-                        generics: vec![],
+                        generics: self_generics,
                     })
                 } else if self.env.lookup_enum(target).is_some() {
                     Some(Type::Enum {
                         name: target.clone(),
-                        generics: vec![],
+                        generics: self_generics,
                     })
                 } else {
                     None
@@ -5536,15 +5568,28 @@ impl TypeChecker {
                 }
 
                 // Resolve the target type so we can bind `self` in methods.
+                // G4 round 17: `Self` in a body (`let c: Self = ..`) is the target
+                // applied to the impl's body-local parameters, like `B<T>`.
+                let body_arity = self
+                    .env
+                    .lookup_struct(target)
+                    .map(|d| d.generic_params.len())
+                    .or_else(|| self.env.lookup_enum(target).map(|d| d.generic_params.len()))
+                    .unwrap_or(0);
+                let body_self_generics: Vec<Type> = if body_arity > 0 && impl_body_tv_ids.len() >= body_arity {
+                    impl_body_tv_ids[..body_arity].iter().map(|id| Type::Var(*id)).collect()
+                } else {
+                    vec![]
+                };
                 let target_ty = if self.env.lookup_struct(target).is_some() {
                     Some(Type::Struct {
                         name: target.clone(),
-                        generics: vec![],
+                        generics: body_self_generics,
                     })
                 } else if self.env.lookup_enum(target).is_some() {
                     Some(Type::Enum {
                         name: target.clone(),
-                        generics: vec![],
+                        generics: body_self_generics,
                     })
                 } else {
                     None
@@ -10480,6 +10525,23 @@ impl TypeChecker {
                         }
                         return Type::Error;
                     }
+                    // G4 round 17: a generic function named as a value has no
+                    // instantiation to point at (lowering only instantiates at
+                    // calls): `let f: fn(f64) -> f64 = id` crashed the JIT and
+                    // left an undefined symbol in LLVM.
+                    if !sig.generic_params.is_empty() && self.callee_ident_span != Some(*span) {
+                        self.error_with_code(
+                            format!("generic function `{name}` cannot be used as a value"),
+                            *span,
+                            kryos_errors::codes::E0110,
+                        );
+                        if let Some(diag) = self.diagnostics.last_mut() {
+                            diag.notes.push(format!(
+                                "wrap it in a closure that calls it, e.g. `|x| {name}(x)`, so the call is instantiated"
+                            ));
+                        }
+                        return Type::Error;
+                    }
                     let (params, ret, var_map, cap_var_map) = self.inst_sig_at(&sig, *span);
                     self.track_unbindable_generics(&sig, &var_map, *span);
                     self.note_any_site(&sig, &var_map, None, *span);
@@ -14207,9 +14269,78 @@ pub fn type_check_elaborated(
     std::collections::HashMap<Span, Vec<Option<TypeExpr>>>,
     std::collections::HashMap<Span, TypeExpr>,
 ) {
+    pad_impl_generics(module);
     let (mut diagnostics, lambda_params, let_types, sugar) = type_check_full(module);
     diagnostics.extend(crate::builtin_methods::elaborate_builtin_methods(module, &sugar));
     (diagnostics, lambda_params, let_types)
+}
+
+/// An impl naming fewer type parameters than its struct / enum (a bare
+/// `impl Box` of `struct Box<T>`, `impl<A> P<A>` of `struct P<A, B>`) gets
+/// the missing ones written into the AST, so the checker and MIR lowering
+/// see the same `impl<A, __impl_T1> P<A, __impl_T1>`. G4 round 17: the
+/// checker alone added them (R15/R16), so lowering erased the unlisted
+/// parameter to `i64` and `to_string(self.b)` printed a heap address.
+fn pad_impl_generics(module: &mut Module) {
+    let mut arity: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for d in &module.declarations {
+        if let Decl::Struct { name, generics, .. } | Decl::Enum { name, generics, .. } = d {
+            arity.entry(name.clone()).or_insert(generics.len());
+        }
+    }
+    for d in &mut module.declarations {
+        if let Decl::Impl { target, generics, span, methods, .. } = d {
+            let n = arity.get(target.as_str()).copied().unwrap_or(0);
+            for i in generics.len()..n {
+                generics.push(kryos_ast::GenericParam { name: format!("__impl_T{i}"), bounds: vec![], span: *span });
+            }
+            if n == 0 || generics.len() < n {
+                continue;
+            }
+            // `Self` in a generic impl's signatures is `Target<params>` (G4
+            // round 17: lowering read a bare `Self` as the erased target and
+            // `p.cp().v` was an internal codegen error).
+            let self_ty = TypeExpr::Generic {
+                name: target.clone(),
+                args: generics[..n]
+                    .iter()
+                    .map(|g| TypeExpr::Simple { name: g.name.clone(), span: g.span })
+                    .collect(),
+                span: *span,
+            };
+            for m in methods.iter_mut() {
+                if let Decl::Function { params, ret_ty, .. } = m {
+                    for p in params.iter_mut() {
+                        if let Some(t) = p.ty.as_mut() {
+                            replace_self_type(t, &self_ty);
+                        }
+                    }
+                    if let Some(t) = ret_ty.as_mut() {
+                        replace_self_type(t, &self_ty);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn replace_self_type(t: &mut TypeExpr, self_ty: &TypeExpr) {
+    match t {
+        TypeExpr::Simple { name, .. } if name == "Self" => *t = self_ty.clone(),
+        TypeExpr::Generic { args, .. } => args.iter_mut().for_each(|a| replace_self_type(a, self_ty)),
+        TypeExpr::Tuple { elements, .. } => elements.iter_mut().for_each(|a| replace_self_type(a, self_ty)),
+        TypeExpr::Function { params, ret, .. } => {
+            params.iter_mut().for_each(|a| replace_self_type(a, self_ty));
+            replace_self_type(ret, self_ty);
+        }
+        TypeExpr::Array { element: inner, .. }
+        | TypeExpr::Optional { inner, .. }
+        | TypeExpr::Reference { inner, .. }
+        | TypeExpr::Shared { inner, .. }
+        | TypeExpr::Weak { inner, .. }
+        | TypeExpr::Pointer { inner, .. } => replace_self_type(inner, self_ty),
+        _ => {}
+    }
 }
 
 /// `type_check_with_lambda_params` plus the builtin method calls it accepted.

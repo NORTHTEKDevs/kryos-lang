@@ -1,0 +1,8 @@
+// expect-check: E0110
+// G4 round 17: a generic function named as a value crashed the JIT (`no entry found for key`) and left an undefined LLVM symbol; it is E0110 now.
+fn id<T>(x: T) -> T { return x }
+@capabilities(all)
+fn main() {
+    let t: fn(f64) -> f64 = id
+    println(to_string(t(1.5) * 2.0))
+}

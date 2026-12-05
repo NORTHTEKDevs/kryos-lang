@@ -1,0 +1,8 @@
+// expect-out: false | true
+// G4 round 17: string ordering on the added parameter compared pointers.
+struct Two<A, B> { a: A, b: B, c: B }
+impl<A> Two<A> { fn lt(self) -> bool { return self.b < self.c } }
+fn main() {
+    println(to_string(Two { a: 0, b: "b", c: "a" }.lt()))
+    println(to_string(Two { a: 0, b: -1.0, c: 1.0 }.lt()))
+}

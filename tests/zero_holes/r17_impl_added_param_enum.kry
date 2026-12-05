@@ -1,0 +1,10 @@
+// expect-out: Rhello | R0.5
+// G4 round 17: the same on `enum E<A, B>` with `impl<A> E<A>`.
+enum E<A, B> { L(A), R(B) }
+impl<A> E<A> { fn s(self) -> str { match self { E.L(x) => return "L" + to_string(x), E.R(y) => return "R" + to_string(y) } } }
+fn main() {
+    let e: E<i64, str> = E.R("hello")
+    println(e.s())
+    let f: E<i64, f64> = E.R(0.5)
+    println(f.s())
+}

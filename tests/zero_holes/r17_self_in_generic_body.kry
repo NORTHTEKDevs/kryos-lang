@@ -1,0 +1,10 @@
+// expect-check: E0110
+// G4 round 17: `let c: Self` in a generic impl's method body lowered as the erased target (LLVM printed "" for a str field); it is E0110, write `B<T>`.
+struct B<T> { v: T }
+impl<T> B<T> {
+    fn cp(self) -> Self { let c: Self = B { v: self.v }
+        return c }
+}
+fn main() {
+    println(B { v: "four" }.cp().v + "!")
+}

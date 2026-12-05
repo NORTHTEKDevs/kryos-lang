@@ -1,0 +1,12 @@
+// expect-out: 4 | <abc!> | true | 3.5 | true
+// G4 round 17: `uw(W.One(x))` with `fn uw<T>(w: W<T>) -> T`: a dotted generic-enum constructor did not bind `T`, so the result was the erased `i64` (NaN, a pointer as text, an overflow panic).
+enum W<T> { One(T) }
+fn uw<T>(w: W<T>) -> T { match w { W.One(b) => return b } }
+fn main() {
+    println(to_string(len(uw(W.One("abc")) + "!")))
+    println("<{uw(W.One("abc")) + "!"}>")
+    println(to_string(uw(W.One("abc")) + "!" == "abc!"))
+    let v = uw(W.One(2.5)) + 1.0
+    println(to_string(v))
+    println(to_string(uw(W.One(2.5)) * 2.0 > 4.0))
+}
