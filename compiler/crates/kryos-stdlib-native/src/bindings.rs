@@ -160,7 +160,7 @@ pub extern "C" fn kryos_regex_find_ks(re_handle: i64, text_handle: i64) -> i64 {
         return str_to_handle("");
     }
     let s = unsafe { handle_to_str(text_handle) };
-    let re = unsafe { &*(re_handle as *const regex::Regex) };
+    let re = crate::re::regex_at(re_handle as usize);
     match re.find(s) {
         Some(m) => str_to_handle(m.as_str()),
         None => str_to_handle(""),
@@ -180,7 +180,7 @@ pub extern "C" fn kryos_regex_find_pos_ks(re_handle: i64, text_handle: i64, from
     if start > s.len() {
         return -1;
     }
-    let re = unsafe { &*(re_handle as *const regex::Regex) };
+    let re = crate::re::regex_at(re_handle as usize);
     match re.find_at(s, start) {
         Some(m) => m.start() as i64,
         None => -1,
@@ -199,7 +199,7 @@ pub extern "C" fn kryos_regex_find_end_ks(re_handle: i64, text_handle: i64, from
     if start > s.len() {
         return -1;
     }
-    let re = unsafe { &*(re_handle as *const regex::Regex) };
+    let re = crate::re::regex_at(re_handle as usize);
     match re.find_at(s, start) {
         Some(m) => m.end() as i64,
         None => -1,
@@ -219,7 +219,7 @@ pub extern "C" fn kryos_regex_replace_all_ks(
     }
     let text = unsafe { handle_to_str(text_handle) };
     let repl = unsafe { handle_to_str(repl_handle) };
-    let re = unsafe { &*(re_handle as *const regex::Regex) };
+    let re = crate::re::regex_at(re_handle as usize);
     let result = re.replace_all(text, repl);
     str_to_handle(&result)
 }

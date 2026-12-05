@@ -269,6 +269,20 @@ pub const CAPABILITY_NATIVES: &[(&str, Capability)] = &[
 
 /// Natives with no authority. Explicit by name; adding a native here is a
 /// review decision (see the module comment).
+/// The ambient natives a USER module may declare and call with no capability
+/// (C05). Each takes and returns only scalars and dereferences nothing the
+/// caller passes: the ARC allocators, the `@budget` frame counters that
+/// ecosystem packages hand-declare, the clock and argc. Every other ambient
+/// native takes a runtime handle, and from user code that handle is any
+/// integer, so a user `extern` of one needs `ffi`.
+pub const USER_EXTERN_AMBIENT_NATIVES: &[&str] = &[
+    "arc_alloc", "arc_alloc_i64",
+    "budget_push", "budget_push_usd", "budget_pop_to", "budget_active", "budget_try_call",
+    "budget_charge_tokens", "budget_remaining_tokens", "budget_remaining_calls",
+    "budget_charge_usd_micros", "budget_remaining_usd_micros",
+    "time_now_millis", "process_argc",
+];
+
 pub const AMBIENT_NATIVES: &[&str] = &[
     // in-process concurrency (actors, channels, coop executor, futures, spawn, mutex)
     "actor_lock", "actor_lock_i64", "actor_recv", "actor_recv_i64", "actor_recv_timeout_i64",
@@ -307,7 +321,7 @@ pub const AMBIENT_NATIVES: &[&str] = &[
     "tensor_sum", "tensor_tanh", "tensor_to_string", "tensor_transpose", "tensor_zeros",
     "uuid_format", "uuid_parse", "uuid_v4_bytes",
     // containers: arrays, tuples, maps (compiler-managed value handles; bounds checked)
-    "array_clone", "array_clone_deep", "array_concat", "array_contains", "array_contains_f64",
+    "array_clone", "array_clone_deep", "array_concat", "array_concat_owned", "array_contains", "array_contains_f64",
     "array_contains_str", "array_dup", "array_free", "array_free_chain", "array_free_elems",
     "array_free_tuples", "array_free_typed", "array_get", "array_len", "array_new",
     "array_null_panic", "array_oob_panic", "array_push", "array_release_if_ne", "array_retain",

@@ -1,0 +1,7 @@
+// expect-rc: 98
+// expect-err: not a live regex handle
+// G4-N2: regex handles are plain i64; a forged one was dereferenced (segfault).
+fn main() {
+    let r = regex_match(4096, "a")
+    println("unreachable")
+}

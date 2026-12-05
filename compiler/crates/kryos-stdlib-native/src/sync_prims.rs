@@ -25,7 +25,11 @@ use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use kryos_rt::executor::{kryos_coop_current, kryos_coop_yield};
+use kryos_rt::live_handles::LiveHandles;
 use kryos_rt::panic::kryos_panic;
+
+/// Mutexes a program may still use (ledger G4-N2).
+static LIVE_MUTEXES: LiveHandles = LiveHandles::new("mutex");
 
 /// Internal wrapper holding the lock state. `true` = held, `false` = free.
 struct KryosMutex {
@@ -42,7 +46,9 @@ pub extern "C" fn kryos_mutex_new() -> *mut u8 {
     let km = Box::new(KryosMutex {
         locked: AtomicBool::new(false),
     });
-    Box::into_raw(km) as *mut u8
+    let handle = Box::into_raw(km) as *mut u8;
+    LIVE_MUTEXES.insert(handle as usize);
+    handle
 }
 
 // ---------------------------------------------------------------------------
@@ -90,6 +96,7 @@ pub extern "C" fn kryos_mutex_lock(mutex: *mut u8) -> i32 {
     if mutex.is_null() {
         return -1;
     }
+    LIVE_MUTEXES.require(mutex as usize);
     let key = mutex as usize;
     let already_held = HELD_MUTEX_LOCKS.with(|m| {
         let mut m = m.borrow_mut();
@@ -152,6 +159,14 @@ pub extern "C" fn kryos_mutex_unlock(mutex: *mut u8) -> i32 {
     if mutex.is_null() {
         return -1;
     }
+    LIVE_MUTEXES.require(mutex as usize);
+    release_lock(mutex)
+}
+
+/// Releases a lock word. Shared by `kryos_mutex_unlock` and the closure-call
+/// lock, whose lock word lives inline in the closure environment and is never
+/// a `kryos_mutex_new` handle, so it is not in `LIVE_MUTEXES`.
+fn release_lock(mutex: *mut u8) -> i32 {
     let km = unsafe { &*(mutex as *mut KryosMutex) };
     // swap returns the previous state; releasing an already-free lock is a
     // caller error but harmless (stays free).
@@ -503,7 +518,7 @@ pub extern "C" fn kryos_closure_lock_release(mutex: *mut u8) -> i32 {
             let mut g = closure_lock_graph().lock().unwrap();
             g.owners.remove(&key);
         }
-        kryos_mutex_unlock(mutex);
+        release_lock(mutex);
         0
     } else {
         -1
@@ -522,6 +537,7 @@ pub extern "C" fn kryos_mutex_drop(mutex: *mut u8) {
     // last-freed address) could inherit a stale "already held" entry from
     // an unrelated prior mutex and falsely panic on its very first lock().
     let key = mutex as usize;
+    LIVE_MUTEXES.take(key);
     HELD_MUTEX_LOCKS.with(|m| {
         m.borrow_mut().remove(&key);
     });

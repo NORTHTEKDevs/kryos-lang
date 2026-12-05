@@ -1,4 +1,4 @@
-//! Capability model — types and sets for compile-time capability enforcement.
+//! Capability model - types and sets for compile-time capability enforcement.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -13,18 +13,18 @@ use kryos_ast::Annotation;
 pub enum Capability {
     /// Network access (TCP, UDP, DNS). Coarse: grants every `net:*` sub-cap.
     Net,
-    /// Network — HTTP(S) client/server only (`net:http`).
+    /// Network - HTTP(S) client/server only (`net:http`).
     NetHttp,
-    /// Network — raw TCP / sockets / TLS (`net:tcp`).
+    /// Network - raw TCP / sockets / TLS (`net:tcp`).
     NetTcp,
     /// File I/O (read, write, seek, stat). Coarse: grants every `fs:*` sub-cap.
     /// Spelled `io` (legacy) or `fs`; both map here for back-compat.
     Io,
-    /// Filesystem — read / stat only (`fs:read`).
+    /// Filesystem - read / stat only (`fs:read`).
     FsRead,
-    /// Filesystem — write / create / mutate (`fs:write`).
+    /// Filesystem - write / create / mutate (`fs:write`).
     FsWrite,
-    /// Foreign function interface — calling into C, Rust, etc.
+    /// Foreign function interface - calling into C, Rust, etc.
     Ffi,
     /// Heavy computation (GPU dispatch, SIMD intrinsics).
     Compute,
@@ -40,7 +40,7 @@ pub enum Capability {
     Db,
     /// System clock access (wall time, monotonic).
     Time,
-    /// Special: grants every capability. Dangerous — should be audited.
+    /// Special: grants every capability. Dangerous - should be audited.
     All,
 }
 
@@ -160,7 +160,7 @@ pub struct CapabilitySet {
 }
 
 impl CapabilitySet {
-    /// An empty capability set — no capabilities granted.
+    /// An empty capability set - no capabilities granted.
     pub fn empty() -> Self {
         Self {
             capabilities: HashSet::new(),
@@ -323,6 +323,13 @@ thread_local! {
 pub const RAW_MEMORY_BUILTINS: &[&str] = &[
     "alloc", "free_bytes", "ptr_read_i64", "ptr_write_i64", "ptr_byte_at",
     "ptr_set_byte", "str_to_ptr", "arr_to_ptr",
+    // Ledger G4-N2: each of these turns an integer into an address it reads
+    // or writes (`handle_to_str(4096)` is a str at address 4096, `buf_to_str`
+    // reads `len` bytes at its first argument), or is a raw kernel call. They
+    // are self-host and stdlib plumbing; in a user module they need `ffi`.
+    "handle_to_str", "buf_to_str", "mem_copy", "mem_read_byte", "mem_write_byte",
+    "mem_read_i64", "mem_write_i64", "str_data_ptr", "str_from_bytes",
+    "syscall1", "syscall2", "syscall3", "syscall6",
 ];
 
 /// Run `f` with raw-memory gating enabled. Restores the previous value.
@@ -387,12 +394,12 @@ pub fn raw_memory_gated() -> bool {
     GATE_RAW_MEMORY.with(|g| g.get())
 }
 
-/// Every runtime-intrinsic builtin name the compiler recognizes — the union
+/// Every runtime-intrinsic builtin name the compiler recognizes - the union
 /// of every capability-GATED name (`required_capability_for_builtin`'s
 /// `Some(..)` arms), every AMBIENT (no-capability) name, and the raw-memory
 /// primitives, mirrored from the type checker's own builtin registry
 /// (`kryos-types/src/check.rs`'s `define_function` calls, which must be
-/// exhaustive for the language to type-check at all — this list tracks that
+/// exhaustive for the language to type-check at all - this list tracks that
 /// existing source of truth rather than inventing a new one).
 ///
 /// Used by the capability checker's fail-closed default (see
@@ -401,7 +408,7 @@ pub fn raw_memory_gated() -> bool {
 /// unrecognized first-class fn-value (a local/parameter/container element)
 /// whose authority cannot be assumed empty". Getting a name WRONG here is
 /// one-sided: omitting an ambient builtin causes over-rejection (safe,
-/// measurable), never a soundness hole — a gated name omitted here would
+/// measurable), never a soundness hole - a gated name omitted here would
 /// still be caught by `required_capability_for_builtin` at the same call
 /// site regardless of this list's completeness.
 const KNOWN_BUILTIN_NAMES: &[&str] = &[
@@ -417,7 +424,7 @@ const KNOWN_BUILTIN_NAMES: &[&str] = &[
     "args", "read_line", "__get_process_args", "__int_to_float", "__builtin_len",
     "__builtin_pop", "__builtin_push", "__builtin_range",
     // JSON constructors/accessors (own module, but callable as bare native
-    // handles too — see the `json_stringify` vs `std::json::stringify` gotcha).
+    // handles too - see the `json_stringify` vs `std::json::stringify` gotcha).
     "json_object", "json_array", "json_string", "json_number", "json_bool", "json_null",
     "json_get", "json_get_index", "json_set", "json_length", "json_type", "json_is_null",
     "json_to_int", "json_to_float", "json_to_str", "json_parse", "json_stringify",
@@ -425,7 +432,7 @@ const KNOWN_BUILTIN_NAMES: &[&str] = &[
     "__builtin_map_delete", "__builtin_map_delete_str", "__builtin_map_keys",
     "__builtin_map_keys_str",
     // Buffer / base64 / regex / channel / coop / mutex / misc runtime plumbing
-    // (all ambient — pure data transforms or in-process concurrency, not I/O).
+    // (all ambient - pure data transforms or in-process concurrency, not I/O).
     "buf_new", "buf_free", "buf_len", "buf_get_byte", "buf_set_byte", "buf_write_byte",
     "buf_write_bytes", "buf_write_str", "buf_write_zeros", "buf_write_i16_le",
     "buf_write_i32_le", "buf_write_i64_le", "buf_patch_i32_le", "buf_patch_i64_le", "buf_str",
@@ -440,7 +447,7 @@ const KNOWN_BUILTIN_NAMES: &[&str] = &[
     "mul_overflows", "saturating_add", "saturating_sub", "saturating_mul",
     "syscall1", "syscall2", "syscall3", "syscall6",
     "dom_get_value", "dom_set_text", "alert", "canvas_clear", "canvas_fill_rect",
-    // Gated builtins (`required_capability_for_builtin`'s `Some(..)` arms) —
+    // Gated builtins (`required_capability_for_builtin`'s `Some(..)` arms) - 
     // included here too so ONE membership test covers both.
     "file_read", "read_file", "path_exists", "is_file", "is_dir", "file_size", "list_dir",
     "walk_dir", "file_write", "write_file", "append_file", "buf_write_to_file", "create_dir",
@@ -457,7 +464,7 @@ const KNOWN_BUILTIN_NAMES: &[&str] = &[
     "ed25519_sign", "ed25519_verify",
 ];
 
-/// Whether `name` is ANY compiler-intrinsic builtin (ambient or gated) —
+/// Whether `name` is ANY compiler-intrinsic builtin (ambient or gated) - 
 /// see `KNOWN_BUILTIN_NAMES`. Includes the raw-memory primitives too.
 pub fn is_known_builtin_name(name: &str) -> bool {
     KNOWN_BUILTIN_NAMES.contains(&name) || RAW_MEMORY_BUILTINS.contains(&name)
@@ -475,7 +482,7 @@ pub fn required_capability_for_builtin(name: &str) -> Option<Capability> {
         return Some(Capability::Ffi);
     }
     match name {
-        // Filesystem — read / stat (fs:read)
+        // Filesystem - read / stat (fs:read)
         "file_read" | "read_file" => Some(Capability::FsRead),
         // `file_exists` is a documented global builtin (stat/existence probe) and
         // leaks the presence of secrets/config/other-user files; it belongs with
@@ -483,13 +490,13 @@ pub fn required_capability_for_builtin(name: &str) -> Option<Capability> {
         "path_exists" | "file_exists" | "is_file" | "is_dir" | "file_size" | "list_dir"
         | "walk_dir" => Some(Capability::FsRead),
 
-        // Filesystem — write / create / mutate (fs:write). `append_file` (creates
+        // Filesystem - write / create / mutate (fs:write). `append_file` (creates
         // and appends) and `buf_write_to_file` (writes a byte buffer to a path)
-        // are real write authority that were UNGATED — a deny-by-default escape.
+        // are real write authority that were UNGATED - a deny-by-default escape.
         "file_write" | "write_file" | "append_file" | "buf_write_to_file" | "create_dir"
         | "remove_file" | "remove_dir" | "copy_file" | "rename_file" => Some(Capability::FsWrite),
 
-        // Process — running OTHER programs (exec/spawn) and reading/writing the
+        // Process - running OTHER programs (exec/spawn) and reading/writing the
         // environment (which can exfiltrate secrets) are real authority.
         "env_get" | "env_set" | "exec" | "spawn_process" => Some(Capability::Process),
 
@@ -500,18 +507,18 @@ pub fn required_capability_for_builtin(name: &str) -> Option<Capability> {
         // like Rust's process::exit and WASI's proc_exit.
         "exit" | "abort" => None,
 
-        // Network — HTTP(S) client/server (net:http). `http_request` /
+        // Network - HTTP(S) client/server (net:http). `http_request` /
         // `https_get` are real callable builtins that were UNGATED.
-        // `fetch_text` is a convenience wrapper that calls `https_get` on native —
+        // `fetch_text` is a convenience wrapper that calls `https_get` on native - 
         // identical outbound-HTTP authority under a different bare name the gate
         // never checked (SSRF/exfiltration escape). Gated with the rest of net:http.
         "http_get" | "http_post" | "http_request" | "https_get" | "fetch_text"
         | "http2_get" | "http2_post" | "http2_request" => Some(Capability::NetHttp),
 
-        // Network — raw TCP / sockets / TLS / unix-domain sockets (net:tcp).
+        // Network - raw TCP / sockets / TLS / unix-domain sockets (net:tcp).
         // The non-blocking variants (tcp_bind/set_nonblocking/try_accept/
         // try_recv) are network authority too and were UNGATED.
-        // `tcp_close` closes an OS socket fd — real net:tcp authority that was
+        // `tcp_close` closes an OS socket fd - real net:tcp authority that was
         // ungated even though its siblings `tls_close`/`uds_close` were gated.
         "tcp_connect" | "tcp_listen" | "tcp_accept" | "tcp_send" | "tcp_recv" | "tcp_close"
         | "tcp_bind" | "tcp_set_nonblocking" | "tcp_try_accept" | "tcp_try_recv"
@@ -519,7 +526,7 @@ pub fn required_capability_for_builtin(name: &str) -> Option<Capability> {
         | "uds_connect" | "uds_bind" | "uds_accept" | "uds_send" | "uds_recv"
         | "uds_close" => Some(Capability::NetTcp),
 
-        // Network — postgres wire + websocket framing helpers stay coarse `net`
+        // Network - postgres wire + websocket framing helpers stay coarse `net`
         // (pg straddles connect+query; ws_* are pure byte (de)framing used by
         // net code). A coarse `net` declaration covers all of the above.
         "pg_connect" | "pg_exec" | "pg_query" | "pg_close"
@@ -529,7 +536,7 @@ pub fn required_capability_for_builtin(name: &str) -> Option<Capability> {
         // Terminal
         "term_clear" | "term_raw_mode" | "term_size" => Some(Capability::Term),
 
-        // Crypto — hashing, key derivation, signing, key generation, and CSPRNG
+        // Crypto - hashing, key derivation, signing, key generation, and CSPRNG
         // bytes. All require `crypto`: signing/keygen (ed25519_*) is authority
         // over key material; hashing is gated for consistency + audit (you want
         // to KNOW when code does crypto). Previously only sha256/sha512/
@@ -541,7 +548,7 @@ pub fn required_capability_for_builtin(name: &str) -> Option<Capability> {
         | "pbkdf2_sha256" | "random_bytes" | "ed25519_generate" | "ed25519_public"
         | "ed25519_sign" | "ed25519_verify" => Some(Capability::Crypto),
 
-        // Time — reading the wall clock and pausing your OWN execution are
+        // Time - reading the wall clock and pausing your OWN execution are
         // self-scoped: they cannot read your data, reach other systems, or
         // take unauthorized action, so they are ambient (not gated). An
         // agent that stalls is bounded by `@budget`, not a compile-time cap.
@@ -549,7 +556,7 @@ pub fn required_capability_for_builtin(name: &str) -> Option<Capability> {
         // execution / reproducible-clock mode, where it would re-gate these.
         "time_now" | "time_millis" | "sleep" => None,
 
-        // println, print, eprintln, to_string, len, push, etc. — NO capability needed
+        // println, print, eprintln, to_string, len, push, etc. - NO capability needed
         _ => None,
     }
 }
@@ -617,13 +624,13 @@ pub fn spelled_native_symbol_capability(sym: &str) -> Option<Capability> {
     //    raw runtime entry points registered in the JIT (kryos-codegen-cranelift
     //    jit.rs) behind the documented fs/process/net builtins.
     match norm {
-        // process — spawn/run other programs
+        // process - spawn/run other programs
         "process_exec" | "process_exec_simple" => Some(Capability::Process),
-        // fs:write — create/remove/delete on disk
+        // fs:write - create/remove/delete on disk
         "dir_create" | "dir_remove" | "file_remove" | "fs_delete" | "file_append" => {
             Some(Capability::FsWrite)
         }
-        // fs:read — enumerate/stat on disk
+        // fs:read - enumerate/stat on disk
         "dir_list" | "dir_walk" | "fs_exists" => Some(Capability::FsRead),
         // NOTE: `file_open` is NEUTRAL and stays ambient. Opening a file handle
         // (with a read/write/append mode arg) carries no authority by itself --
@@ -633,18 +640,18 @@ pub fn spelled_native_symbol_capability(sym: &str) -> Option<Capability> {
         // WRITE mode) demand fs:read, so a caller declaring fs:write could not
         // use them at all (they were uncallable under every declaration,
         // including a shipped example).
-        // net:http — the outbound-HTTP natives whose bare name isn't in the table
+        // net:http - the outbound-HTTP natives whose bare name isn't in the table
         "https_get" | "http_request" | "http2_get" | "http2_post" | "http2_request" => {
             Some(Capability::NetHttp)
         }
-        // net:tcp — raw sockets / TLS / unix-domain sockets closing helpers whose
+        // net:tcp - raw sockets / TLS / unix-domain sockets closing helpers whose
         // bare native name isn't in the table (their connect/send/recv siblings
         // normalize into the table above).
         "socket_close" | "tls_server_config" | "tls_accept" | "uds_accept" | "uds_close" => {
             Some(Capability::NetTcp)
         }
         // Genuine ambient plumbing (allocators, pointer/string helpers, stdout/
-        // stderr/stdin, process_exit/argc/argv, file_close, socket handles) —
+        // stderr/stdin, process_exit/argc/argv, file_close, socket handles) - 
         // no authority, stays ungated.
         _ => None,
     }

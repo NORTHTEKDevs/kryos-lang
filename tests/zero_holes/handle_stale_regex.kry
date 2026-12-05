@@ -1,0 +1,8 @@
+// expect-rc: 98
+// expect-err: not a live regex handle
+fn main() {
+    let re = regex_new("a+")
+    regex_drop(re)
+    let r = regex_find(re, "caab")
+    println("unreachable")
+}

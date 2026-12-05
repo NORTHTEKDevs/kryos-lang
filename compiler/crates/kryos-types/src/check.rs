@@ -266,6 +266,12 @@ pub struct TypeChecker {
     /// signature ids). Arithmetic does not default them to i64 and an integer
     /// literal beside one adopts it (`check_generic_params_rigid`).
     rigid_generic_ids: Vec<u32>,
+    /// G4-N1: the un-annotated parameter types of every lambda, resolved for
+    /// the MIR after checking (see `export_lambda_param_types`).
+    pending_lambda_params: Vec<(Span, Vec<Option<Type>>)>,
+    /// G4-N1: indexes into a container whose type was unknown when checked:
+    /// (container, index, result, span).
+    deferred_indexes: Vec<(Type, Type, Type, Span)>,
     /// G3-N5/N6: what a generic body does with each type parameter, keyed by
     /// every var id of that parameter (the signature's ids among them).
     generic_reqs: std::collections::HashMap<u32, Vec<GenReq>>,
@@ -1105,6 +1111,8 @@ impl TypeChecker {
             bridge_open_vars: Vec::new(),
             generic_scope_depth: 0,
             rigid_generic_ids: Vec::new(),
+            pending_lambda_params: Vec::new(),
+            deferred_indexes: Vec::new(),
             generic_reqs: std::collections::HashMap::new(),
             generic_insts: Vec::new(),
             unsafe_depth: 0,
@@ -3123,6 +3131,8 @@ impl TypeChecker {
         self.resolve_pending_konsts();
         self.check_map_key_types();
         self.check_generic_instantiations();
+        self.check_deferred_indexes();
+        self.export_lambda_param_types();
 
         // Every `deny!` block is judged on the row its body was charged, and the
         // row mentions vars that only a later declaration, a later store or a
@@ -4386,6 +4396,75 @@ impl TypeChecker {
                         .with_code(code),
                     );
                 }
+            }
+        }
+    }
+
+    /// G4-N1: an index into a container whose type was unknown when it was
+    /// checked is judged now, by the same rules as the concrete arms: an array
+    /// or string takes an integer index, a map its key type, and the result is
+    /// the element / value type. `|xs| xs[0]` called with a `map<str, i64>` was
+    /// accepted and looked up key 0 in a str-keyed map (segfault).
+    fn check_deferred_indexes(&mut self) {
+        let pending = std::mem::take(&mut self.deferred_indexes);
+        let mut seen: std::collections::HashSet<Span> = std::collections::HashSet::new();
+        for (obj, idx, res, span) in pending {
+            if !seen.insert(span) {
+                continue;
+            }
+            let o = self.engine.resolve(&obj);
+            let r = match &o {
+                Type::Array { element, .. } => {
+                    let it = self.engine.resolve(&idx);
+                    if !it.is_integer() && !matches!(it, Type::Var(_) | Type::Error) {
+                        self.error_with_code(format!("type mismatch: an array is indexed by an integer, found `{it}`"), span, kryos_errors::codes::E0100);
+                        continue;
+                    }
+                    if matches!(it, Type::Var(_)) {
+                        let _ = self.engine.unify(&Type::I64, &idx, span);
+                    }
+                    self.engine.unify(element, &res, span)
+                }
+                Type::Map { key, value } => self.engine.unify(key, &idx, span).and_then(|_| self.engine.unify(value, &res, span)),
+                Type::Var(_) | Type::Error => Ok(()),
+                Type::Str => {
+                    let it = self.engine.resolve(&idx);
+                    if !it.is_integer() && !matches!(it, Type::Var(_) | Type::Error) {
+                        self.error_with_code(format!("type mismatch: a string is indexed by an integer, found `{it}`"), span, kryos_errors::codes::E0100);
+                    }
+                    Ok(())
+                }
+                other => {
+                    self.error_with_code(format!("type `{other}` cannot be indexed"), span, kryos_errors::codes::E0100);
+                    Ok(())
+                }
+            };
+            if let Err(diag) = r {
+                self.diagnostics.push(diag);
+            }
+        }
+    }
+
+    /// G4-N1: record the resolved types of un-annotated lambda parameters so
+    /// MIR can type the closure's params instead of defaulting them to i64.
+    fn export_lambda_param_types(&mut self) {
+        let pending = std::mem::take(&mut self.pending_lambda_params);
+        for (span, tys) in pending {
+            let resolved: Vec<Option<TypeExpr>> = tys
+                .iter()
+                .map(|t| {
+                    let r = self.engine.resolve(t.as_ref()?);
+                    if is_flowable_param_type(&r) {
+                        concrete_type_to_type_expr(&r)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if resolved.iter().any(|x| x.is_some()) {
+                self.resolved_lambda_params.insert(span, resolved);
+            } else {
+                self.resolved_lambda_params.remove(&span);
             }
         }
     }
@@ -9841,7 +9920,14 @@ impl TypeChecker {
                     // checked. Defer: treat as indexable, yielding a fresh element
                     // var unified by later use, instead of a spurious
                     // "not indexable" error on the common zip-then-map idiom.
-                    Type::Var(_) => self.engine.fresh_var(),
+                    Type::Var(_) => {
+                        // G4-N1: the container's type is not known yet (an
+                        // un-annotated lambda parameter, bound by a later call).
+                        // Judge the index once it is (`check_deferred_indexes`).
+                        let r = self.engine.fresh_var();
+                        self.deferred_indexes.push((obj_ty.clone(), idx_ty.clone(), r.clone(), *span));
+                        r
+                    }
                     _ => {
                         self.error(format!("type `{obj_ty}` is not indexable"), *span);
                         Type::Error
@@ -11598,11 +11684,22 @@ impl TypeChecker {
                 // the row of an annotated return. While its body is checked,
                 // the rows in its parameter types are INPUTS: a flow inside the
                 // body must not narrow them (`unify_rows`, `is_frozen`).
+                // C01: an UN-annotated parameter whose type the context already
+                // fixed (an expected `fn([fn() -> str])`) holding functions in a
+                // container is input storage like an annotated one.
+                let mut storage_marked: Vec<bool> = Vec::with_capacity(params.len());
                 for (p, t) in params.iter().zip(param_types.iter()) {
                     if p.ty.is_some() {
                         let rt = self.engine.resolve(t);
                         self.engine.mark_lambda_param_rows(&rt);
                         self.engine.mark_lambda_input_storage(&rt);
+                        storage_marked.push(true);
+                    } else if self.engine.has_storage_rows(t) {
+                        let rt = self.engine.resolve(t);
+                        self.engine.mark_lambda_input_storage(&rt);
+                        storage_marked.push(true);
+                    } else {
+                        storage_marked.push(false);
                     }
                 }
                 if ret_ty.is_some() {
@@ -11652,6 +11749,25 @@ impl TypeChecker {
                 self.env.pop_scope();
                 self.engine.unfreeze_rows(frozen_rows);
 
+                // C01: a parameter whose type only became a container of
+                // functions while the body was checked (`|reg, g| { reg[0] = g }`)
+                // was never input storage, so a store into it went untracked and
+                // a `deny!` block later calling the stored function passed. Fail
+                // closed: require the annotation that makes the stores tracked.
+                for ((p, t), marked) in params.iter().zip(param_types.iter()).zip(storage_marked.iter()) {
+                    if !*marked && self.engine.has_storage_rows(t) {
+                        let rt = self.engine.resolve(t);
+                        self.error_with_code(
+                            format!(
+                                "lambda parameter `{}` holds functions in a container (`{rt}`) but has no type annotation, so what the lambda stores into it is not capability-tracked; annotate it (`{}: {rt}`)",
+                                p.name, p.name
+                            ),
+                            p.span,
+                            kryos_errors::codes::E0110,
+                        );
+                    }
+                }
+
                 self.current_return_type = prev_ret;
                 self.any_ret_exempt = prev_ret_exempt;
 
@@ -11664,26 +11780,16 @@ impl TypeChecker {
                 // Floats are i64-slot-passed through the uniform closure ABI;
                 // both backends' env-thunks already bit-cast the i64 slot to/from
                 // the real float param/return type, so typing the param is enough.
-                {
-                    let resolved: Vec<Option<TypeExpr>> = params
-                        .iter()
-                        .zip(param_types.iter())
-                        .map(|(p, pt)| {
-                            if p.ty.is_some() {
-                                return None;
-                            }
-                            let r = self.engine.resolve(pt);
-                            if is_flowable_param_type(&r) {
-                                concrete_type_to_type_expr(&r)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-                    if resolved.iter().any(|x| x.is_some()) {
-                        self.resolved_lambda_params.insert(*lambda_span, resolved);
-                    }
-                }
+                //
+                // G4-N1: resolved once ALL checking is done
+                // (`export_lambda_param_types`), not here: a parameter the body
+                // leaves unconstrained (`|m, k| { m[k] = 3 }`) is bound by the
+                // CALL that follows, and the snapshot taken here lowered `m` as
+                // an array and `k` as an i64 for a call with a map and a str.
+                self.pending_lambda_params.push((
+                    *lambda_span,
+                    params.iter().zip(param_types.iter()).map(|(p, pt)| p.ty.is_none().then(|| pt.clone())).collect(),
+                ));
 
                 // If the body evaluates to Void (e.g. block ending with `return`),
                 // the return statements already validated against `ret`.

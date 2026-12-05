@@ -1,0 +1,9 @@
+// expect-rc: 98
+// expect-err: not a live mutex handle
+// G4-N2: a mutex used after mutex_drop read freed memory.
+fn main() {
+    let m = mutex_new()
+    mutex_drop(m)
+    mutex_unlock(m)
+    println("unreachable")
+}

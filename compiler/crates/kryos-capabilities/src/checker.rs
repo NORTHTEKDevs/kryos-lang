@@ -1882,7 +1882,22 @@ impl CapabilityChecker {
             return None;
         }
         match name.strip_prefix("kryos_") {
-            Some(stripped) => required_capability_for_native_symbol(stripped),
+            Some(stripped) => match required_capability_for_native_symbol(stripped) {
+                // C05: an AMBIENT native is authority-free only on the handles
+                // the stdlib hands it. Declared by a user module (this runs with
+                // the raw-memory gate on for every user module, never for the
+                // stdlib) it takes any integer as a handle: a forged json/regex/
+                // mutex/channel handle reads or writes arbitrary memory, and a
+                // kept `regex_check_text` token outlives the string it checked.
+                // The ARC allocators dereference no caller-supplied address and
+                // stay ambient (pinned by tests/inferred_soundness.sh).
+                None if crate::model::raw_memory_gated()
+                    && !crate::native_symbols::USER_EXTERN_AMBIENT_NATIVES.contains(&stripped) =>
+                {
+                    Some(Capability::Ffi)
+                }
+                other => other,
+            },
             None => Some(Capability::Ffi),
         }
     }

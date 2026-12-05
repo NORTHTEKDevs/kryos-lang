@@ -1,0 +1,6 @@
+// expect-check: E0505
+// G4-N2: handle_to_str turns any integer into a str (forged pointer); user code needs ffi.
+fn main() {
+    let s = handle_to_str(4096)
+    println(s)
+}

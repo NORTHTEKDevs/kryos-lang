@@ -5,6 +5,15 @@
 
 use regex::Regex;
 
+/// Compiled regexes a program may still use (ledger G4-N2).
+static LIVE_REGEXES: kryos_rt::live_handles::LiveHandles = kryos_rt::live_handles::LiveHandles::new("regex");
+
+/// The regex behind a handle; a forged or freed handle panics.
+pub(crate) fn regex_at<'a>(handle: usize) -> &'a Regex {
+    LIVE_REGEXES.require(handle);
+    unsafe { &*(handle as *const Regex) }
+}
+
 /// Compiles a regex pattern, returning an opaque pointer.
 ///
 /// Returns null if the pattern is invalid UTF-8 or fails to compile.
@@ -17,8 +26,9 @@ pub extern "C" fn kryos_regex_new(pattern_ptr: *const u8, pattern_len: usize) ->
     let pattern = kryos_rt::string::utf8_or_panic(pattern);
     match Regex::new(pattern) {
         Ok(re) => {
-            let boxed = Box::new(re);
-            Box::into_raw(boxed) as *mut u8
+            let handle = Box::into_raw(Box::new(re)) as *mut u8;
+            LIVE_REGEXES.insert(handle as usize);
+            handle
         }
         Err(_) => std::ptr::null_mut(),
     }
@@ -32,7 +42,7 @@ pub extern "C" fn kryos_regex_is_match(re: *mut u8, text_ptr: *const u8, text_le
     if re.is_null() || text_ptr.is_null() {
         return -1;
     }
-    let re = unsafe { &*(re as *const Regex) };
+    let re = regex_at(re as usize);
     let text = unsafe { std::slice::from_raw_parts(text_ptr, text_len) };
     // A Kryos string may hold invalid UTF-8 (substr / byte_at can split a
     // codepoint). Matching on it must not answer for different text, so it
@@ -59,7 +69,7 @@ pub extern "C" fn kryos_regex_find(
     if re.is_null() || text_ptr.is_null() || out_start.is_null() || out_len.is_null() {
         return -1;
     }
-    let re = unsafe { &*(re as *const Regex) };
+    let re = regex_at(re as usize);
     let text = unsafe { std::slice::from_raw_parts(text_ptr, text_len) };
     // A Kryos string may hold invalid UTF-8 (substr / byte_at can split a
     // codepoint). Matching on it must not answer for different text, so it
@@ -169,7 +179,7 @@ fn find_at_impl(
     if re.is_null() || text_ptr.is_null() || out_start.is_null() || out_len.is_null() || start < 0 {
         return -1;
     }
-    let re = unsafe { &*(re as *const Regex) };
+    let re = regex_at(re as usize);
     let text = unsafe { std::slice::from_raw_parts(text_ptr, text_len) };
     let text = if validated {
         // SAFETY: the caller validated this text with `kryos_regex_check_text`.
@@ -250,7 +260,7 @@ fn capture_at_impl(
     {
         return -1;
     }
-    let re = unsafe { &*(re as *const Regex) };
+    let re = regex_at(re as usize);
     let text = unsafe { std::slice::from_raw_parts(text_ptr, text_len) };
     let text = if validated {
         // SAFETY: the caller validated this text with `kryos_regex_check_text`.
@@ -309,7 +319,7 @@ pub extern "C" fn kryos_regex_replace_all(
     if re.is_null() || text_ptr.is_null() || repl_ptr.is_null() || out.is_null() {
         return -1;
     }
-    let re = unsafe { &*(re as *const Regex) };
+    let re = regex_at(re as usize);
     let text = unsafe { std::slice::from_raw_parts(text_ptr, text_len) };
     // A Kryos string may hold invalid UTF-8 (substr / byte_at can split a
     // codepoint). Matching on it must not answer for different text, so it
@@ -338,7 +348,7 @@ pub extern "C" fn kryos_regex_capture_count(re: *mut u8) -> i64 {
     if re.is_null() {
         return -1;
     }
-    let re = unsafe { &*(re as *const Regex) };
+    let re = regex_at(re as usize);
     (re.captures_len() - 1) as i64
 }
 
@@ -357,7 +367,7 @@ pub extern "C" fn kryos_regex_capture(
     if re.is_null() || text_ptr.is_null() || out_start.is_null() || out_len.is_null() {
         return -1;
     }
-    let re = unsafe { &*(re as *const Regex) };
+    let re = regex_at(re as usize);
     let text = unsafe { std::slice::from_raw_parts(text_ptr, text_len) };
     // A Kryos string may hold invalid UTF-8 (substr / byte_at can split a
     // codepoint). Matching on it must not answer for different text, so it
@@ -401,6 +411,7 @@ pub extern "C" fn kryos_regex_drop(re: *mut u8) {
     if re.is_null() {
         return;
     }
+    LIVE_REGEXES.take(re as usize);
     unsafe {
         let _ = Box::from_raw(re as *mut Regex);
     }

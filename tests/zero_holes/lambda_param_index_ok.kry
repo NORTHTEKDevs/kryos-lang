@@ -1,0 +1,7 @@
+// expect-out: 5 | b
+fn main() {
+    let g = |xs, k| { return xs[k] }
+    println(g({"k": 5}, "k"))
+    let h = |xs| { return xs[1] }
+    println(h(["a", "b"]))
+}

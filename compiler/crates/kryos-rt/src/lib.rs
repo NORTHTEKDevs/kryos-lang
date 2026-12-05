@@ -271,6 +271,7 @@ pub mod future;
 pub mod globals;
 pub mod memstats;
 pub mod fault;
+pub mod live_handles;
 pub mod map;
 pub mod panic;
 pub mod spawn;

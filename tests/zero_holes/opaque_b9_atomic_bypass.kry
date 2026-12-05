@@ -1,3 +1,6 @@
+// expect-check: E0505
+// CLOSED in v1.4 (ledger G4 B9): stdlib runtime handles are @opaque, so the
+// field read and struct literal below are rejected. Formerly THREAT-MODEL 4.5 row B9.
 // THREAT-MODEL.md section 4.5, row B9 (open; not an escape_status.sh row).
 // std::sync::AtomicInt is a struct { cell: i64, mu: Mutex } with a public `cell`
 // that holds the HEAP ADDRESS of its 8-byte value, and load()/store() dereference

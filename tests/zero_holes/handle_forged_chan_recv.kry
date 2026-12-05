@@ -1,0 +1,7 @@
+// expect-rc: 98
+// expect-err: not a live channel handle
+fn main() {
+    let c = chan()
+    let r = recv(c + 8)
+    println("unreachable")
+}

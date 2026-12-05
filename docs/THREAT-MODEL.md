@@ -41,9 +41,9 @@ the checker.
 
 "Known" has two precise meanings here. Section 4.1 is the escape corpus: 260
 repros listed by name in `tools/loop/escape_status.sh`, none of them still accepted (80 on 1.3.0; the 57 rows of items 126 to 134 were closed by the R4 wave of 2026-11-21, row 121 by the coarse-family wave of 2026-11-22, the remaining 22 by the residual and factory waves of 2026-11-26).
-Section 4.5 lists accepted zero-authority shapes (B5, B6, B7 and B9) that are
-not in that corpus; five more (B1 to B4 and B8) were listed in the first version
-of this document and are closed in this build (PR #40). Both tables are checked
+Section 4.5 lists accepted zero-authority shapes (B5, B6 and B7) that are
+not in that corpus; six more (B1 to B4 and B8, PR #40; B9, v1.4) were listed in
+earlier versions of this document and are closed in this build. Both tables are checked
 by one script (section 5). Neither table is a claim that nothing else exists.
 
 ## 1. Scope and attacker model
@@ -82,7 +82,7 @@ Consequences, stated plainly:
 |---|---|---|
 | The compiler and capability checker (`kryos-capabilities`, `kryos-types`, `kryos-driver`) | They are the enforcement | Every guarantee below is void; section 4 is the known part of this |
 | The runtime and native stdlib (`kryos-rt`, `kryos-stdlib-native`) | Compiled programs call into them; `grep -rE 'unsafe\s*\{' compiler/crates --include=*.rs` finds 467 `unsafe {` blocks on 2026-11-02 (executed; a count, not pinned, because it drifts with every edit; `docs/17-unsafe-audit.md` still says about 310, dated May 2026) | A memory-safety bug reachable from safe program text defeats compile-time checks at run time |
-| The Kryos stdlib source (`compiler/stdlib/*.kry`) | It is built on raw-memory primitives, so the raw-memory gate exempts it (section 2, G6). Its public API is therefore part of the attack surface: B9 | A malicious stdlib file has unrestricted raw memory access; a stdlib API that hands out a raw address is a pointer source (B9) |
+| The Kryos stdlib source (`compiler/stdlib/*.kry`) | It is built on raw-memory primitives, so the raw-memory gate exempts it (section 2, G6). Its public API is therefore part of the attack surface (B9, closed) | A malicious stdlib file has unrestricted raw memory access; a stdlib API that handed out a raw address was a pointer source (B9, closed in v1.4 by opaque handles) |
 | The directory the toolchain resolves the stdlib from | Which directory counts as "the stdlib" decides what is exempt. The trusted search is, in order: `<exe_dir>/stdlib`, `<exe_dir>/../stdlib`, the `stdlib/` of the build tree (compile-time `CARGO_MANIFEST_DIR` ancestors), a `stdlib/` directory in any ancestor of the importing file, then `KRYOS_STDLIB_DIR` (`resolve.rs`, `find_trusted_stdlib_dir` and `find_stdlib_dir_impl`, source). While one of the first three exists, `KRYOS_STDLIB_DIR` changes where `use std::..` is read from but does not make that directory trusted (gate: `tests/security_gate.sh`, run for this revision with the binary in its build tree: "KRYOS_STDLIB_DIR does not make user modules trusted (still requires `ffi`)" and "control: the real stdlib named by KRYOS_STDLIB_DIR is still trusted" are both `ok`). **When none of the first three exists (a binary run outside its distribution layout and outside its build tree), a `stdlib/` directory above the importing file, or the `KRYOS_STDLIB_DIR` directory, is the trusted one** (source; not executed, because the first three steps could not be made to miss on the build used here) | Anyone who can write the toolchain's own stdlib directory, or, on such a layout, place a `stdlib/` directory above a project's files, can grant raw memory to any code |
 | The person or host that invokes the compiler and chooses its flags | The mode (`--capabilities-mode`, `--strict-capabilities`, `[capabilities] mode` in the root `kryos.toml`) is chosen outside the program text | `permissive` turns most of the checking off (section 3, N2) |
 | A host that embeds a compiled module or links `kryos-rt` | It supplies the process environment, the WASM imports, the filesystem | Capabilities do not describe or limit the host |
@@ -106,9 +106,9 @@ stdlib directory, the registry, or the host.
 ## 2. What capabilities DO guarantee
 
 Each guarantee is for source accepted by `kryos check` with the stated mode.
-**None of them is unconditional.** Each holds except for the four
-zero-authority shapes in section 4.5 (B5, B6, B7, B9), of which B9 defeats
-G6 for the stdlib's API surface and B5 defeats G1 and G2 for library entry points,
+**None of them is unconditional.** Each holds except for the three
+zero-authority shapes in section 4.5 (B5, B6, B7), of which B5 defeats G1 and G2
+for library entry points,
 and the shape beside the corpus named at the end of section 4.1 (it
 defeats the narrowing of a `deny!` block); the exceptions are repeated under each guarantee. "Default" is `inferred`: no
 flag, no project file. Error codes are those printed by the binary above.
@@ -172,10 +172,10 @@ beside it, named at the end of 4.1, defeats `deny!`.** `deny!` does not bound a 
 
 **G4. `@pure` functions call no gated or impure builtin.**
 Rejected with `E0110` ("`@pure` function cannot call non-pure function
-`file_read`") in all three modes (pinned: claims.tsv G4-pure-call-*). `@pure`
-restricts calls only: it does not forbid mutating an argument container or
-module-level state (B7, section 4.5: a `@pure` function pushed onto its argument
-and incremented a global; gate: check-escapes-documented.sh, row B7). No
+`file_read`") in all three modes (pinned: claims.tsv G4-pure-call-*). Since
+v1.4 a `@pure` function also may not read or write a mutable global (`E0110`).
+It does not forbid mutating an argument container (B7, section 4.5: a `@pure`
+function pushed onto its argument; gate: check-escapes-documented.sh, row B7). No
 dedicated gate was found for the call restriction beyond the claims.
 
 **G5. Authority carried by a function value is charged at the call that invokes
@@ -191,7 +191,7 @@ charged; the sender is (N16, B6).
 
 **G6. The raw-memory builtins need `ffi`, in every mode, at the call site in user
 code, and so does every `std::ffi` export. The stdlib's other public APIs do not
-need it, and some of them hand out raw addresses (B9).**
+need it; the runtime handles they wrap are opaque (B9, closed in v1.4).**
 `alloc`, `free_bytes`, `ptr_read_i64`, `ptr_write_i64`, `ptr_byte_at`,
 `ptr_set_byte`, `str_to_ptr`, `arr_to_ptr` called from any non-stdlib function
 are rejected with `E0505` ("requires `ffi` capability"), in permissive too
@@ -207,36 +207,18 @@ PR #40 every `std::ffi` export is `@capabilities(ffi)` and a program that
 imports one needs `ffi` (gate: `tests/bypass_gate.sh` section 3; pinned:
 claims.tsv B3-closed-default, B3-closed-strict).
 
-**Exception (B9, open, not an escape-corpus row).** G6 guards the language
-builtins and the `std::ffi` exports. It does not stop a zero-capability program
-from getting a pointer out of the stdlib's own public API, because the stdlib is
-exempt from the gate and some of its structs publish a raw heap address in a
-public `i64` field with methods that dereference it. `std::sync::AtomicInt` is a
-struct `{ cell: i64, mu: Mutex }`; `load()` and `store()` read and write
-whatever address `cell` holds, and a struct literal is unrestricted. The
-committed repro `tests/security/bypass_stdlib_raw_address_field.kry` (declares
-no capability; `kryos check` rc 0 in default and `--strict-capabilities`;
-`kryos run` prints `BYPASS-B9-OK`; executed 2026-11-02, and the row-B9 check of
-`check-escapes-documented.sh`) builds an `AtomicInt` around an address it
-computed by integer arithmetic from another atomic's cell, reads that atomic's
-value through it and overwrites it. A `std::tensor` handle is also a heap address
-as a plain `i64` (executed 2026-11-02, not committed because the value read is
-not deterministic: an `AtomicInt` built around `tensor_zeros([2, 3])` was
-accepted and `load()` returned a nonzero header word). `std::chan::ChanWaitGroup.count_cell`
-and the `std::string::StringBuilder` cell have the same shape by reading the
-source (LEDGER, "Zero-authority bypass classes B1-B8"; not run). What the repro
-does not show: it touches only memory the program allocated itself, makes no
-file, process, network or `dlopen` call (it writes to stdout, and the atomic
-methods take a mutex) and cannot crash; it is not an exploit of the OS. What it
-does show is that an integer the program chose is dereferenced by a stdlib method
-with no `ffi`, so "you cannot obtain a pointer without declaring `ffi`" is false
-for the stdlib's API surface. That an attacker-chosen address, not just one the
-program allocated, is dereferenced the same way is read from `sync.kry`
-(`ptr_read_i64(self.cell, 0)` in `load`/`store`; source, not run with a foreign
-address because that could crash).
-The root is that a handle is a plain `i64` with public fields; the LEDGER records
-that closing it needs an opaque handle type or field privacy, and that gating
-`AtomicInt.load()` with `ffi` would over-reject every ordinary use of atomics.
+**B9 (closed in v1.4).** Until v1.4 a zero-capability program could get a raw
+address out of the stdlib's own API: `std::sync::AtomicInt` published its heap
+address in a public `i64` field (`cell`) that `load()`/`store()` dereference, and a
+struct literal could forge one. Since v1.4 every stdlib runtime-handle struct
+(`Mutex`, `AtomicInt`, `AtomicBool`, `StringBuilder`, `Channel`, `ChanWaitGroup`,
+`Regex`, `Connection`, `Cursor`, `Stmt`, `File`, `TcpStream`, `TcpListener`,
+`TlsStream`) is `@opaque`: outside the stdlib, reading or writing its fields,
+building it with a struct literal and destructuring it are `E0505` (repro kept as
+`tests/zero_holes/opaque_b9_atomic_bypass.kry`). `std::tensor` handles stay plain
+`i64` but the runtime keeps a set of live tensors and panics on any other value,
+and the mutex, channel and regex builtins do the same for their handles (ledger
+G4-N2), so a forged handle panics instead of being dereferenced.
 
 **G7. `extern` blocks need a capability.**
 `extern "C" { fn getpid() -> i32 }` is rejected with `E0506` (requires `ffi`) in
@@ -327,11 +309,12 @@ bounded. `Capability::Time` exists in the enum and is not enforced (`model.rs`,
 source). `file_exists` is not ambient: it needs `fs:read` (pinned: claims.tsv
 N3-file-exists-gated).
 
-Also accepted by `kryos check` with no capability: `str_data_ptr`,
-`mem_read_byte` and `mem_write_byte`, which read and write memory by address
-(pinned: claims.tsv N3-latent-intrinsics-default, -strict). They are the
-self-host intrinsics of section 4.4: latent on this build, because they do not
-link. The self-hosted compiler (`compiler/self-host`) uses them in its own
+`str_data_ptr`, `mem_read_byte`, `mem_write_byte` and the other self-host
+intrinsics of section 4.4 (`mem_*`, `str_from_bytes`, `syscall1..6`), plus
+`handle_to_str` and `buf_to_str`, which turn an integer into an address, need
+`ffi` in a user module since v1.4 (ledger G4-N2; pinned: claims.tsv
+N3-latent-intrinsics-default, -strict). The memory intrinsics also do not link
+on this build. The self-hosted compiler (`compiler/self-host`) uses them in its own
 runtime source (`runtime.kry`), and contains no capability checker (source: a
 grep for "capabilit" in `compiler/self-host/*.kry` finds only annotations on its
 own programs); any program built with it is outside this document.
@@ -352,7 +335,7 @@ the process can do is reachable. `kryos_*` runtime symbols with raw `i64` ABI
 may be declared as `extern` (`docs/13-ffi.md`, source). C-library FFI through an
 `extern` block with a non-`kryos_*` name is rejected (`E0508`, G7); through
 `std::ffi` and through `kryos_ffi_*` natives it needs `ffi` since PR #40 (G6,
-G7). Through the stdlib's raw-address fields it still needs nothing (B9). The
+G7). Through the stdlib's raw-address fields it needed nothing until v1.4 (B9, closed). The
 `E0508` rejection is a limitation of the compiler, not a security property: the
 check is "not a `kryos_*` name".
 
@@ -424,8 +407,8 @@ unsigned JSON file beside the module, written by a build script after a
 `--strict-capabilities` check; nothing binds it to the DLL bytes, and the same
 README says a native DLL gives "process isolation only; any Windows API callable
 in principle". Treat it as a declaration, not a boundary; a DLL built by a
-compiler older than PR #40 can carry B1 to B4 and B8, and one built by this compiler can
-still carry B9.
+compiler older than PR #40 can carry B1 to B4 and B8, and one built by a compiler older
+than v1.4 can carry B9.
 
 **N15. Zero known escapes is not a soundness proof.** The corpus is 260 repros
 found by directed search; 75 more shapes are enumerated by a generator. Both
@@ -693,8 +676,7 @@ by `check-escapes-documented.sh` on the `kryos 1.3.0` build (same compiler and s
 |---|---|---|---|
 | B5 | tests/security/bypass_inferred_library_entry_no_main.kry | in default mode an unannotated pub fn in a file with no main (or an unannotated @test fn) is not a boundary | inferred-only |
 | B6 | tests/security/bypass_delegation_zero_cap_callee.kry | by design: a closure parameter is charged to the sender, so a callee declared with no capabilities runs it | runs |
-| B7 | tests/security/bypass_pure_mutates_argument.kry | @pure restricts calls only; it still mutates arguments and globals | runs |
-| B9 | tests/security/bypass_stdlib_raw_address_field.kry | std::sync::AtomicInt publishes its raw heap address as a public i64 field and load/store dereference it: an integer chosen by a zero-capability program is read and written (own memory only; G6) | runs |
+| B7 | tests/security/bypass_pure_mutates_argument.kry | @pure restricts calls and mutable globals (v1.4) but still mutates an argument container | runs |
 <!-- known-bypasses:end -->
 
 **Closed in this release (PR #40, merged as `7cab5799`).** B1, B2, B3, B4 and B8
@@ -727,7 +709,7 @@ each, from the LEDGER:
   module.
 
 What not to rely on, and the workaround. B5, B6 and B7 are by design (B6 and B7)
-or a deliberate scope choice (B5); B9 is an open defect.
+or a deliberate scope choice (B5); B9 was a defect and is closed in v1.4.
 
 - **B5.** Compile libraries and test files with `--strict-capabilities`, or give
   every entry point an explicit `@capabilities(..)`. `kryos test` runs unannotated
@@ -739,11 +721,6 @@ or a deliberate scope choice (B5); B9 is an open defect.
   sender's authority (N16). Do not use a callee's empty `@capabilities()` as a
   statement about what the callee may run.
 - **B7.** `@pure` is a rule about calls. Do not read it as "no side effects".
-- **B9.** Treat any use of `std::sync`, `std::chan`, `std::string` builders and
-  `std::tensor` handles in code you did not write as if it held `ffi`: a struct
-  literal of one of these types with a computed `i64` is a raw pointer. Review for
-  struct literals of stdlib types with hand-written `i64` fields. No flag
-  removes this.
 
 ## 5. How this document is kept true
 

@@ -1,0 +1,5 @@
+// expect-check: E0506
+// C05: a user extern of an ambient handle native took any integer as a
+// handle (here a forged json handle) with no capability declared.
+extern { fn kryos_json_length(h: i64) -> i64 }
+fn main() { println(kryos_json_length(4096)) }

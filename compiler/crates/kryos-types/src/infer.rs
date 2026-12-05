@@ -1683,6 +1683,14 @@ impl InferenceEngine {
         }
     }
 
+    /// The storage rows a value of type `ty` carries (C01: does a lambda
+    /// parameter hold functions in a container?).
+    pub fn has_storage_rows(&self, ty: &Type) -> bool {
+        let mut v = Vec::new();
+        Self::storage_rows_in(&self.resolve(ty), false, &mut v);
+        !v.is_empty()
+    }
+
     fn storage_rows_in(ty: &Type, in_container: bool, out: &mut Vec<CapVarId>) {
         match ty {
             Type::Function { caps, .. } => {
