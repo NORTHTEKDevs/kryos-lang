@@ -18,6 +18,12 @@
 // permanent regression gate) to document that this adjacent shape was
 // enumerated per rule 4, tested, and found to be a different, already-fast-
 // failing bug rather than a resource-DoS.
+//
+// UPDATE (v1.4, commit 2a336156): `kryos check` now rejects this program with
+// E0100 -- the generic parameter is rigid in its own body, so the method
+// calling itself on a growing `Wrap<Wrap<T>>` is a type mismatch at check
+// time. Polymorphic recursion cannot be monomorphized, so the check-time
+// rejection replaces the codegen ICE above (intended; plan row G3-N10).
 
 struct Wrap<T> {
     val: T,

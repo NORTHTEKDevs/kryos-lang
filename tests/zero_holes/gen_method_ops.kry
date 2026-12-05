@@ -1,0 +1,25 @@
+// expect-out: 2.5 | true | 1.5 | abcd | ["ab", "z"] | 1.5 | -3 | T | [1, 2, 3] | 3
+// G3-N7: generic method results used in arithmetic, concat and calls.
+struct Box<T> { v: T }
+impl<T> Box<T> {
+    fn get(self) -> T { return self.v }
+}
+fn show(x: f64) -> str { return "{x}" }
+fn main() {
+    let f = Box { v: 1.5 }
+    println(f.get() + 1.0)
+    println(f.get() < 2.0)
+    println(show(f.get()))
+    let s = Box { v: "ab" }
+    println(s.get() + "cd")
+    let xs = [s.get(), "z"]
+    println(xs)
+    println(to_string(f.get()))
+    let i8b: Box<i8> = Box { v: -3 }
+    println(i8b.get())
+    let bb = Box { v: true }
+    if bb.get() { println("T") }
+    let arrb = Box { v: [1, 2, 3] }
+    println(arrb.get())
+    println(len(arrb.get()))
+}

@@ -1,0 +1,17 @@
+// expect-out: 1 | 2 | 3
+// G3-N7: a generic method result as a map key was the pointer.
+struct Box<T> { v: T }
+impl<T> Box<T> {
+    fn get(self) -> T { return self.v }
+}
+fn main() {
+    let s = Box { v: "s" }
+    let m = {s.get(): 1}
+    println(m["s"])
+    let k = s.get()
+    let m2 = {k: 2}
+    println(m2["s"])
+    let mut m3 = {"z": 0}
+    m3[s.get()] = 3
+    println(m3["s"])
+}

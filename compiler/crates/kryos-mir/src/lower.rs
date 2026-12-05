@@ -25471,6 +25471,13 @@ fn instance_ret_needs_monomorphization(
             params.iter().any(mentions) || mentions(ret)
         }
         Some(ast::TypeExpr::Optional { inner, .. }) => mentions(inner),
+        // G3-N7: a bare `-> T` return. The erased single copy returns T in an
+        // i64 slot that each consumer had to re-type itself, and several did
+        // not: `b.get().name` and `b.get() + "cd"` used the pointer as an
+        // integer, `b.get() + 1.0` added f64 bits as integers, and
+        // `{b.get(): 1}` keyed a map by the pointer. One copy per receiver
+        // instantiation returns the real type to every consumer.
+        Some(ast::TypeExpr::Simple { name, .. }) => impl_generics.iter().any(|g| g == name),
         _ => false,
     }
 }
