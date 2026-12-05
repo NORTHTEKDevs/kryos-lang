@@ -284,9 +284,26 @@ pub struct TypeChecker {
     /// G3-N5/N6: what a generic body does with each type parameter, keyed by
     /// every var id of that parameter (the signature's ids among them).
     generic_reqs: std::collections::HashMap<u32, Vec<GenReq>>,
+    /// G4 round 14: every requirement with the type parameter it names and the
+    /// item-6 scope of the body it sits in, for the dispatch walk
+    /// (`derive_dispatch_reqs`): a method reached through a bound, a `dyn` vtable or
+    /// a default method has no call site `check_generic_instantiations` sees.
+    req_events: Vec<(Type, GenReq, Option<usize>)>,
+    /// Every `req_alias_groups` group of every impl body checked.
+    all_alias_groups: Vec<Vec<u32>>,
+    /// G4 round 14: the methods a trait default body calls on `self`, by the default's
+    /// `own_cap_var` (an implementer inherits the default with the same id).
+    default_self_calls: std::collections::HashMap<u32, Vec<String>>,
+    /// The `own_cap_var` of the default method body being checked.
+    current_default_cap: Option<u32>,
+    /// Method calls on a generic struct / enum receiver: (callee `own_cap_var`, method,
+    /// receiver, item-6 scope, span); the ones that reach a default method are
+    /// dispatches into the implementer's methods (`derive_dispatch_reqs`).
+    recv_method_calls: Vec<(u32, String, Type, Option<usize>, Span)>,
     /// G3-N5/N6: every instantiation of a generic signature: its var map, the
     /// call span, and the rigid ids of the generic body it sits in (if any).
-    generic_insts: Vec<(std::collections::HashMap<u32, u32>, Span, Vec<u32>)>,
+    /// The caller's type parameters, as groups of ids that stand for one parameter.
+    generic_insts: Vec<(std::collections::HashMap<u32, u32>, Span, Vec<Vec<u32>>)>,
     /// Nesting depth of enclosing `unsafe { }` blocks. Raw-pointer dereference
     /// is only permitted when this is > 0 (else E0500).
     unsafe_depth: u32,
@@ -718,6 +735,8 @@ struct AnyJudge<'a> {
     /// Instantiation sites by the generic declaration whose body holds the call.
     sites_by_scope: std::collections::HashMap<usize, Vec<usize>>,
     no_tv: std::collections::HashSet<u32>,
+    /// `TypeChecker::default_self_calls` (set by the round-14 requirement walk only).
+    default_calls: std::collections::HashMap<u32, Vec<String>>,
 }
 
 impl<'a> AnyJudge<'a> {
@@ -794,6 +813,163 @@ impl<'a> AnyJudge<'a> {
             by_callee,
             sites_by_scope,
             no_tv: std::collections::HashSet::new(),
+            default_calls: std::collections::HashMap::new(),
+        }
+    }
+
+    /// The impl method dispatch record `di` reaches under `map` (written in scope
+    /// `k`), and the map of that method's template vars to the receiver's types.
+    fn dispatch_target(
+        &self,
+        di: usize,
+        k: Option<usize>,
+        map: &std::collections::HashMap<u32, Type>,
+    ) -> Option<(usize, std::collections::HashMap<u32, Type>)> {
+        let d = &self.dispatches[di];
+        let recv = TypeChecker::any_subst(&self.canon(&d.recv, k), map);
+        self.method_target(&recv, &d.method)
+    }
+
+    /// Every method body a call of `method` on `recv` runs: the method itself, and
+    /// when it is an inherited trait default, the methods its body calls on `self`.
+    fn method_targets(
+        &self,
+        recv: &Type,
+        method: &str,
+    ) -> Vec<(usize, std::collections::HashMap<u32, Type>)> {
+        let (Type::Struct { name: tname, .. } | Type::Enum { name: tname, .. }) = recv else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut todo = vec![method.to_string()];
+        let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
+        while let Some(m) = todo.pop() {
+            if !done.insert(m.clone()) {
+                continue;
+            }
+            if let Some(t) = self.method_target(recv, &m) {
+                out.push(t);
+            }
+            if let Some(sig) = self.env.lookup_method(tname, &m) {
+                if let Some(calls) = self.default_calls.get(&sig.own_cap_var) {
+                    todo.extend(calls.iter().cloned());
+                }
+            }
+        }
+        out
+    }
+
+    /// The impl method a call of `method` on the concrete receiver `recv` reaches,
+    /// and the map of that method's template vars to the receiver's types.
+    fn method_target(
+        &self,
+        recv: &Type,
+        method: &str,
+    ) -> Option<(usize, std::collections::HashMap<u32, Type>)> {
+            let (tname, targs) = match recv {
+                Type::Struct { name, generics } | Type::Enum { name, generics } => {
+                    (name.as_str(), generics)
+                }
+                _ => return None,
+            };
+            let Some(sig) = self.env.lookup_method(tname, method) else {
+                return None;
+            };
+            let Some(&m) = self.scope_by_key.get(&sig.own_cap_var) else {
+                return None;
+            };
+            let mut map_m: std::collections::HashMap<u32, Type> = std::collections::HashMap::new();
+            let def_ids = self
+                .env
+                .lookup_struct(tname)
+                .map(|x| x.generic_var_ids.clone())
+                .or_else(|| self.env.lookup_enum(tname).map(|x| x.generic_var_ids.clone()));
+            if let Some(ids) = def_ids {
+                if ids.len() == targs.len() {
+                    for (id, g) in ids.iter().zip(targs.iter()) {
+                        map_m.insert(*id, g.clone());
+                    }
+                }
+            }
+            if let Some((_, self_ty)) = sig.params.first() {
+                let mut w = Vec::new();
+                TypeChecker::generic_witnesses(self_ty, recv, true, &mut w);
+                for (var, _, ty) in w {
+                    map_m.entry(var).or_insert(ty);
+                }
+                // A bare `self` of a generic impl is checked as the target with the
+                // impl's leading signature vars (G4 round 13/14), so those stand for
+                // the receiver's type arguments, position by position.
+                if matches!(self_ty, Type::Struct { generics, .. } | Type::Enum { generics, .. } if generics.is_empty())
+                    && sig.generic_var_ids.len() >= targs.len()
+                {
+                    for (id, g) in sig.generic_var_ids.iter().zip(targs.iter()) {
+                        map_m.entry(*id).or_insert_with(|| g.clone());
+                    }
+                }
+            }
+            Some((m, map_m))
+    }
+
+    /// G4 round 14: walk the instantiations of scope `k` under `map` the way
+    /// `judge_scope` does, collecting each requirement (`GenReq`) of the bodies it
+    /// reaches with the type its parameter is instantiated with. `via` turns true
+    /// once the walk passes a dispatch (a method reached through a bound, a `dyn`
+    /// vtable or a default method); before that, a chain of direct generic calls is
+    /// `check_generic_instantiations`'s.
+    #[allow(clippy::too_many_arguments)]
+    fn req_walk(
+        &self,
+        k: usize,
+        map: &std::collections::HashMap<u32, Type>,
+        at: Span,
+        via: bool,
+        depth: usize,
+        reqs_by_scope: &std::collections::HashMap<usize, Vec<usize>>,
+        req_events: &[(Type, GenReq, Option<usize>)],
+        seen: &mut std::collections::HashSet<String>,
+        hits: &mut Vec<(usize, Type)>,
+    ) {
+        if depth >= ANY_DEPTH_LIMIT {
+            hits.push((usize::MAX, Type::Error));
+            return;
+        }
+        let mut pairs: Vec<(u32, String)> =
+            map.iter().map(|(v, t)| (*v, format!("{t:?}"))).collect();
+        pairs.sort();
+        if !seen.insert(format!("R{k}|{pairs:?}|{via}")) {
+            return;
+        }
+        if via {
+            if let Some(list) = reqs_by_scope.get(&k) {
+                for &ri in list {
+                    let t = TypeChecker::any_subst(&self.canon(&req_events[ri].0, Some(k)), map);
+                    hits.push((ri, t));
+                }
+            }
+        }
+        if let Some(ds) = self.dispatches_by_scope.get(&k) {
+            for &di in ds {
+                let d = &self.dispatches[di];
+                let recv = TypeChecker::any_subst(&self.canon(&d.recv, Some(k)), map);
+                for (m, map_m) in self.method_targets(&recv, &d.method) {
+                    self.req_walk(m, &map_m, at, true, depth + 1, reqs_by_scope, req_events, seen, hits);
+                }
+            }
+        }
+        if let Some(list) = self.sites_by_scope.get(&k) {
+            for &si in list {
+                let site = &self.sites[si];
+                let Some(&c) = self.scope_by_key.get(&site.callee) else {
+                    continue;
+                };
+                let map_c: std::collections::HashMap<u32, Type> = site
+                    .map
+                    .iter()
+                    .map(|(old, img)| (*old, TypeChecker::any_subst(&self.canon(img, Some(k)), map)))
+                    .collect();
+                self.req_walk(c, &map_c, at, via, depth + 1, reqs_by_scope, req_events, seen, hits);
+            }
         }
     }
 
@@ -845,41 +1021,7 @@ impl<'a> AnyJudge<'a> {
             Self::too_deep(at, reported, out);
             return;
         }
-        {
-            let d = &self.dispatches[di];
-            let recv = TypeChecker::any_subst(&self.canon(&d.recv, k), map);
-            let (tname, targs) = match &recv {
-                Type::Struct { name, generics } | Type::Enum { name, generics } => {
-                    (name.as_str(), generics)
-                }
-                _ => return,
-            };
-            let Some(sig) = self.env.lookup_method(tname, &d.method) else {
-                return;
-            };
-            let Some(&m) = self.scope_by_key.get(&sig.own_cap_var) else {
-                return;
-            };
-            let mut map_m: std::collections::HashMap<u32, Type> = std::collections::HashMap::new();
-            let def_ids = self
-                .env
-                .lookup_struct(tname)
-                .map(|x| x.generic_var_ids.clone())
-                .or_else(|| self.env.lookup_enum(tname).map(|x| x.generic_var_ids.clone()));
-            if let Some(ids) = def_ids {
-                if ids.len() == targs.len() {
-                    for (id, g) in ids.iter().zip(targs.iter()) {
-                        map_m.insert(*id, g.clone());
-                    }
-                }
-            }
-            if let Some((_, self_ty)) = sig.params.first() {
-                let mut w = Vec::new();
-                TypeChecker::generic_witnesses(self_ty, &recv, true, &mut w);
-                for (var, _, ty) in w {
-                    map_m.entry(var).or_insert(ty);
-                }
-            }
+        if let Some((m, map_m)) = self.dispatch_target(di, k, map) {
             let tag = format!("d{di}@{}:{}", at.start, at.end);
             self.judge_scope(m, &map_m, owner, at, &tag, depth, seen, reported, out);
         }
@@ -1147,6 +1289,11 @@ impl TypeChecker {
             pending_lambda_params: Vec::new(),
             deferred_indexes: Vec::new(),
             generic_reqs: std::collections::HashMap::new(),
+            req_events: Vec::new(),
+            all_alias_groups: Vec::new(),
+            default_self_calls: std::collections::HashMap::new(),
+            current_default_cap: None,
+            recv_method_calls: Vec::new(),
             generic_insts: Vec::new(),
             unsafe_depth: 0,
             actor_nonvoid_handlers: std::collections::HashMap::new(),
@@ -3437,6 +3584,7 @@ impl TypeChecker {
         // A constant operation no typed context consumed is an i64 operation.
         self.resolve_pending_konsts();
         self.check_map_key_types();
+        self.derive_dispatch_reqs();
         self.check_generic_instantiations();
         self.check_deferred_indexes();
         self.export_lambda_param_types();
@@ -4653,6 +4801,17 @@ impl TypeChecker {
             }
         }
         let req = GenReq { kind, op_span, fn_name };
+        if !ids.is_empty() && self.current_any_scope.is_some() {
+            // The dispatch walk maps an impl's parameter by its definition var (the
+            // last of its group), a free function's by its signature var.
+            let named = self
+                .req_alias_groups
+                .iter()
+                .find(|g| g.iter().any(|x| self.engine.resolve(&Type::Var(*x)) == Type::Var(root)))
+                .and_then(|g| g.last().copied())
+                .unwrap_or(root);
+            self.req_events.push((Type::Var(named), req.clone(), self.current_any_scope));
+        }
         for id in ids {
             let v = self.generic_reqs.entry(id).or_default();
             if !v.contains(&req) {
@@ -4696,9 +4855,134 @@ impl TypeChecker {
     ) -> (Vec<Type>, Type, std::collections::HashMap<u32, u32>, std::collections::HashMap<crate::ty::CapVarId, crate::ty::CapVarId>) {
         let out = self.engine.instantiate_sig(sig);
         if !out.2.is_empty() {
-            self.generic_insts.push((out.2.clone(), span, self.rigid_generic_ids.clone()));
+            let mut groups: Vec<Vec<u32>> =
+                self.rigid_generic_ids.iter().map(|id| vec![*id]).collect();
+            groups.extend(self.req_alias_groups.iter().cloned());
+            self.generic_insts.push((out.2.clone(), span, groups));
         }
         out
+    }
+
+    /// G4 round 14: a requirement of a body reached only through a dispatch (a
+    /// method called on a bounded `S`, through a `dyn` value, or from a trait's
+    /// default method) has no instantiation `check_generic_instantiations` sees:
+    /// `go<S: L>(b)` with `b: Box<i64>` ran `impl<T> L for Box<T>`'s `len(self.v)`
+    /// on an integer. Follow the item-6 records to it: a concrete type is judged at
+    /// the call that started the chain; a type parameter of the generic body that
+    /// made the call becomes that body's requirement, judged at ITS callers.
+    fn derive_dispatch_reqs(&mut self) {
+        // A call of an inherited default method on a generic struct / enum value
+        // dispatches into the receiver's own methods from the default's body.
+        for (cap, method, recv, scope, span) in std::mem::take(&mut self.recv_method_calls) {
+            if self.default_self_calls.contains_key(&cap) {
+                self.any_dispatches.push(AnyDispatch { method, recv, scope, span });
+            }
+        }
+        if self.req_events.is_empty() || self.any_dispatches.is_empty() {
+            return;
+        }
+        let mut found: Vec<(usize, Type, Span, Option<usize>)> = Vec::new();
+        {
+            let mut judge = AnyJudge::new(
+                &self.engine,
+                &self.env,
+                &self.any_scopes,
+                &self.any_sites,
+                &self.any_events,
+                &self.any_dispatches,
+            );
+            judge.default_calls = self.default_self_calls.clone();
+            let mut reqs_by_scope: std::collections::HashMap<usize, Vec<usize>> =
+                std::collections::HashMap::new();
+            for (i, (_, _, sc)) in self.req_events.iter().enumerate() {
+                if let Some(sc) = sc {
+                    reqs_by_scope.entry(*sc).or_default().push(i);
+                }
+            }
+            for site in &self.any_sites {
+                let Some(&k) = judge.scope_by_key.get(&site.callee) else {
+                    continue;
+                };
+                let map: std::collections::HashMap<u32, Type> = site
+                    .map
+                    .iter()
+                    .map(|(old, img)| (*old, judge.canon(img, site.scope)))
+                    .collect();
+                let mut seen = std::collections::HashSet::new();
+                let mut hits = Vec::new();
+                judge.req_walk(k, &map, site.span, false, 0, &reqs_by_scope, &self.req_events, &mut seen, &mut hits);
+                found.extend(hits.into_iter().map(|(ri, t)| (ri, t, site.span, site.scope)));
+            }
+            for d in &self.any_dispatches {
+                if d.scope.is_some() {
+                    continue;
+                }
+                let recv = judge.canon(&d.recv, None);
+                for (m, map_m) in judge.method_targets(&recv, &d.method) {
+                    let mut seen = std::collections::HashSet::new();
+                    let mut hits = Vec::new();
+                    judge.req_walk(m, &map_m, d.span, true, 0, &reqs_by_scope, &self.req_events, &mut seen, &mut hits);
+                    found.extend(hits.into_iter().map(|(ri, t)| (ri, t, d.span, None)));
+                }
+            }
+            for f in found.iter_mut() {
+                // A template var of the body that made the call: keep it for that body.
+                if let (Type::Var(v), Some(o)) = (&f.1, f.3) {
+                    if !judge.tvs[o].contains(v) {
+                        f.1 = Type::I64; // an unbound parameter is lowered as i64
+                    }
+                } else if let Type::Var(_) = f.1 {
+                    f.1 = Type::I64;
+                }
+            }
+        }
+        let mut reported: std::collections::HashSet<(Span, Span)> = std::collections::HashSet::new();
+        for (ri, t, at, _) in found {
+            if ri == usize::MAX {
+                if reported.insert((at, at)) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "cannot tell whether the generic bodies this call reaches accept their type arguments -- the chain of instantiations behind it is more than {ANY_DEPTH_LIMIT} deep; a chain that cannot be judged is rejected. Flatten the chain."
+                        ))
+                        .with_label(at, "instantiation chain too deep to judge")
+                        .with_code(kryos_errors::codes::E0110),
+                    );
+                }
+                continue;
+            }
+            let req = self.req_events[ri].1.clone();
+            if let Type::Var(v) = t {
+                let mut ids = vec![v];
+                for g in &self.all_alias_groups {
+                    if g.contains(&v) {
+                        ids.extend(g.iter().copied());
+                    }
+                }
+                for id in ids {
+                    let e = self.generic_reqs.entry(id).or_default();
+                    if !e.contains(&req) {
+                        e.push(req.clone());
+                    }
+                }
+                continue;
+            }
+            if t.is_error() {
+                continue;
+            }
+            let (ok, code, need) = gen_req_verdict(&req.kind, t.clone());
+            if ok || !reported.insert((at, req.op_span)) {
+                continue;
+            }
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "type mismatch: this call instantiates a type parameter of `{}` with `{t}`, but {need}",
+                    req.fn_name
+                ))
+                .with_label(at, format!("type parameter is `{t}` here"))
+                .with_label(req.op_span, "the generic body's operation")
+                .with_code(code),
+            );
+        }
     }
 
     /// G3-N5/N6: every instantiation of a generic function must give each type
@@ -4715,8 +4999,11 @@ impl TypeChecker {
                     let Type::Var(root) = self.engine.resolve(&Type::Var(*new)) else { continue };
                     let targets: Vec<u32> = caller_rigid
                         .iter()
+                        .filter(|g| {
+                            g.iter().any(|id| self.engine.resolve(&Type::Var(*id)) == Type::Var(root))
+                        })
+                        .flatten()
                         .copied()
-                        .filter(|id| self.engine.resolve(&Type::Var(*id)) == Type::Var(root))
                         .collect();
                     for id in targets {
                         let v = self.generic_reqs.entry(id).or_default();
@@ -4741,6 +5028,7 @@ impl TypeChecker {
                 if let Type::Var(root) = t {
                     if caller_rigid
                         .iter()
+                        .flatten()
                         .any(|id| self.engine.resolve(&Type::Var(*id)) == Type::Var(root))
                     {
                         continue; // passed on to the caller's own parameter above
@@ -4751,35 +5039,7 @@ impl TypeChecker {
                     continue;
                 }
                 for r in reqs {
-                    let (ok, code, need) = match &r.kind {
-                        GenReqKind::IntLit(v) => {
-                            if !t.is_integer() {
-                                (false, kryos_errors::codes::E0100, format!("the integer literal `{v}` beside it needs an integer type (no implicit int-to-float conversion)"))
-                            } else if !int_literal_fits(*v, &t) {
-                                (false, kryos_errors::codes::E0111, format!("the literal `{v}` beside it is out of range for `{t}`"))
-                            } else {
-                                (true, kryos_errors::codes::E0100, String::new())
-                            }
-                        }
-                        GenReqKind::Numeric(op) => (t.is_numeric(), kryos_errors::codes::E0100, format!("`{op}` on it needs a numeric type")),
-                        GenReqKind::AddOrStr => (t.is_numeric() || t == Type::Str, kryos_errors::codes::E0100, "`+` on it needs a number or `str`".to_string()),
-                        GenReqKind::Ordered(op) => (
-                            t.is_numeric() || matches!(t, Type::Str | Type::Char | Type::Bool | Type::USize | Type::ISize),
-                            kryos_errors::codes::E0100,
-                            format!("`{op}` on it needs a number, `str` or `char`"),
-                        ),
-                        GenReqKind::Integer(op) => (t.is_integer(), kryos_errors::codes::E0100, format!("`{op}` on it needs an integer type")),
-                        GenReqKind::ScalarCast(op) => (
-                            t.is_numeric() || matches!(t, Type::Bool | Type::Char | Type::USize | Type::ISize),
-                            kryos_errors::codes::E0100,
-                            format!("`{op}` on it needs a number, `bool` or `char` (not a `str`, array, map or struct)"),
-                        ),
-                        GenReqKind::Shape(builtin, need) => (
-                            need.accepts(&t),
-                            kryos_errors::codes::E0100,
-                            format!("`{builtin}` on it needs {}", need.describe()),
-                        ),
-                    };
+                    let (ok, code, need) = gen_req_verdict(&r.kind, t.clone());
                     if ok || !reported.insert((*call_span, r.op_span)) {
                         continue;
                     }
@@ -5502,6 +5762,21 @@ impl TypeChecker {
                                             generics: sig.generic_var_ids[..n_impl].iter().map(|id| Type::Var(*id)).collect(),
                                         }
                                     }
+                                    // G4 round 14: the same for a struct, so `self.m0()` in a
+                                    // sibling method binds `m0`'s `T` to this method's
+                                    // (it came back unbound and was judged as `i64`).
+                                    Type::Struct { name, generics }
+                                        if pname == "self"
+                                            && generics.is_empty()
+                                            && name == target
+                                            && n_impl > 0
+                                            && sig.generic_var_ids.len() >= n_impl =>
+                                    {
+                                        Type::Struct {
+                                            name: name.clone(),
+                                            generics: sig.generic_var_ids[..n_impl].iter().map(|id| Type::Var(*id)).collect(),
+                                        }
+                                    }
                                     other => other.clone(),
                                 };
                                 self.env.define_var(pname.clone(), pty);
@@ -5574,6 +5849,7 @@ impl TypeChecker {
                                     })
                                     .collect(),
                             );
+                            self.all_alias_groups.extend(self.req_alias_groups.iter().cloned());
                             self.check_block(body);
                             self.req_alias_groups = prev_alias;
                             self.rigid_generic_ids = prev_rigid;
@@ -5695,6 +5971,8 @@ impl TypeChecker {
                     let prev_ret = self.current_return_type.take();
                     let prev_fn = self.current_function_name.take();
                     self.current_function_name = Some(mname.clone());
+                    let prev_default_cap = self.current_default_cap.take();
+                    self.current_default_cap = sig.as_ref().map(|s| s.own_cap_var);
                     if let Some(sig) = &sig {
                         for (pname, pty) in &sig.params {
                             if pname != "self" {
@@ -5738,6 +6016,7 @@ impl TypeChecker {
                     }
                     self.current_function_name = prev_fn;
                     self.current_return_type = prev_ret;
+                    self.current_default_cap = prev_default_cap;
                     self.env.pop_scope();
                 }
                 self.env.pop_scope();
@@ -11384,6 +11663,14 @@ impl TypeChecker {
                             let self_in_default = self.trait_default_self.as_deref()
                                 == Some(trait_name.as_str())
                                 && matches!(object.as_ref(), Expr::Identifier { name, .. } if name == "self");
+                            if self_in_default {
+                                if let Some(cap) = self.current_default_cap {
+                                    let v = self.default_self_calls.entry(cap).or_default();
+                                    if !v.contains(method) {
+                                        v.push(method.clone());
+                                    }
+                                }
+                            }
                             // Freshen the trait signature's row vars for THIS call (see
                             // the generic-bound arm above).
                             let (inst_params, inst_ret, _vm, cap_var_map) =
@@ -11615,6 +11902,15 @@ impl TypeChecker {
                         let (inst_params, inst_ret, var_map, cap_var_map) =
                             self.inst_sig_at(&sig, *span);
                         self.note_any_site(&sig, &var_map, Some(&obj_ty), *span);
+                        if matches!(&obj_ty, Type::Struct { generics, .. } | Type::Enum { generics, .. } if !generics.is_empty()) {
+                            self.recv_method_calls.push((
+                                sig.own_cap_var,
+                                method.clone(),
+                                obj_ty.clone(),
+                                self.current_any_scope,
+                                *span,
+                            ));
+                        }
                         for (old_id, new_id) in &var_map {
                             if let Some(bounds) = self.generic_var_bounds.get(old_id).cloned() {
                                 self.engine.set_var_bounds(*new_id, bounds);
@@ -17012,6 +17308,39 @@ impl ShapeNeed {
             ShapeNeed::Map => "a map",
             ShapeNeed::Array => "an array",
         }
+    }
+}
+
+/// Whether type `t` meets requirement `kind` of a generic body: (ok, code, what it needs).
+fn gen_req_verdict(kind: &GenReqKind, t: Type) -> (bool, &'static str, String) {
+    match kind {
+            GenReqKind::IntLit(v) => {
+                if !t.is_integer() {
+                    (false, kryos_errors::codes::E0100, format!("the integer literal `{v}` beside it needs an integer type (no implicit int-to-float conversion)"))
+                } else if !int_literal_fits(*v, &t) {
+                    (false, kryos_errors::codes::E0111, format!("the literal `{v}` beside it is out of range for `{t}`"))
+                } else {
+                    (true, kryos_errors::codes::E0100, String::new())
+                }
+            }
+            GenReqKind::Numeric(op) => (t.is_numeric(), kryos_errors::codes::E0100, format!("`{op}` on it needs a numeric type")),
+            GenReqKind::AddOrStr => (t.is_numeric() || t == Type::Str, kryos_errors::codes::E0100, "`+` on it needs a number or `str`".to_string()),
+            GenReqKind::Ordered(op) => (
+                t.is_numeric() || matches!(t, Type::Str | Type::Char | Type::Bool | Type::USize | Type::ISize),
+                kryos_errors::codes::E0100,
+                format!("`{op}` on it needs a number, `str` or `char`"),
+            ),
+            GenReqKind::Integer(op) => (t.is_integer(), kryos_errors::codes::E0100, format!("`{op}` on it needs an integer type")),
+            GenReqKind::ScalarCast(op) => (
+                t.is_numeric() || matches!(t, Type::Bool | Type::Char | Type::USize | Type::ISize),
+                kryos_errors::codes::E0100,
+                format!("`{op}` on it needs a number, `bool` or `char` (not a `str`, array, map or struct)"),
+            ),
+            GenReqKind::Shape(builtin, need) => (
+                need.accepts(&t),
+                kryos_errors::codes::E0100,
+                format!("`{builtin}` on it needs {}", need.describe()),
+            ),
     }
 }
 

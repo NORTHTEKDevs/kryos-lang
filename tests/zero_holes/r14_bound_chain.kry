@@ -1,0 +1,15 @@
+// expect-check: E0100
+// G4 round 14: a generic function passing its `T` on to a bound dispatch (`mid<T>` -> `go<S: L>`).
+trait L { fn n(self) -> i64 }
+struct Box<T> { v: T }
+impl<T> L for Box<T> {
+    fn n(self) -> i64 { return len(self.v) }
+}
+fn go<S: L>(s: S) -> i64 { return s.n() }
+fn mid<T>(x: T) -> i64 {
+    let b: Box<T> = Box { v: x }
+    return go(b)
+}
+fn main() {
+    println(to_string(mid(4096)))
+}

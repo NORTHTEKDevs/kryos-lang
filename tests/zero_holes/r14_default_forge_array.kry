@@ -1,0 +1,22 @@
+// expect-check: E0100
+// G4 round 14: the same forge reached through the trait's default method `run` calling `self.mk`.
+trait L {
+    fn mk(self, n: i64) -> i64
+    fn run(self, n: i64) -> i64 { return self.mk(n) }
+}
+struct Box<T> { v: [T] }
+impl<T> L for Box<T> {
+    fn mk(self, n: i64) -> i64 {
+        push(self.v, n as T)
+        return 0
+    }
+}
+fn main() {
+    let victim: [i64] = [11, 22, 33]
+    let a: any = victim
+    let addr: i64 = a
+    let b: Box<[i64]> = Box { v: [] }
+    b.run(addr)
+    b.v[0][1] = 999
+    println("victim now " + to_string(victim))
+}

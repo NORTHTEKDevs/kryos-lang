@@ -13930,3 +13930,12 @@ Findings reproduced on JIT, Cranelift AOT and LLVM AOT, each pinned by a `tests/
 
 Ruling: indexing a value of generic type inside an `impl<T>` is E0100 at the declaration -- the same rule R5 set for free generic functions -- costs: a generic container impl that indexes `self.v` must take `[T]` instead of `T`; no corpus program does.
 Ruling: or-pattern alternatives must be literals, `_` or bare enum variants; payload / tuple / struct / Option alternatives are E0110, including shapes that happened to work before (an exhaustive `E.A(_) | E.B(_)`) -- costs: users write one arm per alternative; a corpus grep found no such or-patterns.
+
+## v1.4 G4 verifier round 14 (2026-12-05)
+
+One root cause, reproduced on JIT, Cranelift AOT and LLVM AOT, pinned by `tests/zero_holes/r14_*`:
+
+- R14-1 / R14-2 (MS/CAP): `check_generic_instantiations` only sees direct calls. A generic impl method reached through a trait bound (`fn go<S: L>`), a `dyn L` value (parameter, field, return, let) or a trait default method's `self.m()` had its requirements on `T` judged by nothing: `n as T` with `T = [i64]` forged a working array handle (arbitrary read/write, no capability), `len` / `sort` / `reverse` on `T = i64` read and wrote through an integer. Fix: `derive_dispatch_reqs` walks the item-6 judge's site and dispatch records (the walk that already follows bounds and `dyn` coercions for `any` stores, depth 64, too deep = rejected), now also through inherited default methods (their `self.m()` calls are recorded per default); a concrete type is judged at the call that started the chain, a type parameter of the calling generic body becomes that body's requirement and is judged at its callers.
+- R14-3 (false reject): a bare `self` in a generic STRUCT impl carried no generics, so `self.m0()` left `m0`'s `T` unbound and valid `B<str>` code was E0100. `self` is parameterized by the impl's generics, as R13 did for enums.
+
+Ruling: a chain of instantiations deeper than 64 reached by the requirement walk is E0110 (fail closed, same limit as the item-6 judge) -- costs: only polymorphic recursion reaches it, which the MIR monomorphizer rejects anyway.
