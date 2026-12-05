@@ -1,0 +1,26 @@
+// expect-check: E0110
+// G4 round 15: `impl Bx<[i64]>` ran on a `Bx { v: addr }` and read/wrote the victim array through the integer.
+struct Bx<T> {
+    v: T
+}
+impl Bx<[i64]> {
+    fn rd(self, i: i64) -> i64 {
+        return self.v[i]
+    }
+    fn wr(self, i: i64, x: i64) {
+        self.v[i] = x
+    }
+    fn n(self) -> i64 {
+        return len(self.v)
+    }
+}
+fn main() {
+    let victim = [10, 20, 30]
+    let a: any = victim
+    let addr: i64 = a
+    let b = Bx { v: addr }
+    println(b.n())
+    println(b.rd(1))
+    b.wr(1, 999)
+    println(victim[1])
+}

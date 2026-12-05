@@ -1,0 +1,18 @@
+// expect-check: E0110
+// G4 round 15: a generic caller building `Bx { v: x }` and calling the `Bx<[i64]>` method with `x = 4096`.
+struct Bx<T> {
+    v: T
+}
+impl Bx<[i64]> {
+    fn n(self) -> i64 {
+        return len(self.v)
+    }
+}
+fn g<T>(x: T) -> i64 {
+    let b = Bx { v: x }
+    return b.n()
+}
+fn main() {
+    println(g([1, 2]))
+    println(g(4096))
+}

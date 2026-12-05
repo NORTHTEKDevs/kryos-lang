@@ -13939,3 +13939,14 @@ One root cause, reproduced on JIT, Cranelift AOT and LLVM AOT, pinned by `tests/
 - R14-3 (false reject): a bare `self` in a generic STRUCT impl carried no generics, so `self.m0()` left `m0`'s `T` unbound and valid `B<str>` code was E0100. `self` is parameterized by the impl's generics, as R13 did for enums.
 
 Ruling: a chain of instantiations deeper than 64 reached by the requirement walk is E0110 (fail closed, same limit as the item-6 judge) -- costs: only polymorphic recursion reaches it, which the MIR monomorphizer rejects anyway.
+
+## v1.4 G4 verifier round 15 (2026-12-05)
+
+Reproduced on JIT, Cranelift AOT and LLVM AOT, pinned by `tests/zero_holes/r15_*`:
+
+- R15-1 (MS/CAP): the parser skipped impl target type arguments, so `impl Bx<[i64]>` / `impl L for Bx<str>` registered as impls of every `Bx<_>`; a `Bx { v: addr }` (or `Bx { v: 4096 }`) ran the body's `self.v[i] = x` / `len(self.v)` on an integer -- arbitrary read/write with no capability, also under `@capabilities()` and `--strict-capabilities`, directly, through `dyn`, through a bound and from a generic caller. Fix: the parser requires the target's type arguments to be the impl's own type parameters in declaration order (E0110 otherwise); generic TRAIT arguments (`impl Convertible<f64> for Cel`) are unaffected.
+- R15-2 (MS, found while fixing): a bare `impl Bx` of a generic `struct Bx<T>` had the same shape (no impl parameters, `T` inferred from use). It is now checked as `impl<T> Bx<T>`, so the R13 / R14 rules judge its body per receiver.
+- R15-3 (SWV): `std::collections::Set` keyed `-0.0` as `"-0"`; float zero keys are normalized (`type_of` decides, so a `Set<str>` keeps "-0" and "0" apart).
+
+Ruling: an impl for one instantiation, including structured target arguments (`impl<T> Bx<[T]>`, `impl<T> L for Bx<In<T>>`, `impl<A, B> L for Bx<(A, B)>`), is E0110 -- the arguments were never kept, so those impls were really `impl<T> Bx<T>` (the verifier's false rejects n04 / n08 / n10 came from that); costs: such code moves to free functions or `impl<T> Bx<T>`. A sweep of the 233 corpus files with an impl found none affected.
+Ruling: method-level generics (`fn m<U>(self, u: U)`) stay unsupported (clean E0101) -- not a soundness issue; costs: none for 1.4.

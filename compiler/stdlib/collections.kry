@@ -29,13 +29,14 @@
 //     so a non-i64 ELEMENT instantiation does NOT type-check:
 //     `let xs: List<str> = List.new(); xs.push("a")` is rejected
 //     with "expected i64, found str". Supporting str/f64/struct
-//     elements would require a concrete per-type impl (the gotcha
-//     #17 path, e.g. `impl List<str> { .. }`), which this module
-//     does not ship. Membership/equality (`contains`, `index_of`)
+//     elements would require per-type functions (an impl for one
+//     instantiation, `impl List<str> { .. }`, is E0110), which this
+//     module does not ship. Membership/equality (`contains`, `index_of`)
 //     likewise compares the i64 slot.
 //
-//   * Set<T> dedups by `to_string(value)`; with i64 elements this
-//     is content-based and correct. (Same non-i64 element caveat
+//   * Set<T> dedups by `to_string(value)` (a float zero's sign
+//     dropped, so `0.0` and `-0.0` are one element); with i64
+//     elements this is content-based and correct. (Same non-i64 element caveat
 //     as List.)
 //
 //   * Dict is STRING-KEYED, value-generic. The methods take `str`
@@ -250,6 +251,20 @@ impl<T> List<T> {
 // Set<T> -- unique value collection (dedup by to_string(value))
 // =========================================================================
 
+// The dedup key of a Set element: `to_string(val)`, except that a float zero's
+// sign is dropped, since `0.0 == -0.0` (G4 round 15: `-0.0` and `0.0` were two
+// elements).
+fn _set_key<T>(val: T) -> str {
+    let k = to_string(val)
+    if k == "-0" {
+        let t = type_of(val)
+        if t == "f64" || t == "f32" {
+            return "0"
+        }
+    }
+    return k
+}
+
 struct Set<T> {
     seen: map<str, bool>,
     items: [T],
@@ -277,7 +292,7 @@ impl<T> Set<T> {
 
     /// Add a value, returning the new set. No-op if already present.
     fn add(self: Set<T>, val: T) -> Set<T> {
-        let k = to_string(val)
+        let k = _set_key(val)
         if map_has(self.seen, k) {
             return Set { seen: self.seen, items: self.items, length: self.length }
         }
@@ -288,12 +303,12 @@ impl<T> Set<T> {
 
     /// True if the value is in the set.
     fn contains(self: Set<T>, val: T) -> bool {
-        return map_has(self.seen, to_string(val))
+        return map_has(self.seen, _set_key(val))
     }
 
     /// Alias for `contains`.
     fn has(self: Set<T>, val: T) -> bool {
-        return map_has(self.seen, to_string(val))
+        return map_has(self.seen, _set_key(val))
     }
 
     /// Number of elements.

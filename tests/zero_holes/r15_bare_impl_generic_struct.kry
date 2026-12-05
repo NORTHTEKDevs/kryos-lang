@@ -1,0 +1,16 @@
+// expect-check: E0100
+// G4 round 15: a bare `impl Bx` of `struct Bx<T>` is checked as `impl<T> Bx<T>`: `len(self.v)` with `Bx<i64>`.
+struct Bx<T> {
+    v: T
+}
+impl Bx {
+    fn n(self) -> i64 {
+        return len(self.v)
+    }
+}
+fn main() {
+    let ok = Bx { v: "hello" }
+    println(ok.n())
+    let bad = Bx { v: 4096 }
+    println(bad.n())
+}

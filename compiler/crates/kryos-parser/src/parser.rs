@@ -1128,16 +1128,37 @@ impl Parser {
     /// target (e.g. `impl Wrap<i64>` or `impl Trait for Wrap<i64>`). The args
     /// are discarded: the impl is associated with the base type name and its
     /// methods are resolved per concrete struct instantiation at the call site.
-    fn skip_impl_target_type_args(&mut self) {
+    fn parse_impl_type_args(&mut self) -> Vec<TypeExpr> {
+        let mut args = Vec::new();
         if self.check(TokenKind::Lt) {
             self.advance(); // `<`
             while !self.check(TokenKind::Gt) && !self.at_end() {
-                self.parse_type();
+                args.push(self.parse_type());
                 if !self.eat(TokenKind::Comma) {
                     break;
                 }
             }
             self.expect(TokenKind::Gt);
+        }
+        args
+    }
+
+    /// G4 round 15: the type arguments of an impl TARGET must be the impl's own type
+    /// parameters, in declaration order (`impl<T> Box<T>`). They are not kept past the
+    /// parser, so `impl Box<[i64]>` was checked as an impl of EVERY `Box<_>` and its
+    /// body ran on a `Box<i64>`'s integer as an array (arbitrary read/write).
+    fn check_impl_target_args(&mut self, generics: &[GenericParam], args: &[TypeExpr]) {
+        for (i, a) in args.iter().enumerate() {
+            let ok = matches!(a, TypeExpr::Simple { name, .. }
+                if generics.get(i).is_some_and(|g| &g.name == name));
+            if !ok {
+                self.error_with_code(
+                    "an impl for one instantiation of a generic type is not supported: the type arguments of an impl target must be the impl's own type parameters, in order (`impl<T> Box<T>`); for one instantiation, write a free function taking it (`fn n(b: Box<[i64]>) -> i64`)".to_string(),
+                    a.span(),
+                    kryos_errors::codes::E0110,
+                );
+                return;
+            }
         }
     }
 
@@ -1147,14 +1168,16 @@ impl Parser {
 
         let generics = self.parse_generics();
         let (first_name, _) = self.expect_name();
-        self.skip_impl_target_type_args();
+        let first_args = self.parse_impl_type_args();
 
         // Check for `impl Trait for Target`
         let (target, trait_name) = if self.eat(TokenKind::For) {
             let (tgt, _) = self.expect_name();
-            self.skip_impl_target_type_args();
+            let target_args = self.parse_impl_type_args();
+            self.check_impl_target_args(&generics, &target_args);
             (tgt, Some(first_name))
         } else {
+            self.check_impl_target_args(&generics, &first_args);
             (first_name, None)
         };
 

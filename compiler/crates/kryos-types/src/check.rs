@@ -3976,6 +3976,12 @@ impl TypeChecker {
             } => {
                 // Set Self type for the duration of this impl block registration.
                 let prev_self = self.current_self_type.take();
+                // G4 round 15: a bare `impl Bx` of a generic `Bx<T>` is checked as
+                // `impl<T> Bx<T>`, so what its body does with `T` holds for every
+                // receiver (it was inferred from use and ran on any instantiation).
+                let implicit_generics = self.implicit_impl_generics(target, impl_generics, *impl_span);
+                let impl_generics: &Vec<kryos_ast::GenericParam> =
+                    implicit_generics.as_ref().unwrap_or(impl_generics);
 
                 self.check_duplicate_generics(
                     impl_generics,
@@ -4780,6 +4786,36 @@ impl TypeChecker {
         }
     }
 
+    /// The type parameters a bare impl of a generic struct / enum (`impl Bx` for
+    /// `struct Bx<T>`) is checked with: one per parameter of the target.
+    fn implicit_impl_generics(
+        &self,
+        target: &str,
+        impl_generics: &[kryos_ast::GenericParam],
+        span: Span,
+    ) -> Option<Vec<kryos_ast::GenericParam>> {
+        if !impl_generics.is_empty() {
+            return None;
+        }
+        let n = self
+            .env
+            .lookup_struct(target)
+            .map(|d| d.generic_var_ids.len())
+            .or_else(|| self.env.lookup_enum(target).map(|d| d.generic_var_ids.len()))?;
+        if n == 0 {
+            return None;
+        }
+        Some(
+            (0..n)
+                .map(|i| kryos_ast::GenericParam {
+                    name: format!("__impl_T{i}"),
+                    bounds: Vec::new(),
+                    span,
+                })
+                .collect(),
+        )
+    }
+
     /// Record that the generic body being checked uses its type parameter `t`
     /// in a way only some instantiations support (G3-N5/N6).
     fn note_generic_req(&mut self, t: &Type, kind: GenReqKind, op_span: Span) {
@@ -5474,6 +5510,12 @@ impl TypeChecker {
             } => {
                 // Set Self type for the duration of this impl block.
                 let prev_self = self.current_self_type.take();
+                // G4 round 15: a bare `impl Bx` of a generic `Bx<T>` is checked as
+                // `impl<T> Bx<T>`, so what its body does with `T` holds for every
+                // receiver (it was inferred from use and ran on any instantiation).
+                let implicit_generics = self.implicit_impl_generics(target, impl_generics, *impl_span);
+                let impl_generics: &Vec<kryos_ast::GenericParam> =
+                    implicit_generics.as_ref().unwrap_or(impl_generics);
 
                 // Scope the impl's type parameters so method bodies that
                 // mention them (`let x: T = ...`, `-> T` in the fallback

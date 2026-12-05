@@ -1,0 +1,22 @@
+// expect-check: E0110
+// G4 round 15: `impl L for Bx<[i64]>` reached through `dyn L` with a forged address.
+trait L {
+    fn m(self) -> i64
+}
+struct Bx<T> {
+    v: T
+}
+impl L for Bx<[i64]> {
+    fn m(self) -> i64 {
+        return self.v[0]
+    }
+}
+fn d(x: dyn L) -> i64 {
+    return x.m()
+}
+fn main() {
+    let victim = [41, 42]
+    let a: any = victim
+    let addr: i64 = a
+    println(d(Bx { v: addr }))
+}
