@@ -13491,6 +13491,7 @@ fn tuple_elem_seq_safe(pat: &ast::Pattern) -> bool {
                     | ast::Pattern::Wildcard { .. }
                     | ast::Pattern::Struct { .. }
                     | ast::Pattern::Tuple { .. }
+                    | ast::Pattern::Enum { .. }
             )
         }),
         _ => false,
@@ -14056,6 +14057,26 @@ fn bind_struct_pattern(
         };
         match fpat {
             ast::Pattern::Wildcard { .. } => {}
+            // G4 round 12: a bare variant in a field (`W { o: None, k }`) is a
+            // tag test. Bound as a local named `None`, it matched every value
+            // and shadowed the `None` constructor for the rest of the function.
+            ast::Pattern::Ident { name, .. }
+                if ident_variant_of(ctx, name, &recover_enum_types(ctx, fty.clone())).is_some() =>
+            {
+                let fty = recover_enum_types(ctx, fty.clone());
+                let elem = ctx.alloc_temp(fty.clone());
+                if !is_copy_type(ctx, &fty) {
+                    ctx.dropped_locals.insert(elem.0);
+                }
+                ctx.emit(Instruction::Assign {
+                    dest: elem,
+                    value: RValue::Field {
+                        object: Operand::Local(struct_local),
+                        field: fname.clone(),
+                    },
+                });
+                refine_pattern_acc(ctx, elem, &fty, fpat, acc);
+            }
             ast::Pattern::Ident { name, mutable, .. } => {
                 let bound = ctx.alloc_local(Some(name.clone()), fty.clone(), *mutable);
                 if !is_copy_type(ctx, &fty) {
@@ -14127,9 +14148,25 @@ fn bind_struct_pattern(
                 };
                 bind_tuple_pattern(ctx, elem, elements, &sub_elem_tys, acc);
             }
-            // Nested enum / or-pattern inside a struct field is rare; treat
-            // defensively as always-match (bind nothing) rather than emit a
-            // wrong test.
+            // G4 round 12: an enum sub-pattern in a field (`S { o: Some(x) }`)
+            // tests its tag and binds its payload like a tuple element does.
+            ast::Pattern::Enum { .. } => {
+                let fty = recover_enum_types(ctx, fty.clone());
+                let elem = ctx.alloc_temp(fty.clone());
+                if !is_copy_type(ctx, &fty) {
+                    ctx.dropped_locals.insert(elem.0);
+                }
+                ctx.emit(Instruction::Assign {
+                    dest: elem,
+                    value: RValue::Field {
+                        object: Operand::Local(struct_local),
+                        field: fname.clone(),
+                    },
+                });
+                refine_pattern_acc(ctx, elem, &fty, fpat, acc);
+            }
+            // An or-pattern inside a struct field: the checker constrains
+            // these; bind nothing rather than emit a wrong test.
             _ => {}
         }
     }
@@ -14398,6 +14435,9 @@ fn is_refutable_subpattern(ctx: &LoweringContext, pat: &ast::Pattern) -> bool {
         ast::Pattern::Tuple { elements, .. } => {
             elements.iter().any(|e| is_refutable_subpattern(ctx, e))
         }
+        ast::Pattern::Struct { fields, .. } => {
+            fields.iter().any(|(_, p)| is_refutable_subpattern(ctx, p))
+        }
         _ => false,
     }
 }
@@ -14648,8 +14688,54 @@ fn lower_refutable_bind(
                 }
             }
         }
-        // Or / Struct sub-patterns: unsupported in nested position (kept at
-        // today's bind-nothing behavior; the checker constrains these).
+        // G4 round 12: a struct sub-pattern (`E.X(Q { a, b })`, `Some(P { a: 99, b })`)
+        // bound nothing and tested nothing: fields read 0 and a literal field never
+        // refuted the arm. Extract each named field and recurse, like a tuple.
+        ast::Pattern::Struct { name, fields, .. } => {
+            let sname = match value_ty {
+                MirType::Struct(n) => n.clone(),
+                _ => name.clone(),
+            };
+            for (fname, fpat) in fields {
+                if matches!(fpat, ast::Pattern::Wildcard { .. }) {
+                    continue;
+                }
+                let fty = ctx
+                    .struct_defs
+                    .get(sname.as_str())
+                    .and_then(|fs| fs.iter().find(|(n, _)| n == fname).map(|(_, t)| t.clone()))
+                    .unwrap_or(MirType::I64);
+                let fty = recover_enum_types(ctx, fty);
+                let bind_name = match fpat {
+                    ast::Pattern::Ident { name: bn, mutable, .. }
+                        if ident_variant_of(ctx, bn, &fty).is_none() =>
+                    {
+                        Some((bn.clone(), *mutable))
+                    }
+                    _ => None,
+                };
+                let dest = if let Some((bn, m)) = &bind_name {
+                    ctx.alloc_local(Some(bn.clone()), fty.clone(), *m)
+                } else {
+                    ctx.alloc_temp(fty.clone())
+                };
+                if !is_copy_type(ctx, &fty) {
+                    ctx.dropped_locals.insert(dest.0);
+                }
+                ctx.emit(Instruction::Assign {
+                    dest,
+                    value: RValue::Field {
+                        object: value_op.clone(),
+                        field: fname.clone(),
+                    },
+                });
+                if bind_name.is_none() {
+                    lower_refutable_bind(ctx, Operand::Local(dest), &fty, fpat, fail_bb);
+                }
+            }
+        }
+        // Or sub-patterns: unsupported in nested position (kept at today's
+        // bind-nothing behavior; the checker constrains these).
         _ => {}
     }
 }

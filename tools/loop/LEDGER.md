@@ -13879,3 +13879,43 @@ Fixtures: `tests/zero_holes/r11_*` (`run_gate.sh r11_`: 8 x 3 backends GREEN).
   patterns); a tuple arm with a struct element takes the sequential match path (literal fields are
   tested: `(H { s: "q", n }, x)` vs `(H { s, n: 7 }, x)` pick the right arm). Fixture
   `r11_struct_pattern_in_tuple` (let / for / match, in a loop).
+
+### G4 verifier round 12 (5 findings + 1 found while fixing, all reproduced independently, fixed on 3 backends)
+Fixtures: `tests/zero_holes/r12_*` (`run_gate.sh r12_`: 11 x 3 backends GREEN).
+- R12-1 CRITICAL (MS/CAP): the integer-arithmetic builtins (`wrapping_*`, `saturating_*`,
+  `*_overflows`) were checked against a DENYLIST of concrete types and recorded no requirement on a
+  generic `T`: `fn add<T>(a: T, b: T) -> T { wrapping_add(a, b) }` with arrays computed a handle the
+  caller chose (`add(c, sub(a, b))` aliased an unrelated array, then a write corrupted it; rc 139),
+  also through `std::num::checked_add("ab", "cd")`. Fix (kryos-types): an allowlist (integers only;
+  structs / enums / fns were also let through) and a `GenReqKind::Integer` requirement on a generic
+  operand, judged at every instantiation like `& | ^`.
+- R12-2 HIGH (SWV + rc 139): a struct pattern inside an enum / `Option` payload (`E.X(Q { a, b })`,
+  `if let Some(P { a, b })`, `let E.A(R { x }) = e else`, `while let`) bound nothing and tested
+  nothing: fields read 0 and `E.X(P { a: 99, b })` matched `a: 5` (wrong arm); a struct-typed
+  field crashed. Fix (kryos-mir): `lower_refutable_bind` extracts and recurses into each named
+  field; a struct sub-pattern is refutable when a field is.
+  Found while fixing (same class, pre-existing): a bare variant in a struct field pattern
+  (`W { o: None, k }`) was a BINDING named `None`, which matched every value and shadowed the
+  `None` constructor for the rest of the function (the next `W { o: None, .. }` literal read it:
+  rc 139 on the JIT, wrong arm on LLVM), and an enum sub-pattern in a field (`W { o: Some(v) }`)
+  bound nothing. Fix: `bind_struct_pattern` tests the tag for a variant ident and refines an enum
+  sub-pattern through `refine_pattern_acc`. Fixtures `r12_struct_in_payload`,
+  `r12_struct_lit_in_payload`, `r12_struct_field_variant`.
+- R12-3 HIGH (MS): an actor in an unannotated array / map literal (`[A()]`, `[a, a]`,
+  `[[A()]]`, `{"k": A()}`) passed `kryos check` and was copied/freed as a struct (rc 139). Fix: the
+  R11 `actor_in_container` judgment also covers array and map literals (E0110). A tuple literal
+  holding an actor stays allowed (it runs correctly).
+- R12-4 MEDIUM (SWV): the builtin `min` / `max` compared raw 64-bit values, so `str` / array
+  arguments were ordered by ADDRESS (`min("zzz", "aaa")` gave "zzz", a printed `min` gave a
+  pointer). Fix: numbers, `char` and `bool` only (E0100), a generic operand required at each
+  instantiation; the builtin `abs` likewise (a generic `abs(a)` on an array returned the handle).
+  Ruling: E0100 instead of comparing contents -- `std::iter::min` / `max` already compare
+  contents -- cost if wrong: `min(s1, s2)` on strings must use `std::iter`.
+- R12-5 MEDIUM (SWV / address disclosure): `a as f64` / `a as i64` with `a: T` instantiated with
+  `str` returned the handle's address as a number, silently (`std::iter::sum(["ab", "cd"])` gave
+  1852128208016); the direct `s as f64` is E0100. Fix: in a FREE generic function the cast records
+  a `ScalarCast` requirement (a number, `bool` or `char`) judged at each call. Ruling: inside an
+  `impl<T>` the cast stays allowed (requirements there are judged per struct instantiation, so one
+  unused method would reject every `GmBox<str>`; the result is an address disclosure that grants
+  no access, under the R4 `handle -> any -> i64` ruling) -- cost if wrong: an impl method casting
+  `self.v as f64` on a `str` instantiation prints an address.

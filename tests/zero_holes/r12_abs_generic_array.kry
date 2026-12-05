@@ -1,0 +1,11 @@
+// expect-check: E0100
+// G4 round 12: the builtin `abs` on a generic `T` instantiated with an array.
+fn g<T>(a: T, b: T) -> T {
+    return abs(a)
+}
+fn main() {
+    let x: [i64] = [1, 2]
+    let y: [i64] = [3]
+    let z: [i64] = g(x, y)
+    println(to_string(len(z)))
+}

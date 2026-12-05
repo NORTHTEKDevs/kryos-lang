@@ -1,0 +1,18 @@
+// expect-out: some 42 1 | mid | none 2 | end
+// G4 round 12: `W { o: None, k }` bound a local named `None` that shadowed the constructor (rc 139).
+use std::option::{Option, Some, None}
+struct W { o: Option<i64>, k: i64 }
+fn main() {
+    let w = W { o: Some(42), k: 1 }
+    match w {
+        W { o: Some(v), k } => println("some {v} {k}"),
+        W { o: None, k } => println("none {k}"),
+    }
+    println("mid")
+    let w2 = W { o: None, k: 2 }
+    match w2 {
+        W { o: Some(v), k } => println("some {v} {k}"),
+        W { o: None, k } => println("none {k}"),
+    }
+    println("end")
+}

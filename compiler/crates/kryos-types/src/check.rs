@@ -4744,6 +4744,11 @@ impl TypeChecker {
                             format!("`{op}` on it needs a number, `str` or `char`"),
                         ),
                         GenReqKind::Integer(op) => (t.is_integer(), kryos_errors::codes::E0100, format!("`{op}` on it needs an integer type")),
+                        GenReqKind::ScalarCast(op) => (
+                            t.is_numeric() || matches!(t, Type::Bool | Type::Char | Type::USize | Type::ISize),
+                            kryos_errors::codes::E0100,
+                            format!("`{op}` on it needs a number, `bool` or `char` (not a `str`, array, map or struct)"),
+                        ),
                         GenReqKind::Shape(builtin, need) => (
                             need.accepts(&t),
                             kryos_errors::codes::E0100,
@@ -9625,23 +9630,29 @@ impl TypeChecker {
                 return;
             }
         }
-        for t in tys.into_iter().flatten() {
+        // G4 round 12: an allowlist (the old denylist let structs, enums and
+        // fns through), and a generic `T` operand is required to be an integer
+        // at every instantiation: `fn add<T>(a: T, b: T) -> T { wrapping_add(a, b) }`
+        // called with two arrays computed a handle the caller chose.
+        let static_name: &'static str = match name {
+            "wrapping_add" => "wrapping_add",
+            "wrapping_sub" => "wrapping_sub",
+            "wrapping_mul" => "wrapping_mul",
+            "saturating_add" => "saturating_add",
+            "saturating_sub" => "saturating_sub",
+            "saturating_mul" => "saturating_mul",
+            "add_overflows" => "add_overflows",
+            "sub_overflows" => "sub_overflows",
+            _ => "mul_overflows",
+        };
+        for (arg, t) in args.iter().zip(tys.into_iter()) {
+            let Some(t) = t else { continue };
             let t = self.engine.resolve(&t);
-            if matches!(
-                t,
-                Type::F32
-                    | Type::F64
-                    | Type::Bool
-                    | Type::Char
-                    | Type::Str
-                    | Type::Void
-                    | Type::Array { .. }
-                    | Type::Tuple { .. }
-                    | Type::Map { .. }
-                    | Type::Set { .. }
-                    | Type::Option { .. }
-                    | Type::Result { .. }
-            ) {
+            if matches!(t, Type::Var(_)) {
+                self.note_generic_req(&t, GenReqKind::Integer(static_name), arg.span());
+                continue;
+            }
+            if !t.is_integer() && !t.is_error() {
                 self.error_with_code(
                     format!("`{name}` takes two integers of one type (i8..i64, u8..u64), not `{t}`"),
                     span,
@@ -9822,11 +9833,15 @@ impl TypeChecker {
         // declared-type rule rejects (`wrap<T>(x: T) -> [T]` with an actor,
         // `std::option::some(A())`): the actor id was copied and freed as a
         // struct (rc 139).
-        if matches!(expr, Expr::FnCall { .. } | Expr::MethodCall { .. } | Expr::StaticMethodCall { .. }) {
+        // G4 round 12: an unannotated array / map literal (`[A()]`, `{"k": A()}`)
+        // has the same type with no declaration to judge.
+        let is_call = matches!(expr, Expr::FnCall { .. } | Expr::MethodCall { .. } | Expr::StaticMethodCall { .. });
+        if is_call || matches!(expr, Expr::ArrayLiteral { .. } | Expr::MapLiteral { .. }) {
             if let Some(an) = self.actor_in_container(&rty, false, 0) {
+                let what = if is_call { "this call returns one holding it" } else { "this literal holds it" };
                 self.error_with_code(
                     format!(
-                        "actor `{an}` cannot be stored in a container yet (this call returns one holding it) -- an actor in an array / map / Option / tuple / generic is copied and freed as a struct; hold it in a plain local instead"
+                        "actor `{an}` cannot be stored in a container yet ({what}) -- an actor in an array / map / Option / tuple / generic is copied and freed as a struct; hold it in a plain local instead"
                     ),
                     expr.span(),
                     kryos_errors::codes::E0110,
@@ -10921,6 +10936,34 @@ impl TypeChecker {
                                 {
                                     if let Type::Function { caps, .. } = self.engine.resolve(&arg_ty) {
                                         self.accumulate_caps(&caps);
+                                    }
+                                }
+                                // G4 round 12: the builtin `min` / `max` compares the raw 64-bit
+                                // values, so a `str` / array / struct argument was ordered by its
+                                // ADDRESS (`min("zzz", "aaa")` gave "zzz") and printed one.
+                                // Numbers, `char` and `bool` only; a generic `T` is judged at each
+                                // instantiation. `std::iter::min` / `max` compare contents.
+                                // `abs` likewise (a generic `abs(a)` on an array returned the handle).
+                                let is_builtin_abs = callee_name_str.as_deref() == Some("abs")
+                                    && self.env.lookup_function("abs").is_some_and(|s| s.own_cap_var == self.builtin_cap_var);
+                                if self.is_builtin_minmax(callee_name_str.as_deref()) || is_builtin_abs {
+                                    let resolved = self.engine.resolve(&arg_ty);
+                                    let which: &'static str = match callee_name_str.as_deref() {
+                                        Some("min") => "min",
+                                        Some("max") => "max",
+                                        _ => "abs",
+                                    };
+                                    if matches!(resolved, Type::Var(_)) {
+                                        self.note_generic_req(&resolved, GenReqKind::ScalarCast(which), arg.span());
+                                    } else if !(resolved.is_numeric()
+                                        || resolved.is_error()
+                                        || matches!(resolved, Type::Bool | Type::Char | Type::USize | Type::ISize))
+                                    {
+                                        self.error_with_code(
+                                            format!("the builtin `{which}` takes numbers (or `char` / `bool`), not `{resolved}`; for contents use `std::iter::min` / `max` or compare explicitly"),
+                                            arg.span(),
+                                            kryos_errors::codes::E0100,
+                                        );
                                     }
                                 }
                                 // D1: a literal argument of the builtin `min` / `max` that does not
@@ -12907,7 +12950,13 @@ impl TypeChecker {
                     // handle instantiation that discloses an address and grants no
                     // access (the `handle -> any -> i64` ruling), and an impl's
                     // requirement would reject every `GmBox<str>` for one unused
-                    // method, so it stays allowed.
+                    // method, so inside an impl it stays allowed. A free generic
+                    // function is judged at each call (G4 round 12: `sum(["ab"])`
+                    // and `cv<T>(a) -> f64 { a as f64 }` returned an address as a
+                    // number, silently), as the direct `s as f64` is E0100.
+                    if self.current_self_type.is_none() {
+                        self.note_generic_req(&rsrc, GenReqKind::ScalarCast("as"), *span);
+                    }
                 } else if rigid_dst && is_scalar_castable(&rsrc) {
                     // `n as T`: a number becomes a `T`; a handle instantiation
                     // would forge one, so every instantiation must be numeric.
@@ -16842,8 +16891,11 @@ enum GenReqKind {
     AddOrStr,
     /// `< > <= >=` between two values of the parameter.
     Ordered(&'static str),
-    /// `& | ^ << >>`.
+    /// `& | ^ << >>`, and the integer-arithmetic builtins (`wrapping_add`, ..).
     Integer(&'static str),
+    /// `x as <number>` in a free generic function: `x` must be a number,
+    /// `bool` or `char` (a handle's bits are an address, G4 round 12).
+    ScalarCast(&'static str),
     /// A container builtin (`len`, `map_keys`, `sort`, ..) applied to the
     /// parameter (G4 round 2): the builtin reads the value as a str, array or
     /// map, so `fn g<T>(x: T) { len(x) }` with `g(4096)` read address 4096.

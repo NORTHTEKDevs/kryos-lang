@@ -1,0 +1,18 @@
+// expect-out: right 5
+// G4 round 12: `E.X(P { a: 99, b })` matched a value with `a: 5`.
+struct P {
+    a: i64,
+    b: i64,
+}
+enum E {
+    X(P),
+    Y(i64),
+}
+fn main() {
+    let e = E.X(P { a: 5, b: 6 })
+    match e {
+        E.X(P { a: 99, b }) => println("WRONG arm a==99 matched, b=" + to_string(b)),
+        E.X(P { a, b }) => println("right " + to_string(a)),
+        E.Y(k) => println("y"),
+    }
+}

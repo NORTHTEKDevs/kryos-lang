@@ -1,0 +1,8 @@
+// expect-check: E0100
+// G4 round 12: `a as f64` with `a: T` instantiated with `str` returned an address as a number.
+fn cv<T>(a: T) -> f64 {
+    return a as f64
+}
+fn main() {
+    println(to_string(cv("ab")))
+}

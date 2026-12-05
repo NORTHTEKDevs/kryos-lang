@@ -1,0 +1,11 @@
+// expect-check: E0100
+// G4 round 12: the builtin `min` / `max` on `str` ordered by address.
+fn main() {
+    let x: str = "zzz"
+    let y: str = "aaa"
+    let m: str = min(x, y)
+    println(m)
+    println(to_string(len(m)))
+    let w: str = max(x, y)
+    println(w)
+}

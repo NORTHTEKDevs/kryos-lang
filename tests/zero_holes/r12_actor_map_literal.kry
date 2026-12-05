@@ -1,0 +1,13 @@
+// expect-check: E0110
+// G4 round 12: an actor in an unannotated map literal.
+actor A {
+    n: i64
+    fn inc(self) {
+        self.n = self.n + 1
+        println("n=" + to_string(self.n))
+    }
+}
+fn main() {
+    let m = {"k": A()}
+    println(to_string(len(m)))
+}
