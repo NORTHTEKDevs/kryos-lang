@@ -233,8 +233,10 @@ fn err_to_option(r: Result) -> any {
     }
 }
 
-/// Convert to an array: [value] for Ok, [] for Err.
-fn to_array<T>(r: Result) -> [T] {
+/// Convert to an array: [value] for Ok, [] for Err. `T` is the Ok payload's
+/// type (G4 round 11: bound from the slot instead, a bare `Result`'s integer
+/// payload became any `[T]`, e.g. a writable array handle).
+fn to_array<T, E>(r: Result<T, E>) -> [T] {
     return match r {
         Result.Ok(v) => [v],
         Result.Err(_) => [],

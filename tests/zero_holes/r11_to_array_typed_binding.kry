@@ -1,0 +1,17 @@
+// expect-out: hi-there | 1 | 0 | 42
+// G4 round 11: `to_array<T, E>(r: Result<T, E>) -> [T]` binds T from its argument, so an
+// unannotated binding is typed and prints the payload (the Err case is empty).
+use std::result::{Result, Ok, Err, to_array}
+struct Holder { a: [str], n: i64 }
+fn main() {
+    let (Holder { a, n }, x) = (Holder { a: to_array(Ok("hi-there")), n: 5 }, 9)
+    println(a[0])
+    let b = to_array(Ok("x"))
+    println(len(b))
+    let r: Result<str, str> = Err("boom")
+    let c = to_array(r)
+    println(len(c))
+    let q: Result<i64, str> = Ok(42)
+    let d = result::to_array(q)
+    println(d[0])
+}

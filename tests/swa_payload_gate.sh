@@ -2,8 +2,8 @@
 # swa_payload_gate.sh -- pins the swa "undeclared payload type" closure (LEDGER
 # 2026-11-25): a Result / Option whose payload type only the checker knows
 # printed a raw pointer or an integer. tests/swa/payload_closure.kry must print
-# tests/swa/payload_closure.out on BOTH backends; the unannotated
-# `let a = to_array(r)` must stay rejected with E0110.
+# tests/swa/payload_closure.out on BOTH backends; the
+# bare-Result `to_array` forge (tests/swa/payload_closure_reject.kry) must stay E0110.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 K="${KRYOS_BIN:-compiler/target/release/kryos.exe}"; [ -x "$K" ] || K="compiler/target/release/kryos"
@@ -38,9 +38,9 @@ fi
 g="tests/swa/payload_closure_reject.kry"
 out="$("$K" check "$g" 2>&1)"; rc=$?
 if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'E0110'; then
-  echo "  ok   swa unannotated to_array binding stays E0110"
+  echo "  ok   swa bare-Result to_array forge stays E0110"
 else
-  echo "  FAIL swa unannotated to_array binding was accepted (rc=$rc)"; fail=1
+  echo "  FAIL swa bare-Result to_array forge was accepted (rc=$rc)"; fail=1
 fi
 [ "$fail" -eq 0 ] && echo "swa_payload_gate: PASS" || echo "swa_payload_gate: FAIL"
 exit "$fail"

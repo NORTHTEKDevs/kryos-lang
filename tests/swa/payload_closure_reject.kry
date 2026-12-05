@@ -1,10 +1,13 @@
-// swa closure guard: an UNANNOTATED binding of `to_array(r)` stays rejected
-// (E0110) even though a use of the call's value (`for`, an index, a formatter)
-// is typed from the argument's `Result<T, E>`. The error names the annotation.
+// swa closure guard: a bare `Result`'s untyped payload can never come out of
+// `to_array` as a handle. Until v1.4 G4 round 11 an unannotated `to_array(r)`
+// was rejected because `T` bound from the slot; `T` now binds from the
+// argument (so that binding is sound and prints the payload), and the forge
+// below -- an `any` integer through a bare `Result` into `[[i64]]` -- is E0110.
 use std::result::{Result, Ok, Err, to_array}
 
+fn conv(r: Result) -> [[i64]] { return to_array(r) }
+
 fn main() {
-  let r: Result<str, str> = Ok("hi")
-  let a = to_array(r)
-  println(a[0])
+  let a = conv(Ok(4096))
+  println(a[0][0])
 }

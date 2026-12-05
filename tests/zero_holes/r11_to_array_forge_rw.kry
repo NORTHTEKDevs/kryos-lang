@@ -1,0 +1,13 @@
+// expect-check: E0100
+// G4 round 11: `to_array` bound T from its slot: an integer became a writable [[i64]] handle.
+use std::result::{Result, Ok, Err, to_array}
+fn main() {
+    let victim: [i64] = [111, 222, 333]
+    let h: any = victim
+    let addr: i64 = h
+    let a: [[i64]] = to_array(Result.Ok(addr))
+    println("len a = {len(a)}")
+    println("read via forged: {a[0][1]}")
+    a[0][2] = 31337
+    println(victim)
+}

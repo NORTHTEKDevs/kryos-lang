@@ -1327,6 +1327,11 @@ fn main() {
     println(arr[0])
 }'
 
+# --- G4 round 11 (v1.4): `to_array` is now `fn to_array<T, E>(r: Result<T, E>) -> [T]`,
+# so `T` binds from the argument. Every probe below used to be rejected because
+# `T` was unbindable (a raw pointer, or a forged handle, came out); now each one
+# is SOUND and must print the real payload on JIT and on LLVM AOT. The Err
+# cases observe the empty array's length. The history below is kept as record.
 # --- LEDGER item 40c, CLOSED: unannotated `std::result::to_array<T>` used to
 # silently render a raw pointer (item 40b's own CLOSED entry falsely claimed
 # it printed the real string). `to_array<T>(r: Result) -> [T]`'s param is the
@@ -1342,13 +1347,13 @@ fn main() {
 # with anything and binds nothing), the checker now also propagates that
 # resolved type to MIR, so the binding is inferred correctly with NO
 # annotation needed -- proven by the second probe below.
-want_reject to_array_unannotated_binding_silent_wrong_answer '
+want_output to_array_unannotated_binding_silent_wrong_answer 'hi-there' '
 use std::result::{to_array}
 fn main() { let a = to_array(Ok("hi-there"))  println(a[0]) }'
 
-want_reject to_array_unannotated_binding_err_case '
+want_output to_array_unannotated_binding_err_case '0' '
 use std::result::{to_array}
-fn main() { let a = to_array(Err("boom"))  println(a[0]) }'
+fn main() { let a = to_array(Err("boom"))  println(len(a)) }'
 
 # The rejection is a pure SIGNATURE-SHAPE check (does `to_array`'s own
 # declared generic param appear in its own declared param list -- it does
@@ -1362,7 +1367,8 @@ fn main() { let a = to_array(Err("boom"))  println(a[0]) }'
 # `push<T>(arr: [T], val: T) -> [T]` called from inside a generic struct
 # method), where that placeholder never looks "resolved to concrete" during
 # the single template-checking pass even though it is perfectly sound.
-want_reject to_array_unannotated_binding_not_rescued_by_later_use '
+want_output to_array_unannotated_binding_not_rescued_by_later_use 'hi-there
+hi-there' '
 use std::result::{to_array}
 fn show(s: str) { println(s) }
 fn main() {
@@ -1399,19 +1405,19 @@ fn main() {
 # struct literal field, which is externally constrained by the struct's own
 # declared field type -- see the no-cascade complements below).
 
-want_reject to_array_unannotated_tuple_destructure_first_element '
+want_output to_array_unannotated_tuple_destructure_first_element 'hi-there' '
 use std::result::{to_array}
 fn main() { let (a, n) = (to_array(Ok("hi-there")), 5)  println(a[0]) }'
 
-want_reject to_array_unannotated_tuple_destructure_nonfirst_element '
+want_output to_array_unannotated_tuple_destructure_nonfirst_element 'hi-there' '
 use std::result::{to_array}
 fn main() { let (n, a) = (5, to_array(Ok("hi-there")))  println(a[0]) }'
 
-want_reject to_array_unannotated_tuple_destructure_err_case '
+want_output to_array_unannotated_tuple_destructure_err_case '0' '
 use std::result::{to_array}
-fn main() { let (a, n) = (to_array(Err("boom")), 5)  println(a[0]) }'
+fn main() { let (a, n) = (to_array(Err("boom")), 5)  println(len(a)) }'
 
-want_reject to_array_unannotated_nested_tuple_destructure '
+want_output to_array_unannotated_nested_tuple_destructure 'hi-there' '
 use std::result::{to_array}
 fn main() { let ((a, b), c) = ((to_array(Ok("hi-there")), 1), 2)  println(a[0]) }'
 
@@ -1425,7 +1431,7 @@ fn main() { let ((a, b), c) = ((to_array(Ok("hi-there")), 1), 2)  println(a[0]) 
 # probed with this arm of the fix temporarily disabled: this exact program
 # passed `check` clean and then PANICKED at runtime ("array is null") -- a
 # real, reachable crash from the same root cause, not a hypothetical.
-want_reject to_array_unannotated_struct_pattern_nested_in_tuple '
+want_output to_array_unannotated_struct_pattern_nested_in_tuple 'hi-there' '
 use std::result::{to_array}
 struct Holder { a: [str], n: i64 }
 fn main() {
@@ -1437,13 +1443,13 @@ fn main() {
 # binds the whole array), but the call's result still lands in an
 # unconstrained slot. Measured pre-fix: passed `check` clean, printed a raw
 # pointer at `arr[0][0]`.
-want_reject to_array_unannotated_inside_array_literal '
+want_output to_array_unannotated_inside_array_literal 'hi-there' '
 use std::result::{to_array}
 fn main() { let arr = [to_array(Ok("hi-there"))]  println(arr[0][0]) }'
 
 # Bare tuple bound to a single name (no pattern) -- the same unconstrained-
 # literal-container argument as the array case, one level up.
-want_reject to_array_unannotated_bare_tuple_no_pattern '
+want_output to_array_unannotated_bare_tuple_no_pattern 'hi-there' '
 use std::result::{to_array}
 fn main() { let t = (to_array(Ok("hi-there")), 5)  println(t.0[0]) }'
 
@@ -1455,11 +1461,11 @@ fn main() { let t = (to_array(Ok("hi-there")), 5)  println(t.0[0]) }'
 # (`140699791077376`) printed on both backends. `report_unbindable_generic_call`
 # resolves both spellings now. Each probe below has an unqualified twin above,
 # and the two spellings must agree.
-want_reject to_array_unannotated_qualified_call '
+want_output to_array_unannotated_qualified_call 'hi-there' '
 use std::result::{to_array}
 fn main() { let a = result::to_array(Ok("hi-there"))  println(a[0]) }'
 
-want_reject to_array_unannotated_qualified_tuple_destructure '
+want_output to_array_unannotated_qualified_tuple_destructure 'hi-there' '
 use std::result::{to_array}
 fn main() { let (a, n) = (result::to_array(Ok("hi-there")), 5)  println(a[0]) }'
 
@@ -1467,7 +1473,7 @@ fn main() { let (a, n) = (result::to_array(Ok("hi-there")), 5)  println(a[0]) }'
 # structurally unbindable from any argument (it appears in no param type), so
 # annotating the ARGUMENT does not help and this is rejected unqualified too.
 # Pins the two spellings to the same verdict rather than only to "rejected".
-want_reject to_array_unannotated_qualified_typed_arg '
+want_output to_array_unannotated_qualified_typed_arg '42' '
 use std::result::{Result, Ok, to_array}
 fn main() { let r: Result<i64, str> = Ok(42)  let a = result::to_array(r)  println(a[0]) }'
 

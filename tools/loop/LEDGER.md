@@ -13845,3 +13845,37 @@ memory effect); E0507 on calling an un-capable fn value is the documented rule.
   stdlib `None` (`None`, `Option.None`, `Option::None`) was typed as a bare `Option`, so
   `return None` into `Option<str>` was judged `Option<any>`. Fix: a nullary stdlib `Option` is
   `Option<?T>`, like the bridged `None()` call (it carries no payload).
+
+### G4 verifier round 11 (3 findings, all reproduced independently, fixed on 3 backends)
+Fixtures: `tests/zero_holes/r11_*` (`run_gate.sh r11_`: 8 x 3 backends GREEN).
+- R11-1 CRITICAL (MS/CAP): `std::result::to_array<T>(r: Result) -> [T]` had no `T` in its
+  parameter, so `T` bound from the SLOT: `let a: [[i64]] = to_array(Result.Ok(addr))` turned any
+  integer into a writable array handle (read/write of arbitrary memory, no capability), also
+  through a function taking a bare `Result`. Fix (stdlib): `to_array<T, E>(r: Result<T, E>) -> [T]`,
+  so `T` is the payload's type; a bare `Result` argument gives `[any]`, which the R10 rule keeps out
+  of every handle-typed slot. Fixtures `r11_to_array_forge_*` (E0100 / E0110).
+  Ruling: the 13 `type_soundness` `want_reject to_array_unannotated_*` probes and the
+  `swa_payload_gate` unannotated-binding check are now `want_output` passes (each prints the real
+  payload on JIT and LLVM AOT; the two Err cases print the empty array's length) and the swa reject
+  fixture now pins the bare-Result forge -- why: their premise ("T is unbindable, so a raw pointer
+  comes out") no longer holds; the rejection protected against a hole the typed signature removes,
+  so this is not a weakened check -- cost if wrong: an unannotated `to_array` of a bare `Result`
+  is `[any]` usable as integers only (any handle use is still E0110).
+- R11-2 MEDIUM (MS): an actor reached a container through a CALL's inferred result (`some(A())`,
+  a generic `wrap<T>(x: T) -> [T]`, a generic `map<str, T>`, `iter::map` to `[A]`): the R10 rule
+  covered only written container types, and the runtime copied/freed the actor id as a struct
+  pointer. Fix (kryos-types): a call whose resolved result holds an actor inside an array / set /
+  map / Option / Result / tuple / generic struct or enum is E0110 (`actor_in_container`, depth 16);
+  a `Pattern::Struct` now binds each field at its declared (instantiated) type instead of a fresh
+  variable. Fixtures `r11_actor_*`.
+  Ruling: reject (consistent with the declared-container rule) -- cost if wrong: such programs hold
+  the actor in a local or a non-generic struct field.
+- R11-3 HIGH (SWV, pre-existing, found while checking R11-1): a struct pattern nested in a tuple
+  pattern bound NOTHING: `let (H { s, n }, x) = (H { s: "abc", n: 5 }, 9)` printed `n` = 0 and
+  `s` = 0 on both backends; the `match` form `(H { s, n }, x) =>` printed `0 0 9`; `for (H {..},
+  x) in xs` likewise. Fix (kryos-mir): `destructure_tuple_let`, `bind_for_tuple` and
+  `bind_tuple_pattern` bind a struct element through `bind_struct_pattern` (field bindings are
+  borrows of the element; the tuple is not released early because `simple_pats` excludes struct
+  patterns); a tuple arm with a struct element takes the sequential match path (literal fields are
+  tested: `(H { s: "q", n }, x)` vs `(H { s, n: 7 }, x)` pick the right arm). Fixture
+  `r11_struct_pattern_in_tuple` (let / for / match, in a loop).

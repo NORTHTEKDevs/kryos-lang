@@ -7004,9 +7004,40 @@ impl TypeChecker {
             Pattern::Struct { name, fields, span } => {
                 self.check_opaque_access(name, "a destructuring pattern", *span);
                 self.check_actor_private(name, "its state (a destructuring pattern)", false, *span);
-                for (_field_name, pat) in fields {
-                    let tv = self.engine.fresh_var();
-                    self.bind_pattern_with_mut(pat, &tv, outer_mut);
+                // G4 round 11: each field used to bind a fresh, unlinked type
+                // variable: `let (H { s, n }, x) = (H { s: "abc", n: 5 }, 9)`
+                // typed `n` and `s` as unknowns and read 0 for both. Bind each
+                // field to the struct's declared (instantiated) field type.
+                if let Some(def) = self.env.lookup_struct(name).cloned() {
+                    let mut var_map = std::collections::HashMap::new();
+                    let mut fresh_generics = Vec::with_capacity(def.generic_var_ids.len());
+                    for &old_id in &def.generic_var_ids {
+                        let fresh = self.engine.fresh_var();
+                        if let Type::Var(new_id) = &fresh {
+                            var_map.insert(old_id, *new_id);
+                        }
+                        fresh_generics.push(fresh);
+                    }
+                    let st = Type::Struct { name: name.clone(), generics: fresh_generics };
+                    if let Err(diag) = self.engine.unify(subject_ty, &st, *span) {
+                        self.diagnostics.push(diag);
+                    }
+                    for (field_name, pat) in fields {
+                        let fty = match def.fields.iter().find(|(n, _)| n == field_name) {
+                            Some((_, t)) if var_map.is_empty() => t.clone(),
+                            Some((_, t)) => self.engine.instantiate(t, &var_map),
+                            None => {
+                                self.error(format!("no field `{field_name}` on struct `{name}`"), *span);
+                                self.engine.fresh_var()
+                            }
+                        };
+                        self.bind_pattern_with_mut(pat, &fty, outer_mut);
+                    }
+                } else {
+                    for (_field_name, pat) in fields {
+                        let tv = self.engine.fresh_var();
+                        self.bind_pattern_with_mut(pat, &tv, outer_mut);
+                    }
                 }
             }
             Pattern::Enum {
@@ -8390,6 +8421,30 @@ impl TypeChecker {
     /// str-typed match binding (backlog #13/#19). Synthesize payload-bearing
     /// generics from the constructed variant so the annotation bridge in
     /// `unify` can check them. The un-constrained slot gets a fresh var.
+    /// The name of an actor held INSIDE a container in `ty` (array, map, set,
+    /// Option, Result, tuple, or a generic argument of a struct / enum).
+    fn actor_in_container(&self, ty: &Type, inside: bool, depth: usize) -> Option<String> {
+        if depth > 16 {
+            return None;
+        }
+        let ty = self.engine.resolve(ty);
+        let rec = |t: &Type| self.actor_in_container(t, true, depth + 1);
+        match &ty {
+            Type::Struct { name, generics } => {
+                if inside && generics.is_empty() && self.actor_names.contains(name) {
+                    return Some(name.clone());
+                }
+                generics.iter().find_map(rec)
+            }
+            Type::Enum { generics, .. } => generics.iter().find_map(rec),
+            Type::Array { element, .. } | Type::Set { element } | Type::Option { inner: element } => rec(element),
+            Type::Map { key, value } => rec(key).or_else(|| rec(value)),
+            Type::Result { ok, err } => rec(ok).or_else(|| rec(err)),
+            Type::Tuple { elements } => elements.iter().find_map(rec),
+            _ => None,
+        }
+    }
+
     /// Fresh generics for a nullary variant (or namespace use) of `edef`. The
     /// stdlib `Option` is declared without generics (an `any` payload); its
     /// `None` is `Option<?T>` like the bridged `None()` call, not a bare
@@ -9763,6 +9818,21 @@ impl TypeChecker {
             }
         }
         let rty = self.engine.resolve(&ty);
+        // G4 round 11: a generic call put an actor into a container the
+        // declared-type rule rejects (`wrap<T>(x: T) -> [T]` with an actor,
+        // `std::option::some(A())`): the actor id was copied and freed as a
+        // struct (rc 139).
+        if matches!(expr, Expr::FnCall { .. } | Expr::MethodCall { .. } | Expr::StaticMethodCall { .. }) {
+            if let Some(an) = self.actor_in_container(&rty, false, 0) {
+                self.error_with_code(
+                    format!(
+                        "actor `{an}` cannot be stored in a container yet (this call returns one holding it) -- an actor in an array / map / Option / tuple / generic is copied and freed as a struct; hold it in a plain local instead"
+                    ),
+                    expr.span(),
+                    kryos_errors::codes::E0110,
+                );
+            }
+        }
         match range::int_range(&rty) {
             Some(r) => {
                 self.int_tys.insert(expr.span(), r);

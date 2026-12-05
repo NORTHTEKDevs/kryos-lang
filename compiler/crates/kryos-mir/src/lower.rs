@@ -7830,6 +7830,27 @@ fn destructure_tuple_let(
                 });
                 destructure_tuple_let(ctx, inner_local, &elem_ty, inner, outer_mut, owned);
             }
+            // G4 round 11: a struct sub-pattern (`let (H { s, n }, x) = ..`)
+            // bound nothing, so `s`/`n` read their zero value. Its fields are
+            // bound as borrows of the element (the tuple is not owned here:
+            // `simple_pats` excludes struct patterns).
+            ast::Pattern::Struct { name: sname, fields, .. } => {
+                let elem = ctx.alloc_temp(elem_ty.clone());
+                if !is_copy_type(ctx, &elem_ty) {
+                    ctx.borrowed_locals.insert(elem.0);
+                }
+                ctx.emit(Instruction::Assign {
+                    dest: elem,
+                    value: RValue::Field { object: Operand::Local(src), field: idx.to_string() },
+                });
+                let resolved = match (&elem_ty, sname.is_empty()) {
+                    (_, false) => sname.clone(),
+                    (MirType::Struct(n), true) => n.clone(),
+                    _ => String::new(),
+                };
+                let mut acc = None;
+                bind_struct_pattern(ctx, elem, &resolved, fields, &mut acc);
+            }
             _ => {}
         }
     }
@@ -12397,12 +12418,12 @@ fn lower_for(
             let ety = elem_tys.get(ei).cloned().unwrap_or(MirType::I64);
             let dest = match epat {
                 ast::Pattern::Ident { name, .. } => ctx.alloc_local(Some(name.clone()), ety.clone(), false),
-                ast::Pattern::Tuple { .. } => ctx.alloc_temp(ety.clone()),
+                ast::Pattern::Tuple { .. } | ast::Pattern::Struct { .. } => ctx.alloc_temp(ety.clone()),
                 _ => continue,
             };
             if !is_copy_type(ctx, &ety) {
                 ctx.borrowed_locals.insert(dest.0);
-                if matches!(epat, ast::Pattern::Tuple { .. }) {
+                if matches!(epat, ast::Pattern::Tuple { .. } | ast::Pattern::Struct { .. }) {
                     ctx.dropped_locals.insert(dest.0);
                 }
             }
@@ -12412,6 +12433,15 @@ fn lower_for(
             });
             if let ast::Pattern::Tuple { elements: inner, .. } = epat {
                 bind_for_tuple(ctx, dest, &ety, inner);
+            }
+            if let ast::Pattern::Struct { name: sname, fields, .. } = epat {
+                let resolved = match (&ety, sname.is_empty()) {
+                    (_, false) => sname.clone(),
+                    (MirType::Struct(n), true) => n.clone(),
+                    _ => String::new(),
+                };
+                let mut acc = None;
+                bind_struct_pattern(ctx, dest, &resolved, fields, &mut acc);
             }
         }
     }
@@ -13452,6 +13482,17 @@ fn tuple_elem_seq_safe(pat: &ast::Pattern) -> bool {
         // such match took its first arm.
         ast::Pattern::Enum { fields, .. } => fields.iter().all(tuple_elem_seq_safe),
         ast::Pattern::Tuple { elements, .. } => elements.iter().all(tuple_elem_seq_safe),
+        // G4 round 11: a struct element binds through bind_struct_pattern.
+        ast::Pattern::Struct { fields, .. } => fields.iter().all(|(_, p)| {
+            matches!(
+                p,
+                ast::Pattern::Literal { .. }
+                    | ast::Pattern::Ident { .. }
+                    | ast::Pattern::Wildcard { .. }
+                    | ast::Pattern::Struct { .. }
+                    | ast::Pattern::Tuple { .. }
+            )
+        }),
         _ => false,
     }
 }
@@ -13957,6 +13998,27 @@ fn bind_tuple_pattern(
                     _ => Vec::new(),
                 };
                 bind_tuple_pattern(ctx, elem, sub_elements, &sub_elem_tys, acc);
+            }
+            // G4 round 11: a struct element (`(H { s, n }, x) =>`) bound
+            // nothing. Bind/test its fields like a top-level struct pattern.
+            ast::Pattern::Struct { name: sname, fields, .. } => {
+                let elem = ctx.alloc_temp(ety.clone());
+                if !is_copy_type(ctx, &ety) {
+                    ctx.dropped_locals.insert(elem.0);
+                }
+                ctx.emit(Instruction::Assign {
+                    dest: elem,
+                    value: RValue::Field {
+                        object: Operand::Local(tuple_local),
+                        field: ei.to_string(),
+                    },
+                });
+                let resolved = match (&ety, sname.is_empty()) {
+                    (_, false) => sname.clone(),
+                    (MirType::Struct(n), true) => n.clone(),
+                    _ => String::new(),
+                };
+                bind_struct_pattern(ctx, elem, &resolved, fields, acc);
             }
             // Any other nested sub-pattern: excluded by tuple_seq_safe;
             // treat defensively as always-match.
@@ -15174,7 +15236,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
         // without needing to recurse into `(a, (c, d))`.
         let has_nested_refutable_tuple = arms.iter().any(|a| match &a.pattern {
             ast::Pattern::Tuple { elements, .. } => elements.iter().any(|e| {
-                matches!(e, ast::Pattern::Enum { .. } | ast::Pattern::Tuple { .. })
+                matches!(e, ast::Pattern::Enum { .. } | ast::Pattern::Tuple { .. } | ast::Pattern::Struct { .. })
             }),
             _ => false,
         });
