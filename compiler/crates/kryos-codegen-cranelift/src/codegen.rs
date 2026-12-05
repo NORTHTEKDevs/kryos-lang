@@ -1550,6 +1550,7 @@ pub fn compile_module_with_options(
             builder.finalize();
         }
 
+        check_value_limit(&cl_func.dfg, &mir_func.name)?;
         let mut ctx = Context::for_function(cl_func);
         if std::env::var("KRYOS_DUMP_IR").is_ok() {
             eprintln!("[kryos-aot] IR for '{}':\n{}", mir_func.name, ctx.func.display());
@@ -2187,6 +2188,8 @@ pub fn compile_module_with_options(
                     user_func_names: &user_func_names,
                     closure_needs_lock: &closure_needs_lock_set,
                     owned_copy_locals: HashSet::new(),
+                    exc_exit_block: None,
+                    exc_slots: HashMap::new(),
                 };
 
                 // Free each heap-typed capture at offset (i+1)*8.
@@ -2395,6 +2398,8 @@ pub fn compile_module_with_options(
                                     user_func_names: &user_func_names,
                                     closure_needs_lock: &closure_needs_lock_set,
                                     owned_copy_locals: HashSet::new(),
+                                    exc_exit_block: None,
+                                    exc_slots: HashMap::new(),
                                 };
                                 emit_drop_for_value(field_val, field_ty, &mut builder, &mut tr, &mut object_module)?;
                                 continue;
@@ -2558,6 +2563,8 @@ pub fn compile_module_with_options(
                                 user_func_names: &user_func_names,
                                 closure_needs_lock: &closure_needs_lock_set,
                                 owned_copy_locals: HashSet::new(),
+                                exc_exit_block: None,
+                                exc_slots: HashMap::new(),
                             };
                             emit_drop_for_value(field_val, field_ty, &mut builder, &mut tr, &mut object_module)?;
                             continue;
@@ -3022,6 +3029,16 @@ struct FuncTranslator<'a> {
     /// `@copy` struct locals that solely own their value (see
     /// `kryos_mir::copy_own`): their scope-exit `Drop` really frees it.
     owned_copy_locals: HashSet<u32>,
+    /// The function's one exception early-return block (Z15), created by the
+    /// first pending-exception check and filled once by `translate_function`.
+    /// Its body is the same at every check site, so emitting it per site grew
+    /// a function quadratically (sites x droppable locals) until a ~1600-line
+    /// `main` overflowed Cranelift's value numbering.
+    exc_exit_block: Option<cranelift_codegen::ir::Block>,
+    /// Z15: the stack slot mirroring each local the exception early-return
+    /// block drops. The block loads them, so it takes no SSA block parameter
+    /// per local (sites x locals jump arguments was still quadratic).
+    exc_slots: HashMap<u32, cranelift_codegen::ir::StackSlot>,
 }
 
 /// Deep-copy an `@copy` struct value `val` into a freshly calloc'd block,
@@ -3460,6 +3477,8 @@ pub fn translate_function<M: Module>(
         user_func_names,
         closure_needs_lock,
         owned_copy_locals: kryos_mir::copy_own::owned_copy_locals(mir_func, copy_structs, struct_defs),
+        exc_exit_block: None,
+        exc_slots: HashMap::new(),
     };
 
     // Create Cranelift blocks for each MIR basic block.
@@ -3582,6 +3601,21 @@ pub fn translate_function<M: Module>(
             builder.def_var(var, zero);
         }
     }
+    let has_exc_checks = mir_func.blocks.iter().any(|bb| {
+        bb.instructions.iter().any(|i| matches!(i, Instruction::Assign { value, .. } if call_needs_exc_check(value)))
+    });
+    if has_exc_checks {
+        for (id, _) in exception_cleanup_locals(&translator) {
+            let slot = builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+                cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+                8,
+                3,
+            ));
+            let zero = builder.ins().iconst(types::I64, 0);
+            builder.ins().stack_store(zero, slot, 0);
+            translator.exc_slots.insert(id, slot);
+        }
+    }
 
     // Emit trace_enter at the start of the function for stack trace support.
     emit_trace_enter(mir_func, builder, &mut translator, module)?;
@@ -3603,6 +3637,10 @@ pub fn translate_function<M: Module>(
         let cl_block = translator.blocks[&bb.id.0];
         builder.switch_to_block(cl_block);
         translate_block_body(bb, builder, &mut translator, module)?;
+        check_value_limit(&builder.func.dfg, &mir_func.name)?;
+    }
+    if let Some(b) = translator.exc_exit_block {
+        emit_exception_exit_block(b, builder, &mut translator, module)?;
     }
 
     Ok(())
@@ -3720,6 +3758,7 @@ fn translate_instruction<M: Module>(
                     val
                 };
                 builder.def_var(var, coerced);
+                mirror_exc_slot(builder, translator, dest.0, coerced);
             }
 
             // After a function call, reload all borrowed locals from their
@@ -3737,6 +3776,7 @@ fn translate_instruction<M: Module>(
                             .unwrap_or(types::I64);
                         let reloaded = builder.ins().stack_load(cl_ty, slot, 0);
                         builder.def_var(var, reloaded);
+                        mirror_exc_slot(builder, translator, local_id, reloaded);
                     }
                 }
             }
@@ -3756,38 +3796,7 @@ fn translate_instruction<M: Module>(
                 // call that can throw and return normally, so it must still
                 // get the post-call check. See the matching comment on
                 // `is_unwind_source` in kryos-mir/src/lower.rs.
-                let should_check = match value {
-                    RValue::Call { func, args } => {
-                        let true_assert_eq_intrinsic = func == "assert_eq" && args.len() == 2;
-                        !func.starts_with("kryos_")
-                            && !true_assert_eq_intrinsic
-                            && !kryos_mir::ir::is_nothrow_copy_helper(func)
-                            && !matches!(
-                                func.as_str(),
-                                "println"
-                                    | "print"
-                                    | "eprintln"
-                                    | "sleep"
-                                    | "sleep_ms"
-                                    | "sqrt"
-                                    | "floor"
-                                    | "ceil"
-                                    | "round"
-                                    | "abs"
-                                    | "min"
-                                    | "max"
-                                    | "assert"
-                                    | "panic"
-                                    | "len"
-                                    | "range"
-                                    | "to_string"
-                                    | "exit"
-                                    | "abort"
-                            )
-                    }
-                    RValue::CallIndirect { .. } | RValue::VtableCall { .. } => true,
-                    _ => false,
-                };
+                let should_check = call_needs_exc_check(value);
                 if should_check {
                     let check_ref = ensure_func_ref_with_args(
                         "kryos_exception_check",
@@ -3802,62 +3811,19 @@ fn translate_instruction<M: Module>(
                     let zero = builder.ins().iconst(types::I64, 0);
                     let is_pending = builder.ins().icmp(IntCC::NotEqual, has_exc, zero);
 
-                    let exc_return_block = builder.create_block();
+                    let exc_return_block = match translator.exc_exit_block {
+                        Some(b) => b,
+                        None => {
+                            let b = builder.create_block();
+                            translator.exc_exit_block = Some(b);
+                            b
+                        }
+                    };
                     let continue_block = builder.create_block();
 
                     builder
                         .ins()
                         .brif(is_pending, exc_return_block, &[], continue_block, &[]);
-
-                    // Early-return block: drop live locals, emit trace_exit,
-                    // and return a default value to propagate the exception
-                    // up the call stack. In `main` there is nowhere left to
-                    // unwind to - report the uncaught exception instead.
-                    builder.switch_to_block(exc_return_block);
-                    builder.seal_block(exc_return_block);
-                    // LEDGER item 21: this early-return path is synthesized
-                    // here in codegen, never as a MIR `Terminator::Return`
-                    // block, so the normal-return epilogue in
-                    // kryos-mir/src/lower.rs never gets a chance to insert
-                    // its mutated-scalar-capture `StoreDeref` write-backs
-                    // into it. Replay them here so a capture mutated before
-                    // a `throw` mid-body persists into the closure's box
-                    // instead of silently reverting on the closure's next
-                    // call.
-                    let scalar_writeback_pairs = translator
-                        .mir_func
-                        .attributes
-                        .mutated_scalar_writeback_pairs
-                        .clone();
-                    for (ptr_id, value_id) in scalar_writeback_pairs {
-                        let ptr_val = translate_operand(
-                            &Operand::Local(LocalId(ptr_id)),
-                            builder,
-                            translator,
-                            module,
-                        )?;
-                        let val = translate_operand(
-                            &Operand::Local(LocalId(value_id)),
-                            builder,
-                            translator,
-                            module,
-                        )?;
-                        builder.ins().store(MemFlags::new(), val, ptr_val, 0);
-                    }
-                    emit_report_uncaught_if_main(builder, translator, module)?;
-                    emit_exception_cleanup_drops(builder, translator, module)?;
-                    emit_trace_exit(builder, translator, module)?;
-                    if builder.func.signature.returns.is_empty() {
-                        builder.ins().return_(&[]);
-                    } else {
-                        let ret_ty = builder.func.signature.returns[0].value_type;
-                        let default_ret = if is_float_type(ret_ty) {
-                            builder.ins().f64const(0.0)
-                        } else {
-                            builder.ins().iconst(ret_ty, 0)
-                        };
-                        builder.ins().return_(&[default_ret]);
-                    }
 
                     // Continue normal execution.
                     builder.switch_to_block(continue_block);
@@ -3938,6 +3904,7 @@ fn translate_instruction<M: Module>(
                                 emit_drop_for_value(val, ty, builder, translator, module)?;
                                 let zero = builder.ins().iconst(types::I64, 0);
                                 builder.def_var(var, zero);
+                                mirror_exc_slot(builder, translator, local.0, zero);
                             }
                         }
                         kryos_mir::ir::MirType::Enum(_) => {
@@ -4503,6 +4470,7 @@ fn translate_instruction<M: Module>(
             let result = builder.inst_results(call)[0];
             let var = translator.variables[&dest.0];
             builder.def_var(var, result);
+            mirror_exc_slot(builder, translator, dest.0, result);
         }
         Instruction::ActorSpawn {
             dest,
@@ -4520,6 +4488,7 @@ fn translate_instruction<M: Module>(
             let result = builder.inst_results(call)[0];
             let var = translator.variables[&dest.0];
             builder.def_var(var, result);
+            mirror_exc_slot(builder, translator, dest.0, result);
         }
         Instruction::ActorSend {
             actor,
@@ -4649,6 +4618,7 @@ fn translate_instruction<M: Module>(
                 .load(load_ty, MemFlags::new(), ptr_val, offset_bytes);
             let var = translator.variables[&dest.0];
             builder.def_var(var, loaded);
+            mirror_exc_slot(builder, translator, dest.0, loaded);
         }
         Instruction::ActorStateStore {
             state_ptr,
@@ -9469,19 +9439,121 @@ fn emit_drop_for_value<M: Module>(
     Ok(())
 }
 
-/// Emit cleanup drops for all live locals in the exception early-return path.
-///
-/// Iterates locals in reverse order, skipping function parameters.  For each
-/// local of a droppable type (Str, Function, Struct, Array), loads the
-/// variable, null-checks it, and conditionally calls the appropriate free
-/// function.  This is safe because all non-parameter locals are
-/// zero-initialized, so an uninitialized local will have value 0 and the
-/// null-check will skip the free.
-fn emit_exception_cleanup_drops<M: Module>(
+/// Cranelift packs value numbers into 24-bit fields (`ValueDataPacked`), and a
+/// release build does not check them: a function with 2^24 or more SSA values
+/// would be encoded with corrupted aliases (a verifier error, an index panic, or
+/// silently wrong code). Refuse such a function with a clear error (Z15).
+pub(crate) fn check_value_limit(dfg: &cranelift_codegen::ir::DataFlowGraph, name: &str) -> Result<(), CodegenError> {
+    const LIMIT: usize = (1 << 24) - 1;
+    if dfg.num_values() >= LIMIT {
+        return Err(CodegenError::Codegen(format!(
+            "function `{name}` is too large for the Cranelift backend ({} SSA values; the limit is {LIMIT}): split it into smaller functions, or build with `--release` (LLVM)",
+            dfg.num_values()
+        )));
+    }
+    Ok(())
+}
+
+/// A call after which codegen checks for a pending exception (and, when one
+/// is pending, branches to the function's exception early-return block).
+fn call_needs_exc_check(value: &RValue) -> bool {
+    match value {
+        RValue::Call { func, args } => {
+            let true_assert_eq_intrinsic = func == "assert_eq" && args.len() == 2;
+            !func.starts_with("kryos_")
+                && !true_assert_eq_intrinsic
+                && !kryos_mir::ir::is_nothrow_copy_helper(func)
+                && !matches!(
+                    func.as_str(),
+                    "println"
+                        | "print"
+                        | "eprintln"
+                        | "sleep"
+                        | "sleep_ms"
+                        | "sqrt"
+                        | "floor"
+                        | "ceil"
+                        | "round"
+                        | "abs"
+                        | "min"
+                        | "max"
+                        | "assert"
+                        | "panic"
+                        | "len"
+                        | "range"
+                        | "to_string"
+                        | "exit"
+                        | "abort"
+                )
+        }
+        RValue::CallIndirect { .. } | RValue::VtableCall { .. } => true,
+        _ => false,
+    }
+}
+
+/// Fill the function's shared exception early-return block (Z15): drop the
+/// live locals, emit trace_exit, and return a default value to propagate the
+/// exception up the call stack. Every pending-exception check branches here.
+fn emit_exception_exit_block<M: Module>(
+    exc_return_block: cranelift_codegen::ir::Block,
     builder: &mut FunctionBuilder,
     translator: &mut FuncTranslator,
     module: &mut M,
 ) -> Result<(), CodegenError> {
+    builder.switch_to_block(exc_return_block);
+    // Early-return block: drop live locals, emit trace_exit,
+    // and return a default value to propagate the exception
+    // up the call stack. In `main` there is nowhere left to
+    // unwind to - report the uncaught exception instead.
+    // LEDGER item 21: this early-return path is synthesized
+    // here in codegen, never as a MIR `Terminator::Return`
+    // block, so the normal-return epilogue in
+    // kryos-mir/src/lower.rs never gets a chance to insert
+    // its mutated-scalar-capture `StoreDeref` write-backs
+    // into it. Replay them here so a capture mutated before
+    // a `throw` mid-body persists into the closure's box
+    // instead of silently reverting on the closure's next
+    // call.
+    let scalar_writeback_pairs = translator
+        .mir_func
+        .attributes
+        .mutated_scalar_writeback_pairs
+        .clone();
+    for (ptr_id, value_id) in scalar_writeback_pairs {
+        let ptr_val = translate_operand(
+            &Operand::Local(LocalId(ptr_id)),
+            builder,
+            translator,
+            module,
+        )?;
+        let val = translate_operand(
+            &Operand::Local(LocalId(value_id)),
+            builder,
+            translator,
+            module,
+        )?;
+        builder.ins().store(MemFlags::new(), val, ptr_val, 0);
+    }
+    emit_report_uncaught_if_main(builder, translator, module)?;
+    emit_exception_cleanup_drops(builder, translator, module)?;
+    emit_trace_exit(builder, translator, module)?;
+    if builder.func.signature.returns.is_empty() {
+        builder.ins().return_(&[]);
+    } else {
+        let ret_ty = builder.func.signature.returns[0].value_type;
+        let default_ret = if is_float_type(ret_ty) {
+            builder.ins().f64const(0.0)
+        } else {
+            builder.ins().iconst(ret_ty, 0)
+        };
+        builder.ins().return_(&[default_ret]);
+    }
+    Ok(())
+}
+
+/// The locals the exception early-return path drops: named, non-parameter,
+/// owned locals of a droppable type (see `emit_exception_cleanup_drops`).
+fn exception_cleanup_locals(translator: &FuncTranslator) -> Vec<(u32, MirType)> {
     let param_ids: std::collections::HashSet<u32> = translator
         .mir_func
         .params
@@ -9509,7 +9581,7 @@ fn emit_exception_cleanup_drops<M: Module>(
     // Collect the locals we need to drop: non-parameter, droppable types.
     // @copy structs are excluded: they share field pointers with their source
     // and must not free those fields -- the original owner handles cleanup.
-    let locals_to_drop: Vec<(u32, MirType)> = translator
+    translator
         .mir_func
         .locals
         .iter()
@@ -9541,12 +9613,38 @@ fn emit_exception_cleanup_drops<M: Module>(
             _ => true,
         })
         .map(|l| (l.id.0, l.ty.clone()))
-        .collect();
+        .collect()
+}
+
+/// Z15: keep a local's exception-cleanup stack slot in step with its SSA value.
+fn mirror_exc_slot(builder: &mut FunctionBuilder, translator: &FuncTranslator, id: u32, val: cranelift_codegen::ir::Value) {
+    if let Some(&slot) = translator.exc_slots.get(&id) {
+        builder.ins().stack_store(val, slot, 0);
+    }
+}
+
+/// Emit cleanup drops for all live locals in the exception early-return path.
+///
+/// Iterates locals in reverse order, skipping function parameters.  For each
+/// local of a droppable type (Str, Function, Struct, Array), loads the
+/// variable, null-checks it, and conditionally calls the appropriate free
+/// function.  This is safe because all non-parameter locals are
+/// zero-initialized, so an uninitialized local will have value 0 and the
+/// null-check will skip the free.
+fn emit_exception_cleanup_drops<M: Module>(
+    builder: &mut FunctionBuilder,
+    translator: &mut FuncTranslator,
+    module: &mut M,
+) -> Result<(), CodegenError> {
+    let locals_to_drop = exception_cleanup_locals(translator);
 
     // Emit drops in reverse order (last-declared first).
     for (local_id, ty) in locals_to_drop.iter().rev() {
         if let Some(&var) = translator.variables.get(local_id) {
-            let val = builder.use_var(var);
+            let val = match translator.exc_slots.get(local_id) {
+                Some(&slot) => builder.ins().stack_load(types::I64, slot, 0),
+                None => builder.use_var(var),
+            };
             let zero = builder.ins().iconst(types::I64, 0);
             let is_nonnull = builder.ins().icmp(IntCC::NotEqual, val, zero);
 

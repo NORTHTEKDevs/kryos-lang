@@ -1,0 +1,24 @@
+// A9 / G3-N3: to_string of a recursive enum through the synthesized `__kryos_fmt_<T>` helper.
+// The helper's own recursive `to_string(field)` result was never dropped (it was lowered before
+// the helper was registered as returning an owned str), so every level leaked its whole tail:
+// quadratic bytes, ~900 MB for one 10k-deep list. tests/fmt_deep_leak_pin.sh bounds the peak.
+enum Lst { Nil, Cons(i64, Lst) }
+struct W { name: str, l: Lst }
+fn main() {
+    let mut l = Lst.Nil
+    let mut i = 0
+    while i < 4000 {
+        l = Lst.Cons(i, l)
+        i = i + 1
+    }
+    let w = W { name: "w", l: l }
+    let mut total = 0
+    let mut k = 0
+    while k < 10 {
+        let s = to_string(l)
+        let t = to_string(w)
+        total = total + len(s) + len(t)
+        k = k + 1
+    }
+    println("total={total}")
+}

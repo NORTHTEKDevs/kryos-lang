@@ -1943,6 +1943,7 @@ impl JitCompiler {
                 builder.finalize();
             }
 
+            crate::codegen::check_value_limit(&cl_func.dfg, &mir_func.name)?;
             let mut ctx = Context::for_function(cl_func);
             self.module.define_function(func_id, &mut ctx).map_err(|e| {
                 // Include the function name AND a debug-formatted error so
@@ -2218,6 +2219,7 @@ impl JitCompiler {
             builder.finalize();
         }
 
+        crate::codegen::check_value_limit(&cl_func.dfg, &mir_func.name)?;
         let mut ctx = Context::for_function(cl_func);
         self.module
             .define_function(func_id, &mut ctx)

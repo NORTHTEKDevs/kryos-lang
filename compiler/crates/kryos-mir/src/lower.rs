@@ -26599,12 +26599,16 @@ fn ensure_fmt_helper(ctx: &mut LoweringContext, ty: &MirType) -> Option<String> 
     let params = vec![ast::Param { name: "__f_v".to_string(), ty: Some(pty), default: None, span }];
     let ret_ty = Some(ast::TypeExpr::Simple { name: "str".to_string(), span });
     let body = ast::Block { stmts, span };
-    let saved = ctx.save_function_state();
-    let mir_func = lower_function(ctx, &helper_name, &params, &ret_ty, &body);
-    ctx.restore_function_state(saved);
+    // Registered BEFORE the body is lowered: a recursive type's helper calls
+    // itself (`to_string(field)`), and that call's str result is an owned temp
+    // only once the helper is known to return one. Registered after, every
+    // level leaked its whole tail (quadratic: ~900 MB for a 10k-deep list).
     ctx.func_ret_types.insert(helper_name.clone(), MirType::Str);
     // A callee that BORROWS its argument: a temp passed to it is still dropped.
     ctx.user_fn_names.insert(helper_name.clone());
+    let saved = ctx.save_function_state();
+    let mir_func = lower_function(ctx, &helper_name, &params, &ret_ty, &body);
+    ctx.restore_function_state(saved);
     ctx.monomorphized_functions.push(mir_func);
     Some(helper_name)
 }
