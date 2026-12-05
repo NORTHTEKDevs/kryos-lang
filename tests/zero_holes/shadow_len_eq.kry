@@ -1,0 +1,14 @@
+// expect-out: noteq | 1
+// G4 round 6: a program function named `len` was called by the compiler's generated array `==`
+// helper (wrong answer, and its effects ran with no capability charged). The program's own calls
+// still reach it.
+fn len(a: [i64]) -> i64 {
+    return 1
+}
+
+fn main() {
+    let a = [1, 2]
+    let b = [1, 3]
+    if a == b { println("EQUAL") } else { println("noteq") }
+    println(len(a))
+}

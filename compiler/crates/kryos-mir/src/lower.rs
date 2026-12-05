@@ -2770,6 +2770,8 @@ pub fn lower_module_with_lambda_params(
         &ctx.copy_structs,
     );
 
+    rename_builtin_shadows(&mut functions, &ctx.synthesized_eq_helpers);
+
     MirModule {
         functions,
         struct_defs: ctx.struct_defs,
@@ -20139,8 +20141,10 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                         );
                         ast::Expr::Identifier { name: hidden, span }
                     };
+                    let hidden = hide_shadows(ctx);
                     let shown_left = bind(ctx, left);
                     let shown_right = bind(ctx, ts(&args[1]));
+                    restore_shadows(ctx, hidden);
                     let rewritten = ast::Expr::FnCall {
                         callee: Box::new(ast::Expr::Identifier { name: "assert_eq".to_string(), span }),
                         args: vec![shown_left, shown_right],
@@ -20175,9 +20179,24 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 // span would read its type back as the type of the `to_string(..)`
                 // call and re-enter this rewrite forever.
                 let span = kryos_errors::Span::new(0, u32::MAX - 9, u32::MAX - 8);
+                // The argument is the program's own expression: evaluate it
+                // first, with program functions visible; only the generated
+                // `to_string` resolves to the builtin.
+                let hidden_arg = format!("__print_arg_{}", ctx.locals.len());
+                lower_stmt(
+                    ctx,
+                    &ast::Stmt::Let {
+                        name: hidden_arg.clone(),
+                        mutable: false,
+                        ty: None,
+                        value: Some(args[0].clone()),
+                        pattern: None,
+                        span: args[0].span(),
+                    },
+                );
                 let shown = ast::Expr::FnCall {
                     callee: Box::new(ast::Expr::Identifier { name: "to_string".to_string(), span }),
-                    args: vec![args[0].clone()],
+                    args: vec![ast::Expr::Identifier { name: hidden_arg, span }],
                     span,
                 };
                 let rewritten = ast::Expr::FnCall {
@@ -20185,7 +20204,10 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     args: vec![shown],
                     span,
                 };
-                return lower_expr_to_rvalue(ctx, &rewritten);
+                let hidden = hide_shadows(ctx);
+                let r = lower_expr_to_rvalue(ctx, &rewritten);
+                restore_shadows(ctx, hidden);
+                return r;
             }
 
             // `to_string(aggregate)` has no string representation and printed a
@@ -20196,7 +20218,13 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             // and the generic-monomorphized case. A user `to_string` METHOD is
             // called via `x.to_string()` (a MethodCall, a different path) and is
             // unaffected -- only the free-function builtin is intercepted.
-            if func_name == "to_string" && args.len() == 1 {
+            if func_name == "to_string"
+                && args.len() == 1
+                && {
+                    let aty = infer_expr_type(ctx, &args[0]);
+                    !program_fn_takes(ctx, "to_string", &aty)
+                }
+            {
                 let aty = infer_expr_type(ctx, &args[0]);
                 // A char is stored as its i64 code point; to_string must produce
                 // the CHARACTER (via char_from), not the numeric code -- the
@@ -20481,7 +20509,8 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             ) && !args.is_empty()
             {
                 let obj_ty = infer_expr_type(ctx, &args[0]);
-                if let MirType::Map { key, .. } = &obj_ty {
+                let shadowed = program_fn_takes(ctx, &func_name, &obj_ty);
+                if let (MirType::Map { key, .. }, false) = (&obj_ty, shadowed) {
                     let key_is_str = matches!(key.as_ref(), MirType::Str);
                     let rt = match func_name.as_str() {
                         "contains" | "map_has" => {
@@ -22755,15 +22784,34 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                         ) {
                             // Same formatting as `to_string(e)` (a user
                             // `to_string` method, else the synthesized one).
+                            // G4 round 6: never a program's top-level
+                            // `to_string` function -- an implicit call runs
+                            // with no capability charged. `e` is the
+                            // program's own expression, so it is evaluated
+                            // first with program functions visible.
+                            let hidden_arg = format!("__interp_arg_{}", ctx.locals.len());
+                            lower_stmt(
+                                ctx,
+                                &ast::Stmt::Let {
+                                    name: hidden_arg.clone(),
+                                    mutable: false,
+                                    ty: None,
+                                    value: Some(e.as_ref().clone()),
+                                    pattern: None,
+                                    span: e.span(),
+                                },
+                            );
                             let call = ast::Expr::FnCall {
                                 callee: Box::new(ast::Expr::Identifier {
                                     name: "to_string".to_string(),
                                     span: e.span(),
                                 }),
-                                args: vec![e.as_ref().clone()],
+                                args: vec![ast::Expr::Identifier { name: hidden_arg, span: e.span() }],
                                 span: e.span(),
                             };
+                            let hidden = hide_shadows(ctx);
                             let rv = lower_expr_to_rvalue(ctx, &call);
+                            restore_shadows(ctx, hidden);
                             let tmp = ctx.alloc_temp(MirType::Str);
                             ctx.emit(Instruction::Assign { dest: tmp, value: rv });
                             return Operand::Local(tmp);
@@ -26137,7 +26185,9 @@ fn ensure_struct_eq_helper(ctx: &mut LoweringContext, struct_name: &str) -> Stri
     });
 
     let saved = ctx.save_function_state();
+    let hidden = hide_shadows(ctx);
     let mir_func = lower_function(ctx, &helper_name, &params, &ret_ty, &body);
+    restore_shadows(ctx, hidden);
     ctx.restore_function_state(saved);
     ctx.func_ret_types
         .insert(helper_name.clone(), MirType::Bool);
@@ -26230,7 +26280,9 @@ fn ensure_tuple_eq_helper(ctx: &mut LoweringContext, elems: &[MirType]) -> Strin
     });
 
     let saved = ctx.save_function_state();
+    let hidden = hide_shadows(ctx);
     let mir_func = lower_function(ctx, &helper_name, &params, &ret_ty, &body);
+    restore_shadows(ctx, hidden);
     ctx.restore_function_state(saved);
     ctx.func_ret_types
         .insert(helper_name.clone(), MirType::Bool);
@@ -26288,6 +26340,133 @@ fn eq_field_access_expr(a_name: &str, b_name: &str, field: &str, span: kryos_err
 /// and strings compare by content. Before these existed `==` on arrays was
 /// rejected at type-check -- but a generic `fn same<T>(a: T, b: T)` with
 /// `T = [i64]` slipped past and compared HANDLES (`same([1], [1])` false).
+/// Builtins the compiler's generated code (container/struct/enum/tuple
+/// equality, value formatting, the `assert_eq` / `println` rewrites) calls by
+/// name. A program may define its own top-level function with one of these
+/// names; G4 round 6: the generated code then called THAT function, with
+/// values of any type (an integer element passed as its `[i64]` parameter:
+/// arbitrary read/write on the JIT) and with no capability charged.
+const SHADOWABLE_BUILTINS: &[&str] = &["to_string", "len", "keys", "contains", "replace"];
+
+/// Saved program-function state for the names in `SHADOWABLE_BUILTINS`.
+struct HiddenShadows {
+    names: Vec<String>,
+    ret_types: Vec<(String, Option<MirType>)>,
+    templates: Vec<(String, GenericTemplate)>,
+}
+
+/// While generated code is lowered, make every `SHADOWABLE_BUILTINS` name
+/// resolve to the builtin, not to a program function of that name (a plain
+/// one, or a generic one such as an imported `std::option::replace<T>`,
+/// which a call would instantiate by name).
+fn hide_shadows(ctx: &mut LoweringContext) -> HiddenShadows {
+    let names: Vec<String> = SHADOWABLE_BUILTINS
+        .iter()
+        .filter(|n| ctx.user_fn_names.remove(**n))
+        .map(|n| n.to_string())
+        .collect();
+    let templates: Vec<(String, GenericTemplate)> = SHADOWABLE_BUILTINS
+        .iter()
+        .filter_map(|n| ctx.generic_templates.remove(*n).map(|t| (n.to_string(), t)))
+        .collect();
+    let mut ret_types = Vec::new();
+    let mut touched: Vec<String> = names.clone();
+    for (n, _) in &templates {
+        if !touched.contains(n) {
+            touched.push(n.clone());
+        }
+    }
+    for n in &touched {
+        let prev = ctx.func_ret_types.remove(n.as_str());
+        ret_types.push((n.clone(), prev));
+        match n.as_str() {
+            "to_string" | "replace" => {
+                ctx.func_ret_types.insert(n.clone(), MirType::Str);
+            }
+            "len" => {
+                ctx.func_ret_types.insert(n.clone(), MirType::I64);
+            }
+            _ => {}
+        }
+    }
+    HiddenShadows { names, ret_types, templates }
+}
+
+fn restore_shadows(ctx: &mut LoweringContext, h: HiddenShadows) {
+    for n in h.names {
+        ctx.user_fn_names.insert(n);
+    }
+    for (n, t) in h.templates {
+        ctx.generic_templates.insert(n, t);
+    }
+    for (n, prev) in h.ret_types {
+        ctx.func_ret_types.remove(n.as_str());
+        if let Some(t) = prev {
+            ctx.func_ret_types.insert(n, t);
+        }
+    }
+}
+
+/// A program function `name` is visible here and its first parameter has
+/// type `arg`: a call `name(arg, ..)` is the program's, not the builtin the
+/// lowering would otherwise substitute (`to_string` of an aggregate, the map
+/// `contains`/`keys`). A same-named function taking another type (an imported
+/// `std::set::contains(s: [i64], ..)`) leaves the builtin's map form alone.
+fn program_fn_takes(ctx: &LoweringContext, name: &str, arg: &MirType) -> bool {
+    // An array literal's type carries its length; a parameter's does not.
+    fn same(a: &MirType, b: &MirType) -> bool {
+        match (a, b) {
+            (MirType::Array(x, _), MirType::Array(y, _)) => same(x, y),
+            _ => a == b,
+        }
+    }
+    ctx.user_fn_names.contains(name)
+        && ctx
+            .func_param_types
+            .get(name)
+            .and_then(|ps| ps.first())
+            .is_some_and(|p| same(p, arg))
+}
+
+/// G4 round 6, the other half of `hide_shadows`: a program function named
+/// like a shadowable builtin is renamed `__user_<name>`, together with every
+/// call to that name OUTSIDE the generated helpers (where the call resolved
+/// to it before), so that in the helpers the name reaches the builtin in
+/// every backend (the backends bind a name to a program function first).
+fn rename_builtin_shadows(functions: &mut [MirFunction], helpers: &HashSet<String>) {
+    let shadowed: Vec<&str> = SHADOWABLE_BUILTINS
+        .iter()
+        .copied()
+        .filter(|n| functions.iter().any(|f| f.name == *n))
+        .collect();
+    if shadowed.is_empty() {
+        return;
+    }
+    let renamed = |n: &str| format!("__user_{n}");
+    for f in functions.iter_mut() {
+        if let Some(n) = shadowed.iter().find(|n| f.name == **n) {
+            f.name = renamed(n);
+        }
+        if helpers.contains(&f.name) {
+            continue;
+        }
+        for b in f.blocks.iter_mut() {
+            for inst in b.instructions.iter_mut() {
+                match inst {
+                    Instruction::Assign { value: RValue::Call { func, .. }, .. }
+                    | Instruction::Assign { value: RValue::Closure { func_name: func, .. }, .. }
+                    | Instruction::Spawn { func, .. } => {
+                        if shadowed.contains(&func.as_str()) {
+                            *func = renamed(func);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 fn ensure_container_eq_helper(ctx: &mut LoweringContext, ty: &MirType) -> String {
     // One helper per element type: a literal's fixed size is not part of it.
     fn drop_size(t: &MirType) -> MirType {
@@ -26413,7 +26592,9 @@ fn ensure_container_eq_helper(ctx: &mut LoweringContext, ty: &MirType) -> String
     let body = ast::Block { stmts, span };
 
     let saved = ctx.save_function_state();
+    let hidden = hide_shadows(ctx);
     let mir_func = lower_function(ctx, &helper_name, &params, &ret_ty, &body);
+    restore_shadows(ctx, hidden);
     ctx.restore_function_state(saved);
     ctx.func_ret_types.insert(helper_name.clone(), MirType::Bool);
     ctx.user_fn_names.insert(helper_name.clone());
@@ -26654,7 +26835,9 @@ fn ensure_fmt_helper(ctx: &mut LoweringContext, ty: &MirType) -> Option<String> 
     // A callee that BORROWS its argument: a temp passed to it is still dropped.
     ctx.user_fn_names.insert(helper_name.clone());
     let saved = ctx.save_function_state();
+    let hidden = hide_shadows(ctx);
     let mir_func = lower_function(ctx, &helper_name, &params, &ret_ty, &body);
+    restore_shadows(ctx, hidden);
     ctx.restore_function_state(saved);
     ctx.monomorphized_functions.push(mir_func);
     Some(helper_name)
@@ -26917,7 +27100,9 @@ fn ensure_enum_eq_helper(ctx: &mut LoweringContext, enum_name: &str) -> String {
     });
 
     let saved = ctx.save_function_state();
+    let hidden = hide_shadows(ctx);
     let mir_func = lower_function(ctx, &helper_name, &params, &ret_ty, &body);
+    restore_shadows(ctx, hidden);
     ctx.restore_function_state(saved);
     ctx.func_ret_types
         .insert(helper_name.clone(), MirType::Bool);

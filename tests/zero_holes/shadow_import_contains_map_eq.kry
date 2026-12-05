@@ -1,0 +1,11 @@
+// expect-out: false | true
+// G4 round 6: importing `std::set::contains` replaced the builtin `contains` inside the generated
+// map `==` helper, so two different maps compared wrong.
+use std::set::{contains}
+fn main() {
+    let a = {"x": 1, "y": 2}
+    let b = {"x": 1, "z": 2}
+    let c = {"x": 1, "y": 2}
+    println(a == b)
+    println(a == c)
+}

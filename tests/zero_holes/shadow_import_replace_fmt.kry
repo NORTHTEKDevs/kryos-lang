@@ -1,0 +1,8 @@
+// expect-out: v=["a", "b"]
+// G4 round 6: importing `std::option::replace` replaced the builtin `replace` inside the generated
+// string-element formatter (quote escaping), so formatting a `[str]` called the Option function.
+use std::option::{replace}
+fn main() {
+    let xs = ["a", "b"]
+    println("v={xs}")
+}

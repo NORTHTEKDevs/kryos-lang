@@ -13605,3 +13605,41 @@ assert_eq_custom_tostring, budget_pop_escape, buf_zeros_huge, string_repeat_huge
 budget::user_pop_cannot_lift_budget_frame.
 Evidence (chain_n): pin2 803/0, conformance 129/129, bootstrap 16/16, oracle ALL PASS, all 21 gates rc=0,
 zero_holes 254/254 on 3 backends, cargo test 287 passed / 0 failed.
+
+### G4 verifier round 6 (1 root cause, several shapes; reproduced independently, fixed RED->GREEN on 3 backends)
+The round-6 verifier was cut short (~20 probes) by a classifier interruption; its unprobed areas
+(numeric edges, string/collection natives, concurrency, process/fs/net natives, compiler recursion
+depth) move to round 7.
+- R6-1 CRITICAL (MS/CAP/SWV): the compiler's generated code (container/struct/enum/tuple `==`,
+  value formatting for interpolation, `println`/`print`/`assert_eq` rewrites) calls `to_string`,
+  `len`, `keys`, `contains` and `replace` by name, and every backend binds a name to a program
+  function first. A program `fn len(a: [i64]) -> i64 { return 1 }` made `[1, 2] == [1, 3]` true; a
+  program `fn to_string(p: [i64])` received each integer ELEMENT of a formatted array as its array
+  parameter (rc 139, and on the JIT a write through an arbitrary address: `real[0] = 4242`); the
+  function's effects ran with no capability charged; an imported `std::option::replace<T>` made
+  formatting a `[str]` fail to compile (it was instantiated by name inside the string formatter).
+  Fix (kryos-mir lowering): generated helper bodies and the implicit `to_string` of the
+  interpolation / print / assert_eq rewrites are lowered with those names hidden (plain and generic
+  program functions), and a program function of such a name is renamed `__user_<name>` together
+  with every call to it outside the generated helpers, so each backend reaches the builtin there.
+  The program's own expression inside a rewrite (`"{f(x)}"`, `println(f(x))`) is evaluated first,
+  with its functions visible.
+  Found while fixing it (pre-existing, SWV): an explicit `to_string(q)` with `q: [i64]` and the map
+  forms `contains(m, k)` / `keys(m)` never reached a program function of that name taking that type
+  -- the lowering substituted the builtin regardless, contrary to "a user fn always shadows a
+  same-named builtin". They now call the program's function when its first parameter has the
+  argument's type (array length ignored); a same-named function taking another type (an imported
+  `std::set::contains(s: [i64], ..)`) leaves the builtin's map form alone.
+  Ruling: interpolation and the print/assert_eq rewrites always use the builtin formatter (or the
+  type's own `to_string` METHOD, which R5-1 keeps capability-free), never a program's top-level
+  `to_string` function -- an implicit call cannot be charged a capability -- cost if wrong: a
+  program that relied on `"{xs}"` calling its own `fn to_string(xs: [i64])` now gets the builtin
+  text; it can call `to_string(xs)` explicitly.
+Fixtures: shadow_len_eq, shadow_tostring_elem, shadow_import_replace_fmt (RED before: wrong
+answer, rc 139, JIT codegen failure); shadow_import_contains_map_eq, shadow_push_copy (pins, green
+before and after). Shadowing tests kept green: tests/smoke/test_user_fn_shadows_builtin.kry,
+tests/conformance/conf_array_contains_user_fn.kry, tests/builtin_methods/neg_shadow_fn.kry.
+Verifier probes b1..b5, a1..a1j, a2..a4 re-run: no hijack; a1c/a3 (effects in a program `to_string`)
+are E0507 in the default mode.
+Evidence (chain_o): pin2 803/0, conformance 129/129, bootstrap 16/16, oracle ALL PASS, all 21 gates rc=0,
+zero_holes 259/259 on 3 backends, cargo test 287 passed / 0 failed.
