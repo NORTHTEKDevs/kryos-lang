@@ -323,6 +323,11 @@ pub struct LoweringContext {
     /// inner block ends (e.g., `let x = 1; if true { let x = 2 }; println(x)`
     /// must print 1, not 2).
     hidden_locals: HashSet<u32>,
+    /// Locals of EARLIER unguarded arms of the match being lowered: they are
+    /// assigned only on their own arm's path, so a `return` / `break` in a
+    /// later arm must not drop them (G4 round 10: every return in arm k
+    /// dropped the bindings of arms 0..k, O(n^2) MIR on a big match).
+    sibling_arm_locals: HashSet<u32>,
     /// Locals from which at least one non-copy field has been moved out.
     /// These must NOT be dropped by scope cleanup - the moved fields already
     /// own (and will free) their heap data; a full struct drop would double-free.
@@ -635,6 +640,7 @@ impl LoweringContext {
             opaque_structs: HashSet::new(),
             owned_reg_len: usize::MAX,
             hidden_locals: HashSet::new(),
+            sibling_arm_locals: HashSet::new(),
             partial_moved_locals: HashSet::new(),
             capture_boxes: HashMap::new(),
             pending_box_scalar_captures: false,
@@ -1012,6 +1018,7 @@ impl LoweringContext {
         self.dropped_locals.clear();
         self.param_locals.clear();
         self.hidden_locals.clear();
+        self.sibling_arm_locals.clear();
         self.partial_moved_locals.clear();
         // `borrowed_locals` was the one ownership set never reset here, and
         // local IDs restart at 0 for every function -- so an ID marked
@@ -1054,6 +1061,7 @@ impl LoweringContext {
             loop_iter_drops: std::mem::take(&mut self.loop_iter_drops),
             owned_param_locals: std::mem::take(&mut self.owned_param_locals),
             hidden_locals: std::mem::take(&mut self.hidden_locals),
+            sibling_arm_locals: std::mem::take(&mut self.sibling_arm_locals),
             closure_locals: std::mem::take(&mut self.closure_locals),
             closure_local_ids: std::mem::take(&mut self.closure_local_ids),
             // A helper lowered mid-function (`__kryos_eq_<T>` for `a != b` on
@@ -1124,6 +1132,7 @@ impl LoweringContext {
         self.loop_iter_drops = state.loop_iter_drops;
         self.owned_param_locals = state.owned_param_locals;
         self.hidden_locals = state.hidden_locals;
+        self.sibling_arm_locals = state.sibling_arm_locals;
         self.closure_locals = state.closure_locals;
         self.closure_local_ids = state.closure_local_ids;
         self.current_ret_ty = state.current_ret_ty;
@@ -1170,6 +1179,7 @@ struct FunctionState {
     loop_iter_drops: Vec<LocalId>,
     owned_param_locals: Vec<LocalId>,
     hidden_locals: HashSet<u32>,
+    sibling_arm_locals: HashSet<u32>,
     closure_locals: HashMap<String, (String, Vec<Operand>)>,
     closure_local_ids: HashMap<String, u32>,
     current_ret_ty: MirType,
@@ -5560,7 +5570,9 @@ fn drop_loop_exit_locals(ctx: &mut LoweringContext, tag: &str) {
     for i in (scope_start..scope_end).rev() {
         if ctx.locals[i].name.is_some() {
             let local_id = ctx.locals[i].id;
-            if ctx.param_locals.contains(&local_id.0) || ctx.borrowed_locals.contains(&local_id.0)
+            if ctx.param_locals.contains(&local_id.0)
+                || ctx.borrowed_locals.contains(&local_id.0)
+                || ctx.sibling_arm_locals.contains(&local_id.0)
             {
                 continue;
             }
@@ -11456,6 +11468,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                     // Params are caller-owned; borrowed locals are aliases.
                     if ctx.param_locals.contains(&local_id.0)
                         || ctx.borrowed_locals.contains(&local_id.0)
+                        || ctx.sibling_arm_locals.contains(&local_id.0)
                     {
                         continue;
                     }
@@ -15769,6 +15782,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
     }
 
     // Emit each arm block.
+    let mut match_sibling_locals: Vec<u32> = Vec::new();
     for (i, (arm_bb, body, enum_binding, tuple_binding)) in arm_blocks.iter().enumerate() {
         if i > 0 {
             ctx.current_block = *arm_bb;
@@ -16180,6 +16194,15 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
         };
         ctx.finish_block(Terminator::Goto(merge_bb), next_bb);
         hide_scope_locals(ctx, arm_scope_start);
+        // A guarded arm whose guard fails falls through with its bindings
+        // assigned: only an unguarded arm's locals are off every later path.
+        if !arm_guards.contains_key(&arm_bb.0) {
+            for l in &ctx.locals[arm_scope_start..] {
+                if ctx.sibling_arm_locals.insert(l.id.0) {
+                    match_sibling_locals.push(l.id.0);
+                }
+            }
+        }
     }
 
     // Default arm.
@@ -16278,6 +16301,11 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
             },
         });
         ctx.finish_block(Terminator::Goto(merge_bb), merge_bb);
+    }
+
+    // After the join every arm's path is possible again.
+    for id in match_sibling_locals {
+        ctx.sibling_arm_locals.remove(&id);
     }
 
     // Seal the unreachable default block (exhaustive enum match), restoring the

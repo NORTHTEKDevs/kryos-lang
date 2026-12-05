@@ -13809,3 +13809,39 @@ probes with headers, GREEN on JIT, Cranelift AOT and LLVM AOT (`run_gate.sh r9_`
 Not findings (probe bugs / documented): `j04` calls a fn value without `@capabilities` (E0507, the
 documented rule); `j07`/`j01` empty `[str]` pop reads "" (safe); missing-key reads of
 `map<_, E>` / tuples read zero values (no handle dereferenced).
+### G4 verifier round 10 (3 findings, all reproduced independently, fixed on 3 backends)
+Fixtures: `tests/zero_holes/r10_*` (`run_gate.sh r10_`: 12 x 3 backends GREEN).
+- R10-1 CRITICAL (MS/CAP): a BARE `Option` / `Result` (no type arguments: `-> Option`, `o: Option`,
+  `[Option]`, a struct field `o: Option`, and `std::result::ok` / `collect`, which return a bare
+  `Result`) carries untyped i64 payloads, and the checker let it flow into `Option<[i64]>`,
+  `Option<str>`, `Result<[i64], str>`: any integer became a writable array / str handle, also under
+  `--strict-capabilities`. Root cause: the `any` store judgment (`note_any_store` / `any_flow`) is
+  entered only when a side mentions `any`, and a bare generic did not count. Fix (kryos-types): a
+  bare `Option` / `Result` is that enum at `any` (`type_has_any`), and `any_flow` judges its payload
+  against the typed slot's arguments (a bare user generic is already E0100). A bare value still
+  lands in scalar-typed slots (`let a: Result<i64, i64> = ok(5)` works).
+  Ruling: judge a bare Option/Result as `<any>` instead of retyping the stdlib (`ok`/`err`/`collect`
+  stay `any`-based) -- cost if wrong: `let r: Result<i64, str> = ok(5)` is now E0110 (the err side
+  is a str slot fed from `any`); write `Ok(5)`, which is typed.
+- R10-2 MEDIUM (MS): an actor in a user enum payload (`enum Z { Q(A) }`) or a generic struct field
+  (`Bx { v: A() }`) was copied, printed and freed as a struct pointer (the actor id dereferenced,
+  rc 139; printing it overflowed the stack). Fix: E0110 at the enum declaration and at the generic
+  struct literal, as for arrays / tuples / maps. Ruling: reject rather than teach every copy / drop
+  / print path about actor handles -- cost if wrong: such programs must hold the actor in a local or
+  a non-generic struct field.
+- R10-3 MEDIUM (DoS): a `return` in arm k of a match dropped the bindings of arms 0..k-1 (locals
+  never assigned on that path), O(n^2) MIR: 2000 payload arms gave 2.02M MIR lines / 12.7 s, 3000
+  timed out. And the debug pipeline (`kryos run`, Cranelift `build`) never removed the dead block
+  after each `return`, whose jump into the shared exit made every local a block parameter in
+  Cranelift's SSA construction (3000 arms: 18M SSA values, over the backend limit). Fix
+  (kryos-mir): bindings of earlier unguarded arms are skipped by return / break / continue drops
+  (`sibling_arm_locals`, a guarded arm whose guard fails falls through with its bindings assigned,
+  so it is excluded); the linear unreachable-block removal now also runs on the debug pipeline.
+  Now: 2000 arms 24K MIR lines / 1.2 s, 3000 arms 2.9 s, 6000 arms 8.9 s (2.7 s of it is
+  `kryos check`, pre-existing). Residual super-linear growth past 3000 arms is noted, not chased.
+Not findings: c10 (actor in a non-generic struct field, method call) fails to LINK cleanly (no
+memory effect); E0507 on calling an un-capable fn value is the documented rule.
+- R10-1 follow-up (caught by the full chain, chain_t: 4 conformance programs E0110): a nullary
+  stdlib `None` (`None`, `Option.None`, `Option::None`) was typed as a bare `Option`, so
+  `return None` into `Option<str>` was judged `Option<any>`. Fix: a nullary stdlib `Option` is
+  `Option<?T>`, like the bridged `None()` call (it carries no payload).

@@ -2,10 +2,10 @@
 //!
 //! Two sub-passes:
 //!
-//! 1. **Unreachable block removal** — BFS from the entry block (block 0);
+//! 1. **Unreachable block removal** - BFS from the entry block (block 0);
 //!    any block not reached is dead and gets removed.
 //!
-//! 2. **Dead assignment removal** — collect all `LocalId`s that are actually
+//! 2. **Dead assignment removal** - collect all `LocalId`s that are actually
 //!    read (appear as operands anywhere). Any `Assign { dest }` where `dest`
 //!    is never read AND the RValue has no side effects can be removed.
 
@@ -24,6 +24,16 @@ pub fn eliminate_dead_code(module: &mut MirModule) {
     for func in &mut module.functions {
         remove_unreachable_blocks(func);
         remove_dead_assignments(func);
+    }
+}
+
+/// Only the unreachable-block sub-pass, for the debug pipeline: a block after a
+/// `return` that jumps to a shared exit made every local a block parameter of
+/// it in the backend's SSA construction (G4 round 10: a 3000-arm match built
+/// 18M SSA values).
+pub fn remove_unreachable(module: &mut MirModule) {
+    for func in &mut module.functions {
+        remove_unreachable_blocks(func);
     }
 }
 
@@ -144,7 +154,7 @@ fn remove_dead_assignments(func: &mut MirFunction) {
         block.instructions.retain(|inst| {
             if let Instruction::Assign { dest, value } = inst {
                 if !used.contains(&dest.0) && !has_side_effects(value) {
-                    return false; // dead — remove
+                    return false; // dead - remove
                 }
             }
             true
@@ -153,7 +163,7 @@ fn remove_dead_assignments(func: &mut MirFunction) {
 }
 
 /// Collect all `LocalId`s that appear as operands (reads) anywhere in the
-/// function — instructions, terminators, and nested within RValues.
+/// function - instructions, terminators, and nested within RValues.
 fn collect_used_locals(func: &MirFunction) -> HashSet<u32> {
     let mut used = HashSet::new();
 
@@ -420,7 +430,7 @@ mod tests {
 
     #[test]
     fn remove_dead_assignment_unused_local() {
-        // _0 = 42 (never read) — should be removed.
+        // _0 = 42 (never read) - should be removed.
         let mut func = MirFunction {
             name: "test".into(),
             params: vec![],
@@ -446,7 +456,7 @@ mod tests {
 
     #[test]
     fn keep_used_assignment() {
-        // _0 = 42, return _0 — _0 is used, keep it.
+        // _0 = 42, return _0 - _0 is used, keep it.
         let mut func = MirFunction {
             name: "test".into(),
             params: vec![],
@@ -472,7 +482,7 @@ mod tests {
 
     #[test]
     fn keep_side_effectful_dead_assignment() {
-        // _0 = call foo() — even though _0 is never read, the call has side effects.
+        // _0 = call foo() - even though _0 is never read, the call has side effects.
         let mut func = MirFunction {
             name: "test".into(),
             params: vec![],

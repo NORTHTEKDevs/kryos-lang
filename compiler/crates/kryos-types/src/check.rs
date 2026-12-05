@@ -1651,6 +1651,8 @@ impl TypeChecker {
             Type::Tuple { elements } => elements.iter().any(Self::type_has_any),
             Type::Map { key, value } => Self::type_has_any(key) || Self::type_has_any(value),
             Type::Result { ok, err } => Self::type_has_any(ok) || Self::type_has_any(err),
+            // A bare stdlib `Option` / `Result` is that enum at `any` (G4 round 10).
+            Type::Enum { name, generics } if generics.is_empty() && (name == "Option" || name == "Result") => true,
             Type::Struct { generics, .. } | Type::Enum { generics, .. } => {
                 generics.iter().any(Self::type_has_any)
             }
@@ -2036,6 +2038,27 @@ impl TypeChecker {
                 if name == "Result" && generics.len() == 2 =>
             {
                 join(rec(so, &generics[0]), rec(se, &generics[1]))
+            }
+            // G4 round 10: a BARE generic (`-> Option`, `r: Result`, `[Option]`,
+            // `std::result::ok`'s `Result`) carries untyped i64 payloads: it is
+            // that generic instantiated at `any`, so its payload lands in a
+            // typed slot only where an `any` may (it turned any integer into
+            // an array / str handle).
+            (Type::Option { inner: s }, Type::Enum { name, generics })
+                if name == "Option" && generics.is_empty() =>
+            {
+                rec(s, &Type::Error)
+            }
+            (Type::Result { ok: so, err: se }, Type::Enum { name, generics })
+                if name == "Result" && generics.is_empty() =>
+            {
+                join(rec(so, &Type::Error), rec(se, &Type::Error))
+            }
+            (Type::Struct { name: a, generics: s }, Type::Struct { name: b, generics: v })
+            | (Type::Enum { name: a, generics: s }, Type::Enum { name: b, generics: v })
+                if a == b && !s.is_empty() && v.is_empty() =>
+            {
+                s.iter().fold(AnyFlow::Clean, |acc, si| join(acc, rec(si, &Type::Error)))
             }
             // A user generic instantiated at `any` (`Wrap<any>`) erases whatever
             // the concrete instantiation (`Wrap<str>`) holds at that argument.
@@ -3753,6 +3776,24 @@ impl TypeChecker {
                         (v.name.clone(), tys)
                     })
                     .collect();
+                // G4 round 10: an actor payload was copied, printed and freed
+                // as a struct pointer (the actor id dereferenced, rc 139), as
+                // in an array / tuple / map (rejected the same way).
+                for v in variants {
+                    for t in &v.fields {
+                        if let TypeExpr::Simple { name: an, span: tspan } = t {
+                            if self.actor_names.contains(an) {
+                                self.error_with_code(
+                                    format!(
+                                        "actor `{an}` cannot be stored in an enum payload yet -- it would be copied and freed as a struct; hold it in a plain local instead"
+                                    ),
+                                    *tspan,
+                                    kryos_errors::codes::E0110,
+                                );
+                            }
+                        }
+                    }
+                }
                 // An enum payload is storage like a struct field (R2).
                 for (_, tys) in &variant_types {
                     for t in tys {
@@ -8349,6 +8390,17 @@ impl TypeChecker {
     /// str-typed match binding (backlog #13/#19). Synthesize payload-bearing
     /// generics from the constructed variant so the annotation bridge in
     /// `unify` can check them. The un-constrained slot gets a fresh var.
+    /// Fresh generics for a nullary variant (or namespace use) of `edef`. The
+    /// stdlib `Option` is declared without generics (an `any` payload); its
+    /// `None` is `Option<?T>` like the bridged `None()` call, not a bare
+    /// `Option`, which is judged as `Option<any>` (G4 round 10).
+    fn nullary_enum_generics(&mut self, edef: &EnumDef) -> Vec<Type> {
+        if edef.name == "Option" && edef.generic_var_ids.is_empty() {
+            return vec![self.engine.fresh_var()];
+        }
+        edef.generic_var_ids.iter().map(|_| self.engine.fresh_var()).collect()
+    }
+
     fn stdlib_bridge_generics(
         &mut self,
         enum_name: &str,
@@ -9983,11 +10035,7 @@ impl TypeChecker {
                     // below) and bare `Empty` (further down) already handled
                     // correctly via this same fresh-var-per-generic-param
                     // instantiation.
-                    let fresh_generics: Vec<Type> = edef
-                        .generic_var_ids
-                        .iter()
-                        .map(|_| self.engine.fresh_var())
-                        .collect();
+                    let fresh_generics = self.nullary_enum_generics(&edef);
                     Type::Enum {
                         name: name.clone(),
                         generics: fresh_generics,
@@ -10001,11 +10049,7 @@ impl TypeChecker {
                         .filter(|d| d.variants.iter().any(|(vn, _)| vn == v))
                         .map(|d| (e.to_string(), d.clone()))
                 }) {
-                    let fresh_generics: Vec<Type> = edef
-                        .generic_var_ids
-                        .iter()
-                        .map(|_| self.engine.fresh_var())
-                        .collect();
+                    let fresh_generics = self.nullary_enum_generics(&edef);
                     Type::Enum {
                         name: ename,
                         generics: fresh_generics,
@@ -10026,11 +10070,7 @@ impl TypeChecker {
                     // with-args variant used bare without a call is not a value.
                     // Closes the inconsistency where `Cons(1, Nil)` rejected only
                     // the `Nil`, forcing recursive/tree enums to qualify every leaf.
-                    let fresh_generics: Vec<Type> = edef
-                        .generic_var_ids
-                        .iter()
-                        .map(|_| self.engine.fresh_var())
-                        .collect();
+                    let fresh_generics = self.nullary_enum_generics(&edef);
                     Type::Enum {
                         name: edef.name.clone(),
                         generics: fresh_generics,
@@ -12046,6 +12086,23 @@ impl TypeChecker {
                         .map(|(n, _)| n.as_str())
                         .filter(|dn| !literal_field_set.contains(dn))
                         .collect();
+                    // G4 round 10: a generic field instantiated at an actor
+                    // (`Bx { v: A() }`) was copied and dropped as a struct
+                    // pointer (the actor id dereferenced, rc 139). A written
+                    // `Bx<A>` is already rejected; the inferred one is too.
+                    for g in &fresh_generics {
+                        if let Type::Struct { name: an, .. } = self.engine.resolve(g) {
+                            if self.actor_names.contains(&an) {
+                                self.error_with_code(
+                                    format!(
+                                        "actor `{an}` cannot be stored in the generic struct `{name}` yet -- it would be copied and freed as a struct; hold it in a plain local, or a non-generic struct field"
+                                    ),
+                                    *span,
+                                    kryos_errors::codes::E0110,
+                                );
+                            }
+                        }
+                    }
                     if !missing.is_empty() {
                         let list = missing
                             .iter()

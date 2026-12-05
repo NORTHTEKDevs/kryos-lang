@@ -1,0 +1,14 @@
+// expect-out: true | true | 8
+// G4 round 10 control: a bare Option / Result still flows into a scalar-typed slot.
+use std::result::{Result, Ok, Err, ok, is_ok}
+use std::option::{Option, Some, None}
+fn f() -> Result { return Result.Ok(5) }
+fn g() -> Option { return Option.Some(7) }
+fn main() {
+    let a: Result<i64, i64> = ok(5)
+    println(is_ok(a))
+    let b: Result<str, str> = Ok("x")
+    println(is_ok(b))
+    let o: Option<i64> = g()
+    match o { Some(n) => println(n + 1), None => println(0) }
+}

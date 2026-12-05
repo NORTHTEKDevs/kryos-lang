@@ -878,6 +878,7 @@ fn compile_module_impl(
         // handles it. Run TCO alone here (the other, compile-speed-sensitive
         // passes stay release-only). The Cranelift backend handles the resulting
         // `Goto(bb0)` loop header via a separate setup block (see translate_function).
+        kryos_mir::optimize::dce::remove_unreachable(&mut mir);
         kryos_mir::optimize::tco::optimize_tail_calls(&mut mir);
     }
 
