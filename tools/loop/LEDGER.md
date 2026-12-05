@@ -13701,3 +13701,60 @@ struct/tuple map keys, array insert/remove boundaries.
 Found by the round-7 chain (conformance conf_errors_concurrency RED on the JIT): the actor-message
 snapshot deep-copied an ACTOR argument (`d.wire(w)`) as a struct. Actors are shared handles and are
 now excluded from the value-copy rule (fixture actor_msg_actor_arg).
+
+### G4 verifier round 8 (9 findings, all reproduced independently, fixed RED->GREEN on 3 backends)
+- R8-1 CRITICAL (MS): the R7 rename covers program FUNCTIONS; a LOCAL closure or a PARAMETER
+  named like a builtin still reached the by-name lowering (the checker typed the call as the
+  closure, lowering ran the builtin with the closure's return type): `let wrapping_sub = |x, y|
+  [0]` turned an integer into a writable `[i64]` (a write through any address, no capability),
+  `keys`/`contains`/`map_delete`/`saturating_*`/`add_overflows` locals crashed (rc 139) or leaked
+  addresses, and `for i in range(..)` ignored a `range` closure or parameter. Fix (kryos-mir):
+  a visible function-typed local is called through its value before any by-name builtin lowering,
+  in `infer_expr_type` too, and `for .. in range(..)` takes the counter-loop form only when no such
+  local exists.
+- R8-2 CRITICAL (MS): a map-typed actor field used by its bare name (`store[k]`, `store[k] = v`,
+  the documented actor-state spelling) had no known type, so it was indexed as an ARRAY (the key,
+  or a str key's address, as the index; writes into the map's memory). Fix: a bare actor state
+  field has the field's type in `infer_expr_type`.
+- R8-3 CRITICAL (MS): the R7 spawn / actor-message snapshot did not copy maps, so an array,
+  struct or map held in a map was shared between threads (pushes seen by the parent; concurrent
+  pushes corrupted the array). Fix: a thread snapshot (`snap_wrap`) also copies maps, key by key,
+  each value deep-copied; the ordinary A20 value rule is unchanged.
+  Ruling: thread snapshots copy maps, the A20 local value rule still does not (gotcha 23) -- cost
+  if wrong: a spawn/message of a large map pays a full copy.
+- R8-4 CRITICAL (MS): a closure that pushes into a captured array, shared by two spawns, ran
+  unlocked (the 7b lock covered only reassigned captures): corrupt array header, rc 98/127/139.
+  Fix: a closure with an array or map capture is serialized like a mutating closure
+  (docs/09-concurrency.md updated). Checked while fixing: the parent's own direct call of the
+  closure uses its own capture (a closure escaping into a spawn snapshots its array captures,
+  gotcha 11), so the parent and the spawns never share that array.
+  Ruling: serialize every array/map-capturing closure (correctness over throughput, as 7b) --
+  cost if wrong: an uncontended lock per call of such a closure; re-measured in the Phase 3 bench;
+  and such a closure calling itself re-entrantly is the documented clean panic.
+- R8-5 HIGH (MS): `pop` of an empty `[Struct]` / tuple / enum array returned a null handle; the
+  next field read segfaulted. Fix: those pops go through a generated helper that panics
+  ("pop: the array is empty"); a scalar / str / array element keeps the documented behavior.
+- R8-6 MEDIUM (SWV): `sort` of an array of tuples / arrays / structs ordered the elements by heap
+  address (and disclosed allocation order). Fix: E0110 at check time.
+  Ruling: reject instead of implementing a structural order -- cost if wrong: such programs must
+  sort an array of keys.
+- R8-7 MEDIUM (SWV/SEC): `Command.cwd` / `.env` / `.stdin` were silently dropped by `run()` (the
+  command ran in the caller's directory and environment). Fix: `run()` refuses them with a clear
+  error until the native exec supports them.
+  Ruling: refuse (fail closed) rather than extend the native exec ABI in v1.4 -- cost if wrong:
+  code using them gets an error instead of a wrong run; the native support is a post-1.4 item.
+- R8-8 MEDIUM (DoS): the infinite-size struct-cycle check walked from every struct cloning its
+  path (cubic: a 1600-level nested-struct chain took 23 s, 3000 timed out). Fix: structs that
+  cannot be on a cycle are peeled off first and the walk keeps parent links (1600: 155 ms, 3000:
+  356 ms); the cycle diagnostic is pinned behind a chain.
+Fixtures (12): shadow_local_fn_value, actor_bare_map_field, spawn_map_snapshot,
+actor_msg_map_snapshot, spawn_shared_closure_push, pop_empty_struct, pop_struct_ok,
+sort_tuple_reject, sort_struct_reject, command_cwd_refused, struct_nest_deep,
+struct_cycle_behind_chain. RED evidence: the verifier's probes p01..p58 re-run on the round-7
+build (rc 139 / 98 / wrong values, recorded above); all GREEN on 3 backends after.
+Verifier's no-finding areas: R7 rename through modules/globs/qualified calls, capability gating
+through builtin-named closures (a closure named `alloc` is conservatively reported as needing
+`ffi`), struct/tuple/array map keys rejected, u64 and narrow numeric edges, deep nesting (clean
+E0010), edge natives (NUL paths, `\\?\`, negative indexes, surrogates).
+Evidence (chain_r): pin2 803/0, conformance 129/129, bootstrap 16/16, oracle ALL PASS, all gates rc=0,
+zero_holes 287/287 on 3 backends, cargo test 287 passed / 0 failed.

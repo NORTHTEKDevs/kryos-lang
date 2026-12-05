@@ -1,0 +1,7 @@
+// expect-check: E0110
+// G4 round 8: `sort` of an array of tuples / arrays / structs ordered the elements by heap address.
+fn main() {
+    let mut a: [(i64, str)] = [(1, "a"), (3, "c"), (2, "b")]
+    sort(a)
+    println(a)
+}

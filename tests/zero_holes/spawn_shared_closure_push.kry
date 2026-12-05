@@ -1,0 +1,35 @@
+// expect-out: 40002
+// The spawns share the closure environment (docs/09-concurrency.md); the parent calls it directly
+// with its own capture, so the total is read from a third spawn.
+// G4 round 8: two spawns calling ONE closure that pushes into a captured array ran it unlocked:
+// a corrupt array header (rc 98 / 127 / 139). A closure with an array / map capture is serialized.
+fn main() {
+    let xs: [i64] = [0]
+    let add = |v: i64| {
+        push(xs, v)
+        len(xs)
+    }
+    let ch = chan()
+    spawn {
+        let mut i = 0
+        while i < 20000 {
+            add(i)
+            i = i + 1
+        }
+        send(ch, 1)
+    }
+    spawn {
+        let mut j = 0
+        while j < 20000 {
+            add(j)
+            j = j + 1
+        }
+        send(ch, 1)
+    }
+    recv(ch)
+    recv(ch)
+    spawn {
+        send(ch, add(0))
+    }
+    println(recv(ch))
+}

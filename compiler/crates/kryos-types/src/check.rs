@@ -3019,19 +3019,56 @@ impl TypeChecker {
                         spans.insert(name.clone(), *span);
                     }
                 }
+                // Only a struct with both a struct successor and a struct
+                // predecessor left can be on a cycle: peel the rest off first
+                // (linear), so a long acyclic chain of nested structs is not
+                // walked once per struct (cubic: 1600 levels took 23 s, G4
+                // round 8).
+                let mut live: std::collections::HashSet<String> = edges.keys().cloned().collect();
+                loop {
+                    let mut indeg: HashMap<&str, usize> = HashMap::new();
+                    for n in &live {
+                        for m in edges.get(n).into_iter().flatten() {
+                            if live.contains(m) {
+                                *indeg.entry(m.as_str()).or_default() += 1;
+                            }
+                        }
+                    }
+                    let dead: Vec<String> = live
+                        .iter()
+                        .filter(|n| {
+                            let has_out = edges.get(*n).into_iter().flatten().any(|m| live.contains(m));
+                            !has_out || indeg.get(n.as_str()).copied().unwrap_or(0) == 0
+                        })
+                        .cloned()
+                        .collect();
+                    if dead.is_empty() {
+                        break;
+                    }
+                    for n in dead {
+                        live.remove(&n);
+                    }
+                }
                 // Report each cycle once, at the declaration that closes it.
                 let mut reported: std::collections::HashSet<String> = Default::default();
                 for start in edges.keys() {
-                    if reported.contains(start) {
+                    if reported.contains(start) || !live.contains(start) {
                         continue;
                     }
-                    // Depth-first walk back to `start`; `path` records the route.
-                    let mut stack = vec![(start.clone(), vec![start.clone()])];
+                    // Depth-first walk back to `start`; `parent` records the route.
+                    let mut stack = vec![start.clone()];
+                    let mut parent: HashMap<String, String> = HashMap::new();
                     let mut seen: std::collections::HashSet<String> = Default::default();
-                    while let Some((node, path)) = stack.pop() {
+                    while let Some(node) = stack.pop() {
                         for next in edges.get(&node).into_iter().flatten() {
                             if next == start {
-                                let mut route = path.clone();
+                                let mut route = vec![node.clone()];
+                                let mut cur = node.clone();
+                                while let Some(p) = parent.get(&cur) {
+                                    route.push(p.clone());
+                                    cur = p.clone();
+                                }
+                                route.reverse();
                                 route.push(next.clone());
                                 for n in &route {
                                     reported.insert(n.clone());
@@ -3049,10 +3086,9 @@ impl TypeChecker {
                                 stack.clear();
                                 break;
                             }
-                            if edges.contains_key(next) && seen.insert(next.clone()) {
-                                let mut route = path.clone();
-                                route.push(next.clone());
-                                stack.push((next.clone(), route));
+                            if live.contains(next) && seen.insert(next.clone()) {
+                                parent.insert(next.clone(), node.clone());
+                                stack.push(next.clone());
                             }
                         }
                     }
@@ -10613,7 +10649,28 @@ impl TypeChecker {
                                             self.note_generic_req(&at, GenReqKind::Shape(f, ShapeNeed::Array), arg0.span());
                                             return Type::Void;
                                         }
-                                        Type::Array { .. } | Type::Error => {
+                                        Type::Array { element, .. } => {
+                                            // `sort` compares numbers, bools and
+                                            // strings; an aggregate element was
+                                            // ordered by its heap ADDRESS (a wrong
+                                            // order that also discloses addresses,
+                                            // G4 round 8).
+                                            let el = self.engine.resolve(element);
+                                            let orderable = el.is_numeric()
+                                                || matches!(el, Type::Bool | Type::Char | Type::Str | Type::Var(_) | Type::Error);
+                                            if fname == "sort" && !orderable {
+                                                self.error_with_code(
+                                                    format!(
+                                                        "`sort` orders numbers, bools and strings; found an array of `{el}` -- sort an array of keys, or write the comparison"
+                                                    ),
+                                                    args[0].span(),
+                                                    "E0110",
+                                                );
+                                                return Type::Error;
+                                            }
+                                            return Type::Void;
+                                        }
+                                        Type::Error => {
                                             return Type::Void;
                                         }
                                         other => {

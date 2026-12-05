@@ -1,0 +1,11 @@
+// expect-check: E0110
+// G4 round 8: `sort` of a struct array ordered by heap address.
+struct P {
+    x: i64,
+}
+
+fn main() {
+    let mut a: [P] = [P { x: 3 }, P { x: 1 }]
+    sort(a)
+    println(a)
+}

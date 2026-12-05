@@ -152,6 +152,8 @@ pub struct LoweringContext {
     /// `__kryos_drop_<Type>` per-type helper the codegen backends already
     /// generate for destructors.
     synthesized_eq_helpers: HashSet<String>,
+    /// Building a spawn / actor-message snapshot: maps are copied too.
+    vcopy_snapshot: bool,
     /// Names written THROUGH in the function being lowered (see
     /// `collect_write_roots`), the "can be written" half of the value-copy
     /// rule (`vcopy_rewrite_stmt`).
@@ -590,6 +592,7 @@ impl LoweringContext {
             mono_depth: 0,
             mono_chain: Vec::new(),
             synthesized_eq_helpers: HashSet::new(),
+            vcopy_snapshot: false,
             write_roots: HashSet::new(),
             vcopy_param_ids: HashSet::new(),
             vcopy_suppress: false,
@@ -12173,7 +12176,7 @@ fn lower_for(
     // simple counter loop instead of the general len-based iteration.
     if let ast::Expr::FnCall { callee, args, .. } = iterable {
         if let ast::Expr::Identifier { name, .. } = callee.as_ref() {
-            if name == "range" && args.len() == 2 {
+            if name == "range" && args.len() == 2 && !range_is_local_fn(ctx) {
                 lower_for_range(ctx, pattern, &args[0], &args[1], body, false);
                 return;
             }
@@ -12626,7 +12629,7 @@ fn lower_parallel_for(
     let (start_expr, end_expr) = match iterable {
         ast::Expr::FnCall { callee, args, .. } => {
             if let ast::Expr::Identifier { name, .. } = callee.as_ref() {
-                if name == "range" && args.len() == 2 {
+                if name == "range" && args.len() == 2 && !range_is_local_fn(ctx) {
                     (&args[0], &args[1])
                 } else {
                     lower_for(ctx, pattern, iterable, body);
@@ -12920,9 +12923,9 @@ fn lower_spawn_block_prefixed(ctx: &mut LoweringContext, stmts: &[ast::Stmt], pr
                 find_local_by_name(ctx, name).expect("internal: spawn capture local not found");
             let ty = ctx.locals.iter().find(|l| l.id == local).map(|l| l.ty.clone());
             match ty {
-                Some(t) if deep && vcopy_ty(ctx, &t) => {
+                Some(t) if deep && snap_ty(ctx, &t) => {
                     let e = ast::Expr::Identifier { name: name.clone(), span: kryos_errors::Span::DUMMY };
-                    let copied = vcopy_wrap(ctx, e, &t);
+                    let copied = snap_wrap(ctx, e, &t);
                     match lower_expr_to_operand(ctx, &copied) {
                         Operand::Local(id) => Operand::Local(id),
                         other => {
@@ -16653,6 +16656,12 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
             if let Some(local_ty) = visible_local(ctx, name).map(|l| l.ty.clone()) {
                 return local_ty;
             }
+            // A bare actor state field inside a handler (`store[k]`, `for v in
+            // items`) has the field's type, as the read lowers it: unknown, a
+            // `map` field was indexed as an array (G4 round 8).
+            if let Some(fty) = bare_actor_field_type(ctx, name) {
+                return fty;
+            }
             // Check if it's a mutable module-level global.
             if let Some((mir_ty, _)) = ctx.mutable_globals.get(name.as_str()) {
                 return mir_ty.clone();
@@ -16844,6 +16853,11 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
             }
             // If the callee is a simple identifier, look up the return type.
             if let ast::Expr::Identifier { name, .. } = callee.as_ref() {
+                // A visible function-typed local shadows every builtin and
+                // function of its name, as the call lowers (G4 round 8).
+                if let Some(MirType::Function { ret, .. }) = visible_local(ctx, name).map(|l| l.ty.clone()) {
+                    return *ret;
+                }
                 // Bare (unqualified) enum-variant construction: `Circle(2)` /
                 // `Some(x)` types as the variant's enum. Must agree with the
                 // lowering (find_enum_variant -> RValue::EnumVariant), else the
@@ -17899,8 +17913,29 @@ fn vcopy_ty(ctx: &LoweringContext, ty: &MirType) -> bool {
         }
         MirType::Tuple(es) => !es.is_empty(),
         MirType::Array(_, _) => true,
+        // A thread snapshot copies maps (and what they hold); the A20
+        // value rule does not.
+        MirType::Map { .. } => ctx.vcopy_snapshot,
         _ => false,
     }
+}
+
+/// `e` as a thread snapshot (spawn capture, actor message): a deep copy
+/// that also copies maps (G4 round 8).
+fn snap_wrap(ctx: &mut LoweringContext, e: ast::Expr, ty: &MirType) -> ast::Expr {
+    let was = ctx.vcopy_snapshot;
+    ctx.vcopy_snapshot = true;
+    let r = vcopy_wrap(ctx, e, ty);
+    ctx.vcopy_snapshot = was;
+    r
+}
+
+fn snap_ty(ctx: &mut LoweringContext, ty: &MirType) -> bool {
+    let was = ctx.vcopy_snapshot;
+    ctx.vcopy_snapshot = true;
+    let r = vcopy_ty(ctx, ty);
+    ctx.vcopy_snapshot = was;
+    r
 }
 
 /// `ty` with every array length dropped (an array literal's local is typed
@@ -17932,7 +17967,11 @@ fn ensure_vcopy_helper(ctx: &mut LoweringContext, ty: &MirType) -> String {
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
         .collect();
-    let name = format!("{VCOPY_PREFIX}{mangle}");
+    let name = if ctx.vcopy_snapshot {
+        format!("{VCOPY_PREFIX}snap_{mangle}")
+    } else {
+        format!("{VCOPY_PREFIX}{mangle}")
+    };
     if ctx.synthesized_eq_helpers.contains(&name) {
         return name;
     }
@@ -17989,6 +18028,33 @@ fn ensure_vcopy_helper(ctx: &mut LoweringContext, ty: &MirType) -> String {
             });
             ident(o)
         }
+        MirType::Map { value: vty, .. } if ctx.vcopy_snapshot => {
+            // `let mut o: map<K, V> = {}` then `for k in keys(v) { o[k] = copy(v[k]) }`.
+            let k = "__vc_k";
+            stmts.push(ast::Stmt::Let {
+                name: o.to_string(),
+                mutable: true,
+                ty: Some(te.clone()),
+                value: Some(ast::Expr::MapLiteral { entries: vec![], span }),
+                pattern: None,
+                span,
+            });
+            let read = ast::Expr::IndexAccess { object: Box::new(ident(v)), index: Box::new(ident(k)), span };
+            let copy = vcopy_wrap(ctx, read, vty);
+            let target = ast::Expr::IndexAccess { object: Box::new(ident(o)), index: Box::new(ident(k)), span };
+            let ks = ast::Expr::FnCall { callee: Box::new(ident("keys")), args: vec![ident(v)], span };
+            stmts.push(ast::Stmt::For {
+                parallel: false,
+                pattern: ast::Pattern::Ident { name: k.to_string(), mutable: false, span },
+                iterable: ks,
+                body: ast::Block {
+                    stmts: vec![ast::Stmt::Assign { target, op: ast::AssignOp::Assign, value: copy, span }],
+                    span,
+                },
+                span,
+            });
+            ident(o)
+        }
         _ => {
             stmts.push(ast::Stmt::Let {
                 name: o.to_string(),
@@ -18008,7 +18074,68 @@ fn ensure_vcopy_helper(ctx: &mut LoweringContext, ty: &MirType) -> String {
     // the helper was first needed goes on under its own name.
     let outer_name = ctx.cur_fn_name.clone();
     let saved = ctx.save_function_state();
+    let snap = std::mem::replace(&mut ctx.vcopy_snapshot, false);
     let f = lower_function(ctx, &name, &params, &Some(te), &body);
+    ctx.vcopy_snapshot = snap;
+    ctx.restore_function_state(saved);
+    ctx.cur_fn_name = outer_name;
+    ctx.monomorphized_functions.push(f);
+    name
+}
+
+/// `__kryos_popne_<T>(a: [T]) -> T`: `pop(a)` that panics when `a` is empty.
+fn ensure_pop_nonempty_helper(ctx: &mut LoweringContext, arr_ty: &MirType) -> String {
+    let mangle: String = format!("{arr_ty}")
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+        .collect();
+    let name = format!("__kryos_popne_{mangle}");
+    if ctx.synthesized_eq_helpers.contains(&name) {
+        return name;
+    }
+    ctx.synthesized_eq_helpers.insert(name.clone());
+    let elem_ty = match arr_ty {
+        MirType::Array(e, _) => e.as_ref().clone(),
+        other => other.clone(),
+    };
+    ctx.func_ret_types.insert(name.clone(), elem_ty.clone());
+    ctx.user_fn_names.insert(name.clone());
+    let span = kryos_errors::Span::DUMMY;
+    let ident = |n: &str| ast::Expr::Identifier { name: n.to_string(), span };
+    let v = "__pp_v";
+    let len_call = ast::Expr::FnCall { callee: Box::new(ident("len")), args: vec![ident(v)], span };
+    let cond = ast::Expr::BinaryOp {
+        left: Box::new(len_call),
+        op: ast::BinOp::Eq,
+        right: Box::new(ast::Expr::IntLiteral { value: 0, span }),
+        span,
+    };
+    let panic_call = ast::Expr::FnCall {
+        callee: Box::new(ident("panic")),
+        args: vec![ast::Expr::StringLiteral { value: "pop: the array is empty".to_string(), span }],
+        span,
+    };
+    let guard = ast::Stmt::Expr {
+        expr: ast::Expr::IfExpr {
+            condition: Box::new(cond),
+            then_branch: ast::Block { stmts: vec![ast::Stmt::Expr { expr: panic_call, span }], span },
+            else_branch: None,
+            span,
+        },
+        span,
+    };
+    let pop_call = ast::Expr::FnCall { callee: Box::new(ident("pop")), args: vec![ident(v)], span };
+    let body = ast::Block { stmts: vec![guard, ast::Stmt::Return { value: Some(pop_call), span }], span };
+    let params = vec![ast::Param {
+        name: v.to_string(),
+        ty: Some(mir_type_to_type_expr_spanned(arr_ty, span)),
+        default: None,
+        span,
+    }];
+    let ret_te = mir_type_to_type_expr_spanned(&elem_ty, span);
+    let outer_name = ctx.cur_fn_name.clone();
+    let saved = ctx.save_function_state();
+    let f = lower_function(ctx, &name, &params, &Some(ret_te), &body);
     ctx.restore_function_state(saved);
     ctx.cur_fn_name = outer_name;
     ctx.monomorphized_functions.push(f);
@@ -20037,6 +20164,38 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 }
             };
 
+            // A visible local or parameter of function type shadows every
+            // builtin of its name (the checker typed the call as that value), so
+            // it is called before any by-name builtin lowering below: a closure
+            // `let range = |a, b| [..]` or `let keys = |m| [..]` was lowered as
+            // the builtin, typed by the closure (an integer became an array
+            // handle: G4 round 8).
+            if visible_local(ctx, &func_name).is_some_and(|l| matches!(l.ty, MirType::Function { .. })) {
+                return lower_local_fn_value_call(ctx, &func_name, args);
+            }
+
+            // `pop` of an empty array returns 0; for an element that is a
+            // struct / tuple / enum box that is a null handle the next field
+            // read dereferences (rc 139, G4 round 8). Those pops panic on an
+            // empty array instead (a scalar keeps the documented 0).
+            if func_name == "pop"
+                && args.len() == 1
+                && !ctx.user_fn_names.contains("pop")
+                && !ctx.cur_fn_name.starts_with("__kryos_popne_")
+            {
+                if let MirType::Array(elem, _) = infer_expr_type(ctx, &args[0]) {
+                    if matches!(elem.as_ref(), MirType::Struct(_) | MirType::Tuple(_) | MirType::Enum(_)) {
+                        let helper = ensure_pop_nonempty_helper(ctx, &MirType::Array(elem.clone(), None));
+                        let call = ast::Expr::FnCall {
+                            callee: Box::new(ast::Expr::Identifier { name: helper, span: args[0].span() }),
+                            args: args.clone(),
+                            span: args[0].span(),
+                        };
+                        return lower_expr_to_rvalue(ctx, &call);
+                    }
+                }
+            }
+
             // Cooperative async executor surface. `coop_spawn(taskExpr)` is a
             // dedicated form (it must NOT eagerly evaluate its argument), so we
             // intercept it before the generic call path. It evaluates to the
@@ -20661,35 +20820,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     // is `__lambda_N`).
                     || ctx.closure_locals.contains_key(&func_name);
                 if is_fn_local {
-                    // If this local is a tracked closure with captures,
-                    // emit a direct call with captures prepended.
-                    let shortcut_stale = ctx.closure_local_ids.get(&func_name).is_some_and(|&lid| {
-                        find_local_by_name(ctx, &func_name).map(|l| l.0) != Some(lid)
-                    });
-                    if let Some((real_func, capture_ops)) = ctx
-                        .closure_locals
-                        .get(&func_name)
-                        .cloned()
-                        .filter(|_| !shortcut_stale)
-                    {
-                        let mut mir_args: Vec<Operand> = capture_ops;
-                        for a in args {
-                            mir_args.push(lower_expr_to_operand(ctx, a));
-                        }
-                        return RValue::Call {
-                            func: real_func,
-                            args: mir_args,
-                        };
-                    }
-
-                    let callee_local = find_local_by_name(ctx, &func_name)
-                        .expect("internal: indirect call callee local not found");
-                    let mir_args: Vec<Operand> =
-                        args.iter().map(|a| lower_expr_to_operand(ctx, a)).collect();
-                    return RValue::CallIndirect {
-                        callee: Operand::Local(callee_local),
-                        args: mir_args,
-                    };
+                    return lower_local_fn_value_call(ctx, &func_name, args);
                 }
             }
 
@@ -20954,7 +21085,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                             .iter()
                             .map(|a| {
                                 let ty = infer_expr_type(ctx, a);
-                                let copied = vcopy_wrap(ctx, a.clone(), &ty);
+                                let copied = snap_wrap(ctx, a.clone(), &ty);
                                 lower_expr_to_operand(ctx, &copied)
                             })
                             .collect();
@@ -22638,6 +22769,20 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 mutated_scalar_boxed.insert(cap_name.clone());
             }
 
+            // A captured array or map can be changed IN PLACE by the body
+            // (`push(xs, v)`, `m[k] = v`, or a call that does it) without the
+            // capture counting as mutated; a closure shared by two `spawn`s
+            // then raced on the buffer (corrupt array header, G4 round 8).
+            // Serialize such a closure's calls like a mutating one.
+            if captures.iter().enumerate().any(|(idx, _)| {
+                matches!(
+                    mir_func.params.get(idx).map(|p| &p.ty),
+                    Some(MirType::Array(..)) | Some(MirType::Map { .. })
+                )
+            }) {
+                mir_func.attributes.needs_capture_lock = true;
+            }
+
             // Record mutation info for the codegen backends. ANY mutated
             // capture disables the direct-call optimization for this
             // lambda (see `mutating_closures` doc comment) since it is
@@ -23362,6 +23507,43 @@ fn visible_local<'a>(ctx: &'a LoweringContext, name: &str) -> Option<&'a MirLoca
         .iter()
         .rev()
         .find(|l| l.name.as_deref() == Some(name) && !ctx.hidden_locals.contains(&l.id.0))
+}
+
+/// The type of `name` as a bare state field of the actor whose handler is
+/// being lowered (a visible local of that name shadows it).
+fn bare_actor_field_type(ctx: &LoweringContext, name: &str) -> Option<MirType> {
+    if visible_local(ctx, name).is_some() {
+        return None;
+    }
+    let aname = ctx.current_actor.as_ref()?;
+    ctx.actor_state_fields.get(aname)?.iter().find(|(n, _)| n == name)?;
+    ctx.struct_defs.get(aname.as_str())?.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone())
+}
+
+/// `range` names a visible function-typed local (a closure or parameter),
+/// which shadows the builtin: `for x in range(a, b)` iterates its result.
+fn range_is_local_fn(ctx: &LoweringContext) -> bool {
+    visible_local(ctx, "range").is_some_and(|l| matches!(l.ty, MirType::Function { .. }))
+}
+
+/// A call through the local function value `name`: a tracked closure with
+/// captures is called directly with its captures prepended, any other value
+/// indirectly.
+fn lower_local_fn_value_call(ctx: &mut LoweringContext, name: &str, args: &[ast::Expr]) -> RValue {
+    let shortcut_stale = ctx
+        .closure_local_ids
+        .get(name)
+        .is_some_and(|&lid| find_local_by_name(ctx, name).map(|l| l.0) != Some(lid));
+    if let Some((real_func, capture_ops)) = ctx.closure_locals.get(name).cloned().filter(|_| !shortcut_stale) {
+        let mut mir_args: Vec<Operand> = capture_ops;
+        for a in args {
+            mir_args.push(lower_expr_to_operand(ctx, a));
+        }
+        return RValue::Call { func: real_func, args: mir_args };
+    }
+    let callee_local = find_local_by_name(ctx, name).expect("internal: indirect call callee local not found");
+    let mir_args: Vec<Operand> = args.iter().map(|a| lower_expr_to_operand(ctx, a)).collect();
+    RValue::CallIndirect { callee: Operand::Local(callee_local), args: mir_args }
 }
 
 /// Infer the type name of an expression (for method call resolution).

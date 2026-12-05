@@ -1,0 +1,42 @@
+// expect-out: 100 | 200 | 7 | 7 | 1000 | 1 | safe | true | CL | CL | 1
+// G4 round 8: a LOCAL closure or a PARAMETER named like a builtin (`range`, `wrapping_sub`,
+// `keys`, `contains`, `map_delete`, `saturating_add`, ...) was lowered as the builtin, typed by
+// the closure: an integer became a writable array / str handle (no capability needed), keys of a
+// map were read as strings (rc 139), `for i in range(..)` ignored the closure.
+fn addr_of(x: any) -> i64 {
+    return x
+}
+
+fn via_param(range: fn(i64, i64) -> [i64]) -> i64 {
+    let mut s = 0
+    for v in range(0, 5) {
+        s = s + v
+    }
+    return s
+}
+
+fn main() {
+    let range = |a: i64, b: i64| [100, 200]
+    for i in range(0, 5) {
+        println(i)
+    }
+    let xs: [i64] = [1, 2, 3]
+    let wrapping_sub = |x: i64, y: i64| [7]
+    let fa: [i64] = wrapping_sub(addr_of(xs), 0)
+    println(fa[0])
+    println(via_param(|a: i64, b: i64| [3, 4]))
+    let wrapping_add = |a: i64, b: i64| 1000
+    println(wrapping_add(1, 2))
+    println(xs[0])
+    let keys = |m: map<i64, i64>| ["safe"]
+    let m: map<i64, i64> = {4096: 1}
+    let ks = keys(m)
+    println(ks[0])
+    let contains = |m: map<i64, i64>, k: i64| true
+    println(contains(m, 5))
+    let map_delete = |m: map<i64, i64>, k: i64| "CL"
+    println(map_delete(m, 4096))
+    let saturating_add = |a: i64, b: i64| "CL"
+    println(saturating_add(1, 2))
+    println(len(m))
+}

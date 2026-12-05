@@ -40,7 +40,7 @@ The spawned block runs in its own child environment. It can read variables from 
 
 **Exception: a captured CLOSURE or fn-value does NOT snapshot -- it is shared, and by design.** Every other capture kind above (str/array/map/struct/enum) is deep-copied so the spawned thread privately owns it. A closure or bare function value captured into a `spawn` block is instead reference-counted and SHARED (`kryos_arc_retain`, not a copy) -- if the same closure value is captured by more than one `spawn` (or by `spawn` and also called from the parent thread), every caller shares the exact same closure environment. This is intentional: it is what lets a single stateful closure (e.g. a shared counter/accumulator idiom, `let bump = || { n = n + 1  n }`) act as one logical piece of shared state across threads, the same way a `Mutex`/`atomic_int`/actor does.
 
-**Sharing is now safe, not just possible.** If the shared closure mutates one of its own captured scalars or structs, every call to that closure VALUE (from any thread, through any path) is serialized under a lock scoped to that closure's own environment allocation -- a plain blocking mutex around the ENTIRE call, not a CAS retry, so no side effect in the closure body (e.g. a `println`) can ever be duplicated. Calling the SAME shared closure concurrently from many `spawn`ed threads now converges on the mathematically correct result every time (`tests/known_failures/spawn_closure_shared_env_race.kry` -- despite the directory name, this file now asserts and PASSES the correct total; it was a genuine, reproducible cross-thread data race with silent lost updates before this fix, at ~100% failure rate on Cranelift/JIT and ~65-70% on LLVM/AOT under sustained contention). The lock only applies to closures with a mutated capture (an ordinary read-only closure shared via `spawn` has no lock and no overhead); it serializes the WHOLE call, not just the load/store, so this is correctness over throughput -- for a HOT shared counter across many threads, `std::sync::atomic_int()` is still the faster, purpose-built choice. Two closures capturing the SAME outer variable but constructed as SEPARATE closure literals do NOT share persisted state with each other (each closure literal owns an independent copy of a mutated scalar capture, by design -- see the "outer variable stays frozen" note in CLAUDE.md's closure gotchas); the lock only serializes concurrent calls to the identical closure VALUE.
+**Sharing is now safe, not just possible.** If the shared closure mutates one of its own captured scalars or structs, every call to that closure VALUE (from any thread, through any path) is serialized under a lock scoped to that closure's own environment allocation -- a plain blocking mutex around the ENTIRE call, not a CAS retry, so no side effect in the closure body (e.g. a `println`) can ever be duplicated. Calling the SAME shared closure concurrently from many `spawn`ed threads now converges on the mathematically correct result every time (`tests/known_failures/spawn_closure_shared_env_race.kry` -- despite the directory name, this file now asserts and PASSES the correct total; it was a genuine, reproducible cross-thread data race with silent lost updates before this fix, at ~100% failure rate on Cranelift/JIT and ~65-70% on LLVM/AOT under sustained contention). The lock applies to closures with a mutated capture and to closures that capture an array or a map (the body can change those in place, e.g. `push(xs, v)`, without reassigning them; v1.4). A closure capturing only scalars, strings and structs it never mutates has no lock and no overhead; it serializes the WHOLE call, not just the load/store, so this is correctness over throughput -- for a HOT shared counter across many threads, `std::sync::atomic_int()` is still the faster, purpose-built choice. Two closures capturing the SAME outer variable but constructed as SEPARATE closure literals do NOT share persisted state with each other (each closure literal owns an independent copy of a mutated scalar capture, by design -- see the "outer variable stays frozen" note in CLAUDE.md's closure gotchas); the lock only serializes concurrent calls to the identical closure VALUE.
 
 **A mutating closure must not call itself, directly or indirectly, on the same thread (self-reentrancy is a clean runtime error, not a hang).** The serialization lock above applies to ANY closure with a mutated capture, not only ones shared via `spawn` -- so it is reachable with zero threads at all. If a mutating closure gets a live handle to itself (e.g. stashed in a map or struct field it also reads) and its body calls that handle again before the outer call returns, the SAME thread would be trying to re-acquire a lock it already holds. This is now detected and reported as a clean, immediate panic (`kryos panic: reentrant call into a mutating shared closure: ...`, exit 98) instead of spinning forever. Silently ALLOWING the reentrant call through (making the lock plainly reentrant) was tried and rejected: the closure's mutated capture persists via a boxed heap cell that is read once at each call's entry and written back only right before that call's own return, so a reentrant nested call would read a STALE value from before the outer call's own mutation -- a silent wrong answer, which is worse than a loud error. If you need a closure to call itself, restructure it as a named recursive function (`fn fact(n: i64) -> i64 { .. }`, fully supported and unaffected by any of this) or keep the recursive state outside the closure's own captures.
 
@@ -423,14 +423,14 @@ completion before the next started). It now genuinely interleaves.
 
 | Form | Meaning |
 |------|---------|
-| `coop_spawn(task())` | Register `task` as a cooperative task (runs under the executor, not a parallel OS thread). Accepts a call, a closure, or a block — like `spawn`. |
+| `coop_spawn(task())` | Register `task` as a cooperative task (runs under the executor, not a parallel OS thread). Accepts a call, a closure, or a block - like `spawn`. |
 | `coop_yield()` | Hand control to the scheduler; the current task resumes on its next turn. |
 | `await e` | Evaluate `e`, then yield to the scheduler (sugar for an explicit yield). On a non-task thread it is a no-op, so a direct async call degrades to synchronous. |
 | `coop_run()` | Drive all registered tasks to completion (round-robin). Call from `main`. |
 | `coop_record(tag)` / `coop_order()` | Append a tag to / read back the executor's order log (handy for tests and proofs). |
 | `coop_reset()` | Clear the executor (queue + order log). |
 
-### Example — real interleaving
+### Example - real interleaving
 
 ```kryos
 async fn task_a() {
@@ -467,7 +467,7 @@ parks the running task and the scheduler round-robins to the next ready one.
 global **baton** guarantees only one task runs at any instant. `await` /
 `coop_yield` re-queue the current task and hand the baton back to the scheduler
 (`coop_run`), which grants it to the next ready task. No CPS/state-machine
-transform is involved — the suspension is the task thread parking on a condvar.
+transform is involved - the suspension is the task thread parking on a condvar.
 Works on all three paths: `kryos run` (JIT), `kryos build` (Cranelift object),
 and `kryos build --release` (LLVM AOT).
 
@@ -478,7 +478,7 @@ and `kryos build --release` (LLVM AOT).
   and zero/one/multi-capture closures are all supported. (Verified on both
   backends; the old one-capture limit was lifted -- see `invoke_task`.)
 - `await` is a yield point, not a future/result combinator: there is no
-  `await future` that resolves a value across a real suspension — the awaited
+  `await future` that resolves a value across a real suspension - the awaited
   expression is evaluated eagerly, then the task yields.
 - Task results are not threaded back; communicate via actors/channels or the
   order log.

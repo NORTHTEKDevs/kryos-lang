@@ -297,6 +297,19 @@ impl Command {
     // Execute the command and capture stdout/stderr.
     @capabilities(process)
     fn run(self: Command) -> CommandResult {
+        // The native exec takes only the program and its arguments. A working
+        // directory, environment or stdin set on the builder was silently
+        // dropped (the command ran in the caller's directory with the caller's
+        // environment, G4 round 8): refuse instead of running something else.
+        if len(self.working_dir) > 0 {
+            throw "process error: Command.cwd is not supported yet: " + self.program
+        }
+        if len(self.env_vars) > 0 {
+            throw "process error: Command.env is not supported yet: " + self.program
+        }
+        if len(self.stdin_data) > 0 {
+            throw "process error: Command.stdin is not supported yet: " + self.program
+        }
         // self.arguments is a [str]; the native exec wants (args_ptr,
         // args_count) where args_ptr is the ELEMENT buffer of i64
         // KryosString handles. Casting the array to i64 yields the
