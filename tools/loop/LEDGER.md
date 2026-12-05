@@ -13456,3 +13456,39 @@ Decisions made inside the rules (no owner question needed):
   check time. A loud failure, no wrong value and no memory unsafety.
 - Ruling: conf_tensor passed 3 targets for 1-D logits (a batch of 1) and relied on the extras being ignored; its input is corrected to one target, its purpose (1-D logits do not segfault) unchanged -- cost if wrong: none, the rejected shape was the silent bug R2-6 closes.
 - Evidence (chain_h + conf re-run): pin2 803/0, conformance 129/129, bootstrap 16/16, oracle pass, 18/18 gates, zero_holes 201/201 x 3 backends, cargo test 287/0.
+
+### G4 verifier round 3 (1 CRITICAL finding, reproduced, fixed RED->GREEN on 3 backends)
+- R3-1 CRITICAL (SEC/MS): the `any` OUT-direction was unchecked. `any` is a bare i64 with no
+  runtime tag, so `let a: [i64] = launder(4096)` (any user `fn(any) -> any`) turned an integer
+  into an array handle: zero-capability arbitrary read (a leaked address read back another array),
+  arbitrary write (`w[0] = 999` changed a victim array), rc 139 on a chosen address; same for
+  `map`, struct and `str` targets. Further routes found while fixing: a generic `T` filled from
+  `any`; an `[any]` element read as an array; a typed closure handed to a bare `fn` parameter;
+  `std::result::unwrap` / `unwrap_or` (declared `-> any`) of a fully typed `Result<i64, str>`;
+  `std::result::map_or(r, 0, |a: [i64]| a[0])` (bare `fn` callback); a module-level initializer
+  calling a later-declared `launder`.
+  Fix: (1) checker: in user code an erased `any` value may not land in a slot whose type is a heap
+  handle (str, container, struct, enum, tuple, function, reference, pointer) -- E0110, judged by
+  the item-6 `any_flow` walk (generic instantiations, function-typed slots, opaque callables'
+  parameters included); (2) `std::result`'s extractors and transformers are generic, so a typed
+  `Result` yields its real payload type and the stdlib forges are E0100 type mismatches. This also
+  fixed a silent wrong value: `println(unwrap_err(r))` printed a raw pointer.
+  Ruling: close the out-direction rather than the in-direction (i64 into `any`) -- integers in
+  `[any]` / `any` parameters are the documented working shape, and only the out-direction makes a
+  handle -- cost if wrong: an out-route I missed still forges; verifier round 4 re-probes.
+  Ruling: this reverses the earlier lane's "trust direction unchecked by design" (ledger item 6
+  NOT-covered (c)) and does its "making the stdlib generic" follow-up -- the forge is a
+  capability bypass, which decision 4 forbids keeping -- cost if wrong: user code that read
+  handles out of `any` must type its source; scalars still work.
+  Ruling: `std::result::unwrap_or_else` takes `fn() -> T` (was a bare `fn` called as `f(e)`):
+  the `|| "default"` form is the documented, pinned idiom (type_soundness row, CLAUDE.md) and
+  matches `std::option`; no caller in the corpus passed `|e|` -- cost if wrong: a `|e|` caller
+  gets a parameter-count error, not a wrong value.
+  Ruling: a failed expression is `Type::Error` too, so out-direction verdicts are dropped once a
+  real error is reported, and an annotated module-level `let` whose initializer names a later
+  declaration (forward-reference guard) is re-typed and judged after every declaration is known
+  (a forward enum constructor was a false positive in conf_mut_global_aggregate) -- cost if wrong:
+  an initializer that still does not type at the end is left unjudged, as before.
+  Fixtures: any_forge_{array,write,map,struct,str,arg,container,generic,unwrap,unwrap_or,
+  callback,map_or,global_forward}, control any_out_ok.
+  Evidence (chain_j): pin2 803/0, conformance 129/129, bootstrap 16/16, oracle pass, 18/18 gates (type_soundness all probes correct), zero_holes 215/215 x 3 backends, cargo test 287/0.

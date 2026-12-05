@@ -1,0 +1,9 @@
+// expect-check: E0110
+// G4 round 3: a module-level initializer naming a function declared later was typed `Type::Error` and never judged.
+let G: [i64] = launder(4096)
+fn launder(a: any) -> any {
+    return a
+}
+fn main() {
+    println(G[0])
+}

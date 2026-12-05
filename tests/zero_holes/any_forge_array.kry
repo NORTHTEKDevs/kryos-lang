@@ -1,0 +1,10 @@
+// expect-check: E0110
+// G4 round 3: an integer laundered through `any` became a dereferenceable array (arbitrary read).
+fn launder(a: any) -> any {
+    return a
+}
+fn main() {
+    let x: any = launder(4096)
+    let arr: [i64] = x
+    println(arr[0])
+}

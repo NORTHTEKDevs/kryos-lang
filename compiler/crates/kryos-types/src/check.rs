@@ -366,6 +366,10 @@ pub struct TypeChecker {
     any_scopes: Vec<AnyScope>,
     /// LEDGER item 6: method calls on a bounded generic parameter.
     any_dispatches: Vec<AnyDispatch>,
+    /// G4 round 3: annotated module-level `let`s whose initializer named a
+    /// declaration made later in the file (typed `Type::Error` with its E0102
+    /// suppressed). Their store is judged once every declaration is known.
+    deferred_global_any: Vec<(Type, Expr, Span, AnyStore)>,
     /// LEDGER item 6: what each call-site type var was bound to through the
     /// arguments (see `AnyWitness`).
     any_witnesses: Vec<AnyWitness>,
@@ -598,8 +602,10 @@ enum AnyFlow {
     /// A generic parameter of the enclosing declaration reaches an `any`
     /// position: undecidable until the declaration is instantiated.
     Pending,
-    /// This `str`/`bool`/`f64`/`f32` reaches an `any` position.
-    Bad(Type),
+    /// `Bad(t, false)`: this `str`/`bool`/`f64`/`f32` reaches an `any`
+    /// position. `Bad(t, true)`: an erased `any` value reaches a slot of the
+    /// heap-handle type `t` (G4 round 3).
+    Bad(Type, bool),
 }
 
 /// One store of a value into a declared slot that is, or contains, `any`.
@@ -908,7 +914,7 @@ impl<'a> AnyJudge<'a> {
                     self.template_vars(owner),
                     0,
                 ) {
-                    AnyFlow::Bad(bad) => {
+                    AnyFlow::Bad(bad, out_dir) => {
                         if reported.insert((at, ev.span)) {
                             out.push(TypeChecker::any_diag(
                                 ev.kind,
@@ -916,6 +922,7 @@ impl<'a> AnyJudge<'a> {
                                 at,
                                 Some((ev.span, self.scopes[m].name.as_str())),
                                 TypeChecker::type_has_fn(&slot2) || TypeChecker::type_has_fn(&val2),
+                            out_dir,
                             ));
                         }
                     }
@@ -1033,7 +1040,7 @@ impl<'a> AnyJudge<'a> {
                 self.template_vars(site.scope),
                 0,
             ) {
-                AnyFlow::Bad(bad) => {
+                AnyFlow::Bad(bad, out_dir) => {
                     if reported.insert((site.span, ev.span)) {
                         out.push(TypeChecker::any_diag(
                             ev.kind,
@@ -1041,6 +1048,7 @@ impl<'a> AnyJudge<'a> {
                             site.span,
                             Some((ev.span, name)),
                             TypeChecker::type_has_fn(&slot2) || TypeChecker::type_has_fn(&val2),
+                            out_dir,
                         ));
                     }
                 }
@@ -1133,6 +1141,7 @@ impl TypeChecker {
             any_sites: Vec::new(),
             any_scopes: Vec::new(),
             any_dispatches: Vec::new(),
+            deferred_global_any: Vec::new(),
             any_witnesses: Vec::new(),
             current_any_scope: None,
             any_ret_exempt: false,
@@ -1582,6 +1591,35 @@ impl TypeChecker {
         params.len() == 1 && matches!(params[0], Type::Error) && matches!(ret, Type::Error)
     }
 
+    /// Is a value of type `ty` a pointer the runtime dereferences (a `str`,
+    /// container, struct, enum, tuple, function, reference or raw pointer), as
+    /// opposed to a scalar whose i64 bits are its whole value?
+    fn is_handle_type(ty: &Type) -> bool {
+        !matches!(
+            ty,
+            Type::Error
+                | Type::Var(_)
+                | Type::I8
+                | Type::I16
+                | Type::I32
+                | Type::I64
+                | Type::I128
+                | Type::U8
+                | Type::U16
+                | Type::U32
+                | Type::U64
+                | Type::U128
+                | Type::F32
+                | Type::F64
+                | Type::Bool
+                | Type::Char
+                | Type::USize
+                | Type::ISize
+                | Type::Void
+                | Type::Never
+        )
+    }
+
     /// Does `ty` contain the `any` sentinel anywhere in its structure?
     fn type_has_any(ty: &Type) -> bool {
         match ty {
@@ -1891,7 +1929,8 @@ impl TypeChecker {
     ) -> AnyFlow {
         fn join(a: AnyFlow, b: AnyFlow) -> AnyFlow {
             match (a, b) {
-                (AnyFlow::Bad(t), _) | (_, AnyFlow::Bad(t)) => AnyFlow::Bad(t),
+                (AnyFlow::Bad(t, false), _) | (_, AnyFlow::Bad(t, false)) => AnyFlow::Bad(t, false),
+                (AnyFlow::Bad(t, o), _) | (_, AnyFlow::Bad(t, o)) => AnyFlow::Bad(t, o),
                 (AnyFlow::Pending, _) | (_, AnyFlow::Pending) => AnyFlow::Pending,
                 _ => AnyFlow::Clean,
             }
@@ -1915,12 +1954,12 @@ impl TypeChecker {
                         if root && p.root_str_ok {
                             AnyFlow::Clean
                         } else {
-                            AnyFlow::Bad(Type::Str)
+                            AnyFlow::Bad(Type::Str, false)
                         }
                     }
                     Type::F64 | Type::F32 | Type::Bool => {
                         if p.scalars {
-                            AnyFlow::Bad(v.clone())
+                            AnyFlow::Bad(v.clone(), false)
                         } else {
                             AnyFlow::Clean
                         }
@@ -1929,6 +1968,13 @@ impl TypeChecker {
                     _ => AnyFlow::Clean,
                 }
             }
+            // The other direction (G4 round 3): `any` carries no runtime tag, so an
+            // erased value bound to a heap-handle type turned any integer into a
+            // dereferenceable `[T]` / `map` / `str` / struct handle -- arbitrary
+            // memory read and write with no capability. An `any` may land only in
+            // an `any` slot or a scalar one (whose bits it is).
+            (s, Type::Error) if Self::is_handle_type(s) => AnyFlow::Bad(s.clone(), true),
+            (Type::Var(id), Type::Error) if tv.contains(id) => AnyFlow::Pending,
             (s, Type::Var(id)) if tv.contains(id) && Self::type_has_any(s) => AnyFlow::Pending,
             (Type::Array { element: s, .. }, Type::Array { element: v, .. })
             | (Type::Set { element: s }, Type::Set { element: v })
@@ -1990,7 +2036,10 @@ impl TypeChecker {
                     return if root && !p.root {
                         AnyFlow::Clean
                     } else {
-                        recf(sr, vr)
+                        // Its callers pass `any` to every parameter of the value
+                        // (G4 round 3: `|a: [i64]| a[0]` was handed an integer).
+                        vp.iter()
+                            .fold(recf(sr, vr), |acc, v| join(acc, recf(v, &Type::Error)))
                     };
                 }
                 // An opaque VALUE takes `any` for whatever the slot's callers pass, whatever
@@ -2076,8 +2125,21 @@ impl TypeChecker {
         at: Span,
         via: Option<(Span, &str)>,
         through_fn: bool,
+        out_dir: bool,
     ) -> Diagnostic {
         let what = kind.what();
+        if out_dir {
+            let msg = format!(
+                "cannot use an `any` value as a `{bad}` ({what}) -- `any` is erased to a bare i64 at runtime with no type tag, so nothing checks that the value really is a `{bad}`; any integer would become a `{bad}` handle and read or write arbitrary memory. Give the source its concrete type (`{bad}`, or a generic `<T>`) instead of `any`, or `match` a typed `Result`/`Option`."
+            );
+            let diag = match via {
+                None => Diagnostic::error(msg).with_label(at, format!("an `any` value used as `{bad}` here")),
+                Some((store, name)) => Diagnostic::error(msg)
+                    .with_label(at, format!("`{name}` is instantiated with `{bad}` here"))
+                    .with_label(store, "its body turns an `any` value into that type here"),
+            };
+            return diag.with_code(kryos_errors::codes::E0110);
+        }
         let why = if *bad == Type::Str {
             "A `str` handle is itself i64-shaped, so it survives the erasure but prints as a raw pointer (not the text) when read back through `to_string`, `println` or interpolation.".to_string()
         } else {
@@ -2134,6 +2196,22 @@ impl TypeChecker {
     /// on a generic parameter is re-judged under each instantiation of its
     /// declaration, recursively up the chain of generic callers, and reported at
     /// the call that makes it concrete.
+    /// Judge the module-level stores deferred by a forward reference (see
+    /// `deferred_global_any`): re-type the initializer now that every
+    /// declaration is registered. One that still does not type is left as the
+    /// forward-reference guard leaves it.
+    fn judge_deferred_global_any(&mut self) {
+        for (decl_ty, value, span, kind) in std::mem::take(&mut self.deferred_global_any) {
+            let before = self.diagnostics.len();
+            let ty = self.infer_expr_in(&value, &decl_ty);
+            let unresolved = self.diagnostics.len() > before;
+            self.diagnostics.truncate(before);
+            if !unresolved {
+                self.note_any_store(&decl_ty, &ty, span, kind);
+            }
+        }
+    }
+
     fn report_any_flows(&mut self) {
         if self.any_events.is_empty() && self.any_witnesses.is_empty() {
             return;
@@ -2159,6 +2237,9 @@ impl TypeChecker {
             });
         }
         let dispatches = std::mem::take(&mut self.any_dispatches);
+        // A failed expression is typed `Type::Error` too: once a real error is
+        // reported, the out-direction verdicts are noise about it.
+        let had_errors = self.diagnostics.iter().any(|d| d.is_error());
         let judge = AnyJudge::new(&self.engine, &self.env, &scopes, &sites, &events, &dispatches);
         let mut out: Vec<Diagnostic> = Vec::new();
         let mut reported: std::collections::HashSet<(Span, Span)> = std::collections::HashSet::new();
@@ -2167,7 +2248,7 @@ impl TypeChecker {
             let val = judge.canon(&ev.val, ev.scope);
             let tv = judge.template_vars(ev.scope);
             match Self::any_flow(&slot, &val, true, ev.kind.policy(), tv, 0) {
-                AnyFlow::Bad(bad) => {
+                AnyFlow::Bad(bad, out_dir) => {
                     if reported.insert((ev.span, ev.span)) {
                         out.push(Self::any_diag(
                             ev.kind,
@@ -2175,6 +2256,7 @@ impl TypeChecker {
                             ev.span,
                             None,
                             Self::type_has_fn(&slot) || Self::type_has_fn(&val),
+                            out_dir,
                         ));
                     }
                 }
@@ -2207,6 +2289,9 @@ impl TypeChecker {
             if d.scope.is_none() {
                 judge.dispatch_one(di, None, &no_map, None, d.span, 0, &mut seen, &mut reported, &mut out);
             }
+        }
+        if had_errors {
+            out.retain(|d| !d.message.starts_with("cannot use an `any` value as"));
         }
         self.diagnostics.extend(out);
     }
@@ -3960,6 +4045,8 @@ impl TypeChecker {
                     // unannotated branch has the same limitation).
                     let diags_before = self.diagnostics.len();
                     let inferred_ty = self.infer_expr_in(value, &decl_ty);
+                    let forward_ref = matches!(self.engine.resolve(&inferred_ty), Type::Error)
+                        && self.diagnostics.len() > diags_before;
                     if matches!(self.engine.resolve(&inferred_ty), Type::Error) {
                         self.diagnostics.truncate(diags_before);
                     } else if let Err(diag) = self.engine.unify(&decl_ty, &inferred_ty, *span) {
@@ -3970,7 +4057,11 @@ impl TypeChecker {
                     // lowered once, erased).
                     let any_annot = matches!(self.engine.resolve(&decl_ty), Type::Error);
                     let kind = if any_annot { AnyStore::LetAny } else { AnyStore::LetAnn };
-                    self.note_any_store(&decl_ty, &inferred_ty, *span, kind);
+                    if forward_ref {
+                        self.deferred_global_any.push((decl_ty.clone(), (**value).clone(), *span, kind));
+                    } else {
+                        self.note_any_store(&decl_ty, &inferred_ty, *span, kind);
+                    }
                     self.check_int_literal_range(&decl_ty, value, *span);
                     decl_ty
                 } else {
@@ -15623,6 +15714,7 @@ fn type_check_with_lambda_params_inner(
 
     checker.check_module(module);
     checker.report_unbound_generic_calls();
+    checker.judge_deferred_global_any();
     checker.report_any_flows();
 
     // `KRYOS_DUMP_FN_EFFECTS=1` debug dump (Stage 1 -- capability-typed fn

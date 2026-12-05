@@ -1,0 +1,7 @@
+// expect-check: E0110
+// G4 round 3: an `[any]` element read back as an array.
+fn main() {
+    let xs: [any] = [4096, 5]
+    let a: [i64] = xs[0]
+    println(a[0])
+}

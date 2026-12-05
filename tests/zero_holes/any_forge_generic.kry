@@ -1,0 +1,9 @@
+// expect-check: E0110
+// G4 round 3: a generic `T` filled from `any` and instantiated at an array.
+fn conv<T>(x: any) -> T {
+    return x
+}
+fn main() {
+    let a: [i64] = conv(4096)
+    println(a[0])
+}

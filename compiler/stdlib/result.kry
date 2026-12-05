@@ -49,7 +49,7 @@ fn is_err(r: Result) -> bool {
 }
 
 /// True if the result is Ok and the value satisfies the predicate.
-fn is_ok_and(r: Result, pred: fn) -> bool {
+fn is_ok_and<T, E>(r: Result<T, E>, pred: fn(T) -> bool) -> bool {
     return match r {
         Result.Ok(v) => pred(v),
         Result.Err(_) => false,
@@ -57,7 +57,7 @@ fn is_ok_and(r: Result, pred: fn) -> bool {
 }
 
 /// True if the result is Err and the error satisfies the predicate.
-fn is_err_and(r: Result, pred: fn) -> bool {
+fn is_err_and<T, E>(r: Result<T, E>, pred: fn(E) -> bool) -> bool {
     return match r {
         Result.Ok(_) => false,
         Result.Err(e) => pred(e),
@@ -65,9 +65,17 @@ fn is_err_and(r: Result, pred: fn) -> bool {
 }
 
 // --- Extracting --------------------------------------------------------------
+//
+// The extracting and transforming functions are GENERIC (v1.4 G4 round 3).
+// Declared over a bare `Result` with `-> any` results and bare `fn`
+// callbacks, they handed the caller an untagged `any`: `unwrap` of a
+// `Result<i64, str>` bound to `[i64]`, or `map_or(r, 0, |a: [i64]| a[0])`,
+// turned an integer into an array handle (arbitrary memory read/write with no
+// capability). A bare `Result` argument still works: its payload is `any`,
+// usable as an integer, and rejected (E0110) where a handle type is needed.
 
 /// Extract the Ok value. Throws if Err.
-fn unwrap(r: Result) -> any {
+fn unwrap<T, E>(r: Result<T, E>) -> T {
     return match r {
         Result.Ok(v) => v,
         Result.Err(e) => throw "unwrap called on Err: " + to_string(e),
@@ -75,7 +83,7 @@ fn unwrap(r: Result) -> any {
 }
 
 /// Extract the Err value. Throws if Ok.
-fn unwrap_err(r: Result) -> any {
+fn unwrap_err<T, E>(r: Result<T, E>) -> E {
     return match r {
         Result.Ok(v) => throw "unwrap_err called on Ok: " + to_string(v),
         Result.Err(e) => e,
@@ -83,23 +91,24 @@ fn unwrap_err(r: Result) -> any {
 }
 
 /// Extract Ok value, or return a default.
-fn unwrap_or(r: Result, default: any) -> any {
+fn unwrap_or<T, E>(r: Result<T, E>, default: T) -> T {
     return match r {
         Result.Ok(v) => v,
         Result.Err(_) => default,
     }
 }
 
-/// Extract Ok value, or compute a default from the error.
-fn unwrap_or_else(r: Result, f: fn) -> any {
+/// Extract Ok value, or compute a default (the same `fn() -> T` callback as
+/// `std::option::unwrap_or_else`).
+fn unwrap_or_else<T, E>(r: Result<T, E>, f: fn() -> T) -> T {
     return match r {
         Result.Ok(v) => v,
-        Result.Err(e) => f(e),
+        Result.Err(_) => f(),
     }
 }
 
 /// Extract Ok value. Throws with a custom message if Err.
-fn expect(r: Result, msg: str) -> any {
+fn expect<T, E>(r: Result<T, E>, msg: str) -> T {
     return match r {
         Result.Ok(v) => v,
         Result.Err(e) => throw msg + ": " + to_string(e),
@@ -107,7 +116,7 @@ fn expect(r: Result, msg: str) -> any {
 }
 
 /// Extract Err value. Throws with a custom message if Ok.
-fn expect_err(r: Result, msg: str) -> any {
+fn expect_err<T, E>(r: Result<T, E>, msg: str) -> E {
     return match r {
         Result.Ok(v) => throw msg + ": " + to_string(v),
         Result.Err(e) => e,
@@ -117,7 +126,7 @@ fn expect_err(r: Result, msg: str) -> any {
 // --- Transforming (Ok side) --------------------------------------------------
 
 /// Apply a function to the Ok value, leaving Err untouched.
-fn map(r: Result, f: fn) -> Result {
+fn map<T, U, E>(r: Result<T, E>, f: fn(T) -> U) -> Result<U, E> {
     return match r {
         Result.Ok(v) => Result.Ok(f(v)),
         Result.Err(e) => Result.Err(e),
@@ -125,7 +134,7 @@ fn map(r: Result, f: fn) -> Result {
 }
 
 /// Apply f to Ok value, or return the default.
-fn map_or(r: Result, default: any, f: fn) -> any {
+fn map_or<T, U, E>(r: Result<T, E>, default: U, f: fn(T) -> U) -> U {
     return match r {
         Result.Ok(v) => f(v),
         Result.Err(_) => default,
@@ -133,7 +142,7 @@ fn map_or(r: Result, default: any, f: fn) -> any {
 }
 
 /// Apply f to Ok, or default_fn to Err.
-fn map_or_else(r: Result, default_fn: fn, f: fn) -> any {
+fn map_or_else<T, U, E>(r: Result<T, E>, default_fn: fn(E) -> U, f: fn(T) -> U) -> U {
     return match r {
         Result.Ok(v) => f(v),
         Result.Err(e) => default_fn(e),
@@ -157,7 +166,7 @@ fn and_then<T, U, E>(r: Result<T, E>, f: fn(T) -> Result<U, E>) -> Result<U, E> 
 // --- Transforming (Err side) -------------------------------------------------
 
 /// Apply a function to the Err value, leaving Ok untouched.
-fn map_err(r: Result, f: fn) -> Result {
+fn map_err<T, E, F>(r: Result<T, E>, f: fn(E) -> F) -> Result<T, F> {
     return match r {
         Result.Ok(v) => Result.Ok(v),
         Result.Err(e) => Result.Err(f(e)),
@@ -235,7 +244,7 @@ fn to_array<T>(r: Result) -> [T] {
 // --- Inspection --------------------------------------------------------------
 
 /// Apply a function to the Ok value for side effects, return unchanged.
-fn inspect(r: Result, f: fn) -> Result {
+fn inspect<T, E>(r: Result<T, E>, f: fn(T)) -> Result<T, E> {
     if is_ok(r) {
         f(unwrap(r))
     }
@@ -243,7 +252,7 @@ fn inspect(r: Result, f: fn) -> Result {
 }
 
 /// Apply a function to the Err value for side effects, return unchanged.
-fn inspect_err(r: Result, f: fn) -> Result {
+fn inspect_err<T, E>(r: Result<T, E>, f: fn(E)) -> Result<T, E> {
     if is_err(r) {
         f(unwrap_err(r))
     }
