@@ -1,0 +1,15 @@
+// expect-out: 3 | 12 | 7 | 2
+// G4 round 4 control: integers in `any` still compute, and real containers in `any` slots still pass through.
+fn launder(a: any) -> any {
+    return a
+}
+fn main() {
+    let a: any = launder(3)
+    let n: i64 = a
+    println(n)
+    let b: any = launder(4)
+    println(a * b)
+    println(a + b)
+    let xs: [any] = [1, 2]
+    println(len(xs))
+}

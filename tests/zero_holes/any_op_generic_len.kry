@@ -1,0 +1,11 @@
+// expect-check: E0100
+// G4 round 4: a generic `len(x)` instantiated with `any`.
+fn launder(a: any) -> any {
+    return a
+}
+fn n<T>(x: T) -> i64 {
+    return len(x)
+}
+fn main() {
+    println(n(launder(4096)))
+}

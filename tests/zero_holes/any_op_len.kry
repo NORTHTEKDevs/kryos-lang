@@ -1,0 +1,9 @@
+// expect-check: E0110
+// G4 round 4: `len` of an integer laundered through `any` read a length from an arbitrary address.
+fn launder(a: any) -> any {
+    return a
+}
+fn main() {
+    let a: any = launder(4096)
+    println(len(a))
+}

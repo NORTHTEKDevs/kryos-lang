@@ -1,0 +1,8 @@
+// expect-check: E0100
+// G4 round 5: indexing a bare type parameter read a string header as an array (printed an address).
+fn f<T>(x: T) -> i64 {
+    return x[0]
+}
+fn main() {
+    println(f("ab"))
+}

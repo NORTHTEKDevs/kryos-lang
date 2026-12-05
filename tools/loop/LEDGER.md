@@ -13492,3 +13492,52 @@ Decisions made inside the rules (no owner question needed):
   Fixtures: any_forge_{array,write,map,struct,str,arg,container,generic,unwrap,unwrap_or,
   callback,map_or,global_forward}, control any_out_ok.
   Evidence (chain_j): pin2 803/0, conformance 129/129, bootstrap 16/16, oracle pass, 18/18 gates (type_soundness all probes correct), zero_holes 215/215 x 3 backends, cargo test 287/0.
+
+### G4 verifier round 4 (1 CRITICAL finding family, reproduced, fixed RED->GREEN on 3 backends)
+- R4-1 CRITICAL (SEC/MS): round 3 closed the STORES of an `any` into handle-typed slots, but the
+  checker types `any` as its catch-all `Type::Error`, so every OPERATION accepted an `any` as
+  whatever operand it needed. `let h: any = arr; let n: i64 = h` leaked the address, and
+  `let g: any = n` then `len(g)`, `g[1]`, `w[1] = 999` read and wrote the array through the
+  rebuilt handle (rc 0, both backends); `n + 8` read a shifted address (rc 139); `"pre" + a`,
+  `len(a)`, `a[0]`, `for c in a` on `let a: any = 4096` crashed (rc 139).
+  Fix: every operand an operation dereferences as a heap value is recorded -- index read and write,
+  field access, method receiver, `for` iterable, a binary operand beside a heap-typed operand, and
+  the argument of the dereferencing polymorphic builtins (len, push, pop, contains, keys, values,
+  map_keys, map_has, map_delete, sort, reverse, str_byte_len, str_data_ptr, arr_to_ptr) -- and one
+  whose type is still `any` at the end of the check is E0110 (user code; the stdlib's own free
+  functions are the trusted bridge, as for the round-3 rule). `contains(any, ..)` and a generic
+  `len` instantiated with `any` were already E0100 (round 2's shape requirement).
+  Ruling: leave `handle -> any -> i64` (address disclosure) allowed -- with no way back from an
+  integer to a handle it discloses an address but grants no access, and `[any]` / `any` carrying
+  integers is the documented working shape -- cost if wrong: ASLR is weaker for a program that
+  already chooses to print its own addresses; no memory access follows.
+  Ruling: render-only builtins (`println`, `print`, `to_string`, `type_of`, `assert_eq`) keep
+  accepting `any`: they format by static type and print an `any` as its integer bits -- cost if
+  wrong: a confusing number in output, not memory access.
+  Note: verifier r4 reached only ~12 of its ~70 probe budget (interrupted); round 5 is briefed to
+  cover the untouched surface (stdlib handle modules, capability inference, extern/kryos_*,
+  array/string natives).
+  Fixtures: any_op_{len,index,index_write,concat,eq,for,method,field,push,contains,generic_len},
+  control any_op_ok.
+  Ruling: `len(x)` / `x[0]` on a genuine array held in `any` is now E0110 too -- type_soundness
+  `any6_u_cast_array_handle` flipped from want_jit_output to want_reject_any, and conf_data's
+  `[any]`-of-arrays rows now use `[[i64]]` (the stdlib zip/enumerate it cited are generic since
+  v1.3) -- a real array and a forged integer in `any` are the same bits with no tag, so no sound
+  rule can accept one and reject the other -- cost if wrong: code that parks arrays in `any` and
+  operates on them must give them their concrete or generic type.
+- R4-2 CRITICAL (MS, found while fixing the R4-1 regressions): a generic body indexed or iterated a
+  bare type parameter `T` with no requirement on its instantiation: `fn f<T>(x: T) -> i64 { return
+  x[0] }` accepted `f(7)` (rc 139), `f("ab")` (printed an address) and `f(any)`; same for
+  `for c in x`, and for a lambda parameter bound to `T` by a call. `for` over a not-yet-known
+  lambda parameter also defaulted the element to i64 and never re-checked the binding.
+  Fix: indexing / iterating a value whose type is a rigid type parameter is E0100 ("declare the
+  parameter as `[T]`"), also judged at the end for deferred lambda indexes; `for` binds an unknown
+  iterable to `[?e]` instead of defaulting the element; `map_keys`/`keys` of a rigid `T` return
+  `[any]` (was the opaque `any`, which the R4-1 rule then flagged in `len(map_keys(m))`).
+  Ruling: reject the bare-`T` index outright rather than add an "indexable" shape requirement --
+  an index WRITE through `T` would still store an unchecked element type, and `[T]` expresses every
+  legitimate use -- cost if wrong: generic code indexing a bare `T` must declare `[T]`.
+  Fixtures: generic_index_{bare,str,any}, generic_iter_bare, generic_lambda_{index,iter},
+  control generic_container_lambda_ok.
+  Evidence (chain_l): pin2 803/0, conformance 129/129, bootstrap 16/16, oracle pass, 21 gates rc=0,
+  zero_holes 234/234, cargo 287/0, type_soundness all correct.

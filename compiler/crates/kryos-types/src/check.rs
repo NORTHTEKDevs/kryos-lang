@@ -266,6 +266,9 @@ pub struct TypeChecker {
     /// signature ids). Arithmetic does not default them to i64 and an integer
     /// literal beside one adopts it (`check_generic_params_rigid`).
     rigid_generic_ids: Vec<u32>,
+    /// Every rigid type-parameter id seen so far (all generic bodies), for the
+    /// end-of-check judges that run after `rigid_generic_ids` is restored.
+    all_rigid_ids: std::collections::HashSet<u32>,
     /// G4-N1: the un-annotated parameter types of every lambda, resolved for
     /// the MIR after checking (see `export_lambda_param_types`).
     pending_lambda_params: Vec<(Span, Vec<Option<Type>>)>,
@@ -370,6 +373,13 @@ pub struct TypeChecker {
     /// declaration made later in the file (typed `Type::Error` with its E0102
     /// suppressed). Their store is judged once every declaration is known.
     deferred_global_any: Vec<(Type, Expr, Span, AnyStore)>,
+    /// G4 round 4: operands consumed as a heap handle (indexed, a field or
+    /// method receiver, iterated, a dereferencing builtin's argument). One
+    /// whose type is still `any` at the end of the check is E0110.
+    any_operands: Vec<(Type, Span, String)>,
+    /// G4 round 4: binary operands; an `any` beside a heap-handle operand
+    /// (`"pre" + a`, `s == a`) is used as that handle.
+    any_binops: Vec<(Type, Type, Span)>,
     /// LEDGER item 6: what each call-site type var was bound to through the
     /// arguments (see `AnyWitness`).
     any_witnesses: Vec<AnyWitness>,
@@ -1123,6 +1133,7 @@ impl TypeChecker {
             bridge_open_vars: Vec::new(),
             generic_scope_depth: 0,
             rigid_generic_ids: Vec::new(),
+            all_rigid_ids: std::collections::HashSet::new(),
             pending_lambda_params: Vec::new(),
             deferred_indexes: Vec::new(),
             generic_reqs: std::collections::HashMap::new(),
@@ -1142,6 +1153,8 @@ impl TypeChecker {
             any_scopes: Vec::new(),
             any_dispatches: Vec::new(),
             deferred_global_any: Vec::new(),
+            any_operands: Vec::new(),
+            any_binops: Vec::new(),
             any_witnesses: Vec::new(),
             current_any_scope: None,
             any_ret_exempt: false,
@@ -1720,6 +1733,21 @@ impl TypeChecker {
         span: Span,
         callee: Option<(&str, usize)>,
     ) {
+        // G4 round 4: these builtins take `any` (or a type variable) for a
+        // parameter they dereference as a str / array / map.
+        const DEREF: &[&str] = &[
+            "len", "__builtin_len", "push", "__builtin_push", "pop", "__builtin_pop", "contains",
+            "keys", "values", "map_keys", "map_has", "map_delete", "sort", "reverse",
+            "str_byte_len", "str_data_ptr", "arr_to_ptr",
+        ];
+        if let Some((name, _)) = callee {
+            if DEREF.contains(&name)
+                && self.callee_is_bridge(name)
+                && matches!(self.engine.resolve(param_ty), Type::Error | Type::Var(_))
+            {
+                self.note_any_operand(arg_ty, span, &format!("the argument of `{name}`"));
+            }
+        }
         let (root, str_ok) = match callee {
             None => (true, false),
             Some((name, idx)) => {
@@ -2196,6 +2224,82 @@ impl TypeChecker {
     /// on a generic parameter is re-judged under each instantiation of its
     /// declaration, recursively up the chain of generic callers, and reported at
     /// the call that makes it concrete.
+    /// Is the checker inside a stdlib free function (the trusted `any` bridge)?
+    fn in_stdlib_fn(&self) -> bool {
+        self.current_self_type.is_none()
+            && self.current_function_name.as_deref().is_some_and(is_stdlib_fn)
+    }
+
+    /// Does `t` resolve to a rigid type parameter of some generic body?
+    fn is_rigid_var(&self, t: &Type) -> bool {
+        let Type::Var(root) = self.engine.resolve(t) else { return false };
+        self.all_rigid_ids
+            .iter()
+            .any(|id| self.engine.resolve(&Type::Var(*id)) == Type::Var(root))
+    }
+
+    /// G4 round 5: indexing or iterating a bare type parameter `T`. Its body is
+    /// checked once, so nothing judged the operation against each
+    /// instantiation: `f(7)`, `f("ab")` or `f(any)` read the value as an array.
+    fn rigid_container_diag(&mut self, t: &Type, span: Span, op: &str) {
+        let shown = self.engine.resolve(t);
+        self.error_with_code(
+            format!("cannot {op} a value of generic type `{shown}` -- an unconstrained type parameter can be instantiated with any type (an integer, a string, a map with other keys), and the operation would read it as an array; declare the parameter as an array `[T]` instead"),
+            span,
+            kryos_errors::codes::E0100,
+        );
+    }
+
+    /// Record an operand the operation at `span` dereferences as a heap handle.
+    fn note_any_operand(&mut self, ty: &Type, span: Span, what: &str) {
+        // A generic body's type parameter is judged per instantiation by the
+        // shape requirements (`ShapeNeed`) instead.
+        if self.generic_scope_depth > 0 && self.is_rigid_var(ty) {
+            return;
+        }
+        if !self.in_stdlib_fn() {
+            self.any_operands.push((ty.clone(), span, what.to_string()));
+        }
+    }
+
+    /// End-of-check (G4 round 4): an `any` value used directly as a heap handle.
+    /// Round 3 closed the stores (`let a: [i64] = x`); the operations
+    /// themselves (`len(x)`, `x[0]`, `x[1] = v`, `for c in x`, `"s" + x`)
+    /// accepted `any` as whatever operand they needed, so an integer laundered
+    /// through `any` read and wrote the heap.
+    fn report_any_operands(&mut self) {
+        let operands = std::mem::take(&mut self.any_operands);
+        let binops = std::mem::take(&mut self.any_binops);
+        if self.diagnostics.iter().any(|d| d.is_error()) {
+            return;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        let is_any = |t: &Type| matches!(t, Type::Error);
+        for (ty, span, what) in operands {
+            if is_any(&self.engine.resolve(&ty)) && seen.insert(span) {
+                out.push(Self::any_operand_diag(&what, span));
+            }
+        }
+        for (l, r, span) in binops {
+            let (l, r) = (self.engine.resolve(&l), self.engine.resolve(&r));
+            let used = (is_any(&l) && Self::is_handle_type(&r)) || (is_any(&r) && Self::is_handle_type(&l));
+            if used && seen.insert(span) {
+                let other = if is_any(&l) { r } else { l };
+                out.push(Self::any_operand_diag(&format!("an operand beside a `{other}`"), span));
+            }
+        }
+        self.diagnostics.extend(out);
+    }
+
+    fn any_operand_diag(what: &str, span: Span) -> Diagnostic {
+        Diagnostic::error(format!(
+            "cannot use an `any` value as {what} -- `any` is erased to a bare i64 at runtime with no type tag, so nothing checks that the value really is a heap value; any integer would be dereferenced as one and read or write arbitrary memory. Give the source its concrete type (or a generic `<T>`) instead of `any`."
+        ))
+        .with_label(span, "an `any` value used as a heap value here")
+        .with_code(kryos_errors::codes::E0110)
+    }
+
     /// Judge the module-level stores deferred by a forward reference (see
     /// `deferred_global_any`): re-type the initializer now that every
     /// declaration is registered. One that still does not type is left as the
@@ -4540,6 +4644,10 @@ impl TypeChecker {
                     self.engine.unify(element, &res, span)
                 }
                 Type::Map { key, value } => self.engine.unify(key, &idx, span).and_then(|_| self.engine.unify(value, &res, span)),
+                Type::Var(_) if self.is_rigid_var(&o) => {
+                    self.rigid_container_diag(&o, span, "index");
+                    Ok(())
+                }
                 Type::Var(_) | Type::Error => Ok(()),
                 Type::Str => {
                     let it = self.engine.resolve(&idx);
@@ -4737,6 +4845,7 @@ impl TypeChecker {
                 if let Some(s) = &sig {
                     self.rigid_generic_ids.extend(s.generic_var_ids.iter().copied());
                 }
+                self.all_rigid_ids.extend(self.rigid_generic_ids.iter().copied());
                 self.check_block(body);
                 self.rigid_generic_ids = prev_rigid;
                 if let Some(s) = &sig {
@@ -5245,6 +5354,7 @@ impl TypeChecker {
                             let prev_rigid = std::mem::take(&mut self.rigid_generic_ids);
                             self.rigid_generic_ids.extend(impl_body_tv_ids.iter().copied());
                             self.rigid_generic_ids.extend(sig.generic_var_ids.iter().copied());
+                            self.all_rigid_ids.extend(self.rigid_generic_ids.iter().copied());
                             self.check_block(body);
                             self.rigid_generic_ids = prev_rigid;
                             let def_ids: Vec<u32> = self
@@ -6020,6 +6130,7 @@ impl TypeChecker {
                         self.generic_scope_depth > 0,
                     ));
                 }
+                self.note_any_operand(&raw_iter_ty, iterable.span(), "the iterable of a `for` loop");
                 let iter_ty = self.engine.resolve(&raw_iter_ty);
                 let elem_ty = match &iter_ty {
                     Type::Array { element, .. } => *element.clone(),
@@ -6036,7 +6147,21 @@ impl TypeChecker {
                     // Unresolved (still-generic) iterables are left permissive so
                     // we never reject legitimately-inferred code -- default the
                     // element to i64 so ordinary uses in the body still check.
-                    Type::Var(_) => Type::I64,
+                    Type::Var(_) if self.is_rigid_var(&iter_ty) => {
+                        self.rigid_container_diag(&iter_ty, iterable.span(), "iterate over");
+                        Type::Error
+                    }
+                    // Not known yet (an un-annotated lambda parameter): only an
+                    // array iterates, so bind it to one. Defaulting the element
+                    // to i64 left a later non-array binding unchecked.
+                    Type::Var(_) => {
+                        let e = self.engine.fresh_var();
+                        let arr = Type::Array { element: Box::new(e.clone()), size: None };
+                        if let Err(diag) = self.engine.unify(&raw_iter_ty, &arr, iterable.span()) {
+                            self.diagnostics.push(diag);
+                        }
+                        e
+                    }
                     // An already-errored iterable (e.g. `[dyn Trait]`, rejected by
                     // `reject_dyn_in_container` with E0110) must propagate the
                     // poison as the element type too, NOT default to i64: defaulting
@@ -9887,6 +10012,7 @@ impl TypeChecker {
                 span,
             } => {
                 let obj_ty = self.infer_expr(object);
+                self.note_any_operand(&obj_ty, *span, &format!("the receiver of `.{field}`"));
                 let obj_ty = self.engine.resolve(&obj_ty);
                 {
                     let inner = match &obj_ty {
@@ -10077,18 +10203,26 @@ impl TypeChecker {
                     }
                     // String indexing: str[i] -> str (single character)
                     Type::Str => Type::Str,
-                    Type::Error => Type::Error,
+                    Type::Error => {
+                        self.note_any_operand(&obj_ty, *span, "an indexed value");
+                        Type::Error
+                    }
                     // Object type not yet resolved -- e.g. a generic HOF param
                     // `T` bound from a `[any]`-returning function (zip/enumerate)
                     // whose element type isn't known when the closure body is
                     // checked. Defer: treat as indexable, yielding a fresh element
                     // var unified by later use, instead of a spurious
                     // "not indexable" error on the common zip-then-map idiom.
+                    Type::Var(_) if self.is_rigid_var(&obj_ty) => {
+                        self.rigid_container_diag(&obj_ty, *span, "index");
+                        Type::Error
+                    }
                     Type::Var(_) => {
                         // G4-N1: the container's type is not known yet (an
                         // un-annotated lambda parameter, bound by a later call).
                         // Judge the index once it is (`check_deferred_indexes`).
                         let r = self.engine.fresh_var();
+                        self.note_any_operand(&obj_ty, *span, "an indexed value");
                         self.deferred_indexes.push((obj_ty.clone(), idx_ty.clone(), r.clone(), *span));
                         r
                     }
@@ -10352,6 +10486,12 @@ impl TypeChecker {
                                         Type::Var(_) => {
                                             let fname = if matches!(&callee_name_str, Some(n) if n == "keys") { "keys" } else { "map_keys" };
                                             self.note_generic_req(&mt, GenReqKind::Shape(fname, ShapeNeed::Map), arg0.span());
+                                            // The keys of an unknown map: an
+                                            // array (so `len` of it checks),
+                                            // elements `any`.
+                                            if self.is_rigid_var(&mt) {
+                                                return Type::Array { element: Box::new(Type::Error), size: None };
+                                            }
                                         }
                                         Type::Error => {}
                                         // G4-V2: an integer or another handle
@@ -10754,6 +10894,7 @@ impl TypeChecker {
                     );
                 }
                 let obj_ty = self.infer_expr(object);
+                self.note_any_operand(&obj_ty, *span, &format!("the receiver of `.{method}()`"));
                 let obj_ty = self.engine.resolve(&obj_ty);
 
                 // Builtin method sugar: `xs.len()` on a builtin receiver is the call
@@ -12708,6 +12849,9 @@ impl TypeChecker {
         } else {
             self.infer_expr(right)
         };
+        if !self.in_stdlib_fn() {
+            self.any_binops.push((left_ty.clone(), right_ty.clone(), span));
+        }
         // The range rule for a binary operator (D1): a literal-derived operand meets the OTHER
         // operand's type (`a + 300` with `a: u8`); one that does not fit a narrow operand WIDENS
         // arithmetic and comparison (never truncated; the widened arithmetic carries its computed
@@ -15716,6 +15860,7 @@ fn type_check_with_lambda_params_inner(
     checker.report_unbound_generic_calls();
     checker.judge_deferred_global_any();
     checker.report_any_flows();
+    checker.report_any_operands();
 
     // `KRYOS_DUMP_FN_EFFECTS=1` debug dump (Stage 1 -- capability-typed fn
     // values, docs/capability-effects-spec.md): print every logged

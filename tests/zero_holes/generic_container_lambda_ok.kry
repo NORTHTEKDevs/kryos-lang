@@ -1,0 +1,19 @@
+// expect-out: 3 | 30 | 2
+// G4 round 5 control: lambdas still index and iterate real arrays; `[T]` parameters still index.
+fn first<T>(xs: [T]) -> T {
+    return xs[0]
+}
+fn main() {
+    let xs = [[1, 2], [3]]
+    let f = |p| {
+        let mut n = 0
+        for c in p {
+            n = n + c
+        }
+        return n
+    }
+    println(f(xs[0]))
+    println(first([30, 40]))
+    let h = |q| q[1]
+    println(h(xs[0]))
+}

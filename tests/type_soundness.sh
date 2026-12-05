@@ -3593,7 +3593,10 @@ fn main() {
     println(to_string(x))
 }
 '
-want_jit_output any6_u_cast_array_handle '2' '
+# v1.4 G4 round 4: `len` of an `any` is E0110 -- with no tag, a real array in `any`
+# and an integer laundered through it are the same bits, and the integer was read
+# as an array header (rc 139).
+want_reject_any any6_u_cast_array_handle '
 fn main() {
     let x = [1, 2] as any
     println(to_string(len(x)))

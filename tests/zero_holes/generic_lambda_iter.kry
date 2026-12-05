@@ -1,0 +1,15 @@
+// expect-check: E0100
+// G4 round 5: a lambda iterating its parameter, called with a bare type parameter.
+fn g<T>(x: T) -> i64 {
+    let f = |p| {
+        let mut n = 0
+        for c in p {
+            n = n + 1
+        }
+        return n
+    }
+    return f(x)
+}
+fn main() {
+    println(g(7))
+}

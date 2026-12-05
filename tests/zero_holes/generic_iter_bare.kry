@@ -1,0 +1,12 @@
+// expect-check: E0100
+// G4 round 5: iterating a bare type parameter read `f(7)` as an array (rc 139).
+fn f<T>(x: T) -> i64 {
+    let mut s = 0
+    for c in x {
+        s = s + c
+    }
+    return s
+}
+fn main() {
+    println(f(7))
+}
