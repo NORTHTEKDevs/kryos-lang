@@ -13950,3 +13950,13 @@ Reproduced on JIT, Cranelift AOT and LLVM AOT, pinned by `tests/zero_holes/r15_*
 
 Ruling: an impl for one instantiation, including structured target arguments (`impl<T> Bx<[T]>`, `impl<T> L for Bx<In<T>>`, `impl<A, B> L for Bx<(A, B)>`), is E0110 -- the arguments were never kept, so those impls were really `impl<T> Bx<T>` (the verifier's false rejects n04 / n08 / n10 came from that); costs: such code moves to free functions or `impl<T> Bx<T>`. A sweep of the 233 corpus files with an impl found none affected.
 Ruling: method-level generics (`fn m<U>(self, u: U)`) stay unsupported (clean E0101) -- not a soundness issue; costs: none for 1.4.
+
+## v1.4 G4 verifier round 16 (2026-12-05)
+
+Reproduced on JIT, Cranelift AOT and LLVM AOT, pinned by `tests/zero_holes/r16_*`:
+
+- R16-1 (MS): `impl<A> P<A>` for `struct P<A, B>` passed the R15 parser rule (it walks the written args only) and left `B` without an impl parameter, so the body's use of `self.b` was never judged: a read/write through an integer address, also through a trait + `dyn` and on a generic enum. Fix: `implicit_impl_generics` adds the missing parameters (an impl naming fewer than its target is checked as if it named them all).
+- R16-2 (MS): the same function counted the target's parameters by registered var ids, which the name pre-pass leaves empty, so a bare impl written ABOVE its struct / enum got none: `reverse` / `sort` on `self.v` ran on an integer. Counted by parameter names now.
+- R16-3 (robustness): destructuring a generic `T` as a tuple put no requirement on `T`; with `T = i64` the backend hit an internal error. New `GenReqKind::Tuple(n)`: E0100 at the call unless `T` is an n-tuple.
+
+No rulings this round. Corpus sweep (233 files with an impl): no new rejections.

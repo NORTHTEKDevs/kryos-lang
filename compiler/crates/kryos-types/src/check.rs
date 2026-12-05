@@ -4786,34 +4786,35 @@ impl TypeChecker {
         }
     }
 
-    /// The type parameters a bare impl of a generic struct / enum (`impl Bx` for
-    /// `struct Bx<T>`) is checked with: one per parameter of the target.
+    /// The type parameters an impl of a generic struct / enum is checked with when
+    /// it declares fewer than the target has: a bare `impl Bx` for `struct Bx<T>`, or
+    /// `impl<A> P<A>` for `struct P<A, B>` (G4 round 16), gets one more per missing
+    /// parameter, so what its body does with each holds for every receiver. Counted
+    /// by parameter NAMES, which the pre-pass records before any impl is registered
+    /// (an impl written above its struct saw no ids, and ran on any instantiation).
     fn implicit_impl_generics(
         &self,
         target: &str,
         impl_generics: &[kryos_ast::GenericParam],
         span: Span,
     ) -> Option<Vec<kryos_ast::GenericParam>> {
-        if !impl_generics.is_empty() {
-            return None;
-        }
         let n = self
             .env
             .lookup_struct(target)
-            .map(|d| d.generic_var_ids.len())
-            .or_else(|| self.env.lookup_enum(target).map(|d| d.generic_var_ids.len()))?;
-        if n == 0 {
+            .map(|d| d.generic_params.len())
+            .or_else(|| self.env.lookup_enum(target).map(|d| d.generic_params.len()))?;
+        if impl_generics.len() >= n {
             return None;
         }
-        Some(
-            (0..n)
-                .map(|i| kryos_ast::GenericParam {
-                    name: format!("__impl_T{i}"),
-                    bounds: Vec::new(),
-                    span,
-                })
-                .collect(),
-        )
+        let mut out = impl_generics.to_vec();
+        for i in impl_generics.len()..n {
+            out.push(kryos_ast::GenericParam {
+                name: format!("__impl_T{i}"),
+                bounds: Vec::new(),
+                span,
+            });
+        }
+        Some(out)
     }
 
     /// Record that the generic body being checked uses its type parameter `t`
@@ -7371,6 +7372,9 @@ impl TypeChecker {
                 // under-binding silently dropped the trailing elements. Only
                 // fires when the subject is a concrete tuple (a fresh/unknown
                 // type var is left to later unification).
+                if matches!(resolved, Type::Var(_)) {
+                    self.note_generic_req(&resolved, GenReqKind::Tuple(elements.len()), *span);
+                }
                 if let Type::Tuple { elements: ts } = &resolved {
                     if ts.len() != elements.len() {
                         self.error_with_code(
@@ -17303,6 +17307,9 @@ fn is_int_arith_builtin_name(name: &str) -> bool {
 enum GenReqKind {
     /// An integer literal adopted the parameter (`x + 1`, `x < 0`).
     IntLit(i64),
+    /// `let (a, b) = x`: `x` must be a tuple of exactly that many elements
+    /// (G4 round 16: an `i64` reached the backend as a tuple, internal error).
+    Tuple(usize),
     /// `- * / % **` or unary `-`.
     Numeric(&'static str),
     /// `+` between two values of the parameter: a number or `str`.
@@ -17365,6 +17372,11 @@ fn gen_req_verdict(kind: &GenReqKind, t: Type) -> (bool, &'static str, String) {
                     (true, kryos_errors::codes::E0100, String::new())
                 }
             }
+            GenReqKind::Tuple(n) => (
+                matches!(&t, Type::Tuple { elements } if elements.len() == *n),
+                kryos_errors::codes::E0100,
+                format!("destructuring it as `({})` needs a {n}-tuple", vec!["_"; *n].join(", ")),
+            ),
             GenReqKind::Numeric(op) => (t.is_numeric(), kryos_errors::codes::E0100, format!("`{op}` on it needs a numeric type")),
             GenReqKind::AddOrStr => (t.is_numeric() || t == Type::Str, kryos_errors::codes::E0100, "`+` on it needs a number or `str`".to_string()),
             GenReqKind::Ordered(op) => (

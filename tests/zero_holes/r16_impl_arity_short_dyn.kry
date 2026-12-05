@@ -1,0 +1,23 @@
+// expect-check: E0100
+// G4 round 16: the same through `impl<A> L for P<A>` and `dyn L`.
+trait L {
+    fn m(self) -> i64
+}
+struct P<A, B> {
+    a: A,
+    b: B
+}
+impl<A> L for P<A> {
+    fn m(self) -> i64 {
+        return self.b[1]
+    }
+}
+fn d(x: dyn L) -> i64 {
+    return x.m()
+}
+fn main() {
+    let victim = [10, 20, 30]
+    let a: any = victim
+    let addr: i64 = a
+    println(d(P { a: 1, b: addr }))
+}

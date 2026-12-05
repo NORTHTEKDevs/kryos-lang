@@ -1,0 +1,19 @@
+// expect-check: E0100
+// G4 round 16: a bare `impl Bx` written ABOVE `struct Bx<T>` saw no parameters: `reverse(self.v)` reversed a victim array through an integer.
+impl Bx {
+    fn n(self) {
+        reverse(self.v)
+    }
+}
+struct Bx<T> {
+    v: T
+}
+fn main() {
+    let victim = [10, 20, 30]
+    let a: any = victim
+    let addr: i64 = a
+    let b = Bx { v: addr }
+    b.n()
+    println(victim[0])
+    println(len(victim))
+}

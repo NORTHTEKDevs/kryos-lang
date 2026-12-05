@@ -1,0 +1,19 @@
+// expect-check: E0100
+// G4 round 16: `let (q, r) = self.v` with `T = i64` reached the backend (internal error); a destructured generic must be a tuple of that arity.
+impl Bx {
+    fn n(self) {
+        let (q, r) = self.v
+    }
+}
+struct Bx<T> {
+    v: T
+}
+fn main() {
+    let victim = [10, 20, 30]
+    let a: any = victim
+    let addr: i64 = a
+    let b = Bx { v: addr }
+    b.n()
+    println(victim[0])
+    println(len(victim))
+}

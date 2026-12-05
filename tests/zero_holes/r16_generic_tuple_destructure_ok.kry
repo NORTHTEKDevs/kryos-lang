@@ -1,0 +1,9 @@
+// expect-out: 1
+// G4 round 16: (no-cascade) destructuring a generic `T` instantiated with a 2-tuple still works.
+fn f<T>(x: T) -> i64 {
+    let (q, r) = x
+    return 1
+}
+fn main() {
+    println(f((1, 2)))
+}
