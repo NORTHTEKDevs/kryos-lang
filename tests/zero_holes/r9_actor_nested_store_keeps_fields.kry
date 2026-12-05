@@ -1,0 +1,29 @@
+// expect-out: a=111 b=222 n=999 len=0 | a=111 b=222 n=999 len=0
+// G4 round 9: a nested actor store clobbered sibling fields.
+struct P { n: i64, xs: [i64] }
+actor W {
+    a: i64,
+    b: i64,
+    p: P,
+    fn init(self, reply: i64) {
+        self.a = 111
+        self.b = 222
+        self.p = P { n: 0, xs: [] }
+        send(reply, 1)
+    }
+    fn go(self, reply: i64) {
+        self.p.n = 999
+        println("a={self.a} b={self.b} n={self.p.n} len={len(self.p.xs)}")
+        send(reply, 1)
+    }
+}
+fn main() {
+    let w = W()
+    let ch = chan()
+    w.init(ch)
+    recv(ch)
+    w.go(ch)
+    recv(ch)
+    w.go(ch)
+    recv(ch)
+}

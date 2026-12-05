@@ -1,0 +1,19 @@
+// expect-out: ok 0
+// G4 round 9: a zero-initialized `Result` actor field read a null payload.
+use std::result::{Result, Ok, Err}
+actor W {
+    r: Result<[i64], str>,
+    fn go(reply: i64) {
+        match r {
+            Ok(a) => println("ok {len(a)}"),
+            Err(e) => println("err [" + e + "]"),
+        }
+        send(reply, 1)
+    }
+}
+fn main() {
+    let w = W()
+    let ch = chan()
+    w.go(ch)
+    recv(ch)
+}

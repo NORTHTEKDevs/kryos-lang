@@ -6055,6 +6055,23 @@ fn translate_rvalue<M: Module>(
             // Load the thunk function pointer from env[0], then call
             // thunk(env, user_arg0, user_arg1, ...).
             let env_ptr = translate_operand(callee, builder, translator, module)?;
+            // A function value read from a missing map key or an empty
+            // `[fn]` pop is 0: panic cleanly instead of jumping through null
+            // (G4 round 9).
+            {
+                let is_null = builder.ins().icmp_imm(IntCC::Equal, env_ptr, 0);
+                let trap_block = builder.create_block();
+                let ok_block = builder.create_block();
+                builder.set_cold_block(trap_block);
+                builder.ins().brif(is_null, trap_block, &[], ok_block, &[]);
+                builder.switch_to_block(trap_block);
+                builder.seal_block(trap_block);
+                let panic_ref = ensure_func_ref_with_args("kryos_null_fn_panic", builder, translator, module, 0)?;
+                builder.ins().call(panic_ref, &[]);
+                builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(2));
+                builder.switch_to_block(ok_block);
+                builder.seal_block(ok_block);
+            }
             let fn_ptr = builder.ins().load(types::I64, MemFlags::new(), env_ptr, 0);
 
             // Build argument values: [env_ptr, user_args...]

@@ -1,0 +1,7 @@
+// expect-out: made | 0
+// G4 round 9: `buf_new` with a huge capacity aborted the process in the allocator; the capacity is a hint.
+fn main() {
+    let b = buf_new(9223372036854775807)
+    println("made")
+    println(buf_len(b))
+}

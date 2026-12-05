@@ -9145,6 +9145,44 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                     return;
                 }
             }
+            // A write BELOW a struct / tuple actor state field (`self.p.n = v`,
+            // `p.xs[0] = v`): the nested-store write-back stored the struct into
+            // the actor state as a plain field of `self` -- at offset 0,
+            // clobbering the first field (G4 round 9). Rewrite it as
+            // `let mut t = self.p; t.n = v; self.p = t` so the write-back is
+            // the actor-state store with its ownership protocol.
+            if let Some((root_field, depth)) = actor_struct_field_path(ctx, target) {
+                let tmp = format!("actor$t{}", ctx.next_local);
+                let tmp_ident = ast::Expr::Identifier { name: tmp.clone(), span: *span };
+                let self_field = ast::Expr::FieldAccess {
+                    object: Box::new(ast::Expr::Identifier { name: "self".to_string(), span: *span }),
+                    field: root_field,
+                    span: *span,
+                };
+                let stmts = vec![
+                    ast::Stmt::Let {
+                        name: tmp.clone(),
+                        mutable: true,
+                        ty: None,
+                        value: Some(self_field.clone()),
+                        pattern: None,
+                        span: *span,
+                    },
+                    ast::Stmt::Assign {
+                        target: a20_reroot(target, depth, &tmp_ident),
+                        op: op.clone(),
+                        value: value.clone(),
+                        span: *span,
+                    },
+                    ast::Stmt::Assign { target: self_field, op: ast::AssignOp::Assign, value: tmp_ident, span: *span },
+                ];
+                let block = ast::Stmt::Expr {
+                    expr: ast::Expr::Block { block: ast::Block { stmts, span: *span }, span: *span },
+                    span: *span,
+                };
+                lower_stmt_inner(ctx, &block);
+                return;
+            }
             // A write through a tuple projection rebuilds the tuple and
             // assigns it to its place (finish item A20).
             if lower_tuple_path_write(ctx, target, op, value, *span) {
@@ -16858,6 +16896,9 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
                 if let Some(MirType::Function { ret, .. }) = visible_local(ctx, name).map(|l| l.ty.clone()) {
                     return *ret;
                 }
+                if let Some(ret) = global_fn_value_ret(ctx, name) {
+                    return ret;
+                }
                 // Bare (unqualified) enum-variant construction: `Circle(2)` /
                 // `Some(x)` types as the variant's enum. Must agree with the
                 // lowering (find_enum_variant -> RValue::EnumVariant), else the
@@ -17916,6 +17957,9 @@ fn vcopy_ty(ctx: &LoweringContext, ty: &MirType) -> bool {
         // A thread snapshot copies maps (and what they hold); the A20
         // value rule does not.
         MirType::Map { .. } => ctx.vcopy_snapshot,
+        // ... and enums (an Option / Result / user enum can hold a map or
+        // an array: G4 round 9).
+        MirType::Enum(n) => ctx.vcopy_snapshot && ctx.enum_defs.contains_key(n.as_str()),
         _ => false,
     }
 }
@@ -18027,6 +18071,34 @@ fn ensure_vcopy_helper(ctx: &mut LoweringContext, ty: &MirType) -> String {
                 span,
             });
             ident(o)
+        }
+        MirType::Enum(en) if ctx.vcopy_snapshot => {
+            // `match v { E::A(a0, a1) => E::A(copy(a0), copy(a1)), E::B => E::B }`
+            let variants = ctx.enum_defs.get(en.as_str()).cloned().unwrap_or_default();
+            let mut arms = Vec::new();
+            for var in &variants {
+                let binds: Vec<String> = (0..var.fields.len()).map(|i| format!("__vc_f{i}")).collect();
+                let pattern = ast::Pattern::Enum {
+                    name: en.clone(),
+                    variant: var.name.clone(),
+                    fields: binds
+                        .iter()
+                        .map(|b| ast::Pattern::Ident { name: b.clone(), mutable: false, span })
+                        .collect(),
+                    span,
+                };
+                let body = if var.fields.is_empty() {
+                    ident(&format!("{en}::{}", var.name))
+                } else {
+                    let mut cargs = Vec::new();
+                    for (b, fty) in binds.iter().zip(var.fields.iter()) {
+                        cargs.push(vcopy_wrap(ctx, ident(b), fty));
+                    }
+                    ast::Expr::StaticMethodCall { type_name: en.clone(), method: var.name.clone(), args: cargs, span }
+                };
+                arms.push(ast::MatchArm { pattern, guard: None, body: Box::new(body), span });
+            }
+            ast::Expr::MatchExpr { subject: Box::new(ident(v)), arms, span }
         }
         MirType::Map { value: vty, .. } if ctx.vcopy_snapshot => {
             // `let mut o: map<K, V> = {}` then `for k in keys(v) { o[k] = copy(v[k]) }`.
@@ -20173,18 +20245,35 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             if visible_local(ctx, &func_name).is_some_and(|l| matches!(l.ty, MirType::Function { .. })) {
                 return lower_local_fn_value_call(ctx, &func_name, args);
             }
+            // ... and so does a module-level `let` holding a function value
+            // (`let wrapping_sub = |x, y| [0]` at top level, G4 round 9).
+            if global_fn_value_ret(ctx, &func_name).is_some() {
+                let callee_op = lower_expr_to_operand(ctx, callee);
+                let mir_args: Vec<Operand> = args.iter().map(|a| lower_expr_to_operand(ctx, a)).collect();
+                return RValue::CallIndirect { callee: callee_op, args: mir_args };
+            }
 
             // `pop` of an empty array returns 0; for an element that is a
             // struct / tuple / enum box that is a null handle the next field
             // read dereferences (rc 139, G4 round 8). Those pops panic on an
-            // empty array instead (a scalar keeps the documented 0).
+            // empty array instead (a scalar keeps the documented 0). Round 9:
+            // a map / array / function element is a null handle too (a write
+            // into the popped map was silently lost, a call segfaulted).
             if func_name == "pop"
                 && args.len() == 1
                 && !ctx.user_fn_names.contains("pop")
                 && !ctx.cur_fn_name.starts_with("__kryos_popne_")
             {
                 if let MirType::Array(elem, _) = infer_expr_type(ctx, &args[0]) {
-                    if matches!(elem.as_ref(), MirType::Struct(_) | MirType::Tuple(_) | MirType::Enum(_)) {
+                    if matches!(
+                        elem.as_ref(),
+                        MirType::Struct(_)
+                            | MirType::Tuple(_)
+                            | MirType::Enum(_)
+                            | MirType::Map { .. }
+                            | MirType::Array(..)
+                            | MirType::Function { .. }
+                    ) {
                         let helper = ensure_pop_nonempty_helper(ctx, &MirType::Array(elem.clone(), None));
                         let call = ast::Expr::FnCall {
                             callee: Box::new(ast::Expr::Identifier { name: helper, span: args[0].span() }),
@@ -20559,6 +20648,21 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                             // init for Array/Map. Field words: struct = field
                             // count, enum = 1 (tag) + max payload fields,
                             // tuple = element count.
+                            // G4 round 9: a zeroed box is not a zero VALUE: a
+                            // struct's array field was a null handle (pushes
+                            // into it were lost) and an enum's zero tag read
+                            // as its first variant with a null payload
+                            // (`Some(null)`, a segfault on the field read).
+                            // Build the type's zero value instead.
+                            Some(ref t @ (MirType::Struct(_) | MirType::Enum(_) | MirType::Tuple(_)))
+                                if actor_zero_value_expr(ctx, t, 0).is_some() =>
+                            {
+                                let e = actor_zero_value_expr(ctx, t, 0).expect("checked");
+                                let op = lower_expr_to_operand(ctx, &e);
+                                let tmp = ctx.alloc_temp(t.clone());
+                                ctx.emit(Instruction::Assign { dest: tmp, value: RValue::Use(op) });
+                                Operand::Local(tmp)
+                            }
                             Some(MirType::Struct(ref sn)) | Some(MirType::Enum(ref sn)) => {
                                 let words = if let Some(fs) = ctx.struct_defs.get(sn) {
                                     fs.len().max(1)
@@ -23520,10 +23624,118 @@ fn bare_actor_field_type(ctx: &LoweringContext, name: &str) -> Option<MirType> {
     ctx.struct_defs.get(aname.as_str())?.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone())
 }
 
+/// The zero value of an actor state field of type `ty`, as an expression:
+/// numbers 0, `""`, `false`, an empty array / map, a struct of zero fields, a
+/// tuple of zero elements, an enum's first nullary variant (`None`) or else its
+/// first variant with zero payloads. `None` when there is no such value (a
+/// function, an unknown type, nesting past 8 levels).
+fn actor_zero_value_expr(ctx: &LoweringContext, ty: &MirType, depth: usize) -> Option<ast::Expr> {
+    let span = kryos_errors::Span::DUMMY;
+    if depth > 8 {
+        return None;
+    }
+    Some(match ty {
+        MirType::I8 | MirType::I16 | MirType::I32 | MirType::I64 | MirType::U8 | MirType::U16
+        | MirType::U32 | MirType::U64 => ast::Expr::IntLiteral { value: 0, span },
+        MirType::F64 | MirType::F32 => ast::Expr::FloatLiteral { value: 0.0, span },
+        MirType::Bool => ast::Expr::BoolLiteral { value: false, span },
+        MirType::Str => ast::Expr::StringLiteral { value: String::new(), span },
+        MirType::Array(..) => ast::Expr::ArrayLiteral { elements: vec![], span },
+        MirType::Map { .. } => ast::Expr::MapLiteral { entries: vec![], span },
+        MirType::Tuple(es) => ast::Expr::TupleLiteral {
+            elements: es.iter().map(|e| actor_zero_value_expr(ctx, e, depth + 1)).collect::<Option<Vec<_>>>()?,
+            span,
+        },
+        MirType::Struct(sn) => {
+            if ctx.actor_defs.contains_key(sn.as_str()) {
+                return None;
+            }
+            let fs = ctx.struct_defs.get(sn.as_str())?;
+            let mut fields = Vec::new();
+            for (n, t) in fs {
+                fields.push((n.clone(), actor_zero_value_expr(ctx, t, depth + 1)?));
+            }
+            ast::Expr::StructLiteral { name: sn.clone(), fields, span }
+        }
+        MirType::Enum(en) => {
+            let vs = ctx.enum_defs.get(en.as_str())?;
+            if let Some(v) = vs.iter().find(|v| v.fields.is_empty()) {
+                ast::Expr::Identifier { name: format!("{en}::{}", v.name), span }
+            } else {
+                let v = vs.first()?;
+                let args = v
+                    .fields
+                    .iter()
+                    .map(|t| actor_zero_value_expr(ctx, t, depth + 1))
+                    .collect::<Option<Vec<_>>>()?;
+                ast::Expr::StaticMethodCall { type_name: en.clone(), method: v.name.clone(), args, span }
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// For an assignment target that writes BELOW a struct / tuple state field of
+/// the actor being lowered (`self.p.n`, `p.xs[0]` with `p` a bare state field),
+/// that field's name and the number of projection steps from `target` down to
+/// the field.
+fn actor_struct_field_path(ctx: &LoweringContext, target: &ast::Expr) -> Option<(String, usize)> {
+    let aname = ctx.current_actor.as_ref()?;
+    let fields = ctx.actor_state_fields.get(aname)?;
+    let is_struct_field = |f: &str| {
+        fields.iter().any(|(n, _)| n == f)
+            && ctx
+                .struct_defs
+                .get(aname.as_str())
+                .and_then(|fs| fs.iter().find(|(n, _)| n == f))
+                .is_some_and(|(_, t)| matches!(t, MirType::Struct(_) | MirType::Tuple(_)))
+    };
+    let mut cur = target;
+    let mut depth = 0usize;
+    loop {
+        let child = match cur {
+            ast::Expr::FieldAccess { object, .. } | ast::Expr::IndexAccess { object, .. } => object.as_ref(),
+            _ => return None,
+        };
+        depth += 1;
+        match child {
+            ast::Expr::FieldAccess { object, field, .. }
+                if matches!(object.as_ref(), ast::Expr::Identifier { name, .. } if name == "self"
+                    && visible_local(ctx, "self").is_some())
+                    && is_struct_field(field) =>
+            {
+                return Some((field.clone(), depth));
+            }
+            ast::Expr::Identifier { name, .. } if visible_local(ctx, name).is_none() && is_struct_field(name) => {
+                return Some((name.clone(), depth));
+            }
+            _ => cur = child,
+        }
+    }
+}
+
 /// `range` names a visible function-typed local (a closure or parameter),
 /// which shadows the builtin: `for x in range(a, b)` iterates its result.
 fn range_is_local_fn(ctx: &LoweringContext) -> bool {
     visible_local(ctx, "range").is_some_and(|l| matches!(l.ty, MirType::Function { .. }))
+        || global_fn_value_ret(ctx, "range").is_some()
+}
+
+/// The return type of the module-level `let` function value `name` (not
+/// shadowed by a visible local).
+fn global_fn_value_ret(ctx: &LoweringContext, name: &str) -> Option<MirType> {
+    if visible_local(ctx, name).is_some() {
+        return None;
+    }
+    let ty = ctx
+        .const_defs
+        .get(name)
+        .or_else(|| ctx.mutable_globals.get(name))
+        .map(|(t, _)| t)?;
+    match ty {
+        MirType::Function { ret, .. } => Some(ret.as_ref().clone()),
+        _ => None,
+    }
 }
 
 /// A call through the local function value `name`: a tracked closure with

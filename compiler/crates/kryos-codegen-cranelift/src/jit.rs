@@ -387,6 +387,7 @@ impl JitCompiler {
         );
         jit_builder.symbol("kryos_int_arith", kryos_rt::builtins::kryos_int_arith as *const u8);
         jit_builder.symbol("kryos_overflow_panic", kryos_rt::builtins::kryos_overflow_panic as *const u8);
+        jit_builder.symbol("kryos_null_fn_panic", kryos_rt::builtins::kryos_null_fn_panic as *const u8);
 
         // Builtins and type conversions
         jit_builder.symbol(
@@ -1855,7 +1856,7 @@ impl JitCompiler {
         // `{func_name}_env(env, user_args...) -> i64` for each function used
         // as a function-pointer value. This is required for the env-based
         // CallIndirect calling convention (env[0] = thunk fn ptr). The AOT
-        // path does the same scan/declare/define dance — without it, a
+        // path does the same scan/declare/define dance - without it, a
         // `let f: fn(...) = bare_fn; f(arg)` lowers to a CallIndirect that
         // dereferences the raw function address as if it were an env block,
         // causing a segfault (regression test: tests/smoke/test_fn_pointer).
@@ -2414,7 +2415,7 @@ fn declare_runtime_builtins<M: Module>(
     decl!("kryos_map_keys_str", "kryos_map_keys_str", sig(1));
 
     // --- Trace runtime (uses ensure_func_ref_void in codegen, but we
-    //     declare with i64 return for consistency — unused return is fine) ---
+    //     declare with i64 return for consistency - unused return is fine) ---
     decl!("kryos_trace_enter", "kryos_trace_enter", sig(5));
     decl!("kryos_trace_exit", "kryos_trace_exit", sig(0));
 
@@ -2433,6 +2434,7 @@ fn declare_runtime_builtins<M: Module>(
     decl!("kryos_check_sdiv_i64", "kryos_check_sdiv_i64", sig(3));
     decl!("kryos_int_arith", "kryos_int_arith", sig(5));
     decl!("kryos_overflow_panic", "kryos_overflow_panic", sig(3));
+    decl!("kryos_null_fn_panic", "kryos_null_fn_panic", sig(0));
 
     // --- Channel / Actor / Spawn ---
     decl!("kryos_chan_new_i64", "kryos_chan_new_i64", sig(0));

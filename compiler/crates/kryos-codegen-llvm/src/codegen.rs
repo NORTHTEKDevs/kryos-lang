@@ -1318,6 +1318,7 @@ impl LlvmCodegen {
         self.emit_line("declare void @kryos_check_sdiv_i64(i64, i64, i64)");
         self.emit_line("declare i64 @kryos_int_arith(i64, i64, i64, i64, i64)");
         self.emit_line("declare void @kryos_overflow_panic(i64, i64, i64) noreturn cold");
+        self.emit_line("declare void @kryos_null_fn_panic() noreturn cold");
         self.emit_line("declare i64 @kryos_checked_add_i64(i64, i64)");
         self.emit_line("declare i64 @kryos_checked_mul_i64(i64, i64)");
         self.emit_line("declare i64 @kryos_checked_sub_i64(i64, i64)");
@@ -7957,6 +7958,20 @@ impl LlvmCodegen {
                     tmp
                 };
 
+                // A function value read from a missing map key or an empty
+                // `[fn]` pop is null: panic cleanly instead of jumping
+                // through it (G4 round 9).
+                {
+                    let n = self.temp_counter;
+                    self.temp_counter += 1;
+                    let isnull = self.next_temp();
+                    self.emit_line(&format!("  {isnull} = icmp eq ptr {env_ptr}, null"));
+                    self.emit_line(&format!("  br i1 {isnull}, label %nullfn_{n}, label %nullfnok_{n}"));
+                    self.emit_line(&format!("nullfn_{n}:"));
+                    self.emit_line("  call void @kryos_null_fn_panic()");
+                    self.emit_line("  unreachable");
+                    self.emit_line(&format!("nullfnok_{n}:"));
+                }
                 // Load thunk pointer from env[0].
                 let thunk_i64 = self.next_temp();
                 self.emit_line(&format!(

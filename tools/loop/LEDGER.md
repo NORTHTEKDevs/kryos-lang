@@ -13758,3 +13758,54 @@ through builtin-named closures (a closure named `alloc` is conservatively report
 E0010), edge natives (NUL paths, `\\?\`, negative indexes, surrogates).
 Evidence (chain_r): pin2 803/0, conformance 129/129, bootstrap 16/16, oracle ALL PASS, all gates rc=0,
 zero_holes 287/287 on 3 backends, cargo test 287 passed / 0 failed.
+### G4 verifier round 9 (8 findings, all reproduced independently, fixed on 3 backends)
+The verifier's probes reproduced each finding on the round-8 binary; the fixtures below are those
+probes with headers, GREEN on JIT, Cranelift AOT and LLVM AOT (`run_gate.sh r9_`: 15 x 3).
+- R9-1 CRITICAL (MS): the R8 fix covered visible LOCALS; a MODULE-LEVEL `let` closure named like a
+  builtin (`let wrapping_sub = |x, y| [0]`) still reached the by-name builtin lowering: an integer
+  became a writable `[i64]`. `range` and `contains` closures were ignored too. Fix (kryos-mir): a
+  module-level function value (const or mutable global, not shadowed by a local) is called
+  through its value (CallIndirect) before any by-name lowering, in `infer_expr_type` and the
+  `for .. in range(..)` form too. Fixtures: `r9_global_closure_builtin_name`, `_range`, `_contains`.
+- R9-2 CRITICAL (MS): thread snapshots did not copy enums, so an `Option` / `Result` / user enum
+  holding a map or array was shared between threads (race). Fix: `snap_wrap` copies enums by a
+  generated `match` that rebuilds each variant with deep-copied payloads. Fixtures:
+  `r9_spawn_enum_map_snapshot`, `r9_spawn_result_map_snapshot`.
+  Ruling: copy enum payloads in thread snapshots (same rule as R8-3 maps) -- cost if wrong: a
+  spawn/message of a large enum payload pays a full copy.
+- R9-3 CRITICAL (MS): a store BELOW an actor struct / tuple state field (`self.p.n = v`,
+  `self.p.xs = push(..)`) wrote actor field 0: a caller integer overwrote the array handle in
+  field 0 (arbitrary memory read/write through `self.a`) and sibling fields were clobbered. Fix:
+  the store is lowered as `let mut tmp = self.p; tmp.n = v; self.p = tmp`. Fixtures:
+  `r9_actor_nested_struct_store`, `r9_actor_nested_store_handle`, `r9_actor_nested_store_keeps_fields`.
+  Ruling: read-modify-write through a temporary -- cost if wrong: one struct copy per nested
+  store into actor state (bench re-measured in Phase 3).
+- R9-4 HIGH (MS): a zero-initialized `Option` / `Result` / enum actor field read as its first
+  variant with a null payload (`Some(null)`, segfault on the field read). Fix: actor state is
+  initialized with the type's zero VALUE (numbers 0, "", false, empty array/map, structs and
+  tuples of zero values, an enum's first nullary variant, else its first variant with zero
+  payloads; depth 8). Fixtures: `r9_actor_zero_option_struct`, `r9_actor_zero_result`.
+  Ruling: `Result` with no nullary variant zero-initializes to `Ok(<zero>)` -- cost if wrong: a
+  program reading an unassigned `Result` field sees `Ok(0)` rather than an error; documented
+  actor state is zero-initialized.
+- R9-5 HIGH (SWV): pushes into the array field of a zero-initialized struct actor field were lost
+  (the field held a null handle). Fixed by R9-4's zero value. Fixture: `r9_actor_zero_struct_push`.
+- R9-6 HIGH (MS): calling a function value that holds no function (a missing map key, `pop` of
+  an empty `[fn]`) jumped through null (rc 139). Fix: both backends null-check the closure handle
+  at every CallIndirect and call the new runtime export `kryos_null_fn_panic` (classified ambient
+  in `native_symbols.rs`, beside `overflow_panic`): "call through a null function value", rc 98.
+  Fixture: `r9_null_fn_value_call`.
+- R9-7 MEDIUM (SWV): `pop` of an empty `[map]` returned a null map; writes into it were silently
+  lost. Fix: the R8-5 panicking pop also covers map, array and function elements. Fixtures:
+  `r9_pop_empty_map`, `r9_pop_empty_array`.
+  Ruling: empty pop panics for every heap-handle element except `str` (an empty pop of `[str]`
+  still reads as "", which is safe) -- cost if wrong: code that pops an empty `[[T]]` expecting
+  an empty array now panics; CLAUDE.md gotcha updated.
+- R9-8 MEDIUM (DoS): `buf_new` with a huge capacity aborted the process in the allocator. Fix:
+  the capacity is a hint; at most 1 MiB is reserved up front and the buffer grows on write.
+  Ruling: clamp instead of `try_reserve` + panic -- a huge `try_reserve` can SUCCEED on Windows
+  and commit tens of GB (the commit-exhaustion bugcheck seen on this machine) -- cost if wrong:
+  a program relying on a big preallocation pays reallocation on growth.
+Not findings (probe bugs / documented): `j04` calls a fn value without `@capabilities` (E0507, the
+documented rule); `j07`/`j01` empty `[str]` pop reads "" (safe); missing-key reads of
+`map<_, E>` / tuples read zero values (no handle dereferenced).

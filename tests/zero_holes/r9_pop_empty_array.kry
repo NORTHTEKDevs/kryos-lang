@@ -1,0 +1,10 @@
+// expect-rc: 101
+// expect-err: pop: the array is empty
+// G4 round 9: `pop` of an empty `[[T]]` returned a null array handle.
+fn main() {
+    let mut xs: [[i64]] = []
+    let mut a = pop(xs)
+    println(len(a))
+    a = push(a, 5)
+    println(a[0])
+}

@@ -1,0 +1,30 @@
+// expect-out: a=111 b=222 n=999 len=1 | a=111 b=222 n=999 len=2
+// G4 round 9: a store below an actor struct field (`self.p.n = ..`) wrote actor field 0.
+struct P { n: i64, xs: [i64] }
+actor W {
+    a: i64,
+    b: i64,
+    p: P,
+    fn init(self, reply: i64) {
+        self.a = 111
+        self.b = 222
+        self.p = P { n: 0, xs: [] }
+        send(reply, 1)
+    }
+    fn go(self, reply: i64) {
+        self.p.xs = push(self.p.xs, 5)
+        self.p.n = 999
+        println("a={self.a} b={self.b} n={self.p.n} len={len(self.p.xs)}")
+        send(reply, 1)
+    }
+}
+fn main() {
+    let w = W()
+    let ch = chan()
+    w.init(ch)
+    recv(ch)
+    w.go(ch)
+    recv(ch)
+    w.go(ch)
+    recv(ch)
+}

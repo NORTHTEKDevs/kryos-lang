@@ -1,0 +1,25 @@
+// expect-out: none
+// G4 round 9: a zero-initialized `Option<S>` actor field read as `Some(null)` and segfaulted.
+use std::option::{Option, Some, None}
+struct P { x: i64, name: str, xs: [i64] }
+actor W {
+    o: Option<P>,
+    fn go(reply: i64) {
+        match o {
+            Some(p) => {
+                println("some")
+                println(p.x)
+                println(len(p.name))
+                println(len(p.xs))
+            },
+            None() => println("none"),
+        }
+        send(reply, 1)
+    }
+}
+fn main() {
+    let w = W()
+    let ch = chan()
+    w.go(ch)
+    recv(ch)
+}

@@ -1226,6 +1226,15 @@ pub extern "C" fn kryos_int_arith(kind: i64, a: i64, b: i64, bits: i64, unsigned
     }
 }
 
+/// A call through a function value that holds no function (a missing map
+/// key, `pop` of an empty `[fn]`): both backends check the closure handle
+/// before loading its thunk and branch here instead of jumping through null.
+#[no_mangle]
+pub extern "C" fn kryos_null_fn_panic() -> ! {
+    let msg = b"call through a null function value";
+    crate::panic::kryos_panic(msg.as_ptr(), msg.len())
+}
+
 /// The cold path of a trapping operation. `op`: 0 `+`, 1 `-`, 2 `*`,
 /// 3 negation, 4 `<<`, 5 `>>`.
 #[no_mangle]
@@ -1350,8 +1359,10 @@ struct KryosBuf {
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_new(capacity: i64) -> i64 {
+    // G4 round 9: the capacity is only a hint; a huge one aborted the process
+    // in the allocator. Reserve at most 1 MiB up front, grow on write.
     let buf = Box::new(KryosBuf {
-        data: Vec::with_capacity(capacity.max(0) as usize),
+        data: Vec::with_capacity(capacity.clamp(0, 1 << 20) as usize),
     });
     LIVE_BUFS.insert(Box::into_raw(buf) as usize) as i64
 }
