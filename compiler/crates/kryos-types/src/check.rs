@@ -266,6 +266,12 @@ pub struct TypeChecker {
     /// signature ids). Arithmetic does not default them to i64 and an integer
     /// literal beside one adopts it (`check_generic_params_rigid`).
     rigid_generic_ids: Vec<u32>,
+    /// G4 round 13: inside an `impl<T>` method, the ids that name ONE type
+    /// parameter (the impl body's var, the method signature's, the target
+    /// definition's -- a `self.v` read carries the definition's). A requirement
+    /// noted on any of them is filed under all, so the method's instantiation
+    /// judges it (`self.v[i]` with `Box<i64>` forged a handle).
+    req_alias_groups: Vec<Vec<u32>>,
     /// Every rigid type-parameter id seen so far (all generic bodies), for the
     /// end-of-check judges that run after `rigid_generic_ids` is restored.
     all_rigid_ids: std::collections::HashSet<u32>,
@@ -1136,6 +1142,7 @@ impl TypeChecker {
             bridge_open_vars: Vec::new(),
             generic_scope_depth: 0,
             rigid_generic_ids: Vec::new(),
+            req_alias_groups: Vec::new(),
             all_rigid_ids: std::collections::HashSet::new(),
             pending_lambda_params: Vec::new(),
             deferred_indexes: Vec::new(),
@@ -2262,6 +2269,7 @@ impl TypeChecker {
         let Type::Var(root) = self.engine.resolve(t) else { return false };
         self.all_rigid_ids
             .iter()
+            .chain(self.req_alias_groups.iter().flatten())
             .any(|id| self.engine.resolve(&Type::Var(*id)) == Type::Var(root))
     }
 
@@ -4608,10 +4616,18 @@ impl TypeChecker {
     /// the wrong type in a `T`-typed slot. E0100 at the declaration.
     fn is_rigid_generic(&self, t: &Type) -> bool {
         match self.engine.resolve(t) {
-            Type::Var(root) => self
-                .rigid_generic_ids
-                .iter()
-                .any(|id| self.engine.resolve(&Type::Var(*id)) == Type::Var(root)),
+            Type::Var(root) => {
+                self.rigid_generic_ids
+                    .iter()
+                    .any(|id| self.engine.resolve(&Type::Var(*id)) == Type::Var(root))
+                    // G4 round 13: a `self.v` read in an `impl<T>` method carries the
+                    // target definition's var, the same type parameter.
+                    || self
+                        .req_alias_groups
+                        .iter()
+                        .flatten()
+                        .any(|id| self.engine.resolve(&Type::Var(*id)) == Type::Var(root))
+            }
             _ => false,
         }
     }
@@ -4621,12 +4637,21 @@ impl TypeChecker {
     fn note_generic_req(&mut self, t: &Type, kind: GenReqKind, op_span: Span) {
         let Type::Var(root) = self.engine.resolve(t) else { return };
         let fn_name = self.current_function_name.clone().unwrap_or_default();
-        let ids: Vec<u32> = self
+        let mut ids: Vec<u32> = self
             .rigid_generic_ids
             .iter()
             .copied()
             .filter(|id| self.engine.resolve(&Type::Var(*id)) == Type::Var(root))
             .collect();
+        for group in &self.req_alias_groups {
+            if group.iter().any(|g| self.engine.resolve(&Type::Var(*g)) == Type::Var(root)) {
+                for g in group {
+                    if !ids.contains(g) {
+                        ids.push(*g);
+                    }
+                }
+            }
+        }
         let req = GenReq { kind, op_span, fn_name };
         for id in ids {
             let v = self.generic_reqs.entry(id).or_default();
@@ -5459,7 +5484,27 @@ impl TypeChecker {
                         // silently dropped.
                         if let Some(sig) = self.env.lookup_method(target, mname).cloned() {
                             for (pname, pty) in &sig.params {
-                                self.env.define_var(pname.clone(), pty.clone());
+                                // G4 round 13: an unannotated `self` of a generic impl is the
+                                // bare target; parameterize it by the impl's `T`s so a payload
+                                // bound through `match self` carries `T` (its requirements are
+                                // then judged per call, like `self.v`'s).
+                                let n_impl = impl_generics.len();
+                                let pty = match pty {
+                                    Type::Enum { name, generics }
+                                        if pname == "self"
+                                            && generics.is_empty()
+                                            && name == target
+                                            && n_impl > 0
+                                            && sig.generic_var_ids.len() >= n_impl =>
+                                    {
+                                        Type::Enum {
+                                            name: name.clone(),
+                                            generics: sig.generic_var_ids[..n_impl].iter().map(|id| Type::Var(*id)).collect(),
+                                        }
+                                    }
+                                    other => other.clone(),
+                                };
+                                self.env.define_var(pname.clone(), pty);
                             }
                             let prev_ret = self.current_return_type.take();
                             self.current_return_type = Some(sig.ret.clone());
@@ -5509,7 +5554,28 @@ impl TypeChecker {
                             self.rigid_generic_ids.extend(impl_body_tv_ids.iter().copied());
                             self.rigid_generic_ids.extend(sig.generic_var_ids.iter().copied());
                             self.all_rigid_ids.extend(self.rigid_generic_ids.iter().copied());
+                            // G4 round 13: one alias group per impl type parameter.
+                            let alias_def_ids: Vec<u32> = self
+                                .env
+                                .lookup_struct(target)
+                                .map(|d| d.generic_var_ids.clone())
+                                .or_else(|| self.env.lookup_enum(target).map(|d| d.generic_var_ids.clone()))
+                                .filter(|d| d.len() == impl_generics.len())
+                                .unwrap_or_default();
+                            let prev_alias = std::mem::replace(
+                                &mut self.req_alias_groups,
+                                (0..impl_generics.len())
+                                    .map(|i| {
+                                        let mut g = vec![];
+                                        g.extend(impl_body_tv_ids.get(i).copied());
+                                        g.extend(sig.generic_var_ids.get(i).copied());
+                                        g.extend(alias_def_ids.get(i).copied());
+                                        g
+                                    })
+                                    .collect(),
+                            );
                             self.check_block(body);
+                            self.req_alias_groups = prev_alias;
                             self.rigid_generic_ids = prev_rigid;
                             let def_ids: Vec<u32> = self
                                 .env
@@ -7387,6 +7453,20 @@ impl TypeChecker {
                             "or-pattern alternatives must be non-binding: use literals (`1 | 2`) or bare enum variants (`Red | Green`); a pattern that binds a variable is not allowed here because alternatives may bind different names or types"
                                 .to_string(),
                             alt.span(),
+                        );
+                    } else if !matches!(
+                        alt,
+                        Pattern::Literal { .. } | Pattern::Ident { .. } | Pattern::Wildcard { .. }
+                    ) && !matches!(alt, Pattern::Enum { fields, .. } if fields.is_empty())
+                    {
+                        // G4 round 13: a non-binding alternative with sub-patterns
+                        // (`E.A(_) | E.C(_)`, `E.A(1) | E.C(2)`, `(1, _) | (_, 1)`,
+                        // `Some(0) | None()`) was accepted and then never matched
+                        // (a later arm ran instead), or crashed the backend.
+                        self.error_with_code(
+                            "or-pattern alternatives must be literals (`1 | 2`) or bare enum variants (`Red | Green`); an alternative with a payload, tuple or struct pattern is not supported -- write one arm per alternative".to_string(),
+                            alt.span(),
+                            kryos_errors::codes::E0110,
                         );
                     }
                 }

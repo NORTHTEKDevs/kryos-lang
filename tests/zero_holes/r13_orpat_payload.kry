@@ -1,0 +1,37 @@
+// expect-check: E0110
+// G4 round 13: `E.A(_) | E.C(_)` / `E.A(1) | E.C(2)` were accepted and never matched.
+enum E {
+    A(i64),
+    B(str),
+    C(i64)
+}
+
+fn lit_single(e: E) -> str {
+    match e {
+        E.A(1) => return "A1",
+        _ => return "other",
+    }
+}
+
+fn or_wild(e: E) -> str {
+    match e {
+        E.A(_) | E.C(_) => return "A-or-C",
+        _ => return "other",
+    }
+}
+
+fn or_lit(e: E) -> str {
+    match e {
+        E.A(1) | E.C(2) => return "A1-or-C2",
+        _ => return "other",
+    }
+}
+
+fn main() {
+    println("lit_single A1: " + lit_single(E.A(1)))
+    println("or_wild A5: " + or_wild(E.A(5)))
+    println("or_wild C5: " + or_wild(E.C(5)))
+    println("or_lit A1: " + or_lit(E.A(1)))
+    println("or_lit C2: " + or_lit(E.C(2)))
+    println("or_lit A2: " + or_lit(E.A(2)))
+}

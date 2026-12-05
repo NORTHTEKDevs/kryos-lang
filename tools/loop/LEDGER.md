@@ -13919,3 +13919,14 @@ Fixtures: `tests/zero_holes/r12_*` (`run_gate.sh r12_`: 11 x 3 backends GREEN).
   unused method would reject every `GmBox<str>`; the result is an address disclosure that grants
   no access, under the R4 `handle -> any -> i64` ruling) -- cost if wrong: an impl method casting
   `self.v as f64` on a `str` instantiation prints an address.
+
+## v1.4 G4 verifier round 13 (2026-12-05)
+
+Findings reproduced on JIT, Cranelift AOT and LLVM AOT, each pinned by a `tests/zero_holes/r13_*` fixture:
+
+- R13-1 (MS/CAP): a requirement a generic `impl<T>` body placed on `T` through `self` was recorded against the impl body's own type variable, which no instantiation ever resolved, so `self.v[i]` / `self.v[i] = x` / `len(self.v)` with `Box<i64>` read and wrote any address. Fix: per-impl alias groups (impl body var, method signature var, type definition var) expand `note_generic_req` and the rigid-variable checks; bare `self` on a generic enum is rebound with the impl's generics.
+- R13-2 (SWV): or-pattern alternatives with payload / tuple patterns were accepted and never matched.
+- R13-3 (robustness): `Some(0) | None()` crashed Cranelift codegen.
+
+Ruling: indexing a value of generic type inside an `impl<T>` is E0100 at the declaration -- the same rule R5 set for free generic functions -- costs: a generic container impl that indexes `self.v` must take `[T]` instead of `T`; no corpus program does.
+Ruling: or-pattern alternatives must be literals, `_` or bare enum variants; payload / tuple / struct / Option alternatives are E0110, including shapes that happened to work before (an exhaustive `E.A(_) | E.B(_)`) -- costs: users write one arm per alternative; a corpus grep found no such or-patterns.

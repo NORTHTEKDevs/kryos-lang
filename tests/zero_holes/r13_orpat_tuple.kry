@@ -1,0 +1,15 @@
+// expect-check: E0110
+// G4 round 13: `(1, _) | (_, 1)` was accepted and never matched.
+fn f(t: (i64, i64)) -> str {
+    let r: str = match t {
+        (1, _) | (_, 1) => "has-one",
+        _ => "no-one",
+    }
+    return r
+}
+
+fn main() {
+    println("(1,5): " + f((1, 5)))
+    println("(5,1): " + f((5, 1)))
+    println("(5,5): " + f((5, 5)))
+}
