@@ -1159,12 +1159,12 @@ fn test_generic_with_bound() {
 }
 
 // ==========================================================================
-// Fuzz regressions — malformed top-level input must terminate
+// Fuzz regressions - malformed top-level input must terminate
 // ==========================================================================
 
 #[test]
 fn fuzz_regression_stray_rbrace_at_top_level_terminates() {
-    // fuzz_parser OOM finding: "}:" — synchronize() stops AT `}` without
+    // fuzz_parser OOM finding: "}:" - synchronize() stops AT `}` without
     // consuming it, so the module loop re-errored on the same token forever.
     for src in ["}:", "}", "}}}}", ":", "return", "break continue", "} fn f() {}"] {
         let tokens = Lexer::new(src, 0).tokenize();
@@ -1187,7 +1187,7 @@ fn fuzz_regression_map_or_block_stray_rbracket_terminates() {
     // (which already guard the identical zero-progress case), this loop had
     // no such guard, so it re-parsed the SAME statement every iteration,
     // growing `stmts` (and the diagnostics list) without bound until the
-    // process was killed by the OS/allocator — a real DoS vector for any
+    // process was killed by the OS/allocator - a real DoS vector for any
     // build service or editor plugin that parses untrusted source.
     let src = "let]\x0e{]";
     let tokens = Lexer::new(src, 0).tokenize();
@@ -1224,7 +1224,7 @@ fn test_nesting_guard_deep_parens() {
 #[test]
 fn test_nesting_guard_long_chain() {
     // A 200k-term `1+1+...` chain builds a deep LEFT spine without parser
-    // recursion — it must also be rejected with E0010 (the checker would
+    // recursion - it must also be rejected with E0010 (the checker would
     // otherwise recurse per node and overflow).
     let src = format!("fn main() {{ let x = {}1 }}", "1+".repeat(200_000));
     let diags = {
@@ -1239,12 +1239,29 @@ fn test_nesting_guard_long_chain() {
 
 #[test]
 fn test_nesting_guard_allows_reasonable_depth() {
-    // 200 nested parens and a 500-term chain are legitimate generated code —
+    // 200 nested parens and a 500-term chain are legitimate generated code - 
     // they must stay well inside the limit.
     let deep = format!("fn main() {{ let x = {}1{} }}", "(".repeat(200), ")".repeat(200));
     parse_ok(&deep);
     let chain = format!("fn main() {{ let x = {}1 }}", "1+".repeat(500));
     parse_ok(&chain);
+}
+
+#[test]
+fn test_nesting_depth_does_not_depend_on_caller_stack() {
+    // P3-PARSE: the parse ran on the CALLER's stack, so 200 nested parens
+    // overflowed a 2 MB test thread in a debug build (and an LSP worker would
+    // crash the same way). The same 200 levels (each paren charges the 2048
+    // depth guard more than once) must parse from a 256 KB thread.
+    let deep = format!("fn main() {{ let x = {}1{} }}", "(".repeat(200), ")".repeat(200));
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            parse_ok(&deep);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]

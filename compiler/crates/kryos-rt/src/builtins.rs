@@ -1341,57 +1341,58 @@ pub unsafe extern "C" fn kryos_buf_new(capacity: i64) -> i64 {
     let buf = Box::new(KryosBuf {
         data: Vec::with_capacity(capacity.max(0) as usize),
     });
-    let handle = Box::into_raw(buf) as i64;
-    live_bufs().insert(handle);
-    handle
+    LIVE_BUFS.insert(Box::into_raw(buf) as usize) as i64
 }
 
-/// Handles `buf_new` returned and `buf_free` has not released. A buffer handle
+/// Buffers `buf_new` returned and `buf_free` has not released. A buffer handle
 /// is a plain i64, so a use after `buf_free` read freed memory and a second
-/// `buf_free` aborted the process (ledger G2-verify #7).
-fn live_bufs() -> std::sync::MutexGuard<'static, std::collections::HashSet<i64>> {
-    static LIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<i64>>> = std::sync::OnceLock::new();
-    LIVE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
-}
+/// `buf_free` aborted the process (ledger G2-verify #7). The handle is a
+/// never-reused ID, not the address (G4 round 2: a stale handle matched the
+/// next buffer allocated at the same address and wrote into it).
+static LIVE_BUFS: crate::live_handles::LiveHandles = crate::live_handles::LiveHandles::new("buffer");
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_write_byte(handle: i64, byte: i64) {
-    let buf = buf_at(handle);
+    let mut buf = buf_at(handle);
     buf.data.push(byte as u8);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_write_i16_le(handle: i64, val: i64) {
-    let buf = buf_at(handle);
+    let mut buf = buf_at(handle);
     buf.data.extend_from_slice(&(val as i16).to_le_bytes());
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_write_i32_le(handle: i64, val: i64) {
-    let buf = buf_at(handle);
+    let mut buf = buf_at(handle);
     buf.data.extend_from_slice(&(val as i32).to_le_bytes());
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_write_i64_le(handle: i64, val: i64) {
-    let buf = buf_at(handle);
+    let mut buf = buf_at(handle);
     buf.data.extend_from_slice(&val.to_le_bytes());
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_write_bytes(dst_handle: i64, src_handle: i64, len: i64) {
-    let src = buf_at(src_handle);
-    let dst = buf_at(dst_handle);
-    if len < 0 {
-        buf_oob_panic(len, src.data.len());
-    }
-    let n = (len as usize).min(src.data.len());
-    dst.data.extend_from_slice(&src.data[..n]);
+    // Copy out first: `dst` and `src` may be the same buffer, and growing it
+    // while a slice of it is borrowed read freed memory.
+    let bytes = {
+        let src = buf_at(src_handle);
+        if len < 0 {
+            buf_oob_panic(len, src.data.len());
+        }
+        let n = (len as usize).min(src.data.len());
+        src.data[..n].to_vec()
+    };
+    buf_at(dst_handle).data.extend_from_slice(&bytes);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_write_str(handle: i64, s_handle: i64) {
-    let buf = buf_at(handle);
+    let mut buf = buf_at(handle);
     let s = &*(s_handle as *const crate::string::KryosString);
     let slice = std::slice::from_raw_parts(s.data, s.len as usize);
     buf.data.extend_from_slice(slice);
@@ -1399,8 +1400,9 @@ pub unsafe extern "C" fn kryos_buf_write_str(handle: i64, s_handle: i64) {
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_write_zeros(handle: i64, count: i64) {
-    let buf = buf_at(handle);
-    buf.data.resize(buf.data.len() + count.max(0) as usize, 0);
+    let mut buf = buf_at(handle);
+    let new_len = buf.data.len() + count.max(0) as usize;
+    buf.data.resize(new_len, 0);
 }
 
 #[no_mangle]
@@ -1425,14 +1427,14 @@ pub unsafe extern "C" fn kryos_buf_contents_to_str(handle: i64) -> i64 {
     crate::string::kryos_string_new(buf.data.as_ptr(), buf.data.len() as i64) as i64
 }
 
-/// The buffer behind a handle. A null, freed or never-allocated handle panics
-/// (it read address 0 or freed memory).
-unsafe fn buf_at<'a>(handle: i64) -> &'a mut KryosBuf {
-    if !live_bufs().contains(&handle) {
-        let msg = if handle == 0 { "null buffer handle" } else { "use of a freed or invalid buffer handle" };
+/// The buffer behind a handle, pinned for the call. A null, freed or
+/// never-allocated handle panics (it read address 0 or freed memory).
+fn buf_at(handle: i64) -> crate::live_handles::Pinned<KryosBuf> {
+    if handle == 0 {
+        let msg = "null buffer handle";
         crate::panic::kryos_panic(msg.as_ptr(), msg.len());
     }
-    &mut *(handle as *mut KryosBuf)
+    LIVE_BUFS.pin(handle as usize)
 }
 
 fn buf_oob_panic(offset: i64, len: usize) -> ! {
@@ -1460,21 +1462,21 @@ pub unsafe extern "C" fn kryos_buf_get_byte(handle: i64, offset: i64) -> i64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_set_byte(handle: i64, offset: i64, byte: i64) {
-    let buf = buf_at(handle);
+    let mut buf = buf_at(handle);
     let idx = buf_range(offset, 1, buf.data.len());
     buf.data[idx] = byte as u8;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_patch_i32_le(handle: i64, offset: i64, val: i64) {
-    let buf = buf_at(handle);
+    let mut buf = buf_at(handle);
     let idx = buf_range(offset, 4, buf.data.len());
     buf.data[idx..idx + 4].copy_from_slice(&(val as i32).to_le_bytes());
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_buf_patch_i64_le(handle: i64, offset: i64, val: i64) {
-    let buf = buf_at(handle);
+    let mut buf = buf_at(handle);
     let idx = buf_range(offset, 8, buf.data.len());
     buf.data[idx..idx + 8].copy_from_slice(&val.to_le_bytes());
 }
@@ -1496,11 +1498,9 @@ pub unsafe extern "C" fn kryos_buf_free(handle: i64) {
     if handle == 0 {
         return;
     }
-    if !live_bufs().remove(&handle) {
-        let msg = "buffer freed twice (or an invalid buffer handle)";
-        crate::panic::kryos_panic(msg.as_ptr(), msg.len());
-    }
-    let _ = Box::from_raw(handle as *mut KryosBuf);
+    LIVE_BUFS.free(handle as usize, |addr| unsafe {
+        drop(Box::from_raw(addr as *mut KryosBuf));
+    });
 }
 
 // ── Process control ───────────────────────────────────────────────

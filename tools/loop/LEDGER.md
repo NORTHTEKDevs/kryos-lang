@@ -13413,3 +13413,46 @@ Decisions made inside the rules (no owner question needed):
   patterns naming an actor, user impl/trait blocks on an actor type, and `other.n` on another
   instance inside a handler are E0110.
 - V7: an `@opaque` struct prints as `Name(<opaque>)` on every print path (fmt helper).
+
+### G4 verifier round 2 (12 findings; 11 fixed RED->GREEN on 3 backends, 1 ruled)
+- R2-1 CRITICAL: `type P = *i64` then `n as P` skipped the V1 gate. A type alias may not name a
+  raw pointer in user code (E0505); the alias resolves to an error type.
+- R2-2 HIGH: `self` as a closure or nested-fn parameter, or a `catch self` binding, rebound
+  `self` past V5/V6. All are E0110.
+- R2-3 HIGH: a `spawn`ed task freeing a tensor while another task ran `tensor_sum` on it freed
+  the data mid-loop (rc 139). live_handles now PINS a handle for each native use; a free that
+  arrives during a pin marks the handle dead (new uses panic) and the last unpin destroys it.
+  Applied to tensor, regex, mutex, channel and buffer handles.
+  Ruling: deferred destroy over a per-object lock -- a lock would serialize every tensor op on a
+  shared tensor and deadlock-prone across natives that hold two handles -- cost if wrong: a native
+  that keeps the raw address past its pin (none found) would see freed memory.
+- R2-4 HIGH: generic `len` / `contains` / `map_keys` / `keys` / `sort` / `reverse` with `T = i64`
+  dereferenced the integer (rc 139). A `Shape` generic requirement (sized / searchable / map /
+  array) is recorded and checked at each instantiation (E0100).
+- R2-5 MEDIUM: buffer handles moved onto the ID table (a stale handle reached the next buffer at
+  the same address). `buf_write_bytes(b, b, n)` copies the source first. The buffer misuse
+  message is now "is not a live buffer handle" (two fixtures updated).
+- R2-6 MEDIUM: tensor natives returned silently wrong values. Now each panics (rc 98): add/sub/mul
+  with different shapes (equal element counts no longer suffice), mse over different lengths or
+  empty, transpose of 3+ dims, softmax over a dim other than the last, arange step 0, from_data or
+  reshape that changes the element count, mean/max/min/argmax/argmin of an empty tensor,
+  get/set/shape_dim out of range, cross_entropy with more targets than rows.
+  Ruling: a 1-d transpose stays the identity (conf_tensor pins it; numpy/torch agree) -- cost if
+  wrong: none silent, the shape is unchanged and documented.
+  Ruling: softmax keeps its dim parameter and accepts only -1 or ndim-1 rather than implementing
+  other axes in a closeout -- cost if wrong: callers wanting dim 0 get a loud panic, not a wrong
+  value.
+- R2-7 MEDIUM: pg_query FLOAT4/FLOAT8 now print PostgreSQL's text form (`Infinity`, `-Infinity`,
+  `NaN`, `1e+300`, `1e-09`, exponent when the decimal exponent is < -4 or >= 15 / 6). BC
+  timestamps print `0001-01-01 12:00:00 BC` (era after the time and zone). Pinned in
+  tests/postgres_types_pin.sh (12 new cases, JIT + AOT).
+- P3-PARSE (found by chain_g, pre-existing on d92fa652): the recursive-descent parser overflowed a
+  small caller stack on 200 nested parens. `parse` now runs on its own 256 MB thread; new test
+  test_nesting_depth_does_not_depend_on_caller_stack (200 parens on a 256 KB thread).
+- Ruling: `let s = self` stays rejected (over-rejection reported LOW) -- it is the same rebinding
+  V5 closes, and allowing an alias of an actor's `self` reopens V6 -- cost if wrong: a style
+  restriction, `self.n` still works.
+- LOW (not fixed, post-1.4 list): a generic lambda calling `keys` fails at link time rather than
+  check time. A loud failure, no wrong value and no memory unsafety.
+- Ruling: conf_tensor passed 3 targets for 1-D logits (a batch of 1) and relied on the extras being ignored; its input is corrected to one target, its purpose (1-D logits do not segfault) unchanged -- cost if wrong: none, the rejected shape was the silent bug R2-6 closes.
+- Evidence (chain_h + conf re-run): pin2 803/0, conformance 129/129, bootstrap 16/16, oracle pass, 18/18 gates, zero_holes 201/201 x 3 backends, cargo test 287/0.

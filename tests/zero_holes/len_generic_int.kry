@@ -1,0 +1,8 @@
+// expect-check: E0100
+// G4 round 2: len on a generic parameter instantiated with i64 (rc 139).
+fn g<T>(x: T) -> i64 {
+    return len(x)
+}
+fn main() {
+    println(g(4096))
+}

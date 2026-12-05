@@ -48,6 +48,18 @@ for m in JIT AOT; do
     ok timestamptz 0002b5843dcbd3a0 1184 '"2024-02-29 13:45:30.5+00"'
     ok uuid 123e4567e89b12d3a456426614174000 2950 '"123e4567-e89b-12d3-a456-426614174000"'
     ok bytea 00ff 17 '"\\x00ff"'
+    ok timestamp_bc ff1fc6472a9cd000 1114 '"0001-01-01 12:00:00 BC"'
+    ok timestamptz_bc ff1fc6472a9cd000 1184 '"0001-01-01 12:00:00+00 BC"'
+    ok float8_inf 7ff0000000000000 701 '"Infinity"'
+    ok float8_neg_inf fff0000000000000 701 '"-Infinity"'
+    ok float8_big 7e37e43c8800759c 701 '"1e+300"'
+    ok float8_small 3e112e0be826d695 701 '"1e-09"'
+    ok float8_e15 430c6bf526340000 701 '"1e+15"'
+    ok float8_plain 42dc12218377de40 701 '"123456789012345"'
+    ok float8_frac 3ff8000000000000 701 '"1.5"'
+    ok float4_e6 49742400 700 '"1e+06"'
+    ok float4_plain 47c35000 700 '"100000"'
+    ok float4_tenth 3dcccccd 700 '"0.1"'
     ok int4 0000002a 23 '"42"'
     ok null_json 00 114 null null
     loud unknown_type 0000000000000000 ok 600 "cannot decode"

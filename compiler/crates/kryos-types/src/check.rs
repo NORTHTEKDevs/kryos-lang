@@ -3915,6 +3915,19 @@ impl TypeChecker {
                         kryos_errors::codes::E0110,
                     );
                     self.env.define_var(name.clone(), Type::Error);
+                } else if type_expr_names_pointer(ty) {
+                    // G4 round 2: the ffi gate on `as *T` reads the type as
+                    // WRITTEN, so `type P = *i64` then `r as P` reached an
+                    // arbitrary read/write with no capability. No alias may
+                    // name a raw pointer; write `*T` where it is used.
+                    self.error_with_code(
+                        format!(
+                            "type alias `{name}` names a raw pointer type; write the pointer type where it is used (a raw pointer cast needs `@capabilities(ffi)`)"
+                        ),
+                        *span,
+                        kryos_errors::codes::E0505,
+                    );
+                    self.env.define_var(name.clone(), Type::Error);
                 } else {
                     let resolved = self.resolve_type_expr(ty);
                     self.type_alias_types.insert(name.clone(), resolved.clone());
@@ -4387,6 +4400,11 @@ impl TypeChecker {
                             format!("`{op}` on it needs a number, `str` or `char`"),
                         ),
                         GenReqKind::Integer(op) => (t.is_integer(), kryos_errors::codes::E0100, format!("`{op}` on it needs an integer type")),
+                        GenReqKind::Shape(builtin, need) => (
+                            need.accepts(&t),
+                            kryos_errors::codes::E0100,
+                            format!("`{builtin}` on it needs {}", need.describe()),
+                        ),
                     };
                     if ok || !reported.insert((*call_span, r.op_span)) {
                         continue;
@@ -6070,6 +6088,13 @@ impl TypeChecker {
                 self.check_block(try_block);
                 self.env.pop_scope();
                 self.env.push_scope();
+                if catch_name == "self" {
+                    // G4 round 2: `catch self { .. }` rebound the receiver.
+                    self.error(
+                        "`self` cannot be rebound by a `catch` binding; bind the error to another name".to_string(),
+                        catch_block.span,
+                    );
+                }
                 self.env.define_var(catch_name.clone(), Type::Str);
                 self.check_block(catch_block);
                 self.env.pop_scope();
@@ -10233,7 +10258,11 @@ impl TypeChecker {
                                                 size: None,
                                             };
                                         }
-                                        Type::Error | Type::Var(_) => {}
+                                        Type::Var(_) => {
+                                            let fname = if matches!(&callee_name_str, Some(n) if n == "keys") { "keys" } else { "map_keys" };
+                                            self.note_generic_req(&mt, GenReqKind::Shape(fname, ShapeNeed::Map), arg0.span());
+                                        }
+                                        Type::Error => {}
                                         // G4-V2: an integer or another handle
                                         // passed as the map was dereferenced
                                         // by the runtime (segfault).
@@ -10273,7 +10302,12 @@ impl TypeChecker {
                                     let at = self.engine.resolve(&arg0_ty);
                                     let fname = callee_name_str.as_deref().unwrap_or("");
                                     match &at {
-                                        Type::Array { .. } | Type::Error | Type::Var(_) => {
+                                        Type::Var(_) => {
+                                            let f = if fname == "sort" { "sort" } else { "reverse" };
+                                            self.note_generic_req(&at, GenReqKind::Shape(f, ShapeNeed::Array), arg0.span());
+                                            return Type::Void;
+                                        }
+                                        Type::Array { .. } | Type::Error => {
                                             return Type::Void;
                                         }
                                         other => {
@@ -10510,6 +10544,7 @@ impl TypeChecker {
                                     && matches!(param_ty, Type::Error)
                                 {
                                     let resolved = self.engine.resolve(&arg_ty);
+                                    self.note_generic_req(&resolved, GenReqKind::Shape("len", ShapeNeed::Sized), arg.span());
                                     let ok = matches!(
                                         resolved,
                                         Type::Str
@@ -10539,7 +10574,9 @@ impl TypeChecker {
                                     && matches!(param_ty, Type::Error)
                                 {
                                     if i == 0 {
-                                        contains_first = Some(self.engine.resolve(&arg_ty));
+                                        let first = self.engine.resolve(&arg_ty);
+                                        self.note_generic_req(&first, GenReqKind::Shape("contains", ShapeNeed::Searchable), arg.span());
+                                        contains_first = Some(first);
                                     } else if let Some(first) = contains_first.take() {
                                         let needle = self.engine.resolve(&arg_ty);
                                         self.check_contains_shape(&first, &needle, args[0].span(), arg.span());
@@ -11690,6 +11727,15 @@ impl TypeChecker {
                 span: lambda_span,
             } => {
                 self.check_duplicate_params(params, "this closure");
+                // G4 round 2: a closure (or a nested `fn`, which lowers to one)
+                // with a parameter named `self` inside an actor handler made
+                // `self.n` read ANOTHER actor's state past the V6 rule.
+                for p in params.iter().filter(|p| p.name == "self") {
+                    self.error(
+                        "`self` cannot name a closure or nested-function parameter; it names the enclosing receiver -- use another name".to_string(),
+                        p.span,
+                    );
+                }
 
                 // Bidirectional inference: if an outer FnCall pushed expected
                 // types for this lambda, use them for any un-annotated params
@@ -16226,6 +16272,43 @@ enum GenReqKind {
     Ordered(&'static str),
     /// `& | ^ << >>`.
     Integer(&'static str),
+    /// A container builtin (`len`, `map_keys`, `sort`, ..) applied to the
+    /// parameter (G4 round 2): the builtin reads the value as a str, array or
+    /// map, so `fn g<T>(x: T) { len(x) }` with `g(4096)` read address 4096.
+    Shape(&'static str, ShapeNeed),
+}
+
+/// The value kinds a container builtin reads (see [`GenReqKind::Shape`]).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ShapeNeed {
+    /// `len`: a str, array, map, set or tuple.
+    Sized,
+    /// `contains`: a str, array, map or set.
+    Searchable,
+    /// `map_keys` / `keys`: a map.
+    Map,
+    /// `sort` / `reverse`: an array.
+    Array,
+}
+
+impl ShapeNeed {
+    fn accepts(self, t: &Type) -> bool {
+        match self {
+            ShapeNeed::Sized => matches!(t, Type::Str | Type::Array { .. } | Type::Map { .. } | Type::Set { .. } | Type::Tuple { .. }),
+            ShapeNeed::Searchable => matches!(t, Type::Str | Type::Array { .. } | Type::Map { .. } | Type::Set { .. }),
+            ShapeNeed::Map => matches!(t, Type::Map { .. }),
+            ShapeNeed::Array => matches!(t, Type::Array { .. }),
+        }
+    }
+
+    fn describe(self) -> &'static str {
+        match self {
+            ShapeNeed::Sized => "a str, array, map, set or tuple",
+            ShapeNeed::Searchable => "a str, array, map or set",
+            ShapeNeed::Map => "a map",
+            ShapeNeed::Array => "an array",
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -16256,6 +16339,24 @@ fn binop_symbol(op: BinOp) -> &'static str {
         BinOp::Shl => "<<",
         BinOp::Shr => ">>",
         _ => "?",
+    }
+}
+
+/// Whether a written type names a raw pointer (`*T` / `*mut T`) at any depth.
+fn type_expr_names_pointer(t: &TypeExpr) -> bool {
+    match t {
+        TypeExpr::Pointer { .. } => true,
+        TypeExpr::Generic { args, .. } => args.iter().any(type_expr_names_pointer),
+        TypeExpr::Tuple { elements, .. } => elements.iter().any(type_expr_names_pointer),
+        TypeExpr::Function { params, ret, .. } => {
+            params.iter().any(type_expr_names_pointer) || type_expr_names_pointer(ret)
+        }
+        TypeExpr::Array { element: inner, .. }
+        | TypeExpr::Optional { inner, .. }
+        | TypeExpr::Reference { inner, .. }
+        | TypeExpr::Shared { inner, .. }
+        | TypeExpr::Weak { inner, .. } => type_expr_names_pointer(inner),
+        _ => false,
     }
 }
 

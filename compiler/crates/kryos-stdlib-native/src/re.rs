@@ -9,8 +9,8 @@ use regex::Regex;
 static LIVE_REGEXES: kryos_rt::live_handles::LiveHandles = kryos_rt::live_handles::LiveHandles::new("regex");
 
 /// The regex behind a handle; a forged or freed handle panics.
-pub(crate) fn regex_at<'a>(handle: usize) -> &'a Regex {
-    unsafe { &*(LIVE_REGEXES.require(handle) as *const Regex) }
+pub(crate) fn regex_at(handle: usize) -> kryos_rt::live_handles::Pinned<Regex> {
+    LIVE_REGEXES.pin(handle)
 }
 
 /// Compiles a regex pattern, returning an opaque pointer.
@@ -409,10 +409,9 @@ pub extern "C" fn kryos_regex_drop(re: *mut u8) {
     if re.is_null() {
         return;
     }
-    let addr = LIVE_REGEXES.take(re as usize);
-    unsafe {
-        let _ = Box::from_raw(addr as *mut Regex);
-    }
+    LIVE_REGEXES.free(re as usize, |addr| unsafe {
+        drop(Box::from_raw(addr as *mut Regex));
+    });
 }
 
 #[cfg(test)]

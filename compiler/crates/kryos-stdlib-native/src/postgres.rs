@@ -57,7 +57,7 @@ fn pg_row_to_json(row: &postgres::Row) -> String {
         json_escape_into(&mut out, col.name());
         out.push_str("\":");
 
-        // Value — try common types in order. Fall back to null.
+        // Value - try common types in order. Fall back to null.
         let val_str: Option<String> = try_get_as_string(row, i, col.type_());
 
         match val_str {
@@ -151,8 +151,14 @@ fn try_get_as_string(row: &postgres::Row, i: usize, ty: &Type) -> Option<String>
         Type::INT4 => i32::from_be_bytes(be_array(&raw).unwrap_or_else(|| unreadable())).to_string(),
         Type::INT8 => i64::from_be_bytes(be_array(&raw).unwrap_or_else(|| unreadable())).to_string(),
         Type::OID => u32::from_be_bytes(be_array(&raw).unwrap_or_else(|| unreadable())).to_string(),
-        Type::FLOAT4 => f32::from_be_bytes(be_array(&raw).unwrap_or_else(|| unreadable())).to_string(),
-        Type::FLOAT8 => f64::from_be_bytes(be_array(&raw).unwrap_or_else(|| unreadable())).to_string(),
+        Type::FLOAT4 => {
+            let v = f32::from_be_bytes(be_array(&raw).unwrap_or_else(|| unreadable()));
+            pg_float_text(v.is_nan(), v.is_infinite(), v.is_sign_negative(), &format!("{v:e}"), &v.to_string(), 6)
+        }
+        Type::FLOAT8 => {
+            let v = f64::from_be_bytes(be_array(&raw).unwrap_or_else(|| unreadable()));
+            pg_float_text(v.is_nan(), v.is_infinite(), v.is_sign_negative(), &format!("{v:e}"), &v.to_string(), 15)
+        }
         Type::JSONB => match raw.split_first() {
             Some((1, rest)) => kryos_rt::string::utf8_or_panic(rest).to_string(),
             _ => unreadable(),
@@ -178,7 +184,12 @@ fn try_get_as_string(row: &postgres::Row, i: usize, ty: &Type) -> Option<String>
                 us => {
                     let days = us.div_euclid(86_400_000_000);
                     let rem = us.rem_euclid(86_400_000_000);
-                    format!("{} {}{tz}", format_date(days), format_time_of_day(rem))
+                    // PostgreSQL puts the era marker after the time and zone.
+                    let date = format_date(days);
+                    match date.strip_suffix(" BC") {
+                        Some(d) => format!("{d} {}{tz} BC", format_time_of_day(rem)),
+                        None => format!("{date} {}{tz}", format_time_of_day(rem)),
+                    }
                 }
             }
         }
@@ -200,6 +211,26 @@ fn try_get_as_string(row: &postgres::Row, i: usize, ty: &Type) -> Option<String>
         )),
     };
     Some(s)
+}
+
+/// A float in PostgreSQL's text form: shortest round-trip digits, `Infinity` /
+/// `-Infinity` / `NaN`, and `%g`-style exponent notation (`1e+300`, `1e-09`)
+/// when the decimal exponent is below -4 or at least `dig` (15 for float8, 6
+/// for float4). `sci` is the value's `{:e}` and `plain` its `Display` text.
+fn pg_float_text(nan: bool, inf: bool, neg: bool, sci: &str, plain: &str, dig: i64) -> String {
+    if nan {
+        return "NaN".to_string();
+    }
+    if inf {
+        return if neg { "-Infinity" } else { "Infinity" }.to_string();
+    }
+    let (mantissa, exp) = sci.split_once('e').unwrap_or((sci, "0"));
+    let exp: i64 = exp.parse().unwrap_or(0);
+    if (-4..dig).contains(&exp) {
+        return plain.to_string();
+    }
+    let sign = if exp < 0 { '-' } else { '+' };
+    format!("{mantissa}e{sign}{:02}", exp.abs())
 }
 
 /// `YYYY-MM-DD` for a day count since 2000-01-01 (proleptic Gregorian, `BC`
@@ -313,7 +344,7 @@ fn json_escape_into(out: &mut String, s: &str) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                // Control character — encode as \uXXXX
+                // Control character - encode as \uXXXX
                 out.push_str(&format!("\\u{:04x}", c as u32));
             }
             c => out.push(c),
@@ -431,7 +462,7 @@ pub unsafe extern "C" fn kryos_pg_query(
     }
     json.push(']');
 
-    // Leak the string as a C string (caller must free — but in Kryos it's
+    // Leak the string as a C string (caller must free - but in Kryos it's
     // captured by the _ks wrapper which copies it into a KryosString).
     let mut bytes = json.into_bytes();
     bytes.push(0); // NUL terminate

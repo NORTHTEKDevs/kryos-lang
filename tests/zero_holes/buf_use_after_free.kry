@@ -1,5 +1,5 @@
 // expect-rc: 98
-// expect-err: use of a freed or invalid buffer handle
+// expect-err: not a live buffer handle
 fn main() {
     let b = buf_new(4)
     buf_write_byte(b, 7)

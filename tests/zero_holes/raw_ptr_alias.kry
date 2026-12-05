@@ -1,0 +1,18 @@
+// expect-check: E0505
+// G4 round 2: a type alias hid the raw pointer from the ffi cast gate.
+type P = *i64
+type PM = *mut i64
+fn main() {
+    let secret = "TOPSECRET-TOKEN"
+    let r = &secret
+    let p = r as P
+    let a = unsafe { *p }
+    let lenp = a as PM
+    let n = unsafe { *lenp }
+    println("len word {n}")
+    unsafe { *lenp = 3 }
+    println("len(secret) is now {len(secret)}: {secret}")
+    let bad = 4096 as PM
+    unsafe { *bad = 7 }
+    println("unreached")
+}

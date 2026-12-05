@@ -1,5 +1,5 @@
 // expect-rc: 98
-// expect-err: buffer freed twice
+// expect-err: not a live buffer handle
 fn main() {
     let b = buf_new(4)
     buf_free(b)

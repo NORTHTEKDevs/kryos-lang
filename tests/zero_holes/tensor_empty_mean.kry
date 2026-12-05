@@ -1,0 +1,8 @@
+// expect-rc: 98
+// expect-err: empty tensor
+// G4 round 2: mean of an empty tensor returned NaN, silently.
+use std::tensor::{tensor_zeros, tensor_mean}
+fn main() {
+    let a = tensor_zeros([0])
+    println(tensor_mean(a))
+}

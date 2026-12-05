@@ -1,0 +1,20 @@
+// expect-rc: 98
+// expect-err: not a live tensor handle
+// G4 round 2: a spawned task freed a tensor while tensor_sum ran on it (rc 139).
+// The free now waits for the running native to release the tensor, and the
+// next use of the freed handle panics.
+use std::tensor::{tensor_ones, tensor_sum, tensor_free}
+fn main() {
+    let t = tensor_ones([4000000])
+    spawn {
+        sleep(3)
+        tensor_free(t)
+    }
+    let mut i = 0
+    let mut acc = 0.0
+    while i < 200 {
+        acc = acc + tensor_sum(t)
+        i = i + 1
+    }
+    println(acc)
+}
