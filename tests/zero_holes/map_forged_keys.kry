@@ -1,0 +1,6 @@
+// expect-check: E0110
+// G4-V2: map_keys on a non-map segfaulted.
+fn main() {
+    let k = map_keys(4096)
+    println(len(k))
+}

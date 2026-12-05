@@ -179,7 +179,7 @@ You do not need to `use` these - they're in the global namespace:
 | `args() -> [str]`                   | Command-line arguments.                        |
 | `env_get(key: str) -> str`          | Environment variable (`""` if unset).          |
 | `file_read(path: str) -> str`       | Read entire file as UTF-8. PANICS if missing/unreadable - probe with `file_exists` or use `std::fs::read_file` (throws). |
-| `file_write(path, content)`         | Write file. Does NOT create parent dirs.       |
+| `file_write(path, content)`         | Write file (creates missing parent dirs); `0` ok, `-1` error. |
 | `file_exists(path) -> i64`          | `1` if exists, `0` otherwise.                  |
 | `create_dir(path)`                  | Create directory (idempotent).                 |
 | `push(arr, item) -> [T]`            | Append in place, return the array handle. See the aliasing note below -- always write `arr = push(arr, item)`. |
@@ -279,7 +279,7 @@ Full histories, root causes, commit hashes, and resolved-bug narratives for ever
 4. No `null`/`nil` - use `Option<T>` from `std::option`.
 5. Tuple destructuring (`let (a, b) = ..`) and field access (`t.0`) work on both backends, mixed element types included.
 6. `arr[i]` accepts any integer index type (i8..u64) on native backends; the experimental `--backend wasm` still needs an explicit `as i64`.
-7. `file_write` does not create parent directories - call `create_dir(parent)` first.
+7. `file_write` creates missing parent directories; `append_file` does not (call `create_dir(parent)` first). Both return `0`/`-1` - check the status. `file_size` is `-1` for anything that is not a regular file.
 8. Top-level `let mut` may only call pure builtins (`env_get`, `args`); move calls to user functions into `main()`.
 9. Glob imports (`use std::os::*`) work and pull in every public symbol.
 10. `kryos run` (Cranelift) supports fewer codegen paths than LLVM - if `run` fails but `build --release` works, prefer `build --release`.

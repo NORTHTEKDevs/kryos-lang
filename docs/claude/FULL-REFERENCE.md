@@ -220,7 +220,7 @@ You do not need to `use` these — they're in the global namespace:
 | `args() -> [str]`                   | Command-line arguments.                        |
 | `env_get(key: str) -> str`          | Environment variable (`""` if unset).          |
 | `file_read(path: str) -> str`       | Read entire file as UTF-8. PANICS if missing/unreadable — probe with `file_exists` or use `std::fs::read_file` (throws). |
-| `file_write(path, content)`         | Write file. Does NOT create parent dirs.       |
+| `file_write(path, content)`         | Write file (creates missing parent dirs); `0` ok, `-1` error. |
 | `file_exists(path) -> i64`          | `1` if exists, `0` otherwise.                  |
 | `create_dir(path)`                  | Create directory (idempotent).                 |
 | `push(arr, item) -> [T]`            | Append in place, return the array handle. See the aliasing note below -- always write `arr = push(arr, item)`. |

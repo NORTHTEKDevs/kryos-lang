@@ -1,0 +1,14 @@
+// expect-rc: 98
+// expect-err: requires valid UTF-8
+// G5 Z09: kryos_fs_read returned null for a file holding invalid UTF-8, the
+// same as a missing file. It panics through the one decoder now.
+extern "C" {
+    fn kryos_fs_read(p: i64, n: i64) -> i64
+}
+
+@capabilities(ffi, fs:read)
+fn main() {
+    let path = "tests/zero_holes/z09_invalid_utf8.txt"
+    let h = kryos_fs_read(str_to_ptr(path), len(path))
+    println("unreachable " + to_string(h))
+}

@@ -1,0 +1,18 @@
+// expect-out: b locked: true
+// expect-rc: 98
+// expect-err: not a live
+// G4-V4: verifier probe d_mutex_aba (stale handle reached the object at the reused address).
+use std::sync::{Mutex, mutex_new}
+
+fn main() {
+    let a = mutex_new()
+    let al = a.lock()
+    let stale = al
+    al.drop()
+    let b = mutex_new()
+    let bl = b.lock()
+    println("b locked: {bl.is_locked()}")
+    stale.unlock()
+    let bl2 = b.lock()
+    println("b locked twice by one owner without blocking: {bl2.is_locked()}")
+}

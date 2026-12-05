@@ -1,0 +1,15 @@
+// expect-check: E0110
+// G4-V5: `self` rebound by a match-arm pattern.
+actor Holder {
+    n: i64
+    fn show(self, other: Holder) {
+        match other {
+            self => println("{self.n}")
+        }
+    }
+}
+fn main() {
+    let a = Holder()
+    a.show(Holder())
+    sleep(50)
+}

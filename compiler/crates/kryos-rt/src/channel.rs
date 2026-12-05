@@ -47,9 +47,8 @@ pub extern "C" fn kryos_chan_new(elem_size: usize) -> *mut u8 {
         closed: AtomicBool::new(false),
         ref_count: AtomicUsize::new(1),
     });
-    let handle = Box::into_raw(inner) as *mut u8;
-    LIVE_CHANNELS.insert(handle as usize);
-    handle
+    // G4-V4: the program sees a never-reused ID, not the address.
+    LIVE_CHANNELS.insert(Box::into_raw(inner) as usize) as *mut u8
 }
 
 /// Send data through a channel.
@@ -61,8 +60,8 @@ pub extern "C" fn kryos_chan_send(handle: *mut u8, data_ptr: *const u8, data_len
     if handle.is_null() || data_ptr.is_null() {
         return -1;
     }
-    LIVE_CHANNELS.require(handle as usize);
-    let inner = unsafe { &*(handle as *const ChannelInner) };
+    let addr = LIVE_CHANNELS.require(handle as usize);
+    let inner = unsafe { &*(addr as *const ChannelInner) };
 
     if inner.closed.load(Ordering::Acquire) {
         return -1;
@@ -97,8 +96,8 @@ pub extern "C" fn kryos_chan_recv(handle: *mut u8, buf_ptr: *mut u8, buf_len: us
     if handle.is_null() || buf_ptr.is_null() {
         return -1;
     }
-    LIVE_CHANNELS.require(handle as usize);
-    let inner = unsafe { &*(handle as *const ChannelInner) };
+    let addr = LIVE_CHANNELS.require(handle as usize);
+    let inner = unsafe { &*(addr as *const ChannelInner) };
 
     let mut queue = match inner.queue.lock() {
         Ok(q) => q,
@@ -138,8 +137,8 @@ pub extern "C" fn kryos_chan_try_recv(handle: *mut u8, buf_ptr: *mut u8, buf_len
     if handle.is_null() || buf_ptr.is_null() {
         return -1;
     }
-    LIVE_CHANNELS.require(handle as usize);
-    let inner = unsafe { &*(handle as *const ChannelInner) };
+    let addr = LIVE_CHANNELS.require(handle as usize);
+    let inner = unsafe { &*(addr as *const ChannelInner) };
 
     let mut queue = match inner.queue.lock() {
         Ok(q) => q,
@@ -171,8 +170,8 @@ pub extern "C" fn kryos_chan_close(handle: *mut u8) {
     if handle.is_null() {
         return;
     }
-    LIVE_CHANNELS.require(handle as usize);
-    let inner = unsafe { &*(handle as *const ChannelInner) };
+    let addr = LIVE_CHANNELS.require(handle as usize);
+    let inner = unsafe { &*(addr as *const ChannelInner) };
     inner.closed.store(true, Ordering::Release);
     inner.not_empty.notify_all();
 }
@@ -184,14 +183,14 @@ pub extern "C" fn kryos_chan_drop(handle: *mut u8) {
     if handle.is_null() {
         return;
     }
-    LIVE_CHANNELS.require(handle as usize);
-    let inner = unsafe { &*(handle as *const ChannelInner) };
+    let addr = LIVE_CHANNELS.require(handle as usize);
+    let inner = unsafe { &*(addr as *const ChannelInner) };
     let prev = inner.ref_count.fetch_sub(1, Ordering::Release);
     if prev == 1 {
         std::sync::atomic::fence(Ordering::Acquire);
         LIVE_CHANNELS.remove(handle as usize);
         unsafe {
-            drop(Box::from_raw(handle as *mut ChannelInner));
+            drop(Box::from_raw(addr as *mut ChannelInner));
         }
     }
 }
@@ -204,8 +203,8 @@ pub extern "C" fn kryos_chan_is_closed(handle: *mut u8) -> i32 {
     if handle.is_null() {
         return -1;
     }
-    LIVE_CHANNELS.require(handle as usize);
-    let inner = unsafe { &*(handle as *const ChannelInner) };
+    let addr = LIVE_CHANNELS.require(handle as usize);
+    let inner = unsafe { &*(addr as *const ChannelInner) };
     if inner.closed.load(Ordering::Acquire) {
         1
     } else {
@@ -219,8 +218,8 @@ pub extern "C" fn kryos_chan_clone(handle: *mut u8) -> *mut u8 {
     if handle.is_null() {
         return std::ptr::null_mut();
     }
-    LIVE_CHANNELS.require(handle as usize);
-    let inner = unsafe { &*(handle as *const ChannelInner) };
+    let addr = LIVE_CHANNELS.require(handle as usize);
+    let inner = unsafe { &*(addr as *const ChannelInner) };
     inner.ref_count.fetch_add(1, Ordering::Relaxed);
     handle
 }

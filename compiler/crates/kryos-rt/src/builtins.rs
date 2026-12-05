@@ -1603,9 +1603,11 @@ pub extern "C" fn kryos_builtin_file_size(path_handle: i64) -> i64 {
         let slice = std::slice::from_raw_parts(data, len);
         crate::string::utf8_or_panic(slice)
     };
+    // Ledger G5 T03: a directory (or any non-regular file) reported a size
+    // (0 for a directory on Windows) against this function's contract.
     match std::fs::metadata(path_str) {
-        Ok(m) => m.len() as i64,
-        Err(_) => -1,
+        Ok(m) if m.is_file() => m.len() as i64,
+        _ => -1,
     }
 }
 

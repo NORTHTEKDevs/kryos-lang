@@ -1,0 +1,7 @@
+// expect-check: E0100
+// G4-V2: a tensor handle passed as a map (kind confusion) segfaulted.
+use std::tensor::{tensor_zeros}
+fn main() {
+    let t = tensor_zeros([2, 2])
+    map_delete(t, 0)
+}

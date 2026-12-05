@@ -1,0 +1,25 @@
+// expect-check: E0110
+// G4-V6: a user trait impl on an actor type read its state from outside the mailbox (was rc 139).
+actor Holder {
+    n: i64
+    fn bump(self) {
+        self.n = self.n + 41
+    }
+}
+
+trait Peek {
+    fn peek(self: Self) -> i64
+}
+
+impl Peek for Holder {
+    fn peek(self: Holder) -> i64 {
+        return self.n
+    }
+}
+
+fn main() {
+    let h = Holder()
+    h.bump()
+    sleep(50)
+    println("peek {h.peek()}")
+}

@@ -46,9 +46,8 @@ pub extern "C" fn kryos_mutex_new() -> *mut u8 {
     let km = Box::new(KryosMutex {
         locked: AtomicBool::new(false),
     });
-    let handle = Box::into_raw(km) as *mut u8;
-    LIVE_MUTEXES.insert(handle as usize);
-    handle
+    // G4-V4: a never-reused ID, not the address.
+    LIVE_MUTEXES.insert(Box::into_raw(km) as usize) as *mut u8
 }
 
 // ---------------------------------------------------------------------------
@@ -96,7 +95,8 @@ pub extern "C" fn kryos_mutex_lock(mutex: *mut u8) -> i32 {
     if mutex.is_null() {
         return -1;
     }
-    LIVE_MUTEXES.require(mutex as usize);
+    // The self-held bookkeeping keys on the address, as `release_lock` does.
+    let mutex = LIVE_MUTEXES.require(mutex as usize) as *mut u8;
     let key = mutex as usize;
     let already_held = HELD_MUTEX_LOCKS.with(|m| {
         let mut m = m.borrow_mut();
@@ -159,8 +159,7 @@ pub extern "C" fn kryos_mutex_unlock(mutex: *mut u8) -> i32 {
     if mutex.is_null() {
         return -1;
     }
-    LIVE_MUTEXES.require(mutex as usize);
-    release_lock(mutex)
+    release_lock(LIVE_MUTEXES.require(mutex as usize) as *mut u8)
 }
 
 /// Releases a lock word. Shared by `kryos_mutex_unlock` and the closure-call
@@ -536,8 +535,8 @@ pub extern "C" fn kryos_mutex_drop(mutex: *mut u8) {
     // tight `mutex_new()`/`.drop()` loop can and does reuse the allocator's
     // last-freed address) could inherit a stale "already held" entry from
     // an unrelated prior mutex and falsely panic on its very first lock().
+    let mutex = LIVE_MUTEXES.take(mutex as usize) as *mut u8;
     let key = mutex as usize;
-    LIVE_MUTEXES.take(key);
     HELD_MUTEX_LOCKS.with(|m| {
         m.borrow_mut().remove(&key);
     });

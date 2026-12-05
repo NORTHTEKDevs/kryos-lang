@@ -1,0 +1,14 @@
+// expect-check: E0110
+// G4-V6: inside a handler, another instance of the same actor is another
+// mailbox: only `self.<field>` is the handler's own state.
+actor Holder {
+    n: i64
+    fn peek(self, other: Holder) {
+        println(other.n)
+    }
+}
+fn main() {
+    let a = Holder()
+    a.peek(Holder())
+    sleep(50)
+}

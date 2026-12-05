@@ -312,6 +312,9 @@ pub struct LoweringContext {
     current_ret_ty: MirType,
     /// Structs annotated with `@copy` - forwarded to `MirModule` for codegen.
     copy_structs: HashSet<String>,
+    /// `@opaque` stdlib handle structs: printed as `Name(<opaque>)`, never
+    /// field by field (G4-V7: `println("{r}")` showed a Regex's raw handle).
+    opaque_structs: HashSet<String>,
     owned_reg_len: usize,
     /// Locals hidden from name resolution after their enclosing scope exits.
     /// Prevents inner-scope variables from shadowing outer ones after the
@@ -626,6 +629,7 @@ impl LoweringContext {
             current_self_type: None,
             current_impl_generics: Vec::new(),
             copy_structs: HashSet::new(),
+            opaque_structs: HashSet::new(),
             owned_reg_len: usize::MAX,
             hidden_locals: HashSet::new(),
             partial_moved_locals: HashSet::new(),
@@ -1743,6 +1747,9 @@ pub fn lower_module_with_lambda_params(
                         }
                     }
                     ctx.struct_defs.insert(name.clone(), field_list);
+                }
+                if annotations.iter().any(|a| a.name == "opaque") {
+                    ctx.opaque_structs.insert(name.clone());
                 }
                 if annotations.iter().any(|a| a.name == "copy") {
                     ctx.copy_structs.insert(name.clone());
@@ -26553,6 +26560,10 @@ fn ensure_fmt_helper(ctx: &mut LoweringContext, ty: &MirType) -> Option<String> 
                 acc = add(acc, fmt(f, e));
             }
             vec![ret(add(acc, lit(")")))]
+        }
+        MirType::Struct(n) if ctx.opaque_structs.contains(n.split("___").next().unwrap_or(n)) => {
+            let shown = n.split("___").next().unwrap_or(n);
+            vec![ret(lit(&format!("{shown}(<opaque>)")))]
         }
         MirType::Struct(n) => {
             let fields = ctx.struct_defs.get(n).cloned().unwrap_or_default();

@@ -10,8 +10,7 @@ static LIVE_REGEXES: kryos_rt::live_handles::LiveHandles = kryos_rt::live_handle
 
 /// The regex behind a handle; a forged or freed handle panics.
 pub(crate) fn regex_at<'a>(handle: usize) -> &'a Regex {
-    LIVE_REGEXES.require(handle);
-    unsafe { &*(handle as *const Regex) }
+    unsafe { &*(LIVE_REGEXES.require(handle) as *const Regex) }
 }
 
 /// Compiles a regex pattern, returning an opaque pointer.
@@ -26,9 +25,8 @@ pub extern "C" fn kryos_regex_new(pattern_ptr: *const u8, pattern_len: usize) ->
     let pattern = kryos_rt::string::utf8_or_panic(pattern);
     match Regex::new(pattern) {
         Ok(re) => {
-            let handle = Box::into_raw(Box::new(re)) as *mut u8;
-            LIVE_REGEXES.insert(handle as usize);
-            handle
+            // G4-V4: a never-reused ID, not the address.
+            LIVE_REGEXES.insert(Box::into_raw(Box::new(re)) as usize) as *mut u8
         }
         Err(_) => std::ptr::null_mut(),
     }
@@ -411,9 +409,9 @@ pub extern "C" fn kryos_regex_drop(re: *mut u8) {
     if re.is_null() {
         return;
     }
-    LIVE_REGEXES.take(re as usize);
+    let addr = LIVE_REGEXES.take(re as usize);
     unsafe {
-        let _ = Box::from_raw(re as *mut Regex);
+        let _ = Box::from_raw(addr as *mut Regex);
     }
 }
 

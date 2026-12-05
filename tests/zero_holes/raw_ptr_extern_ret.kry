@@ -1,0 +1,11 @@
+// expect-check: E0506
+// G4-V1: an ambient native hand-declared to return a raw pointer hands the
+// caller a dereferenceable address; a pointer-typed user extern needs ffi.
+extern {
+    fn kryos_time_now_millis() -> *i64
+}
+fn main() {
+    let p = kryos_time_now_millis()
+    let v = unsafe { *p }
+    println(v)
+}

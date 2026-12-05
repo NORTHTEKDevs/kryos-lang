@@ -1,0 +1,13 @@
+// expect-out: 42 | 7 | ok
+// G4-V1 control: `unsafe { }` as a plain block, reference deref, and a
+// pointer cast under @capabilities(ffi) stay accepted.
+@capabilities(ffi)
+fn main() {
+    let a = unsafe { 40 + 2 }
+    println(a)
+    let x = 7
+    let r = &x
+    println(*r)
+    let p = 0 as *i64
+    println("ok")
+}

@@ -1,10 +1,13 @@
-# optional argv[2] = hex of the column NAME (default "a"); argv[3] = "err" answers Parse with an ErrorResponse.
+# optional argv[2] = hex of the column NAME (default "a"); argv[3] = "err" answers Parse with an ErrorResponse,
+# "null" sends SQL NULL; argv[4] = the column type OID (default 25, text).
 # one-shot fake postgres wire server: argv[1] = hex of the TEXT column bytes; prints its port, serves ONE
 # connection (startup, then simple or extended queries), exits. Result: one TEXT column "a" (oid 25), one row.
 import socket, struct, sys
 val = bytes.fromhex(sys.argv[1])
 name = bytes.fromhex(sys.argv[2]) if len(sys.argv) > 2 else b"a"
 err = len(sys.argv) > 3 and sys.argv[3] == "err"
+oid = int(sys.argv[4]) if len(sys.argv) > 4 else 25  # column type OID; the value hex is its BINARY encoding
+null = len(sys.argv) > 3 and sys.argv[3] == "null"  # the one row holds SQL NULL
 s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(1)
 print(s.getsockname()[1], flush=True)
 s.settimeout(60)
@@ -26,8 +29,8 @@ def msg(t, body=b""):
 def ps(k, v):
     return msg(b"S", k + b"\0" + v + b"\0")
 
-RD = msg(b"T", struct.pack(">H", 1) + name + b"\0" + struct.pack(">IhIhih", 0, 0, 25, -1, -1, 0))
-DR = msg(b"D", struct.pack(">H", 1) + struct.pack(">i", len(val)) + val)
+RD = msg(b"T", struct.pack(">H", 1) + name + b"\0" + struct.pack(">IhIhih", 0, 0, oid, -1, -1, 0))
+DR = msg(b"D", struct.pack(">H", 1) + (struct.pack(">i", -1) if null else struct.pack(">i", len(val)) + val))
 RQ = msg(b"Z", b"I")
 try:
     n = struct.unpack(">I", rd(4))[0]

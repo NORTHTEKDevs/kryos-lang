@@ -117,9 +117,28 @@ pub fn check_raw_memory_direct(module: &Module) -> Vec<Diagnostic> {
                     // `kryos_ffi_*` and `kryos_ptr_*` natives, the allocators,
                     // and every native nobody classified -- B4) is the same
                     // authority as the builtins above, reached by the other door.
-                    || is_ffi_extern_diagnostic(d))
+                    || is_ffi_extern_diagnostic(d)
+                    || d.message.starts_with("raw pointer cast"))
         })
         .collect()
+}
+
+/// Whether a written type names a raw pointer (`*T` / `*mut T`) at any depth.
+fn type_expr_has_pointer(t: &TypeExpr) -> bool {
+    match t {
+        TypeExpr::Pointer { .. } => true,
+        TypeExpr::Generic { args, .. } => args.iter().any(type_expr_has_pointer),
+        TypeExpr::Tuple { elements, .. } => elements.iter().any(type_expr_has_pointer),
+        TypeExpr::Function { params, ret, .. } => {
+            params.iter().any(type_expr_has_pointer) || type_expr_has_pointer(ret)
+        }
+        TypeExpr::Array { element: inner, .. }
+        | TypeExpr::Optional { inner, .. }
+        | TypeExpr::Reference { inner, .. }
+        | TypeExpr::Shared { inner, .. }
+        | TypeExpr::Weak { inner, .. } => type_expr_has_pointer(inner),
+        _ => false,
+    }
 }
 
 /// An E0506 "extern function `kryos_..` requires `ffi` capability" finding. A
@@ -955,6 +974,9 @@ struct CapabilityChecker {
     /// deny-by-default bypass (declared top-level, called from unannotated
     /// code, no capability ever demanded).
     extern_fns: std::collections::HashSet<String>,
+    /// The extern-declared functions whose declared signature names a raw
+    /// pointer type (`*T` / `*mut T`) anywhere (G4-V1).
+    pointer_externs: std::collections::HashSet<String>,
     /// Names bound as LOCALS (params + let/for/match/catch bindings) in the
     /// function currently being checked. A value-position identifier in this
     /// set is a local variable, NOT a function reference, so it must not be
@@ -1270,6 +1292,7 @@ impl CapabilityChecker {
             diagnostics: Vec::new(),
             fn_capabilities: HashMap::new(),
             extern_fns: std::collections::HashSet::new(),
+            pointer_externs: std::collections::HashSet::new(),
             current_locals: std::collections::HashSet::new(),
             defined_fns: std::collections::HashSet::new(),
             declared_type_names: std::collections::HashSet::new(),
@@ -1881,6 +1904,13 @@ impl CapabilityChecker {
         if !self.extern_fns.contains(name) {
             return None;
         }
+        // G4-V1: a user extern that declares a raw-pointer parameter or return
+        // turns whatever integer the native returns into a dereferenceable
+        // address (`extern { fn kryos_time_now_millis() -> *i64 }`); that is
+        // ffi authority whatever the native is.
+        if crate::model::raw_memory_gated() && self.pointer_externs.contains(name) {
+            return Some(Capability::Ffi);
+        }
         match name.strip_prefix("kryos_") {
             Some(stripped) => match required_capability_for_native_symbol(stripped) {
                 // C05: an AMBIENT native is authority-free only on the handles
@@ -1934,8 +1964,19 @@ impl CapabilityChecker {
             match d {
                 Decl::Extern { items, .. } => {
                     for item in items {
-                        if let Decl::Function { name, .. } = item {
+                        if let Decl::Function {
+                            name,
+                            params,
+                            ret_ty,
+                            ..
+                        } = item
+                        {
                             self.extern_fns.insert(name.clone());
+                            if params.iter().any(|p| p.ty.as_ref().is_some_and(type_expr_has_pointer))
+                                || ret_ty.as_ref().is_some_and(type_expr_has_pointer)
+                            {
+                                self.pointer_externs.insert(name.clone());
+                            }
                         }
                     }
                 }
@@ -7922,7 +7963,28 @@ impl CapabilityChecker {
             | Expr::UnsafeBlock { body, .. } => {
                 self.check_block(body);
             }
-            Expr::Cast { expr, .. } => {
+            Expr::Cast { expr, ty, span } => {
+                // G4-V1: a cast to a raw pointer type is the only way user code
+                // gets a raw pointer (no stdlib function or builtin returns one),
+                // and `unsafe { *p }` / `unsafe { *p = v }` then read and write
+                // any address. The cast is the authority: `ffi` in user code.
+                if crate::model::raw_memory_gated()
+                    && type_expr_has_pointer(ty)
+                    && (self.strict_mode() || self.has_annotated_scope())
+                {
+                    if let Some(caps) = self.current_caps() {
+                        if !caps.satisfies_required(&Capability::Ffi) {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    "raw pointer cast `as *T` requires `ffi` capability: it turns any value into a readable and writable address".to_string(),
+                                )
+                                .with_label(*span, "requires `ffi`")
+                                .with_note("add `@capabilities(ffi)` to the enclosing function or actor")
+                                .with_code(kryos_errors::codes::E0505),
+                            );
+                        }
+                    }
+                }
                 self.check_expr(expr);
             }
             Expr::Block { block, .. } => {

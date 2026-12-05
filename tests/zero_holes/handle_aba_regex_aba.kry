@@ -1,0 +1,12 @@
+// expect-rc: 98
+// expect-err: not a live
+// G4-V4: verifier probe d_regex_aba (stale handle reached the object at the reused address).
+use std::re::{Regex, compile}
+
+fn main() {
+    let r = compile("^a+$")
+    let stale = r
+    r.drop()
+    let s = compile("^b+$")
+    println("stale ^a+$ matches bbb: {stale.is_match("bbb")}")
+}

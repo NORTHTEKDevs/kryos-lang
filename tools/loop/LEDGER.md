@@ -13371,3 +13371,45 @@ Decisions made inside the rules (no owner question needed):
 - C04 (four latent items from the assault_f1_f3 entry), each with a fixture under tests/zero_holes/cap_c04_*: (1) an actor handler declared with an explicit `self` was treated as receiver-less by the hot-argument index (`has_receiver_slot` in kryos-capabilities checker.rs now reads the handler's own params), so the call-site E0507 is restored beside the row layer's E0110; (2) reading or writing an actor's state field from outside its handlers is E0110 (passed check, failed at run time rc 5); (3) `let self = ..` is E0110; (4) ruling: a default parameter value is a parse error E0009 (it parsed but was never applied, and the capability layer read a missing argument as the default; no source in the repo uses one).
 - C03 ruling (hardening, no reproducer): `convergence_stamp` now includes `deferred_input_stores` and `lambda_input_stores` (sorted, tagged sections). The ledger never produced a program that converges early through them, so there is no RED fixture; including them can only add rounds, never accept more.
 - Validation chain_f: pin2 803/0, conformance 129/129, bootstrap 16/16, oracle ALL PASS; type_soundness, no_double_free, enum_array_push, minilisp, leakmode_unwind, value_copy_leak_pin, fmt_deep_leak_pin, security_gate, escape_status (0 escaping), check-escapes-documented, check-threat-model-claims, bypass_gate, authority_surface, inferred_soundness, capability_matrix (0 escapes / 75 shapes), diagnostics_gate all pass; zero_holes 152/152; cargo test -p kryos-parser -p kryos-capabilities green.
+
+## 2026-12-04 v1.4 zero-holes: G5 runtime API honesty, G4 verifier round 1 (V1-V7)
+
+### G5
+- Z10 `pg_query` query error: loud panic `postgres: query failed: <message> (<code>)`.
+  Ruling: a panic, not a Result -- pg_query has no error channel in its signature, and a native
+  throw is not reliable on AOT; changing the return type would break every caller -- cost if
+  wrong: a program that wanted to recover from a bad query must now validate before calling.
+- Z08 postgres columns: every supported type decoded from its binary form to PostgreSQL's text
+  form (bool, int2/4/8, oid, float4/8, json/jsonb/xml, numeric incl. NaN/Infinity and dscale,
+  date/time/timestamp/timestamptz incl. infinity and BC, uuid, bytea `\x..`). SQL NULL stays null.
+  Any other type, and any malformed value, panics naming the column and type.
+  Ruling: unknown types panic with a `::text` hint instead of guessing -- cost if wrong: a query
+  on an exotic type needs a cast it did not need before (it read null before, silently).
+  Pin: tests/postgres_types_pin.sh (22 cases x JIT/AOT, 44 ok).
+- Z09 `fs_read`: NotFound -> 0 (unchanged); any other error (directory, permission, invalid UTF-8)
+  panics with the path. Fixtures z09_*.
+- T03: only `file_size` was wrong (a directory reported 65536); now -1 for anything that is not a
+  regular file. The status-returning builtins already return 0/-1. `file_write` creates missing
+  parent dirs -- the docs said otherwise; docs corrected, behavior kept. Fixture t03_file_size_dir.
+
+### G4 verifier round 1 (7 confirmed findings, all reproduced, all fixed RED->GREEN on 3 backends)
+- V1 CRITICAL: raw pointer cast + `unsafe` deref = arbitrary read/write with no capability.
+  Fix: in user modules a cast to a raw pointer type needs `ffi` (E0505), and a user extern whose
+  declared signature names a raw pointer needs `ffi` (E0506). No stdlib function or builtin returns
+  a raw pointer, so the cast and the extern are the only sources.
+  Ruling: gate the pointer SOURCE, not `unsafe { }` -- unsafe blocks are used as plain blocks by
+  existing controls and THREAT-MODEL G8 says they grant no authority -- cost if wrong: a pointer
+  source I missed would still be derefable; the verifier round re-probes this.
+- V2: map_has / map_delete take a real `map<K, V>` (generic builtin signature); map_keys / keys
+  reject a non-map. Kind confusion (tensor as map) is now E0100.
+- V3: tensor_cross_entropy accepts only 1-D or 2-D logits, rejects empty logits, and panics on a
+  target that is not a class index (it silently skipped the sample).
+- V4: handle tables. Mutex, channel, regex and tensor handles are never-reused IDs from one
+  process-wide counter mapped to the address, not the address itself. A freed handle can no
+  longer alias a later object at a recycled address; AtomicInt is covered because every method
+  locks its (now ID-checked) mutex first.
+- V5: `self` bound by any pattern (destructuring let, match arm) is E0110.
+- V6: actor state is reachable only as `self.<field>` inside that actor's own handlers: struct
+  patterns naming an actor, user impl/trait blocks on an actor type, and `other.n` on another
+  instance inside a handler are E0110.
+- V7: an `@opaque` struct prints as `Name(<opaque>)` on every print path (fmt helper).

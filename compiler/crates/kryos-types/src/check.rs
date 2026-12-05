@@ -411,6 +411,10 @@ pub struct TypeChecker {
     /// `resolve_actor_self_field_invoke_caps`); this is the same rule applied
     /// to the row.
     current_actor_fn_state_fields: std::collections::HashSet<String>,
+    /// The actor whose handler body is being checked (G4-V6). Only its own
+    /// handlers may read or destructure its state; a user `impl`/trait block
+    /// on the actor type sets `current_self_type` but not this.
+    current_actor_handler: Option<String>,
     /// `KRYOS_DUMP_FN_EFFECTS=1` debug dump, read once at construction.
     /// When set, every declared function and lambda literal's FINAL
     /// (fully `resolve_cap_row`-resolved) capability row is recorded here
@@ -1136,6 +1140,7 @@ impl TypeChecker {
             pending_cap_var_ids: Vec::new(),
             cap_accum_stack: Vec::new(),
             current_actor_fn_state_fields: std::collections::HashSet::new(),
+            current_actor_handler: None,
             dump_fn_effects: std::env::var("KRYOS_DUMP_FN_EFFECTS")
                 .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
             cap_effects_log: Vec::new(),
@@ -4693,6 +4698,7 @@ impl TypeChecker {
                 };
                 let prev_self = self.current_self_type.take();
                 self.current_self_type = Some(actor_ty.clone());
+                let prev_actor_handler = self.current_actor_handler.replace(name.clone());
                 let prev_fn_state = std::mem::take(&mut self.current_actor_fn_state_fields);
                 for f in state_fields.iter() {
                     let fty = self.resolve_type_expr(&f.ty);
@@ -4798,6 +4804,7 @@ impl TypeChecker {
                     self.env.pop_scope();
                 }
                 self.current_self_type = prev_self;
+                self.current_actor_handler = prev_actor_handler;
                 self.current_actor_fn_state_fields = prev_fn_state;
             }
             Decl::Impl {
@@ -6315,6 +6322,7 @@ impl TypeChecker {
             }
             Some(Pattern::Struct { name: pat_name, fields: pat_fields, span: pat_span }) => {
                 self.check_opaque_access(pat_name, "a destructuring pattern", *pat_span);
+                self.check_actor_private(pat_name, "its state (a destructuring pattern)", false, *pat_span);
                 // Reachable only NESTED inside a tuple pattern (`let
                 // (Holder { a, n }, x) = (Holder { .. }, 9)`) -- a
                 // top-level `let Name { .. } = ..` does not parse as a
@@ -6462,6 +6470,22 @@ impl TypeChecker {
         }
     }
 
+    /// C04(2) / G4-V6: an actor's state is private to its own handlers. A
+    /// field access, or a struct pattern naming the actor, anywhere else (free
+    /// functions, other actors, a user `impl`/trait block on the actor type)
+    /// read the actor's memory from outside its mailbox and crashed at run time.
+    /// Inside a handler only `self.<field>` is allowed: another instance of
+    /// the same actor (`other.n`) is another mailbox's memory.
+    fn check_actor_private(&mut self, name: &str, what: &str, via_self: bool, span: Span) {
+        let own = via_self && self.current_actor_handler.as_deref() == Some(name);
+        if self.actor_names.contains(name) && !own {
+            self.error(
+                format!("`{name}` is an actor: {what} is private to its handlers; send it a message instead"),
+                span,
+            );
+        }
+    }
+
     fn bind_pattern(&mut self, pattern: &Pattern, subject_ty: &Type) {
         let fresh_dup_scope = self.pattern_dup_seen.is_none();
         if fresh_dup_scope {
@@ -6496,6 +6520,16 @@ impl TypeChecker {
                 mutable,
                 span,
             } => {
+                // G4-V5: `self` names the receiver; a destructuring `let`, a
+                // match arm or a `for` pattern rebinding it defeats the same
+                // actor/deny! assumptions the bare `let self` check protects.
+                if name == "self" {
+                    self.error(
+                        "`self` cannot be rebound by a pattern; bind the value to another name"
+                            .to_string(),
+                        *span,
+                    );
+                }
                 // Duplicate-binding detection: record every GENUINE binding
                 // in the top-level pattern's map and reject a repeat
                 // (`let (a, a) = ..`, `P(x, x) => ..`) -- the last duplicate
@@ -6579,6 +6613,7 @@ impl TypeChecker {
             }
             Pattern::Struct { name, fields, span } => {
                 self.check_opaque_access(name, "a destructuring pattern", *span);
+                self.check_actor_private(name, "its state (a destructuring pattern)", false, *span);
                 for (_field_name, pat) in fields {
                     let tv = self.engine.fresh_var();
                     self.bind_pattern_with_mut(pat, &tv, outer_mut);
@@ -9748,18 +9783,8 @@ impl TypeChecker {
                         // C04(2): actor state is private. Reading or writing a
                         // field from outside the actor's own handlers passed
                         // check and failed at run time.
-                        let inside_own_actor = matches!(
-                            &self.current_self_type,
-                            Some(Type::Struct { name: n, .. }) if *n == name
-                        );
-                        if self.actor_names.contains(&name) && !inside_own_actor {
-                            self.error(
-                                format!(
-                                    "`{name}` is an actor: its state field `{field}` is private to its handlers; send it a message instead"
-                                ),
-                                *span,
-                            );
-                        }
+                        let via_self = matches!(object.as_ref(), Expr::Identifier { name: n, .. } if n == "self");
+                        self.check_actor_private(&name, &format!("its state field `{field}`"), via_self, *span);
                     }
                 }
                 // FAIL-CLOSED for fn-bearing ACTOR STATE (LEDGER item 32).
@@ -10201,11 +10226,25 @@ impl TypeChecker {
                                 if let Some(arg0) = args.first() {
                                     let arg0_ty = self.infer_expr(arg0);
                                     let mt = self.engine.resolve(&arg0_ty);
-                                    if let Type::Map { key, .. } = mt {
-                                        return Type::Array {
-                                            element: key,
-                                            size: None,
-                                        };
+                                    match mt {
+                                        Type::Map { key, .. } => {
+                                            return Type::Array {
+                                                element: key,
+                                                size: None,
+                                            };
+                                        }
+                                        Type::Error | Type::Var(_) => {}
+                                        // G4-V2: an integer or another handle
+                                        // passed as the map was dereferenced
+                                        // by the runtime (segfault).
+                                        other => {
+                                            let fname = callee_name_str.as_deref().unwrap_or("");
+                                            self.error(
+                                                format!("`{fname}` expects a map; found `{other}`"),
+                                                arg0.span(),
+                                            );
+                                            return Type::Error;
+                                        }
                                     }
                                 }
                             }
@@ -13399,14 +13438,25 @@ fn type_check_with_lambda_params_inner(
     // E0100 even though the MIR dispatches to kryos_map_has / _str by the
     // map's key type -- map_has was the one remaining holdout of the three
     // key-membership builtins).
+    // G4-V2: the map parameter is a real `map<K, V>` (it was the lenient
+    // `any`, so `map_has(4096, 1)` and a tensor handle passed as a map reached
+    // the runtime and dereferenced the integer).
+    let (map_has_k, map_has_v) = {
+        let k = checker.engine.fresh_var();
+        let v = checker.engine.fresh_var();
+        match (k, v) {
+            (Type::Var(a), Type::Var(b)) => (a, b),
+            _ => unreachable!(),
+        }
+    };
     checker.env.define_function(FunctionSig {
         name: "map_has".to_string(),
-        generic_params: vec![],
-        generic_var_ids: vec![],
+        generic_params: vec!["K".to_string(), "V".to_string()],
+        generic_var_ids: vec![map_has_k, map_has_v],
         generic_cap_var_ids: vec![],
         own_cap_var: checker.builtin_cap_var,
         params: vec![
-            ("m".to_string(), Type::Error),
+            ("m".to_string(), Type::Map { key: Box::new(Type::Var(map_has_k)), value: Box::new(Type::Var(map_has_v)) }),
             ("key".to_string(), Type::Error),
         ],
         ret: Type::Bool,
@@ -13417,17 +13467,28 @@ fn type_check_with_lambda_params_inner(
     // `key: str` rejected `map_delete(int_map, 1)` with E0100, even though
     // the MIR dispatches to kryos_map_delete / _str by the map's key type).
     // Returns the map handle for `m = map_delete(m, k)`.
+    // G4-V2: the map parameter is a real `map<K, V>` (it was the lenient
+    // `any`, so `map_delete(4096, 1)` and a tensor handle passed as a map reached
+    // the runtime and dereferenced the integer).
+    let (map_delete_k, map_delete_v) = {
+        let k = checker.engine.fresh_var();
+        let v = checker.engine.fresh_var();
+        match (k, v) {
+            (Type::Var(a), Type::Var(b)) => (a, b),
+            _ => unreachable!(),
+        }
+    };
     checker.env.define_function(FunctionSig {
         name: "map_delete".to_string(),
-        generic_params: vec![],
-        generic_var_ids: vec![],
+        generic_params: vec!["K".to_string(), "V".to_string()],
+        generic_var_ids: vec![map_delete_k, map_delete_v],
         generic_cap_var_ids: vec![],
         own_cap_var: checker.builtin_cap_var,
         params: vec![
-            ("m".to_string(), Type::Error),
+            ("m".to_string(), Type::Map { key: Box::new(Type::Var(map_delete_k)), value: Box::new(Type::Var(map_delete_v)) }),
             ("key".to_string(), Type::Error),
         ],
-        ret: Type::Error,
+        ret: Type::Map { key: Box::new(Type::Var(map_delete_k)), value: Box::new(Type::Var(map_delete_v)) },
     });
 
     // map_keys(m) -> [str]

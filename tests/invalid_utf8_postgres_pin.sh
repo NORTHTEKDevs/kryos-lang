@@ -38,8 +38,9 @@ for m in JIT AOT; do
         echo "  FAIL: good_name $m (rc=$rc, want [{\"café\":\"x\"}])"; printf '%s
 ' "$out" | head -4 | sed 's/^/    got: /'; fail=1; fi
     run_case 78 61 err "${cmd[@]}"
-    if [ "$rc" -eq 0 ] && [ "$out" = '[]' ]; then echo "  ok   query_error_stays_empty $m"; else
-        echo "  FAIL: query_error_stays_empty $m (rc=$rc, want [] rc 0)"; printf '%s
+    # v1.4 G5 Z10: a failed query is loud (it read as [] before, the same as no rows).
+    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "query failed: syntax error" && ! printf '%s' "$out" | grep -q '^\['; then echo "  ok   query_error_is_loud $m"; else
+        echo "  FAIL: query_error_is_loud $m (rc=$rc, want a loud query failure)"; printf '%s
 ' "$out" | head -4 | sed 's/^/    got: /'; fail=1; fi
 done
 [ "$fail" -eq 0 ] && echo "invalid-utf8-postgres pin: ok"

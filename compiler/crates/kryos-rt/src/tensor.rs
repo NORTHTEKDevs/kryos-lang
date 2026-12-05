@@ -1,4 +1,4 @@
-//! KryosTensor — N-dimensional f64 tensor with shape tracking,
+//! KryosTensor - N-dimensional f64 tensor with shape tracking,
 //! element-wise ops, reductions, linear algebra, and ML primitives.
 //!
 //! Every tensor is heap-allocated. Functions are `#[no_mangle] extern "C"`
@@ -45,10 +45,15 @@ fn shape_layout(ndim: usize) -> Layout {
 /// native checks the handle is one this runtime allocated and has not freed
 /// before it dereferences it (LEDGER B9: an unchecked handle read and wrote
 /// arbitrary memory, and freed arbitrary addresses, with no capability).
-fn live_tensors() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
-    static LIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
-        std::sync::OnceLock::new();
-    LIVE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+///
+/// G4-V4: the handle is a never-reused ID from [`crate::live_handles`], not
+/// the tensor's address, so a freed handle cannot alias the next tensor
+/// allocated at the same address.
+static LIVE_TENSORS: crate::live_handles::LiveHandles = crate::live_handles::LiveHandles::new("tensor");
+
+/// Registers a freshly built tensor and returns the handle the program sees.
+fn publish(t: *mut KryosTensor) -> i64 {
+    LIVE_TENSORS.insert(t as usize) as i64
 }
 
 fn tensor_panic(msg: &str) -> ! {
@@ -110,7 +115,6 @@ unsafe fn alloc_tensor(shape: &[i64]) -> *mut KryosTensor {
     (*t).shape = shape_ptr;
     (*t).ndim = ndim as i64;
     (*t).numel = numel;
-    live_tensors().lock().unwrap_or_else(|e| e.into_inner()).insert(t as usize);
     t
 }
 
@@ -122,11 +126,7 @@ fn read_shape(shape_ptr: *const i64, ndim: i64) -> Vec<i64> {
 }
 
 fn as_tensor(handle: i64) -> *mut KryosTensor {
-    let live = live_tensors().lock().unwrap_or_else(|e| e.into_inner()).contains(&(handle as usize));
-    if !live {
-        tensor_panic(&format!("tensor: {handle} is not a live tensor handle (never created, or already freed)"));
-    }
-    handle as *mut KryosTensor
+    LIVE_TENSORS.require(handle as usize) as *mut KryosTensor
 }
 
 // ── Creation ────────────────────────────────────────────────────────
@@ -135,7 +135,7 @@ fn as_tensor(handle: i64) -> *mut KryosTensor {
 #[no_mangle]
 pub unsafe extern "C" fn kryos_tensor_zeros(shape_ptr: *const i64, ndim: i64) -> i64 {
     let shape = read_shape(shape_ptr, ndim);
-    alloc_tensor(&shape) as i64
+    publish(alloc_tensor(&shape))
 }
 
 /// Create a tensor of ones.
@@ -147,7 +147,7 @@ pub unsafe extern "C" fn kryos_tensor_ones(shape_ptr: *const i64, ndim: i64) -> 
     for i in 0..n {
         *(*t).data.add(i) = 1.0;
     }
-    t as i64
+    publish(t)
 }
 
 /// Create a tensor with uniform random values in [0, 1).
@@ -167,7 +167,7 @@ pub unsafe extern "C" fn kryos_tensor_rand(shape_ptr: *const i64, ndim: i64) -> 
             .wrapping_add(1442695040888963407);
         *(*t).data.add(i) = (seed >> 33) as f64 / (1u64 << 31) as f64;
     }
-    t as i64
+    publish(t)
 }
 
 /// Create a tensor with values from standard normal distribution (Box-Muller).
@@ -199,7 +199,7 @@ pub unsafe extern "C" fn kryos_tensor_randn(shape_ptr: *const i64, ndim: i64) ->
             i += 1;
         }
     }
-    t as i64
+    publish(t)
 }
 
 /// Create a tensor from a flat f64 array with given shape.
@@ -216,7 +216,7 @@ pub unsafe extern "C" fn kryos_tensor_from_data(
         let copy_n = (numel as usize).min((*t).numel as usize);
         ptr::copy_nonoverlapping(data_ptr, (*t).data, copy_n);
     }
-    t as i64
+    publish(t)
 }
 
 /// Create an NxN identity matrix.
@@ -228,7 +228,7 @@ pub unsafe extern "C" fn kryos_tensor_eye(n: i64) -> i64 {
     for i in 0..nu {
         *(*t).data.add(i * nu + i) = 1.0;
     }
-    t as i64
+    publish(t)
 }
 
 /// Create a 1-D tensor: [start, start+step, start+2*step, ... ) up to end.
@@ -253,7 +253,7 @@ pub unsafe extern "C" fn kryos_tensor_arange(
     for i in 0..n {
         *(*t).data.add(i) = start + i as f64 * step;
     }
-    t as i64
+    publish(t)
 }
 
 // ── Accessors ───────────────────────────────────────────────────────
@@ -311,7 +311,7 @@ unsafe fn elementwise_binop(a: i64, b: i64, op: fn(f64, f64) -> f64) -> i64 {
         for i in 0..na {
             *(*t).data.add(i) = op(*(*ta).data.add(i), *(*tb).data.add(i));
         }
-        return t as i64;
+        return publish(t);
     }
     // Scalar broadcast: if one is a single element.
     if nb == 1 {
@@ -321,7 +321,7 @@ unsafe fn elementwise_binop(a: i64, b: i64, op: fn(f64, f64) -> f64) -> i64 {
         for i in 0..na {
             *(*t).data.add(i) = op(*(*ta).data.add(i), scalar);
         }
-        return t as i64;
+        return publish(t);
     }
     if na == 1 {
         let scalar = *(*ta).data;
@@ -330,7 +330,7 @@ unsafe fn elementwise_binop(a: i64, b: i64, op: fn(f64, f64) -> f64) -> i64 {
         for i in 0..nb {
             *(*t).data.add(i) = op(scalar, *(*tb).data.add(i));
         }
-        return t as i64;
+        return publish(t);
     }
     // Fallback: truncate to shorter length.
     let n = na.min(nb);
@@ -339,7 +339,7 @@ unsafe fn elementwise_binop(a: i64, b: i64, op: fn(f64, f64) -> f64) -> i64 {
     for i in 0..n {
         *(*t).data.add(i) = op(*(*ta).data.add(i), *(*tb).data.add(i));
     }
-    t as i64
+    publish(t)
 }
 
 #[no_mangle]
@@ -378,7 +378,7 @@ pub unsafe extern "C" fn kryos_tensor_scale(handle: i64, scalar_bits: i64) -> i6
     for i in 0..n {
         *(*out).data.add(i) = *(*t).data.add(i) * scalar;
     }
-    out as i64
+    publish(out)
 }
 
 // ── Unary ops ───────────────────────────────────────────────────────
@@ -391,7 +391,7 @@ unsafe fn elementwise_unary(handle: i64, op: fn(f64) -> f64) -> i64 {
     for i in 0..n {
         *(*out).data.add(i) = op(*(*t).data.add(i));
     }
-    out as i64
+    publish(out)
 }
 
 #[no_mangle]
@@ -559,7 +559,7 @@ pub unsafe extern "C" fn kryos_tensor_matmul(a: i64, b: i64) -> i64 {
                 *(*out).data.add(i * n + j) = sum;
             }
         }
-        return out as i64;
+        return publish(out);
     }
 
     // 2D x 1D: [M,K] x [K] -> [M]
@@ -578,7 +578,7 @@ pub unsafe extern "C" fn kryos_tensor_matmul(a: i64, b: i64) -> i64 {
             }
             *(*out).data.add(i) = sum;
         }
-        return out as i64;
+        return publish(out);
     }
 
     // 1D x 1D: dot product -> scalar (1-element tensor)
@@ -594,7 +594,7 @@ pub unsafe extern "C" fn kryos_tensor_matmul(a: i64, b: i64) -> i64 {
             sum += *(*ta).data.add(i) * *(*tb).data.add(i);
         }
         *(*out).data = sum;
-        return out as i64;
+        return publish(out);
     }
 
     tensor_panic(&format!("tensor_matmul: unsupported operand ranks ({a_ndim}-d x {b_ndim}-d)"))
@@ -616,7 +616,7 @@ pub unsafe extern "C" fn kryos_tensor_transpose(h: i64) -> i64 {
         for i in 0..numel {
             *(*out).data.add(i) = *(*t).data.add(i);
         }
-        return out as i64;
+        return publish(out);
     } // only 2D transposes the layout
     let rows = *(*t).shape as usize;
     let cols = *(*t).shape.add(1) as usize;
@@ -627,7 +627,7 @@ pub unsafe extern "C" fn kryos_tensor_transpose(h: i64) -> i64 {
             *(*out).data.add(j * rows + i) = *(*t).data.add(i * cols + j);
         }
     }
-    out as i64
+    publish(out)
 }
 
 // ── Shape ops ───────────────────────────────────────────────────────
@@ -662,7 +662,7 @@ pub unsafe extern "C" fn kryos_tensor_reshape(
     let out = alloc_tensor(&new_shape);
     let copy_n = numel.min((*out).numel as usize);
     ptr::copy_nonoverlapping((*t).data, (*out).data, copy_n);
-    out as i64
+    publish(out)
 }
 
 /// Flatten to 1D.
@@ -673,7 +673,7 @@ pub unsafe extern "C" fn kryos_tensor_flatten(h: i64) -> i64 {
     let shape = [n];
     let out = alloc_tensor(&shape);
     ptr::copy_nonoverlapping((*t).data, (*out).data, n as usize);
-    out as i64
+    publish(out)
 }
 
 // ── ML ops ──────────────────────────────────────────────────────────
@@ -733,39 +733,54 @@ pub unsafe extern "C" fn kryos_tensor_softmax(h: i64, _dim: i64) -> i64 {
             }
         }
     }
-    out as i64
+    publish(out)
 }
 
 /// Cross-entropy loss. Returns f64 bits as i64.
 #[no_mangle]
 pub unsafe extern "C" fn kryos_tensor_cross_entropy(logits: i64, targets: i64) -> i64 {
-    let probs_h = kryos_tensor_softmax(logits, -1);
     let tl = as_tensor(logits);
     let tt = as_tensor(targets);
-    // 1D logits are a single sample of `shape[0]` classes. Reading shape.add(1)
-    // unconditionally read PAST the 1-element shape array -> garbage `classes`
-    // and an out-of-bounds data index -> SIGSEGV. Guard on ndim.
-    let (batch, classes) = if (*tl).ndim >= 2 {
-        (*(*tl).shape as usize, *(*tl).shape.add(1) as usize)
-    } else if (*tl).ndim == 1 {
-        (1usize, *(*tl).shape as usize)
-    } else {
-        (1usize, (*tl).numel as usize)
+    // 1D logits are one sample of `shape[0]` classes; 2D are `[batch, classes]`.
+    // G4-V3: a 3D `[1, 5, 0]` took batch/classes from the first two dims while
+    // the data was empty -> out-of-bounds read; any other rank softmaxes over a
+    // different axis than the one indexed, so it is rejected, not guessed.
+    let (batch, classes) = match (*tl).ndim {
+        1 => (1usize, *(*tl).shape as usize),
+        2 => (*(*tl).shape as usize, *(*tl).shape.add(1) as usize),
+        n => tensor_panic(&format!(
+            "tensor_cross_entropy: logits must be [classes] or [batch, classes], got {n} dimensions"
+        )),
     };
+    if batch == 0 || classes == 0 {
+        tensor_panic(&format!(
+            "tensor_cross_entropy: empty logits (batch {batch}, classes {classes})"
+        ));
+    }
     if ((*tt).numel as usize) < batch {
         tensor_panic(&format!(
             "tensor_cross_entropy: {} targets for a batch of {batch}",
             (*tt).numel
         ));
     }
+    // A target that is not a class index (negative, fractional, NaN, or past
+    // the last class) was skipped, so the loss silently ignored that sample.
+    let mut cls_of = Vec::with_capacity(batch);
+    for b in 0..batch {
+        let t = *(*tt).data.add(b);
+        if !(t >= 0.0 && t < classes as f64 && t.fract() == 0.0) {
+            tensor_panic(&format!(
+                "tensor_cross_entropy: target {t} of sample {b} is not a class index in 0..{classes}"
+            ));
+        }
+        cls_of.push(t as usize);
+    }
+    let probs_h = kryos_tensor_softmax(logits, -1);
     let probs = as_tensor(probs_h);
     let mut loss = 0.0f64;
-    for b in 0..batch {
-        let cls = *(*tt).data.add(b) as usize;
-        if cls < classes {
-            let p = *(*probs).data.add(b * classes + cls);
-            loss -= p.max(1e-12).ln();
-        }
+    for (b, cls) in cls_of.into_iter().enumerate() {
+        let p = *(*probs).data.add(b * classes + cls);
+        loss -= p.max(1e-12).ln();
     }
     kryos_tensor_free(probs_h);
     (loss / batch as f64).to_bits() as i64
@@ -863,8 +878,7 @@ pub unsafe extern "C" fn kryos_tensor_free(h: i64) {
     if h == 0 {
         return;
     }
-    let t = as_tensor(h);
-    live_tensors().lock().unwrap_or_else(|e| e.into_inner()).remove(&(h as usize));
+    let t = LIVE_TENSORS.take(h as usize) as *mut KryosTensor;
     let n = (*t).numel as usize;
     if !(*t).data.is_null() && n > 0 {
         dealloc((*t).data as *mut u8, tensor_layout(n));

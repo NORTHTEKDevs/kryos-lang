@@ -1,0 +1,9 @@
+// expect-out: -1 | -1 | 3
+// G5 T03: file_size is documented "-1 on error or if not a regular file" but
+// returned 0 for a directory.
+@capabilities(fs:read)
+fn main() {
+    println(file_size("tests/zero_holes"))
+    println(file_size("tests/zero_holes/no_such_file_t03.txt"))
+    println(file_size("tests/zero_holes/z09_invalid_utf8.txt") - 2)
+}

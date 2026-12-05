@@ -1,0 +1,9 @@
+// expect-rc: 98
+// expect-err: empty logits
+// G4-V3: logits with an empty trailing dim read out of bounds (segfault).
+use std::tensor::{tensor_zeros, tensor_from_data, tensor_cross_entropy}
+fn main() {
+    let logits = tensor_zeros([2, 0])
+    let targets = tensor_from_data([0.0, 0.0], [2])
+    println(tensor_cross_entropy(logits, targets))
+}

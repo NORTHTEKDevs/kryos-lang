@@ -1,0 +1,10 @@
+// expect-out: Regex(<opaque>) | [Regex(<opaque>)] | true
+// G4-V7: printing an @opaque handle struct shows no fields (it printed the
+// raw handle).
+use std::re::{Regex, compile, is_match}
+fn main() {
+    let r = compile("a+")
+    println("{r}")
+    println([r])
+    println(r.is_match("caa"))
+}

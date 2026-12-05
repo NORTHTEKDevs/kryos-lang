@@ -1,0 +1,9 @@
+// expect-rc: 98
+// expect-err: is not a class index
+// G4-V3: an out-of-range target was skipped, so the loss silently ignored the sample.
+use std::tensor::{tensor_from_data, tensor_cross_entropy}
+fn main() {
+    let l = tensor_from_data([0.1, 0.9], [1, 2])
+    let tg = tensor_from_data([-5.0], [1])
+    println(tensor_cross_entropy(l, tg))
+}

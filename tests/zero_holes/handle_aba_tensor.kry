@@ -1,0 +1,11 @@
+// expect-rc: 98
+// expect-err: not a live tensor handle
+// G4-V4: a freed tensor handle wrote into the next tensor at the reused address.
+use std::tensor::{tensor_zeros, tensor_get, tensor_set, tensor_free}
+fn main() {
+    let t1 = tensor_zeros([4])
+    tensor_free(t1)
+    let t2 = tensor_zeros([4])
+    tensor_set(t1, 0, 5.0)
+    println(tensor_get(t2, 0))
+}
