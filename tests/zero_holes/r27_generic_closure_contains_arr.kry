@@ -1,0 +1,10 @@
+// expect-out: true | false
+// G4 round 27: `contains` on a generic `[T]` through a closure missed a present element.
+fn has<T>(xs: [T], b: T) -> bool {
+    let f = |a, k| contains(a, k)
+    return f(xs, b)
+}
+fn main() {
+    println(has([1, 2, 3], 2))
+    println(has(["ab", "c"], "b"))
+}

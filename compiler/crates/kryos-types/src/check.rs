@@ -280,7 +280,20 @@ pub struct TypeChecker {
     all_rigid_ids: std::collections::HashSet<u32>,
     /// G4-N1: the un-annotated parameter types of every lambda, resolved for
     /// the MIR after checking (see `export_lambda_param_types`).
-    pending_lambda_params: Vec<(Span, Vec<Option<Type>>, Option<Type>)>,
+    pending_lambda_params: Vec<(Span, Vec<Option<Type>>, Option<Type>, Vec<(Vec<u32>, String)>)>,
+    /// G4 round 27: the enclosing generic function's type parameters (their
+    /// signature / body variables and name), so an un-annotated closure
+    /// parameter that is `T` reaches MIR as `T` (substituted per instantiation)
+    /// instead of an `i64`.
+    current_generic_names: Vec<(Vec<u32>, String)>,
+    /// G4 round 27: requirements noted on a variable that is not (yet) one of
+    /// the generic body's parameters (a closure parameter joined to `T` only by
+    /// the call that follows); re-noted when the body is done.
+    deferred_generic_reqs: Vec<(Type, GenReqKind, Span)>,
+    /// G4 round 27: `<` / `>` / `<=` / `>=` on an operand whose type was still
+    /// open (a closure parameter typed only by the call that follows); judged
+    /// once checking is done.
+    pending_order_checks: Vec<(Type, &'static str, Span)>,
     /// G4-N1: indexes into a container whose type was unknown when checked:
     /// (container, index, result, span).
     deferred_indexes: Vec<(Type, Type, Type, Span)>,
@@ -1310,6 +1323,9 @@ impl TypeChecker {
             req_alias_groups: Vec::new(),
             all_rigid_ids: std::collections::HashSet::new(),
             pending_lambda_params: Vec::new(),
+            current_generic_names: Vec::new(),
+            deferred_generic_reqs: Vec::new(),
+            pending_order_checks: Vec::new(),
             deferred_indexes: Vec::new(),
             generic_reqs: std::collections::HashMap::new(),
             req_events: Vec::new(),
@@ -4971,6 +4987,10 @@ impl TypeChecker {
                 }
             }
         }
+        if ids.is_empty() && !self.rigid_generic_ids.is_empty() {
+            self.deferred_generic_reqs.push((Type::Var(root), kind, op_span));
+            return;
+        }
         let req = GenReq { kind, op_span, fn_name };
         if !ids.is_empty() && self.current_any_scope.is_some() {
             // The dispatch walk maps an impl's parameter by its definition var (the
@@ -4989,6 +5009,17 @@ impl TypeChecker {
                 v.push(req.clone());
             }
         }
+    }
+
+    /// G4 round 27: re-note the requirements deferred while the body was
+    /// checked, now that its closures' parameters are joined to `T`. One that
+    /// still names no generic parameter is dropped (it never reaches `T`).
+    fn flush_deferred_generic_reqs(&mut self) {
+        let items = std::mem::take(&mut self.deferred_generic_reqs);
+        for (t, kind, sp) in items {
+            self.note_generic_req(&t, kind, sp);
+        }
+        self.deferred_generic_reqs.clear();
     }
 
     /// Every requirement recorded on a variable that resolves to the same root
@@ -5282,13 +5313,41 @@ impl TypeChecker {
 
     /// G4-N1: record the resolved types of un-annotated lambda parameters so
     /// MIR can type the closure's params instead of defaulting them to i64.
+    fn check_pending_order(&mut self) {
+        for (t, op, sp) in std::mem::take(&mut self.pending_order_checks) {
+            let r = self.engine.resolve(&t);
+            let ordered = r.is_numeric()
+                || matches!(r, Type::Str | Type::Char | Type::Bool | Type::USize | Type::ISize | Type::Var(_) | Type::Error);
+            if !ordered {
+                self.error_with_code(
+                    format!("cannot apply `{op}` to type `{r}`: ordering is defined for numbers, strings, and chars only -- compare specific fields instead"),
+                    sp,
+                    kryos_errors::codes::E0100,
+                );
+            }
+        }
+    }
+
     fn export_lambda_param_types(&mut self) {
+        self.check_pending_order();
         let pending = std::mem::take(&mut self.pending_lambda_params);
-        for (span, tys, ret) in pending {
+        for (span, tys, ret, gnames) in pending {
+            let roots: Vec<(u32, String)> = gnames
+                .iter()
+                .flat_map(|(ids, n)| {
+                    ids.iter()
+                        .filter_map(|id| match self.engine.resolve(&Type::Var(*id)) {
+                            Type::Var(r) => Some((r, n.clone())),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
             let mut resolved: Vec<Option<TypeExpr>> = tys
                 .iter()
                 .map(|t| {
                     let r = self.engine.resolve(t.as_ref()?);
+                    let r = name_generic_vars(&r, &roots);
                     if is_flowable_param_type(&r) {
                         concrete_type_to_type_expr(&r)
                     } else {
@@ -5471,7 +5530,34 @@ impl TypeChecker {
                     self.rigid_generic_ids.extend(s.generic_var_ids.iter().copied());
                 }
                 self.all_rigid_ids.extend(self.rigid_generic_ids.iter().copied());
+                let prev_gnames = std::mem::replace(
+                    &mut self.current_generic_names,
+                    generics
+                        .iter()
+                        .enumerate()
+                        .map(|(i, gp)| {
+                            let mut ids = vec![];
+                            ids.extend(body_tv_ids.get(i).copied());
+                            ids.extend(sig.as_ref().and_then(|s| s.generic_var_ids.get(i)).copied());
+                            (ids, gp.name.clone())
+                        })
+                        .collect(),
+                );
+                let prev_deferred = std::mem::take(&mut self.deferred_generic_reqs);
+                // G4 round 27: a `K` written in a body annotation is the body's
+                // own variable, joined to the signature's `K` only by use; one
+                // alias group per parameter so a requirement noted on either is
+                // judged at each call (`let m: map<K, i64> = {}` alone).
+                let fn_alias: Vec<Vec<u32>> = self.current_generic_names.iter().map(|(ids, _)| ids.clone()).filter(|g| g.len() > 1).collect();
+                self.all_alias_groups.extend(fn_alias.iter().cloned());
+                let mut new_alias = self.req_alias_groups.clone();
+                new_alias.extend(fn_alias);
+                let prev_alias = std::mem::replace(&mut self.req_alias_groups, new_alias);
                 self.check_block(body);
+                self.flush_deferred_generic_reqs();
+                self.req_alias_groups = prev_alias;
+                self.deferred_generic_reqs = prev_deferred;
+                self.current_generic_names = prev_gnames;
                 self.rigid_generic_ids = prev_rigid;
                 if let Some(s) = &sig {
                     let groups: Vec<(String, Vec<u32>)> = generics
@@ -6119,7 +6205,19 @@ impl TypeChecker {
                                     .collect(),
                             );
                             self.all_alias_groups.extend(self.req_alias_groups.iter().cloned());
+                            let prev_gnames = std::mem::replace(
+                                &mut self.current_generic_names,
+                                impl_generics
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, gp)| (self.req_alias_groups.get(i).cloned().unwrap_or_default(), gp.name.clone()))
+                                    .collect(),
+                            );
+                            let prev_deferred = std::mem::take(&mut self.deferred_generic_reqs);
                             self.check_block(body);
+                            self.flush_deferred_generic_reqs();
+                            self.deferred_generic_reqs = prev_deferred;
+                            self.current_generic_names = prev_gnames;
                             self.req_alias_groups = prev_alias;
                             self.rigid_generic_ids = prev_rigid;
                             let def_ids: Vec<u32> = self
@@ -6459,6 +6557,14 @@ impl TypeChecker {
                 // widens the annotation's row (LEDGER root R2).
                 if let Some(d) = &declared_ty {
                     self.engine.mark_slot_rows(d, false);
+                    // G4 round 27: an annotated map / set's key is a key use
+                    // (`let mut m: map<K, i64> = {}` in a generic body).
+                    if let Type::Map { key, .. } | Type::Set { element: key } = self.engine.resolve(d) {
+                        self.map_key_tys.push((*span, (*key).clone()));
+                        if matches!(self.engine.resolve(&key), Type::Var(_)) {
+                            self.note_generic_req(&key, GenReqKind::MapKey, *span);
+                        }
+                    }
                 }
                 // A plain `let name = |...| { ... }` binding (no destructuring
                 // pattern) may recurse through its own name -- this is exactly
@@ -13295,6 +13401,7 @@ impl TypeChecker {
                     *lambda_span,
                     params.iter().zip(param_types.iter()).map(|(p, pt)| p.ty.is_none().then(|| pt.clone())).collect(),
                     ret_ty.is_none().then(|| ret.clone()),
+                    self.current_generic_names.clone(),
                 ));
 
                 // If the body evaluates to Void (e.g. block ending with `return`),
@@ -14204,8 +14311,14 @@ impl TypeChecker {
                 // (allocation-order dependent, differs across backends/runs).
                 if matches!(op, BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq) {
                     let resolved = self.engine.resolve(&left_ty);
-                    if self.is_rigid_generic(&resolved) {
+                    if matches!(resolved, Type::Var(_)) {
+                        // A non-rigid variable inside a generic body is deferred
+                        // there (it may join `T`); a concrete late binding is
+                        // judged in `check_pending_order`.
                         self.note_generic_req(&resolved, GenReqKind::Ordered(binop_symbol(op)), span);
+                        if !self.is_rigid_generic(&resolved) {
+                            self.pending_order_checks.push((resolved.clone(), binop_symbol(op), span));
+                        }
                     }
                     let ordered = resolved.is_numeric()
                         || matches!(
@@ -14941,6 +15054,32 @@ fn type_expr_mentions_dyn_of(t: &TypeExpr, tr: &str) -> bool {
 }
 
 /// Replace `dyn <tr>` by `with` throughout `t` (a trait signature's `Self`).
+/// G4 round 27: a type with each generic parameter's variable written as a
+/// named type (`T`), for MIR to substitute per instantiation.
+fn name_generic_vars(t: &Type, roots: &[(u32, String)]) -> Type {
+    let go = |x: &Type| name_generic_vars(x, roots);
+    match t {
+        Type::Var(id) => match roots.iter().find(|(r, _)| r == id) {
+            Some((_, n)) => Type::Struct { name: n.clone(), generics: vec![] },
+            None => t.clone(),
+        },
+        Type::Array { element, size } => Type::Array { element: Box::new(go(element)), size: *size },
+        Type::Set { element } => Type::Set { element: Box::new(go(element)) },
+        Type::Option { inner } => Type::Option { inner: Box::new(go(inner)) },
+        Type::Result { ok, err } => Type::Result { ok: Box::new(go(ok)), err: Box::new(go(err)) },
+        Type::Map { key, value } => Type::Map { key: Box::new(go(key)), value: Box::new(go(value)) },
+        Type::Tuple { elements: es } => Type::Tuple { elements: es.iter().map(go).collect() },
+        Type::Struct { name, generics } => Type::Struct { name: name.clone(), generics: generics.iter().map(go).collect() },
+        Type::Enum { name, generics } => Type::Enum { name: name.clone(), generics: generics.iter().map(go).collect() },
+        Type::Function { params, ret, caps } => Type::Function {
+            params: params.iter().map(go).collect(),
+            ret: Box::new(go(ret)),
+            caps: caps.clone(),
+        },
+        _ => t.clone(),
+    }
+}
+
 fn subst_dyn_named(t: &Type, tr: &str, with: &Type) -> Type {
     let go = |x: &Type| subst_dyn_named(x, tr, with);
     match t {

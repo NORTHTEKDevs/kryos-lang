@@ -1,0 +1,12 @@
+// expect-out: hello1 | XXXXXX2
+// G4 round 27: `|v| v[0]` on a generic `[T]` returned a freed element.
+fn first<T>(xs: [T]) -> T {
+    let f = |v| v[0]
+    return f(xs)
+}
+fn main() {
+    let s = first(["hello" + to_string(1)])
+    let t = "XXXXXX" + to_string(2)
+    println(s)
+    println(t)
+}

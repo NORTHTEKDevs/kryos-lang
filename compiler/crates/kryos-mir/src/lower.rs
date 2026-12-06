@@ -22672,9 +22672,16 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             for (i, p) in params.iter().enumerate() {
                 if p.ty.is_none() {
                     if let Some(Some(te)) = resolved_params.as_ref().and_then(|rp| rp.get(i)) {
+                        // G4 round 27: the checker writes a generic parameter
+                        // as its name (`T`); substitute this instantiation's.
+                        let te = if ctx.active_generic_bindings.is_empty() {
+                            te.clone()
+                        } else {
+                            substitute_type_expr(te, &ctx.active_generic_bindings)
+                        };
                         all_params.push(ast::Param {
                             name: p.name.clone(),
-                            ty: Some(te.clone()),
+                            ty: Some(te),
                             default: p.default.clone(),
                             span: p.span,
                         });

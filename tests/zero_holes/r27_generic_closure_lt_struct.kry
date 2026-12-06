@@ -1,0 +1,18 @@
+// expect-check: E0100
+// G4 round 27: `<` on a struct through a closure in a generic body was accepted (AOT: `p < p` true).
+trait Sh { fn area(self: Self) -> i64 }
+struct A { v: i64, s: str }
+impl Sh for A { fn area(self: A) -> i64 { return self.v + len(self.s) } }
+fn mk(n: i64) -> dyn Sh { return A { v: n, s: "abc" + to_string(n) } }
+struct P { a: i64, s: str }
+fn lt<T>(x: T, y: T) -> bool {
+    let f = |a, b| a < b
+    return f(x, y)
+}
+fn main() {
+    let p = P { a: 9, s: "z" }
+    let q = P { a: 1, s: "a" }
+    println(lt(p, q))
+    println(lt(q, p))
+    println(lt(p, p))
+}

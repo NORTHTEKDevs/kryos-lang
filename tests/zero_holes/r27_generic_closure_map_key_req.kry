@@ -1,0 +1,11 @@
+// expect-check: E0100
+// G4 round 27: `contains` on a generic `map<K, i64>` at a struct `K` through a closure (segfault).
+struct P { a: i64 }
+fn has<K>(a: K, b: K) -> bool {
+    let f = |m, k| contains(m, k)
+    let mut m: map<K, i64> = {}
+    return f(m, b)
+}
+fn main() {
+    println(has(P { a: 1 }, P { a: 1 }))
+}

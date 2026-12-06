@@ -1,0 +1,10 @@
+// expect-check: E0100
+// G4 round 27: `|a, b| a < b` typed only by the later call (struct) compared handles.
+struct P { a: i64, s: str }
+fn main() {
+    let f = |a, b| a < b
+    let p = P { a: 9, s: "z" }
+    let q = P { a: 1, s: "a" }
+    println(f(p, q))
+    println(f(q, p))
+}

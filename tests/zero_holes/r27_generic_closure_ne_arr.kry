@@ -1,0 +1,13 @@
+// expect-out: false
+// G4 round 27: `|a, b| a != b` on equal arrays in a generic body returned `true`.
+trait Sh { fn area(self: Self) -> i64 }
+struct A { v: i64, s: str }
+impl Sh for A { fn area(self: A) -> i64 { return self.v + len(self.s) } }
+fn mk(n: i64) -> dyn Sh { return A { v: n, s: "abc" + to_string(n) } }
+fn g<T>(x: T, y: T) -> bool {
+    let f = |a, b| a != b
+    return f(x, y)
+}
+fn main() {
+    println(g([1, 2], [1, 2]))
+}
