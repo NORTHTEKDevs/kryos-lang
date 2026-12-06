@@ -1,0 +1,20 @@
+// expect-out: 6
+// G4 round 18: (no-cascade) a default calling the impl method on a valid instantiation still runs (an annotated `let s: Self = self` copy fails to build on LLVM: loud residual, ledgered).
+trait Sz {
+    fn sz(self: Self) -> i64
+    fn twice(self: Self) -> i64 {
+        let s = 0
+        return self.sz() * 2 + s
+    }
+}
+struct Box<T> {
+    v: T,
+}
+impl<T> Sz for Box<T> {
+    fn sz(self: Self) -> i64 {
+        return len(self.v)
+    }
+}
+fn main() {
+    println(Box { v: "abc" }.twice())
+}

@@ -13974,3 +13974,14 @@ Reproduced on JIT, Cranelift AOT and LLVM AOT (narrowed verifier, ~100 probes, n
 - Ruling (R17-5): `impl<T: Sh> Sh for Box<T>` calling the bound's method on `self.v` fails to link (unresolved `sh`, both backends), and two impl blocks of one generic type hide each other's methods (E0107; reproduced with the shipped 1.2.0 binary, so pre-existing). Both are loud compile/link failures of valid programs with nothing executed, outside the zero-holes classes (memory safety, security, silent wrong values); deferred post-1.4 and documented in CLAUDE.md. Cost if wrong: users hit a confusing link error / E0107 and must restructure.
 
 Corpus sweeps: impl files (233) and the whole corpus (1975 files) show none of the new rejections.
+
+## v1.4 G4 verifier round 18 (2026-12-05)
+
+Reproduced on JIT, Cranelift AOT and LLVM AOT, pinned by `tests/zero_holes/r18_*`:
+
+- R18-1 (MS / SWV): the R14 requirement walk recorded a trait default's calls only when the receiver was the identifier `self`. `let s = self; s.sz()`, `let s: Self = self`, `[self][0].sz()`, a closure parameter typed `Self`, `self` passed to a bounded helper or a `dyn` function, and the same reached through a bound, a short-arity impl or a generic enum impl all skipped the impl's requirement on `T`: `len` of an `i64` / `f64` segfaulted, `len` of a struct returned its first field, `self.v + 1` on an `f64` printed a truncated value, tuple destructuring of an `i64` was an internal error, and `Box { v: addr }.go()` read 8 bytes at a chosen address with no capability. Fix: a call on ANY receiver of the default's `Self` type is recorded (judged per impl like `self.m()`), and `self` (or a copy) may otherwise only be a `let` / assignment value, returned, or a bare statement - any other use is E0110.
+- Ruling: passing `self` from a trait default to a helper is rejected even when the instantiation would be valid (`fn helper<S: Sz>(x: S)`, `dyn Sz`) - the helper's calls escape the per-impl judgement, and tracking them is a larger change than this round; cost if wrong: such defaults must call the helper from the implementing type's own method.
+- Ruling: `let s: Self = self` in a default with a valid instantiation fails to BUILD on LLVM (`%Box___str` vs `%Box`; JIT and Cranelift run it). Pre-existing (the verifier saw the same error on its `k13` probe before this change, and this change touches only the checker); loud, nothing executes; post-1.4.
+- Not reproduced as a round 13-17 regression, not fixed: `fn pick<C: Cmp>(a: C, b: C) -> C { a.bigger(b) }` with `bigger` returning `Self` is rejected ("used as `dyn Cmp`", rule from G3 commit 2a336156); a loud false reject.
+
+Corpus sweep (every file with a trait): no new rejections.

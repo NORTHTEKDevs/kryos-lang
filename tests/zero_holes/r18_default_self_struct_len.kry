@@ -1,0 +1,24 @@
+// expect-check: E0100
+// G4 round 18: `len` of a struct through the same path read its first field as the length (silent wrong value).
+trait Sz {
+    fn sz(self: Self) -> i64
+    fn go(self: Self) -> i64 {
+        let s = self
+        return s.sz()
+    }
+}
+struct Box<T> {
+    v: T,
+}
+impl<T> Sz for Box<T> {
+    fn sz(self: Self) -> i64 {
+        return len(self.v)
+    }
+}
+struct Big {
+    a: i64,
+    b: i64,
+}
+fn main() {
+    println(Box { v: Big { a: 5, b: 6 } }.go())
+}

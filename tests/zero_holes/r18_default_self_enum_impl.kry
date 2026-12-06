@@ -1,0 +1,24 @@
+// expect-check: E0100
+// G4 round 18: the same through a generic enum impl.
+trait Sz {
+    fn sz(self: Self) -> i64
+    fn go(self: Self) -> i64 {
+        let s = self
+        return s.sz()
+    }
+}
+enum W<T> {
+    One(T),
+    Nil,
+}
+impl<T> Sz for W<T> {
+    fn sz(self: Self) -> i64 {
+        match self {
+            W.One(x) => return len(x),
+            W.Nil => return 0,
+        }
+    }
+}
+fn main() {
+    println(W.One(77).go())
+}

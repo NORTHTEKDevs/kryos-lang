@@ -1,0 +1,27 @@
+// expect-check: E0100
+// G4 round 18: the same used as an arbitrary 8-byte read (`Box { v: addr }.go()`, no capability).
+trait Sz {
+    fn sz(self: Self) -> i64
+    fn go(self: Self) -> i64 {
+        let s = self
+        return s.sz()
+    }
+}
+struct Box<T> {
+    v: T,
+}
+impl<T> Sz for Box<T> {
+    fn sz(self: Self) -> i64 {
+        return len(self.v)
+    }
+}
+fn main() {
+    let a = [10, 20, 30, 40, 50]
+    let h: any = a
+    let p = h as i64
+    let mut k = 0
+    while k < 5 {
+        println("read @ base+{k * 8}: {Box { v: p + k * 8 }.go()}")
+        k = k + 1
+    }
+}

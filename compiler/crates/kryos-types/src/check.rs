@@ -296,6 +296,10 @@ pub struct TypeChecker {
     default_self_calls: std::collections::HashMap<u32, Vec<String>>,
     /// The `own_cap_var` of the default method body being checked.
     current_default_cap: Option<u32>,
+    /// G4 round 18: identifier spans where a trait default method may use its
+    /// own `Self` value (a method receiver, a `let` / assignment value, a
+    /// `return`, a bare statement). Any other use is E0110.
+    default_self_ok: std::collections::HashSet<Span>,
     /// Method calls on a generic struct / enum receiver: (callee `own_cap_var`, method,
     /// receiver, item-6 scope, span); the ones that reach a default method are
     /// dispatches into the implementer's methods (`derive_dispatch_reqs`).
@@ -1293,6 +1297,7 @@ impl TypeChecker {
             all_alias_groups: Vec::new(),
             default_self_calls: std::collections::HashMap::new(),
             current_default_cap: None,
+            default_self_ok: std::collections::HashSet::new(),
             recv_method_calls: Vec::new(),
             generic_insts: Vec::new(),
             unsafe_depth: 0,
@@ -6236,6 +6241,17 @@ impl TypeChecker {
     }
 
     fn check_stmt(&mut self, stmt: &Stmt) {
+        if self.current_default_cap.is_some() {
+            let bare = match stmt {
+                Stmt::Let { value: Some(v), .. } | Stmt::Return { value: Some(v), .. } => Some(v),
+                Stmt::Assign { value, .. } => Some(value),
+                Stmt::Expr { expr, .. } => Some(expr),
+                _ => None,
+            };
+            if let Some(Expr::Identifier { span, .. }) = bare {
+                self.default_self_ok.insert(*span);
+            }
+        }
         match stmt {
             Stmt::Let {
                 name,
@@ -10496,7 +10512,28 @@ impl TypeChecker {
                     );
                 }
                 if let Some(ty) = self.env.lookup_var(name) {
-                    ty.clone()
+                    let ty = ty.clone();
+                    // G4 round 18: inside a trait default method `self` stands for
+                    // every implementer. Only its method calls are judged per impl
+                    // (`default_self_calls`), so it may not flow anywhere a call
+                    // could escape that judgement (an argument to a bounded or
+                    // `dyn` function, an array or tuple element, a closure call).
+                    if self.current_default_cap.is_some()
+                        && matches!(&ty, Type::DynTrait { trait_name } if self.trait_default_self.as_deref() == Some(trait_name.as_str()))
+                        && !self.default_self_ok.contains(span)
+                    {
+                        self.error_with_code(
+                            format!("in a trait default method, `{name}` (the implementing value) can only be a method receiver, bound with `let`, or returned"),
+                            *span,
+                            kryos_errors::codes::E0110,
+                        );
+                        if let Some(diag) = self.diagnostics.last_mut() {
+                            diag.notes.push(
+                                "pass it on from the implementing type's own method instead, where its type is known".to_string(),
+                            );
+                        }
+                    }
+                    ty
                 } else if let Some(sig) = self.env.lookup_function(name) {
                     // Function used as a value - return its function type.
                     // For generic functions, instantiate fresh type variables so
@@ -11598,6 +11635,11 @@ impl TypeChecker {
                 args,
                 span,
             } => {
+                if self.current_default_cap.is_some() {
+                    if let Expr::Identifier { span: os, .. } = object.as_ref() {
+                        self.default_self_ok.insert(*os);
+                    }
+                }
                 // If the receiver is a bare identifier that names a struct or
                 // enum (not a value in scope), treat the call as a static
                 // method/associated-function call. This makes `List.new()`,
@@ -11771,7 +11813,12 @@ impl TypeChecker {
                             let self_in_default = self.trait_default_self.as_deref()
                                 == Some(trait_name.as_str())
                                 && matches!(object.as_ref(), Expr::Identifier { name, .. } if name == "self");
-                            if self_in_default {
+                            // G4 round 18: record the call for ANY receiver of the
+                            // default's `Self` type (`let s = self; s.sz()`, a closure
+                            // parameter typed `Self`), not only the identifier `self`.
+                            let self_typed_in_default = self.trait_default_self.as_deref()
+                                == Some(trait_name.as_str());
+                            if self_typed_in_default {
                                 if let Some(cap) = self.current_default_cap {
                                     let v = self.default_self_calls.entry(cap).or_default();
                                     if !v.contains(method) {
