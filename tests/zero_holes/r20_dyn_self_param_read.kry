@@ -1,0 +1,13 @@
+// expect-check: E0110
+// G4 round 20: the same for a same-type call: `o.v` printed a heap address.
+trait Poke { fn poke(self: Self, o: Self) -> i64 }
+struct A { v: i64 }
+struct B { n: i64 }
+impl Poke for A { fn poke(self: Self, o: Self) -> i64 { return o.v } }
+impl Poke for B { fn poke(self: Self, o: Self) -> i64 { return o.n } }
+fn m(a: dyn Poke, b: dyn Poke) -> i64 { return a.poke(b) }
+fn main() {
+    println(m(A { v: 1 }, A { v: 2 }))
+    println(m(A { v: 1 }, B { n: 777 }))
+    println(m(B { n: 5 }, B { n: 6 }))
+}

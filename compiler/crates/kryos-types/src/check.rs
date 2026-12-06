@@ -300,6 +300,10 @@ pub struct TypeChecker {
     /// own `Self` value (a method receiver, a `let` / assignment value, a
     /// `return`, a bare statement). Any other use is E0110.
     default_self_ok: std::collections::HashSet<Span>,
+    /// G4 round 20: traits with a method taking `Self` other than as the
+    /// receiver (trait -> method). Such a trait cannot be `dyn`: through `dyn`
+    /// the argument was another impl's box read as the receiver's struct.
+    self_param_traits: std::collections::HashMap<String, String>,
     /// Method calls on a generic struct / enum receiver: (callee `own_cap_var`, method,
     /// receiver, item-6 scope, span); the ones that reach a default method are
     /// dispatches into the implementer's methods (`derive_dispatch_reqs`).
@@ -1298,6 +1302,7 @@ impl TypeChecker {
             default_self_calls: std::collections::HashMap::new(),
             current_default_cap: None,
             default_self_ok: std::collections::HashSet::new(),
+            self_param_traits: std::collections::HashMap::new(),
             recv_method_calls: Vec::new(),
             generic_insts: Vec::new(),
             unsafe_depth: 0,
@@ -3109,6 +3114,16 @@ impl TypeChecker {
                 if self.env.lookup_trait(trait_name).is_some_and(|t| !t.generic_params.is_empty()) {
                     self.error_with_code(
                         format!("`dyn {trait_name}`: a trait with type parameters cannot be used as `dyn`"),
+                        *span,
+                        kryos_errors::codes::E0110,
+                    );
+                    return Type::Error;
+                }
+                if let Some(m) = self.self_param_traits.get(trait_name).cloned() {
+                    self.error_with_code(
+                        format!(
+                            "`dyn {trait_name}`: method `{m}` takes `Self` as a parameter, so `{trait_name}` cannot be used as `dyn` (the argument could be a different type)"
+                        ),
                         *span,
                         kryos_errors::codes::E0110,
                     );
@@ -14417,6 +14432,21 @@ fn generic_trait_diags(module: &Module) -> Vec<Diagnostic> {
                         );
                     }
                 }
+                // G4 round 20: `fn me(self) -> dyn Sz { return self }` made the
+                // `dyn` from the default's view of `self`, so a generic impl's
+                // requirements on `T` were never judged (`len` of an integer).
+                if let Decl::Function { name: mname, body: Some(b), ret_ty: Some(rt), span, .. } = m {
+                    if type_expr_mentions_dyn(rt) && block_may_use_name(b, "self") {
+                        out.push(
+                            Diagnostic::error(format!(
+                                "default method `{mname}` of `trait {name}` returns a `dyn` and uses `self`; a trait default cannot turn the implementing value into a `dyn`"
+                            ))
+                            .with_label(*span, "here")
+                            .with_code(kryos_errors::codes::E0110)
+                            .with_note("declare the method without a body in the trait and implement it in each impl"),
+                        );
+                    }
+                }
             }
         }
     }
@@ -14485,6 +14515,25 @@ fn generic_trait_diags(module: &Module) -> Vec<Diagnostic> {
         }
     }
     out
+}
+
+fn type_expr_mentions_dyn(t: &TypeExpr) -> bool {
+    match t {
+        TypeExpr::DynTrait { .. } => true,
+        TypeExpr::Simple { .. } => false,
+        TypeExpr::Generic { args, .. } => args.iter().any(type_expr_mentions_dyn),
+        TypeExpr::Tuple { elements, .. } => elements.iter().any(type_expr_mentions_dyn),
+        TypeExpr::Function { params, ret, .. } => {
+            params.iter().any(type_expr_mentions_dyn) || type_expr_mentions_dyn(ret)
+        }
+        TypeExpr::Array { element: inner, .. }
+        | TypeExpr::Optional { inner, .. }
+        | TypeExpr::Reference { inner, .. }
+        | TypeExpr::Shared { inner, .. }
+        | TypeExpr::Weak { inner, .. }
+        | TypeExpr::Pointer { inner, .. } => type_expr_mentions_dyn(inner),
+        _ => true,
+    }
 }
 
 fn type_expr_mentions_any(t: &TypeExpr, names: &[&str]) -> bool {
@@ -14622,6 +14671,22 @@ fn type_check_with_lambda_params_inner(
     BuiltinMethodSugar,
 ) {
     let mut checker = TypeChecker::new();
+    for d in &module.declarations {
+        if let Decl::Trait { name, methods, .. } = d {
+            for m in methods {
+                if let Decl::Function { name: mname, params, .. } = m {
+                    let takes_self = params
+                        .iter()
+                        .filter(|p| p.name != "self")
+                        .filter_map(|p| p.ty.as_ref())
+                        .any(type_expr_mentions_self);
+                    if takes_self {
+                        checker.self_param_traits.entry(name.clone()).or_insert_with(|| mname.clone());
+                    }
+                }
+            }
+        }
+    }
 
     // Register built-in functions that are always available.
     // println/print/eprintln accept any type - codegen converts non-string

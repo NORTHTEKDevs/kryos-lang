@@ -1,0 +1,19 @@
+// expect-check: E0110
+// G4 round 20: `fn me(self) -> dyn Sz { return self }` in a trait default skipped judging the generic impl `impl<T> Sz for Box<T>` (`reverse(self.v)`): `Box { v: addr }.me().sz()` reversed an array through an integer.
+trait Sz {
+    fn sz(self: Self) -> i64
+    fn me(self: Self) -> dyn Sz { return self }
+}
+struct Box<T> { v: T }
+impl<T> Sz for Box<T> {
+    fn sz(self: Self) -> i64 { reverse(self.v)
+        return 0 }
+}
+
+fn main() {
+    let victim: [i64] = [11, 22, 33]
+    let h: any = victim
+    let addr: i64 = h
+    println(Box { v: addr }.me().sz())
+    println(victim)
+}
