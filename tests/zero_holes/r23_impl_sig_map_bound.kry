@@ -1,0 +1,7 @@
+// expect-check: E0100
+// G4 round 23: the same through a bound `fn go<S: G>`, no `dyn` involved.
+trait G { fn put(self: Self, m: map<str, i64>) -> i64 }
+struct B { w: i64 }
+impl G for B { fn put(self: B, m: map<str, str>) -> i64 { return len(m["k"]) } }
+fn go<S: G>(s: S) -> i64 { let mut m: map<str, i64> = {}  m["k"] = 4096  return s.put(m) }
+fn main() { println(go(B { w: 1 })) }

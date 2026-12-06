@@ -304,6 +304,14 @@ pub struct TypeChecker {
     /// receiver (trait -> method). Such a trait cannot be `dyn`: through `dyn`
     /// the argument was another impl's box read as the receiver's struct.
     self_param_traits: std::collections::HashMap<String, String>,
+    /// G4 round 23: per trait method, for each non-receiver parameter and the
+    /// return: (mentions `Self`, mentions `dyn <this trait>`), from the AST. In
+    /// the resolved signature both are `dyn <trait>`; impl conformance needs
+    /// to tell them apart.
+    trait_slots: std::collections::HashMap<(String, String), (Vec<(bool, bool)>, (bool, bool))>,
+    /// G4 round 23: closures being checked (a `return` inside one is not a
+    /// `dyn` boxing site).
+    lambda_depth: u32,
     /// Method calls on a generic struct / enum receiver: (callee `own_cap_var`, method,
     /// receiver, item-6 scope, span); the ones that reach a default method are
     /// dispatches into the implementer's methods (`derive_dispatch_reqs`).
@@ -1303,6 +1311,8 @@ impl TypeChecker {
             current_default_cap: None,
             default_self_ok: std::collections::HashSet::new(),
             self_param_traits: std::collections::HashMap::new(),
+            trait_slots: std::collections::HashMap::new(),
+            lambda_depth: 0,
             recv_method_calls: Vec::new(),
             generic_insts: Vec::new(),
             unsafe_depth: 0,
@@ -4535,6 +4545,16 @@ impl TypeChecker {
                     }
                     t
                 };
+                // G4 round 23: a module-level value is lowered once, with no
+                // boxing: `let G: dyn Sh = B { .. }` (or a later `G = ..`) left
+                // a raw struct typed `dyn` (segfault on the first call).
+                if type_has_dyn(&self.engine.resolve(&resolved_ty)) {
+                    self.error_with_code(
+                        format!("module-level `{name}` cannot hold a `dyn` value; make it a function returning `dyn`, or a local"),
+                        *span,
+                        kryos_errors::codes::E0110,
+                    );
+                }
                 self.global_konsts.remove(name);
                 self.global_narrow_konsts.remove(name);
                 if !*mutable {
@@ -5672,8 +5692,32 @@ impl TypeChecker {
                                     | Type::Str | Type::USize | Type::ISize | Type::Void => {
                                         Some(format!("{t:?}"))
                                     }
-                                    Type::Struct { name, .. } => Some(format!("struct {name}")),
-                                    Type::Enum { name, .. } => Some(format!("enum {name}")),
+                                    // G4 round 23: generic arguments, `dyn`, maps, tuples
+                                    // and function types are compared too (an impl taking
+                                    // `map<str, str>` / `A` / `fn(str)` where the trait
+                                    // declares `map<str, i64>` / `dyn Sh` / `fn(i64)` was
+                                    // accepted and read one type's memory as the other).
+                                    Type::Struct { name, generics } | Type::Enum { name, generics } => {
+                                        let kind = if matches!(t, Type::Struct { .. }) { "struct" } else { "enum" };
+                                        let gs: Option<Vec<String>> = generics.iter().map(ground_name).collect();
+                                        gs.map(|g| format!("{kind} {name}<{}>", g.join(",")))
+                                    }
+                                    Type::DynTrait { trait_name } => Some(format!("dyn {trait_name}")),
+                                    Type::Map { key, value } => match (ground_name(key), ground_name(value)) {
+                                        (Some(k), Some(v)) => Some(format!("map<{k},{v}>")),
+                                        _ => None,
+                                    },
+                                    Type::Tuple { elements: elems } => {
+                                        let es: Option<Vec<String>> = elems.iter().map(ground_name).collect();
+                                        es.map(|e| format!("({})", e.join(",")))
+                                    }
+                                    Type::Function { params, ret, .. } => {
+                                        let ps: Option<Vec<String>> = params.iter().map(ground_name).collect();
+                                        match (ps, ground_name(ret)) {
+                                            (Some(p), Some(r)) => Some(format!("fn({})->{r}", p.join(","))),
+                                            _ => None,
+                                        }
+                                    }
                                     Type::Array { element, .. } => {
                                         ground_name(element).map(|e| format!("[{e}]"))
                                     }
@@ -5727,12 +5771,21 @@ impl TypeChecker {
                                             kryos_errors::codes::E0110,
                                         );
                                     }
+                                    let slots = self.trait_slots.get(&(tname.clone(), mname.clone())).cloned();
+                                    // `Self` in the trait's slot means the impl target there.
+                                    let adjust = |tt: Type, slot: Option<(bool, bool)>| -> Type {
+                                        match (slot, &target_ty) {
+                                            (Some((true, false)), Some(tgt)) => subst_dyn_named(&tt, tname, tgt),
+                                            _ => tt,
+                                        }
+                                    };
                                     if impl_np.len() == trait_np.len() {
-                                        for (ip, tp) in impl_np.iter().zip(trait_np.iter()) {
+                                        for (pi, (ip, tp)) in impl_np.iter().zip(trait_np.iter()).enumerate() {
                                             if let Some(ty) = &ip.ty {
                                                 let ity = self.resolve_type_expr(ty);
                                                 let it = self.engine.resolve(&ity);
                                                 let tt = self.engine.resolve(tp);
+                                                let tt = adjust(tt, slots.as_ref().and_then(|s| s.0.get(pi).copied()));
                                                 if let (Some(a), Some(b)) =
                                                     (ground_name(&it), ground_name(&tt))
                                                 {
@@ -5756,6 +5809,7 @@ impl TypeChecker {
                                         None => Type::Void,
                                     };
                                     let trait_ret = self.engine.resolve(&tsig.ret);
+                                    let trait_ret = adjust(trait_ret, slots.as_ref().map(|s| s.1));
                                     if let (Some(a), Some(b)) =
                                         (ground_name(&impl_ret), ground_name(&trait_ret))
                                     {
@@ -6692,8 +6746,13 @@ impl TypeChecker {
                 if let (Some(expected), false) = (self.current_return_type.clone(), self.any_ret_exempt) {
                     self.note_any_store(&expected, &ret_ty, *span, AnyStore::Ret);
                 }
-                if let Some(ref expected) = self.current_return_type {
-                    if let Err(mut diag) = self.engine.unify(expected, &ret_ty, *span) {
+                if let Some(expected) = self.current_return_type.clone() {
+                    let unified = if self.lambda_depth > 0 {
+                        self.unify_no_dyn(&expected, &ret_ty, *span)
+                    } else {
+                        self.engine.unify(&expected, &ret_ty, *span)
+                    };
+                    if let Err(mut diag) = unified {
                         // Enhance error message with function context.
                         if let Some(ref fn_name) = self.current_function_name {
                             let msg = format!(
@@ -7384,6 +7443,22 @@ impl TypeChecker {
         subject_ty: &Type,
         outer_mut: bool,
     ) {
+        // G4 round 23: a `dyn` value can only be bound whole. An enum / tuple /
+        // `Some` / `Ok` pattern on it read the box as that shape (illegal
+        // instruction, internal compiler error).
+        if matches!(self.engine.resolve(subject_ty), Type::DynTrait { .. })
+            && !matches!(pattern, Pattern::Wildcard { .. } | Pattern::Ident { .. })
+        {
+            self.error_with_code(
+                format!(
+                    "a `{}` value cannot be taken apart by a pattern; bind it to a name and call its trait methods",
+                    self.engine.resolve(subject_ty)
+                ),
+                pattern.span(),
+                kryos_errors::codes::E0100,
+            );
+            return;
+        }
         match pattern {
             Pattern::Wildcard { .. } => {}
             Pattern::Literal { expr, span } => {
@@ -12900,6 +12975,7 @@ impl TypeChecker {
                 // lambda body are validated against the declared return type.
                 let prev_ret = self.current_return_type.take();
                 self.current_return_type = Some(ret.clone());
+                self.lambda_depth += 1;
                 let prev_ret_exempt = std::mem::replace(&mut self.any_ret_exempt, expected_is_opaque);
 
                 // LEDGER root R2. The lambda is ONE monomorphic value, so the
@@ -12993,6 +13069,7 @@ impl TypeChecker {
                 }
 
                 self.current_return_type = prev_ret;
+                self.lambda_depth -= 1;
                 self.any_ret_exempt = prev_ret_exempt;
 
                 // Record resolved types for UN-annotated params (str/struct/
@@ -13892,8 +13969,17 @@ impl TypeChecker {
 
             // Comparison: both sides same type, result is bool.
             BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq => {
-                if let Err(diag) = self.engine.unify(&left_ty, &right_ty, span) {
+                if let Err(diag) = self.unify_no_dyn(&left_ty, &right_ty, span) {
                     self.diagnostics.push(diag);
+                }
+                // G4 round 23: `==` on `dyn` compared the boxes, not the values
+                // (two equal structs were `false` as `dyn`).
+                if type_has_dyn(&self.engine.resolve(&left_ty)) || type_has_dyn(&self.engine.resolve(&right_ty)) {
+                    self.error_with_code(
+                        "`dyn` values cannot be compared; compare what their trait methods return",
+                        span,
+                        kryos_errors::codes::E0110,
+                    );
                 }
                 // `==`/`!=` on a struct, enum, tuple, array or map lowers to a
                 // synthesized structural-equality helper in kryos-mir
@@ -14475,6 +14561,35 @@ fn generic_trait_diags(module: &Module) -> Vec<Diagnostic> {
             }
         }
     }
+    // G4 round 23: an actor message is queued without boxing, so a `dyn`
+    // handler argument arrived as the raw struct (segfault); actor state is
+    // zero-initialised, which is no valid `dyn`.
+    for d in &module.declarations {
+        if let Decl::Actor { name, state_fields, handlers, .. } = d {
+            let bad_state = state_fields.iter().find(|f| type_expr_mentions_dyn_any(&f.ty));
+            let bad_handler = handlers.iter().find(|h| {
+                h.params.iter().filter_map(|p| p.ty.as_ref()).any(type_expr_mentions_dyn_any)
+                    || h.ret_ty.as_ref().is_some_and(type_expr_mentions_dyn_any)
+            });
+            if let Some(f) = bad_state {
+                out.push(
+                    Diagnostic::error(format!("actor `{name}`: state field `{}` cannot hold a `dyn` value", f.name))
+                        .with_label(f.span, "here")
+                        .with_code(kryos_errors::codes::E0110),
+                );
+            }
+            if let Some(h) = bad_handler {
+                out.push(
+                    Diagnostic::error(format!(
+                        "actor `{name}`: message `{}` cannot pass a `dyn` value; send a concrete type",
+                        h.name
+                    ))
+                    .with_label(h.span, "here")
+                    .with_code(kryos_errors::codes::E0110),
+                );
+            }
+        }
+    }
     if generic_traits.is_empty() {
         return out;
     }
@@ -14540,6 +14655,81 @@ fn generic_trait_diags(module: &Module) -> Vec<Diagnostic> {
         }
     }
     out
+}
+
+fn type_expr_mentions_dyn_any(t: &TypeExpr) -> bool {
+    match t {
+        TypeExpr::DynTrait { .. } => true,
+        TypeExpr::Generic { args, .. } => args.iter().any(type_expr_mentions_dyn_any),
+        TypeExpr::Tuple { elements, .. } => elements.iter().any(type_expr_mentions_dyn_any),
+        TypeExpr::Function { params, ret, .. } => {
+            params.iter().any(type_expr_mentions_dyn_any) || type_expr_mentions_dyn_any(ret)
+        }
+        TypeExpr::Array { element: inner, .. }
+        | TypeExpr::Optional { inner, .. }
+        | TypeExpr::Reference { inner, .. }
+        | TypeExpr::Shared { inner, .. }
+        | TypeExpr::Weak { inner, .. }
+        | TypeExpr::Pointer { inner, .. } => type_expr_mentions_dyn_any(inner),
+        _ => false,
+    }
+}
+
+fn type_has_dyn(t: &Type) -> bool {
+    match t {
+        Type::DynTrait { .. } => true,
+        Type::Array { element, .. } => type_has_dyn(element),
+        Type::Option { inner } => type_has_dyn(inner),
+        Type::Result { ok, err } => type_has_dyn(ok) || type_has_dyn(err),
+        Type::Map { key, value } => type_has_dyn(key) || type_has_dyn(value),
+        Type::Tuple { elements } => elements.iter().any(type_has_dyn),
+        Type::Function { params, ret, .. } => params.iter().any(type_has_dyn) || type_has_dyn(ret),
+        Type::Struct { generics, .. } | Type::Enum { generics, .. } => generics.iter().any(type_has_dyn),
+        _ => false,
+    }
+}
+
+fn type_expr_mentions_dyn_of(t: &TypeExpr, tr: &str) -> bool {
+    match t {
+        TypeExpr::DynTrait { trait_name, .. } => trait_name == tr,
+        TypeExpr::Generic { args, .. } => args.iter().any(|a| type_expr_mentions_dyn_of(a, tr)),
+        TypeExpr::Tuple { elements, .. } => elements.iter().any(|a| type_expr_mentions_dyn_of(a, tr)),
+        TypeExpr::Function { params, ret, .. } => {
+            params.iter().any(|a| type_expr_mentions_dyn_of(a, tr)) || type_expr_mentions_dyn_of(ret, tr)
+        }
+        TypeExpr::Array { element: inner, .. }
+        | TypeExpr::Optional { inner, .. }
+        | TypeExpr::Reference { inner, .. }
+        | TypeExpr::Shared { inner, .. }
+        | TypeExpr::Weak { inner, .. }
+        | TypeExpr::Pointer { inner, .. } => type_expr_mentions_dyn_of(inner, tr),
+        _ => false,
+    }
+}
+
+/// Replace `dyn <tr>` by `with` throughout `t` (a trait signature's `Self`).
+fn subst_dyn_named(t: &Type, tr: &str, with: &Type) -> Type {
+    let go = |x: &Type| subst_dyn_named(x, tr, with);
+    match t {
+        Type::DynTrait { trait_name } if trait_name == tr => with.clone(),
+        Type::Array { element, .. } => {
+            let mut c = t.clone();
+            if let Type::Array { element: e, .. } = &mut c {
+                *e = Box::new(go(element));
+            }
+            c
+        }
+        Type::Option { inner } => Type::Option { inner: Box::new(go(inner)) },
+        Type::Result { ok, err } => Type::Result { ok: Box::new(go(ok)), err: Box::new(go(err)) },
+        Type::Map { key, value } => Type::Map { key: Box::new(go(key)), value: Box::new(go(value)) },
+        Type::Tuple { elements: es } => Type::Tuple { elements: es.iter().map(go).collect() },
+        Type::Function { params, ret, caps } => Type::Function {
+            params: params.iter().map(go).collect(),
+            ret: Box::new(go(ret)),
+            caps: caps.clone(),
+        },
+        _ => t.clone(),
+    }
 }
 
 fn type_expr_mentions_dyn(t: &TypeExpr) -> bool {
@@ -14700,6 +14890,13 @@ fn type_check_with_lambda_params_inner(
         if let Decl::Trait { name, methods, .. } = d {
             for m in methods {
                 if let Decl::Function { name: mname, params, ret_ty, .. } = m {
+                    let slot = |t: Option<&TypeExpr>| match t {
+                        Some(t) => (type_expr_mentions_self(t), type_expr_mentions_dyn_of(t, name)),
+                        None => (false, false),
+                    };
+                    let ps: Vec<(bool, bool)> =
+                        params.iter().filter(|p| p.name != "self").map(|p| slot(p.ty.as_ref())).collect();
+                    checker.trait_slots.insert((name.clone(), mname.clone()), (ps, slot(ret_ty.as_ref())));
                     // G4 round 21: a `Self` RETURN through `dyn` came back as the
                     // raw struct typed `dyn` (`a.mk()`, `[Self]`, `fn() -> Self`).
                     let takes_self = params

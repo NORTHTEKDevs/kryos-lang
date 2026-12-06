@@ -1,0 +1,31 @@
+// expect-out: 4 | 13 | 9 | 5 | 2
+// G4 round 23: (no-cascade) impl signatures matching the trait still work: `Self` written as the target, an explicit `dyn` parameter, maps, tuples and fn types.
+trait Ar {
+    fn area(self: Self) -> i64
+    fn plus(self: Self, o: dyn Ar) -> i64
+    fn tot(self: Self, m: map<str, i64>, t: (i64, i64), f: fn(i64) -> i64) -> i64
+}
+trait Same { fn same(self: Self, o: Self) -> i64 }
+struct Sq { s: i64 }
+impl Ar for Sq {
+    fn area(self: Sq) -> i64 { return self.s * self.s }
+    fn plus(self: Sq, o: dyn Ar) -> i64 { return self.area() + o.area() }
+    fn tot(self: Sq, m: map<str, i64>, t: (i64, i64), f: fn(i64) -> i64) -> i64 { return m["k"] + t.0 + f(t.1) }
+}
+impl Same for Sq { fn same(self: Sq, o: Sq) -> i64 { return self.s + o.s } }
+struct Ln { n: i64 }
+impl Ar for Ln {
+    fn area(self: Ln) -> i64 { return self.n }
+    fn plus(self: Ln, o: dyn Ar) -> i64 { return self.n + o.area() }
+    fn tot(self: Ln, m: map<str, i64>, t: (i64, i64), f: fn(i64) -> i64) -> i64 { return 0 }
+}
+fn main() {
+    let a = Sq { s: 2 }
+    println(a.area())
+    println(a.plus(Sq { s: 3 }))
+    println(Ln { n: 4 }.plus(Ln { n: 5 }))
+    println(a.same(Sq { s: 3 }))
+    let mut m: map<str, i64> = {}
+    m["k"] = 0
+    println(Ln { n: 1 }.tot(m, (1, 2), |x: i64| x) + a.tot(m, (1, 0), |x: i64| x) + 1)
+}

@@ -1,0 +1,6 @@
+// expect-check: E0100
+// G4 round 23: an impl returning `map<str, i64>` where the trait declares `map<str, str>` (segfault).
+trait G { fn g(self: Self) -> map<str, str> }
+struct B { w: i64 }
+impl G for B { fn g(self: B) -> map<str, i64> { let mut m: map<str, i64> = {}  m["k"] = 4096  return m } }
+fn main() { let x: dyn G = B { w: 1 }  let m = x.g()  println(len(m["k"])) }
