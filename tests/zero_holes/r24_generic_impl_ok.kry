@@ -1,0 +1,27 @@
+// expect-out: 5 | 3 | hi | 7 | 2 | 12
+// G4 round 24: (no-cascade) generic impls with the target's own parameters, `Self` receivers, a generic trait impl returning a concrete type, a struct with a `dyn` field used through its trait methods, and printing what a `dyn` method returns still work.
+trait Sh { fn area(self: Self) -> i64 }
+struct A { v: i64 }
+impl Sh for A { fn area(self: A) -> i64 { return self.v } }
+struct Bx<T> { x: T }
+impl<T> Bx<T> {
+    fn get(self: Bx<T>) -> T { return self.x }
+    fn me(self: Self) -> Bx<T> { return self }
+}
+trait Named { fn name(self: Self) -> str }
+impl<T> Named for Bx<T> { fn name(self: Bx<T>) -> str { return "hi" } }
+struct H { d: dyn Sh, n: i64 }
+fn main() {
+    let b = Bx { x: 5 }
+    println(b.get())
+    let c = Bx { x: 3 }
+    println(c.me().get())
+    let s = Bx { x: "q" }
+    println(s.name())
+    let d: dyn Sh = A { v: 7 }
+    println(d.area())
+    let h = H { d: A { v: 2 }, n: 1 }
+    println(h.d.area())
+    let t = (d.area(), h.n + 4)
+    println(t.0 + t.1)
+}

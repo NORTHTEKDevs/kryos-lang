@@ -1,0 +1,9 @@
+// expect-check: E0110
+// G4 round 24: the same through a map literal (segfault).
+trait Sh { fn area(self: Self) -> i64 }
+struct A { v: i64, s: str }
+impl Sh for A { fn area(self: A) -> i64 { return self.v + len(self.s) } }
+struct B { w: i64 }
+impl Sh for B { fn area(self: B) -> i64 { return self.w * 10 } }
+struct Bx<T> { x: T }
+fn main() { let d: dyn Sh = A { v: 1, s: "q" }  let m = { "a": d, "b": B { w: 5 } }  println(m["b"].area()) }

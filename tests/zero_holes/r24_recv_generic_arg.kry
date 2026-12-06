@@ -1,0 +1,5 @@
+// expect-check: E0100
+// G4 round 24: `self: Bx<i64>` in `impl<T> Bx<T>` read a `Bx<str>`'s field as i64 (a heap address printed).
+struct Bx<T> { x: T }
+impl<T> Bx<T> { fn f(self: Bx<i64>) -> i64 { return self.x } }
+fn main() { let b = Bx { x: "hello" }  println(b.f()) }

@@ -312,6 +312,9 @@ pub struct TypeChecker {
     /// G4 round 23: closures being checked (a `return` inside one is not a
     /// `dyn` boxing site).
     lambda_depth: u32,
+    /// G4 round 24: expressions whose value holds a `dyn` (directly, in a
+    /// container, or in a struct / enum field), with their type.
+    dyn_print_spans: std::collections::HashMap<Span, Type>,
     /// Method calls on a generic struct / enum receiver: (callee `own_cap_var`, method,
     /// receiver, item-6 scope, span); the ones that reach a default method are
     /// dispatches into the implementer's methods (`derive_dispatch_reqs`).
@@ -1313,6 +1316,7 @@ impl TypeChecker {
             self_param_traits: std::collections::HashMap::new(),
             trait_slots: std::collections::HashMap::new(),
             lambda_depth: 0,
+            dyn_print_spans: std::collections::HashMap::new(),
             recv_method_calls: Vec::new(),
             generic_insts: Vec::new(),
             unsafe_depth: 0,
@@ -2724,6 +2728,35 @@ impl TypeChecker {
     /// runtime on both backends -- surface a clean compile error until
     /// fat-pointer container storage lands. Single `dyn Trait` positions
     /// (params, returns, lets, struct fields) remain fully supported.
+    /// G4 round 24: does a value of this type hold a `dyn` anywhere it would be
+    /// printed or compared (directly, in a container, or in a struct / enum field)?
+    fn holds_dyn(&self, t: &Type, depth: u32) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let go = |x: &Type| self.holds_dyn(x, depth + 1);
+        match t {
+            Type::DynTrait { .. } => true,
+            Type::Array { element, .. } | Type::Set { element } => go(element),
+            Type::Option { inner } => go(inner),
+            Type::Result { ok, err } => go(ok) || go(err),
+            Type::Map { key, value } => go(key) || go(value),
+            Type::Tuple { elements } => elements.iter().any(go),
+            Type::Struct { name, generics } => {
+                generics.iter().any(go)
+                    || self.env.lookup_struct(name).is_some_and(|d| d.fields.iter().any(|(_, f)| go(f)))
+            }
+            Type::Enum { name, generics } => {
+                generics.iter().any(go)
+                    || self
+                        .env
+                        .lookup_enum(name)
+                        .is_some_and(|d| d.variants.iter().any(|(_, ps)| ps.iter().any(go)))
+            }
+            _ => false,
+        }
+    }
+
     fn reject_dyn_in_container<'a>(
         &mut self,
         container: &str,
@@ -5786,10 +5819,15 @@ impl TypeChecker {
                                                 let it = self.engine.resolve(&ity);
                                                 let tt = self.engine.resolve(tp);
                                                 let tt = adjust(tt, slots.as_ref().and_then(|s| s.0.get(pi).copied()));
-                                                if let (Some(a), Some(b)) =
-                                                    (ground_name(&it), ground_name(&tt))
+                                                // G4 round 24: an impl parameter `T` where the trait
+                                                // declares a concrete type is a mismatch too.
+                                                let impl_var = ground_name(&it).is_none()
+                                                    && ground_name(&tt).is_some()
+                                                    && impl_body_tv_ids.iter().any(|v| Self::type_mentions_var(&it, *v));
+                                                if impl_var
+                                                    || matches!((ground_name(&it), ground_name(&tt)), (Some(a), Some(b)) if a != b)
                                                 {
-                                                    if a != b {
+                                                    {
                                                         self.error_with_code(
                                                             format!("method `{mname}` in `impl {tname} for {target}` has parameter type `{it}` but the trait declares `{tt}`"),
                                                             *m_span,
@@ -5810,10 +5848,13 @@ impl TypeChecker {
                                     };
                                     let trait_ret = self.engine.resolve(&tsig.ret);
                                     let trait_ret = adjust(trait_ret, slots.as_ref().map(|s| s.1));
-                                    if let (Some(a), Some(b)) =
-                                        (ground_name(&impl_ret), ground_name(&trait_ret))
+                                    let impl_var = ground_name(&impl_ret).is_none()
+                                        && ground_name(&trait_ret).is_some()
+                                        && impl_body_tv_ids.iter().any(|v| Self::type_mentions_var(&impl_ret, *v));
+                                    if impl_var
+                                        || matches!((ground_name(&impl_ret), ground_name(&trait_ret)), (Some(a), Some(b)) if a != b)
                                     {
-                                        if a != b {
+                                        {
                                             self.error_with_code(
                                                 format!("method `{mname}` in `impl {tname} for {target}` returns `{impl_ret}` but the trait declares `{trait_ret}`"),
                                                 *m_span,
@@ -5863,6 +5904,28 @@ impl TypeChecker {
                                                 *m_span,
                                                 kryos_errors::codes::E0100,
                                             );
+                                        } else {
+                                            // G4 round 24: a generic impl's receiver must be the
+                                            // target with the impl's own parameters (`self: Bx<i64>`
+                                            // in `impl<T> Bx<T>` read a `Bx<str>`'s field as i64).
+                                            let sgen = match self.engine.resolve(&rs) {
+                                                Type::Struct { generics, .. } | Type::Enum { generics, .. } => generics,
+                                                _ => vec![],
+                                            };
+                                            let tgen = match tt {
+                                                Type::Struct { generics, .. } | Type::Enum { generics, .. } => generics.clone(),
+                                                _ => vec![],
+                                            };
+                                            let same = sgen.is_empty()
+                                                || (sgen.len() == tgen.len()
+                                                    && sgen.iter().zip(tgen.iter()).all(|(a, b)| self.engine.resolve(a) == *b));
+                                            if !same {
+                                                self.error_with_code(
+                                                    format!("method `{mname}` declares `self: {}` but the impl is for `{tt}` -- a generic impl's receiver must be the target with the impl's own parameters (write `Self`)", self.engine.resolve(&rs)),
+                                                    *m_span,
+                                                    kryos_errors::codes::E0100,
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -6676,7 +6739,19 @@ impl TypeChecker {
                 // compound `a += [..]` stores its operand into the slot too).
                 let _ = op;
                 self.note_any_store(&target_ty, &value_ty, *span, AnyStore::Assign);
-                if let Err(diag) = self.engine.unify(&target_ty, &value_ty, *span) {
+                // G4 round 24: an array / map element store (`xs[0] = B {..}`) and a
+                // tuple element store (`t.0 = B {..}`) are not boxing sites.
+                let elem_store = match target {
+                    Expr::IndexAccess { .. } => true,
+                    Expr::FieldAccess { field, .. } => !field.is_empty() && field.chars().all(|c| c.is_ascii_digit()),
+                    _ => false,
+                };
+                let assigned = if elem_store {
+                    self.unify_no_dyn(&target_ty, &value_ty, *span)
+                } else {
+                    self.engine.unify(&target_ty, &value_ty, *span)
+                };
+                if let Err(diag) = assigned {
                     self.diagnostics.push(diag);
                 }
                 // Enforce immutability: only `let mut` variables can be
@@ -10414,6 +10489,70 @@ impl TypeChecker {
         // G4 round 12: an unannotated array / map literal (`[A()]`, `{"k": A()}`)
         // has the same type with no declaration to judge.
         let is_call = matches!(expr, Expr::FnCall { .. } | Expr::MethodCall { .. } | Expr::StaticMethodCall { .. });
+        // G4 round 24: an unannotated literal or a call result whose inferred type
+        // holds a `dyn` inside a container (`[d, B {..}]`, `(d, 1)`, `Bx { x: d }`,
+        // `Some(d)`) let a later element / field store put a raw struct there.
+        // A generic call's result instantiated at `dyn` is a supported shape
+        // (`gen_wrap(d)`, conf_dyn_ownership); its element / field stores are
+        // checked at the store instead.
+        if (false
+            || matches!(
+                expr,
+                Expr::ArrayLiteral { .. } | Expr::MapLiteral { .. } | Expr::TupleLiteral { .. } | Expr::StructLiteral { .. }
+            ))
+            && container_dyn(&rty)
+        {
+            self.error_with_code(
+                format!("`{rty}` holds a `dyn` value inside a container -- trait objects in containers are unimplemented; use an enum with one variant per concrete type and `match`"),
+                expr.span(),
+                kryos_errors::codes::E0110,
+            );
+        }
+        if self.holds_dyn(&rty, 0) {
+            self.dyn_print_spans.insert(expr.span(), rty.clone());
+        } else {
+            self.dyn_print_spans.remove(&expr.span());
+        }
+        // G4 round 24: printing / comparing a value that holds a `dyn` printed or
+        // compared the box's address.
+        let printed: Vec<Span> = match expr {
+            Expr::FnCall { callee, args, .. } => match callee.as_ref() {
+                Expr::Identifier { name, .. }
+                    if matches!(
+                        name.as_str(),
+                        "println" | "print" | "eprintln" | "eprint" | "to_string" | "assert_eq" | "assert_ne"
+                    ) && self.env.lookup_var(name).is_none()
+                        && self.env.lookup_function(name).is_some_and(|f| f.own_cap_var == self.builtin_cap_var) =>
+                {
+                    args.iter().map(|a| a.span()).collect()
+                }
+                _ => vec![],
+            },
+            Expr::MethodCall { object, method, .. } if method == "to_string" => {
+                match self.dyn_print_spans.get(&object.span()) {
+                    Some(Type::DynTrait { trait_name }) => {
+                        let has = self
+                            .env
+                            .lookup_trait(trait_name)
+                            .is_some_and(|t| t.methods.iter().any(|m| m.name == "to_string"));
+                        if has { vec![] } else { vec![object.span()] }
+                    }
+                    Some(Type::Struct { name, .. }) | Some(Type::Enum { name, .. }) => {
+                        if self.env.lookup_method(name, "to_string").is_some() { vec![] } else { vec![object.span()] }
+                    }
+                    Some(_) => vec![object.span()],
+                    None => vec![],
+                }
+            }
+            _ => vec![],
+        };
+        if printed.iter().any(|sp| self.dyn_print_spans.contains_key(sp)) {
+            self.error_with_code(
+                "a value holding a `dyn` cannot be printed or compared (it would show the box's address); print what its trait methods return",
+                expr.span(),
+                kryos_errors::codes::E0110,
+            );
+        }
         if is_call || matches!(expr, Expr::ArrayLiteral { .. } | Expr::MapLiteral { .. }) {
             if let Some(an) = self.actor_in_container(&rty, false, 0) {
                 let what = if is_call { "this call returns one holding it" } else { "this literal holds it" };
@@ -10579,6 +10718,13 @@ impl TypeChecker {
                                 | Type::Tuple { .. } | Type::Map { .. } | Type::Option { .. }
                                 | Type::Result { .. }
                         );
+                        if interpolatable && self.holds_dyn(&resolved, 0) {
+                            self.error_with_code(
+                                "a value holding a `dyn` cannot be interpolated (it would show the box's address); interpolate what its trait methods return",
+                                e.span(),
+                                kryos_errors::codes::E0110,
+                            );
+                        }
                         if !interpolatable {
                             let desc = match &resolved {
                                 Type::Struct { name, .. } => name.clone(),
@@ -13974,7 +14120,8 @@ impl TypeChecker {
                 }
                 // G4 round 23: `==` on `dyn` compared the boxes, not the values
                 // (two equal structs were `false` as `dyn`).
-                if type_has_dyn(&self.engine.resolve(&left_ty)) || type_has_dyn(&self.engine.resolve(&right_ty)) {
+                let (lr, rr) = (self.engine.resolve(&left_ty), self.engine.resolve(&right_ty));
+                if self.holds_dyn(&lr, 0) || self.holds_dyn(&rr, 0) {
                     self.error_with_code(
                         "`dyn` values cannot be compared; compare what their trait methods return",
                         span,
@@ -14671,6 +14818,22 @@ fn type_expr_mentions_dyn_any(t: &TypeExpr) -> bool {
         | TypeExpr::Shared { inner, .. }
         | TypeExpr::Weak { inner, .. }
         | TypeExpr::Pointer { inner, .. } => type_expr_mentions_dyn_any(inner),
+        _ => false,
+    }
+}
+
+/// A `dyn` nested inside a container (array / map / tuple / Option / Result /
+/// generic argument); a bare `dyn` and function types do not count.
+fn container_dyn(t: &Type) -> bool {
+    let inner = |x: &Type| matches!(x, Type::DynTrait { .. }) || container_dyn(x);
+    match t {
+        Type::Array { element, .. } => inner(element),
+        Type::Set { element } => inner(element),
+        Type::Option { inner: i } => inner(i),
+        Type::Result { ok, err } => inner(ok) || inner(err),
+        Type::Map { key, value } => inner(key) || inner(value),
+        Type::Tuple { elements } => elements.iter().any(inner),
+        Type::Struct { generics, .. } | Type::Enum { generics, .. } => generics.iter().any(inner),
         _ => false,
     }
 }

@@ -1,0 +1,10 @@
+// expect-check: E0110
+// G4 round 24: `[Some(d), Some(B {..})]` (segfault).
+trait Sh { fn area(self: Self) -> i64 }
+struct A { v: i64, s: str }
+impl Sh for A { fn area(self: A) -> i64 { return self.v + len(self.s) } }
+struct B { w: i64 }
+impl Sh for B { fn area(self: B) -> i64 { return self.w * 10 } }
+struct Bx<T> { x: T }
+use std::option::{Option, Some, None}
+fn main() { let d: dyn Sh = A { v: 1, s: "q" }  let xs = [Some(d), Some(B { w: 5 })]  match xs[1] { Some(z) => println(z.area()), None() => println("n") } }

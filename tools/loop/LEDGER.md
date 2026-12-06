@@ -14033,3 +14033,14 @@ Reproduced independently before fixing; all 20 reject fixtures were accepted (rc
 - R23-6 (SW): `==` on two `dyn` values compared the box pointers. Fix: comparison operators on `dyn` are E0110.
 - Ruling (R23-7): a generic function returning `[T]` / `map<str, T>` with `T = dyn` was probed and runs correctly - rule gap, not a hole; no change.
 - False-reject probes u01-u12 (ordinary trait / impl / dyn programs) all still pass. Corpus sweep (1975 files): one hit, the already-rejected security attack file above.
+
+## v1.4 G4 verifier round 24 (2026-12-06)
+
+Reproduced independently before fixing (all 20 key probes: f1, f1b, b03, a15, f2, f2b, j08, f2d, i01, j09, j12, h03, j11, k07, k09, k12, g08, g09, l01, l03); all 25 verifier-derived reject fixtures were accepted (rc=0) on the round-23 binary. Pinned by `tests/zero_holes/r24_*` (27 rejects + `r24_generic_impl_ok`, 3 backends).
+
+- R24-1 (MS): the receiver check compared only the base name, so `self: Bx<i64>` in `impl<T> Bx<T>` (inherent or trait impl; direct, bound or `dyn` call) read the field at the declared type whatever `T` was. Fix: a generic impl's receiver must be the target applied to the impl's own parameters, in order (or bare / `Self`) - E0100.
+- R24-2 (MS): R23 conformance skipped any non-ground side, so an impl parameter / return typed with the impl's own `T` matched a concrete trait type (`-> T` for `-> str`). Fix: impl side mentioning an impl type variable against a ground trait type is E0100.
+- R24-3 (MS): a literal's inferred type could hold `dyn` in a container (the annotated form was already E0110), and lowering never boxes literal elements. Fix: array / map / tuple / struct literals whose type holds `dyn` in a container are E0110; struct-to-`dyn` never coerces inside container type arguments (`unify_nd` / `unify_in_nd` in infer.rs: array, tuple, map, set, Option, Result, struct / enum generics); an element store `xs[i] = v` or tuple-field store `t.0 = v` is not a boxing site (E0100).
+- Ruling (R24-3b): the first patch also rejected generic CALL results holding `dyn` in a container; the corpus sweep showed that broke `tests/conformance/conf_dyn_ownership.kry` (`gen_wrap(gd)`, a shipped feature from 0d3a286d). Narrowed to literals plus the store sites; `r24_dyn_call_index_store` / `r24_dyn_generic_reassign` pin the store paths through a call result. This refines ruling R23-7: a generic result at `dyn` is readable, not writable with structs.
+- R24-4 (SW, address disclosure): `println(d)`, `to_string(d)`, `assert_eq(d1, d2)`, `println(h)` / `"{h}"` / `h1 == h2` for a struct with a `dyn` field printed or compared box addresses. Fix: a value holding `dyn` (directly, in a container, or in a struct / enum field, via `holds_dyn`) cannot be printed, interpolated or compared - E0110 (`.to_string()` is allowed when the trait / type defines it).
+- Corpus sweep (1975 files): one hit, the already-rejected `tests/security/attack_verify_dyn_actor_state.kry`.

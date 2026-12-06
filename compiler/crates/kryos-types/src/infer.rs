@@ -2465,6 +2465,25 @@ impl InferenceEngine {
 
     /// `unify` with the container flag set to `container` for the duration of the
     /// call (see `in_container`).
+    /// G4 round 24: unify a container's element / argument types. A container
+    /// element is never rewrapped, so a struct there does not become `dyn`
+    /// (`w = Wrap { v: B {..} }` into a `Wrap<dyn Sh>`).
+    fn unify_in_nd(&mut self, container: bool, a: &Type, b: &Type, span: Span) -> Result<(), Diagnostic> {
+        let saved = self.no_dyn_coerce;
+        self.no_dyn_coerce = true;
+        let r = self.unify_in(container, a, b, span);
+        self.no_dyn_coerce = saved;
+        r
+    }
+
+    fn unify_nd(&mut self, a: &Type, b: &Type, span: Span) -> Result<(), Diagnostic> {
+        let saved = self.no_dyn_coerce;
+        self.no_dyn_coerce = true;
+        let r = self.unify(a, b, span);
+        self.no_dyn_coerce = saved;
+        r
+    }
+
     fn unify_in(
         &mut self,
         container: bool,
@@ -2543,7 +2562,7 @@ impl InferenceEngine {
                 // Unify element types. Size mismatches are allowed - different
                 // fixed sizes unify successfully, treating the result as a
                 // dynamic array [T]. No error on [T; N] vs [T; M].
-                self.unify_in(true, e1, e2, span)
+                self.unify_in_nd(true, e1, e2, span)
             }
 
             // Tuple: same length, pairwise unification.
@@ -2557,29 +2576,29 @@ impl InferenceEngine {
                     .with_label(span, "different tuple lengths"));
                 }
                 for (t1, t2) in e1.iter().zip(e2.iter()) {
-                    self.unify(t1, t2, span)?;
+                    self.unify_nd(t1, t2, span)?;
                 }
                 Ok(())
             }
 
             // Map: key and value types must match.
             (Type::Map { key: k1, value: v1 }, Type::Map { key: k2, value: v2 }) => {
-                self.unify_in(true, k1, k2, span)?;
-                self.unify_in(true, v1, v2, span)
+                self.unify_in_nd(true, k1, k2, span)?;
+                self.unify_in_nd(true, v1, v2, span)
             }
 
             // Set: element types must match.
             (Type::Set { element: e1 }, Type::Set { element: e2 }) => {
-                self.unify_in(true, e1, e2, span)
+                self.unify_in_nd(true, e1, e2, span)
             }
 
             // Option: inner types must match.
-            (Type::Option { inner: i1 }, Type::Option { inner: i2 }) => self.unify(i1, i2, span),
+            (Type::Option { inner: i1 }, Type::Option { inner: i2 }) => self.unify_nd(i1, i2, span),
 
             // Result: ok and err types must match.
             (Type::Result { ok: o1, err: e1 }, Type::Result { ok: o2, err: e2 }) => {
-                self.unify(o1, o2, span)?;
-                self.unify(e1, e2, span)
+                self.unify_nd(o1, o2, span)?;
+                self.unify_nd(e1, e2, span)
             }
 
             // Bridge the builtin generic `Result<T, E>` (used by annotations) and
@@ -2595,8 +2614,8 @@ impl InferenceEngine {
                 if name == "Result" =>
             {
                 if generics.len() == 2 {
-                    self.unify(ok, &generics[0], span)?;
-                    self.unify(err, &generics[1], span)?;
+                    self.unify_nd(ok, &generics[0], span)?;
+                    self.unify_nd(err, &generics[1], span)?;
                 }
                 Ok(())
             }
@@ -2606,7 +2625,7 @@ impl InferenceEngine {
                 if name == "Option" =>
             {
                 if generics.len() == 1 {
-                    self.unify(inner, &generics[0], span)?;
+                    self.unify_nd(inner, &generics[0], span)?;
                 }
                 Ok(())
             }
@@ -2644,7 +2663,7 @@ impl InferenceEngine {
                 },
             ) if n1 == n2 && g1.len() == g2.len() => {
                 for (t1, t2) in g1.iter().zip(g2.iter()) {
-                    self.unify_in(true, t1, t2, span)?;
+                    self.unify_in_nd(true, t1, t2, span)?;
                 }
                 Ok(())
             }
@@ -2661,7 +2680,7 @@ impl InferenceEngine {
                 },
             ) if n1 == n2 && g1.len() == g2.len() => {
                 for (t1, t2) in g1.iter().zip(g2.iter()) {
-                    self.unify_in(true, t1, t2, span)?;
+                    self.unify_in_nd(true, t1, t2, span)?;
                 }
                 Ok(())
             }

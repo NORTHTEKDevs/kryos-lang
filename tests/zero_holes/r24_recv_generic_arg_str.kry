@@ -1,0 +1,5 @@
+// expect-check: E0100
+// G4 round 24: the reverse, `self: Bx<str>` on a `Bx<i64>` (segfault).
+struct Bx<T> { x: T }
+impl<T> Bx<T> { fn f(self: Bx<str>) -> i64 { return len(self.x) } }
+fn main() { let b = Bx { x: 4660 }  println(b.f()) }

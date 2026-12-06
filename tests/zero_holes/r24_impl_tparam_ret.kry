@@ -1,0 +1,6 @@
+// expect-check: E0100
+// G4 round 24: an impl returning its `T` where the trait declares `str` (segfault through `dyn`).
+struct Bx<T> { x: T }
+trait T1 { fn f(self: Self) -> str }
+impl<T> T1 for Bx<T> { fn f(self: Bx<T>) -> T { return self.x } }
+fn main() { let d: dyn T1 = Bx { x: 4660 }  println(len(d.f())) }

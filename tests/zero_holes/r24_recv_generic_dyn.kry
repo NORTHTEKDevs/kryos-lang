@@ -1,0 +1,10 @@
+// expect-check: E0100
+// G4 round 24: the same through `dyn` (stack overflow).
+use std::option::{Option, Some, None}
+use std::result::{Result, Ok, Err}
+struct A { v: i64, s: str }
+struct B { w: i64 }
+struct Bx<T> { x: T }
+trait T1 { fn f(self: Self) -> i64 }
+impl<T> T1 for Bx<T> { fn f(self: Bx<str>) -> i64 { return len(self.x) } }
+fn main() { let d: dyn T1 = Bx { x: 4660 }  println(d.f()) }
