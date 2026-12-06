@@ -1545,11 +1545,22 @@ impl TypeChecker {
     /// return type, exactly like `return v` (`fn f() -> f64 { 2 }` and `fn f() -> i64 { "s" }`
     /// compiled and returned the raw bits). A void tail (a call, `panic`, a statement-like
     /// expression) is not a value and is left to the missing-return checks.
+    /// G4 round 22: `unify` where lowering never boxes a struct into a `dyn`
+    /// (an `if` / `match` join, a closure's or function's implicit tail value,
+    /// a struct pattern): `dyn` and a struct do not unify there.
+    fn unify_no_dyn(&mut self, a: &Type, b: &Type, sp: Span) -> Result<(), Diagnostic> {
+        let outer = self.engine.no_dyn_coerce;
+        self.engine.no_dyn_coerce = true;
+        let r = self.engine.unify(a, b, sp);
+        self.engine.no_dyn_coerce = outer;
+        r
+    }
+
     fn check_implicit_return(&mut self, ret: &Type, ty: &Type, sp: Span) {
         if matches!(self.engine.resolve(ret), Type::Void) || matches!(self.engine.resolve(ty), Type::Void) {
             return;
         }
-        if let Err(mut diag) = self.engine.unify(ret, ty, sp) {
+        if let Err(mut diag) = self.unify_no_dyn(ret, ty, sp) {
             if let Some(ref fn_name) = self.current_function_name {
                 let (e, f) = (self.engine.resolve(ret), self.engine.resolve(ty));
                 diag = Diagnostic::error(format!(
@@ -7502,7 +7513,7 @@ impl TypeChecker {
                         fresh_generics.push(fresh);
                     }
                     let st = Type::Struct { name: name.clone(), generics: fresh_generics };
-                    if let Err(diag) = self.engine.unify(subject_ty, &st, *span) {
+                    if let Err(diag) = self.unify_no_dyn(subject_ty, &st, *span) {
                         self.diagnostics.push(diag);
                     }
                     for (field_name, pat) in fields {
@@ -11524,8 +11535,22 @@ impl TypeChecker {
                                 if let Some(sh) = held {
                                     self.ranges.insert(arg.span(), sh);
                                 }
-                                if let Err(diag) = self.engine.unify(param_ty, &arg_ty, arg.span())
-                                {
+                                // G4 round 22: a call through a function VALUE (a closure,
+                                // a fn-typed local / field) does not box a struct argument
+                                // into a `dyn` parameter; only a call naming a declared
+                                // function does.
+                                let indirect = match callee.as_ref() {
+                                    Expr::Identifier { name, .. } => {
+                                        self.env.lookup_var(name).is_some() || self.env.lookup_function(name).is_none()
+                                    }
+                                    _ => true,
+                                };
+                                let unified = if indirect {
+                                    self.unify_no_dyn(param_ty, &arg_ty, arg.span())
+                                } else {
+                                    self.engine.unify(param_ty, &arg_ty, arg.span())
+                                };
+                                if let Err(diag) = unified {
                                     self.diagnostics.push(diag);
                                 }
                                 if !widen_arg {
@@ -12998,7 +13023,7 @@ impl TypeChecker {
                     if !expected_is_opaque {
                         self.note_any_store(&ret, &body_ty, body.span(), AnyStore::Ret);
                     }
-                    if let Err(diag) = self.engine.unify(&ret, &body_ty, body.span()) {
+                    if let Err(diag) = self.unify_no_dyn(&ret, &body_ty, body.span()) {
                         self.diagnostics.push(diag);
                     }
                 }
@@ -13060,7 +13085,7 @@ impl TypeChecker {
                             // Two integer branches that do not unify are held back: the join
                             // check below reports them once, asking for an annotation.
                             let mut int_mismatch = None;
-                            if let Err(diag) = self.engine.unify(&joined, &else_ty, *span) {
+                            if let Err(diag) = self.unify_no_dyn(&joined, &else_ty, *span) {
                                 if self.engine.resolve(&joined).is_integer() && self.engine.resolve(&else_ty).is_integer() {
                                     int_mismatch = Some(diag);
                                 } else {
@@ -13238,7 +13263,7 @@ impl TypeChecker {
                     join_parts.push(JoinPart::Expr(&arm.body));
                     join_tys.push(arm_ty.clone());
                     if let Some(first) = result_ty.clone() {
-                        if let Err(diag) = self.engine.unify(&first, &arm_ty, *span) {
+                        if let Err(diag) = self.unify_no_dyn(&first, &arm_ty, *span) {
                             if self.engine.resolve(&first).is_integer() && self.engine.resolve(&arm_ty).is_integer() {
                                 int_mismatches.push(diag);
                             } else {

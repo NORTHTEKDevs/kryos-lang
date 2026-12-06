@@ -1,0 +1,21 @@
+// expect-check: E0100
+// G4 round 22: the same pattern rewrote a victim array's length through an integer.
+trait Mk { fn id(self: Self) -> i64 }
+struct A { v: [i64] }
+struct B { l: i64, c: i64, es: i64, rc: i64, d: i64 }
+impl Mk for A { fn id(self: Self) -> i64 { return 1 } }
+impl Mk for B { fn id(self: Self) -> i64 { return 2 } }
+fn m(d: dyn Mk) -> i64 {
+    match d { A { v } => {
+        let old: i64 = v[0]
+        v[0] = 5
+        return old } } }
+fn main() {
+    let victim: [i64] = [11, 22, 33]
+    let h: any = victim
+    let addr: i64 = h
+    let r: i64 = m(B { l: 5, c: 5, es: 8, rc: 1000, d: addr })
+    println("victim header word 0 read through forged array: {r}")
+    println("len(victim) is now {len(victim)}")
+    println(victim[4])
+}

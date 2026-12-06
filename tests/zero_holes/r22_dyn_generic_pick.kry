@@ -1,0 +1,12 @@
+// expect-check: E0100
+// G4 round 22: the same through a generic `pick<T>(d, A {..})`.
+trait Mk { fn id(self: Self) -> i64 }
+struct A { v: [i64] }
+struct B { n: i64 }
+impl Mk for A { fn id(self: Self) -> i64 { return 100 + len(self.v) } }
+impl Mk for B { fn id(self: Self) -> i64 { return self.n } }
+fn pick<T>(a: T, b: T) -> T { return b }
+fn m(d: dyn Mk, c: bool) -> i64 {
+    let x = pick(d, A { v: [1, 2] })
+    return x.id() }
+fn main() { println(m(B { n: 5 }, true)) }

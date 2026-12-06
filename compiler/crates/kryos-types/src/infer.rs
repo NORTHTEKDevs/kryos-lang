@@ -210,6 +210,11 @@ pub struct InferenceEngine {
     /// parameter, the opposite way to the function value itself. `unify_rows`
     /// is told which way a flow goes by swapping its arguments.
     contravariant: bool,
+    /// G4 round 22: true where lowering never boxes a struct into a `dyn`
+    /// (inside a function type, an `if` / `match` join, a closure's tail, a
+    /// struct pattern): a struct there is not coerced, so `dyn` and struct do
+    /// not unify. Set by the checker around those `unify` calls.
+    pub no_dyn_coerce: bool,
     /// The row vars that stand for the STORAGE of a container the declaration
     /// being checked was HANDED: the element row of an array / map / set
     /// parameter, a generic argument of a struct parameter, the target of a
@@ -401,6 +406,7 @@ impl InferenceEngine {
             frozen_cap_vars: HashMap::new(),
             lambda_param_cap_vars: std::collections::HashSet::new(),
             contravariant: false,
+            no_dyn_coerce: false,
             input_storage_cap_vars: std::collections::HashSet::new(),
             deferred_input_stores: HashMap::new(),
             lambda_input_cap_vars: std::collections::HashSet::new(),
@@ -2479,6 +2485,9 @@ impl InferenceEngine {
     /// When a type variable is unified with a concrete type, the binding
     /// is recorded in the substitution map.
     pub fn unify(&mut self, a: &Type, b: &Type, span: Span) -> Result<(), Diagnostic> {
+        // A `dyn` reached through a type variable (a generic `T` bound to
+        // `dyn Mk` by another argument) is not a boxing site either.
+        let a_via_var = matches!(a, Type::Var(_));
         let a = self.resolve(a);
         let b = self.resolve(b);
 
@@ -2701,6 +2710,11 @@ impl InferenceEngine {
                 // FOUND function's parameter. Rows met below here are told so.
                 let outer_contravariant = self.contravariant;
                 self.contravariant = !outer_contravariant;
+                // G4 round 22: a function value is not rewrapped, so a `dyn`
+                // parameter or return must match exactly (`fn(A)` from a
+                // `fn(dyn Mk)` handed the raw struct to code expecting a box).
+                let outer_no_dyn = self.no_dyn_coerce;
+                self.no_dyn_coerce = true;
                 let mut param_result: Result<(), Diagnostic> = Ok(());
                 for (t1, t2) in p1.iter().zip(p2.iter()) {
                     if let Err(e) = self.unify_in(false, t1, t2, span) {
@@ -2709,8 +2723,12 @@ impl InferenceEngine {
                     }
                 }
                 self.contravariant = outer_contravariant;
-                param_result?;
-                self.unify_in(false, r1, r2, span)?;
+                let ret_result = match param_result {
+                    Ok(()) => self.unify_in(false, r1, r2, span),
+                    Err(e) => Err(e),
+                };
+                self.no_dyn_coerce = outer_no_dyn;
+                ret_result?;
                 // Capability-row unification (spec §2.3): never a hard
                 // error -- accept/reject for a function TYPE is decided
                 // entirely by params/ret above (Stage 1 adds no new
@@ -2775,6 +2793,19 @@ impl InferenceEngine {
                 ))
                 .with_label(span, format!("expected `{sname}`, found `dyn {trait_name}`"))
                 .with_note("a `dyn` value may hold any implementing type; call trait methods on it instead")
+                .with_code(kryos_errors::codes::E0100))
+            }
+            (Type::DynTrait { trait_name }, Type::Struct { name: sname, .. })
+            | (Type::Struct { name: sname, .. }, Type::DynTrait { trait_name })
+                if self.no_dyn_coerce || (a_via_var && matches!(&a, Type::DynTrait { .. })) =>
+            {
+                Err(Diagnostic::error(format!(
+                    "`{sname}` is not converted to `dyn {trait_name}` here"
+                ))
+                .with_label(span, format!("expected `dyn {trait_name}`, found `{sname}`"))
+                .with_note(format!(
+                    "a struct becomes `dyn {trait_name}` only when stored into a `dyn` slot (a `let` / parameter / field / `return` declared `dyn {trait_name}`); bind it there first"
+                ))
                 .with_code(kryos_errors::codes::E0100))
             }
             (Type::Struct { name: sname, .. }, Type::DynTrait { trait_name })
