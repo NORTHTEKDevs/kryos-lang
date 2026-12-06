@@ -1,0 +1,3 @@
+// expect-check: E0111
+// G4 round 25: `[i8] + [-200]` stored 56.
+fn main() { let xs: [i8] = [1]  let ys = xs + [-200]  println(ys[1]) }

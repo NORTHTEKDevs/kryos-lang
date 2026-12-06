@@ -2742,6 +2742,9 @@ impl TypeChecker {
             Type::Result { ok, err } => go(ok) || go(err),
             Type::Map { key, value } => go(key) || go(value),
             Type::Tuple { elements } => elements.iter().any(go),
+            // A type with its own `to_string` decides how it prints (G4 round 25);
+            // `==` on one holding a `dyn` panics at runtime instead.
+            Type::Struct { name, .. } | Type::Enum { name, .. } if self.env.lookup_method(name, "to_string").is_some() => false,
             Type::Struct { name, generics } => {
                 generics.iter().any(go)
                     || self.env.lookup_struct(name).is_some_and(|d| d.fields.iter().any(|(_, f)| go(f)))
@@ -14042,8 +14045,14 @@ impl TypeChecker {
                         // LEDGER item 6: `any_array + [..]` keeps the LEFT element type, so
                         // the right operand's elements are stored into it.
                         self.note_any_store(e1, e2, span, AnyStore::Assign);
+                        // G4 round 25: the right operand's elements are stored into the
+                        // left's element type, so they are range-checked like any
+                        // element store (`[u8] + [300]` stored 44), and concatenation
+                        // is not a `dyn` boxing site (`wrap(d) + [B {..}]` segfaulted).
+                        self.check_int_literal_range(&resolved_left, right, span);
+                        self.check_int_literal_range(&resolved_right, left, span);
                         // Unify element types.
-                        if let Err(diag) = self.engine.unify(e1, e2, span) {
+                        if let Err(diag) = self.unify_no_dyn(e1, e2, span) {
                             self.diagnostics.push(diag);
                             return Type::Error;
                         }

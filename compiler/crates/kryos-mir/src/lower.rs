@@ -20269,6 +20269,24 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             // falling into the generic scalar BinOp path below.
             if matches!(op, ast::BinOp::Eq | ast::BinOp::Neq) {
                 let lty = infer_expr_type(ctx, left);
+                // G4 round 25: `==` on two `dyn` values (through a generic `T`, a
+                // struct field or a stdlib helper; the checker rejects the direct
+                // form) compared box addresses. Fail loud instead.
+                if matches!(lty, MirType::DynTrait(_)) {
+                    let _ = lower_expr_to_operand(ctx, left);
+                    let _ = lower_expr_to_operand(ctx, right);
+                    let sink = ctx.alloc_temp(MirType::Void);
+                    ctx.emit(Instruction::Assign {
+                        dest: sink,
+                        value: RValue::Call {
+                            func: "panic".to_string(),
+                            args: vec![Operand::Constant(Constant::Str(
+                                "`dyn` values cannot be compared; compare what their trait methods return".to_string(),
+                            ))],
+                        },
+                    });
+                    return RValue::Use(Operand::Constant(Constant::Bool(false)));
+                }
                 let helper_name = match &lty {
                     MirType::Struct(name) => Some(ensure_struct_eq_helper(ctx, name)),
                     MirType::Enum(name) => Some(ensure_enum_eq_helper(ctx, name)),
@@ -20746,6 +20764,10 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     MirType::Tuple(_) => Some("<tuple>".to_string()),
                     MirType::Map { .. } => Some("<map>".to_string()),
                     MirType::Function { .. } => Some("<fn>".to_string()),
+                    // G4 round 25: a `dyn` (also reached through a generic `T`, or
+                    // inside a container / field the fmt helper walks) printed
+                    // its box address.
+                    MirType::DynTrait(t) => Some(format!("<dyn {t}>")),
                     _ => None,
                 };
                 if let Some(ph) = placeholder {
@@ -23230,6 +23252,17 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                                     func: "char_from".into(),
                                     args: vec![code],
                                 },
+                            });
+                            return Operand::Local(tmp);
+                        }
+                        // G4 round 25: a `dyn` reached through a generic `T`
+                        // printed its box address.
+                        if let MirType::DynTrait(t) = &ety {
+                            let _ = lower_expr_to_operand(ctx, e);
+                            let tmp = ctx.alloc_temp(MirType::Str);
+                            ctx.emit(Instruction::Assign {
+                                dest: tmp,
+                                value: RValue::ConstString(format!("<dyn {t}>")),
                             });
                             return Operand::Local(tmp);
                         }
