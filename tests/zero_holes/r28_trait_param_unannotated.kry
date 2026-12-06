@@ -1,0 +1,14 @@
+// expect-check: E0100
+// G4 round 28: an unannotated trait parameter accepted any impl type (segfault through `dyn`).
+trait Tr { fn m(self: Self, a) -> i64 }
+struct S { k: i64 }
+impl Tr for S {
+    fn m(self: S, a: str) -> i64 {
+        return len(a)
+    }
+}
+fn run(d: dyn Tr) -> i64 { return d.m(4096) }
+fn main() {
+    let s = S { k: 1 }
+    println(run(s))
+}

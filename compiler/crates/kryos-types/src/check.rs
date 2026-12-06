@@ -294,6 +294,14 @@ pub struct TypeChecker {
     /// open (a closure parameter typed only by the call that follows); judged
     /// once checking is done.
     pending_order_checks: Vec<(Type, &'static str, Span)>,
+    /// G4 round 28: requirements noted on a type still open outside a generic
+    /// body (an unannotated parameter, a closure parameter, `let xs = []`),
+    /// judged against what it resolved to once checking is done.
+    late_reqs: Vec<(Type, GenReqKind, Span)>,
+    flushing_reqs: bool,
+    /// G4 round 28: unannotated parameters of named functions / methods and
+    /// their types, exported so MIR types them (they were all `i64`).
+    named_param_vars: Vec<(Span, Type)>,
     /// G4-N1: indexes into a container whose type was unknown when checked:
     /// (container, index, result, span).
     deferred_indexes: Vec<(Type, Type, Type, Span)>,
@@ -1326,6 +1334,9 @@ impl TypeChecker {
             current_generic_names: Vec::new(),
             deferred_generic_reqs: Vec::new(),
             pending_order_checks: Vec::new(),
+            late_reqs: Vec::new(),
+            flushing_reqs: false,
+            named_param_vars: Vec::new(),
             deferred_indexes: Vec::new(),
             generic_reqs: std::collections::HashMap::new(),
             req_events: Vec::new(),
@@ -4987,8 +4998,12 @@ impl TypeChecker {
                 }
             }
         }
-        if ids.is_empty() && !self.rigid_generic_ids.is_empty() {
-            self.deferred_generic_reqs.push((Type::Var(root), kind, op_span));
+        if ids.is_empty() {
+            if self.rigid_generic_ids.is_empty() || self.flushing_reqs {
+                self.late_reqs.push((Type::Var(root), kind, op_span));
+            } else {
+                self.deferred_generic_reqs.push((Type::Var(root), kind, op_span));
+            }
             return;
         }
         let req = GenReq { kind, op_span, fn_name };
@@ -5016,9 +5031,11 @@ impl TypeChecker {
     /// still names no generic parameter is dropped (it never reaches `T`).
     fn flush_deferred_generic_reqs(&mut self) {
         let items = std::mem::take(&mut self.deferred_generic_reqs);
+        let prev = std::mem::replace(&mut self.flushing_reqs, true);
         for (t, kind, sp) in items {
             self.note_generic_req(&t, kind, sp);
         }
+        self.flushing_reqs = prev;
         self.deferred_generic_reqs.clear();
     }
 
@@ -5313,6 +5330,26 @@ impl TypeChecker {
 
     /// G4-N1: record the resolved types of un-annotated lambda parameters so
     /// MIR can type the closure's params instead of defaulting them to i64.
+    fn check_late_reqs(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        for (t, kind, sp) in std::mem::take(&mut self.late_reqs) {
+            // Ordering has its own late check (`check_pending_order`).
+            if matches!(kind, GenReqKind::Ordered(_)) {
+                continue;
+            }
+            let r = self.engine.resolve(&t);
+            if matches!(r, Type::Var(_) | Type::Error) || r.is_error() {
+                continue;
+            }
+            let (ok, code, need) = gen_req_verdict(&kind, r.clone());
+            let ok = ok && !(matches!(kind, GenReqKind::TextKey) && self.holds_dyn(&r, 0));
+            if ok || !seen.insert(sp) {
+                continue;
+            }
+            self.error_with_code(format!("type mismatch: this value is `{r}`, but {need}"), sp, code);
+        }
+    }
+
     fn check_pending_order(&mut self) {
         for (t, op, sp) in std::mem::take(&mut self.pending_order_checks) {
             let r = self.engine.resolve(&t);
@@ -5330,6 +5367,7 @@ impl TypeChecker {
 
     fn export_lambda_param_types(&mut self) {
         self.check_pending_order();
+        self.check_late_reqs();
         let pending = std::mem::take(&mut self.pending_lambda_params);
         for (span, tys, ret, gnames) in pending {
             let roots: Vec<(u32, String)> = gnames
@@ -5494,6 +5532,9 @@ impl TypeChecker {
                 if let Some(ref sig) = sig {
                     for (pname, pty) in &sig.params {
                         self.env.define_var(pname.clone(), pty.clone());
+                        if let Some(p) = params.iter().find(|p| &p.name == pname && p.ty.is_none() && p.name != "self") {
+                            self.named_param_vars.push((p.span, pty.clone()));
+                        }
                     }
                     self.current_return_type = Some(sig.ret.clone());
                 } else {
@@ -5922,6 +5963,16 @@ impl TypeChecker {
                                     };
                                     if impl_np.len() == trait_np.len() {
                                         for (pi, (ip, tp)) in impl_np.iter().zip(trait_np.iter()).enumerate() {
+                                            // G4 round 28: an unannotated parameter matched any
+                                            // trait type (`fn m(self: S, a)` for the trait's
+                                            // `a: i64`, used as a `str`: segfault through `dyn`).
+                                            if ip.ty.is_none() {
+                                                self.error_with_code(
+                                                    format!("parameter `{}` of method `{mname}` in `impl {tname} for {target}` needs the type the trait declares", ip.name),
+                                                    ip.span,
+                                                    kryos_errors::codes::E0100,
+                                                );
+                                            }
                                             if let Some(ty) = &ip.ty {
                                                 let ity = self.resolve_type_expr(ty);
                                                 let it = self.engine.resolve(&ity);
@@ -6134,6 +6185,9 @@ impl TypeChecker {
                                     }
                                     other => other.clone(),
                                 };
+                                if let Some(p) = m_params.iter().find(|p| &p.name == pname && p.ty.is_none() && p.name != "self") {
+                                    self.named_param_vars.push((p.span, pty.clone()));
+                                }
                                 self.env.define_var(pname.clone(), pty);
                             }
                             let prev_ret = self.current_return_type.take();
@@ -6308,6 +6362,21 @@ impl TypeChecker {
                 self.current_self_type = Some(self_ty.clone());
                 let prev_default_self = self.trait_default_self.replace(name.clone());
                 let trait_def = self.env.lookup_trait(name).cloned();
+                // G4 round 28: a trait method's parameters are its contract with
+                // every impl and every `dyn` caller; an unannotated one matched
+                // anything (`fn m(self: Self, a)` with an impl `a: str`, called
+                // with an integer through `dyn`: segfault).
+                for method in methods {
+                    if let Decl::Function { name: mname, params: m_params, .. } = method {
+                        for p in m_params.iter().filter(|p| p.name != "self" && p.ty.is_none()) {
+                            self.error_with_code(
+                                format!("parameter `{}` of trait method `{name}.{mname}` needs a type annotation", p.name),
+                                p.span,
+                                kryos_errors::codes::E0100,
+                            );
+                        }
+                    }
+                }
                 self.env.push_scope();
                 for gp in generics {
                     let tv = self.engine.fresh_var();
@@ -9310,6 +9379,10 @@ impl TypeChecker {
     /// Tag OR-ed into the file id under which an `if` / `match` whose integer type the context
     /// gives is marked (follow-up 17, see `ctx_join_keys`).
     pub const JOIN_CTX_FILE: u32 = 1 << 29;
+
+    /// Tag OR-ed into the file id under which an unannotated parameter's
+    /// inferred type is exported (G4 round 28, written back into the AST).
+    pub const PARAM_TYPE_FILE: u32 = 1 << 28;
 
     /// The map key of an exported record for the expression at `sp` under `tag`.
     pub fn export_key(tag: u32, sp: Span) -> Span {
@@ -14785,9 +14858,38 @@ pub fn type_check_elaborated(
 ) {
     pad_impl_generics(module);
     let (mut diagnostics, lambda_params, let_types, sugar) = type_check_full(module);
+    write_back_param_types(module, &let_types);
     diagnostics.extend(generic_trait_diags(module));
     diagnostics.extend(crate::builtin_methods::elaborate_builtin_methods(module, &sugar));
     (diagnostics, lambda_params, let_types)
+}
+
+/// G4 round 28: give each unannotated parameter of a named function or method
+/// the type the checker inferred for it, so MIR stops lowering it as `i64`
+/// (`==` / `<` / printing on its handle).
+fn write_back_param_types(module: &mut Module, types: &std::collections::HashMap<Span, TypeExpr>) {
+    let fill = |params: &mut Vec<kryos_ast::Param>| {
+        for p in params.iter_mut() {
+            if p.ty.is_none() && p.name != "self" {
+                if let Some(te) = types.get(&TypeChecker::export_key(TypeChecker::PARAM_TYPE_FILE, p.span)) {
+                    p.ty = Some(te.clone());
+                }
+            }
+        }
+    };
+    for d in module.declarations.iter_mut() {
+        match d {
+            Decl::Function { params, .. } => fill(params),
+            Decl::Impl { methods, .. } => {
+                for m in methods.iter_mut() {
+                    if let Decl::Function { params, .. } = m {
+                        fill(params);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// An impl naming fewer type parameters than its struct / enum (a bare
@@ -17816,6 +17918,14 @@ fn type_check_with_lambda_params_inner(
                 if let Some(te) = concrete_type_to_type_expr(&r) {
                     let_types.entry(key).or_insert(te);
                 }
+            }
+        }
+    }
+    for (sp, t) in checker.named_param_vars.iter() {
+        let r = checker.engine.resolve(t);
+        if is_flowable_param_type(&r) {
+            if let Some(te) = concrete_type_to_type_expr(&r) {
+                let_types.insert(TypeChecker::export_key(TypeChecker::PARAM_TYPE_FILE, *sp), te);
             }
         }
     }

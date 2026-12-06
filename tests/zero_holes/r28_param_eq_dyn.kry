@@ -1,0 +1,13 @@
+// expect-rc: 101
+// expect-err: `dyn` values cannot be compared
+// G4 round 28: `==` on `dyn` through unannotated parameters compared addresses.
+trait Sh { fn area(self: Self) -> i64 }
+struct A { v: i64, s: str }
+impl Sh for A { fn area(self: A) -> i64 { return self.v } }
+fn mk(n: i64) -> dyn Sh { return A { v: n, s: "abc" } }
+fn eq(a, b) -> bool { return a == b }
+fn main() {
+    let d = mk(3)
+    println(eq(d, d))
+    println(eq(mk(3), mk(3)))
+}

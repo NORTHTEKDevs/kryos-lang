@@ -1,0 +1,6 @@
+// expect-out: true
+// G4 round 28: `==` on equal strings through unannotated parameters was `false`.
+fn eq(a, b) -> bool { return a == b }
+fn main() {
+    println(eq("a" + to_string(1), "a" + to_string(1)))
+}

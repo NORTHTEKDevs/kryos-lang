@@ -1,0 +1,6 @@
+// expect-check: E0100
+// G4 round 28: `|a| len(a)` called with an integer (segfault).
+fn main() {
+    let f = |a| len(a)
+    println(f(7))
+}

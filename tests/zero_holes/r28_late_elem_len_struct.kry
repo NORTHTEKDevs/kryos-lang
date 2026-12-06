@@ -1,0 +1,15 @@
+// expect-check: E0100
+// G4 round 28: `len` of a struct element read its first field (printed 4242).
+struct P { a: i64, s: str }
+fn main() {
+    let mut xs = []
+    let mut i = 0
+    while i < 2 {
+        if i == 1 {
+            println(len(xs[0]))
+        } else {
+            xs = push(xs, P { a: 4242, s: "q" })
+        }
+        i = i + 1
+    }
+}

@@ -1,0 +1,7 @@
+// expect-check: E0100
+// G4 round 28: `map_keys` on a closure parameter bound to an integer (segfault).
+fn main() {
+    let f = |a| map_keys(a)
+    let r = f(7)
+    println("after")
+}

@@ -20637,6 +20637,8 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     MirType::Array(..) | MirType::Tuple(..) | MirType::Map { .. } => true,
                     MirType::Struct(n) => !ctx.actor_defs.contains_key(&n),
                     MirType::Enum(_) => true,
+                    // G4 round 28: a `dyn` printed its box address.
+                    MirType::DynTrait(_) => true,
                     _ => false,
                 }
             {

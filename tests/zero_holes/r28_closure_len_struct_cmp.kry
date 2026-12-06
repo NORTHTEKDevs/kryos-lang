@@ -1,0 +1,16 @@
+// expect-check: E0100
+// G4 round 28: `|x, y| len(x) > len(y)` over structs compared field values.
+struct Sorter<T> { cmp: fn(T, T) -> bool }
+impl<T> Sorter<T> {
+    fn best(self: Sorter<T>, xs: [T]) -> T {
+        let mut b = xs[0]
+        for x in xs { if self.cmp(x, b) { b = x } }
+        return b
+    }
+}
+struct P { a: i64, s: str }
+fn main() {
+    let s = Sorter { cmp: |x, y| len(x) > len(y) }
+    let ps = [P { a: 1, s: "a" }, P { a: 5, s: "e" }, P { a: 3, s: "c" }]
+    println(s.best(ps).s)
+}

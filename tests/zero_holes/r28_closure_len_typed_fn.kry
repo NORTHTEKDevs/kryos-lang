@@ -1,0 +1,6 @@
+// expect-check: E0100
+// G4 round 28: `let f: fn(i64) -> i64 = |a| len(a)` (segfault).
+fn main() {
+    let f: fn(i64) -> i64 = |a| len(a)
+    println(f(7))
+}

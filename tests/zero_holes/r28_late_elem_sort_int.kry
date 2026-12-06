@@ -1,0 +1,15 @@
+// expect-check: E0100
+// G4 round 28: `sort(xs[0])` before the array's element type was known (segfault).
+fn main() {
+    let mut xs = []
+    let mut i = 0
+    while i < 2 {
+        if i == 1 {
+            sort(xs[0])
+        } else {
+            xs = push(xs, 7)
+        }
+        i = i + 1
+    }
+    println("after")
+}
