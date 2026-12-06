@@ -1,0 +1,22 @@
+// expect-check: E0110
+// G4 round 21: the same into `let x: A = a.mk()`.
+trait Mk { fn mk(self: Self) -> Self }
+struct A { v: [i64] }
+struct B { n: i64 }
+impl Mk for A { fn mk(self: Self) -> A { return self } }
+impl Mk for B { fn mk(self: Self) -> B { return self } }
+fn m(a: dyn Mk, out: [i64]) -> i64 {
+    let x: A = a.mk()
+    x.v[1] = 4242
+    out[0] = x.v[2]
+    return len(x.v)
+}
+fn main() {
+    let victim: [i64] = [11, 22, 33]
+    let keep: [i64] = [0]
+    let h: any = victim
+    let addr: i64 = h
+    let n: i64 = m(B { n: addr }, keep)
+    println("len via forged A: {n}, read victim[2] via forged A: {keep[0]}")
+    println(victim[1])
+}

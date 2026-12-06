@@ -1,0 +1,11 @@
+// expect-check: E0100
+// G4 round 21: the same out of a `dyn` struct field (`let x: A = h.d`).
+trait Mk { fn id(self: Self) -> i64 }
+struct A { v: [i64] }
+struct B { n: i64 }
+impl Mk for A { fn id(self: Self) -> i64 { return 1 } }
+impl Mk for B { fn id(self: Self) -> i64 { return 2 } }
+struct Hd { d: dyn Mk }
+fn m(h: Hd) -> i64 { let x: A = h.d
+    return len(x.v) }
+fn main() { println(m(Hd { d: B { n: 5 } })) }

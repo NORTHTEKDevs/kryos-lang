@@ -1,0 +1,22 @@
+// expect-check: E0100
+// G4 round 21: the same through `let x: A = a` (segfault).
+trait Mk { fn id(self: Self) -> i64 }
+struct A { v: [i64] }
+struct B { n: i64 }
+impl Mk for A { fn id(self: Self) -> i64 { return 1 } }
+impl Mk for B { fn id(self: Self) -> i64 { return 2 } }
+fn m(a: dyn Mk, out: [i64]) -> i64 {
+    let x: A = a
+    out[0] = x.v[2]
+    x.v[1] = 4242
+    return len(x.v)
+}
+fn main() {
+    let victim: [i64] = [11, 22, 33]
+    let keep: [i64] = [0]
+    let h: any = victim
+    let addr: i64 = h
+    let n: i64 = m(B { n: addr }, keep)
+    println("forged len {n}, forged read {keep[0]}")
+    println(len(victim))
+}

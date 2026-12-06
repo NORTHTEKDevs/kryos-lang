@@ -1,0 +1,11 @@
+// expect-check: E0100
+// G4 round 21: the same through an assignment (`x = a`).
+trait Mk { fn id(self: Self) -> i64 }
+struct A { v: [i64] }
+struct B { n: i64 }
+impl Mk for A { fn id(self: Self) -> i64 { return 1 } }
+impl Mk for B { fn id(self: Self) -> i64 { return 2 } }
+fn m(a: dyn Mk) -> i64 { let mut x: A = A { v: [1] }
+    x = a
+    return len(x.v) }
+fn main() { println(m(B { n: 5 })) }

@@ -3122,7 +3122,7 @@ impl TypeChecker {
                 if let Some(m) = self.self_param_traits.get(trait_name).cloned() {
                     self.error_with_code(
                         format!(
-                            "`dyn {trait_name}`: method `{m}` takes `Self` as a parameter, so `{trait_name}` cannot be used as `dyn` (the argument could be a different type)"
+                            "`dyn {trait_name}`: method `{m}` takes or returns `Self`, so `{trait_name}` cannot be used as `dyn` (the value could be a different type)"
                         ),
                         *span,
                         kryos_errors::codes::E0110,
@@ -14674,11 +14674,14 @@ fn type_check_with_lambda_params_inner(
     for d in &module.declarations {
         if let Decl::Trait { name, methods, .. } = d {
             for m in methods {
-                if let Decl::Function { name: mname, params, .. } = m {
+                if let Decl::Function { name: mname, params, ret_ty, .. } = m {
+                    // G4 round 21: a `Self` RETURN through `dyn` came back as the
+                    // raw struct typed `dyn` (`a.mk()`, `[Self]`, `fn() -> Self`).
                     let takes_self = params
                         .iter()
                         .filter(|p| p.name != "self")
                         .filter_map(|p| p.ty.as_ref())
+                        .chain(ret_ty.as_ref())
                         .any(type_expr_mentions_self);
                     if takes_self {
                         checker.self_param_traits.entry(name.clone()).or_insert_with(|| mname.clone());

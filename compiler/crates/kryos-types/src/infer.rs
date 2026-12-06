@@ -1,4 +1,4 @@
-//! Type inference engine — Hindley-Milner style unification.
+//! Type inference engine - Hindley-Milner style unification.
 //!
 //! Manages type variables, substitution maps, and the core unification
 //! algorithm. Supports numeric literal defaulting (int → i32, float → f64).
@@ -48,7 +48,7 @@ fn is_int_widening(from: &Type, to: &Type) -> bool {
     // Unsigned ↔ i64: i64 is the default type produced by int literals, so
     // without this arm `let x: u8 = 200` can never unify (neither rank table
     // spans the signed/unsigned divide). unify() tests both directions, so
-    // this also lets unsigned values flow into i64 contexts — mirroring the
+    // this also lets unsigned values flow into i64 contexts - mirroring the
     // existing loose signed behavior (i8 ↔ i64 already unifies both ways).
     if matches!(to, Type::I64)
         && matches!(
@@ -119,7 +119,7 @@ pub struct InferenceEngine {
     /// method symbol) or at runtime (backlog #89).
     var_bounds: HashMap<u32, Vec<String>>,
     /// Next fresh capability-row variable id. A SEPARATE numbering space
-    /// from `next_var` (ordinary type vars) — a `CapVarId` is never an
+    /// from `next_var` (ordinary type vars) - a `CapVarId` is never an
     /// index into `substitutions`, only into `cap_substitutions`, so the
     /// two spaces are allowed to collide numerically without ambiguity
     /// (each is only ever looked up in its own map). Kept separate (rather
@@ -128,7 +128,7 @@ pub struct InferenceEngine {
     /// or diagnostic hardcodes a `?T<n>` id.
     next_cap_var: CapVarId,
     /// Substitution map for capability-row variables: `CapVarId` → resolved
-    /// `CapRow` (which may itself still contain other, still-open vars —
+    /// `CapRow` (which may itself still contain other, still-open vars - 
     /// chased transitively by `resolve_cap_row`, mirroring `resolve`'s
     /// handling of `substitutions`). See
     /// `docs/capability-effects-spec.md` §2.3.
@@ -543,7 +543,7 @@ impl InferenceEngine {
     /// - BITS. The recursive form unioned the concrete bits of every node it
     ///   expanded. A node cut short by the cycle guard had already
     ///   contributed its bits at the ancestor occurrence that cut it. So the
-    ///   total is the union over every node REACHABLE from `v` — which is
+    ///   total is the union over every node REACHABLE from `v` - which is
     ///   what the worklist below computes directly.
     /// - OPEN VARS. The recursive form left a var open in exactly two cases:
     ///   it was unbound (nothing to chase), or it was already on the ancestor
@@ -559,7 +559,7 @@ impl InferenceEngine {
     ///
     /// Sibling vars of one row never truncated each other (the guard was
     /// un-inserted on the way back out), so resolving each independently and
-    /// unioning — what `resolve_cap_row` does — is also unchanged behavior.
+    /// unioning - what `resolve_cap_row` does - is also unchanged behavior.
     fn resolve_cap_var(&self, v: CapVarId) -> CapRow {
         if let Some(hit) = self.cap_resolve_cache.borrow().get(&v) {
             return hit.clone();
@@ -608,7 +608,7 @@ impl InferenceEngine {
     /// graph (an SCC of size > 1, or a self-edge), computed from scratch. The
     /// incremental maintenance in `CycleState` falls back to this.
     ///
-    /// Iterative Tarjan — the graph is built from inferred rows and can be
+    /// Iterative Tarjan - the graph is built from inferred rows and can be
     /// deep, so a recursive formulation would risk the stack on exactly the
     /// large inputs this whole change exists to make tractable.
     fn cycle_nodes_full(&self) -> std::collections::HashSet<CapVarId> {
@@ -2531,7 +2531,7 @@ impl InferenceEngine {
                     size: _,
                 },
             ) => {
-                // Unify element types. Size mismatches are allowed — different
+                // Unify element types. Size mismatches are allowed - different
                 // fixed sizes unify successfully, treating the result as a
                 // dynamic array [T]. No error on [T; N] vs [T; M].
                 self.unify_in(true, e1, e2, span)
@@ -2579,7 +2579,7 @@ impl InferenceEngine {
             // bearing generics ([ok, err]); check them against the annotation
             // so `-> Result<i64, str> { return Err(42) }` is rejected instead
             // of segfaulting at use (backlog #13/#19). A bare/erased enum (no
-            // generics — e.g. a stdlib fn declared `-> Result`) stays
+            // generics - e.g. a stdlib fn declared `-> Result`) stays
             // interchangeable, matching the documented erasure semantics.
             (Type::Result { ok, err }, Type::Enum { name, generics })
             | (Type::Enum { name, generics }, Type::Result { ok, err })
@@ -2604,7 +2604,7 @@ impl InferenceEngine {
 
             // Erased-compat: a bare stdlib `Result`/`Option` enum (no
             // generics) unifies with any payload-bearing instantiation of
-            // the same enum — bare annotations erase payloads to i64 slots
+            // the same enum - bare annotations erase payloads to i64 slots
             // (CLAUDE.md gotcha #13) and stdlib helpers are typed that way.
             (
                 Type::Enum {
@@ -2758,9 +2758,25 @@ impl InferenceEngine {
             ) if m1 == m2 => self.unify_in(self.in_container || *m1, i1, i2, span),
 
             // Dynamic trait objects: a concrete struct type can be assigned
-            // to `dyn Trait` ONLY when an `impl Trait for Struct` exists —
+            // to `dyn Trait` ONLY when an `impl Trait for Struct` exists - 
             // an unimplemented coercion type-checked clean and segfaulted at
             // the first vtable dispatch (backlog #18/#34).
+            // G4 round 21: one way only. `unify(expected, found)`: a struct
+            // FOUND where a `dyn` is EXPECTED is a coercion; a `dyn` found
+            // where a struct is expected handed the dyn box (another impl's
+            // value) to code reading the struct (`fn g(x: A)` given `dyn Mk`
+            // holding a `B`). A parameter position flips the direction.
+            (Type::Struct { name: sname, .. }, Type::DynTrait { trait_name })
+            | (Type::DynTrait { trait_name }, Type::Struct { name: sname, .. })
+                if matches!(&a, Type::Struct { .. }) != self.contravariant =>
+            {
+                Err(Diagnostic::error(format!(
+                    "a `dyn {trait_name}` value cannot be used as `{sname}`"
+                ))
+                .with_label(span, format!("expected `{sname}`, found `dyn {trait_name}`"))
+                .with_note("a `dyn` value may hold any implementing type; call trait methods on it instead")
+                .with_code(kryos_errors::codes::E0100))
+            }
             (Type::Struct { name: sname, .. }, Type::DynTrait { trait_name })
             | (Type::DynTrait { trait_name }, Type::Struct { name: sname, .. }) => {
                 if self.implements_trait(sname, trait_name) {
@@ -2877,7 +2893,7 @@ impl InferenceEngine {
     /// so that unification at one call doesn't pollute another.
     ///
     /// Capability-row variables nested inside `ty` are left UNCHANGED by
-    /// this entry point (empty `cap_var_map`) — every existing caller of
+    /// this entry point (empty `cap_var_map`) - every existing caller of
     /// `instantiate` predates capability-row polymorphism and instantiates
     /// ordinary struct/enum generics where no row-variable freshening is
     /// needed. `instantiate_sig` (the one place row-variable freshening
@@ -3009,7 +3025,7 @@ impl InferenceEngine {
         sig: &crate::env::FunctionSig,
     ) -> (Vec<Type>, Type, HashMap<u32, u32>, HashMap<CapVarId, CapVarId>) {
         if sig.generic_var_ids.is_empty() && sig.generic_cap_var_ids.is_empty() {
-            // Non-generic function — no instantiation needed.
+            // Non-generic function - no instantiation needed.
             let params = sig.params.iter().map(|(_, t)| t.clone()).collect();
             return (params, sig.ret.clone(), HashMap::new(), HashMap::new());
         }
