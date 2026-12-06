@@ -1,0 +1,17 @@
+// expect-check: E0100
+// G4 round 26: a generic `group_by` key that is a struct with a `dyn` field merged distinct keys.
+use std::iter::{group_by}
+trait Sh { fn area(self: Self) -> i64 }
+struct A { v: i64, s: str }
+impl Sh for A { fn area(self: A) -> i64 { return self.v + len(self.s) } }
+struct B { w: i64 }
+impl Sh for B { fn area(self: B) -> i64 { return self.w * 10 } }
+struct W { d: dyn Sh }
+fn gb<T, K>(xs: [T], f: fn(T) -> K) -> map<str, [T]> { return group_by(xs, f) }
+fn wrap<T>(x: T) -> [T] { return [x] }
+fn main() {
+    let d: dyn Sh = A { v: 1, s: "q" }
+    let e: dyn Sh = B { w: 3 }
+    let g = gb(wrap(d) + wrap(e), |x: dyn Sh| -> W { return W { d: x } })
+    println(len(g))
+}

@@ -22854,13 +22854,23 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 Some(_) => ret_ty,
                 None if body_is_void_call => &None,
                 None => {
-                    let agg_hint = lambda_ret_hint.as_ref().and_then(|(_, fr)| {
-                        if matches!(fr, MirType::Tuple(_) | MirType::Struct(_)) {
-                            mir_type_to_type_expr(fr)
-                        } else {
-                            None
-                        }
-                    });
+                    let agg_hint = lambda_ret_hint
+                        .as_ref()
+                        .and_then(|(_, fr)| {
+                            if matches!(fr, MirType::Tuple(_) | MirType::Struct(_)) {
+                                mir_type_to_type_expr(fr)
+                            } else {
+                                None
+                            }
+                        })
+                        // G4 round 26: the checker's inferred aggregate return
+                        // (trailing entry of `lambda_param_types`).
+                        .or_else(|| {
+                            resolved_params
+                                .as_ref()
+                                .and_then(|rp| rp.get(params.len()))
+                                .and_then(|o| o.clone())
+                        });
                     inferred_ret = Some(agg_hint.unwrap_or_else(|| ast::TypeExpr::Simple {
                         name: "i64".to_string(),
                         span: kryos_errors::Span::DUMMY,

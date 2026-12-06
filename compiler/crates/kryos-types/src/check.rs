@@ -167,6 +167,9 @@ pub struct TypeChecker {
     /// already knew and bound `Ok(p)` as an i64 (a `str` printed as a raw
     /// pointer).
     exported_expr_types: Vec<(Span, Type, bool)>,
+    /// G4 round 26: function-typed expressions by span (the `key_fn` of a
+    /// `group_by` call is judged against the keys it produces).
+    fn_tys_by_span: std::collections::HashMap<Span, Type>,
     /// The literal shape of every integer / tuple / array / map / struct literal and
     /// `Some` / `Ok` / `Err` constructor the checker has typed, keyed by span (the
     /// latest inference wins; a non-literal expression clears its span). The integer
@@ -277,7 +280,7 @@ pub struct TypeChecker {
     all_rigid_ids: std::collections::HashSet<u32>,
     /// G4-N1: the un-annotated parameter types of every lambda, resolved for
     /// the MIR after checking (see `export_lambda_param_types`).
-    pending_lambda_params: Vec<(Span, Vec<Option<Type>>)>,
+    pending_lambda_params: Vec<(Span, Vec<Option<Type>>, Option<Type>)>,
     /// G4-N1: indexes into a container whose type was unknown when checked:
     /// (container, index, result, span).
     deferred_indexes: Vec<(Type, Type, Type, Span)>,
@@ -1271,6 +1274,7 @@ impl TypeChecker {
             resolved_lambda_params: std::collections::HashMap::new(),
             resolved_let_types: std::collections::HashMap::new(),
             exported_expr_types: Vec::new(),
+            fn_tys_by_span: std::collections::HashMap::new(),
             ranges: std::collections::HashMap::new(),
             d1_types: std::collections::HashMap::new(),
             int_tys: std::collections::HashMap::new(),
@@ -5137,6 +5141,8 @@ impl TypeChecker {
                 continue;
             }
             let (ok, code, need) = gen_req_verdict(&req.kind, t.clone());
+            // TextKey also sees a `dyn` inside a struct / enum field.
+            let ok = ok && !(matches!(req.kind, GenReqKind::TextKey) && self.holds_dyn(&t, 0));
             if ok || !reported.insert((at, req.op_span)) {
                 continue;
             }
@@ -5207,6 +5213,7 @@ impl TypeChecker {
                 }
                 for r in reqs {
                     let (ok, code, need) = gen_req_verdict(&r.kind, t.clone());
+                    let ok = ok && !(matches!(r.kind, GenReqKind::TextKey) && self.holds_dyn(&t, 0));
                     if ok || !reported.insert((*call_span, r.op_span)) {
                         continue;
                     }
@@ -5277,8 +5284,8 @@ impl TypeChecker {
     /// MIR can type the closure's params instead of defaulting them to i64.
     fn export_lambda_param_types(&mut self) {
         let pending = std::mem::take(&mut self.pending_lambda_params);
-        for (span, tys) in pending {
-            let resolved: Vec<Option<TypeExpr>> = tys
+        for (span, tys, ret) in pending {
+            let mut resolved: Vec<Option<TypeExpr>> = tys
                 .iter()
                 .map(|t| {
                     let r = self.engine.resolve(t.as_ref()?);
@@ -5289,6 +5296,18 @@ impl TypeChecker {
                     }
                 })
                 .collect();
+            // G4 round 26: one trailing entry for an un-annotated closure's
+            // inferred AGGREGATE return (struct / tuple). MIR otherwise compiled
+            // `|x: dyn Sh| H { d: x }` with an i64 return while the caller used
+            // the struct return ABI (LLVM: segfault).
+            resolved.push(ret.and_then(|t| {
+                let r = self.engine.resolve(&t);
+                if matches!(r, Type::Struct { .. } | Type::Tuple { .. }) {
+                    concrete_type_to_type_expr(&r)
+                } else {
+                    None
+                }
+            }));
             if resolved.iter().any(|x| x.is_some()) {
                 self.resolved_lambda_params.insert(span, resolved);
             } else {
@@ -10578,6 +10597,42 @@ impl TypeChecker {
         }
         if let Type::Map { key, .. } | Type::Set { element: key } = &rty {
             self.map_key_tys.push((expr.span(), (**key).clone()));
+            if matches!(self.engine.resolve(key), Type::Var(_)) {
+                let k = (**key).clone();
+                self.note_generic_req(&k, GenReqKind::MapKey, expr.span());
+            }
+        }
+        if matches!(rty, Type::Function { .. }) {
+            self.fn_tys_by_span.insert(expr.span(), rty.clone());
+        }
+        // G4 round 26: `std::iter::group_by` keys its map by `to_string(key_fn(x))`,
+        // and every `dyn` formats as `<dyn Trait>`: distinct keys merged.
+        if let Expr::FnCall { callee, args, .. } = expr {
+            if matches!(callee.as_ref(), Expr::Identifier { name, .. } if name == "group_by") && args.len() == 2 {
+                if let Some(Type::Function { ret, .. }) = self.fn_tys_by_span.get(&args[1].span()).cloned() {
+                    let k = self.engine.resolve(&ret);
+                    if matches!(k, Type::Var(_)) {
+                        self.note_generic_req(&k, GenReqKind::TextKey, expr.span());
+                    } else if self.holds_dyn(&k, 0) {
+                        self.error_with_code(
+                            format!("`group_by` keys its groups by the key's text, and a `dyn` key (`{k}`) prints as `<dyn Trait>`: distinct keys would merge; return a key computed by the trait's methods"),
+                            expr.span(),
+                            kryos_errors::codes::E0100,
+                        );
+                    }
+                }
+            }
+        }
+        // G4 round 26: `std::collections` Set / Dict key by `to_string`, and every
+        // `dyn` formats as `<dyn Trait>`: distinct elements merged.
+        if let Type::Struct { name, generics } = &rty {
+            if matches!(name.as_str(), "Set" | "Dict") && generics.first().is_some_and(|g| self.holds_dyn(g, 0)) {
+                self.error_with_code(
+                    format!("`{rty}` cannot hold `dyn` keys: Set / Dict compare keys by their text, and every `dyn` prints as `<dyn Trait>`"),
+                    expr.span(),
+                    kryos_errors::codes::E0110,
+                );
+            }
         }
         if matches!(rty, Type::Tuple { .. } | Type::Array { .. } | Type::Map { .. } | Type::Option { .. } | Type::Result { .. }) {
             self.cont_tys.insert(expr.span(), ty.clone());
@@ -13239,6 +13294,7 @@ impl TypeChecker {
                 self.pending_lambda_params.push((
                     *lambda_span,
                     params.iter().zip(param_types.iter()).map(|(p, pt)| p.ty.is_none().then(|| pt.clone())).collect(),
+                    ret_ty.is_none().then(|| ret.clone()),
                 ));
 
                 // If the body evaluates to Void (e.g. block ending with `return`),
@@ -14270,6 +14326,10 @@ fn is_flowable_param_type(ty: &Type) -> bool {
             | Type::F32
             | Type::F64
             | Type::Function { .. }
+            // G4 round 26: an untyped closure parameter inferred as `dyn` was
+            // lowered as a plain integer (no reference taken: use-after-free;
+            // printed / compared as an address).
+            | Type::DynTrait { .. }
     )
 }
 
@@ -14477,6 +14537,7 @@ fn concrete_type_to_type_expr(ty: &Type) -> Option<TypeExpr> {
             ret: Box::new(concrete_type_to_type_expr(ret)?),
             span: sp,
         },
+        Type::DynTrait { trait_name } => TypeExpr::DynTrait { trait_name: trait_name.clone(), span: sp },
         _ => return None,
     })
 }
@@ -18165,6 +18226,12 @@ enum GenReqKind {
     /// parameter (G4 round 2): the builtin reads the value as a str, array or
     /// map, so `fn g<T>(x: T) { len(x) }` with `g(4096)` read address 4096.
     Shape(&'static str, ShapeNeed),
+    /// G4 round 26: the parameter is a map / set key (`map<K, V>` in the body):
+    /// keys compare as integers, bool, char, float or str only (ledger Z07), so
+    /// `K = dyn` (or a struct) keyed by the address.
+    MapKey,
+    /// G4 round 26: the parameter is a `group_by` key, compared by its text.
+    TextKey,
 }
 
 /// The value kinds a container builtin reads (see [`GenReqKind::Shape`]).
@@ -18234,6 +18301,16 @@ fn gen_req_verdict(kind: &GenReqKind, t: Type) -> (bool, &'static str, String) {
                 need.accepts(&t),
                 kryos_errors::codes::E0100,
                 format!("`{builtin}` on it needs {}", need.describe()),
+            ),
+            GenReqKind::TextKey => (
+                !type_has_dyn(&t),
+                kryos_errors::codes::E0100,
+                "it is a `group_by` key, compared by its text, and a `dyn` prints as `<dyn Trait>`".to_string(),
+            ),
+            GenReqKind::MapKey => (
+                t.is_integer() || matches!(t, Type::Bool | Type::Char | Type::Str | Type::F32 | Type::F64 | Type::USize | Type::ISize),
+                kryos_errors::codes::E0100,
+                "it is used as a map or set key, which compares integers, bool, char, float or str only".to_string(),
             ),
     }
 }

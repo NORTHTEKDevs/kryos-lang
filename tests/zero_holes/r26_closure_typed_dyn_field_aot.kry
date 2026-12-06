@@ -1,0 +1,14 @@
+// expect-out: 9
+// G4 round 26: `|x: dyn Sh| H { d: x }` compiled with an i64 return on LLVM (segfault).
+trait Sh { fn area(self: Self) -> i64 }
+struct A { v: i64, s: str }
+impl Sh for A { fn area(self: A) -> i64 { return self.v + len(self.s) } }
+struct B { w: i64 }
+impl Sh for B { fn area(self: B) -> i64 { return self.w * 10 } }
+struct H { d: dyn Sh }
+fn main() {
+    let d: dyn Sh = A { v: 3, s: "hello3" }
+    let f = |x: dyn Sh| H { d: x }
+    let h = f(d)
+    println(h.d.area())
+}
