@@ -1,0 +1,20 @@
+// expect-check: E0110
+// G4 round 19: the same through `dyn G`.
+trait G<U> {
+    fn get(self: Self) -> U
+}
+struct A { v: i64 }
+impl G<i64> for A {
+    fn get(self: Self) -> i64 { return self.v }
+}
+fn f(d: dyn G) -> [i64] {
+    return d.get()
+}
+fn main() {
+    let victim: [i64] = [11, 22, 33]
+    let h: any = victim
+    let addr: i64 = h
+    let mut forged: [i64] = f(A { v: addr })
+    forged[0] = 4242
+    println(victim)
+}

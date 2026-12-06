@@ -3103,6 +3103,17 @@ impl TypeChecker {
                     );
                     return Type::Error;
                 }
+                // G4 round 19: `dyn G` cannot name `G`'s type arguments, so the
+                // call's `U` was free and the caller chose it (a forged `[i64]`
+                // out of an `i64`). Not supported until it can be written.
+                if self.env.lookup_trait(trait_name).is_some_and(|t| !t.generic_params.is_empty()) {
+                    self.error_with_code(
+                        format!("`dyn {trait_name}`: a trait with type parameters cannot be used as `dyn`"),
+                        *span,
+                        kryos_errors::codes::E0110,
+                    );
+                    return Type::Error;
+                }
                 Type::DynTrait {
                     trait_name: trait_name.clone(),
                 }
@@ -14318,6 +14329,7 @@ pub fn type_check_elaborated(
 ) {
     pad_impl_generics(module);
     let (mut diagnostics, lambda_params, let_types, sugar) = type_check_full(module);
+    diagnostics.extend(generic_trait_diags(module));
     diagnostics.extend(crate::builtin_methods::elaborate_builtin_methods(module, &sugar));
     (diagnostics, lambda_params, let_types)
 }
@@ -14368,6 +14380,194 @@ fn pad_impl_generics(module: &mut Module) {
                 }
             }
         }
+    }
+}
+
+/// G4 round 19: a trait with type parameters (`trait G<U>`) is usable only
+/// through impls called on a concrete receiver. As a bound (`S: G`) its `U` was
+/// never tied to the impl's argument, so the caller chose it, and a default
+/// method saw a free `U` too: `f(A { v: addr })` returned a forged `[i64]`.
+fn generic_trait_diags(module: &Module) -> Vec<Diagnostic> {
+    let generic_traits: std::collections::HashSet<&str> = module
+        .declarations
+        .iter()
+        .filter_map(|d| match d {
+            Decl::Trait { name, generics, .. } if !generics.is_empty() => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut out = Vec::new();
+    // A default returning `Self` (`fn me(self) -> Self { self }`) hands back the
+    // trait's view of the value, which is not lowered per impl: a method called
+    // on the result of a generic receiver (`Box { v: addr }.me().sz()`, also
+    // through a bound) bound to a same-named free function and wrote through an
+    // integer. Not supported in a default; declare it per impl instead.
+    for d in &module.declarations {
+        if let Decl::Trait { name, methods, .. } = d {
+            for m in methods {
+                if let Decl::Function { name: mname, body: Some(_), ret_ty: Some(rt), span, .. } = m {
+                    if type_expr_mentions_self(rt) {
+                        out.push(
+                            Diagnostic::error(format!(
+                                "default method `{mname}` of `trait {name}` returns `Self`; a trait default cannot return the implementing value"
+                            ))
+                            .with_label(*span, "here")
+                            .with_code(kryos_errors::codes::E0110)
+                            .with_note("declare the method without a body in the trait and implement it in each impl"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if generic_traits.is_empty() {
+        return out;
+    }
+    let check_bounds = |gps: &[kryos_ast::GenericParam], out: &mut Vec<Diagnostic>| {
+        for gp in gps {
+            for b in &gp.bounds {
+                if generic_traits.contains(b.as_str()) {
+                    out.push(
+                        Diagnostic::error(format!(
+                            "`{}: {b}`: a trait with type parameters cannot be used as a bound (its type arguments cannot be named here)",
+                            gp.name
+                        ))
+                        .with_label(gp.span, "here")
+                        .with_code(kryos_errors::codes::E0110),
+                    );
+                }
+            }
+        }
+    };
+    for d in &module.declarations {
+        match d {
+            Decl::Function { generics, .. } | Decl::Struct { generics, .. } | Decl::Enum { generics, .. } => {
+                check_bounds(generics, &mut out)
+            }
+            Decl::Impl { generics, methods, .. } | Decl::Trait { generics, methods, .. } => {
+                check_bounds(generics, &mut out);
+                for m in methods {
+                    if let Decl::Function { generics: mg, .. } = m {
+                        check_bounds(mg, &mut out);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Decl::Trait { name, generics, methods, .. } = d {
+            if generics.is_empty() {
+                continue;
+            }
+            let tparams: Vec<&str> = generics.iter().map(|g| g.name.as_str()).collect();
+            for m in methods {
+                if let Decl::Function { name: mname, params, ret_ty, body: Some(b), span, .. } = m {
+                    // A default that never touches `self` and whose signature does
+                    // not name the trait's parameters holds no value of type `U`
+                    // (`fn describe(self) -> str { "a container" }`): allowed.
+                    let sig_names_param = params
+                        .iter()
+                        .filter_map(|p| p.ty.as_ref())
+                        .chain(ret_ty.as_ref())
+                        .any(|t| type_expr_mentions_any(t, &tparams));
+                    if !sig_names_param && !block_may_use_name(b, "self") {
+                        continue;
+                    }
+                    out.push(
+                        Diagnostic::error(format!(
+                            "default method `{mname}` in `trait {name}<..>`: a default of a trait with type parameters cannot use `self` or name those parameters"
+                        ))
+                        .with_label(*span, "here")
+                        .with_code(kryos_errors::codes::E0110)
+                        .with_note("declare the method without a body in the trait and implement it in each impl"),
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
+fn type_expr_mentions_any(t: &TypeExpr, names: &[&str]) -> bool {
+    match t {
+        TypeExpr::Simple { name, .. } => names.contains(&name.as_str()),
+        TypeExpr::Generic { name, args, .. } => {
+            names.contains(&name.as_str()) || args.iter().any(|a| type_expr_mentions_any(a, names))
+        }
+        TypeExpr::Tuple { elements, .. } => elements.iter().any(|a| type_expr_mentions_any(a, names)),
+        TypeExpr::Function { params, ret, .. } => {
+            params.iter().any(|a| type_expr_mentions_any(a, names)) || type_expr_mentions_any(ret, names)
+        }
+        TypeExpr::Array { element: inner, .. }
+        | TypeExpr::Optional { inner, .. }
+        | TypeExpr::Reference { inner, .. }
+        | TypeExpr::Shared { inner, .. }
+        | TypeExpr::Weak { inner, .. }
+        | TypeExpr::Pointer { inner, .. } => type_expr_mentions_any(inner, names),
+        // Unknown shapes count as a mention (fail closed).
+        _ => true,
+    }
+}
+
+/// Whether `name` may be referenced in `b`. Fail closed: any statement or
+/// expression form not walked here counts as a use.
+fn block_may_use_name(b: &kryos_ast::Block, name: &str) -> bool {
+    b.stmts.iter().any(|s| stmt_may_use_name(s, name))
+}
+
+fn stmt_may_use_name(s: &kryos_ast::Stmt, name: &str) -> bool {
+    use kryos_ast::Stmt;
+    match s {
+        Stmt::Let { value, .. } => value.as_ref().is_some_and(|v| expr_may_use_name(v, name)),
+        Stmt::Return { value, .. } => value.as_ref().is_some_and(|v| expr_may_use_name(v, name)),
+        Stmt::Expr { expr, .. } | Stmt::Throw { expr, .. } => expr_may_use_name(expr, name),
+        Stmt::Break { .. } | Stmt::Continue { .. } => false,
+        _ => true,
+    }
+}
+
+fn expr_may_use_name(e: &Expr, name: &str) -> bool {
+    use kryos_ast::StringPart;
+    let any = |es: &[Expr]| es.iter().any(|x| expr_may_use_name(x, name));
+    match e {
+        Expr::IntLiteral { .. }
+        | Expr::FloatLiteral { .. }
+        | Expr::StringLiteral { .. }
+        | Expr::CharLiteral { .. }
+        | Expr::BoolLiteral { .. }
+        | Expr::NoneLiteral { .. } => false,
+        Expr::Identifier { name: n, .. } => n == name,
+        Expr::InterpolatedString { parts, .. } => parts.iter().any(|p| match p {
+            StringPart::Literal(_) => false,
+            StringPart::Expr(x) => expr_may_use_name(x, name),
+        }),
+        Expr::FieldAccess { object, .. } => expr_may_use_name(object, name),
+        Expr::IndexAccess { object, index, .. } => {
+            expr_may_use_name(object, name) || expr_may_use_name(index, name)
+        }
+        Expr::BinaryOp { left, right, .. } => expr_may_use_name(left, name) || expr_may_use_name(right, name),
+        Expr::UnaryOp { operand, .. } => expr_may_use_name(operand, name),
+        Expr::FnCall { callee, args, .. } => expr_may_use_name(callee, name) || any(args),
+        Expr::MethodCall { object, args, .. } => expr_may_use_name(object, name) || any(args),
+        Expr::ArrayLiteral { elements, .. } | Expr::TupleLiteral { elements, .. } => any(elements),
+        _ => true,
+    }
+}
+
+fn type_expr_mentions_self(t: &TypeExpr) -> bool {
+    match t {
+        TypeExpr::Simple { name, .. } => name == "Self",
+        TypeExpr::Generic { args, .. } => args.iter().any(type_expr_mentions_self),
+        TypeExpr::Tuple { elements, .. } => elements.iter().any(type_expr_mentions_self),
+        TypeExpr::Function { params, ret, .. } => {
+            params.iter().any(type_expr_mentions_self) || type_expr_mentions_self(ret)
+        }
+        TypeExpr::Array { element: inner, .. }
+        | TypeExpr::Optional { inner, .. }
+        | TypeExpr::Reference { inner, .. }
+        | TypeExpr::Shared { inner, .. }
+        | TypeExpr::Weak { inner, .. }
+        | TypeExpr::Pointer { inner, .. } => type_expr_mentions_self(inner),
+        _ => false,
     }
 }
 
