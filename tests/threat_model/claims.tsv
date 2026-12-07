@@ -60,9 +60,9 @@ N11-infinite-loop	check	tests/threat_model/n11_infinite_loop.kry	0	-	N11: an inf
 S42-container-param-default	check	tests/threat_model/s42_container_fn_param.kry	nz	call through a function value requires capabilities [all]	4.2: calling a closure taken from a container parameter needs all
 S43-repo-auditor-default	check	examples/showcase/repo_auditor.kry	0	-	4.3: the deny!(net:http) registry example is accepted (default)
 S43-repo-auditor-strict	check --strict-capabilities	examples/showcase/repo_auditor.kry	0	-	4.3: the same in strict mode
-B5-test-default	check	tests/threat_model/b5_test_fn_leak.kry	0	-	G1 exception B5: an unannotated @test fn is not a boundary in the default mode
+B5-test-default	check	tests/threat_model/b5_test_fn_leak.kry	nz	E0505	G1: an unannotated @test fn is a boundary in the default mode (B5 closed for @test, v1.4)
 B5-test-strict	check --strict-capabilities	tests/threat_model/b5_test_fn_leak.kry	nz	E0505	B5: strict rejects it
-B5-test-runs	test	tests/threat_model/b5_test_fn_leak.kry	0	B5-TEST-MARKER	B5: kryos test runs the unannotated @test fn
+B5-test-runs	test	tests/threat_model/b5_test_fn_leak.kry	nz	requires `process` capability	kryos test refuses the unannotated @test fn that needs a capability
 B1-closed-default	check	tests/bypass/b1_env_get_shadowed_by_method.kry	nz	E0505	B1 closed by PR #40: rejected in default and strict (also pinned by tests/bypass_gate.sh)
 B1-closed-strict	check --strict-capabilities	tests/bypass/b1_env_get_shadowed_by_method.kry	nz	E0505	B1 closed by PR #40: rejected in default and strict (also pinned by tests/bypass_gate.sh)
 B2-closed-default	check	tests/bypass/b2_env_get_shadowed_by_trait_decl.kry	nz	E0505	B2 closed by PR #40: rejected in default and strict (also pinned by tests/bypass_gate.sh)

@@ -6,6 +6,7 @@
 #   // expect-rc: <exit code>                 (default 0)
 #   // expect-err: <substring of stderr>      (runtime stderr, every backend)
 #   // expect-check: <error code>             (the program must be rejected at check with this code; no run)
+#   // expect-test: <substring of `kryos test` output>  (runs `kryos test`; must exit 0)
 set -u
 prefix="${1:?prefix}"; root="${2:-$(cd "$(dirname "$0")/../.." && pwd)}"
 K="${KRYOS_BIN:-$root/compiler/target/release/kryos}"; [ -x "$K" ] || K="$root/compiler/target/release/kryos.exe"
@@ -21,6 +22,14 @@ for f in "$root"/tests/zero_holes/"$prefix"*.kry; do
     out=$("$K" check "$f" 2>&1); rc=$?
     if [ $rc -eq 0 ] || ! grep -q "error\[$chk\]" <<<"$out"; then
       echo "FAIL $b: expected check error $chk, got rc=$rc: $(echo "$out" | grep -m2 error | tr '\n' ' ')"; fail=1
+    fi
+    continue
+  fi
+  tst=$(hdr expect-test "$f")
+  if [ -n "$tst" ]; then
+    out=$("$K" test "$f" 2>&1); rc=$?
+    if [ $rc -ne 0 ] || ! grep -qF "$tst" <<<"$out"; then
+      echo "FAIL $b: kryos test rc=$rc, want '$tst': $(echo "$out" | tail -4 | tr '\n' ' ')"; fail=1
     fi
     continue
   fi

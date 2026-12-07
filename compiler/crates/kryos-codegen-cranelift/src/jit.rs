@@ -1187,6 +1187,14 @@ impl JitCompiler {
             "kryos_global_has",
             kryos_rt::globals::kryos_global_has as *const u8,
         );
+        jit_builder.symbol(
+            "kryos_global_once_begin",
+            kryos_rt::globals::kryos_global_once_begin as *const u8,
+        );
+        jit_builder.symbol(
+            "kryos_global_once_end",
+            kryos_rt::globals::kryos_global_once_end as *const u8,
+        );
 
         // Stdlib-native: datetime
         jit_builder.symbol(
@@ -2604,6 +2612,8 @@ fn declare_runtime_builtins<M: Module>(
     // the assigned-but-unused throwaway temp.
     decl!("kryos_global_set", "kryos_global_set", sig(2));
     decl!("kryos_global_has", "kryos_global_has", sig(1));
+    decl!("kryos_global_once_begin", "kryos_global_once_begin", sig(1));
+    decl!("kryos_global_once_end", "kryos_global_once_end", sig(1));
 
     Ok(())
 }

@@ -1,0 +1,11 @@
+// expect-out: v=10 | v=20 | v=30 | v=40
+// G4 round 37: a `for v in g` body reassigning `g` freed the array the loop still read (printed garbage).
+fn main() {
+    let mut g: [i64] = [10, 20, 30, 40]
+    let mut keep: [[i64]] = []
+    for v in g {
+        g = [7]
+        keep = push(keep, [99, 98, 97, 96])
+        println("v={v}")
+    }
+}

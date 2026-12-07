@@ -6048,9 +6048,32 @@ impl TypeChecker {
     /// value with no shared state, or an array of such values (the move copies the array; a
     /// map is not copied and a nested container shares its inner values).
     fn sh_owns_copy(&self, t: &Type) -> bool {
+        // G4 round 37: the move copies the array buffer only, so an element
+        // that is itself a box (a struct, even an all-scalar one, an enum or a
+        // tuple) stays shared with the caller; only primitive scalars and
+        // immutable strings are plain.
+        let plain = |x: &Type| {
+            matches!(
+                self.engine.resolve(x),
+                Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::U8 | Type::U16 | Type::U32 | Type::U64
+                    | Type::F32 | Type::F64 | Type::Bool | Type::Char | Type::Str | Type::USize | Type::ISize
+            )
+        };
         match self.engine.resolve(t) {
-            Type::Array { element, .. } => !self.sh_heap(&element, 0),
-            other => !self.sh_heap(&other, 0),
+            Type::Array { element, .. } => plain(&element),
+            other => plain(&other),
+        }
+    }
+
+    /// G4 round 37: the variable a place expression (`g`, `g.f`, `g[i].f`) is rooted at.
+    fn sh_place_root(e: &Expr) -> Option<&kryos_errors::Span> {
+        let mut r = e;
+        while let Expr::FieldAccess { object, .. } | Expr::IndexAccess { object, .. } = r {
+            r = object;
+        }
+        match r {
+            Expr::Identifier { span, .. } => Some(span),
+            _ => None,
         }
     }
 
@@ -7918,6 +7941,18 @@ impl TypeChecker {
                 }
             }
             Stmt::Return { value, span } => {
+                // G4 round 37: a module-level initializer is not a function;
+                // its `?` returned out of whichever function first read the
+                // global (or broke the Cranelift verifier in `main`).
+                if self.current_function_name.is_none() && self.sh_global_ctx.is_some() && self.lambda_depth == 0 {
+                    self.error_with_code(
+                        "a module-level initializer cannot `return` or use `?`: move the fallible part into a function \
+                         that handles the error (`match f() { Ok(v) => v, Err(e) => .. }`), or into `main`"
+                            .to_string(),
+                        *span,
+                        kryos_errors::codes::E0110,
+                    );
+                }
                 // Bidirectional inference for `return <lambda>`: a closure
                 // literal returned from a function whose declared return type
                 // is `fn(A) -> B` infers its un-annotated params/return from
@@ -8054,6 +8089,15 @@ impl TypeChecker {
                 }
                 self.note_any_operand(&raw_iter_ty, iterable.span(), "the iterable of a `for` loop");
                 let iter_ty = self.engine.resolve(&raw_iter_ty);
+                // G4 round 37: iterating plain values (the loop variable is a
+                // copy, or an immutable `str`) only reads the iterable.
+                if let Type::Array { element, .. } = &iter_ty {
+                    if !self.sh_heap(element, 0) {
+                        if let Some(rsp) = Self::sh_place_root(iterable) {
+                            self.sh_pure.insert((rsp.file_id, rsp.start));
+                        }
+                    }
+                }
                 let elem_ty = match &iter_ty {
                     Type::Array { element, .. } => *element.clone(),
                     // `range(a,b)` returns `[i64]`; a bare `a..b` infers to the
@@ -11784,7 +11828,7 @@ impl TypeChecker {
                             }
                             if matches!(name.as_str(), "len" | "contains" | "map_keys" | "keys") {
                                 for a in args {
-                                    if let Expr::Identifier { span: asp, .. } = a {
+                                    if let Some(asp) = Self::sh_place_root(a) {
                                         self.sh_pure.insert((asp.file_id, asp.start));
                                     }
                                 }
@@ -11852,7 +11896,7 @@ impl TypeChecker {
                         self.sh_calls.push((f, method.clone(), *span));
                     }
                     if matches!(method.as_str(), "len" | "contains") {
-                        if let Expr::Identifier { span: osp, .. } = object.as_ref() {
+                        if let Some(osp) = Self::sh_place_root(object) {
                             self.sh_pure.insert((osp.file_id, osp.start));
                         }
                     }

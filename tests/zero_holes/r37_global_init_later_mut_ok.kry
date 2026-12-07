@@ -1,0 +1,13 @@
+// expect-out: A[0] = 100 (expected 100), LIMIT = 50
+// G4 round 37: control: declared in order.
+let mut LIMIT: i64 = 50
+
+let A: [i64] = mk()
+
+fn mk() -> [i64] {
+    return [LIMIT * 2]
+}
+
+fn main() {
+    println("A[0] = {A[0]} (expected 100), LIMIT = {LIMIT}")
+}

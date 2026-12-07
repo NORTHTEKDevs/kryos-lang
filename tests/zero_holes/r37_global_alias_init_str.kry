@@ -1,0 +1,9 @@
+// expect-out: A[0]=alpha
+// G4 round 37: the same over a `[str]` (rc 139).
+let A: [str] = ["alpha", "beta"]
+let mut B: [str] = A
+fn main() {
+    B = ["z"]
+    let junk = [4919, 4919, 4919, 4919]
+    println("A[0]=" + A[0])
+}

@@ -1,0 +1,14 @@
+// expect-out: A=a B=b REG=["first", "a", "b"] COUNT=102
+// G4 round 37: writes an initializer made into a later `let mut` were overwritten when that global was initialized.
+fn reg(n: str) -> str {
+    REG = push(REG, n)
+    COUNT = COUNT + 1
+    return n
+}
+let A = reg("a")
+let B = reg("b")
+let mut REG: [str] = ["first"]
+let mut COUNT: i64 = 100
+fn main() {
+    println("A={A} B={B} REG={REG} COUNT={COUNT}")
+}

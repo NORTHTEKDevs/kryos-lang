@@ -574,7 +574,72 @@ fn collect_local_type_names(decls: &[Decl], out: &mut HashSet<String>) {
 /// traits/actors from imported modules) so a qualifier naming an IMPORTED
 /// type is also recognized as a static-call receiver, not just a root-module
 /// one.
+/// Validate the root module against its imports before the merge erases module
+/// boundaries: module-qualified calls (below) and, G4 round 37, module-level
+/// `let`s. A root `let TAU` and the `TAU` of a module imported whole were
+/// silently merged into one global (the module computed with the program's
+/// value); a module's unselected globals are renamed private to it, so what
+/// remains is a real collision.
 pub fn validate_qualified_calls(module: &Module, imported_decls: &[Decl]) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    let imported_globals: HashMap<&str, &Decl> = imported_decls
+        .iter()
+        .filter_map(|d| match d {
+            Decl::Const { name, .. } => Some((name.as_str(), d)),
+            _ => None,
+        })
+        .collect();
+    for d in &module.declarations {
+        if let Decl::Const { name, span, .. } = d {
+            if imported_globals.get(name.as_str()).is_some_and(|other| !same_literal_const(d, other)) {
+                out.push(
+                    Diagnostic::error(format!(
+                        "module-level `{name}` is also declared by an imported module"
+                    ))
+                    .with_code(kryos_errors::codes::E0205)
+                    .with_label(*span, "declared here")
+                    .with_note(
+                        "two module-level values cannot share a name: rename this one, or import the module's \
+                         names selectively (`use m::{f}`) so its own globals stay private to it"
+                            .to_string(),
+                    ),
+                );
+            }
+        }
+    }
+    out.extend(validate_qualified_calls_inner(module, imported_decls));
+    out
+}
+
+/// Two immutable module-level `let`s that are the same literal constant
+/// (`let REG_RAX = 0` in two modules): one inlined value, so merging them
+/// changes nothing.
+fn same_literal_const(a: &Decl, b: &Decl) -> bool {
+    let (
+        Decl::Const { ty: ta, value: va, mutable: false, .. },
+        Decl::Const { ty: tb, value: vb, mutable: false, .. },
+    ) = (a, b)
+    else {
+        return false;
+    };
+    let same_ty = match (ta, tb) {
+        (None, None) => true,
+        (Some(kryos_ast::TypeExpr::Simple { name: x, .. }), Some(kryos_ast::TypeExpr::Simple { name: y, .. })) => x == y,
+        _ => false,
+    };
+    let lit = |e: &Expr| -> Option<String> {
+        match e {
+            Expr::IntLiteral { value, .. } => Some(format!("i{value}")),
+            Expr::FloatLiteral { value, .. } => Some(format!("f{}", value.to_bits())),
+            Expr::BoolLiteral { value, .. } => Some(format!("b{value}")),
+            Expr::StringLiteral { value, .. } => Some(format!("s{value}")),
+            _ => None,
+        }
+    };
+    same_ty && lit(va).is_some() && lit(va) == lit(vb)
+}
+
+fn validate_qualified_calls_inner(module: &Module, imported_decls: &[Decl]) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     let (origins, mut modules): (std::collections::HashMap<String, String>, std::collections::HashSet<String>) =
         IMPORT_ORIGINS.with(|o| {
@@ -1186,13 +1251,24 @@ fn resolve_imports_inner(
                 .last()
                 .cloned()
                 .unwrap_or_default();
-            let rename_map: HashMap<String, String> = fn_by_name
+            let mut rename_map: HashMap<String, String> = fn_by_name
                 .keys()
                 .filter(|n| {
                     needed.contains(*n) && !selected_names.contains(*n) && *n != "main"
                 })
                 .map(|n| (n.clone(), format!("__kry_pm_{module_tag}_{n}")))
                 .collect();
+            // G4 round 37: a module-level `let` the importer did not select is
+            // module-private too. Kept bare, it merged with the importer's own
+            // global of that name (a program's `let TAU = 1.0` replaced
+            // `std::math`'s, so `sin` computed with the wrong constant).
+            for d in imported_module.declarations.iter() {
+                if let Decl::Const { name, .. } = d {
+                    if !selected_names.contains(name) {
+                        rename_map.insert(name.clone(), format!("__kry_pm_{module_tag}_{name}"));
+                    }
+                }
+            }
 
             for mut decl in imported_module.declarations {
                 let fn_name: Option<String> = match &decl {
@@ -1262,8 +1338,11 @@ fn resolve_imports_inner(
                 // can appear multiple times when re-exported through different
                 // selective imports. Only flag non-const duplicates, or const
                 // duplicates that are truly conflicting (different values).
+                // G4 round 37: only the SAME declaration pulled in twice; two
+                // different module-level `let`s of one name were silently merged
+                // (one module's value replaced the other's).
                 if matches!(decl, Decl::Const { .. })
-                    && matches!(&resolved_decls[prev_idx], Decl::Const { .. })
+                    && (*decl == resolved_decls[prev_idx] || same_literal_const(decl, &resolved_decls[prev_idx]))
                 {
                     continue;
                 }
@@ -2067,7 +2146,17 @@ fn rename_idents_in_decl(d: &mut Decl, map: &HashMap<String, String>) {
                 }
             }
         }
-        Decl::Const { value, .. } => rename_expr_scoped(value, map, &HashSet::new()),
+        Decl::Const { name, value, .. } => {
+            if let Some(new) = map.get(name) {
+                *name = new.clone();
+            }
+            rename_expr_scoped(value, map, &HashSet::new())
+        }
+        Decl::Actor { handlers, .. } => {
+            for h in handlers {
+                rename_in_fn_body(&h.params, &mut h.body, map);
+            }
+        }
         _ => {}
     }
 }

@@ -1391,6 +1391,8 @@ impl LlvmCodegen {
         self.emit_line("declare i64 @kryos_fs_exists(ptr, i64)");
         self.emit_line("declare i64 @kryos_global_get(i64)");
         self.emit_line("declare i64 @kryos_global_has(i64)");
+        self.emit_line("declare i64 @kryos_global_once_begin(i64)");
+        self.emit_line("declare i64 @kryos_global_once_end(i64)");
         self.emit_line("declare i64 @kryos_global_set(i64, i64)");
         self.emit_line("declare i64 @kryos_http2_get_ks(i64)");
         self.emit_line("declare i64 @kryos_http2_post_ks(i64, i64)");
@@ -6067,6 +6069,33 @@ impl LlvmCodegen {
                 }
             }
 
+            // ----- Float global read (G4 round 37): the slot holds the
+            // value's bits, as kryos_global_set's store below put them (a
+            // numeric conversion read `let mut D: f64 = 2.5` back as 0). -----
+            RValue::Call { func: fname, args }
+                if fname == "kryos_global_get" && args.len() == 1 && (dest_ty == "double" || dest_ty == "float") =>
+            {
+                let name_val = self.operand_to_llvm(&args[0], func);
+                let name_ty = self.operand_type(&args[0], func);
+                let name_i64 = self.coerce_value(&name_val, &name_ty, "i64");
+                let raw = self.next_temp();
+                self.emit_line(&format!("  {raw} = call i64 @kryos_global_get(i64 {name_i64})"));
+                let d = self.next_temp();
+                self.emit_line(&format!("  {d} = bitcast i64 {raw} to double"));
+                let v = if dest_ty == "float" {
+                    let f = self.next_temp();
+                    self.emit_line(&format!("  {f} = fptrunc double {d} to float"));
+                    f
+                } else {
+                    d
+                };
+                if is_mutable {
+                    self.emit_line(&format!("  store {dest_ty} {v}, ptr %_{}.addr", dest.0));
+                } else {
+                    self.emit_line(&format!("  %_{} = fadd {dest_ty} {v}, -0.0", dest.0));
+                }
+            }
+
             // ----- Struct global read (`global_get_struct`): the slot holds
             // a pointer to the heap box kryos_global_set's boxing made. -----
             RValue::Call { func: fname, args }
@@ -6363,7 +6392,22 @@ impl LlvmCodegen {
                         let global_boxed = fname == "kryos_global_set"
                             && i == 1
                             && (actual_ty.starts_with('%') || actual_ty.starts_with('{'));
-                        let coerced = if ((fname == "kryos_array_set" && i == 2)
+                        let global_float = fname == "kryos_global_set"
+                            && i == 1
+                            && (actual_ty == "double" || actual_ty == "float");
+                        let coerced = if global_float {
+                            // G4 round 37: a float global's slot holds its bits.
+                            let d = if actual_ty == "float" {
+                                let f = self.next_temp();
+                                self.emit_line(&format!("  {f} = fpext float {val} to double"));
+                                f
+                            } else {
+                                val.clone()
+                            };
+                            let t = self.next_temp();
+                            self.emit_line(&format!("  {t} = bitcast double {d} to i64"));
+                            t
+                        } else if ((fname == "kryos_array_set" && i == 2)
                             || global_boxed)
                             && (actual_ty.starts_with('{')
                                 || actual_ty.starts_with('[')
@@ -6423,7 +6467,7 @@ impl LlvmCodegen {
                             self.coerce_value(&val, &actual_ty, &expected_ty)
                         };
                         // A boxed struct global is passed as the box's i64 handle.
-                        let expected_ty = if global_boxed {
+                        let expected_ty = if global_boxed || global_float {
                             "i64".to_string()
                         } else {
                             expected_ty

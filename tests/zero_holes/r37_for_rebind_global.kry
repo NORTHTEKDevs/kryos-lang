@@ -1,0 +1,24 @@
+// expect-out: v=10 | v=20 | v=30 | v=40
+// G4 round 37: the same through a module-level `let mut` reassigned by a called function.
+let mut G: [i64] = [10, 20, 30, 40]
+let mut done: bool = false
+fn swap() {
+    if !done {
+        G = [7]
+        done = true
+    }
+}
+fn main() {
+    let mut keep: [[i64]] = []
+    let mut n = 0
+    for v in G {
+        swap()
+        keep = push(keep, [99, 98, 97, 96])
+        keep = push(keep, [5, 5, 5, 5, 5, 5, 5, 5, 5, 5])
+        println("v={v}")
+        n = n + 1
+        if n > 6 {
+            break
+        }
+    }
+}

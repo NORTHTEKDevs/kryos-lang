@@ -299,14 +299,18 @@ pub struct LoweringContext {
     /// Insertion order of mutable globals so initialization runs in source
     /// order (later globals may reference earlier ones).
     mutable_global_order: Vec<String>,
-    /// G4 round 36: immutable module-level `let`s that are not scalar constants
-    /// (`kryos_ast::inline_global_names`). They are stored like a `let mut` and
-    /// evaluated ONCE: every read first runs the initializer if the slot is still
-    /// unset (only possible while `main`'s prologue runs, or before it), so an
-    /// initializer may read a global declared after it.
+    /// G4 round 36 / 37: every STORED module-level `let` (a `let mut`, or an
+    /// immutable one that is not a scalar constant, `kryos_ast::inline_global_names`)
+    /// is evaluated ONCE, by its own function `__kryos_gval_<name>` (its own
+    /// scope: a reader's locals are not visible to it, and `return` copies a
+    /// value read out of another global). Every read first runs it if the slot
+    /// is still unset, under the runtime's per-name once-guard
+    /// (`kryos_global_once_begin` / `_end`: another thread waits, a read during
+    /// its own initialization panics); `main`'s prologue runs them in order.
     lazy_globals: HashSet<String>,
-    /// Lazy initializers being lowered (a guard against re-entering one).
-    lazy_init_active: HashSet<String>,
+    /// The return type `lower_function` gives the next function it lowers
+    /// (a synthesized global initializer has no source type annotation).
+    forced_ret_ty: Option<MirType>,
     /// The inlinable module-level constants, computed on first use.
     inline_globals: Option<HashSet<String>>,
     /// Function parameter types: func_name -> ordered list of MirType.
@@ -645,7 +649,7 @@ impl LoweringContext {
             mutable_globals: HashMap::new(),
             mutable_global_order: Vec::new(),
             lazy_globals: HashSet::new(),
-            lazy_init_active: HashSet::new(),
+            forced_ret_ty: None,
             inline_globals: None,
             func_param_types: HashMap::new(),
             dropped_locals: HashSet::new(),
@@ -2397,11 +2401,10 @@ pub fn lower_module_with_lambda_params(
                     if !ctx.mutable_globals.contains_key(name) {
                         ctx.mutable_global_order.push(name.clone());
                     }
+                    ctx.func_ret_types.insert(global_init_fn(name), mir_ty.clone());
                     ctx.mutable_globals
                         .insert(name.clone(), (mir_ty, *value.clone()));
-                    if lazy {
-                        ctx.lazy_globals.insert(name.clone());
-                    }
+                    ctx.lazy_globals.insert(name.clone());
                 } else {
                     ctx.const_defs
                         .insert(name.clone(), (mir_ty, *value.clone()));
@@ -2503,6 +2506,7 @@ pub fn lower_module_with_lambda_params(
             let resolved = ctx.resolve_type(t);
             ctx.func_ret_types.insert(name.clone(), resolved.clone());
             if *mutable || ctx.lazy_globals.contains(name) {
+                ctx.func_ret_types.insert(global_init_fn(name), resolved.clone());
                 if let Some(slot) = ctx.mutable_globals.get_mut(name) {
                     slot.0 = resolved;
                 }
@@ -2780,6 +2784,17 @@ pub fn lower_module_with_lambda_params(
             }
             _ => {}
         }
+    }
+
+    // G4 round 37: one initializer function per stored global (see
+    // `LoweringContext::lazy_globals`).
+    let gval_order = ctx.mutable_global_order.clone();
+    for gname in gval_order {
+        let Some((gty, init)) = ctx.mutable_globals.get(&gname).cloned() else { continue };
+        let sp = init.span();
+        let body = ast::Block { stmts: vec![ast::Stmt::Return { value: Some(init), span: sp }], span: sp };
+        ctx.forced_ret_ty = Some(gty);
+        functions.push(lower_function(&mut ctx, &global_init_fn(&gname), &[], &None, &body));
     }
 
     // Generate dispatch functions for each actor.
@@ -5099,9 +5114,10 @@ pub fn lower_function(
     let _entry = ctx.alloc_block();
 
     // Lower return type - use resolve_type to correctly handle enum return types.
-    let mir_ret_ty = match ret_ty {
-        Some(ty) => ctx.resolve_type(ty),
-        None => MirType::Void,
+    let mir_ret_ty = match (ctx.forced_ret_ty.take(), ret_ty) {
+        (Some(t), _) => t,
+        (None, Some(ty)) => ctx.resolve_type(ty),
+        (None, None) => MirType::Void,
     };
     ctx.current_ret_ty = mir_ret_ty.clone();
 
@@ -5229,14 +5245,9 @@ pub fn lower_function(
             .iter()
             .filter_map(|n| ctx.mutable_globals.get(n).map(|(_, e)| (n.clone(), e.clone())))
             .collect();
-        for (gname, init_expr) in init_pairs {
-            if ctx.lazy_globals.contains(&gname) {
-                // Already set if an earlier initializer read it.
-                emit_lazy_global_init(ctx, &gname);
-                continue;
-            }
-            let val = lower_expr_to_operand(ctx, &init_expr);
-            emit_global_store(ctx, &gname, val);
+        for (gname, _) in init_pairs {
+            // Already set if an earlier initializer read it.
+            emit_lazy_global_init(ctx, &gname);
         }
     }
 
@@ -12460,6 +12471,23 @@ fn lower_for(
         &iter_partial_before,
         None,
     );
+    // G4 round 37: a variable (local or module-level) iterable was a borrowed
+    // alias, so a body reassigning that variable (`g = [7]`, or a called
+    // function reassigning the global) freed the array the loop still read.
+    // The loop takes its own reference, released after the loop like an owned
+    // iterable's.
+    let iter_borrowed_var = matches!(iter_type, MirType::Array(_, _))
+        && matches!(iterable, ast::Expr::Identifier { .. });
+    if iter_borrowed_var {
+        let sink = ctx.alloc_temp(MirType::I64);
+        ctx.emit(Instruction::Assign {
+            dest: sink,
+            value: RValue::Call {
+                func: "kryos_array_retain_opt".into(),
+                args: vec![Operand::Local(iter_local)],
+            },
+        });
+    }
 
     let idx_local = ctx.alloc_local(Some("_idx".into()), MirType::I64, true);
     ctx.emit(Instruction::Assign {
@@ -12599,7 +12627,8 @@ fn lower_for(
     let actor_state_read = ctx.current_actor.is_some()
         && matches!(iterable, ast::Expr::FieldAccess { object, .. }
             if matches!(object.as_ref(), ast::Expr::Identifier { name, .. } if name == "self"));
-    let iter_owned = matches!(iter_type, MirType::Array(_, _))
+    let iter_owned = iter_borrowed_var
+        || matches!(iter_type, MirType::Array(_, _))
         && !actor_state_read
         && matches!(
             iterable,
@@ -24077,20 +24106,32 @@ fn emit_global_load(ctx: &mut LoweringContext, name: &str, mir_ty: MirType) -> L
     temp
 }
 
-/// G4 round 36: run the initializer of the evaluate-once module-level `let`
-/// `name` when its slot is still unset (see `LoweringContext::lazy_globals`).
+/// The synthesized initializer function of the stored global `name`.
+fn global_init_fn(name: &str) -> String {
+    format!("__kryos_gval_{name}")
+}
+
+/// G4 round 36 / 37: run the initializer of the stored module-level `let`
+/// `name` when its slot is still unset (see `LoweringContext::lazy_globals`):
+///
+/// ```text
+/// if kryos_global_has(name) == 0 {
+///     if kryos_global_once_begin(name) == 1 {   // 0: another thread finished it
+///         kryos_global_set(name, __kryos_gval_name())
+///         kryos_global_once_end(name)
+///     }
+/// }
+/// ```
 fn emit_lazy_global_init(ctx: &mut LoweringContext, name: &str) {
-    if !ctx.lazy_globals.contains(name) || ctx.lazy_init_active.contains(name) {
+    if !ctx.lazy_globals.contains(name) {
         return;
     }
-    let Some((_, init)) = ctx.mutable_globals.get(name).cloned() else { return };
+    let Some((gty, _)) = ctx.mutable_globals.get(name).cloned() else { return };
+    let name_op = || Operand::Constant(Constant::Str(name.to_string()));
     let has = ctx.alloc_temp(MirType::I64);
     ctx.emit(Instruction::Assign {
         dest: has,
-        value: RValue::Call {
-            func: "kryos_global_has".to_string(),
-            args: vec![Operand::Constant(Constant::Str(name.to_string()))],
-        },
+        value: RValue::Call { func: "kryos_global_has".to_string(), args: vec![name_op()] },
     });
     let unset = ctx.alloc_temp(MirType::I64);
     ctx.emit(Instruction::Assign {
@@ -24101,16 +24142,42 @@ fn emit_lazy_global_init(ctx: &mut LoweringContext, name: &str) {
             right: Operand::Constant(Constant::Int(0)),
         },
     });
+    let begin_bb = ctx.alloc_block();
     let init_bb = ctx.alloc_block();
     let join_bb = ctx.alloc_block();
     ctx.finish_block(
-        Terminator::Branch { cond: Operand::Local(unset), then_block: init_bb, else_block: join_bb },
+        Terminator::Branch { cond: Operand::Local(unset), then_block: begin_bb, else_block: join_bb },
+        begin_bb,
+    );
+    let begin = ctx.alloc_temp(MirType::I64);
+    ctx.emit(Instruction::Assign {
+        dest: begin,
+        value: RValue::Call { func: "kryos_global_once_begin".to_string(), args: vec![name_op()] },
+    });
+    let go = ctx.alloc_temp(MirType::I64);
+    ctx.emit(Instruction::Assign {
+        dest: go,
+        value: RValue::BinOp {
+            op: MirBinOp::Eq,
+            left: Operand::Local(begin),
+            right: Operand::Constant(Constant::Int(1)),
+        },
+    });
+    ctx.finish_block(
+        Terminator::Branch { cond: Operand::Local(go), then_block: init_bb, else_block: join_bb },
         init_bb,
     );
-    ctx.lazy_init_active.insert(name.to_string());
-    let val = lower_expr_to_operand(ctx, &init);
-    ctx.lazy_init_active.remove(name);
-    emit_global_store(ctx, name, val);
+    let val = ctx.alloc_temp(gty);
+    ctx.emit(Instruction::Assign {
+        dest: val,
+        value: RValue::Call { func: global_init_fn(name), args: vec![] },
+    });
+    emit_global_store(ctx, name, Operand::Local(val));
+    let done = ctx.alloc_temp(MirType::I64);
+    ctx.emit(Instruction::Assign {
+        dest: done,
+        value: RValue::Call { func: "kryos_global_once_end".to_string(), args: vec![name_op()] },
+    });
     ctx.finish_block(Terminator::Goto(join_bb), join_bb);
 }
 

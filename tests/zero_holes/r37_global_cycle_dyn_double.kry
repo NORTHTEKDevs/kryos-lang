@@ -1,0 +1,34 @@
+// expect-rc: 98
+// expect-err: read during its own initialization
+// G4 round 37: the same cycle ran `A`'s initializer twice (printed `init A` twice).
+trait T {
+    fn m(self) -> [i64]
+}
+struct S {
+    k: i64
+}
+impl T for S {
+    fn m(self) -> [i64] {
+        if self.k < 2 {
+            return [len(B)]
+        }
+        return [7, 7, 7]
+    }
+}
+fn run(d: dyn T) -> [i64] {
+    return d.m()
+}
+let mut DEPTH: i64 = 0
+fn mka() -> [i64] {
+    DEPTH = DEPTH + 1
+    let s = S { k: DEPTH }
+    return run(s)
+}
+let A: [i64] = mka()
+let B: [i64] = fb()
+fn fb() -> [i64] {
+    return A
+}
+fn main() {
+    println("A={A} B={B}")
+}

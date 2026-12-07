@@ -92,6 +92,57 @@ pub extern "C" fn kryos_global_has(name_handle: i64) -> i64 {
     with_globals(|m| if m.contains_key(&name) { 1 } else { 0 })
 }
 
+/// Globals whose initializer is running, by the thread running it (G4 round 37).
+static INIT_IN_PROGRESS: Mutex<Option<HashMap<String, std::thread::ThreadId>>> = Mutex::new(None);
+static INIT_DONE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Start initializing the stored global named by `name_handle`. Returns 1 when
+/// the caller must run the initializer (then call [`kryos_global_once_end`]),
+/// 0 when the global is already set. A thread that finds another thread's
+/// initializer running waits for it; a read of a global during its own
+/// initialization (a cycle the checker cannot see, through a `dyn` method or a
+/// function value) panics instead of recursing or running it twice.
+#[no_mangle]
+pub extern "C" fn kryos_global_once_begin(name_handle: i64) -> i64 {
+    let name = unsafe { handle_to_string(name_handle) };
+    if name.is_empty() {
+        return 0;
+    }
+    let me = std::thread::current().id();
+    let mut guard = INIT_IN_PROGRESS.lock().expect("kryos globals init mutex poisoned");
+    loop {
+        if kryos_global_has(name_handle) != 0 {
+            return 0;
+        }
+        let map = guard.get_or_insert_with(HashMap::new);
+        match map.get(&name) {
+            None => {
+                map.insert(name, me);
+                return 1;
+            }
+            Some(owner) if *owner == me => {
+                drop(guard);
+                let msg = format!("module-level `{name}` read during its own initialization (its initializer reaches itself)");
+                crate::panic::kryos_panic(msg.as_ptr(), msg.len());
+            }
+            Some(_) => guard = INIT_DONE.wait(guard).expect("kryos globals init mutex poisoned"),
+        }
+    }
+}
+
+/// Finish the initialization [`kryos_global_once_begin`] started.
+#[no_mangle]
+pub extern "C" fn kryos_global_once_end(name_handle: i64) -> i64 {
+    let name = unsafe { handle_to_string(name_handle) };
+    let mut guard = INIT_IN_PROGRESS.lock().expect("kryos globals init mutex poisoned");
+    if let Some(map) = guard.as_mut() {
+        map.remove(&name);
+    }
+    drop(guard);
+    INIT_DONE.notify_all();
+    0
+}
+
 /// Test-only: clear every global. Useful for unit tests that share a
 /// process and need a clean slate between runs.
 #[doc(hidden)]

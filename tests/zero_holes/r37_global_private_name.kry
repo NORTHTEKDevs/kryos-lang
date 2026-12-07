@@ -1,0 +1,11 @@
+// expect-out: sin(3.0)=0.14112000805986716
+// G4 round 37: a program's own `let TAU` / `let PI` replaced the same-named module-level `let`s of
+// the imported `std::math`, so `sin` computed with the program's values; an imported module's
+// unselected globals are private to it now.
+use std::math::{sin}
+let TAU: f64 = 1.0
+let PI: f64 = 100.0
+fn main() {
+    let v = sin(3.0)
+    println("sin(3.0)={v}")
+}

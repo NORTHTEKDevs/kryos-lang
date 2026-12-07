@@ -1,0 +1,12 @@
+// expect-out: A=[8, 99] B=[7] C=[8] (expected C=[8])
+// G4 round 37: a lazily initialized global's initializer was lowered inside the reading function and picked up its local `B` (C was [100]).
+let A: [i64] = first()
+fn first() -> [i64] {
+    let B = [99]
+    return [C[0], B[0]]
+}
+let B: [i64] = [7]
+let C: [i64] = [B[0] + 1]
+fn main() {
+    println("A={A} B={B} C={C} (expected C=[8])")
+}

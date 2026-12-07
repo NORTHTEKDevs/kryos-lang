@@ -352,7 +352,7 @@ pub const AMBIENT_NATIVES: &[&str] = &[
     "arc_alloc", "arc_alloc_i64",
     // closures, dyn and struct plumbing, globals (compiler ABI)
     "box_or_zero", "dyn_drop", "field_set", "fn_release_if_ne", "fn_retain", "global_get",
-    "global_has", "global_set",
+    "global_has", "global_once_begin", "global_once_end", "global_set",
     // @budget accounting (self-scoped counters)
     "budget_active", "budget_charge_tokens", "budget_charge_usd_micros", "budget_pop_to",
     "budget_frame_pop", "budget_frame_push", "budget_push", "budget_push_usd", "budget_remaining_calls", "budget_remaining_tokens",

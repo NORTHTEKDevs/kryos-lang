@@ -1,0 +1,9 @@
+// expect-check: E0507
+// G4 round 37: an unannotated `@test` function used `env_get` (process) with no capability declared.
+fn secret() -> str {
+    return env_get("USERNAME")
+}
+@test
+fn t_read() {
+    println("leaked: " + secret())
+}

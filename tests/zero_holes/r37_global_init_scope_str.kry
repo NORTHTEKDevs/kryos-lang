@@ -1,0 +1,12 @@
+// expect-out: C=[8] (expected [8])
+// G4 round 37: the same with a `[str]` local (rc 139).
+let A: [i64] = first()
+fn first() -> [i64] {
+    let B: [str] = ["hello", "world"]
+    return [C[0], len(B)]
+}
+let B: [i64] = [7]
+let C: [i64] = [B[0] + 1]
+fn main() {
+    println("C={C} (expected [8])")
+}

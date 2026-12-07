@@ -1,0 +1,18 @@
+// expect-out: r=3 first=a
+// G4 round 37: false reject: `for p in NAMES` over a global nobody writes counted as a write.
+let NAMES: [str] = ["a", "b", "c"]
+fn total() -> i64 {
+    let mut t = 0
+    for p in NAMES {
+        t = t + len(p)
+    }
+    return t
+}
+fn main() {
+    let ch = chan()
+    spawn {
+        send(ch, total())
+    }
+    let r = recv(ch)
+    println("r={r} first=" + NAMES[0])
+}

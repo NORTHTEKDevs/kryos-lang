@@ -125,10 +125,10 @@ is rejected with `E0505` ("builtin `file_read` requires `fs:read` capability").
   -permissive; rc 1 / rc 1 / rc 0).
 - **Exceptions.** B5 (section 4.5): in the default mode the boundary is `main`
   plus annotated functions, so an unannotated `pub fn` in a file with no `fn
-  main`, and an unannotated `@test` fn run by `kryos test`, are accepted and not
-  charged (rejected only with `--strict-capabilities`; pinned: claims.tsv
-  B5-test-default, B5-test-strict, B5-test-runs, and the B5 row of the
-  known-bypasses table). **Closed in this build:** B1 and B2, where an `impl` or
+  main` is accepted and not charged (rejected only with `--strict-capabilities`;
+  pinned: the B5 row of the known-bypasses table). An unannotated `@test` fn is
+  a boundary like `main` (closed in v1.4, G4 round 37; pinned: claims.tsv
+  B5-test-default, B5-test-strict, B5-test-runs). **Closed in this build:** B1 and B2, where an `impl` or
   `trait` method named like a gated builtin made every bare call to that builtin
   uncharged (PR #40; section 4.5; pinned: claims.tsv B1-closed-*, B2-closed-*;
   gate: `tests/bypass_gate.sh`).
@@ -674,7 +674,7 @@ by `check-escapes-documented.sh` on the `kryos 1.3.0` build (same compiler and s
 <!-- known-bypasses:begin -->
 | id | repro | shape | verified by |
 |---|---|---|---|
-| B5 | tests/security/bypass_inferred_library_entry_no_main.kry | in default mode an unannotated pub fn in a file with no main (or an unannotated @test fn) is not a boundary | inferred-only |
+| B5 | tests/security/bypass_inferred_library_entry_no_main.kry | in default mode an unannotated pub fn in a file with no main is not a boundary (an unannotated @test fn is one since v1.4) | inferred-only |
 | B6 | tests/security/bypass_delegation_zero_cap_callee.kry | by design: a closure parameter is charged to the sender, so a callee declared with no capabilities runs it | runs |
 | B7 | tests/security/bypass_pure_mutates_argument.kry | @pure restricts calls and mutable globals (v1.4) but still mutates an argument container | runs |
 <!-- known-bypasses:end -->
@@ -711,12 +711,12 @@ each, from the LEDGER:
 What not to rely on, and the workaround. B5, B6 and B7 are by design (B6 and B7)
 or a deliberate scope choice (B5); B9 was a defect and is closed in v1.4.
 
-- **B5.** Compile libraries and test files with `--strict-capabilities`, or give
-  every entry point an explicit `@capabilities(..)`. `kryos test` runs unannotated
-  `@test` functions with whatever they call (pinned: claims.tsv B5-test-default,
-  B5-test-strict, B5-test-runs: an unannotated `@test` fn calling `env_get` passed
-  `kryos check` and printed its marker under `kryos test`; `--strict-capabilities`
-  rejected it).
+- **B5.** Compile libraries with `--strict-capabilities`, or give every entry
+  point an explicit `@capabilities(..)`. An unannotated `@test` fn is a boundary
+  since v1.4 (G4 round 37): one that calls `env_get` is rejected by `kryos check`
+  and refused by `kryos test` in the default mode (pinned: claims.tsv
+  B5-test-default, B5-test-strict, B5-test-runs); before, it ran with whatever it
+  called.
 - **B6.** Read any `fn`-typed or actor-handler parameter as carrying its
   sender's authority (N16). Do not use a callee's empty `@capabilities()` as a
   statement about what the callee may run.

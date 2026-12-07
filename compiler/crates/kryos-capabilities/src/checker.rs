@@ -7483,7 +7483,10 @@ impl CapabilityChecker {
             CapabilityMode::Permissive => (caps, annotated),
             CapabilityMode::Strict => (caps, true),
             CapabilityMode::Inferred => {
-                if annotated || name == "main" {
+                // G4 round 37: a `@test` function is an entry point like `main` (the test
+                // runner calls it), so it is a boundary too: an unannotated test reading the
+                // environment passed `kryos test` with no declaration.
+                if annotated || name == "main" || annotations.iter().any(|a| a.name == "test") {
                     (caps, true)
                 } else {
                     let inferred = self

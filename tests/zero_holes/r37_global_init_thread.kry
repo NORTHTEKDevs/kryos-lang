@@ -1,0 +1,23 @@
+// expect-out: init B | got 42
+// G4 round 37: a thread started by an initializer read a global another initializer was still
+// building; the reader now waits, and the initializer runs once.
+let mut INITS: i64 = 0
+fn starter() -> i64 {
+    spawn {
+        let c = B
+        send(c, 42)
+    }
+    return 1
+}
+let A: i64 = starter()
+fn mkb() -> i64 {
+    let ch = chan()
+    println("init B")
+    sleep(100)
+    return ch
+}
+let B: i64 = mkb()
+fn main() {
+    let v = recv(B)
+    println("got {v}")
+}

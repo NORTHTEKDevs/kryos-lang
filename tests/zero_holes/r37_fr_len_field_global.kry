@@ -1,0 +1,29 @@
+// expect-out: s=1572 name=srv
+// G4 round 37: false reject: `len(CFG.ports)` counted as a write.
+struct Cfg {
+    name: str
+    ports: [i64]
+}
+let CFG = Cfg { name: "srv", ports: [80, 443] }
+let NAMES: [str] = ["a", "b", "c"]
+fn total() -> i64 {
+    let mut t = 0
+    for i in range(0, len(CFG.ports)) {
+        t = t + CFG.ports[i]
+    }
+    return t
+}
+fn main() {
+    let ch = chan()
+    for k in range(0, 3) {
+        spawn {
+            let n = len(NAMES[k]) + total()
+            send(ch, n)
+        }
+    }
+    let mut s = 0
+    for k in range(0, 3) {
+        s = s + recv(ch)
+    }
+    println("s={s} name=" + CFG.name)
+}
