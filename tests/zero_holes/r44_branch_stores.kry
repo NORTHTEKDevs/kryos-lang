@@ -1,0 +1,41 @@
+// expect-out: [1, 2] | [1, 2] | [1, 2] | [1, 2] | [1, 2] | [1, 2] | [1, 2] | [1, 12] | [1, 14] | [16, 2]
+// G4 round 44: an `if` / `match` / block whose value names an array or struct
+// place was stored bare (push, index / field store, literal component); the
+// holder's writes changed the source. The stored value is now its own copy.
+struct W {
+    v: [i64],
+}
+
+fn main() {
+    let c = true
+    let mut a = [1, 2]
+    let b = [3, 4]
+    let mut x = if c { a } else { b }
+    x[0] = 11
+    println(a)
+    let mut xs = [[0], [0]]
+    xs[0] = if c { a } else { b }
+    xs[0][1] = 12
+    println(a)
+    let mut m: map<str, [i64]> = {}
+    m["k"] = if c { a } else { b }
+    m["k"][0] = 13
+    println(a)
+    let mut w = W { v: if c { a } else { b } }
+    w.v[1] = 14
+    println(a)
+    let mut y = match 1 { 1 => a, _ => b }
+    y[0] = 15
+    println(a)
+    let mut ys: [[i64]] = []
+    ys = push(ys, match 1 { 1 => a, _ => b })
+    ys[0][0] = 16
+    println(a)
+    let mut t = (if c { a } else { b }, 0)
+    t.0[0] = 17
+    println(a)
+    a[1] = 18
+    println(xs[0])
+    println(w.v)
+    println(ys[0])
+}

@@ -1,0 +1,27 @@
+// expect-out: 2 | aa1 | bb2 | 202
+// G4 round 44: an `if` / `match` / block whose value names an array or struct
+// place was stored bare (push, index / field store, literal component); the
+// holder's writes changed the source. The stored value is now its own copy.
+fn main() {
+    let c = true
+    let mut a = ["aa" + to_string(1), "bb" + to_string(2)]
+    let b = ["cc"]
+    let mut xs: [[str]] = [["z"]]
+    xs[0] = if c { a } else { b }
+    let mut i = 0
+    while i < 200 {
+        a = push(a, "grow" + to_string(i))
+        i = i + 1
+    }
+    a[0] = "changed"
+    let mut junk: [str] = []
+    i = 0
+    while i < 200 {
+        junk = push(junk, "XXXXXXXXXXXXXXXXXXXXXXXX" + to_string(i))
+        i = i + 1
+    }
+    println(len(xs[0]))
+    println(xs[0][0])
+    println(xs[0][1])
+    println(len(a))
+}

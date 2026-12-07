@@ -19989,6 +19989,36 @@ fn vcopy_is_place(ctx: &LoweringContext, e: &ast::Expr) -> bool {
         && vcopy_place_root(e).is_some_and(|r| vcopy_root_kind(ctx, r).is_some())
 }
 
+/// The value tails of an `if` / `match` / block, nested forms flattened.
+/// False when `e` is none of those.
+fn vcopy_branch_tails<'a>(e: &'a ast::Expr, out: &mut Vec<&'a ast::Expr>) -> bool {
+    fn block_tail<'a>(b: &'a ast::Block, out: &mut Vec<&'a ast::Expr>) {
+        if let Some(ast::Stmt::Expr { expr, .. }) = b.stmts.last() {
+            if !vcopy_branch_tails(expr, out) {
+                out.push(expr);
+            }
+        }
+    }
+    match e {
+        ast::Expr::IfExpr { then_branch, else_branch, .. } => {
+            block_tail(then_branch, out);
+            if let Some(b) = else_branch.as_ref() {
+                block_tail(b, out);
+            }
+        }
+        ast::Expr::MatchExpr { arms, .. } => {
+            for a in arms {
+                if !vcopy_branch_tails(&a.body, out) {
+                    out.push(&a.body);
+                }
+            }
+        }
+        ast::Expr::Block { block, .. } => block_tail(block, out),
+        _ => return false,
+    }
+    true
+}
+
 /// A value stored INTO a holder: a container slot (`push(xs, v)`, `x.f = v`,
 /// `a[i] = v`, `m[k] = v`) or a component of a struct / tuple / array literal.
 /// A named place is copied when `force` (the holder is written through or
@@ -20012,6 +20042,30 @@ fn vcopy_stored_value(ctx: &mut LoweringContext, e: &ast::Expr, force: bool) -> 
             || vcopy_root_kind(ctx, &root) == Some(true)
             || ctx.write_roots.contains(&root))
             && !vcopy_moved_last_use(ctx, e);
+        return needed.then(|| vcopy_wrap(ctx, e.clone(), &ty));
+    }
+    // G4 round 44: an `if` / `match` / block whose value is a named place in
+    // some branch (`push(keep, if c { a } else { b })`) stored the place's
+    // buffer bare; the holder's writes changed the source. The whole value is
+    // copied when any such tail would be (a tail rooted at a block-local name
+    // is copied too: its alias to an outer place is not tracked).
+    let mut tails = Vec::new();
+    if vcopy_branch_tails(e, &mut tails) {
+        let ty = infer_expr_type(ctx, e);
+        if !vcopy_ty(ctx, &ty) {
+            return None;
+        }
+        let unshareable = matches!(ty, MirType::Tuple(_)) && !is_owned_tuple_ty(ctx, &ty);
+        let needed = tails.iter().any(|t| {
+            if !vcopy_is_place(ctx, t) {
+                return matches!(t, ast::Expr::Identifier { .. } | ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. });
+            }
+            let root = vcopy_place_root(t).unwrap_or_default();
+            force
+                || unshareable
+                || vcopy_root_kind(ctx, root) == Some(true)
+                || ctx.write_roots.contains(root)
+        });
         return needed.then(|| vcopy_wrap(ctx, e.clone(), &ty));
     }
     let mut changed = false;

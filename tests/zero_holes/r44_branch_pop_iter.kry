@@ -1,0 +1,30 @@
+// expect-out: s0-1000001 | s1-1000002 | s2-1000003 | s3-1000004 | s4-1000005 | s5-1000006 | 6
+// G4 round 44: an `if` / `match` / block whose value names an array or struct
+// place was stored bare (push, index / field store, literal component); the
+// holder's writes changed the source. The stored value is now its own copy.
+fn main() {
+    let c = true
+    let mut a = ["s0-" + to_string(1000001), "s1-" + to_string(1000002), "s2-" + to_string(1000003), "s3-" + to_string(1000004), "s4-" + to_string(1000005), "s5-" + to_string(1000006)]
+    let b = ["cc"]
+    let mut xs: [[str]] = [["z"]]
+    xs[0] = if c { a } else { b }
+    let mut k = 0
+    for s in xs[0] {
+        if k == 0 {
+            let p1 = pop(a)
+            let p2 = pop(a)
+            let p3 = pop(a)
+            let p4 = pop(a)
+            let p5 = pop(a)
+            let mut j = 0
+            let mut junk: [str] = []
+            while j < 40 {
+                junk = push(junk, "JUNKJUNKJUNKJUNKJUNKJUNK" + to_string(j))
+                j = j + 1
+            }
+        }
+        println(s)
+        k = k + 1
+    }
+    println(k)
+}

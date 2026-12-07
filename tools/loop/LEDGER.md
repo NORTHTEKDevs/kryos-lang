@@ -14256,3 +14256,12 @@ Reproduced independently before fixing with the round-42 binary (b5748d7d): two 
 - Ruling: R43-2..5 fixed by copying at the holders rather than giving such tuples a share and drop on both backends (LLVM's tuple share / drop do not handle enum / closure leaves at all) - cost if wrong: one tuple copy per such store.
 - Final: minor (deferred): a LOCAL tuple holding an enum or closure element is never released (`let t = (Some(i), "s" + x, [i])` leaks about 220-270 bytes per execution on both backends, 430-540 MB / 2M); pre-existing, no safety impact (verified unchanged by this round: the probe has no consumer). Needs the tuple share / drop to cover enum / closure leaves.
 - Final: minor (deferred): on LLVM, a map whose values are such tuples does not release them on free, so the R43-5 copy adds one tuple per map-literal store on AOT (about 400 MB / 2M); the JIT freed them, which was the use after free. Same root cause as the item above.
+
+## v1.4 G4 verifier round 44 (2026-12-07)
+
+Reproduced independently before fixing with the round-43 binary (e0522bce): one silent-wrong-value family, no memory-safety or capability finding. Pinned by `tests/zero_holes/r44_*` (8 fixtures, 3 backends); every probe printed the mutated source on the round-43 binary.
+
+- R44-1 (SWV): an `if` / `match` / block whose value is a NAMED array or struct place (a local, a parameter, an immutable global, a field / element of one) skipped the A20 value copy when stored into a holder (`push`, `xs[i] = ..`, `w.f = ..`, a tuple / array literal component), so the holder shared the source's buffer and its writes changed the source (an immutable global, a caller's argument). The direct form (`push(xs, a)`) copied. Fix: `vcopy_stored_value` looks through branch tails; when any tail is a named place the rule would copy (or a block-local name, whose alias to an outer place is not tracked) the whole branch value is copied.
+- Measurements (both AOT backends, 2M iterations mixing borrowed and fresh branches into an index store and a `push`): 4.5 MB, no leak.
+- Ruling: a branch value is copied whole, including when the taken branch was fresh - cost if wrong: one extra array / struct copy per such store, never a wrong value.
+- Ruling: `{"k": if c { a } else { b }}` and `m["k"] = a` still share, as A20 documents (map values are not covered by the rule; the direct `{"k": a}` shares the same way) - cost if wrong: a map value written through changes its source, the documented A20 scope.
