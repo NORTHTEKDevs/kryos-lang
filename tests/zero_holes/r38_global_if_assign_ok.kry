@@ -1,0 +1,15 @@
+// expect-out: 6 | 3 3
+// G4 round 38: control: `r = if c { g } else { .. }` and an `if` argument.
+let g: [i64] = [1, 2, 3]
+fn ln(xs: [i64]) -> i64 { return len(xs) }
+fn pick() -> i64 {
+    let c = len(args()) < 100
+    let mut r: [i64] = [5]
+    r = if c { g } else { [0] }
+    return len(r) + ln(if c { g } else { [0] })
+}
+fn main() {
+    println(to_string(pick()))
+    let junk = [7, 7, 7, 7, 7, 7, 7, 7]
+    println(to_string(len(g)) + " " + to_string(g[2]))
+}

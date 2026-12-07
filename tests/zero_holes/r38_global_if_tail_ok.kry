@@ -1,0 +1,18 @@
+// expect-out: 3 3 3 3
+// G4 round 38: a returned `let r = if c { g } else { .. }` binding gave the caller the global's array with no reference of its own (control: an `if` tail returning the global).
+let mut g: [i64] = [1, 2, 3]
+fn get(c: bool) -> [i64] {
+    if c { g } else { [0] }
+}
+fn get2() -> [i64] {
+    let r = if true { g } else { [0] }
+    return r
+}
+fn main() {
+    let x = get(true)
+    let y = get2()
+    g = [9]
+    let junk = [7, 7, 7, 7, 7, 7, 7, 7]
+    let junk2 = [6, 6, 6, 6, 6, 6, 6, 6]
+    println(to_string(len(x)) + " " + to_string(x[2]) + " " + to_string(len(y)) + " " + to_string(y[2]))
+}

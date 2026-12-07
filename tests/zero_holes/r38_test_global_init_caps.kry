@@ -1,0 +1,12 @@
+// expect-check: E0507
+// G4 round 38: under `kryos test` a module-level `let` is initialized at a test's first read: an unannotated `@test` read a global whose initializer calls `env_get` (process).
+fn helper() -> str { return env_get("USERNAME") }
+let p: str = helper()
+@capabilities(process)
+fn main() {
+    println(p)
+}
+@test
+fn t1() {
+    println("leak: " + p)
+}

@@ -1,0 +1,12 @@
+// expect-out: 3 | 3 3
+// G4 round 38: `let r = if c { g } else { .. }` took over the global's array without a reference of its own, and `r`'s drop freed an immutable global.
+let g: [i64] = [1, 2, 3]
+fn pick() -> i64 {
+    let r = if len(args()) < 100 { g } else { [0] }
+    return len(r)
+}
+fn main() {
+    println(to_string(pick()))
+    let junk = [7, 7, 7, 7, 7, 7, 7, 7]
+    println(to_string(len(g)) + " " + to_string(g[2]))
+}

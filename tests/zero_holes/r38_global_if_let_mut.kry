@@ -1,0 +1,9 @@
+// expect-out: 3 3
+// G4 round 38: the same with a `let mut` global reassigned after the binding.
+let mut g: [i64] = [1, 2, 3]
+fn main() {
+    let r = if len(args()) < 100 { g } else { [0] }
+    g = [9]
+    let junk = [7, 7, 7, 7, 7, 7, 7, 7]
+    println(to_string(len(r)) + " " + to_string(r[2]))
+}

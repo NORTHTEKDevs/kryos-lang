@@ -1,0 +1,11 @@
+// expect-check: E0507
+// G4 round 38: control: the test calling the initializer's helper directly was already rejected.
+fn helper() -> str { return env_get("USERNAME") }
+@capabilities(process)
+fn main() {
+    println(helper())
+}
+@test
+fn t1() {
+    println("leak: " + helper())
+}

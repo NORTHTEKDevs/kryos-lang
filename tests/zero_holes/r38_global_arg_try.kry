@@ -1,0 +1,18 @@
+// expect-out: ax | caught boom
+// G4 round 38: a global passed to a user function inside `try` holds its reference on both edges
+// of the exception check.
+let mut g: [str] = ["a" + "x"]
+fn swap() { g = ["q" + "q"] }
+fn show(xs: [str]) {
+    swap()
+    let junk = ["r" + "r"]
+    println(xs[0])
+    throw "boom"
+}
+fn main() {
+    try {
+        show(g)
+    } catch e {
+        println("caught " + e)
+    }
+}

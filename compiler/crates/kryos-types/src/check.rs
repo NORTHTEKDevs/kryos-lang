@@ -44,6 +44,22 @@ pub fn reserved_name_diagnostics(module: &Module) -> Vec<Diagnostic> {
     }
     let mut diags = Vec::new();
     for decl in &module.declarations {
+        // G4 round 38: a module's private names are minted as `__kry_pm_*`;
+        // naming one directly (`__kry_pm_ma_counter = 40`) reached another
+        // module's private global or helper. Any use of the prefix is
+        // reserved, not only a declaration.
+        let text = format!("{decl:?}");
+        if let Some(i) = text.find("Identifier { name: \"__kry_pm_") {
+            let rest = &text[i + "Identifier { name: \"".len()..];
+            let used = rest.split('"').next().unwrap_or("");
+            diags.push(
+                Diagnostic::error(format!(
+                    "name `{used}` is reserved -- `__kry_pm_` names are another module's private items (see `kryos explain E0509`)"
+                ))
+                .with_label(decl.span(), "used in here")
+                .with_code(kryos_errors::codes::E0509),
+            );
+        }
         let (name, span, what) = match decl {
             Decl::Function { name, span, .. } => (name, *span, "function"),
             Decl::Struct { name, span, .. } => (name, *span, "struct"),

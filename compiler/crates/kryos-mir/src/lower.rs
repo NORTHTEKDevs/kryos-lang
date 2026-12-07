@@ -425,6 +425,16 @@ pub struct LoweringContext {
     /// took its own reference at the read (`lower_shared_deref_owned`), so the
     /// statement-end temp drop treats it like a fresh call result.
     owned_deref_temps: std::collections::HashSet<u32>,
+    /// G4 round 38: unnamed temps holding a str / array / map / closure read
+    /// of a module-level global (`emit_global_load`). Passed to a user
+    /// function, such a temp is a borrow nobody owns: the callee reassigning
+    /// the global freed what its parameter pointed at. `emit` brackets the
+    /// call with a retain / release of each one.
+    global_load_temps: std::collections::HashSet<u32>,
+    /// G4 round 38: the hidden result slot of an `if` / `match` passed as a
+    /// user-function argument when every branch handed it a reference of its
+    /// own (`ln(if c { g } else { [0] })`): released after the call.
+    owned_arg_slots: std::collections::HashSet<u32>,
     /// The resolved annotation of the `let` whose initializer is currently
     /// being lowered. Consumed (take()) by `monomorphize_impl_fn` when a
     /// no-argument generic static constructor leaves type params unbound --
@@ -676,6 +686,8 @@ impl LoweringContext {
             pending_let_share: false,
             pending_let_fn_retain: false,
             owned_deref_temps: std::collections::HashSet::new(),
+            global_load_temps: std::collections::HashSet::new(),
+            owned_arg_slots: std::collections::HashSet::new(),
             pending_let_expected: None,
             pending_lambda_ret_hint: None,
         }
@@ -848,7 +860,22 @@ impl LoweringContext {
         // The check splits the statement into blocks, which the statement-end
         // temp drop does not follow (it bails): a fresh temp this call
         // BORROWS is released here instead, on both edges of the check.
-        let drops = if target.is_some() { self.fresh_borrowed_arg_temps(&inst) } else { Vec::new() };
+        let mut drops = if target.is_some() { self.fresh_borrowed_arg_temps(&inst) } else { Vec::new() };
+        // A global read passed to a user function (or through a function
+        // value / `dyn`) holds its own reference for the call.
+        let held = self.global_arg_temps(&inst);
+        for (t, rf) in &held {
+            let sink = self.alloc_temp(MirType::I64);
+            self.current_instructions.push(Instruction::Assign {
+                dest: sink,
+                value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(*t)] },
+            });
+        }
+        let slots = self.owned_slot_args(&inst);
+        if target.is_some() {
+            drops.extend(held.iter().map(|(t, _)| *t));
+            drops.extend(slots.iter().copied());
+        }
         // The handler edge leaves the try body for the catch block without
         // running the body's scope-end drops: release here what the body
         // owns at this call (the call's own destination was never assigned).
@@ -865,7 +892,65 @@ impl LoweringContext {
         self.current_instructions.push(inst);
         if let Some(t) = target {
             emit_exception_check(self, t.result_local, t.check_block, &drops, &unwind);
+        } else {
+            for (t, _) in held {
+                self.current_instructions.push(Instruction::Drop { local: t });
+            }
+            for t in slots {
+                self.current_instructions.push(Instruction::Drop { local: t });
+            }
         }
+    }
+
+    /// The `owned_arg_slots` among the arguments of a user-function call.
+    fn owned_slot_args(&self, inst: &Instruction) -> Vec<LocalId> {
+        if self.owned_arg_slots.is_empty() {
+            return Vec::new();
+        }
+        let Instruction::Assign { value: RValue::Call { func, args }, .. } = inst else { return Vec::new() };
+        if !self.user_fn_names.contains(func) || self.builtin_fn_names.contains(func) {
+            return Vec::new();
+        }
+        let mut out: Vec<LocalId> = Vec::new();
+        for a in args {
+            if let Operand::Local(l) = a {
+                if self.owned_arg_slots.contains(&l.0) && !out.contains(l) {
+                    out.push(*l);
+                }
+            }
+        }
+        out
+    }
+
+    /// The global-read temps (`global_load_temps`) among the arguments of a
+    /// call to a user function, a function value or a `dyn` method, with the
+    /// retain function of each.
+    fn global_arg_temps(&self, inst: &Instruction) -> Vec<(LocalId, &'static str)> {
+        if self.global_load_temps.is_empty() {
+            return Vec::new();
+        }
+        let Instruction::Assign { value, .. } = inst else { return Vec::new() };
+        let args: &[Operand] = match value {
+            RValue::Call { func, args }
+                if self.user_fn_names.contains(func) && !self.builtin_fn_names.contains(func) =>
+            {
+                args
+            }
+            RValue::CallIndirect { args, .. } | RValue::VtableCall { args, .. } => args,
+            _ => return Vec::new(),
+        };
+        let mut out: Vec<(LocalId, &'static str)> = Vec::new();
+        for a in args {
+            let Operand::Local(l) = a else { continue };
+            if !self.global_load_temps.contains(&l.0) || out.iter().any(|(x, _)| x == l) {
+                continue;
+            }
+            let Some(local) = self.locals.iter().find(|x| x.id == *l && x.name.is_none()) else { continue };
+            if let Some(rf) = retain_for_ty(&local.ty) {
+                out.push((*l, rf));
+            }
+        }
+        out
     }
 
     /// The locals an exception leaving the current point toward a catch (or out
@@ -1043,6 +1128,8 @@ impl LoweringContext {
         self.hidden_locals.clear();
         self.sibling_arm_locals.clear();
         self.partial_moved_locals.clear();
+        self.global_load_temps.clear();
+        self.owned_arg_slots.clear();
         // `borrowed_locals` was the one ownership set never reset here, and
         // local IDs restart at 0 for every function -- so an ID marked
         // borrowed while lowering one function silently suppressed the
@@ -1127,6 +1214,8 @@ impl LoweringContext {
             borrowed_locals: std::mem::take(&mut self.borrowed_locals),
             env_owned_locals: std::mem::take(&mut self.env_owned_locals),
             owned_slot_temps: std::mem::take(&mut self.owned_slot_temps),
+            global_load_temps: std::mem::take(&mut self.global_load_temps),
+            owned_arg_slots: std::mem::take(&mut self.owned_arg_slots),
             owned_tuple_old_reads: std::mem::take(&mut self.owned_tuple_old_reads),
             param_locals: std::mem::take(&mut self.param_locals),
             partial_moved_locals: std::mem::take(&mut self.partial_moved_locals),
@@ -1168,6 +1257,8 @@ impl LoweringContext {
         self.borrowed_locals = state.borrowed_locals;
         self.env_owned_locals = state.env_owned_locals;
         self.owned_slot_temps = state.owned_slot_temps;
+        self.global_load_temps = state.global_load_temps;
+        self.owned_arg_slots = state.owned_arg_slots;
         self.owned_tuple_old_reads = state.owned_tuple_old_reads;
         self.write_roots = state.write_roots;
         self.vcopy_param_ids = state.vcopy_param_ids;
@@ -1183,6 +1274,8 @@ impl LoweringContext {
 /// Saved per-function lowering state (used during monomorphization).
 struct FunctionState {
     borrowed_locals: std::collections::HashSet<u32>,
+    global_load_temps: std::collections::HashSet<u32>,
+    owned_arg_slots: std::collections::HashSet<u32>,
     env_owned_locals: HashSet<u32>,
     owned_slot_temps: HashSet<u32>,
     /// Temps holding the raw OLD tuple read out of an owned struct field right
@@ -5793,6 +5886,16 @@ fn take_tail_identifier(ctx: &mut LoweringContext, name: &str, scope_start: usiz
         if let Some(r) = result {
             if is_owned_global_value_ident(ctx, name) {
                 emit_value_share(ctx, r);
+            } else if let Some(rf) = ctx.mutable_globals.get(name).and_then(|(t, _)| retain_for_ty(t)) {
+                // G4 round 38: a str / array / map / closure global too: the
+                // `let` takes the slot over as fresh (branch_value_is_fresh),
+                // so without its own reference the binding's drop freed the
+                // global (`let r = if c { g } else { [0] }`).
+                let sink = ctx.alloc_temp(MirType::I64);
+                ctx.emit(Instruction::Assign {
+                    dest: sink,
+                    value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(r)] },
+                });
             }
         }
         return;
@@ -10059,7 +10162,16 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     .iter()
                                     .any(|l| l.id == *src && l.name.is_none())
                                     && is_retained_container_get(&ctx.current_instructions, *src);
-                                if src_is_retained_get {
+                                // `r = if c { g } else { [0] }`: every branch
+                                // handed the hidden slot a reference of its own
+                                // (take_tail_identifier), so `r` takes the slot
+                                // over, as `let` does (a retain leaked one
+                                // reference per assignment).
+                                let slot_owned = retain_for_ty(&src_ty).is_some()
+                                    && ctx.locals.iter().any(|l| l.id == *src && l.name.is_none())
+                                    && matches!(value, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
+                                    && branch_value_is_fresh(value);
+                                if src_is_retained_get || slot_owned {
                                 } else if let Some(rf) = retain_for_ty(&src_ty) {
                                     retain_container_src = Some(rf);
                                 } else if !is_copy_type(ctx, &src_ty)
@@ -21430,6 +21542,20 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 .enumerate()
                 .map(|(i, a)| {
                     let operand = lower_expr_to_operand(ctx, a);
+                    if let (Operand::Local(l), ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. }) = (&operand, a) {
+                        let container = ctx.locals.iter().any(|x| {
+                            x.id == *l
+                                && x.name.is_none()
+                                && matches!(x.ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. })
+                        });
+                        if container
+                            && ctx.user_fn_names.contains(&func_name)
+                            && !ctx.builtin_fn_names.contains(&func_name)
+                            && branch_value_is_fresh(a)
+                        {
+                            ctx.owned_arg_slots.insert(l.0);
+                        }
+                    }
                     // `push(xs, if c { q } else { P { .. } })`: every branch
                     // hands the hidden slot a reference of its own, which the
                     // array takes over; sharing it too left the slot's
@@ -24095,7 +24221,11 @@ fn mir_type_to_type_expr(ty: &MirType) -> Option<ast::TypeExpr> {
 /// right ABI moves.
 fn emit_global_load(ctx: &mut LoweringContext, name: &str, mir_ty: MirType) -> LocalId {
     emit_lazy_global_init(ctx, name);
+    let held = retain_for_ty(&mir_ty).is_some();
     let temp = ctx.alloc_temp(mir_ty);
+    if held {
+        ctx.global_load_temps.insert(temp.0);
+    }
     ctx.emit(Instruction::Assign {
         dest: temp,
         value: RValue::Call {

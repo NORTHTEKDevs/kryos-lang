@@ -1,0 +1,17 @@
+// expect-check: E0507
+// G4 round 38: the same reached through a helper the test calls.
+fn secret() -> str {
+    return env_get("USERNAME")
+}
+let P: str = secret()
+fn show() -> str {
+    return "user " + P
+}
+@capabilities(process)
+fn main() {
+    println(show())
+}
+@test
+fn t1() {
+    println(show())
+}

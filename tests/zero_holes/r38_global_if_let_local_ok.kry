@@ -1,0 +1,9 @@
+// expect-out: 3 3
+// G4 round 38: control: the same with a local.
+fn main() {
+    let mut l: [i64] = [1, 2, 3]
+    let r = if len(args()) < 100 { l } else { [0] }
+    l = [9]
+    let junk = [7, 7, 7, 7, 7, 7, 7, 7]
+    println(to_string(len(r)) + " " + to_string(r[2]))
+}

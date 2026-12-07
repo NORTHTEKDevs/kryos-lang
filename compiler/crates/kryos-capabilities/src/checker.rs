@@ -7199,6 +7199,132 @@ impl CapabilityChecker {
         for decl in &module.declarations {
             self.check_decl(decl);
         }
+
+        // Pass 3 (G4 round 38): module-level initializers under `kryos test`.
+        self.check_test_global_inits(&module.declarations);
+    }
+
+    /// G4 round 38: under `kryos test`, `main`'s prologue does not run, so a
+    /// module-level `let` is initialized the first time a test (or anything it
+    /// calls) reads it - its initializer runs on the test's authority. A
+    /// `@test` reaching such a global must therefore declare what the
+    /// initializer needs: an unannotated test read a `process`-initialized
+    /// global (`let p = helper()` with `helper` calling `env_get`).
+    ///
+    /// Reachability is by name over the test's body, its callees and the
+    /// initializers it reaches (an over-approximation: a local or a method
+    /// sharing the global's / a function's name counts too).
+    fn check_test_global_inits(&mut self, declarations: &[Decl]) {
+        // What each global's own initializer requires (its callees included).
+        let mut init_caps: HashMap<String, CapabilitySet> = HashMap::new();
+        let mut init_refs: HashMap<String, HashSet<String>> = HashMap::new();
+        for d in declarations {
+            if let Decl::Const { name, value, .. } = d {
+                let blk = kryos_ast::Block {
+                    stmts: vec![Stmt::Expr { expr: (**value).clone(), span: value.span() }],
+                    span: value.span(),
+                };
+                let caps = self.collect_caps_block(
+                    &blk,
+                    &self.fn_capabilities,
+                    &HashSet::new(),
+                    &HashMap::new(),
+                    &HashMap::new(),
+                    &HashMap::new(),
+                );
+                init_caps.insert(name.clone(), caps);
+                init_refs.insert(name.clone(), Self::referenced_names(&format!("{value:?}")));
+            }
+        }
+        if init_caps.values().all(|c| c.is_empty()) {
+            return;
+        }
+        // Names each function body references (calls, fn values, globals).
+        let mut fn_refs: HashMap<String, HashSet<String>> = HashMap::new();
+        fn collect_fns(decls: &[Decl], out: &mut Vec<(String, String)>) {
+            for d in decls {
+                match d {
+                    Decl::Function { name, body: Some(b), .. } => out.push((name.clone(), format!("{b:?}"))),
+                    Decl::Impl { methods, .. } | Decl::Trait { methods, .. } => collect_fns(methods, out),
+                    Decl::Actor { handlers, .. } => {
+                        for h in handlers {
+                            out.push((h.name.clone(), format!("{:?}", h.body)));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut bodies: Vec<(String, String)> = Vec::new();
+        collect_fns(declarations, &mut bodies);
+        for (name, text) in &bodies {
+            fn_refs.entry(name.clone()).or_default().extend(Self::referenced_names(text));
+        }
+        for d in declarations {
+            let Decl::Function { name, annotations, span, body: Some(_), .. } = d else { continue };
+            if !annotations.iter().any(|a| a.name == "test") {
+                continue;
+            }
+            let annotated = Self::has_capabilities_annotation(annotations);
+            if matches!(self.mode, CapabilityMode::Permissive) && !annotated {
+                continue;
+            }
+            let declared = CapabilitySet::from_annotations(annotations);
+            // Walk functions and globals reachable from the test.
+            let mut seen: HashSet<String> = HashSet::new();
+            let mut stack: Vec<String> = vec![name.clone()];
+            let mut needed = CapabilitySet::empty();
+            let mut culprit: Option<String> = None;
+            while let Some(n) = stack.pop() {
+                if !seen.insert(n.clone()) {
+                    continue;
+                }
+                let refs = if let Some(c) = init_caps.get(&n) {
+                    if !c.is_subset_of(&declared) && culprit.is_none() {
+                        culprit = Some(n.clone());
+                    }
+                    needed = needed.union(c);
+                    init_refs.get(&n)
+                } else {
+                    fn_refs.get(&n)
+                };
+                if let Some(refs) = refs {
+                    stack.extend(refs.iter().filter(|r| !seen.contains(*r)).cloned());
+                }
+            }
+            if let Some(g) = culprit {
+                let excess = needed.excess_over(&declared);
+                let names: Vec<String> = excess.iter().map(|c| c.to_string()).collect();
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "test `{name}` reads module-level `{g}`, whose initializer requires capabilities [{}] not granted to the test",
+                        names.join(", ")
+                    ))
+                    .with_label(span.clone(), "test declared here")
+                    .with_note(
+                        "under `kryos test` a module-level `let` is initialized at its first read, on the reading test's authority: add the capabilities to the test's `@capabilities(...)`"
+                            .to_string(),
+                    )
+                    .with_code(kryos_errors::codes::E0507),
+                );
+            }
+        }
+    }
+
+    /// The identifier and method names a Debug-printed AST fragment mentions.
+    fn referenced_names(text: &str) -> HashSet<String> {
+        let mut out = HashSet::new();
+        for marker in ["Identifier { name: \"", "method: \""] {
+            let mut rest = text;
+            while let Some(i) = rest.find(marker) {
+                rest = &rest[i + marker.len()..];
+                if let Some(end) = rest.find('"') {
+                    out.insert(rest[..end].to_string());
+                    rest = &rest[end..];
+                }
+            }
+        }
+        out
     }
 
     /// G4 round 5: string interpolation (`"{s}"`), `println(s)`, `print`,

@@ -1,0 +1,13 @@
+// expect-out: ax
+// G4 round 38: control: the global copied into a local first.
+let mut g: [str] = ["a" + "x"]
+fn swap() { g = ["q" + "q"] }
+fn show(xs: [str]) {
+    swap()
+    let junk = ["r" + "r"]
+    println(xs[0])
+}
+fn main() {
+    let l = g
+    show(l)
+}
