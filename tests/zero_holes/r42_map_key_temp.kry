@@ -1,0 +1,10 @@
+// expect-out: 2
+// G4 round 42: a computed map-literal key and an `if` / `match` value in an owning
+// position (push, index / map store, struct field, `+`) leaked one value per execution;
+// pins the values of the paths that now release them, on every backend.
+fn f(i: i64) -> i64 {
+    let ks = {"z" + to_string(i): 3}
+    let vs = {"z": "v" + to_string(i)}
+    return len(ks) + len(vs)
+}
+fn main() { println(f(1)) }

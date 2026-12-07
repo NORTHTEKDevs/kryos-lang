@@ -1,0 +1,17 @@
+// expect-out: 9 | [secret-42] | 9 | [secret-42] | 9 | [secret-42] | 9 | [secret-42]
+// G4 round 42: a str / array local passed to a generic-enum constructor built as the
+// erased template (`Ok(t)`, `Err(t)`, `Res.Good(t)`) was marked moved while reads after it
+// stayed legal; the instance-typed enum's drop freed what the local still pointed at.
+use std::result::{Result, Ok, Err}
+fn main() {
+    let t = "secret-" + to_string(42)
+    if len(t) > 3 {
+        let o: Result<i64, str> = Err(t)
+    }
+    let mut k = 0
+    while k < 4 {
+        println(len(t))
+        println("[" + t + "]")
+        k = k + 1
+    }
+}

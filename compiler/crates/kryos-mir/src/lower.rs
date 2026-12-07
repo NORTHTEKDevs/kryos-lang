@@ -438,6 +438,11 @@ pub struct LoweringContext {
     /// user-function argument when every branch handed it a reference of its
     /// own (`ln(if c { g } else { [0] })`): released after the call.
     owned_arg_slots: std::collections::HashSet<u32>,
+    /// G4 round 42: the operand temp of a fresh `if` / `match` str / array /
+    /// map value (every branch handed the hidden slot a reference of its own),
+    /// released after an owning consumer that takes its own reference
+    /// (`fresh_branch_consumed`).
+    fresh_branch_operands: std::collections::HashSet<u32>,
     /// G4 round 39: per statement being lowered (innermost last), the holder
     /// slots of its global reads (`GlobalHold`).
     global_hold_pools: Vec<Vec<GlobalHold>>,
@@ -719,6 +724,7 @@ impl LoweringContext {
             owned_deref_temps: std::collections::HashSet::new(),
             global_load_temps: std::collections::HashSet::new(),
             owned_arg_slots: std::collections::HashSet::new(),
+            fresh_branch_operands: std::collections::HashSet::new(),
             global_hold_pools: Vec::new(),
             loop_hold_depths: Vec::new(),
             pending_let_expected: None,
@@ -904,7 +910,13 @@ impl LoweringContext {
                 value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(*t)] },
             });
         }
-        let slots = self.owned_slot_args(&inst);
+        let mut slots = self.owned_slot_args(&inst);
+        for t in self.fresh_branch_consumed(&inst) {
+            self.fresh_branch_operands.remove(&t.0);
+            if !slots.contains(&t) {
+                slots.push(t);
+            }
+        }
         if target.is_some() {
             drops.extend(held.iter().map(|(t, _)| *t));
             drops.extend(slots.iter().copied());
@@ -955,6 +967,70 @@ impl LoweringContext {
                     out.push(*l);
                 }
             }
+        }
+        out
+    }
+
+    /// G4 round 42: the `fresh_branch_operands` this instruction consumes while
+    /// taking a reference of its own, so the operand (the `if` / `match` slot's
+    /// reference) is released right after it. `push`'s value and the new value
+    /// of a store's `*_release_if_ne` count only when a retain of that operand
+    /// was emitted earlier in the block (a `let` / assignment that takes the
+    /// slot over emits none); a non-`@copy` struct literal copies a str field
+    /// and dups an array field (a map field is shared, so it is not counted);
+    /// a str binary operator only reads its operands.
+    fn fresh_branch_consumed(&self, inst: &Instruction) -> Vec<LocalId> {
+        if self.fresh_branch_operands.is_empty() {
+            return Vec::new();
+        }
+        let Instruction::Assign { value, .. } = inst else { return Vec::new() };
+        let fresh = |op: &Operand| match op {
+            Operand::Local(l) if self.fresh_branch_operands.contains(&l.0) => Some(*l),
+            _ => None,
+        };
+        let ty_of = |l: LocalId| self.locals.iter().find(|x| x.id == l).map(|x| x.ty.clone());
+        let retained_before = |l: LocalId| {
+            self.current_instructions.iter().any(|i| {
+                matches!(i, Instruction::Assign { value: RValue::Call { func, args }, .. }
+                    if func.starts_with("kryos_") && func.contains("_retain")
+                        && args.len() == 1 && matches!(&args[0], Operand::Local(x) if *x == l))
+            })
+        };
+        let mut out: Vec<LocalId> = Vec::new();
+        match value {
+            RValue::Call { func, args } if func == "push" && args.len() == 2 => {
+                if let Some(l) = fresh(&args[1]) {
+                    if !matches!(&args[0], Operand::Local(r) if *r == l) && retained_before(l) {
+                        out.push(l);
+                    }
+                }
+            }
+            RValue::Call { func, args } if func.ends_with("_release_if_ne") && args.len() == 2 => {
+                if let Some(l) = fresh(&args[1]) {
+                    if retained_before(l) {
+                        out.push(l);
+                    }
+                }
+            }
+            RValue::Struct { name, fields } if !self.copy_structs.contains(name.as_str()) => {
+                for (_, op) in fields {
+                    if let Some(l) = fresh(op) {
+                        if matches!(ty_of(l), Some(MirType::Str | MirType::Array(..))) && !out.contains(&l) {
+                            out.push(l);
+                        }
+                    }
+                }
+            }
+            RValue::BinOp { left, right, .. } => {
+                for op in [left, right] {
+                    if let Some(l) = fresh(op) {
+                        if matches!(ty_of(l), Some(MirType::Str)) && !out.contains(&l) {
+                            out.push(l);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
         out
     }
@@ -1181,6 +1257,7 @@ impl LoweringContext {
         self.partial_moved_locals.clear();
         self.global_load_temps.clear();
         self.owned_arg_slots.clear();
+        self.fresh_branch_operands.clear();
         self.global_hold_pools.clear();
         self.loop_hold_depths.clear();
         // `borrowed_locals` was the one ownership set never reset here, and
@@ -1269,6 +1346,7 @@ impl LoweringContext {
             owned_slot_temps: std::mem::take(&mut self.owned_slot_temps),
             global_load_temps: std::mem::take(&mut self.global_load_temps),
             owned_arg_slots: std::mem::take(&mut self.owned_arg_slots),
+            fresh_branch_operands: std::mem::take(&mut self.fresh_branch_operands),
             global_hold_pools: std::mem::take(&mut self.global_hold_pools),
             loop_hold_depths: std::mem::take(&mut self.loop_hold_depths),
             owned_tuple_old_reads: std::mem::take(&mut self.owned_tuple_old_reads),
@@ -1314,6 +1392,7 @@ impl LoweringContext {
         self.owned_slot_temps = state.owned_slot_temps;
         self.global_load_temps = state.global_load_temps;
         self.owned_arg_slots = state.owned_arg_slots;
+        self.fresh_branch_operands = state.fresh_branch_operands;
         self.global_hold_pools = state.global_hold_pools;
         self.loop_hold_depths = state.loop_hold_depths;
         self.owned_tuple_old_reads = state.owned_tuple_old_reads;
@@ -1333,6 +1412,7 @@ struct FunctionState {
     borrowed_locals: std::collections::HashSet<u32>,
     global_load_temps: std::collections::HashSet<u32>,
     owned_arg_slots: std::collections::HashSet<u32>,
+    fresh_branch_operands: std::collections::HashSet<u32>,
     global_hold_pools: Vec<Vec<GlobalHold>>,
     loop_hold_depths: Vec<usize>,
     env_owned_locals: HashSet<u32>,
@@ -7551,6 +7631,18 @@ fn drop_unescaped_str_temps_window(
                 // appearing as the object/index of some OTHER instruction's
                 // read.)
                 RValue::Index { object, index } => mentions(object, id) || mentions(index, id),
+                // G4 round 42: a str KEY of a map literal is copied by the insert
+                // (`kryos_map_insert_str` stores `kryos_string_new` of its text on
+                // both backends), so the temp keeps its own and drops it here:
+                // `{"z" + to_string(i): 3}` leaked the key text per execution. A
+                // temp that is also a VALUE of the literal is moved in (escape).
+                RValue::Map(entries)
+                    if matches!(cand_ty, MirType::Str)
+                        && entries.iter().any(|(k, _)| mentions(k, id))
+                        && !entries.iter().any(|(_, v)| mentions(v, id)) =>
+                {
+                    true
+                }
                 // A struct literal DUPS an ARRAY field -- both backends emit
                 // `kryos_array_dup(val, elem_kind)` so the struct owns an
                 // independent copy (the spawn-isolation contract) -- which
@@ -20715,10 +20807,23 @@ fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand
             if let RValue::Call { ref func, ref args } = rvalue {
                 consume_call_args(ctx, temp, func, args);
             }
+            let fresh_branch = matches!(rvalue, RValue::Use(Operand::Local(_)))
+                && matches!(expr, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. });
             ctx.emit(Instruction::Assign {
                 dest: temp,
                 value: rvalue,
             });
+            // G4 round 42: an `if` / `match` str / array / map value whose
+            // every branch handed the slot a reference of its own; an owning
+            // consumer releases it (`fresh_branch_consumed`).
+            if fresh_branch
+                && ctx.locals.iter().any(|x| {
+                    x.id == temp && matches!(x.ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. })
+                })
+                && branch_value_is_fresh_ctx(ctx, expr)
+            {
+                ctx.fresh_branch_operands.insert(temp.0);
+            }
             Operand::Local(temp)
         }
     }
@@ -25243,15 +25348,23 @@ fn suppress_enum_field_arg_drops(
                             value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(id)] },
                         });
                     }
-                } else if matches!(
-                    lty,
-                    MirType::Str
-                        | MirType::Array(..)
-                        | MirType::Map { .. }
-                        | MirType::Struct(_)
-                        | MirType::Enum(_)
-                        | MirType::Shared(_)
-                ) {
+                } else if matches!(lty, MirType::Str | MirType::Array(..) | MirType::Map { .. }) {
+                    // G4 round 42: a str / array / map local in an ERASED field
+                    // (the generic template `Res` / `Result`, built when the
+                    // instance cannot be inferred from the arguments, as for
+                    // `Ok(t)` or `Res.Good(t)`) takes its own reference and the
+                    // local keeps its drop. Marking it moved skipped its drop on
+                    // every path (a leak where the constructor did not run)
+                    // while reads after the constructor stayed legal, so the
+                    // instance-typed enum's drop freed what `t` still pointed at.
+                    if let Some(rf) = retain_for_ty(&lty) {
+                        let sink = ctx.alloc_temp(MirType::I64);
+                        ctx.emit(Instruction::Assign {
+                            dest: sink,
+                            value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(id)] },
+                        });
+                    }
+                } else if matches!(lty, MirType::Struct(_) | MirType::Enum(_) | MirType::Shared(_)) {
                     ctx.dropped_locals.insert(id.0);
                 }
             }

@@ -1,0 +1,13 @@
+// expect-out: 3 | 3 | aa1
+// G4 round 42: a str / array local passed to a generic-enum constructor built as the
+// erased template (`Ok(t)`, `Err(t)`, `Res.Good(t)`) was marked moved while reads after it
+// stayed legal; the instance-typed enum's drop freed what the local still pointed at.
+use std::result::{Result, Ok, Err}
+fn main() {
+    let t = ["aa" + to_string(1), "bb" + to_string(2), "cc"]
+    let n = match Ok(t) { Ok(v) => len(v), Err(e) => 0 }
+    let z = [to_string(9) + "zz", "q"]
+    println(n)
+    println(len(t))
+    println(t[0])
+}

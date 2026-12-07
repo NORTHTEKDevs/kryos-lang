@@ -1,0 +1,16 @@
+// expect-out: 3 | aa5
+// G4 round 42: a str / array local passed to a generic-enum constructor built as the
+// erased template (`Ok(t)`, `Err(t)`, `Res.Good(t)`) was marked moved while reads after it
+// stayed legal; the instance-typed enum's drop freed what the local still pointed at.
+enum Res<T> { Good(T), Bad }
+fn f(i: i64) -> [str] {
+    let t = ["aa" + to_string(i), "bb", "cc"]
+    let o = Res.Good(t)
+    return t
+}
+fn main() {
+    let r = f(5)
+    let z = [to_string(9) + "zz", "q"]
+    println(len(r))
+    println(r[0])
+}
