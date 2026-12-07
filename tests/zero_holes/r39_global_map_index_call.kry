@@ -1,0 +1,15 @@
+// expect-out: 1
+// G4 round 39: a global read early in an expression was a borrow of the slot's value; a call
+// later in the same statement reassigned the global and freed it before the read was used.
+// `g[swap()]` on a map read another global's map.
+let mut g: map<str, i64> = {"a": 1, "b": 2}
+let mut keep: map<str, i64> = {}
+fn swap() -> str {
+    g = {"z": 0}
+    keep = {"a": 77, "b": 88}
+    return "a"
+}
+fn main() {
+    let v = g[swap()]
+    println(to_string(v))
+}

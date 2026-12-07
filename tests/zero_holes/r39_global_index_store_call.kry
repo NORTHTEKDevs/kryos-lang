@@ -1,0 +1,15 @@
+// expect-out: 7
+// G4 round 39: a global read early in an expression was a borrow of the slot's value; a call
+// later in the same statement reassigned the global and freed it before the read was used.
+// `g[1] = swap()`: the store landed in another global's array.
+let mut g: [i64] = [1, 2, 3]
+let mut keep: [i64] = [0]
+fn swap() -> i64 {
+    g = [9]
+    keep = [7, 7, 7]
+    return 42
+}
+fn main() {
+    g[1] = swap()
+    println(to_string(keep[1]))
+}

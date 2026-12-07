@@ -1,0 +1,14 @@
+// expect-out: 6 7
+// G4 round 39: the global store read the old value BEFORE the right-hand side, so `g = swap()` where
+// `swap` reassigns `g` released the value `swap` had already released.
+let mut g: [i64] = [1, 2, 3]
+let mut keep: [i64] = [0]
+fn swap() -> [i64] {
+    g = [9]
+    keep = [7, 7, 7]
+    return [4, 5, 6]
+}
+fn main() {
+    g = swap()
+    println(to_string(g[2]) + " " + to_string(keep[1]))
+}

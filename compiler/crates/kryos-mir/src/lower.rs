@@ -311,6 +311,9 @@ pub struct LoweringContext {
     /// The return type `lower_function` gives the next function it lowers
     /// (a synthesized global initializer has no source type annotation).
     forced_ret_ty: Option<MirType>,
+    /// G4 round 39: set while lowering `__kryos_gready_<name>`: the function
+    /// whose body is the lazy initialization of global `name`.
+    gready_for: Option<String>,
     /// The inlinable module-level constants, computed on first use.
     inline_globals: Option<HashSet<String>>,
     /// Function parameter types: func_name -> ordered list of MirType.
@@ -435,6 +438,12 @@ pub struct LoweringContext {
     /// user-function argument when every branch handed it a reference of its
     /// own (`ln(if c { g } else { [0] })`): released after the call.
     owned_arg_slots: std::collections::HashSet<u32>,
+    /// G4 round 39: per statement being lowered (innermost last), the holder
+    /// slots of its global reads (`GlobalHold`).
+    global_hold_pools: Vec<Vec<GlobalHold>>,
+    /// `global_hold_pools.len()` at each enclosing loop body's entry: a
+    /// `break` / `continue` releases the holders of the statements it leaves.
+    loop_hold_depths: Vec<usize>,
     /// The resolved annotation of the `let` whose initializer is currently
     /// being lowered. Consumed (take()) by `monomorphize_impl_fn` when a
     /// no-argument generic static constructor leaves type params unbound --
@@ -472,6 +481,27 @@ struct TryCatchTarget {
     scope_start: usize,
     /// `ctx.loop_iter_drops.len()` at try entry: loops from here on sit inside the try body.
     iter_start: usize,
+    /// `ctx.global_hold_pools.len()` at try entry: statements from here on sit inside the try body.
+    hold_start: usize,
+}
+
+/// G4 round 39: the holder of one read of a stored global in the statement
+/// being lowered. A global's value is borrowed from its slot, and a call
+/// later in the same statement can reassign the global and free it while
+/// the read is still to be used (`g[1] = swap()`, `g + swap()`,
+/// `show(g, swap())`, `g.m(swap())`). In a statement that calls anything,
+/// each read takes its own reference into a holder right after the load; the
+/// statement releases its holders at its end (and on every early exit).
+/// Holders are zeroed when the statement starts, so the release is a no-op on
+/// a path that never reached the read.
+#[derive(Clone)]
+struct GlobalHold {
+    name: String,
+    holder: LocalId,
+    used: bool,
+    /// A struct / enum / tuple value: shared with STRUCT_SHARE_FN instead of
+    /// the str / array / map / closure retain.
+    share: bool,
 }
 
 /// True when this instruction is a call that can carry a cross-function
@@ -660,6 +690,7 @@ impl LoweringContext {
             mutable_global_order: Vec::new(),
             lazy_globals: HashSet::new(),
             forced_ret_ty: None,
+            gready_for: None,
             inline_globals: None,
             func_param_types: HashMap::new(),
             dropped_locals: HashSet::new(),
@@ -688,6 +719,8 @@ impl LoweringContext {
             owned_deref_temps: std::collections::HashSet::new(),
             global_load_temps: std::collections::HashSet::new(),
             owned_arg_slots: std::collections::HashSet::new(),
+            global_hold_pools: Vec::new(),
+            loop_hold_depths: Vec::new(),
             pending_let_expected: None,
             pending_lambda_ret_hint: None,
         }
@@ -885,7 +918,9 @@ impl LoweringContext {
                     Instruction::Assign { dest, .. } => Some(*dest),
                     _ => None,
                 };
-                self.unwind_drop_list(t.scope_start, t.iter_start, skip)
+                let mut u = self.unwind_drop_list(t.scope_start, t.iter_start, skip);
+                u.extend(self.hold_unwind_list(t.hold_start));
+                u
             }
             None => Vec::new(),
         };
@@ -908,7 +943,8 @@ impl LoweringContext {
             return Vec::new();
         }
         let Instruction::Assign { value: RValue::Call { func, args }, .. } = inst else { return Vec::new() };
-        if !self.user_fn_names.contains(func) || self.builtin_fn_names.contains(func) {
+        let user = self.user_fn_names.contains(func) && !self.builtin_fn_names.contains(func);
+        if !user && !BORROWING_CALL_ARGS.contains(&func.as_str()) {
             return Vec::new();
         }
         let mut out: Vec<LocalId> = Vec::new();
@@ -960,6 +996,20 @@ impl LoweringContext {
     /// `iter_start`) the exception jumps out of. Innermost first. The set is
     /// path-blind (`dropped_locals`), so these drops are never recorded in it:
     /// the fall-through path still drops the locals itself.
+    /// The global-read holders (`GlobalHold`) in use by the statements from
+    /// pool `from` on: what a path leaving those statements must release.
+    fn hold_unwind_list(&self, from: usize) -> Vec<LocalId> {
+        let mut out: Vec<LocalId> = Vec::new();
+        for pool in self.global_hold_pools[from.min(self.global_hold_pools.len())..].iter().rev() {
+            for h in pool.iter().rev() {
+                if h.used {
+                    out.push(h.holder);
+                }
+            }
+        }
+        out
+    }
+
     fn unwind_drop_list(&self, scope_start: usize, iter_start: usize, skip: Option<LocalId>) -> Vec<LocalId> {
         let mut out: Vec<LocalId> = Vec::new();
         for i in (scope_start.min(self.locals.len())..self.locals.len()).rev() {
@@ -1130,6 +1180,8 @@ impl LoweringContext {
         self.partial_moved_locals.clear();
         self.global_load_temps.clear();
         self.owned_arg_slots.clear();
+        self.global_hold_pools.clear();
+        self.loop_hold_depths.clear();
         // `borrowed_locals` was the one ownership set never reset here, and
         // local IDs restart at 0 for every function -- so an ID marked
         // borrowed while lowering one function silently suppressed the
@@ -1216,6 +1268,8 @@ impl LoweringContext {
             owned_slot_temps: std::mem::take(&mut self.owned_slot_temps),
             global_load_temps: std::mem::take(&mut self.global_load_temps),
             owned_arg_slots: std::mem::take(&mut self.owned_arg_slots),
+            global_hold_pools: std::mem::take(&mut self.global_hold_pools),
+            loop_hold_depths: std::mem::take(&mut self.loop_hold_depths),
             owned_tuple_old_reads: std::mem::take(&mut self.owned_tuple_old_reads),
             param_locals: std::mem::take(&mut self.param_locals),
             partial_moved_locals: std::mem::take(&mut self.partial_moved_locals),
@@ -1259,6 +1313,8 @@ impl LoweringContext {
         self.owned_slot_temps = state.owned_slot_temps;
         self.global_load_temps = state.global_load_temps;
         self.owned_arg_slots = state.owned_arg_slots;
+        self.global_hold_pools = state.global_hold_pools;
+        self.loop_hold_depths = state.loop_hold_depths;
         self.owned_tuple_old_reads = state.owned_tuple_old_reads;
         self.write_roots = state.write_roots;
         self.vcopy_param_ids = state.vcopy_param_ids;
@@ -1276,6 +1332,8 @@ struct FunctionState {
     borrowed_locals: std::collections::HashSet<u32>,
     global_load_temps: std::collections::HashSet<u32>,
     owned_arg_slots: std::collections::HashSet<u32>,
+    global_hold_pools: Vec<Vec<GlobalHold>>,
+    loop_hold_depths: Vec<usize>,
     env_owned_locals: HashSet<u32>,
     owned_slot_temps: HashSet<u32>,
     /// Temps holding the raw OLD tuple read out of an owned struct field right
@@ -2888,6 +2946,11 @@ pub fn lower_module_with_lambda_params(
         let body = ast::Block { stmts: vec![ast::Stmt::Return { value: Some(init), span: sp }], span: sp };
         ctx.forced_ret_ty = Some(gty);
         functions.push(lower_function(&mut ctx, &global_init_fn(&gname), &[], &None, &body));
+        if ctx.lazy_globals.contains(&gname) {
+            ctx.gready_for = Some(gname.clone());
+            let empty = ast::Block { stmts: vec![], span: sp };
+            functions.push(lower_function(&mut ctx, &global_ready_fn(&gname), &[], &None, &empty));
+        }
     }
 
     // Generate dispatch functions for each actor.
@@ -5344,6 +5407,10 @@ pub fn lower_function(
         }
     }
 
+    if let Some(g) = ctx.gready_for.take() {
+        emit_lazy_global_init_inline(ctx, &g);
+    }
+
     // Lower the body statements.  If the function has a non-void return type
     // and the last statement is a bare expression OR a value-producing
     // control-flow construct (if / match), treat it as a tail expression
@@ -5802,6 +5869,11 @@ fn emit_named_scope_drops(ctx: &mut LoweringContext, scope_start: usize) {
 /// later same-scope code whose name resolution could be affected (any code
 /// textually after an unconditional break/continue is unreachable).
 fn drop_loop_exit_locals(ctx: &mut LoweringContext, tag: &str) {
+    if let Some(&from) = ctx.loop_hold_depths.last() {
+        for d in ctx.hold_unwind_list(from) {
+            ctx.emit(Instruction::Drop { local: d });
+        }
+    }
     let scope_start = match ctx.loop_scope_starts.last() {
         Some(&s) => s,
         None => return,
@@ -6160,7 +6232,22 @@ fn lower_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
         _ => None,
     };
     let outer_target = std::mem::replace(&mut ctx.concat_assign_target, assign_target);
+    let pool = global_hold_pool(ctx, stmt);
+    for h in &pool {
+        ctx.current_instructions.push(Instruction::Assign {
+            dest: h.holder,
+            value: RValue::Use(Operand::Constant(Constant::Int(0))),
+        });
+    }
+    ctx.global_hold_pools.push(pool);
     lower_stmt_inner(ctx, stmt);
+    if let Some(pool) = ctx.global_hold_pools.pop() {
+        for h in pool {
+            if h.used {
+                ctx.current_instructions.push(Instruction::Drop { local: h.holder });
+            }
+        }
+    }
     ctx.concat_assign_target = outer_target;
     ctx.vcopy_cur_stmt = outer_stmt;
     drop_unescaped_str_temps(ctx, inst_mark, block_mark, locals_mark, &partial_moved_before, None);
@@ -6173,6 +6260,49 @@ fn lower_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
         let tail_block_mark = ctx.next_block;
         drop_unescaped_str_temps(ctx, 0, tail_block_mark, locals_mark, &partial_moved_before, None);
     }
+}
+
+/// G4 round 39: the `GlobalHold` slots of `stmt`: one per read of a stored
+/// global whose value is a reference (str / array / map / closure, or a
+/// shareable struct / enum / tuple), when the statement calls anything (only
+/// a call can run code that reassigns a global). A loop statement gets none:
+/// its condition runs again on every iteration, and its body's statements
+/// have pools of their own; `for` holds its iterable itself (R37).
+fn global_hold_pool(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> Vec<GlobalHold> {
+    if ctx.mutable_globals.is_empty() {
+        return Vec::new();
+    }
+    let text = match stmt {
+        ast::Stmt::Let { .. }
+        | ast::Stmt::Assign { .. }
+        | ast::Stmt::Return { .. }
+        | ast::Stmt::Expr { .. }
+        | ast::Stmt::Throw { .. }
+        | ast::Stmt::If { .. } => format!("{stmt:?}"),
+        _ => return Vec::new(),
+    };
+    if !(text.contains("FnCall {") || text.contains("MethodCall {") || text.contains("PipeExpr {")) {
+        return Vec::new();
+    }
+    let mut wanted: Vec<(String, MirType, bool)> = Vec::new();
+    for (name, (ty, _)) in &ctx.mutable_globals {
+        let n = text.matches(&format!("Identifier {{ name: {name:?},")).count();
+        if n == 0 {
+            continue;
+        }
+        let share = is_owned_value_ty(ctx, ty);
+        if !share && retain_for_ty(ty).is_none() {
+            continue;
+        }
+        for _ in 0..n {
+            wanted.push((name.clone(), ty.clone(), share));
+        }
+    }
+    wanted.sort_by(|a, b| a.0.cmp(&b.0));
+    wanted
+        .into_iter()
+        .map(|(name, ty, share)| GlobalHold { name, holder: ctx.alloc_temp(ty), used: false, share })
+        .collect()
 }
 
 /// Calls that read a heap-typed argument and neither store nor free it --
@@ -7676,6 +7806,40 @@ fn branch_value_is_fresh(e: &ast::Expr) -> bool {
     branch_value_is_fresh_in(e, &HashMap::<String, ()>::new(), &|_| false)
 }
 
+/// `branch_value_is_fresh` where a match arm whose whole body is a bare str /
+/// array / map / closure global counts too: the arm takes its own reference
+/// to it (`retain_global_arm`), as a block's tail name does.
+fn branch_value_is_fresh_ctx(ctx: &LoweringContext, e: &ast::Expr) -> bool {
+    let global_ident = |x: &ast::Expr| {
+        matches!(x, ast::Expr::Identifier { name, .. } if global_arm_retain(ctx, name).is_some())
+    };
+    branch_value_is_fresh_in(e, &HashMap::<String, ()>::new(), &global_ident)
+}
+
+/// The retain function for a bare name that reads a str / array / map /
+/// closure global (no local of that name in view).
+fn global_arm_retain(ctx: &LoweringContext, name: &str) -> Option<&'static str> {
+    if find_local_by_name(ctx, name).is_some() {
+        return None;
+    }
+    ctx.mutable_globals.get(name).and_then(|(t, _)| retain_for_ty(t))
+}
+
+/// G4 round 39: a match arm whose whole body is a bare str / array / map /
+/// closure global (`match k { 0 => g, _ => fresh() }`): the result slot takes
+/// a reference of its own, so the slot is owned in every arm and the `let`
+/// (or argument) holding it can release it. The arm left a borrowed value
+/// beside the fresh ones, and the fresh ones leaked.
+fn retain_global_arm(ctx: &mut LoweringContext, body: &ast::Expr, val: &Operand) {
+    let (ast::Expr::Identifier { name, .. }, Operand::Local(t)) = (body, val) else { return };
+    let Some(rf) = global_arm_retain(ctx, name) else { return };
+    let sink = ctx.alloc_temp(MirType::I64);
+    ctx.emit(Instruction::Assign {
+        dest: sink,
+        value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(*t)] },
+    });
+}
+
 /// Is `e` a place rooted at a NAMED variable -- a local or a mutable global
 /// -- through field / index reads (`s.t`, `arr[i].inner`, `G.inner`)? A
 /// variant spelled as a field access (`E.C`) or a read of a temporary
@@ -9134,7 +9298,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             && ctx.locals.iter().any(|l| l.id == *src && l.name.is_none())
                             && value.as_ref().is_some_and(|v| {
                                 matches!(v, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
-                                    && branch_value_is_fresh(v)
+                                    && branch_value_is_fresh_ctx(ctx, v)
                                     || matches!(src_ty, MirType::Function { .. })
                                         && matches!(
                                             v,
@@ -9750,8 +9914,6 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     }
                                 }
                                 let release_fn = release_if_ne_fn(&global_ty);
-                                let old_snapshot = release_fn
-                                    .map(|_| emit_global_load(ctx, name, global_ty.clone()));
                                 // Detect the self-referential push-chain shape
                                 // `G = push(G, x)` at the AST level, before lowering
                                 // erases the identifier. Its first argument is a bare
@@ -9855,6 +10017,24 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     dest: val,
                                     value: rvalue,
                                 });
+                                // G4 round 39: `G = push(G, f())` where `f` reassigns
+                                // `G`: the slot's own reference went with the
+                                // reassignment, and what keeps the pushed-to array
+                                // alive is this statement's hold on its read of `G`
+                                // (released at the statement's end). The slot then
+                                // takes a reference of its own and releases the old
+                                // value unconditionally (the same box: no change).
+                                let held_self_push = self_push_first_arg
+                                    && ctx
+                                        .global_hold_pools
+                                        .last()
+                                        .is_some_and(|p| p.iter().any(|h| h.used && h.name == *name));
+                                // The old value is read after the right-hand side
+                                // (G4 round 39): a call in it may have reassigned the
+                                // global and released what a snapshot taken before
+                                // would still name.
+                                let old_snapshot = release_fn
+                                    .map(|_| emit_global_load_unheld(ctx, name, global_ty.clone()));
                                 // Read the slot only now: the right-hand side may
                                 // itself have reassigned this global (and released
                                 // what it held). The handles are raw i64 (the
@@ -9863,7 +10043,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 // value's own box on Cranelift), so the old one is
                                 // released through the guarded type-directed drop.
                                 let old_owned = owned_global
-                                    .then(|| emit_global_load(ctx, name, MirType::I64));
+                                    .then(|| emit_global_load_unheld(ctx, name, MirType::I64));
                                 emit_global_store(ctx, name, Operand::Local(val));
                                 if share_global_new {
                                     emit_value_share(ctx, val);
@@ -9879,7 +10059,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     let new_op = if share_global_new || new_owns_call_ref {
                                         Operand::Constant(Constant::Int(0))
                                     } else {
-                                        Operand::Local(emit_global_load(ctx, name, MirType::I64))
+                                        Operand::Local(emit_global_load_unheld(ctx, name, MirType::I64))
                                     };
                                     ctx.emit(Instruction::DropIfNe {
                                         old,
@@ -9900,6 +10080,20 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     });
                                 }
                                 if let (Some(rel), Some(old)) = (release_fn, old_snapshot) {
+                                    let new_arg = match retain_for_ty(&global_ty) {
+                                        Some(rf) if held_self_push && retain_src.is_none() => {
+                                            let sink = ctx.alloc_temp(MirType::I64);
+                                            ctx.emit(Instruction::Assign {
+                                                dest: sink,
+                                                value: RValue::Call {
+                                                    func: rf.to_string(),
+                                                    args: vec![Operand::Local(val)],
+                                                },
+                                            });
+                                            Operand::Constant(Constant::Int(0))
+                                        }
+                                        _ => Operand::Local(val),
+                                    };
                                     let sink = ctx.alloc_temp(MirType::I64);
                                     ctx.emit(Instruction::Assign {
                                         dest: sink,
@@ -9907,7 +10101,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                             func: rel.to_string(),
                                             args: vec![
                                                 Operand::Local(old),
-                                                Operand::Local(val),
+                                                new_arg,
                                             ],
                                         },
                                     });
@@ -10170,7 +10364,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 let slot_owned = retain_for_ty(&src_ty).is_some()
                                     && ctx.locals.iter().any(|l| l.id == *src && l.name.is_none())
                                     && matches!(value, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
-                                    && branch_value_is_fresh(value);
+                                    && branch_value_is_fresh_ctx(ctx, value);
                                 if src_is_retained_get || slot_owned {
                                 } else if let Some(rf) = retain_for_ty(&src_ty) {
                                     retain_container_src = Some(rf);
@@ -11776,6 +11970,9 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                     ctx.emit(Instruction::Drop { local: it });
                 }
             }
+            for d in ctx.hold_unwind_list(0) {
+                ctx.emit(Instruction::Drop { local: d });
+            }
             let next = ctx.alloc_block();
             ctx.finish_block(Terminator::Return(operand), next);
         }
@@ -12004,6 +12201,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                 let result_local = target.result_local;
                 let check_block = target.check_block;
                 let (scope_start, iter_start) = (target.scope_start, target.iter_start);
+                let hold_start = target.hold_start;
                 // This throw leaves the try body for the catch block, a path
                 // the success-path scope drops never reach: the Err takes the
                 // thrown value (a local's own reference is separate from the
@@ -12018,6 +12216,9 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                 });
                 for d in ctx.unwind_drop_list(scope_start, iter_start, None) {
                     ctx.emit_unwind_release(d, "throw-in-try-unwind");
+                }
+                for d in ctx.hold_unwind_list(hold_start) {
+                    ctx.emit(Instruction::Drop { local: d });
                 }
                 // Allocate a dead block to receive the remaining unreachable stmts.
                 let dead_bb = ctx.alloc_block();
@@ -12044,6 +12245,9 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                 // path and the iterables of the enclosing `for` loops.
                 for d in ctx.unwind_drop_list(0, 0, None) {
                     ctx.emit_unwind_release(d, "throw-stmt-unwind");
+                }
+                for d in ctx.hold_unwind_list(0) {
+                    ctx.emit(Instruction::Drop { local: d });
                 }
                 // The unwind path releases the named locals but never a param:
                 // the struct / enum params this function owns go here, as a
@@ -12488,10 +12692,12 @@ fn lower_while(ctx: &mut LoweringContext, condition: &ast::Expr, body: &ast::Blo
     ctx.loop_headers.push(header_bb);
     ctx.loop_exits.push(exit_bb);
     ctx.loop_scope_starts.push(ctx.locals.len());
+    ctx.loop_hold_depths.push(ctx.global_hold_pools.len());
     lower_block_stmts(ctx, &body.stmts);
     ctx.loop_headers.pop();
     ctx.loop_exits.pop();
     ctx.loop_scope_starts.pop();
+    ctx.loop_hold_depths.pop();
 
     // Back-edge: jump to header.
     ctx.finish_block(Terminator::Goto(header_bb), exit_bb);
@@ -12731,6 +12937,7 @@ fn lower_for(
     ctx.loop_exits.push(exit_bb);
     // From the loop variable on: `break`/`continue` release an owned one.
     ctx.loop_scope_starts.push(if loop_var_owned { loop_scope_start } else { ctx.locals.len() });
+    ctx.loop_hold_depths.push(ctx.global_hold_pools.len());
     // The iterable's own reference (see the drop after the loop below): a
     // `return` inside the body releases it too.
     // G4 round 7: an actor handler's `self.items` is an ActorStateLoad, a
@@ -12761,6 +12968,7 @@ fn lower_for(
     ctx.loop_headers.pop();
     ctx.loop_exits.pop();
     ctx.loop_scope_starts.pop();
+    ctx.loop_hold_depths.pop();
     if loop_var_owned {
         // The fallthrough path's release; then no later scope drop of it.
         ctx.emit(Instruction::Drop { local: loop_var });
@@ -12900,10 +13108,12 @@ fn lower_for_range(
     ctx.loop_headers.push(continue_bb);
     ctx.loop_exits.push(exit_bb);
     ctx.loop_scope_starts.push(ctx.locals.len());
+    ctx.loop_hold_depths.push(ctx.global_hold_pools.len());
     lower_block_stmts(ctx, &body.stmts);
     ctx.loop_headers.pop();
     ctx.loop_exits.pop();
     ctx.loop_scope_starts.pop();
+    ctx.loop_hold_depths.pop();
 
     if let Some(check_bb) = check_bb {
         // Fall through to the inclusive end test: `if _idx == end { exit }`.
@@ -13628,6 +13838,7 @@ fn lower_try_catch(
         check_block: check_bb,
         scope_start: try_scope_start,
         iter_start: ctx.loop_iter_drops.len(),
+        hold_start: ctx.global_hold_pools.len(),
     });
 
     // Lower the try block body. The last expression is wrapped in Result::Ok.
@@ -14779,6 +14990,7 @@ fn lower_match_sequential(
         // 3. Arm body.
         let arm_partial_before = ctx.partial_moved_locals.clone();
         let body_val = lower_expr_to_operand(ctx, &arm.body);
+        retain_global_arm(ctx, &arm.body, &body_val);
         // If the arm body MOVES a non-copy local into the result (e.g. a block
         // tail `{ let b = "x"  b }`), mark the source consumed so scope cleanup
         // doesn't double-drop the buffer the result now owns. Mirrors the
@@ -15807,6 +16019,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
         );
         let arm_partial_before = ctx.partial_moved_locals.clone();
         let body_val = lower_expr_to_operand(ctx, &first.body);
+        retain_global_arm(ctx, &first.body, &body_val);
         let share_named = arm_names_outer_owned_struct(ctx, Some(&first.pattern), match_locals_mark, &first.body, &body_val);
         let arm_value = match env_owned_copy(ctx, &body_val) {
             Some(copy) => copy,
@@ -16680,6 +16893,9 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
         let arm_locals_mark = ctx.locals.len();
         let arm_partial_before = ctx.partial_moved_locals.clone();
         let arm_rvalue = lower_expr_to_rvalue(ctx, body);
+        if let RValue::Use(op) = &arm_rvalue {
+            retain_global_arm(ctx, body, op);
+        }
         let share_named = match &arm_rvalue {
             RValue::Use(op) => arm_names_outer_owned_struct(ctx, None, match_locals_mark, body, op),
             _ => false,
@@ -16776,6 +16992,9 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
         let arm_locals_mark = ctx.locals.len();
         let arm_partial_before = ctx.partial_moved_locals.clone();
         let arm_rvalue = lower_expr_to_rvalue(ctx, body);
+        if let RValue::Use(op) = &arm_rvalue {
+            retain_global_arm(ctx, body, op);
+        }
         let share_named = match &arm_rvalue {
             RValue::Use(op) => arm_names_outer_owned_struct(ctx, None, match_locals_mark, body, op),
             _ => false,
@@ -21549,9 +21768,10 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                                 && matches!(x.ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. })
                         });
                         if container
-                            && ctx.user_fn_names.contains(&func_name)
-                            && !ctx.builtin_fn_names.contains(&func_name)
-                            && branch_value_is_fresh(a)
+                            && (ctx.user_fn_names.contains(&func_name)
+                                && !ctx.builtin_fn_names.contains(&func_name)
+                                || BORROWING_CALL_ARGS.contains(&func_name.as_str()))
+                            && branch_value_is_fresh_ctx(ctx, a)
                         {
                             ctx.owned_arg_slots.insert(l.0);
                         }
@@ -24222,7 +24442,7 @@ fn mir_type_to_type_expr(ty: &MirType) -> Option<ast::TypeExpr> {
 fn emit_global_load(ctx: &mut LoweringContext, name: &str, mir_ty: MirType) -> LocalId {
     emit_lazy_global_init(ctx, name);
     let held = retain_for_ty(&mir_ty).is_some();
-    let temp = ctx.alloc_temp(mir_ty);
+    let temp = ctx.alloc_temp(mir_ty.clone());
     if held {
         ctx.global_load_temps.insert(temp.0);
     }
@@ -24233,7 +24453,31 @@ fn emit_global_load(ctx: &mut LoweringContext, name: &str, mir_ty: MirType) -> L
             args: vec![Operand::Constant(Constant::Str(name.to_string()))],
         },
     });
+    let slot = ctx.global_hold_pools.last_mut().and_then(|pool| {
+        let h = pool.iter_mut().find(|h| !h.used && h.name == name)?;
+        h.used = true;
+        Some((h.holder, h.share))
+    });
+    if let Some((holder, share)) = slot {
+        let func = if share { STRUCT_SHARE_FN } else { retain_for_ty(&mir_ty).unwrap_or("kryos_arc_retain_i64") };
+        ctx.current_instructions.push(Instruction::Assign { dest: holder, value: RValue::Use(Operand::Local(temp)) });
+        let sink = ctx.alloc_temp(MirType::I64);
+        ctx.current_instructions.push(Instruction::Assign {
+            dest: sink,
+            value: RValue::Call { func: func.to_string(), args: vec![Operand::Local(holder)] },
+        });
+    }
     temp
+}
+
+/// A read the global store itself makes after the right-hand side (the old
+/// value it releases): consumed before any further call, so it takes no
+/// `GlobalHold`.
+fn emit_global_load_unheld(ctx: &mut LoweringContext, name: &str, mir_ty: MirType) -> LocalId {
+    ctx.global_hold_pools.push(Vec::new());
+    let t = emit_global_load(ctx, name, mir_ty);
+    ctx.global_hold_pools.pop();
+    t
 }
 
 /// The synthesized initializer function of the stored global `name`.
@@ -24256,6 +24500,26 @@ fn emit_lazy_global_init(ctx: &mut LoweringContext, name: &str) {
     if !ctx.lazy_globals.contains(name) {
         return;
     }
+    // G4 round 39: one call, not the check's own branches: a read inline
+    // split every statement touching a global into blocks, and the
+    // statement-end release of temporaries skips a statement that branches
+    // (`sg = S { v: mk(i) }` leaked the array `mk` returned, 16 KB a time).
+    let sink = ctx.alloc_temp(MirType::I64);
+    ctx.emit(Instruction::Assign {
+        dest: sink,
+        value: RValue::Call { func: global_ready_fn(name), args: vec![] },
+    });
+}
+
+/// `__kryos_gready_<name>`: runs global `name`'s initializer once if it has
+/// not run (see `emit_lazy_global_init_inline`).
+fn global_ready_fn(name: &str) -> String {
+    format!("__kryos_gready_{name}")
+}
+
+/// The body of `__kryos_gready_<name>`: initialize the global under its
+/// once-guard unless it is set.
+fn emit_lazy_global_init_inline(ctx: &mut LoweringContext, name: &str) {
     let Some((gty, _)) = ctx.mutable_globals.get(name).cloned() else { return };
     let name_op = || Operand::Constant(Constant::Str(name.to_string()));
     let has = ctx.alloc_temp(MirType::I64);

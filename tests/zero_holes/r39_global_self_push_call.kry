@@ -1,0 +1,14 @@
+// expect-out: 4 1
+// G4 round 39: a global read early in an expression was a borrow of the slot's value; a call
+// later in the same statement reassigned the global and freed it before the read was used.
+// `g = push(g, swap())` pushed into a freed array (corrupt header panic).
+let mut g: [i64] = [1, 2, 3]
+fn swap() -> i64 {
+    g = [9]
+    let junk = [7, 7, 7, 7, 7, 7, 7, 7]
+    return 42
+}
+fn main() {
+    g = push(g, swap())
+    println(to_string(len(g)) + " " + to_string(g[0]))
+}

@@ -1,0 +1,29 @@
+// expect-out: 200000 | 3
+// G4 round 39: a `match` arm whose body is a bare global left the result slot borrowed while
+// the other arms' values were owned; `let r = match k { 99 => g, _ => fresh() }` leaked every
+// fresh value (1.2 GB over 10k iterations). The arm now takes its own reference. (Values pinned;
+// the leak is measured in the ledger.)
+let mut g: [i64] = [1, 2, 3]
+fn fresh() -> [i64] {
+    let mut a: [i64] = []
+    let mut i = 0
+    while i < 20 {
+        a = push(a, i)
+        i = i + 1
+    }
+    return a
+}
+fn main() {
+    let k = len(args())
+    let mut total = 0
+    let mut n = 0
+    while n < 10000 {
+        let r = match k { 99 => g, _ => fresh() }
+        total = total + len(r)
+        n = n + 1
+    }
+    println(to_string(total))
+    let s = match k * 0 + 99 { 99 => g, _ => fresh() }
+    g = [5]
+    println(to_string(len(s)))
+}

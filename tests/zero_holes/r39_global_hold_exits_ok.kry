@@ -1,0 +1,41 @@
+// expect-out: 3 | 1 | odd | 2 | 9
+// G4 round 39: control: every early exit of a statement holding a global read (return, `?`, a throw
+// caught by `try`, `break`) releases the hold and computes the same values.
+use std::result::{Result, Ok, Err}
+let mut g: [i64] = [1, 2, 3]
+fn idx(i: i64) -> i64 { return i }
+fn rr(i: i64) -> Result<i64, str> {
+    if i == 1 { return Err("one") }
+    return Ok(i)
+}
+fn q(i: i64) -> Result<i64, str> {
+    let v = g[rr(i)?]
+    return Ok(v)
+}
+fn th(i: i64) -> i64 {
+    if i == 1 { throw "odd" }
+    return i
+}
+fn r() -> i64 {
+    return g[idx(2)]
+}
+fn main() {
+    println(to_string(r()))
+    match q(0) {
+        Ok(v) => println(to_string(v)),
+        Err(e) => println(e),
+    }
+    try {
+        println(to_string(g[th(1)]))
+    } catch e {
+        println(e)
+    }
+    let mut n = 0
+    while true {
+        n = n + 1
+        if g[idx(1)] == n { break }
+    }
+    println(to_string(n))
+    g = [9]
+    println(to_string(g[idx(0)]))
+}

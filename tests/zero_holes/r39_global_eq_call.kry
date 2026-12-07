@@ -1,0 +1,14 @@
+// expect-out: false
+// G4 round 39: a global read early in an expression was a borrow of the slot's value; a call
+// later in the same statement reassigned the global and freed it before the read was used.
+// `g == swap()` compared freed text.
+let mut g: str = "ab" + "cd"
+let mut keep: str = ""
+fn swap() -> str {
+    g = "x"
+    keep = "ZZ" + "ZZ"
+    return "ZZZZ"
+}
+fn main() {
+    println(to_string(g == swap()))
+}

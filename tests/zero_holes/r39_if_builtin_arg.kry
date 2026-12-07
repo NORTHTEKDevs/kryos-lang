@@ -1,0 +1,25 @@
+// expect-out: 200000 | 3
+// G4 round 39: an `if` passed straight to a read-only builtin (`len(if c { [0] } else { fresh() })`)
+// never released its owned result slot (1.2 GB over 10k iterations). (Values pinned; the leak is
+// measured in the ledger.)
+let mut g: [i64] = [1, 2, 3]
+fn fresh() -> [i64] {
+    let mut a: [i64] = []
+    let mut i = 0
+    while i < 20 {
+        a = push(a, i)
+        i = i + 1
+    }
+    return a
+}
+fn main() {
+    let k = len(args())
+    let mut total = 0
+    let mut n = 0
+    while n < 10000 {
+        total = total + len(if k > 50 { [0] } else { fresh() })
+        n = n + 1
+    }
+    println(to_string(total))
+    println(to_string(len(if k > 50 { [0] } else { g })))
+}
