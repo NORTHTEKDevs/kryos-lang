@@ -165,6 +165,16 @@ impl TypeEnv {
         false
     }
 
+    /// The number of open scopes.
+    pub fn depth(&self) -> usize {
+        self.scopes.len()
+    }
+
+    /// The index of the scope that binds `name` (0 = global).
+    pub fn var_depth(&self, name: &str) -> Option<usize> {
+        self.scopes.iter().rposition(|s| s.variables.contains_key(name))
+    }
+
     /// Look up a variable, searching from innermost to outermost scope.
     pub fn lookup_var(&self, name: &str) -> Option<&Type> {
         for scope in self.scopes.iter().rev() {

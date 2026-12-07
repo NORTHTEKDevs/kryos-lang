@@ -1,0 +1,7 @@
+// expect-check: E0100
+// G4 round 30: `assert_no_throw` called a one-parameter closure with no argument.
+use std::test::{assert_no_throw}
+fn main() {
+    assert_no_throw(|s: [i64]| println("len " + to_string(len(s))))
+    println("done")
+}

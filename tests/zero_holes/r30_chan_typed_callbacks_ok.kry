@@ -1,0 +1,15 @@
+// expect-out: 7 | 7 | 8
+// G4 round 30: correctly typed callbacks to the newly typed `std::chan` helpers still work.
+use std::chan::{new_once, call_once, new_channel, send_val, on, select_cases}
+fn seven() -> i64 {
+    return 7
+}
+@capabilities(all)
+fn main() {
+    let o = new_once()
+    println(to_string(call_once(o, seven)))
+    println(to_string(call_once(o, || 9)))
+    let ch = new_channel()
+    send_val(ch, 4)
+    println(to_string(select_cases([on(ch, |v| v * 2)])))
+}

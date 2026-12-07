@@ -138,7 +138,7 @@ fn assert_contains(haystack: str, needle: str, msg: str) -> void {
 
 /// Assert that a function throws an error.
 /// If expected_msg is non-empty, the error message must contain it.
-fn assert_throws(f: fn, expected_msg: str) -> void {
+fn assert_throws(f: fn(), expected_msg: str) -> void {
     let mut threw = false
     let mut actual_msg = ""
     try {
@@ -183,7 +183,7 @@ fn assert_throws(f: fn, expected_msg: str) -> void {
 }
 
 /// Assert that a function does NOT throw.
-fn assert_no_throw(f: fn) -> void {
+fn assert_no_throw(f: fn()) -> void {
     try {
         f()
     } catch (e) {
@@ -219,13 +219,13 @@ struct TestReport {
 
 struct TestCase {
     name: str,
-    body: fn,
+    body: fn(),
     skip: bool,
     skip_reason: str
 }
 
 /// Define a test case.
-fn it(name: str, body: fn) -> TestCase {
+fn it(name: str, body: fn()) -> TestCase {
     return TestCase {
         name: name,
         body: body,
@@ -249,10 +249,10 @@ fn xit(name: str, reason: str) -> TestCase {
 struct TestSuite {
     name: str,
     tests: [TestCase],
-    before_each_hook: fn,
-    after_each_hook: fn,
-    before_all_hook: fn,
-    after_all_hook: fn
+    before_each_hook: fn(),
+    after_each_hook: fn(),
+    before_all_hook: fn(),
+    after_all_hook: fn()
 }
 
 /// Create a test suite (describe block).
@@ -268,7 +268,7 @@ fn describe(name: str, tests: [TestCase]) -> TestSuite {
 }
 
 /// Set the before_each hook on a suite.
-fn before_each(suite: TestSuite, hook: fn) -> TestSuite {
+fn before_each(suite: TestSuite, hook: fn()) -> TestSuite {
     return TestSuite {
         name: suite.name,
         tests: suite.tests,
@@ -280,7 +280,7 @@ fn before_each(suite: TestSuite, hook: fn) -> TestSuite {
 }
 
 /// Set the after_each hook on a suite.
-fn after_each(suite: TestSuite, hook: fn) -> TestSuite {
+fn after_each(suite: TestSuite, hook: fn()) -> TestSuite {
     return TestSuite {
         name: suite.name,
         tests: suite.tests,
@@ -292,7 +292,7 @@ fn after_each(suite: TestSuite, hook: fn) -> TestSuite {
 }
 
 /// Set the before_all hook (runs once before the entire suite).
-fn before_all(suite: TestSuite, hook: fn) -> TestSuite {
+fn before_all(suite: TestSuite, hook: fn()) -> TestSuite {
     return TestSuite {
         name: suite.name,
         tests: suite.tests,
@@ -304,7 +304,7 @@ fn before_all(suite: TestSuite, hook: fn) -> TestSuite {
 }
 
 /// Set the after_all hook (runs once after the entire suite).
-fn after_all(suite: TestSuite, hook: fn) -> TestSuite {
+fn after_all(suite: TestSuite, hook: fn()) -> TestSuite {
     return TestSuite {
         name: suite.name,
         tests: suite.tests,
@@ -318,7 +318,7 @@ fn after_all(suite: TestSuite, hook: fn) -> TestSuite {
 // --- Test runner --------------------------------------------------------------
 
 /// Run a single test case.  Returns a TestResult.
-fn run_test(test: TestCase, before_hook: fn, after_hook: fn) -> TestResult {
+fn run_test(test: TestCase, before_hook: fn(), after_hook: fn()) -> TestResult {
     if test.skip {
         return TestResult {
             name: test.name,

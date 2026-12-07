@@ -1,0 +1,11 @@
+// expect-out: 2000000000 | 2000000000
+// G4 round 30: a `u32` reached through a struct field / tuple element into `|v|` was signed.
+use std::option::{Option, Some, None}
+struct Bx<T> { v: T }
+fn ap<T, U>(b: Bx<T>, f: fn(T) -> U) -> U { return f(b.v) }
+fn at<T, U>(t: (T, i64), f: fn(T) -> U) -> U { return f(t.0) }
+fn main() {
+    let z: u32 = 4000000000
+    println(to_string(ap(Bx { v: z }, |v| v / 2)))
+    println(to_string(at((z, 1), |v| v / 2)))
+}

@@ -1,0 +1,7 @@
+// expect-out: [125, 64]
+// G4 round 30: `std::iter::map` over `[u8]` with `|v| v / 2` was signed.
+use std::iter::{map}
+fn main() {
+    let xs: [u8] = [250, 128]
+    println(to_string(map(xs, |v| v / 2)))
+}

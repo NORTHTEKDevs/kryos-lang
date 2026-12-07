@@ -1,0 +1,15 @@
+// expect-out: 250 | 9223372036854775807 | 2000000000
+// G4 round 30: an unannotated closure parameter bound to `u8` / `u64` / `u32` through `[T]` was signed.
+fn first<T, U>(arr: [T], f: fn(T) -> U) -> U {
+    return f(arr[0])
+}
+fn main() {
+    let xs: [u8] = [250]
+    let r = first(xs, |v| v)
+    println(to_string(r))
+    let big: u64 = 18446744073709551615
+    let ys: [u64] = [big]
+    println(to_string(first(ys, |v| v / 2)))
+    let zs: [u32] = [4000000000]
+    println(to_string(first(zs, |v| v / 2)))
+}

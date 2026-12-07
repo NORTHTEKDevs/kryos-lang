@@ -4157,60 +4157,24 @@ fn translate_instruction<M: Module>(
             // `__coopspawn_`) route to the cooperative executor so that
             // `await` / `coop_yield` inside them interleave with other tasks,
             // instead of `kryos_spawn`'s truly-parallel OS thread.
-            if func.starts_with("__coopspawn_") {
-                // Pack ALL captures into a stack slot and pass (fn_ptr,
-                // args_ptr, count) - the coop executor copies them into an
-                // owned Vec and unpacks by arity, same as kryos_spawn. The
-                // old path threaded only args[0], so a task capturing 2+
-                // variables got garbage for the rest (backlog #114).
-                let coop_ref =
-                    ensure_func_ref_with_args("kryos_coop_spawn", builder, translator, module, 3)?;
-                if args.is_empty() {
-                    let null_ptr = builder.ins().iconst(types::I64, 0);
-                    let zero = builder.ins().iconst(types::I64, 0);
-                    builder.ins().call(coop_ref, &[fn_ptr, null_ptr, zero]);
-                    return Ok(());
-                }
-                let slot_size = (args.len() * 8) as u32;
-                let slot = builder.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    slot_size,
-                    0,
-                ));
-                let args_ptr = builder.ins().stack_addr(types::I64, slot, 0);
-                for (i, arg_op) in args.iter().enumerate() {
-                    let val = translate_operand(arg_op, builder, translator, module)?;
-                    // The task runs later, inside coop_run(), after this frame
-                    // has dropped its locals: a struct box handed over raw was
-                    // freed before the task read it (`coop_spawn(work(s))`
-                    // printed another struct's fields). Give the task its own
-                    // owner now. (The OS-thread path below deep-copies.)
-                    let is_struct = matches!(arg_op, Operand::Local(id) if translator
-                        .mir_func
-                        .locals
-                        .iter()
-                        .any(|l| l.id == *id && matches!(l.ty, MirType::Struct(_) | MirType::Enum(_))));
-                    if is_struct {
-                        let r = ensure_func_ref_with_args(
-                            "kryos_struct_retain", builder, translator, module, 1,
-                        )?;
-                        builder.ins().call(r, &[val]);
-                    }
-                    builder
-                        .ins()
-                        .store(MemFlags::new(), val, args_ptr, (i * 8) as i32);
-                }
-                let count = builder.ins().iconst(types::I64, args.len() as i64);
-                builder.ins().call(coop_ref, &[fn_ptr, args_ptr, count]);
-                return Ok(());
-            }
+            // G4 round 30: a cooperative task (`coop_spawn`, `__coopspawn_`)
+            // takes its captures exactly like an OS-thread spawn (the LLVM
+            // backend already did): it runs inside `coop_run`, after the
+            // spawning function may have returned and freed its locals, so a
+            // str / array / map handed over raw was read (and written) after
+            // free on this backend only.
+            let spawn_target = if func.starts_with("__coopspawn_") {
+                "kryos_coop_spawn"
+            } else {
+                "kryos_spawn"
+            };
 
             if args.is_empty() {
                 // Zero args: kryos_spawn(fn_ptr, null, 0)
                 let null_ptr = builder.ins().iconst(types::I64, 0);
                 let zero = builder.ins().iconst(types::I64, 0);
                 let spawn_ref =
-                    ensure_func_ref_with_args("kryos_spawn", builder, translator, module, 3)?;
+                    ensure_func_ref_with_args(spawn_target, builder, translator, module, 3)?;
                 builder.ins().call(spawn_ref, &[fn_ptr, null_ptr, zero]);
             } else {
                 // Pack args into a stack slot: [arg0, arg1, ...]
@@ -4379,7 +4343,7 @@ fn translate_instruction<M: Module>(
 
                 let count = builder.ins().iconst(types::I64, args.len() as i64);
                 let spawn_ref =
-                    ensure_func_ref_with_args("kryos_spawn", builder, translator, module, 3)?;
+                    ensure_func_ref_with_args(spawn_target, builder, translator, module, 3)?;
                 builder.ins().call(spawn_ref, &[fn_ptr, args_ptr, count]);
             }
         }

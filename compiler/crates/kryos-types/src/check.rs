@@ -306,6 +306,8 @@ pub struct TypeChecker {
     actor_param_vars: Vec<(Span, Type)>,
     /// G4 round 29: every unannotated `let`'s type, judged once checking is done.
     let_f32_checks: Vec<(Span, Type)>,
+    /// G4 round 30: the scope depth outside each enclosing threaded `parallel for` body.
+    parallel_for_depths: Vec<usize>,
     /// G4-N1: indexes into a container whose type was unknown when checked:
     /// (container, index, result, span).
     deferred_indexes: Vec<(Type, Type, Type, Span)>,
@@ -1343,6 +1345,7 @@ impl TypeChecker {
             named_param_vars: Vec::new(),
             actor_param_vars: Vec::new(),
             let_f32_checks: Vec::new(),
+            parallel_for_depths: Vec::new(),
             deferred_indexes: Vec::new(),
             generic_reqs: std::collections::HashMap::new(),
             req_events: Vec::new(),
@@ -5429,7 +5432,13 @@ impl TypeChecker {
                 .map(|t| {
                     let r = self.engine.resolve(t.as_ref()?);
                     let r = name_generic_vars(&r, &roots);
-                    if is_flowable_param_type(&r) {
+                    // G4 round 30: a narrow or unsigned integer too (an
+                    // unannotated `|v|` over a `[u8]` read 250 as -6).
+                    let narrow = matches!(
+                        r,
+                        Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::I8 | Type::I16 | Type::I32
+                    );
+                    if is_flowable_param_type(&r) || narrow {
                         concrete_type_to_type_expr(&r)
                     } else {
                         None
@@ -6965,6 +6974,7 @@ impl TypeChecker {
                         );
                     }
                 }
+                self.note_parallel_write(target, *span);
                 let target_ty = self.infer_expr(target);
                 let mut value_ty = self.infer_expr_in(value, &target_ty);
                 self.check_int_literal_range(&target_ty, value, *span);
@@ -7139,8 +7149,16 @@ impl TypeChecker {
                 pattern,
                 iterable,
                 body,
+                parallel,
                 ..
             } => {
+                // G4 round 30: `parallel for i in range(a, b)` runs its body on
+                // worker threads over snapshots of the captured variables (like
+                // `spawn`), so a write to an outer variable was silently lost.
+                let threaded = *parallel
+                    && matches!(iterable, Expr::FnCall { callee, args, .. }
+                        if args.len() == 2
+                            && matches!(callee.as_ref(), Expr::Identifier { name, .. } if name == "range"));
                 // Infer the iterable type and determine element type.
                 if matches!(iterable, Expr::RangeExpr { .. }) {
                     self.for_range_spans.insert(iterable.span());
@@ -7222,7 +7240,13 @@ impl TypeChecker {
                 // through bind_pattern to destructure tuples/structs/enums.
                 self.bind_pattern(pattern, &elem_ty);
 
+                if threaded {
+                    self.parallel_for_depths.push(self.env.depth() - 1);
+                }
                 self.check_block(body);
+                if threaded {
+                    self.parallel_for_depths.pop();
+                }
                 self.env.pop_scope();
             }
             Stmt::Expr { expr, span } => {
@@ -10675,7 +10699,44 @@ impl TypeChecker {
         self.infer_expr(arg)
     }
 
+    /// G4 round 30: a write inside a threaded `parallel for` body to a
+    /// variable declared outside it (assignment, or `push` / `pop` / `sort` /
+    /// `reverse` / `insert` / `map_delete` on it) went to the worker's snapshot
+    /// and was lost (E0110).
+    fn note_parallel_write(&mut self, target: &Expr, span: Span) {
+        let Some(&outer) = self.parallel_for_depths.last() else { return };
+        let mut root = target;
+        while let Expr::FieldAccess { object, .. } | Expr::IndexAccess { object, .. } = root {
+            root = object;
+        }
+        if let Expr::Identifier { name, .. } = root {
+            if self.env.var_depth(name).is_some_and(|d| d < outer) {
+                self.error_with_code(
+                    format!("`{name}` is declared outside this `parallel for`, whose body runs on worker threads over copies of the variables it uses, so this write would be lost; collect the results through a channel, an atomic or an actor, or use a plain `for`"),
+                    span,
+                    kryos_errors::codes::E0110,
+                );
+            }
+        }
+    }
+
     pub fn infer_expr(&mut self, expr: &Expr) -> Type {
+        if !self.parallel_for_depths.is_empty() {
+            const WRITES: &[&str] = &["push", "pop", "sort", "reverse", "insert", "map_delete", "map_set"];
+            match expr {
+                Expr::FnCall { callee, args, span } => {
+                    if let Expr::Identifier { name, .. } = callee.as_ref() {
+                        if WRITES.contains(&name.as_str()) && !args.is_empty() && self.env.lookup_var(name).is_none() {
+                            self.note_parallel_write(&args[0], *span);
+                        }
+                    }
+                }
+                Expr::MethodCall { object, method, span, .. } if WRITES.contains(&method.as_str()) => {
+                    self.note_parallel_write(object, *span);
+                }
+                _ => {}
+            }
+        }
         if let Expr::FnCall { callee, args, .. } = expr {
             if let Expr::Identifier { name, .. } = callee.as_ref() {
                 // A builtin's plain integer parameter (`min`, `max`, `abs`, an index) stands for

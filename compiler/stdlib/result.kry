@@ -294,7 +294,7 @@ fn contains_err(r: Result, val: any) -> bool {
 /// Treat this as a convenience constructor: pass functions whose errors are
 /// returned as values (e.g. wrap a Result-returning call) and use
 /// `map_err` / `or_else` to transform them.
-fn try_fn(f: fn) -> Result {
+fn try_fn<T>(f: fn() -> T) -> Result<T, str> {
     let val = f()
     return Result.Ok(val)
 }

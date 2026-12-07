@@ -1,0 +1,7 @@
+// expect-out: 378
+// G4 round 30: `fold` over `[u8]` summed signed values.
+use std::iter::{fold}
+fn main() {
+    let xs: [u8] = [250, 128]
+    println(to_string(fold(xs, 0, |acc, v| acc + (v as i64))))
+}

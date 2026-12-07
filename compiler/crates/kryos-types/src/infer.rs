@@ -2722,7 +2722,8 @@ impl InferenceEngine {
                         p1.len(),
                         p2.len()
                     ))
-                    .with_label(span, "different parameter counts"));
+                    .with_label(span, "different parameter counts")
+                    .with_code(kryos_errors::codes::E0100));
                 }
                 // A parameter position is contravariant (LEDGER root R2): what
                 // the EXPECTED function hands its parameter flows into the

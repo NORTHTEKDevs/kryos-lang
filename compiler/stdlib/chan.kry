@@ -116,11 +116,11 @@ fn is_closed(ch: Channel) -> bool {
 /// A case in a select statement.
 struct SelectCase {
     channel: Channel,
-    handler: fn
+    handler: fn(i64) -> i64
 }
 
 /// Create a select case: when a value arrives on ch, call handler(value).
-fn on(ch: Channel, handler: fn) -> SelectCase {
+fn on(ch: Channel, handler: fn(i64) -> i64) -> SelectCase {
     return SelectCase { channel: ch, handler: handler }
 }
 
@@ -193,7 +193,7 @@ fn ticker(interval_ms: i64) -> Channel {
 /// worker instead polls with `chan_try_recv` and exits when the source is
 /// closed and drained. If you never close the source, the program will still
 /// hang at exit -- close it once you have sent all the work.
-fn fan_out(source: Channel, workers: i64, handler: fn) -> Channel {
+fn fan_out(source: Channel, workers: i64, handler: fn(i64) -> i64) -> Channel {
     assert(workers > 0, "chan: fan_out requires at least 1 worker")
     let result_ch = buffered(workers * 4)
     let src_raw = source.raw
@@ -404,7 +404,7 @@ fn new_once() -> ChanOnce {
 /// Execute a function exactly once. Subsequent calls return the
 /// cached result. (Not currently atomic across spawn-tasks; use
 /// a semaphore or external mutex for cross-task once semantics.)
-fn call_once(once: ChanOnce, f: fn) -> i64 {
+fn call_once(once: ChanOnce, f: fn() -> i64) -> i64 {
     if once.cell[0] == 1 {
         return once.cell[1]
     }
@@ -419,7 +419,7 @@ fn call_once(once: ChanOnce, f: fn) -> i64 {
 /// Create a producer that generates values and sends them on a channel.
 /// Shutdown: `close()` the returned channel to stop the producer (its spawned
 /// thread is joined at exit, so without a close it would hang the process).
-fn produce(generator: fn) -> Channel {
+fn produce(generator: fn() -> i64) -> Channel {
     let ch = buffered(16)
     let raw = ch.raw
     spawn {
@@ -435,7 +435,7 @@ fn produce(generator: fn) -> Channel {
 }
 
 /// Consume all values from a channel, calling handler for each one.
-fn consume(ch: Channel, handler: fn) -> void {
+fn consume(ch: Channel, handler: fn(i64)) -> void {
     while true {
         let v = recv(ch.raw)
         handler(v)

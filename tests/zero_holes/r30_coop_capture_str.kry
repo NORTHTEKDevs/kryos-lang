@@ -1,0 +1,17 @@
+// expect-out: task sees [secret] | main has OTHER
+// G4 round 30: a `str` captured by a `coop_spawn` task was freed before the task ran (JIT).
+fn helper() {
+    let s: str = "sec" + "ret"
+    coop_spawn({
+        println("task sees [" + s + "]")
+    })
+}
+fn other() -> str {
+    return "OTH" + "ER"
+}
+fn main() {
+    helper()
+    let k = other()
+    coop_run()
+    println("main has " + k)
+}

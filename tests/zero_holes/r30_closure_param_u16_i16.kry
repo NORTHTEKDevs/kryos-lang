@@ -1,0 +1,13 @@
+// expect-out: -150 | 32500 | 1.25
+// G4 round 30: `i16` stays signed, `u16` unsigned, `f64` unchanged through an unannotated closure parameter.
+fn first<T, U>(arr: [T], f: fn(T) -> U) -> U {
+    return f(arr[0])
+}
+fn main() {
+    let a: [i16] = [-300]
+    println(to_string(first(a, |v| v / 2)))
+    let b: [u16] = [65000]
+    println(to_string(first(b, |v| v / 2)))
+    let d: [f64] = [2.5]
+    println(to_string(first(d, |v| v / 2.0)))
+}
