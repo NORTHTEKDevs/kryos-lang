@@ -308,6 +308,22 @@ pub struct TypeChecker {
     let_f32_checks: Vec<(Span, Type)>,
     /// G4 round 30: the scope depth outside each enclosing threaded `parallel for` body.
     parallel_for_depths: Vec<usize>,
+    /// G4 round 31: indirect writes out of a threaded `parallel for`. `pw_facts`: (function or
+    /// method name, root variable) pairs the body writes in a way its caller sees (an in-place
+    /// builtin, or a store through an index); `pw_edges`: (function, root) passed to (callee,
+    /// parameter); `pw_closures` / `pw_closure_edges` / `pw_closure_calls`: the same for named
+    /// closures and their captures; `pw_lambdas`: the enclosing closures (scope depth, name,
+    /// writes a capture); `pw_checks` / `pw_closure_checks`: calls in a threaded body that pass
+    /// an outer variable / call an outer closure, judged once every body is checked.
+    pw_facts: std::collections::HashSet<(String, String)>,
+    pw_edges: Vec<((String, String), (String, String))>,
+    pw_closures: std::collections::HashSet<String>,
+    pw_closure_edges: Vec<(String, (String, String))>,
+    pw_closure_calls: Vec<(String, String)>,
+    pw_lambdas: Vec<(usize, Option<String>, bool)>,
+    pw_pending_closure: Option<String>,
+    pw_checks: Vec<(String, String, Span, String)>,
+    pw_closure_checks: Vec<(String, Span)>,
     /// G4-N1: indexes into a container whose type was unknown when checked:
     /// (container, index, result, span).
     deferred_indexes: Vec<(Type, Type, Type, Span)>,
@@ -1346,6 +1362,15 @@ impl TypeChecker {
             actor_param_vars: Vec::new(),
             let_f32_checks: Vec::new(),
             parallel_for_depths: Vec::new(),
+            pw_facts: std::collections::HashSet::new(),
+            pw_edges: Vec::new(),
+            pw_closures: std::collections::HashSet::new(),
+            pw_closure_edges: Vec::new(),
+            pw_closure_calls: Vec::new(),
+            pw_lambdas: Vec::new(),
+            pw_pending_closure: None,
+            pw_checks: Vec::new(),
+            pw_closure_checks: Vec::new(),
             deferred_indexes: Vec::new(),
             generic_reqs: std::collections::HashMap::new(),
             req_events: Vec::new(),
@@ -5339,7 +5364,63 @@ impl TypeChecker {
 
     /// G4-N1: record the resolved types of un-annotated lambda parameters so
     /// MIR can type the closure's params instead of defaulting them to i64.
+    /// G4 round 31: a call in a threaded `parallel for` body that hands an outer variable to a
+    /// parameter the callee writes (directly or through further calls), or calls an outer
+    /// closure that writes what it captured, wrote the worker's copy: the write was lost (E0110).
+    fn check_parallel_indirect_writes(&mut self) {
+        let mut written = std::mem::take(&mut self.pw_facts);
+        let edges = std::mem::take(&mut self.pw_edges);
+        loop {
+            let before = written.len();
+            for (from, to) in &edges {
+                if written.contains(to) && !written.contains(from) {
+                    written.insert(from.clone());
+                }
+            }
+            if written.len() == before {
+                break;
+            }
+        }
+        let mut closures = std::mem::take(&mut self.pw_closures);
+        for (c, to) in std::mem::take(&mut self.pw_closure_edges) {
+            if written.contains(&to) {
+                closures.insert(c);
+            }
+        }
+        let calls = std::mem::take(&mut self.pw_closure_calls);
+        loop {
+            let before = closures.len();
+            for (c, callee) in &calls {
+                if closures.contains(callee) && !closures.contains(c) {
+                    closures.insert(c.clone());
+                }
+            }
+            if closures.len() == before {
+                break;
+            }
+        }
+        for (callee, pname, span, var) in std::mem::take(&mut self.pw_checks) {
+            if written.contains(&(callee.clone(), pname)) {
+                self.error_with_code(
+                    format!("`{callee}` writes the `{var}` passed to it, but `{var}` is declared outside this `parallel for`, whose body runs on worker threads over copies of the variables it uses, so the write would be lost; collect the results through a channel, an atomic or an actor, or use a plain `for`"),
+                    span,
+                    kryos_errors::codes::E0110,
+                );
+            }
+        }
+        for (name, span) in std::mem::take(&mut self.pw_closure_checks) {
+            if closures.contains(&name) {
+                self.error_with_code(
+                    format!("the closure `{name}` writes a variable it captured, but it is called inside a `parallel for`, whose body runs on worker threads over copies of the variables it uses, so the write would be lost; collect the results through a channel, an atomic or an actor, or use a plain `for`"),
+                    span,
+                    kryos_errors::codes::E0110,
+                );
+            }
+        }
+    }
+
     fn check_late_reqs(&mut self) {
+        self.check_parallel_indirect_writes();
         let mut seen = std::collections::HashSet::new();
         for (t, kind, sp) in std::mem::take(&mut self.late_reqs) {
             // Ordering has its own late check (`check_pending_order`).
@@ -6700,6 +6781,7 @@ impl TypeChecker {
                 // pre-bind `name` before checking its own body.
                 if pattern.is_none() && matches!(value, Some(Expr::Lambda { .. })) {
                     self.pending_self_recursive_name = Some(name.clone());
+                    self.pw_pending_closure = Some(name.clone());
                 }
                 // See `suppress_array_elem_unify`: a `[dyn Trait]` annotation
                 // over an array literal is already rejected (E0110) by
@@ -6974,7 +7056,7 @@ impl TypeChecker {
                         );
                     }
                 }
-                self.note_parallel_write(target, *span);
+                self.note_parallel_write(target, *span, false);
                 let target_ty = self.infer_expr(target);
                 let mut value_ty = self.infer_expr_in(value, &target_ty);
                 self.check_int_literal_range(&target_ty, value, *span);
@@ -10703,12 +10785,30 @@ impl TypeChecker {
     /// variable declared outside it (assignment, or `push` / `pop` / `sort` /
     /// `reverse` / `insert` / `map_delete` on it) went to the worker's snapshot
     /// and was lost (E0110).
-    fn note_parallel_write(&mut self, target: &Expr, span: Span) {
-        let Some(&outer) = self.parallel_for_depths.last() else { return };
+    fn note_parallel_write(&mut self, target: &Expr, span: Span, in_place: bool) {
         let mut root = target;
+        let mut through_index = false;
         while let Expr::FieldAccess { object, .. } | Expr::IndexAccess { object, .. } = root {
+            through_index |= matches!(root, Expr::IndexAccess { .. });
             root = object;
         }
+        // G4 round 31: what a caller sees -- an in-place builtin or a store through an index
+        // (a whole-variable or field assignment writes the callee's own copy).
+        if in_place || through_index {
+            if let Expr::Identifier { name, .. } = root {
+                if let Some(f) = self.current_function_name.clone() {
+                    self.pw_facts.insert((f, name.clone()));
+                }
+                if let Some(d) = self.env.var_depth(name) {
+                    for l in self.pw_lambdas.iter_mut() {
+                        if d < l.0 {
+                            l.2 = true;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(&outer) = self.parallel_for_depths.last() else { return };
         if let Expr::Identifier { name, .. } = root {
             if self.env.var_depth(name).is_some_and(|d| d < outer) {
                 self.error_with_code(
@@ -10720,19 +10820,86 @@ impl TypeChecker {
         }
     }
 
+    /// G4 round 31: record a call's argument flow for `check_parallel_indirect_writes`:
+    /// argument `arg` lands in the callee's parameter `pname`.
+    fn note_param_flow(&mut self, callee: &str, pname: &str, arg: &Expr, span: Span) {
+        let mut root = arg;
+        while let Expr::FieldAccess { object, .. } | Expr::IndexAccess { object, .. } = root {
+            root = object;
+        }
+        let Expr::Identifier { name, .. } = root else { return };
+        let to = (callee.to_string(), pname.to_string());
+        if let Some(f) = self.current_function_name.clone() {
+            self.pw_edges.push(((f, name.clone()), to.clone()));
+        }
+        let d = self.env.var_depth(name);
+        for l in &self.pw_lambdas {
+            if let (Some(c), Some(d)) = (&l.1, d) {
+                if d < l.0 {
+                    self.pw_closure_edges.push((c.clone(), to.clone()));
+                }
+            }
+        }
+        if let (Some(&outer), Some(d)) = (self.parallel_for_depths.last(), d) {
+            if d < outer {
+                self.pw_checks.push((callee.to_string(), pname.to_string(), span, name.clone()));
+            }
+        }
+    }
+
     pub fn infer_expr(&mut self, expr: &Expr) -> Type {
-        if !self.parallel_for_depths.is_empty() {
+        {
             const WRITES: &[&str] = &["push", "pop", "sort", "reverse", "insert", "map_delete", "map_set"];
             match expr {
                 Expr::FnCall { callee, args, span } => {
                     if let Expr::Identifier { name, .. } = callee.as_ref() {
-                        if WRITES.contains(&name.as_str()) && !args.is_empty() && self.env.lookup_var(name).is_none() {
-                            self.note_parallel_write(&args[0], *span);
+                        if self.env.lookup_var(name).is_some() {
+                            // A call through a closure variable.
+                            let d = self.env.var_depth(name);
+                            if let (Some(&outer), Some(d)) = (self.parallel_for_depths.last(), d) {
+                                if d < outer {
+                                    self.pw_closure_checks.push((name.clone(), *span));
+                                }
+                            }
+                            for l in &self.pw_lambdas {
+                                if let (Some(c), Some(d)) = (&l.1, d) {
+                                    if d < l.0 {
+                                        self.pw_closure_calls.push((c.clone(), name.clone()));
+                                    }
+                                }
+                            }
+                        } else if WRITES.contains(&name.as_str()) && !args.is_empty() {
+                            self.note_parallel_write(&args[0], *span, true);
+                        } else if let Some(names) = self
+                            .env
+                            .lookup_function(name)
+                            .filter(|s| s.own_cap_var != self.builtin_cap_var)
+                            .map(|s| s.params.iter().map(|(n, _)| n.clone()).collect::<Vec<String>>())
+                        {
+                            for (a, p) in args.iter().zip(names.iter()) {
+                                self.note_param_flow(name, p, a, *span);
+                            }
                         }
                     }
                 }
                 Expr::MethodCall { object, method, span, .. } if WRITES.contains(&method.as_str()) => {
-                    self.note_parallel_write(object, *span);
+                    self.note_parallel_write(object, *span, true);
+                }
+                Expr::MethodCall { object, method, args, span, .. } => {
+                    self.note_param_flow(method, "self", object, *span);
+                    let mut names: Vec<String> = Vec::new();
+                    if let Expr::Identifier { name, .. } = object.as_ref() {
+                        if let Some(t) = self.env.lookup_var(name).cloned() {
+                            if let Type::Struct { name: sn, .. } = self.engine.resolve(&t) {
+                                if let Some(sig) = self.env.lookup_method(&sn, method) {
+                                    names = sig.params.iter().map(|(n, _)| n.clone()).filter(|n| n != "self").collect();
+                                }
+                            }
+                        }
+                    }
+                    for (a, p) in args.iter().zip(names.iter()) {
+                        self.note_param_flow(method, p, a, *span);
+                    }
                 }
                 _ => {}
             }
@@ -13535,6 +13702,8 @@ impl TypeChecker {
                     );
                 }
 
+                let pw_name = self.pw_pending_closure.take();
+                self.pw_lambdas.push((self.env.depth(), pw_name, false));
                 self.env.push_scope();
                 for (param, ty) in params.iter().zip(param_types.iter()) {
                     self.env.define_var(param.name.clone(), ty.clone());
@@ -13543,6 +13712,9 @@ impl TypeChecker {
                 let body_ty = self.infer_expr(body);
                 let lambda_caps = self.cap_accum_stack.pop().unwrap_or_else(crate::ty::CapRow::empty);
                 self.env.pop_scope();
+                if let Some((_, Some(n), true)) = self.pw_lambdas.pop() {
+                    self.pw_closures.insert(n);
+                }
                 self.engine.unfreeze_rows(frozen_rows);
 
                 // C01: a parameter whose type only became a container of
@@ -14889,6 +15061,16 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashSet::new());
     /// Every builtin function name the checker registers (filled once).
     static BUILTIN_FN_NAMES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// G4 round 31: the parameter positions each builtin declares `i64`.
+    static BUILTIN_I64_PARAMS: std::cell::RefCell<std::collections::HashMap<String, Vec<usize>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// The positions of the parameters the builtin `name` declares as `i64`
+/// (MIR widens an unsigned narrow argument there with a zero extension).
+pub fn builtin_i64_param_positions(name: &str) -> Vec<usize> {
+    let _ = builtin_function_names();
+    BUILTIN_I64_PARAMS.with(|b| b.borrow().get(name).cloned().unwrap_or_default())
 }
 
 /// Record that the program's root module sees a function of its own named
@@ -17931,6 +18113,23 @@ fn type_check_with_lambda_params_inner(
         if b.borrow().is_empty() {
             let mut names = checker.env.function_names();
             names.sort();
+            BUILTIN_I64_PARAMS.with(|p| {
+                let mut p = p.borrow_mut();
+                for n in &names {
+                    if let Some(sig) = checker.env.lookup_function(n) {
+                        let pos: Vec<usize> = sig
+                            .params
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, (_, t))| matches!(t, Type::I64))
+                            .map(|(i, _)| i)
+                            .collect();
+                        if !pos.is_empty() {
+                            p.insert(n.clone(), pos);
+                        }
+                    }
+                }
+            });
             *b.borrow_mut() = names;
         }
     });

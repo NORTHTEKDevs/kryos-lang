@@ -1,0 +1,15 @@
+// expect-out: Ok(in) | Ok(b) | true | Ok(3) | Ok(1.5)
+// G4 round 31: the generic Result combinators on ordinary programs.
+use std::result::{Result, Ok, Err, flatten, display, contains, contains_err, and_res, or_res}
+fn main() {
+    let r: Result<Result<str, str>, str> = Ok(Ok("in"))
+    println(display(flatten(r)))
+    let a: Result<i64, str> = Ok(1)
+    let b: Result<str, str> = Ok("b")
+    println(display(and_res(a, b)))
+    let e: Result<i64, str> = Err("x" + "y")
+    println(to_string(contains_err(e, "xy")))
+    println(display(or_res(e, Ok(3))))
+    let f: Result<f64, str> = Ok(1.5)
+    println(display(f))
+}

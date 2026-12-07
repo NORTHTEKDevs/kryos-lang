@@ -1,0 +1,9 @@
+// expect-out: 97 | 97
+// G4 round 31: a u8 argument to a builtin's i64 parameter was sign-extended (200 read as -56).
+use std::string::{repeat}
+fn main() {
+    let b: u8 = 200
+    let s: str = repeat("a", 300)
+    println(to_string(byte_at(s, b)))
+    println(to_string(byte_at(s, 200)))
+}

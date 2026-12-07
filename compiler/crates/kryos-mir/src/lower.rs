@@ -2772,6 +2772,7 @@ pub fn lower_module_with_lambda_params(
     // (`shared` handles: `kryos_mir::shared_own::own_shared_refs_module`, run by
     // the driver on the finished module.)
     widen_unsigned_map_keys(&mut functions);
+    widen_unsigned_int_args(&mut functions);
     coerce_sinks(&mut functions, &ctx.struct_defs, &ctx.enum_defs);
     canonicalize_tuple_int_slots(&mut functions, &mut ctx.struct_defs, &mut ctx.enum_defs);
     merge_tuple_width_instances(
@@ -4012,6 +4013,81 @@ fn widen_unsigned_map_keys(functions: &mut [MirFunction]) {
                     f.locals.push(MirLocal { id: tmp, name: None, ty: MirType::I64, mutable: false });
                     let src = std::mem::replace(key, Operand::Local(tmp));
                     out.push(Instruction::Assign { dest: tmp, value: RValue::Cast { operand: src, ty: MirType::I64 } });
+                }
+                out.push(inst);
+            }
+            f.blocks[bi].instructions = out;
+        }
+    }
+}
+
+/// G4 round 31: the same sign-extension bug at every other place an unsigned
+/// narrow integer meets a 64-bit integer the runtime reads: an index
+/// (`xs[b]`, `xs[b] = v`), a range bound, a channel `send`, and a builtin's
+/// `i64` parameter (`byte_at(s, b)`, `substr(s, 0, b)`): `u8` 200 became -56
+/// (out of bounds, a wrong byte, a wrong value received). Each is widened by
+/// an explicit `Cast` (zero extension for unsigned sources).
+fn widen_unsigned_int_args(functions: &mut [MirFunction]) {
+    let user: std::collections::HashSet<String> = functions.iter().map(|f| f.name.clone()).collect();
+    let narrow_unsigned = |locals: &[MirLocal], op: &Operand| -> bool {
+        match op {
+            Operand::Local(id) => locals
+                .iter()
+                .find(|l| l.id == *id)
+                .is_some_and(|l| matches!(l.ty, MirType::U8 | MirType::U16 | MirType::U32)),
+            Operand::Constant(_) => false,
+        }
+    };
+    for f in functions.iter_mut() {
+        for bi in 0..f.blocks.len() {
+            let old = std::mem::take(&mut f.blocks[bi].instructions);
+            let mut out = Vec::with_capacity(old.len());
+            for mut inst in old {
+                let mut slots: Vec<&mut Operand> = Vec::new();
+                let mut send_val: Option<&mut LocalId> = None;
+                match &mut inst {
+                    Instruction::Assign { value, .. } => match value {
+                        RValue::Index { index, .. } => slots.push(index),
+                        RValue::Range { start, end, .. } => {
+                            slots.extend(start.iter_mut());
+                            slots.extend(end.iter_mut());
+                        }
+                        RValue::Call { func, args } => {
+                            if func == "kryos_array_set" && args.len() >= 2 {
+                                slots.push(&mut args[1]);
+                            } else if !user.contains(func.as_str()) {
+                                let pos = kryos_types::check::builtin_i64_param_positions(func);
+                                for (i, a) in args.iter_mut().enumerate() {
+                                    if pos.contains(&i) {
+                                        slots.push(a);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                    Instruction::Send { value, .. } => send_val = Some(value),
+                    _ => {}
+                }
+                for op in slots {
+                    if !narrow_unsigned(&f.locals, op) {
+                        continue;
+                    }
+                    let tmp = LocalId(f.locals.len() as u32);
+                    f.locals.push(MirLocal { id: tmp, name: None, ty: MirType::I64, mutable: false });
+                    let src = std::mem::replace(op, Operand::Local(tmp));
+                    out.push(Instruction::Assign { dest: tmp, value: RValue::Cast { operand: src, ty: MirType::I64 } });
+                }
+                if let Some(v) = send_val {
+                    if narrow_unsigned(&f.locals, &Operand::Local(*v)) {
+                        let tmp = LocalId(f.locals.len() as u32);
+                        f.locals.push(MirLocal { id: tmp, name: None, ty: MirType::I64, mutable: false });
+                        out.push(Instruction::Assign {
+                            dest: tmp,
+                            value: RValue::Cast { operand: Operand::Local(*v), ty: MirType::I64 },
+                        });
+                        *v = tmp;
+                    }
                 }
                 out.push(inst);
             }

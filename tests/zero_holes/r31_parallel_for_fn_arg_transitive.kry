@@ -1,0 +1,15 @@
+// expect-check: E0110
+// G4 round 31: the write reaches the array through a second helper and an index store.
+fn setat(ys: [i64], i: i64) {
+    ys[i] = i
+}
+fn fill(xs: [i64], i: i64) {
+    setat(xs, i)
+}
+fn main() {
+    let mut xs: [i64] = [0, 0, 0, 0]
+    parallel for i in range(0, 4) {
+        fill(xs, i)
+    }
+    println(to_string(xs[3]))
+}

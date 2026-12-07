@@ -1,0 +1,10 @@
+// expect-check: E0110
+// G4 round 31: a closure that pushes into a captured array, called in a threaded parallel for (writes lost).
+fn main() {
+    let mut xs: [i64] = []
+    let add = |v: i64| { push(xs, v) }
+    parallel for i in range(0, 100) {
+        add(i)
+    }
+    println(to_string(len(xs)))
+}

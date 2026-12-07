@@ -1,0 +1,32 @@
+// expect-out: 4950 | 9
+// G4 round 31: read-only helpers, methods and closures over outer values stay legal in a parallel for.
+use std::sync::{atomic_int}
+struct Box2 {
+    v: [i64]
+}
+impl Box2 {
+    fn at(self, i: i64) -> i64 {
+        return self.v[i]
+    }
+}
+fn get(xs: [i64], i: i64) -> i64 {
+    return xs[i]
+}
+fn main() {
+    let mut xs: [i64] = []
+    let mut k: i64 = 0
+    while k < 100 {
+        xs = push(xs, k)
+        k = k + 1
+    }
+    let b: Box2 = Box2 { v: xs }
+    let dbl = |v: i64| v * 2
+    let total = atomic_int(0)
+    parallel for i in range(0, 100) {
+        let w = get(xs, i) + b.at(i) - dbl(i) + i
+        total.fetch_add(w)
+    }
+    sleep(300)
+    println(to_string(total.load()))
+    println(to_string(get(xs, 9)))
+}

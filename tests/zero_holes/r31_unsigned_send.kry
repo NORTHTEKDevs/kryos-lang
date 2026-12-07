@@ -1,0 +1,11 @@
+// expect-out: 4000000000 | 200
+// G4 round 31: a u32 / u8 sent on a channel was received sign-extended (and AOT failed to build).
+fn main() {
+    let ch = chan()
+    let z: u32 = 4000000000
+    let b: u8 = 200
+    send(ch, z)
+    send(ch, b)
+    println(to_string(recv(ch)))
+    println(to_string(recv(ch)))
+}

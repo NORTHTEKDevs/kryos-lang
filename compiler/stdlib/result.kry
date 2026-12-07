@@ -184,7 +184,9 @@ fn or_else<T, E, F>(r: Result<T, E>, f: fn(E) -> Result<T, F>) -> Result<T, F> {
 // --- Combining ---------------------------------------------------------------
 
 /// Logical AND: if both are Ok, return the second. Otherwise first Err.
-fn and_res(a: Result, b: Result) -> Result {
+/// (G4 round 31: the combinators below were bare `Result`, so a typed
+/// payload was compared, printed or dereferenced as an integer.)
+fn and_res<T, U, E>(a: Result<T, E>, b: Result<U, E>) -> Result<U, E> {
     return match a {
         Result.Ok(_) => b,
         Result.Err(e) => Result.Err(e),
@@ -192,7 +194,7 @@ fn and_res(a: Result, b: Result) -> Result {
 }
 
 /// Logical OR: if either is Ok, return the first Ok. Otherwise last Err.
-fn or_res(a: Result, b: Result) -> Result {
+fn or_res<T, E>(a: Result<T, E>, b: Result<T, E>) -> Result<T, E> {
     return match a {
         Result.Ok(v) => Result.Ok(v),
         Result.Err(_) => b,
@@ -200,17 +202,9 @@ fn or_res(a: Result, b: Result) -> Result {
 }
 
 /// Flatten a nested Result(Result(T, E), E) into Result(T, E).
-fn flatten(r: Result) -> Result {
+fn flatten<T, E>(r: Result<Result<T, E>, E>) -> Result<T, E> {
     return match r {
-        Result.Ok(inner) => {
-            if is_ok(inner) {
-                return inner
-            }
-            if is_err(inner) {
-                return inner
-            }
-            return Result.Ok(inner)
-        },
+        Result.Ok(inner) => inner,
         Result.Err(e) => Result.Err(e),
     }
 }
@@ -262,7 +256,7 @@ fn inspect_err<T, E>(r: Result<T, E>, f: fn(E)) -> Result<T, E> {
 }
 
 /// Convert to a human-readable string.
-fn display(r: Result) -> str {
+fn display<T, E>(r: Result<T, E>) -> str {
     return match r {
         Result.Ok(v) => "Ok(" + to_string(v) + ")",
         Result.Err(e) => "Err(" + to_string(e) + ")",
@@ -270,7 +264,7 @@ fn display(r: Result) -> str {
 }
 
 /// True if the result contains the given Ok value.
-fn contains(r: Result, val: any) -> bool {
+fn contains<T, E>(r: Result<T, E>, val: T) -> bool {
     return match r {
         Result.Ok(v) => v == val,
         Result.Err(_) => false,
@@ -278,7 +272,7 @@ fn contains(r: Result, val: any) -> bool {
 }
 
 /// True if the result contains the given Err value.
-fn contains_err(r: Result, val: any) -> bool {
+fn contains_err<T, E>(r: Result<T, E>, val: E) -> bool {
     return match r {
         Result.Ok(_) => false,
         Result.Err(e) => e == val,
