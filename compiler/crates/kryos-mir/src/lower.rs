@@ -6281,7 +6281,15 @@ fn global_hold_pool(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> Vec<GlobalHo
         | ast::Stmt::If { .. } => format!("{stmt:?}"),
         _ => return Vec::new(),
     };
-    if !(text.contains("FnCall {") || text.contains("MethodCall {") || text.contains("PipeExpr {")) {
+    let calls = |t: &str| t.contains("FnCall {") || t.contains("MethodCall {") || t.contains("PipeExpr {");
+    // G4 round 40: reading a global whose initializer has not run yet runs
+    // it there, so a global whose initializer calls something counts as a
+    // call (`g + h` with `h`'s initializer reassigning `g`).
+    if !calls(&text)
+        && !ctx.mutable_globals.iter().any(|(name, (_, init))| {
+            text.contains(&format!("Identifier {{ name: {name:?},")) && calls(&format!("{init:?}"))
+        })
+    {
         return Vec::new();
     }
     let mut wanted: Vec<(String, MirType, bool)> = Vec::new();
@@ -7831,13 +7839,38 @@ fn global_arm_retain(ctx: &LoweringContext, name: &str) -> Option<&'static str> 
 /// (or argument) holding it can release it. The arm left a borrowed value
 /// beside the fresh ones, and the fresh ones leaked.
 fn retain_global_arm(ctx: &mut LoweringContext, body: &ast::Expr, val: &Operand) {
-    let (ast::Expr::Identifier { name, .. }, Operand::Local(t)) = (body, val) else { return };
+    let Operand::Local(t) = val else { return };
+    let Some(name) = arm_tail_name(body) else { return };
     let Some(rf) = global_arm_retain(ctx, name) else { return };
     let sink = ctx.alloc_temp(MirType::I64);
     ctx.emit(Instruction::Assign {
         dest: sink,
         value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(*t)] },
     });
+}
+
+/// The bare name a match arm's value is: the arm itself (`0 => g`) or the
+/// tail of its block (`0 => { let t = k  g }`, G4 round 40), unless the
+/// block binds that name itself (then the tail is the block's own local).
+fn arm_tail_name(body: &ast::Expr) -> Option<&str> {
+    match body {
+        ast::Expr::Identifier { name, .. } => Some(name.as_str()),
+        ast::Expr::Block { block, .. } => {
+            let Some((ast::Stmt::Expr { expr, .. }, rest)) = block.stmts.split_last() else {
+                return None;
+            };
+            let name = arm_tail_name(expr)?;
+            let quoted = format!("{name:?}");
+            let shadows = rest.iter().any(|s| match s {
+                ast::Stmt::Let { name: n, pattern, .. } => {
+                    n == name || pattern.as_ref().is_some_and(|p| format!("{p:?}").contains(&quoted))
+                }
+                _ => false,
+            });
+            if shadows { None } else { Some(name) }
+        }
+        _ => None,
+    }
 }
 
 /// Is `e` a place rooted at a NAMED variable -- a local or a mutable global

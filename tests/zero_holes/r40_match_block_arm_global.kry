@@ -1,0 +1,16 @@
+// expect-out: a1
+// G4 round 40: a `match` arm that is a block ending in a bare global (`1 => { let t = k
+// g }`) took no reference of its own (R39 covered only a bare `g` arm), so the owned result
+// slot released the global's value.
+let mut g: [str] = ["a" + "1"]
+fn fresh() -> [str] { return ["f" + "f"] }
+fn main() {
+    let k = len(args())
+    let r = match k { 1 => {
+        let t = k + 1
+        g
+    }, _ => fresh() }
+    g = ["b" + "2"]
+    let junk: [str] = ["j" + "1"]
+    println(r[0])
+}

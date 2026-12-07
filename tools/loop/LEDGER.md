@@ -14211,3 +14211,13 @@ Reproduced independently before fixing with the worktree binary: one memory-safe
 - Ruling: `while` conditions and `for` iterables get no hold pool (the condition is re-evaluated each iteration, and `for` already iterates the array it started with). Cost if wrong: `while g[f()] > 0` with `f` reassigning `g` stays exposed; listed for round 40.
 - Final: minor (deferred): an uncaught exception propagating out of a function leaks the statement's holders (the process is about to exit with 101 unless an outer `try` catches it, in which case the held values leak once).
 - Final: minor (deferred): `g = g + f()` on a string global loses the in-place append fast path while a holder keeps the old value alive (performance only).
+
+## v1.4 G4 verifier round 40 (2026-12-07)
+
+Reproduced independently before fixing with the worktree binary: two bypasses of the R39 fixes, both use-after-free on every backend. Pinned by `tests/zero_holes/r40_*` (7 fixtures, 3 backends); the six fix fixtures failed on the round-39 binary (cbdf3cab), and the shadowing control passed on it and still passes.
+
+- R40-1 (MS): the R39 per-statement hold applied only to statements that call something, but reading a global whose initializer has not run yet runs it at that read. `let r = g + h` (in a function an earlier initializer calls, or in any `@test`, where every global is initialized at its first read) left `g` unheld while `h`'s initializer reassigned `g`, so `r` read another array (`[70, 71, 72, 5]`; under `kryos test` raw heap addresses, with the test passing). Fix: a read of a global whose initializer calls something counts as a call for the hold.
+- R40-2 (MS): the R39 match-arm reference covered a bare global arm (`1 => g`) but not a block arm whose tail is the global (`1 => { let t = k  g }`), so the owned result slot released the global's value (a later allocation reused it; a loop of such reads emptied the global, then indexing panicked). Fix: the arm's value name is taken through block tails, unless the block binds that name itself.
+- Measurements: the three block-arm shapes (let, unused-arm let, builtin argument) over 20k iterations with a 16 KB fresh arm peak at 4.8 MB on both AOT backends; `g + h` over 200k iterations with `g` reassigned each time peaks at 4.6 MB.
+- Ruling: whether an initializer "calls something" is read from its AST (any function, method or pipe call) - cost if wrong: an initializer that runs user code without a call expression (none known: operators and literals do not) would leave the statement unheld.
+- Final: minor (deferred, already noted R38): an initializer that throws inside `try` makes the next read panic with "read during its own initialization" (clean panic, misleading message).

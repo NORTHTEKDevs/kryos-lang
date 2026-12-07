@@ -1,0 +1,19 @@
+// expect-test: 1 passed
+// G4 round 40: a statement with no call skipped the R39 global hold, but reading a global whose
+// initializer has not run yet runs it there; that initializer reassigned another global the
+// statement had already read, which was then freed (`g + h` read another array).
+let mut g: [i64] = [1, 2, 3]
+let mut keep: [[i64]] = []
+fn mk() -> [i64] {
+    g = [9]
+    keep = push(keep, [70, 71, 72])
+    keep = push(keep, [80, 81, 82])
+    return [5]
+}
+let h: [i64] = mk()
+@test
+fn t1() {
+    let r = g + h
+    assert_eq(to_string(r), "[1, 2, 3, 5]")
+}
+fn main() { }
