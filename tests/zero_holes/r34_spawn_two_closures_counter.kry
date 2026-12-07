@@ -1,0 +1,25 @@
+// expect-check: E0110
+// G4 round 34: two closures incrementing one captured map entry from two threads lost updates.
+fn main() {
+    let mut m: map<str, i64> = {"k": 0}
+    let a = |v: i64| { m["k"] = m["k"] + 1
+        return 0 }
+    let b = |v: i64| { m["k"] = m["k"] + 1
+        return 0 }
+    let ch = chan()
+    spawn {
+        for k in range(0, 1000) {
+            a(k)
+        }
+        send(ch, 1)
+    }
+    spawn {
+        for k in range(0, 1000) {
+            b(k)
+        }
+        send(ch, 1)
+    }
+    recv(ch)
+    recv(ch)
+    println(to_string(m["k"]))
+}

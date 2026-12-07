@@ -1,0 +1,18 @@
+// expect-out: 3 | 3
+// G4 round 34 (OK case): a map-writing closure that never reaches a thread (called directly and
+// passed to a function) keeps the documented write-through.
+fn each(xs: [i64], f: fn(i64) -> i64) {
+    for x in xs {
+        f(x)
+    }
+}
+fn main() {
+    let mut m: map<i64, i64> = {}
+    let put = |v: i64| { m[v] = v
+        return 0 }
+    put(1)
+    each([2, 3], put)
+    println(to_string(len(m)))
+    m[3] = 9
+    println(to_string(len(m)))
+}

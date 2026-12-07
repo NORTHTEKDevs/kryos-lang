@@ -328,6 +328,29 @@ pub struct TypeChecker {
     /// `let f = w` aliases of a named function (same key).
     pw_closure_params: std::collections::HashMap<String, Vec<String>>,
     pw_fn_alias: std::collections::HashMap<String, String>,
+    /// G4 round 34: closures shared with another thread. A closure value referenced inside a
+    /// `spawn` / threaded `parallel for` body runs on that thread, and its by-reference
+    /// captures (a map written by key, an array grown in place, anything it only reads) are the
+    /// SAME values the creating function still holds. `sh_refs`: every local variable reference
+    /// (function, name, scope depth, span); `sh_marks`: reference span -> 1 written in place,
+    /// 2 rebound / written whole (a closure then owns a moved copy); `sh_argflows`: a reference
+    /// passed to (callee, parameter), written if that parameter is; `sh_lams`: closures
+    /// (function, span, capture depth); `sh_threads`: thread bodies (function, span, a variable
+    /// of lower depth crosses in); `sh_binds`: `let c = |..|` / `c = |..|` (function, name, depth,
+    /// closure span); `sh_loops`: loop bodies.
+    sh_refs: Vec<(String, String, usize, Span)>,
+    sh_marks: std::collections::HashMap<(u32, u32), u8>,
+    sh_argflows: Vec<((u32, u32), (String, String))>,
+    sh_lams: Vec<(String, Span, usize)>,
+    sh_threads: Vec<(String, Span, usize)>,
+    sh_binds: Vec<(String, String, usize, Span)>,
+    sh_loops: Vec<(String, Span)>,
+    /// G4 round 34: values stored into a variable (`let h = H { f: a }`, `h = [a]`, `h.f = a`,
+    /// `push(h, a)`): (function, variable, depth, value span) - a closure reaching a thread
+    /// through that variable. `sh_callees`: reference spans that are the callee of a call.
+    sh_lets: Vec<(String, String, usize, Span)>,
+    sh_flow_log: Vec<((u32, u32), (String, String))>,
+    sh_callees: std::collections::HashSet<(u32, u32)>,
     /// G4-N1: indexes into a container whose type was unknown when checked:
     /// (container, index, result, span).
     deferred_indexes: Vec<(Type, Type, Type, Span)>,
@@ -1377,6 +1400,16 @@ impl TypeChecker {
             pw_closure_checks: Vec::new(),
             pw_closure_params: std::collections::HashMap::new(),
             pw_fn_alias: std::collections::HashMap::new(),
+            sh_refs: Vec::new(),
+            sh_marks: std::collections::HashMap::new(),
+            sh_argflows: Vec::new(),
+            sh_lams: Vec::new(),
+            sh_threads: Vec::new(),
+            sh_binds: Vec::new(),
+            sh_loops: Vec::new(),
+            sh_lets: Vec::new(),
+            sh_flow_log: Vec::new(),
+            sh_callees: std::collections::HashSet::new(),
             deferred_indexes: Vec::new(),
             generic_reqs: std::collections::HashMap::new(),
             req_events: Vec::new(),
@@ -5414,12 +5447,217 @@ impl TypeChecker {
                 );
             }
         }
+        self.check_shared_closures(&written);
         for (key, span) in std::mem::take(&mut self.pw_closure_checks) {
             if closures.contains(&key) {
                 let name = key.split('|').nth(2).unwrap_or("").to_string();
                 self.error_with_code(
                     format!("the closure `{name}` writes a variable it captured, but it is called inside a `parallel for`, whose body runs on worker threads over copies of the variables it uses, so the write would be lost; collect the results through a channel, an atomic or an actor, or use a plain `for`"),
                     span,
+                    kryos_errors::codes::E0110,
+                );
+            }
+        }
+    }
+
+    /// G4 round 34: a closure referenced inside a thread body (`spawn`, threaded `parallel for`)
+    /// runs on that thread against the variables it captured by reference, which the creating
+    /// function still holds: a map written by key on both sides segfaulted, and two closures over
+    /// one map lost updates (each takes only its own lock). Rejected when the closure writes such
+    /// a capture in place and the variable is used again after the thread starts (or by another
+    /// closure), or the closure reads it and it is written there.
+    fn check_shared_closures(&mut self, written: &std::collections::HashSet<(String, String)>) {
+        let mut marks = std::mem::take(&mut self.sh_marks);
+        self.sh_flow_log = self.sh_argflows.clone();
+        for (k, to) in std::mem::take(&mut self.sh_argflows) {
+            if written.contains(&to) {
+                let e = marks.entry(k).or_insert(0);
+                if *e == 0 {
+                    *e = 1;
+                }
+            }
+        }
+        let refs = std::mem::take(&mut self.sh_refs);
+        let lams = std::mem::take(&mut self.sh_lams);
+        let threads = std::mem::take(&mut self.sh_threads);
+        let binds = std::mem::take(&mut self.sh_binds);
+        let loops = std::mem::take(&mut self.sh_loops);
+        let lets = std::mem::take(&mut self.sh_lets);
+        let callees = std::mem::take(&mut self.sh_callees);
+        let inside = |s: &Span, o: &Span| s.file_id == o.file_id && s.start >= o.start && s.end <= o.end;
+        let mark = |s: &Span| marks.get(&(s.file_id, s.start)).copied().unwrap_or(0);
+        let is_callee = |s: &Span| callees.contains(&(s.file_id, s.start));
+        // A closure can reach a thread through a parameter: `reach` holds the (function,
+        // variable) pairs whose value ends up in a thread body - referenced there, stored into
+        // or captured by one that is, or passed to a parameter that is (a fixpoint).
+        let mut reach: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+        for (tf, tsp, touter) in &threads {
+            for (rf, rv, rd, rsp) in &refs {
+                if rf == tf && *rd < *touter && inside(rsp, tsp) {
+                    reach.insert((rf.clone(), rv.clone()));
+                }
+            }
+        }
+        let mut flows: Vec<((String, String, usize, Span), (String, String))> = Vec::new();
+        for (k, to) in &self.sh_flow_log {
+            if let Some(r) = refs.iter().find(|(_, _, _, sp)| (sp.file_id, sp.start) == *k) {
+                flows.push((r.clone(), to.clone()));
+            }
+        }
+        loop {
+            let before = reach.len();
+            for (lf, lv, _, vsp) in &lets {
+                if reach.contains(&(lf.clone(), lv.clone())) {
+                    for (rf, rv, _, rsp) in &refs {
+                        if rf == lf && inside(rsp, vsp) && !is_callee(rsp) {
+                            reach.insert((rf.clone(), rv.clone()));
+                        }
+                    }
+                }
+            }
+            for (bf, bv, _, lsp) in &binds {
+                if reach.contains(&(bf.clone(), bv.clone())) {
+                    if let Some((_, _, ld)) = lams.iter().find(|(lf, s, _)| lf == bf && s == lsp) {
+                        for (rf, rv, rd, rsp) in &refs {
+                            if rf == bf && *rd < *ld && inside(rsp, lsp) {
+                                reach.insert((rf.clone(), rv.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            for ((rf, rv, _, _), to) in &flows {
+                if reach.contains(to) {
+                    reach.insert((rf.clone(), rv.clone()));
+                }
+            }
+            if reach.len() == before {
+                break;
+            }
+        }
+        // Each argument handed to such a parameter starts a thread at the call.
+        let mut starts = threads.clone();
+        for ((rf, _, rd, rsp), to) in &flows {
+            if reach.contains(to) {
+                starts.push((rf.clone(), *rsp, rd + 1));
+            }
+        }
+        let mut reported: std::collections::HashSet<(u32, u32, String)> = std::collections::HashSet::new();
+        let mut errs: Vec<(String, String, u8, Span)> = Vec::new();
+        for (tf, tsp, touter) in &starts {
+            // Closures that cross into this thread, directly or captured by one that does.
+            let mut work: Vec<(String, usize, Span)> = Vec::new();
+            for (rf, rv, rd, rsp) in &refs {
+                if rf == tf && *rd < *touter && inside(rsp, tsp) {
+                    work.push((rv.clone(), *rd, *rsp));
+                }
+            }
+            let mut seen: std::collections::HashSet<(String, usize)> = std::collections::HashSet::new();
+            while let Some((cv, cd, at)) = work.pop() {
+                if !seen.insert((cv.clone(), cd)) {
+                    continue;
+                }
+                // A value stored into the variable crosses with it (`h.f(1)` for `h = H { f: a }`).
+                for (lf, lv, ld, vsp) in &lets {
+                    if lf == tf && *lv == cv && *ld == cd {
+                        for (rf, rv, rd, rsp) in &refs {
+                            if rf == tf && inside(rsp, vsp) && !is_callee(rsp) {
+                                work.push((rv.clone(), *rd, at));
+                            }
+                        }
+                    }
+                }
+                for (bf, bv, bd, lsp) in &binds {
+                    if bf != tf || *bv != cv || *bd != cd {
+                        continue;
+                    }
+                    let Some((_, _, ldepth)) = lams.iter().find(|(lf, s, _)| lf == tf && s == lsp) else { continue };
+                    let mut caps: std::collections::HashMap<(String, usize), u8> = std::collections::HashMap::new();
+                    for (cf, v, d, csp) in &refs {
+                        if cf == tf && *d < *ldepth && inside(csp, lsp) {
+                            let e = caps.entry((v.clone(), *d)).or_insert(0);
+                            *e = (*e).max(mark(csp));
+                            work.push((v.clone(), *d, at));
+                        }
+                    }
+                    for ((v, d), k) in caps {
+                        if k == 2 || binds.iter().any(|(f2, n2, d2, _)| f2 == tf && *n2 == v && *d2 == d) {
+                            continue;
+                        }
+                        for (of, ov, od, osp) in &refs {
+                            if of != tf || *ov != v || *od != d || inside(osp, lsp) {
+                                continue;
+                            }
+                            // A direct use in a thread body works on that thread's own copy.
+                            if threads.iter().any(|(f2, s2, o2)| f2 == tf && d < *o2 && inside(osp, s2)) {
+                                continue;
+                            }
+                            let in_other = lams.iter().any(|(f2, s2, ld2)| f2 == tf && d < *ld2 && inside(osp, s2));
+                            let m = mark(osp);
+                            if in_other && m == 2 {
+                                continue;
+                            }
+                            let after = in_other
+                                || (osp.file_id == tsp.file_id && osp.start > tsp.start)
+                                || loops.iter().any(|(f2, s2)| f2 == tf && inside(tsp, s2) && inside(osp, s2));
+                            if after && (k >= 1 || m >= 1) {
+                                if reported.insert((tsp.file_id, tsp.start, v.clone())) {
+                                    errs.push((v.clone(), cv.clone(), k, at));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (v, c, k, sp) in errs {
+            let how = if k >= 1 { "writes it in place" } else { "reads it" };
+            self.error_with_code(
+                format!("`{v}` is shared with another thread through the closure `{c}` used here, which {how}, while `{v}` is also used outside that closure after the thread starts (or by another closure): the two threads would race on it (a crash or lost updates); keep every use of `{v}` inside that one closure, give the thread its own copy, or share it through a `Mutex`, an atomic or an actor"),
+                sp,
+                kryos_errors::codes::E0110,
+            );
+        }
+    }
+
+    /// G4 round 34: an `@budget` argument MIR cannot read (an unknown key, a positional value, a
+    /// malformed or negative number) silently meant "unlimited" for that axis.
+    fn check_budget_annotation(&mut self, anns: &[kryos_ast::decl::Annotation]) {
+        for ann in anns.iter().filter(|a| a.name == "budget") {
+            let mut seen: Vec<String> = Vec::new();
+            let mut problem: Option<String> = None;
+            if ann.args.is_empty() {
+                problem = Some("it names no limit".to_string());
+            }
+            for arg in &ann.args {
+                let cleaned: String = arg.chars().filter(|c| !c.is_whitespace()).collect();
+                let Some((k, v)) = cleaned.split_once('=') else {
+                    problem = Some(format!("`{cleaned}` is not `key = value`"));
+                    break;
+                };
+                let ok = match k {
+                    "tokens" | "calls" => v.parse::<i64>().is_ok_and(|n| n >= 0),
+                    "usd" => v.parse::<f64>().is_ok_and(|d| d.is_finite() && d >= 0.0 && d * 1_000_000.0 < 9.0e18),
+                    _ => {
+                        problem = Some(format!("`{k}` is not a budget axis"));
+                        break;
+                    }
+                };
+                if !ok {
+                    problem = Some(format!("`{v}` is not a valid `{k}` limit (a non-negative {})", if k == "usd" { "decimal number" } else { "integer" }));
+                    break;
+                }
+                if seen.contains(&k.to_string()) {
+                    problem = Some(format!("`{k}` is given twice"));
+                    break;
+                }
+                seen.push(k.to_string());
+            }
+            if let Some(p) = problem {
+                self.error_with_code(
+                    format!("invalid `@budget`: {p}; write `@budget(tokens = N, calls = M, usd = X)` with any of the three axes (an axis left out is unlimited)"),
+                    ann.span,
                     kryos_errors::codes::E0110,
                 );
             }
@@ -5628,6 +5866,7 @@ impl TypeChecker {
             } => {
                 self.env.push_scope();
 
+                self.check_budget_annotation(annotations);
                 // Set @pure flag for the duration of this function body.
                 let was_pure = self.in_pure_function;
                 if self.pure_functions.contains(name) || annotations.iter().any(|a| a.name == "pure") {
@@ -6268,6 +6507,7 @@ impl TypeChecker {
                         // A `@pure` method is held to the same rules as a `@pure`
                         // function (it read a mutable global and LLVM reused the
                         // stale result, ledger M2).
+                        self.check_budget_annotation(m_annotations);
                         let method_was_pure = self.in_pure_function;
                         self.in_pure_function = m_annotations.iter().any(|a| a.name == "pure");
                         // Fallback binding: the bare (non-generic) impl target
@@ -6791,8 +7031,16 @@ impl TypeChecker {
                 // what a nested/local `fn name(...) { ... }` desugars to in the
                 // parser. Flag it so the upcoming `Expr::Lambda` check can
                 // pre-bind `name` before checking its own body.
+                if pattern.is_none() && !matches!(value, Some(Expr::Lambda { .. })) {
+                    if let (Some(f), Some(v)) = (self.current_function_name.clone(), value) {
+                        self.sh_lets.push((f, name.clone(), self.env.depth().saturating_sub(1), v.span()));
+                    }
+                }
                 if pattern.is_none() && matches!(value, Some(Expr::Lambda { .. })) {
                     self.pending_self_recursive_name = Some(name.clone());
+                    if let (Some(f), Some(v)) = (self.current_function_name.clone(), value) {
+                        self.sh_binds.push((f, name.clone(), self.env.depth().saturating_sub(1), v.span()));
+                    }
                     // G4 round 32: only an immutable binding names one closure for good.
                     if !*mutable {
                         self.pw_pending_closure = Some(self.pw_key(name, self.env.depth().saturating_sub(1)));
@@ -7081,6 +7329,21 @@ impl TypeChecker {
                     }
                 }
                 self.note_parallel_write(target, *span, false);
+                if let (Expr::Identifier { name, .. }, Expr::Lambda { span: ls, .. }) = (target, value) {
+                    if let (Some(f), Some(d)) = (self.current_function_name.clone(), self.env.var_depth(name)) {
+                        self.sh_binds.push((f, name.clone(), d, *ls));
+                    }
+                } else {
+                    let mut r = target;
+                    while let Expr::FieldAccess { object, .. } | Expr::IndexAccess { object, .. } = r {
+                        r = object;
+                    }
+                    if let Expr::Identifier { name, .. } = r {
+                        if let (Some(f), Some(d)) = (self.current_function_name.clone(), self.env.var_depth(name)) {
+                            self.sh_lets.push((f, name.clone(), d, value.span()));
+                        }
+                    }
+                }
                 let target_ty = self.infer_expr(target);
                 let mut value_ty = self.infer_expr_in(value, &target_ty);
                 self.check_int_literal_range(&target_ty, value, *span);
@@ -7247,6 +7510,9 @@ impl TypeChecker {
                 if let Err(diag) = self.engine.unify(&Type::Bool, &cond_ty, *span) {
                     self.diagnostics.push(diag);
                 }
+                if let Some(f) = self.current_function_name.clone() {
+                    self.sh_loops.push((f, body.span));
+                }
                 self.env.push_scope();
                 self.check_block(body);
                 self.env.pop_scope();
@@ -7348,6 +7614,13 @@ impl TypeChecker {
 
                 if threaded {
                     self.parallel_for_depths.push(self.env.depth() - 1);
+                }
+                if let Some(f) = self.current_function_name.clone() {
+                    if threaded {
+                        self.sh_threads.push((f, body.span, self.env.depth() - 1));
+                    } else {
+                        self.sh_loops.push((f, body.span));
+                    }
                 }
                 self.check_block(body);
                 if threaded {
@@ -7469,6 +7742,9 @@ impl TypeChecker {
                 self.env.pop_scope();
             }
             Stmt::Spawn { expr, .. } => {
+                if let Some(f) = self.current_function_name.clone() {
+                    self.sh_threads.push((f, expr.span(), self.env.depth()));
+                }
                 let spawned = self.infer_expr(expr);
                 // LEDGER root R4. `spawn <lambda>` RUNS the lambda body on
                 // the new thread (MIR `lower_spawn` Case 3), but inferring the
@@ -10810,6 +11086,27 @@ impl TypeChecker {
     /// `reverse` / `insert` / `map_delete` on it) went to the worker's snapshot
     /// and was lost (E0110).
     fn note_parallel_write(&mut self, target: &Expr, span: Span, in_place: bool) {
+        // G4 round 34: how the reference is written (see `sh_marks`). A map store by key, an
+        // in-place builtin or a store below the first level reaches the shared value; `x = ..`,
+        // `s.f = ..` and `xs[i] = ..` rebind (a closure doing it captures by move).
+        {
+            let mut r = target;
+            let mut n = 0usize;
+            let mut index = false;
+            while let Expr::FieldAccess { object, .. } | Expr::IndexAccess { object, .. } = r {
+                index = matches!(r, Expr::IndexAccess { .. });
+                n += 1;
+                r = object;
+            }
+            if let Expr::Identifier { name, span: rs } = r {
+                let is_map = n == 1
+                    && index
+                    && self.env.lookup_var(name).is_some_and(|t| matches!(self.engine.resolve(t), Type::Map { .. }));
+                let kind = if in_place || n >= 2 || is_map { 1 } else { 2 };
+                let e = self.sh_marks.entry((rs.file_id, rs.start)).or_insert(0);
+                *e = (*e).max(kind);
+            }
+        }
         let mut root = target;
         let mut through_index = false;
         while let Expr::FieldAccess { object, .. } | Expr::IndexAccess { object, .. } = root {
@@ -10849,6 +11146,19 @@ impl TypeChecker {
         }
     }
 
+    /// G4 round 34: `push(h, a)` / `h.insert(k, a)` store `a` into `h` (see `sh_lets`).
+    fn note_store_into(&mut self, target: &Expr, vals: &[Expr]) {
+        let mut r = target;
+        while let Expr::FieldAccess { object, .. } | Expr::IndexAccess { object, .. } = r {
+            r = object;
+        }
+        let Expr::Identifier { name, .. } = r else { return };
+        let (Some(f), Some(d)) = (self.current_function_name.clone(), self.env.var_depth(name)) else { return };
+        for v in vals {
+            self.sh_lets.push((f.clone(), name.clone(), d, v.span()));
+        }
+    }
+
     /// G4 round 31: record a call's argument flow for `check_parallel_indirect_writes`:
     /// argument `arg` lands in the callee's parameter `pname`.
     fn note_param_flow(&mut self, callee: &str, pname: &str, arg: &Expr, span: Span) {
@@ -10856,8 +11166,9 @@ impl TypeChecker {
         while let Expr::FieldAccess { object, .. } | Expr::IndexAccess { object, .. } = root {
             root = object;
         }
-        let Expr::Identifier { name, .. } = root else { return };
+        let Expr::Identifier { name, span: rsp } = root else { return };
         let to = (callee.to_string(), pname.to_string());
+        self.sh_argflows.push(((rsp.file_id, rsp.start), to.clone()));
         if let Some(f) = self.current_function_name.clone() {
             self.pw_edges.push(((f, name.clone()), to.clone()));
         }
@@ -10943,7 +11254,11 @@ impl TypeChecker {
             const WRITES: &[&str] = &["push", "pop", "sort", "reverse", "insert", "map_delete", "map_set"];
             match expr {
                 Expr::FnCall { callee, args, span } => {
-                    if let Expr::Identifier { name, .. } = callee.as_ref() {
+                    if let Expr::Identifier { name, span: csp } = callee.as_ref() {
+                        if let (Some(f), Some(d)) = (self.current_function_name.clone(), self.env.var_depth(name)) {
+                            self.sh_refs.push((f, name.clone(), d, *csp));
+                            self.sh_callees.insert((csp.file_id, csp.start));
+                        }
                         if self.env.lookup_var(name).is_some() {
                             // A call through a closure / function variable.
                             let d = self.env.var_depth(name);
@@ -10978,6 +11293,7 @@ impl TypeChecker {
                             }
                         } else if WRITES.contains(&name.as_str()) && !args.is_empty() {
                             self.note_parallel_write(&args[0], *span, true);
+                            self.note_store_into(&args[0], &args[1..]);
                         } else if let Some(names) = self
                             .env
                             .lookup_function(name)
@@ -10993,8 +11309,9 @@ impl TypeChecker {
                         self.pw_unknown_call(args, *span);
                     }
                 }
-                Expr::MethodCall { object, method, span, .. } if WRITES.contains(&method.as_str()) => {
+                Expr::MethodCall { object, method, args, span, .. } if WRITES.contains(&method.as_str()) => {
                     self.note_parallel_write(object, *span, true);
+                    self.note_store_into(object, args);
                 }
                 Expr::MethodCall { object, method, args, span, .. } => {
                     self.note_param_flow(method, "self", object, *span);
@@ -11395,6 +11712,9 @@ impl TypeChecker {
 
             // Identifier lookup.
             Expr::Identifier { name, span } => {
+                if let (Some(f), Some(d)) = (self.current_function_name.clone(), self.env.var_depth(name)) {
+                    self.sh_refs.push((f, name.clone(), d, *span));
+                }
                 // A `@pure` call is assumed to depend on its arguments only, so
                 // the optimizer reuses one result: reading a mutable global
                 // returned the stale value after the global changed (LLVM AOT,
@@ -13828,6 +14148,9 @@ impl TypeChecker {
                     self.pw_closure_params.insert(k.clone(), params.iter().map(|p| p.name.clone()).collect());
                 }
                 self.pw_lambdas.push((self.env.depth(), pw_name, false));
+                if let Some(f) = self.current_function_name.clone() {
+                    self.sh_lams.push((f, *lambda_span, self.env.depth()));
+                }
                 self.env.push_scope();
                 for (param, ty) in params.iter().zip(param_types.iter()) {
                     self.env.define_var(param.name.clone(), ty.clone());

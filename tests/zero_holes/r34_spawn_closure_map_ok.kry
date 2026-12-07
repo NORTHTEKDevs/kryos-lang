@@ -1,0 +1,18 @@
+// expect-out: 1001 | 1001
+// G4 round 34 (OK case): one closure owns every use of the shared map after the thread starts.
+fn main() {
+    let mut m: map<i64, i64> = {0: 0}
+    m[-1] = 7
+    let a = |v: i64| { if v >= 0 { m[v + 1] = v }
+        return len(m) }
+    let ch = chan()
+    spawn {
+        for k in range(0, 999) {
+            a(k)
+        }
+        send(ch, 1)
+    }
+    recv(ch)
+    println(to_string(a(-1)))
+    println(to_string(a(-5)))
+}

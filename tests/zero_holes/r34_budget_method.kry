@@ -1,0 +1,15 @@
+// expect-out: false | 1
+// G4 round 34: `@budget` on an impl method was dropped.
+use std::llm::{budget_charge_usd, budget_remaining_usd}
+struct W { a: i64 }
+impl W {
+    @budget(usd = 1.0)
+    fn work(self: W) {
+        println(to_string(budget_charge_usd(5.0)))
+        println(to_string(budget_remaining_usd()))
+    }
+}
+fn main() {
+    let w = W { a: 1 }
+    w.work()
+}

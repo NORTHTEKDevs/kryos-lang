@@ -1,0 +1,17 @@
+// expect-check: E0110
+// G4 round 34 (residual closed): the closure reached the thread through a `let` alias.
+fn main() {
+    let mut m: map<i64, i64> = {0: 0}
+    let a = |v: i64| { m[v * 2 + 1] = v
+        return 0 }
+    let b = a
+    spawn {
+        for k in range(0, 200000) {
+            b(k)
+        }
+    }
+    for k in range(0, 200000) {
+        m[k * 2] = k
+    }
+    println(to_string(len(m)))
+}

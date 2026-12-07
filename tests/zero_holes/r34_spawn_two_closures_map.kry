@@ -1,0 +1,26 @@
+// expect-check: E0110
+// G4 round 34: two closures over one map, each called on its own thread: each took only its own
+// lock, so the map was raced (segfault).
+fn main() {
+    let mut m: map<i64, i64> = {0: 0}
+    let a = |v: i64| { m[v * 2 + 1] = v
+        return 0 }
+    let b = |v: i64| { m[v * 2] = v
+        return 0 }
+    let ch = chan()
+    spawn {
+        for k in range(0, 200000) {
+            a(k)
+        }
+        send(ch, 1)
+    }
+    spawn {
+        for k in range(0, 200000) {
+            b(k)
+        }
+        send(ch, 1)
+    }
+    recv(ch)
+    recv(ch)
+    println(to_string(len(m)))
+}

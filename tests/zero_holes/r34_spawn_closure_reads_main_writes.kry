@@ -1,0 +1,18 @@
+// expect-check: E0110
+// G4 round 34: a closure reading its captured map on a spawned thread while main grows the map.
+fn main() {
+    let mut m: map<i64, i64> = {0: 0}
+    let get = |k: i64| { return len(m) }
+    let ch = chan()
+    spawn {
+        let mut t = 0
+        for k in range(0, 1000) {
+            t = t + get(k)
+        }
+        send(ch, t)
+    }
+    for k in range(0, 1000) {
+        m[k] = k
+    }
+    println(to_string(recv(ch) > 0))
+}

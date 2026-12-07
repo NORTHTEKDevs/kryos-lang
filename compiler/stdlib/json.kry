@@ -845,7 +845,12 @@ fn to_bool(val: JsonValue) -> bool {
 /// Extract a number as i64.  Throws if not a Number.
 fn to_int(val: JsonValue) -> i64 {
     return match val {
-        JsonValue::Number(n) => int(n),
+        // G4 round 34: `int` saturated a number past i64 (1e30 read as i64::MAX).
+        JsonValue::Number(n) => if n >= -9223372036854775808.0 and n < 9223372036854775808.0 {
+            int(n)
+        } else {
+            _throw_json_int("json.to_int: the number does not fit in i64")
+        },
         JsonValue::Int(i) => i,
         _ => _throw_json_int("json.to_int: value is not a number")
     }

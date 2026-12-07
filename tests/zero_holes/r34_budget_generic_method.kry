@@ -1,0 +1,18 @@
+// expect-out: false | 1 | false | 1
+// G4 round 34: `@budget` on a generic impl's method was dropped.
+use std::llm::{budget_charge_usd, budget_remaining_usd}
+struct Bx<T> { v: T }
+impl<T> Bx<T> {
+    @budget(usd = 1.0)
+    fn work(self) -> T {
+        println(to_string(budget_charge_usd(5.0)))
+        println(to_string(budget_remaining_usd()))
+        return self.v
+    }
+}
+fn main() {
+    let a = Bx { v: 1 }
+    a.work()
+    let b = Bx { v: "s" }
+    b.work()
+}

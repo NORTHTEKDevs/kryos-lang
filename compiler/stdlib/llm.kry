@@ -45,10 +45,20 @@ extern {
 // (e.g. 0.03). Compute it from real usage, e.g. tokens / 1000.0 * price_per_1k.
 fn budget_charge_usd(amount: f64) -> bool {
     // G4 round 33: NaN became 0 micros (a charge reported applied for nothing).
-    if amount != amount {
+    // G4 round 34: a negative amount is not a charge either.
+    if not (amount >= 0.0) {
         return false
     }
-    let micros: i64 = (amount * 1000000.0) as i64
+    let scaled = amount * 1000000.0
+    if not (scaled < 9000000000000000000.0) {
+        return false
+    }
+    // G4 round 34: round a fraction of a micro-dollar UP; truncating made every
+    // charge under $0.000001 free (a million of them spent nothing).
+    let mut micros: i64 = scaled as i64
+    if (micros as f64) < scaled {
+        micros = micros + 1
+    }
     return kryos_budget_charge_usd_micros(micros) == 0
 }
 

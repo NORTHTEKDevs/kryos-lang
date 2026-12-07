@@ -1,0 +1,19 @@
+// expect-out: 2 | 3
+// G4 round 34 (OK case): a map-writing closure kept in a struct and an alias, and passed to a
+// function that calls it, all on one thread.
+struct H { f: fn(i64) -> i64 }
+fn call_it(f: fn(i64) -> i64, v: i64) -> i64 {
+    return f(v)
+}
+fn main() {
+    let mut m: map<i64, i64> = {}
+    let put = |v: i64| { m[v] = v
+        return 0 }
+    let h = H { f: put }
+    let b = put
+    h.f(1)
+    call_it(b, 2)
+    println(to_string(len(m)))
+    m[3] = 9
+    println(to_string(len(m)))
+}

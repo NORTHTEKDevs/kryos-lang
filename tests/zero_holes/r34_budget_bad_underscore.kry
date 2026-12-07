@@ -1,0 +1,9 @@
+// expect-check: E0110
+// G4 round 34: an `@budget` value MIR cannot read silently meant "unlimited".
+@budget(usd = 1_000)
+fn work() {
+    println("x")
+}
+fn main() {
+    work()
+}

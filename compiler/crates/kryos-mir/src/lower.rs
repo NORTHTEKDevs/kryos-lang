@@ -186,6 +186,11 @@ pub struct LoweringContext {
     /// (keyed by the lambda's span). Used to type closure params that would
     /// otherwise default to i64 (e.g. a `str` closure passed to a HOF).
     lambda_param_types: HashMap<kryos_errors::Span, Vec<Option<ast::TypeExpr>>>,
+    /// G4 round 34: the `@budget` annotations of every function / method body, keyed by the
+    /// body's span. `lower_function` injects the frame for any body found here, so generic
+    /// functions (lowered per instantiation), impl and trait default methods get it too -- the
+    /// free-function-only injection silently dropped the limit on all of them.
+    budget_bodies: HashMap<kryos_errors::Span, Vec<ast::Annotation>>,
     /// Resolved types for unannotated empty-array `let` bindings (keyed by Let
     /// span), from the type checker. Used so `let x = []; push(x, S{..})` types
     /// x as `[S]` instead of the MIR's default `[i64]`.
@@ -610,6 +615,7 @@ impl LoweringContext {
             vcopy_alias: HashMap::new(),
             lambda_counter: 0,
             lambda_param_types: HashMap::new(),
+            budget_bodies: HashMap::new(),
             let_types: HashMap::new(),
             active_generic_bindings: HashMap::new(),
             spawn_counter: 0,
@@ -1284,6 +1290,23 @@ fn inject_budget_frames(func: &mut MirFunction, annotations: &[ast::Annotation])
     }
 }
 
+/// G4 round 34: record each `@budget` function / method body (see `budget_bodies`).
+fn collect_budget_bodies(decls: &[ast::Decl], out: &mut HashMap<kryos_errors::Span, Vec<ast::Annotation>>) {
+    for d in decls {
+        match d {
+            ast::Decl::Function { annotations, body: Some(body), .. } => {
+                if annotations.iter().any(|a| a.name == "budget") {
+                    out.insert(body.span, annotations.clone());
+                }
+            }
+            ast::Decl::Impl { methods, .. } | ast::Decl::Trait { methods, .. } => {
+                collect_budget_bodies(methods, out);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Convert AST annotations to MIR attribute metadata.
 fn annotations_to_mir_attributes(annotations: &[ast::Annotation]) -> MirAttributes {
     let mut attrs = MirAttributes::default();
@@ -1321,6 +1344,7 @@ pub fn lower_module_with_lambda_params(
     let mut ctx = LoweringContext::new();
     ctx.lambda_param_types = lambda_param_types.clone();
     ctx.let_types = let_types.clone();
+    collect_budget_bodies(&module.declarations, &mut ctx.budget_bodies);
 
     // Register built-in prelude enums (Option, Result) so they're available
     // to all programs without explicit import.
@@ -2487,7 +2511,6 @@ pub fn lower_module_with_lambda_params(
                 // still reflects the function just lowered (ctx.reset() only
                 // runs at the START of the NEXT lower_function call).
                 func.attributes.non_owned_locals = ctx.borrowed_locals.iter().copied().collect();
-                inject_budget_frames(&mut func, annotations);
                 functions.push(func);
             }
             ast::Decl::Impl {
@@ -5513,7 +5536,7 @@ pub fn lower_function(
     );
     type_array_releases(&mut blocks, &locals, &ctx.copy_structs);
 
-    MirFunction {
+    let mut func = MirFunction {
         name: name.to_string(),
         params: mir_params,
         ret_ty: mir_ret_ty,
@@ -5536,7 +5559,11 @@ pub fn lower_function(
         },
         source_file: None,
         source_line: 0,
+    };
+    if let Some(anns) = ctx.budget_bodies.get(&body.span).cloned() {
+        inject_budget_frames(&mut func, &anns);
     }
+    func
 }
 
 // ---------------------------------------------------------------------------
