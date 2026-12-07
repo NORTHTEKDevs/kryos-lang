@@ -1,0 +1,10 @@
+// expect-out: 2.5 | true
+// G4 round 29: `spawn w(2.5)` with `w(x: f64)` read the integer register (denormal on JIT, AOT build failure).
+fn w(x: f64) {
+    println(x)
+    println(x == 2.5)
+}
+fn main() {
+    spawn w(2.5)
+    sleep(300)
+}

@@ -12918,6 +12918,49 @@ fn lower_spawn(ctx: &mut LoweringContext, expr: &ast::Expr) {
             };
             let mir_args: Vec<Operand> =
                 args.iter().map(|a| lower_expr_to_operand(ctx, a)).collect();
+            // G4 round 29: the runtime calls a spawned function with every
+            // argument in an integer slot, so an `f64` / `f32` parameter read
+            // garbage from the float register (JIT) or broke the AOT build.
+            // Such calls go through a wrapper: the arguments are evaluated
+            // here, bound to locals and captured (captures box floats).
+            let params = ctx.func_param_types.get(&func_name).cloned().unwrap_or_default();
+            let op_ty = |ctx: &LoweringContext, op: &Operand| -> Option<MirType> {
+                match op {
+                    Operand::Local(id) => ctx.locals.iter().find(|l| l.id == *id).map(|l| l.ty.clone()),
+                    Operand::Constant(Constant::Float(_)) => Some(MirType::F64),
+                    _ => None,
+                }
+            };
+            let is_float = |t: &MirType| spawn_box_ty(t).is_some();
+            let float_param = params.iter().any(is_float)
+                || mir_args.iter().any(|a| op_ty(ctx, a).map_or(false, |t| is_float(&t)));
+            if float_param {
+                let n = ctx.spawn_counter;
+                let mut call_args = Vec::new();
+                for (k, op) in mir_args.into_iter().enumerate() {
+                    let name = format!("__spa_{}_{}", n, k);
+                    let ty = op_ty(ctx, &op)
+                        .or_else(|| params.get(k).cloned())
+                        .unwrap_or(match &op {
+                            Operand::Constant(Constant::Bool(_)) => MirType::Bool,
+                            Operand::Constant(Constant::Str(_)) => MirType::Str,
+                            _ => MirType::I64,
+                        });
+                    let l = ctx.alloc_local(Some(name.clone()), ty, false);
+                    ctx.emit(Instruction::Assign { dest: l, value: RValue::Use(op) });
+                    call_args.push(ast::Expr::Identifier { name, span: kryos_errors::Span::DUMMY });
+                }
+                let call = ast::Expr::FnCall {
+                    callee: callee.clone(),
+                    args: call_args,
+                    span: kryos_errors::Span::DUMMY,
+                };
+                lower_spawn_block(
+                    ctx,
+                    &[ast::Stmt::Expr { expr: call, span: kryos_errors::Span::DUMMY }],
+                );
+                return;
+            }
             ctx.emit(Instruction::Spawn {
                 func: func_name,
                 args: mir_args,
@@ -12966,6 +13009,27 @@ fn lower_spawn(ctx: &mut LoweringContext, expr: &ast::Expr) {
     }
 }
 
+/// G4 round 29: the runtime hands a spawned function its arguments in
+/// 64-bit integer slots, so a scalar of another shape (a float in a float
+/// register, a `bool` / narrow integer with garbage upper bits) arrived
+/// wrong. Such a capture travels boxed in a tuple of this element type
+/// (`f32` widened to `f64`, which is exact) and is unpacked in the wrapper.
+fn spawn_box_ty(t: &MirType) -> Option<MirType> {
+    match t {
+        MirType::F32 => Some(MirType::F64),
+        MirType::F64
+        | MirType::Bool
+        | MirType::Char
+        | MirType::I8
+        | MirType::I16
+        | MirType::I32
+        | MirType::U8
+        | MirType::U16
+        | MirType::U32 => Some(t.clone()),
+        _ => None,
+    }
+}
+
 /// Generate a `__spawn_N` wrapper function for a spawn block body.
 ///
 /// Uses the same save/restore pattern as lambda lowering:
@@ -13004,6 +13068,27 @@ fn lower_spawn_block_prefixed(ctx: &mut LoweringContext, stmts: &[ast::Stmt], pr
                 find_local_by_name(ctx, name).expect("internal: spawn capture local not found");
             let ty = ctx.locals.iter().find(|l| l.id == local).map(|l| l.ty.clone());
             match ty {
+                // G4 round 29: the runtime passes captures in integer slots;
+                // a bare float is handed over inside a tuple and unpacked
+                // at the top of the wrapper (see `float_caps` below).
+                Some(t) if spawn_box_ty(&t).is_some() => {
+                    let bt = spawn_box_ty(&t).unwrap();
+                    let mut v = Operand::Local(local);
+                    if bt != t {
+                        let w = ctx.alloc_temp(bt.clone());
+                        ctx.emit(Instruction::Assign {
+                            dest: w,
+                            value: RValue::Cast { operand: v, ty: bt.clone() },
+                        });
+                        v = Operand::Local(w);
+                    }
+                    let tmp = ctx.alloc_temp(MirType::Tuple(vec![bt, MirType::I64]));
+                    ctx.emit(Instruction::Assign {
+                        dest: tmp,
+                        value: RValue::Tuple(vec![v, Operand::Constant(Constant::Int(0))]),
+                    });
+                    Operand::Local(tmp)
+                }
                 Some(t) if deep && snap_ty(ctx, &t) => {
                     let e = ast::Expr::Identifier { name: name.clone(), span: kryos_errors::Span::DUMMY };
                     let copied = snap_wrap(ctx, e, &t);
@@ -13020,12 +13105,26 @@ fn lower_spawn_block_prefixed(ctx: &mut LoweringContext, stmts: &[ast::Stmt], pr
             }
         })
         .collect();
-    let capture_tys: Vec<Option<ast::TypeExpr>> = captures
+    let cap_mir_tys: Vec<Option<MirType>> = captures
         .iter()
         .map(|name| {
             find_local_by_name(ctx, name)
                 .and_then(|lid| ctx.locals.iter().find(|l| l.id == lid))
-                .and_then(|l| mir_type_to_type_expr(&l.ty))
+                .map(|l| l.ty.clone())
+        })
+        .collect();
+    let float_caps: Vec<bool> = cap_mir_tys
+        .iter()
+        .map(|t| t.as_ref().map_or(false, |t| spawn_box_ty(t).is_some()))
+        .collect();
+    let capture_tys: Vec<Option<ast::TypeExpr>> = cap_mir_tys
+        .iter()
+        .map(|t| match t {
+            Some(f) if spawn_box_ty(f).is_some() => {
+                mir_type_to_type_expr(&MirType::Tuple(vec![spawn_box_ty(f).unwrap(), MirType::I64]))
+            }
+            Some(t) => mir_type_to_type_expr(t),
+            None => None,
         })
         .collect();
 
@@ -13037,16 +13136,46 @@ fn lower_spawn_block_prefixed(ctx: &mut LoweringContext, stmts: &[ast::Stmt], pr
     let params: Vec<ast::Param> = captures
         .iter()
         .zip(capture_tys.into_iter())
-        .map(|(name, ty)| ast::Param {
-            name: name.clone(),
+        .zip(float_caps.iter())
+        .map(|((name, ty), fl)| ast::Param {
+            name: if *fl { format!("__spf_{}", name) } else { name.clone() },
             ty,
             default: None,
             span: kryos_errors::Span::DUMMY,
         })
         .collect();
 
+    let mut body_stmts: Vec<ast::Stmt> = Vec::new();
+    for ((name, fl), t) in captures.iter().zip(float_caps.iter()).zip(cap_mir_tys.iter()) {
+        if !*fl {
+            continue;
+        }
+        let d = kryos_errors::Span::DUMMY;
+        body_stmts.push(ast::Stmt::Let {
+            name: name.clone(),
+            mutable: true,
+            ty: t.as_ref().and_then(mir_type_to_type_expr),
+            value: Some({
+                let get = ast::Expr::FieldAccess {
+                    object: Box::new(ast::Expr::Identifier { name: format!("__spf_{}", name), span: d }),
+                    field: "0".to_string(),
+                    span: d,
+                };
+                match t.as_ref() {
+                    Some(t) if spawn_box_ty(t).as_ref() != Some(t) => match mir_type_to_type_expr(t) {
+                        Some(te) => ast::Expr::Cast { expr: Box::new(get), ty: te, span: d },
+                        None => get,
+                    },
+                    _ => get,
+                }
+            }),
+            pattern: None,
+            span: d,
+        });
+    }
+    body_stmts.extend(stmts.iter().cloned());
     let body = ast::Block {
-        stmts: stmts.to_vec(),
+        stmts: body_stmts,
         span: kryos_errors::Span::DUMMY,
     };
 

@@ -1,0 +1,16 @@
+// expect-out: 42
+// G4 round 29: indexing an unannotated actor handler map parameter read it as an array.
+actor A {
+    n: i64,
+
+    fn show(self, v) {
+        println(v[7])
+    }
+}
+fn main() {
+    let m = A()
+    let mut mm: map<i64, i64> = {}
+    mm[7] = 42
+    m.show(mm)
+    sleep(300)
+}

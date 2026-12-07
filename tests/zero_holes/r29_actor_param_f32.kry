@@ -1,0 +1,15 @@
+// expect-check: E0110
+// G4 round 29: an unannotated actor parameter inferred as `f32` crashed both code generators.
+actor A {
+    n: i64,
+
+    fn show(self, v) {
+        println(v)
+    }
+}
+fn main() {
+    let m = A()
+    let x: f32 = 1.5
+    m.show(x)
+    sleep(200)
+}

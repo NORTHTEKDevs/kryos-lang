@@ -1,0 +1,14 @@
+// expect-out: 2.5 | 2.5
+// G4 round 29: an unannotated actor handler `f64` printed its bit pattern.
+actor A {
+    n: i64,
+
+    fn add(self, v) {
+        println(v)
+    }
+}
+fn main() {
+    let m = A()
+    m.add(2.5)
+    m.add(2.5)
+}

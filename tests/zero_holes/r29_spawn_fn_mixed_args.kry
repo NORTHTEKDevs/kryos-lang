@@ -1,0 +1,10 @@
+// expect-out: 3.5 x 2 true
+// G4 round 29: `spawn` of a function mixing `f64`, `str`, `i64` and `bool` parameters.
+fn w(a: f64, s: str, n: i64, b: bool) {
+    println("{a} {s} {n} {b}")
+}
+fn main() {
+    let s: str = "x"
+    spawn w(1.5 + 2.0, s, 2, true)
+    sleep(300)
+}

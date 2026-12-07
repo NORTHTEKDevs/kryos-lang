@@ -1,0 +1,16 @@
+// expect-out: false | false
+// G4 round 29: `<` on `f64` through unannotated actor handler parameters compared bits.
+actor A {
+    n: i64,
+
+    fn lt(self, v, w) {
+        println(v < w)
+    }
+}
+fn main() {
+    let m = A()
+    let a = -1.0
+    let b = -2.0
+    println(a < b)
+    m.lt(a, b)
+}

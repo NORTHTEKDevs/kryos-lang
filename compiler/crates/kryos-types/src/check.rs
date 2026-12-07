@@ -302,6 +302,10 @@ pub struct TypeChecker {
     /// G4 round 28: unannotated parameters of named functions / methods and
     /// their types, exported so MIR types them (they were all `i64`).
     named_param_vars: Vec<(Span, Type)>,
+    /// G4 round 29: the unannotated actor message parameters among them.
+    actor_param_vars: Vec<(Span, Type)>,
+    /// G4 round 29: every unannotated `let`'s type, judged once checking is done.
+    let_f32_checks: Vec<(Span, Type)>,
     /// G4-N1: indexes into a container whose type was unknown when checked:
     /// (container, index, result, span).
     deferred_indexes: Vec<(Type, Type, Type, Span)>,
@@ -1337,6 +1341,8 @@ impl TypeChecker {
             late_reqs: Vec::new(),
             flushing_reqs: false,
             named_param_vars: Vec::new(),
+            actor_param_vars: Vec::new(),
+            let_f32_checks: Vec::new(),
             deferred_indexes: Vec::new(),
             generic_reqs: std::collections::HashMap::new(),
             req_events: Vec::new(),
@@ -5348,6 +5354,43 @@ impl TypeChecker {
             }
             self.error_with_code(format!("type mismatch: this value is `{r}`, but {need}"), sp, code);
         }
+        // G4 round 29: an unannotated parameter is typed from its uses, so an
+        // `f32` (scalar locals only) or, for an actor message, a `dyn` could
+        // reach it where the annotated form is rejected (E0110).
+        let mut seen = std::collections::HashSet::new();
+        for (sp, t) in self.named_param_vars.clone() {
+            let r = self.engine.resolve(&t);
+            if type_has_f32(&r) && seen.insert(sp) {
+                self.error_with_code(
+                    format!("this parameter is inferred as `{r}`, but `f32` is currently supported only for scalar locals, arithmetic, and `as f32` casts -- use `f64` here"),
+                    sp,
+                    kryos_errors::codes::E0110,
+                );
+            }
+        }
+        // ... and an unannotated `let` holding a container of `f32`
+        // (`let a = [x, x]`, `let t = (x, 0)`, `let o = Some(x)`) crashed both
+        // code generators where `let a: [f32] = ..` is rejected.
+        for (sp, t) in std::mem::take(&mut self.let_f32_checks) {
+            let r = self.engine.resolve(&t);
+            if !matches!(r, Type::F32) && type_has_f32(&r) && seen.insert(sp) {
+                self.error_with_code(
+                    format!("this value is `{r}`, but `f32` is currently supported only for scalar locals, arithmetic, and `as f32` casts -- use `f64` in collections, tuples and payloads"),
+                    sp,
+                    kryos_errors::codes::E0110,
+                );
+            }
+        }
+        for (sp, t) in self.actor_param_vars.clone() {
+            let r = self.engine.resolve(&t);
+            if self.holds_dyn(&r, 0) && seen.insert(sp) {
+                self.error_with_code(
+                    format!("an actor's message parameters cannot mention `dyn` (this one is inferred as `{r}`)"),
+                    sp,
+                    kryos_errors::codes::E0110,
+                );
+            }
+        }
     }
 
     fn check_pending_order(&mut self) {
@@ -5716,6 +5759,12 @@ impl TypeChecker {
                                 },
                             }
                         };
+                        // G4 round 29: an unannotated handler parameter is
+                        // written back like a function's (MIR typed it i64).
+                        if p.name != "self" && p.ty.is_none() {
+                            self.named_param_vars.push((p.span, pty.clone()));
+                            self.actor_param_vars.push((p.span, pty.clone()));
+                        }
                         self.env.define_var(p.name.clone(), pty);
                     }
                     // `self` is available even in the bare-name handler style
@@ -6792,6 +6841,9 @@ impl TypeChecker {
                 //     an `inttoptr` on AOT (clang rejected the module).
                 // `concrete_type_to_type_expr` (applied when the map is
                 // consumed) keeps only fully-resolved concrete types.
+                if ty.is_none() {
+                    self.let_f32_checks.push((*span, final_ty.clone()));
+                }
                 if ty.is_none() {
                     let record = match value.as_ref() {
                         Some(Expr::ArrayLiteral { elements, .. }) => elements.is_empty(),
@@ -14887,6 +14939,11 @@ fn write_back_param_types(module: &mut Module, types: &std::collections::HashMap
                     }
                 }
             }
+            Decl::Actor { handlers, .. } => {
+                for h in handlers.iter_mut() {
+                    fill(&mut h.params);
+                }
+            }
             _ => {}
         }
     }
@@ -15119,6 +15176,20 @@ fn container_dyn(t: &Type) -> bool {
         Type::Map { key, value } => inner(key) || inner(value),
         Type::Tuple { elements } => elements.iter().any(inner),
         Type::Struct { generics, .. } | Type::Enum { generics, .. } => generics.iter().any(inner),
+        _ => false,
+    }
+}
+
+fn type_has_f32(t: &Type) -> bool {
+    match t {
+        Type::F32 => true,
+        Type::Array { element, .. } => type_has_f32(element),
+        Type::Option { inner } => type_has_f32(inner),
+        Type::Result { ok, err } => type_has_f32(ok) || type_has_f32(err),
+        Type::Map { key, value } => type_has_f32(key) || type_has_f32(value),
+        Type::Tuple { elements } => elements.iter().any(type_has_f32),
+        Type::Function { params, ret, .. } => params.iter().any(type_has_f32) || type_has_f32(ret),
+        Type::Struct { generics, .. } | Type::Enum { generics, .. } => generics.iter().any(type_has_f32),
         _ => false,
     }
 }

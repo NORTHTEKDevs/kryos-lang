@@ -1,0 +1,9 @@
+// expect-out: 2.5
+// G4 round 29: a `spawn` block capturing an `f64` (wrong value / AOT build failure).
+fn main() {
+    let x: f64 = 2.5
+    spawn {
+        println(x)
+    }
+    sleep(300)
+}

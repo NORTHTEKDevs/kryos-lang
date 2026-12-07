@@ -1,0 +1,29 @@
+// expect-check: E0110
+// G4 round 29: an unannotated actor parameter received a `dyn` (actor message parameters cannot mention `dyn`).
+trait Sh {
+    fn a(self) -> i64
+}
+struct B {
+    x: i64,
+}
+impl Sh for B {
+    fn a(self) -> i64 {
+        return self.x
+    }
+}
+actor A {
+    n: i64,
+
+    fn show(self, v) {
+        g(v)
+    }
+}
+fn main() {
+    let m = A()
+    let d: dyn Sh = B { x: 4 }
+    m.show(d)
+    sleep(200)
+}
+fn g(x: dyn Sh) {
+    println(x.a())
+}

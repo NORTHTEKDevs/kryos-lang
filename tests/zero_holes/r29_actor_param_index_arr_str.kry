@@ -1,0 +1,15 @@
+// expect-out: hello
+// G4 round 29: an unannotated actor handler `[str]` element printed as an address.
+actor A {
+    n: i64,
+
+    fn show(self, v) {
+        println(v[0])
+    }
+}
+fn main() {
+    let m = A()
+    let xs: [str] = ["hello", "world"]
+    m.show(xs)
+    sleep(300)
+}

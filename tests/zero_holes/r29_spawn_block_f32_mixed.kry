@@ -1,0 +1,16 @@
+// expect-out: 1.5 | ab | 7 | 4
+// G4 round 29: a `spawn` block capturing an `f32`, a `str`, an `i64` and mutating the float copy.
+fn main() {
+    let x: f32 = 1.5
+    let s: str = "ab"
+    let n: i64 = 7
+    spawn {
+        println(x)
+        println(s)
+        println(n)
+        let mut y = x
+        y = y + (2.5 as f32)
+        println(y)
+    }
+    sleep(300)
+}
