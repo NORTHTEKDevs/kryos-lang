@@ -1,0 +1,22 @@
+// expect-out: 3 | 10
+// G4 round 35 (OK case): a module-level `let mut` used only by the main thread, in a program
+// that also starts a thread doing unrelated work.
+let mut counter: i64 = 0
+fn bump() {
+    counter = counter + 1
+}
+fn main() {
+    let ch = chan()
+    spawn {
+        let mut s = 0
+        for k in range(0, 5) {
+            s = s + k
+        }
+        send(ch, s)
+    }
+    bump()
+    bump()
+    bump()
+    println(to_string(counter))
+    println(to_string(recv(ch)))
+}

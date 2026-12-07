@@ -1,0 +1,20 @@
+// expect-check: E0110
+// G4 round 35: a spawned thread wrote a module-level `let mut` map through a function while main wrote it: segfault.
+let mut g: map<i64, i64> = {0: 0}
+fn put(v: i64) {
+    g[v * 2 + 1] = v
+}
+fn main() {
+    let ch = chan()
+    spawn {
+        for k in range(0, 200000) {
+            put(k)
+        }
+        send(ch, 1)
+    }
+    for k in range(0, 200000) {
+        g[k * 2] = k
+    }
+    recv(ch)
+    println(to_string(len(g)))
+}

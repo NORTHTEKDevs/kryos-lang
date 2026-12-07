@@ -1,0 +1,22 @@
+// expect-check: E0110
+// G4 round 35: a function built a closure over its map parameter and spawned it; the caller kept writing: segfault.
+fn start(m: map<i64, i64>, ch: i64) {
+    let a = |v: i64| { m[v * 2 + 1] = v
+        return 0 }
+    spawn {
+        for k in range(0, 200000) {
+            a(k)
+        }
+        send(ch, 1)
+    }
+}
+fn main() {
+    let mut m: map<i64, i64> = {0: 0}
+    let ch = chan()
+    start(m, ch)
+    for k in range(0, 200000) {
+        m[k * 2] = k
+    }
+    recv(ch)
+    println(to_string(len(m)))
+}

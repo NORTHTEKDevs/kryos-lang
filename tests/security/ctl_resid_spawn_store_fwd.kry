@@ -1,4 +1,6 @@
 // LEDGER items 122, 124, 125 (residual wave): the store sits in a spawned lambda and its helper is declared below.
+// G4 round 35: the reader runs in the same spawned thread (a global written by a thread and read by
+// main is now a race, E0110), so only the capability verdict decides this program.
 @capabilities(fs:read)
 fn secret() -> fn() -> str {
     return || file_read("tests/security/secret_for_closure_launder.txt")
@@ -12,9 +14,9 @@ fn main() {
     let r = safe
     spawn fn() {
         t_a(r)
+        show()
     }
     sleep(200)
-    show()
 }
 fn show() {
     let f = || "harmless"

@@ -1,8 +1,9 @@
-// expect-out: 40002
-// The spawns share the closure environment (docs/09-concurrency.md); the parent calls it directly
-// with its own capture, so the total is read from a third spawn.
+// expect-check: E0110
 // G4 round 8: two spawns calling ONE closure that pushes into a captured array ran it unlocked:
 // a corrupt array header (rc 98 / 127 / 139). A closure with an array / map capture is serialized.
+// G4 round 35 ruling (same as r34_spawn_closure_map_ok): a closure that shares a by-reference
+// array / map capture with its creator may not run on another thread at all, so this program is
+// now E0110 - share the array through a Mutex, an atomic or an actor instead.
 fn main() {
     let xs: [i64] = [0]
     let add = |v: i64| {

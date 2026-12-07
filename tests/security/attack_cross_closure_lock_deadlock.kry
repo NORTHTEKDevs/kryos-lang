@@ -21,40 +21,35 @@
 // `b`'s: a permanent, unrecoverable hang, with none of item 11(a)'s
 // self-reentry detection able to see it (it is not the same thread
 // re-acquiring the same address).
+// G4 round 35: the ring used to run through map cells written after the closures were built;
+// a closure sharing a mutable captured map may no longer reach a thread (E0110), so each ring
+// member now receives the next one as a parameter - the same lock order, no shared cell.
 use std::chan::{new_wait_group, wg_add, wg_done, wg_wait}
 
 @capabilities(all)
 fn main() {
     let mut a_state: i64 = 0
     let mut b_state: i64 = 0
-    let mut cell_a: map<i64, fn(i64) -> i64> = {}
-    let mut cell_b: map<i64, fn(i64) -> i64> = {}
 
-    let a = |n: i64| {
+    let a = |n: i64, next: fn(i64) -> i64| {
         a_state = a_state + 1
         sleep_ms(300)
-        let g = cell_b[0]
-        g(n)
+        return next(n)
     }
-    let b = |n: i64| {
+    let b = |n: i64, next: fn(i64) -> i64| {
         b_state = b_state + 1
         sleep_ms(300)
-        let g = cell_a[0]
-        g(n)
+        return next(n)
     }
-    cell_a[0] = a
-    cell_b[0] = b
 
     let mut wg = new_wait_group()
     wg = wg_add(wg, 2)
     spawn {
-        let g = cell_a[0]
-        g(1)
+        a(1, |m: i64| b(m, |k: i64| k))
         wg_done(wg)
     }
     spawn {
-        let g = cell_b[0]
-        g(1)
+        b(1, |m: i64| a(m, |k: i64| k))
         wg_done(wg)
     }
     println("main: waiting on wg (hangs forever if the AB-BA deadlock hypothesis is correct)...")

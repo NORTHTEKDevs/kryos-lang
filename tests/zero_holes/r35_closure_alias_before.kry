@@ -1,0 +1,20 @@
+// expect-check: E0110
+// G4 round 35: main wrote the closure's map through an alias taken before the closure: segfault.
+fn main() {
+    let mut m: map<i64, i64> = {0: 0}
+    let mm = m
+    let a = |v: i64| { m[v * 2 + 1] = v
+        return 0 }
+    let ch = chan()
+    spawn {
+        for k in range(0, 200000) {
+            a(k)
+        }
+        send(ch, 1)
+    }
+    for k in range(0, 200000) {
+        mm[k * 2] = k
+    }
+    recv(ch)
+    println(to_string(len(mm)))
+}

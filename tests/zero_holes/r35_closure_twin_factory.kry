@@ -1,0 +1,28 @@
+// expect-check: E0110
+// G4 round 35: two closures over one map from a factory, one on a thread, one on main: segfault.
+struct P { put: fn(i64) -> i64, put2: fn(i64) -> i64 }
+fn mk() -> P {
+    let mut m: map<i64, i64> = {0: 0}
+    let a = |v: i64| { m[v * 2 + 1] = v
+        return len(m) }
+    let b = |v: i64| { m[v * 2] = v
+        return len(m) }
+    return P { put: a, put2: b }
+}
+fn main() {
+    let p = mk()
+    let f = p.put
+    let g = p.put2
+    let ch = chan()
+    spawn {
+        for k in range(0, 200000) {
+            f(k)
+        }
+        send(ch, 1)
+    }
+    for k in range(0, 200000) {
+        g(k)
+    }
+    recv(ch)
+    println(to_string(g(-1)))
+}

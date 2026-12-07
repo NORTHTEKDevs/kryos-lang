@@ -1,5 +1,7 @@
-// expect-out: 1001 | 1001
-// G4 round 34 (OK case): one closure owns every use of the shared map after the thread starts.
+// expect-check: E0110
+// G4 round 34 / 35 ruling: one closure owning every later use of the shared map was accepted in
+// round 34; round 35 showed the map reached other threads by routes no name check follows, so a
+// closure sharing a captured map by reference may not run on another thread at all.
 fn main() {
     let mut m: map<i64, i64> = {0: 0}
     m[-1] = 7

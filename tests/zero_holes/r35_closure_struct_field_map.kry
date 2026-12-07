@@ -1,0 +1,22 @@
+// expect-check: E0110
+// G4 round 35: the closure wrote a map held in a captured struct; main wrote it through another binding: segfault.
+struct S { m: map<i64, i64> }
+fn main() {
+    let s = S { m: {0: 0} }
+    let a = |v: i64| { let q = s.m
+        q[v * 2 + 1] = v
+        return 0 }
+    let ch = chan()
+    spawn {
+        for k in range(0, 200000) {
+            a(k)
+        }
+        send(ch, 1)
+    }
+    let w = s.m
+    for k in range(0, 200000) {
+        w[k * 2] = k
+    }
+    recv(ch)
+    println(to_string(len(w)))
+}

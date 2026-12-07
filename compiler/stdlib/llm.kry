@@ -66,7 +66,9 @@ fn budget_charge_usd(amount: f64) -> bool {
 // Returns -1.0 when no usd-bearing budget frame is active.
 fn budget_remaining_usd() -> f64 {
     let micros: i64 = kryos_budget_remaining_usd_micros()
-    if micros < 0 {
+    // G4 round 35: a frame with no usd limit stores i64::MAX micros ("unlimited"),
+    // which read as $9223372036854.775.
+    if micros < 0 or micros == 9223372036854775807 {
         return -1.0
     }
     return (micros as f64) / 1000000.0

@@ -349,6 +349,23 @@ pub struct TypeChecker {
     /// `push(h, a)`): (function, variable, depth, value span) - a closure reaching a thread
     /// through that variable. `sh_callees`: reference spans that are the callee of a call.
     sh_lets: Vec<(String, String, usize, Span)>,
+    /// G4 round 35: per `sh_refs` entry, the variable's type and whether it is `let mut`;
+    /// named calls (caller, callee, span); calls through a function value (caller, span);
+    /// functions used as values; actor handlers (they run on the actor's thread); whether a
+    /// function value crosses into an actor message; module-level `let mut` names.
+    sh_ref_info: Vec<(Type, bool)>,
+    sh_calls: Vec<(String, String, Span)>,
+    sh_valcalls: Vec<(String, Span)>,
+    sh_fnvals: std::collections::HashSet<String>,
+    sh_actor_fns: Vec<String>,
+    sh_fn_cross: bool,
+    sh_mut_globals: std::collections::HashSet<String>,
+    /// G4 round 35: closure literals passed straight to a parameter (literal span, (callee,
+    /// parameter)); `parallel for` bodies (run by several workers at once).
+    sh_lamflows: Vec<(Span, (String, String))>,
+    sh_multi: std::collections::HashSet<(u32, u32)>,
+    /// G4 round 35: actor handler parameters (an argument runs on the actor's thread).
+    sh_actor_params: Vec<(String, String)>,
     sh_flow_log: Vec<((u32, u32), (String, String))>,
     sh_callees: std::collections::HashSet<(u32, u32)>,
     /// G4-N1: indexes into a container whose type was unknown when checked:
@@ -1408,6 +1425,16 @@ impl TypeChecker {
             sh_binds: Vec::new(),
             sh_loops: Vec::new(),
             sh_lets: Vec::new(),
+            sh_ref_info: Vec::new(),
+            sh_calls: Vec::new(),
+            sh_valcalls: Vec::new(),
+            sh_fnvals: std::collections::HashSet::new(),
+            sh_actor_fns: Vec::new(),
+            sh_fn_cross: false,
+            sh_mut_globals: std::collections::HashSet::new(),
+            sh_lamflows: Vec::new(),
+            sh_multi: std::collections::HashSet::new(),
+            sh_actor_params: Vec::new(),
             sh_flow_log: Vec::new(),
             sh_callees: std::collections::HashSet::new(),
             deferred_indexes: Vec::new(),
@@ -4641,6 +4668,9 @@ impl TypeChecker {
                 span,
                 ..
             } => {
+                if *mutable {
+                    self.sh_mut_globals.insert(name.clone());
+                }
                 // (Self-referential and mutual/function-indirected const
                 // cycles are detected up front by the interprocedural cycle
                 // pass in check_module; no per-const check needed here.)
@@ -5491,6 +5521,7 @@ impl TypeChecker {
         // variable) pairs whose value ends up in a thread body - referenced there, stored into
         // or captured by one that is, or passed to a parameter that is (a fixpoint).
         let mut reach: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+        reach.extend(std::mem::take(&mut self.sh_actor_params));
         for (tf, tsp, touter) in &threads {
             for (rf, rv, rd, rsp) in &refs {
                 if rf == tf && *rd < *touter && inside(rsp, tsp) {
@@ -5611,6 +5642,237 @@ impl TypeChecker {
                 }
             }
         }
+        // G4 round 35: the same race reached by routes a name cannot follow (a closure returned by
+        // a factory, an alias of the captured map, a struct argument, an actor message). Judged by
+        // type instead: a closure that holds state shared with its creator (a capture it does not
+        // own - an array / map / struct, or a `let mut` - that it does not rebind) may not be used
+        // in a thread body, nor be used as a value at all in a program that hands function values
+        // to other threads.
+        let info = std::mem::take(&mut self.sh_ref_info);
+        let calls = std::mem::take(&mut self.sh_calls);
+        let valcalls = std::mem::take(&mut self.sh_valcalls);
+        let fnvals = std::mem::take(&mut self.sh_fnvals);
+        let handlers = std::mem::take(&mut self.sh_actor_fns);
+        let mut cross = std::mem::take(&mut self.sh_fn_cross);
+        let mut_globals = std::mem::take(&mut self.sh_mut_globals);
+        let ty_of = |i: usize| info.get(i).cloned().unwrap_or((Type::Error, false));
+        let in_thread = |f: &String, d: usize, sp: &Span| threads.iter().any(|(tf, ts, to)| tf == f && d < *to && inside(sp, ts));
+        for (i, (rf, _, rd, rsp)) in refs.iter().enumerate() {
+            if *rd > 0 && in_thread(rf, *rd, rsp) && self.sh_fnty(&ty_of(i).0, 0) {
+                cross = true;
+            }
+        }
+        // Per closure: the shared captures (name, type-or-mutable) and every captured name.
+        let mut shared_cap: Vec<Option<String>> = Vec::new();
+        let mut cap_names: Vec<Vec<(String, usize)>> = Vec::new();
+        for (lf, lsp, ld) in &lams {
+            let mut first: Option<String> = None;
+            let mut names: Vec<(String, usize)> = Vec::new();
+            let mut kinds: std::collections::HashMap<(String, usize), (u8, bool)> = std::collections::HashMap::new();
+            for (i, (rf, rv, rd, rsp)) in refs.iter().enumerate() {
+                if rf != lf || *rd >= *ld || *rd == 0 || !inside(rsp, lsp) {
+                    continue;
+                }
+                // Captured inside a thread body: that thread's own snapshot.
+                if threads.iter().any(|(tf, ts, to)| tf == lf && inside(lsp, ts) && *rd < *to) {
+                    continue;
+                }
+                let (ty, m) = ty_of(i);
+                let e = kinds.entry((rv.clone(), *rd)).or_insert((0, false));
+                e.0 = e.0.max(mark(rsp));
+                e.1 |= m || self.sh_heap(&ty, 0);
+                if !names.contains(&(rv.clone(), *rd)) {
+                    names.push((rv.clone(), *rd));
+                }
+            }
+            for ((v, d), (k, risky)) in &kinds {
+                if *k != 2 && *risky && !binds.iter().any(|(f2, n2, d2, _)| f2 == lf && n2 == v && d2 == d) {
+                    if first.as_ref().is_none_or(|x| v < x) {
+                        first = Some(v.clone());
+                    }
+                }
+            }
+            shared_cap.push(first);
+            cap_names.push(names);
+        }
+        // A closure that captures (calls or holds) a sharing closure shares its state too.
+        loop {
+            let mut changed = false;
+            for li in 0..lams.len() {
+                if shared_cap[li].is_some() {
+                    continue;
+                }
+                let lf = &lams[li].0;
+                let via = cap_names[li].iter().find_map(|(v, d)| {
+                    binds.iter().find_map(|(bf, bv, bd, bsp)| {
+                        if bf == lf && bv == v && bd == d {
+                            lams.iter().position(|(f2, s2, _)| f2 == lf && s2 == bsp).and_then(|lj| shared_cap[lj].clone())
+                        } else {
+                            None
+                        }
+                    })
+                });
+                if via.is_some() {
+                    shared_cap[li] = via;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // Where a closure value goes: `esc` holds (function, variable) pairs whose value leaves the
+        // function's direct calls - stored, aliased, returned, put in a literal, handed to a builtin,
+        // or passed to a parameter that does (a fixpoint); a parameter only called stays put.
+        let flowmap: std::collections::HashMap<(u32, u32), (String, String)> =
+            flows.iter().map(|((_, _, _, sp), to)| ((sp.file_id, sp.start), to.clone())).collect();
+        let lamflows = std::mem::take(&mut self.sh_lamflows);
+        let lam_target = |lsp: &Span| lamflows.iter().find(|(s2, _)| s2 == lsp).map(|(_, t)| t.clone());
+        let mut esc: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+        let lam_escapes = |li: usize, esc: &std::collections::HashSet<(String, String)>| -> bool {
+            let (lf, lsp, _) = &lams[li];
+            let bound: Vec<&String> = binds.iter().filter(|(bf, _, _, bsp)| bf == lf && bsp == lsp).map(|(_, bn, _, _)| bn).collect();
+            if bound.is_empty() {
+                return match lam_target(lsp) {
+                    Some(t) => esc.contains(&t) || reach.contains(&t),
+                    None => true,
+                };
+            }
+            bound.iter().any(|bn| esc.contains(&(lf.clone(), (*bn).clone())))
+        };
+        loop {
+            let before = esc.len();
+            for (rf, rv, rd, rsp) in &refs {
+                if is_callee(rsp) || esc.contains(&(rf.clone(), rv.clone())) || in_thread(rf, *rd, rsp) {
+                    continue;
+                }
+                let out = match flowmap.get(&(rsp.file_id, rsp.start)) {
+                    Some(t) => esc.contains(t) || reach.contains(t),
+                    None => true,
+                };
+                if out {
+                    esc.insert((rf.clone(), rv.clone()));
+                }
+            }
+            for li in 0..lams.len() {
+                if lam_escapes(li, &esc) {
+                    for (v, _) in &cap_names[li] {
+                        esc.insert((lams[li].0.clone(), v.clone()));
+                    }
+                }
+            }
+            if esc.len() == before {
+                break;
+            }
+        }
+        let mut errs35: Vec<(String, Span)> = Vec::new();
+        for (li, (lf, lsp, _)) in lams.iter().enumerate() {
+            let Some(v) = shared_cap[li].clone() else { continue };
+            let mut direct: Option<(String, Span)> = None;
+            for (bf, bn, bd, bsp) in &binds {
+                if bf != lf || bsp != lsp {
+                    continue;
+                }
+                for (rf, rv, rd, rsp) in &refs {
+                    if rf == lf && rv == bn && rd == bd && !inside(rsp, lsp) && in_thread(rf, *rd, rsp) {
+                        direct.get_or_insert((bn.clone(), *rsp));
+                    }
+                }
+            }
+            if let Some((c, at)) = direct {
+                errs35.push((format!("the closure `{c}` shares `{v}` with the function that created it (captured by reference, not copied), so running it on this thread races with every other use of `{v}` (a crash or lost updates); a thread may only use closures that own what they capture - share the state through a `Mutex`, an atomic or an actor, or pass the thread its own copy"), at));
+            } else if cross && lam_escapes(li, &esc) {
+                errs35.push((format!("this closure shares `{v}` with the function that created it (captured by reference, not copied) and leaves this function as a value (stored, returned, or passed on) in a program that hands function values to other threads (`spawn`, `parallel for`, an actor message), so it could run on another thread while `{v}` is used here (a crash or lost updates); share the state through a `Mutex`, an atomic or an actor, or only call the closure directly"), *lsp));
+            }
+        }
+        // Module-level `let mut` globals are shared by every thread with no lock. Each context that
+        // can run at the same time as another - the main thread (`main` and what it calls, minus
+        // thread bodies), every `spawn` / `parallel for` body and actor handler (and what they
+        // call) - is followed; a written global used by two of them, or by one that runs more than
+        // once at a time (a `parallel for`, a thread started in a loop or outside `main`, an actor
+        // handler), is a race.
+        if !mut_globals.is_empty() {
+            let written: std::collections::HashSet<String> = refs
+                .iter()
+                .filter(|(_, rv, rd, rsp)| *rd == 0 && mut_globals.contains(rv) && mark(rsp) >= 1)
+                .map(|(_, rv, _, _)| rv.clone())
+                .collect();
+            let multi = std::mem::take(&mut self.sh_multi);
+            let mut by_fn: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+            for (i, (rf, rv, rd, _)) in refs.iter().enumerate() {
+                if *rd == 0 && written.contains(rv) {
+                    by_fn.entry(rf.as_str()).or_default().push(i);
+                }
+            }
+            let in_any_thread = |f: &String, x: &Span| threads.iter().any(|(tf, ts, _)| tf == f && inside(x, ts));
+            // The written globals one context uses (name -> first use).
+            let follow = |starts: Vec<(String, Option<Span>)>, skip_threads: bool| -> std::collections::HashMap<String, Span> {
+                let mut used: std::collections::HashMap<String, Span> = std::collections::HashMap::new();
+                let mut work = starts;
+                let mut seen: std::collections::HashSet<(String, Option<(u32, u32)>)> = std::collections::HashSet::new();
+                let mut all_vals = false;
+                while let Some((f, sp)) = work.pop() {
+                    if !seen.insert((f.clone(), sp.map(|s| (s.file_id, s.start)))) {
+                        continue;
+                    }
+                    let within = |x: &Span| sp.is_none_or(|s| inside(x, &s)) && !(skip_threads && in_any_thread(&f, x));
+                    for &i in by_fn.get(f.as_str()).map(|v| v.as_slice()).unwrap_or(&[]) {
+                        let (_, rv, _, rsp) = &refs[i];
+                        if within(rsp) {
+                            used.entry(rv.clone()).or_insert(*rsp);
+                        }
+                    }
+                    for (cf, callee, csp) in &calls {
+                        if *cf == f && within(csp) {
+                            work.push((callee.clone(), None));
+                        }
+                    }
+                    if !all_vals && valcalls.iter().any(|(vf, vsp)| *vf == f && within(vsp)) {
+                        all_vals = true;
+                        work.extend(lams.iter().map(|(lf, ls, _)| (lf.clone(), Some(*ls))));
+                        work.extend(fnvals.iter().map(|n| (n.clone(), None)));
+                    }
+                }
+                used
+            };
+            let mut ctxs: Vec<(std::collections::HashMap<String, Span>, bool)> = Vec::new();
+            ctxs.push((follow(vec![("main".to_string(), None)], true), false));
+            let mut tseen: std::collections::HashSet<(String, u32, u32)> = std::collections::HashSet::new();
+            for (tf, ts, _) in &threads {
+                if !tseen.insert((tf.clone(), ts.file_id, ts.start)) {
+                    continue;
+                }
+                let many = tf != "main"
+                    || multi.contains(&(ts.file_id, ts.start))
+                    || loops.iter().any(|(lf, l)| lf == tf && inside(ts, l) && l != ts);
+                ctxs.push((follow(vec![(tf.clone(), Some(*ts))], false), many));
+            }
+            let mut hseen: std::collections::HashSet<&String> = std::collections::HashSet::new();
+            for h in &handlers {
+                if !hseen.insert(h) {
+                    continue;
+                }
+                ctxs.push((follow(vec![(h.clone(), None)], false), true));
+            }
+            let mut names: Vec<&String> = written.iter().collect();
+            names.sort();
+            for g in names {
+                let users: Vec<(Span, bool, usize)> = ctxs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(ci, (u, many))| u.get(g).map(|sp| (*sp, *many, ci)))
+                    .collect();
+                if users.len() >= 2 || users.iter().any(|(_, many, _)| *many) {
+                    let at = users.iter().find(|(_, _, ci)| *ci > 0).map(|(sp, _, _)| *sp).unwrap_or(users[0].0);
+                    errs35.push((format!("the module-level `let mut {g}` is used here by code that runs on another thread (a `spawn` / `parallel for` body, an actor handler, or a function they call) while other code can use it at the same time, and it is written: globals are shared by every thread with no lock, so the threads race on it (a crash or lost updates); keep it in a `Mutex`, an atomic or an actor, or pass the value to the thread"), at));
+                }
+            }
+        }
+        let mut seen35: std::collections::HashSet<(u32, u32, String)> = std::collections::HashSet::new();
+        errs35.retain(|(m, sp)| seen35.insert((sp.file_id, sp.start, m.clone())));
+        for (msg, sp) in errs35 {
+            self.error_with_code(msg, sp, kryos_errors::codes::E0110);
+        }
         for (v, c, k, sp) in errs {
             let how = if k >= 1 { "writes it in place" } else { "reads it" };
             self.error_with_code(
@@ -5621,9 +5883,95 @@ impl TypeChecker {
         }
     }
 
+    /// G4 round 35: a value of type `t` holds state another thread could change or free under
+    /// it when shared by reference (an array, a map, a struct or enum holding one, ...). Scalars,
+    /// `str` (immutable), functions, actors and the stdlib's `@opaque` runtime handles (mutex,
+    /// atomics, channels) do not.
+    fn sh_heap(&self, t: &Type, depth: u32) -> bool {
+        if depth > 8 {
+            return true;
+        }
+        match self.engine.resolve(t) {
+            Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 | Type::U8 | Type::U16 | Type::U32 | Type::U64
+            | Type::U128 | Type::F32 | Type::F64 | Type::Bool | Type::Char | Type::Str | Type::USize | Type::ISize
+            | Type::Void | Type::Never | Type::Error | Type::Function { .. } => false,
+            Type::Tuple { elements } => elements.iter().any(|e| self.sh_heap(e, depth + 1)),
+            Type::Option { inner } => self.sh_heap(&inner, depth + 1),
+            Type::Result { ok, err } => self.sh_heap(&ok, depth + 1) || self.sh_heap(&err, depth + 1),
+            Type::Struct { name, generics } => {
+                if self.actor_names.contains(&name) || self.opaque_structs.contains(&name) {
+                    return false;
+                }
+                if generics.iter().any(|g| self.sh_heap(g, depth + 1)) {
+                    return true;
+                }
+                match self.env.lookup_struct(&name) {
+                    Some(def) => def
+                        .fields
+                        .iter()
+                        .any(|(_, ft)| !matches!(self.engine.resolve(ft), Type::Var(_)) && self.sh_heap(ft, depth + 1)),
+                    None => true,
+                }
+            }
+            Type::Enum { name, generics } => {
+                if generics.iter().any(|g| self.sh_heap(g, depth + 1)) {
+                    return true;
+                }
+                match self.env.lookup_enum(&name) {
+                    Some(def) => def.variants.iter().any(|(_, ps)| {
+                        ps.iter().any(|pt| !matches!(self.engine.resolve(pt), Type::Var(_)) && self.sh_heap(pt, depth + 1))
+                    }),
+                    None => true,
+                }
+            }
+            _ => true,
+        }
+    }
+
+    /// G4 round 35: `t` carries a function value (also inside a struct / enum / container).
+    fn sh_fnty(&self, t: &Type, depth: u32) -> bool {
+        if depth > 8 {
+            return true;
+        }
+        match self.engine.resolve(t) {
+            Type::Function { .. } | Type::Var(_) => true,
+            Type::Array { element, .. } | Type::Set { element } | Type::Option { inner: element } => self.sh_fnty(&element, depth + 1),
+            Type::Tuple { elements } => elements.iter().any(|e| self.sh_fnty(e, depth + 1)),
+            Type::Map { key, value } => self.sh_fnty(&key, depth + 1) || self.sh_fnty(&value, depth + 1),
+            Type::Result { ok, err } => self.sh_fnty(&ok, depth + 1) || self.sh_fnty(&err, depth + 1),
+            Type::Struct { name, generics } => {
+                if self.actor_names.contains(&name) || self.opaque_structs.contains(&name) {
+                    return false;
+                }
+                generics.iter().any(|g| self.sh_fnty(g, depth + 1))
+                    || self.env.lookup_struct(&name).is_some_and(|def| {
+                        def.fields.iter().any(|(_, ft)| !matches!(self.engine.resolve(ft), Type::Var(_)) && self.sh_fnty(ft, depth + 1))
+                    })
+            }
+            Type::Enum { name, generics } => {
+                generics.iter().any(|g| self.sh_fnty(g, depth + 1))
+                    || self.env.lookup_enum(&name).is_some_and(|def| {
+                        def.variants.iter().any(|(_, ps)| {
+                            ps.iter().any(|pt| !matches!(self.engine.resolve(pt), Type::Var(_)) && self.sh_fnty(pt, depth + 1))
+                        })
+                    })
+            }
+            Type::Reference { inner, .. } | Type::Shared { inner } => self.sh_fnty(&inner, depth + 1),
+            _ => false,
+        }
+    }
+
     /// G4 round 34: an `@budget` argument MIR cannot read (an unknown key, a positional value, a
     /// malformed or negative number) silently meant "unlimited" for that axis.
     fn check_budget_annotation(&mut self, anns: &[kryos_ast::decl::Annotation]) {
+        // G4 round 35: lowering reads only the first `@budget`, so a second one was dropped.
+        if let Some(second) = anns.iter().filter(|a| a.name == "budget").nth(1) {
+            self.error_with_code(
+                "a function may carry only one `@budget`; put every limit in it (`@budget(tokens = N, calls = M, usd = X)`)".to_string(),
+                second.span,
+                kryos_errors::codes::E0110,
+            );
+        }
         for ann in anns.iter().filter(|a| a.name == "budget") {
             let mut seen: Vec<String> = Vec::new();
             let mut problem: Option<String> = None;
@@ -6128,6 +6476,17 @@ impl TypeChecker {
                     let prev_fn = self.current_function_name.take();
                     self.current_function_name = Some(h.name.clone());
                     let handler_sig = self.env.lookup_method(name, &h.name).cloned();
+                    self.sh_actor_fns.push(h.name.clone());
+                    if let Some(hs) = &handler_sig {
+                        for (pn, _) in &hs.params {
+                            self.sh_actor_params.push((h.name.clone(), pn.clone()));
+                        }
+                    }
+                    if let Some(hs) = &handler_sig {
+                        if hs.params.iter().any(|(_, t)| self.sh_fnty(t, 0)) {
+                            self.sh_fn_cross = true;
+                        }
+                    }
                     if let Some(hs) = &handler_sig {
                         self.engine.mark_slot_rows(&hs.ret, false);
                         self.engine.begin_store_effects(&hs.generic_cap_var_ids);
@@ -7617,6 +7976,7 @@ impl TypeChecker {
                 }
                 if let Some(f) = self.current_function_name.clone() {
                     if threaded {
+                        self.sh_multi.insert((body.span.file_id, body.span.start));
                         self.sh_threads.push((f, body.span, self.env.depth() - 1));
                     } else {
                         self.sh_loops.push((f, body.span));
@@ -11162,6 +11522,9 @@ impl TypeChecker {
     /// G4 round 31: record a call's argument flow for `check_parallel_indirect_writes`:
     /// argument `arg` lands in the callee's parameter `pname`.
     fn note_param_flow(&mut self, callee: &str, pname: &str, arg: &Expr, span: Span) {
+        if let Expr::Lambda { span: ls, .. } = arg {
+            self.sh_lamflows.push((*ls, (callee.to_string(), pname.to_string())));
+        }
         let mut root = arg;
         while let Expr::FieldAccess { object, .. } | Expr::IndexAccess { object, .. } = root {
             root = object;
@@ -11256,8 +11619,15 @@ impl TypeChecker {
                 Expr::FnCall { callee, args, span } => {
                     if let Expr::Identifier { name, span: csp } = callee.as_ref() {
                         if let (Some(f), Some(d)) = (self.current_function_name.clone(), self.env.var_depth(name)) {
-                            self.sh_refs.push((f, name.clone(), d, *csp));
+                            let ty = self.env.lookup_var(name).cloned().unwrap_or(Type::Error);
+                            let m = self.env.is_mutable(name);
+                            self.sh_refs.push((f.clone(), name.clone(), d, *csp));
+                            self.sh_ref_info.push((ty, m));
                             self.sh_callees.insert((csp.file_id, csp.start));
+                            self.sh_valcalls.push((f, *span));
+                        } else if let Some(f) = self.current_function_name.clone() {
+                            self.sh_callees.insert((csp.file_id, csp.start));
+                            self.sh_calls.push((f, name.clone(), *span));
                         }
                         if self.env.lookup_var(name).is_some() {
                             // A call through a closure / function variable.
@@ -11306,6 +11676,9 @@ impl TypeChecker {
                         }
                     } else {
                         // A call of a computed function value (`fs[0](xs)`, `mk()(xs)`).
+                        if let Some(f) = self.current_function_name.clone() {
+                            self.sh_valcalls.push((f, *span));
+                        }
                         self.pw_unknown_call(args, *span);
                     }
                 }
@@ -11314,6 +11687,9 @@ impl TypeChecker {
                     self.note_store_into(object, args);
                 }
                 Expr::MethodCall { object, method, args, span, .. } => {
+                    if let Some(f) = self.current_function_name.clone() {
+                        self.sh_calls.push((f, method.clone(), *span));
+                    }
                     self.note_param_flow(method, "self", object, *span);
                     // G4 round 32: every impl method of that name (a `dyn` receiver or a
                     // generic bound reaches any of them).
@@ -11330,6 +11706,9 @@ impl TypeChecker {
                         let on_value = !matches!(r, Expr::Identifier { name, .. } if self.env.lookup_var(name).is_none());
                         if !builtin && on_value {
                             // A function-typed field called as `h.f(xs)` (not `Option.Some(xs)`).
+                            if let Some(f) = self.current_function_name.clone() {
+                                self.sh_valcalls.push((f, *span));
+                            }
                             self.pw_unknown_call(args, *span);
                         }
                     }
@@ -11337,6 +11716,11 @@ impl TypeChecker {
                         for (a, p) in args.iter().zip(names.iter()) {
                             self.note_param_flow(method, p, a, *span);
                         }
+                    }
+                }
+                Expr::StaticMethodCall { method, span, .. } => {
+                    if let Some(f) = self.current_function_name.clone() {
+                        self.sh_calls.push((f, method.clone(), *span));
                     }
                 }
                 _ => {}
@@ -11713,7 +12097,12 @@ impl TypeChecker {
             // Identifier lookup.
             Expr::Identifier { name, span } => {
                 if let (Some(f), Some(d)) = (self.current_function_name.clone(), self.env.var_depth(name)) {
+                    let ty = self.env.lookup_var(name).cloned().unwrap_or(Type::Error);
+                    let m = self.env.is_mutable(name);
                     self.sh_refs.push((f, name.clone(), d, *span));
+                    self.sh_ref_info.push((ty, m));
+                } else if !self.sh_callees.contains(&(span.file_id, span.start)) && self.env.lookup_function(name).is_some() {
+                    self.sh_fnvals.insert(name.clone());
                 }
                 // A `@pure` call is assumed to depend on its arguments only, so
                 // the optimizer reuses one result: reading a mutable global

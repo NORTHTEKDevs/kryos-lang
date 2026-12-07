@@ -1,0 +1,14 @@
+// expect-out: 2
+// G4 round 35 (OK case): a closure over a map passed to a higher-order function in a program
+// whose threads never receive function values.
+use std::iter::{filter}
+fn main() {
+    let mut m: map<i64, i64> = {1: 1, 3: 3}
+    let xs = filter([1, 2, 3, 4], |x: i64| contains(m, x))
+    let ch = chan()
+    spawn {
+        send(ch, 7)
+    }
+    recv(ch)
+    println(to_string(len(xs)))
+}

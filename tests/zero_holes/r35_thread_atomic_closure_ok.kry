@@ -1,0 +1,27 @@
+// expect-out: 4000 | 7
+// G4 round 35 (OK case): a closure sharing only thread-safe handles (an atomic) and immutable
+// scalars / strings may run on other threads.
+use std::sync::{AtomicInt, atomic_int}
+fn main() {
+    let n = atomic_int(0)
+    let step = 1
+    let tag = "t"
+    let inc = |v: i64| { n.fetch_add(step)
+        return len(tag) }
+    let ch = chan()
+    for t in range(0, 4) {
+        spawn {
+            for k in range(0, 1000) {
+                inc(k)
+            }
+            send(ch, 1)
+        }
+    }
+    for t in range(0, 4) {
+        recv(ch)
+    }
+    println(to_string(n.load()))
+    let mut g = 3
+    g = g + 4
+    println(to_string(g))
+}

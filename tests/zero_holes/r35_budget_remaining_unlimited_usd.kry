@@ -1,0 +1,12 @@
+// expect-out: -1 | -1
+// G4 round 35: inside `@budget(tokens = ..)` (no usd limit) budget_remaining_usd reported
+// 9223372036854.775 dollars instead of -1 ("no usd limit").
+use std::llm::{budget_remaining_usd}
+@budget(tokens = 1000)
+fn work() {
+    println(to_string(budget_remaining_usd()))
+}
+fn main() {
+    println(to_string(budget_remaining_usd()))
+    work()
+}
