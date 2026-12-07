@@ -1,4 +1,4 @@
-//! Spawn runtime for Kryos — fire-and-forget thread creation.
+//! Spawn runtime for Kryos - fire-and-forget thread creation.
 //!
 //! `kryos_spawn` takes a function pointer and an array of i64 arguments,
 //! spawns an OS thread to run the function, and returns immediately.
@@ -124,12 +124,24 @@ pub(crate) fn invoke_task(fn_ptr: usize, args: &[i64]) {
 /// before the process exits.
 #[no_mangle]
 pub extern "C" fn kryos_spawn_wait_all() {
-    let mut handles = match get_handles().lock() {
-        Ok(h) => h,
-        Err(p) => p.into_inner(),
-    };
-    for h in handles.drain(..) {
-        let _ = h.join();
+    // G4 round 32: never hold the registry lock while joining. A thread that
+    // spawns (a nested `parallel for`) blocks on this lock in `kryos_spawn`,
+    // so joining under it deadlocked at exit. Take the current handles, join
+    // them unlocked, and repeat until no thread registered a new one.
+    loop {
+        let batch: Vec<JoinHandle<()>> = {
+            let mut handles = match get_handles().lock() {
+                Ok(h) => h,
+                Err(p) => p.into_inner(),
+            };
+            std::mem::take(&mut *handles)
+        };
+        if batch.is_empty() {
+            break;
+        }
+        for h in batch {
+            let _ = h.join();
+        }
     }
 }
 

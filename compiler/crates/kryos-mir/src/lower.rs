@@ -22952,8 +22952,16 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             // wrapping it in `return body` and defaulting the return type
             // to i64 - which would silently discard the call and produce a
             // closure that does nothing observable.
+            // G4 round 32: the checker's own verdict that the closure returns
+            // nothing (`|| { println("in") \n return }`, `if n > 0 { return }`)
+            // wins over the syntactic guess below.
+            let checker_void = ret_ty.is_none()
+                && matches!(
+                    resolved_params.as_ref().and_then(|rp| rp.get(params.len())),
+                    Some(Some(ast::TypeExpr::Simple { name, .. })) if name == "void"
+                );
             let body_is_void_call = if ret_ty.is_none() {
-                match body.as_ref() {
+                checker_void || match body.as_ref() {
                     ast::Expr::FnCall { callee, .. } => {
                         if let ast::Expr::Identifier { name: cname, .. } = callee.as_ref() {
                             matches!(

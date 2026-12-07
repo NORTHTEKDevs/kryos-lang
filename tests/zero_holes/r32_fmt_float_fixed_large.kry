@@ -1,0 +1,12 @@
+// expect-out: 100000000000000000000.00 | 12345678901234567000 | 100000000000000000000.0% | 0.50000000000000000000 | 3.14 | -2.50 | 0.000
+// G4 round 32: std::fmt float_fixed / percent saturated through `int` (1e20 printed as 2^63).
+use std::fmt::{float_fixed, percent}
+fn main() {
+    println(float_fixed(1e20, 2))
+    println(float_fixed(12345678901234567890.0, 0))
+    println(percent(1e18, 1))
+    println(float_fixed(0.5, 20))
+    println(float_fixed(3.14159, 2))
+    println(float_fixed(-2.5, 2))
+    println(float_fixed(0.0, 3))
+}

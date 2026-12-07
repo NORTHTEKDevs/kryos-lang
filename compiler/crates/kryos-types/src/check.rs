@@ -324,6 +324,10 @@ pub struct TypeChecker {
     pw_pending_closure: Option<String>,
     pw_checks: Vec<(String, String, Span, String)>,
     pw_closure_checks: Vec<(String, Span)>,
+    /// G4 round 32: the parameter names of each named closure (keyed `|fn|name|scope`), and
+    /// `let f = w` aliases of a named function (same key).
+    pw_closure_params: std::collections::HashMap<String, Vec<String>>,
+    pw_fn_alias: std::collections::HashMap<String, String>,
     /// G4-N1: indexes into a container whose type was unknown when checked:
     /// (container, index, result, span).
     deferred_indexes: Vec<(Type, Type, Type, Span)>,
@@ -1371,6 +1375,8 @@ impl TypeChecker {
             pw_pending_closure: None,
             pw_checks: Vec::new(),
             pw_closure_checks: Vec::new(),
+            pw_closure_params: std::collections::HashMap::new(),
+            pw_fn_alias: std::collections::HashMap::new(),
             deferred_indexes: Vec::new(),
             generic_reqs: std::collections::HashMap::new(),
             req_events: Vec::new(),
@@ -5408,8 +5414,9 @@ impl TypeChecker {
                 );
             }
         }
-        for (name, span) in std::mem::take(&mut self.pw_closure_checks) {
-            if closures.contains(&name) {
+        for (key, span) in std::mem::take(&mut self.pw_closure_checks) {
+            if closures.contains(&key) {
+                let name = key.split('|').nth(2).unwrap_or("").to_string();
                 self.error_with_code(
                     format!("the closure `{name}` writes a variable it captured, but it is called inside a `parallel for`, whose body runs on worker threads over copies of the variables it uses, so the write would be lost; collect the results through a channel, an atomic or an actor, or use a plain `for`"),
                     span,
@@ -5534,6 +5541,11 @@ impl TypeChecker {
                 let r = self.engine.resolve(&t);
                 if matches!(r, Type::Struct { .. } | Type::Tuple { .. }) {
                     concrete_type_to_type_expr(&r)
+                } else if matches!(r, Type::Void) {
+                    // G4 round 32: a closure that returns nothing (a bare
+                    // `return`); MIR otherwise gave it an i64 return and the
+                    // JIT trapped at the value-less `return`.
+                    Some(TypeExpr::Simple { name: "void".to_string(), span: Span::DUMMY })
                 } else {
                     None
                 }
@@ -6781,7 +6793,19 @@ impl TypeChecker {
                 // pre-bind `name` before checking its own body.
                 if pattern.is_none() && matches!(value, Some(Expr::Lambda { .. })) {
                     self.pending_self_recursive_name = Some(name.clone());
-                    self.pw_pending_closure = Some(name.clone());
+                    // G4 round 32: only an immutable binding names one closure for good.
+                    if !*mutable {
+                        self.pw_pending_closure = Some(self.pw_key(name, self.env.depth().saturating_sub(1)));
+                    }
+                }
+                // G4 round 32: `let f = w` names the function `w`.
+                if let (None, false, Some(Expr::Identifier { name: fname, .. })) = (pattern, *mutable, value) {
+                    if self.env.lookup_var(fname).is_none()
+                        && self.env.lookup_function(fname).is_some_and(|s| s.own_cap_var != self.builtin_cap_var)
+                    {
+                        let key = self.pw_key(name, self.env.depth().saturating_sub(1));
+                        self.pw_fn_alias.insert(key, fname.clone());
+                    }
                 }
                 // See `suppress_array_elem_unify`: a `[dyn Trait]` annotation
                 // over an array literal is already rejected (E0110) by
@@ -10803,6 +10827,11 @@ impl TypeChecker {
                     for l in self.pw_lambdas.iter_mut() {
                         if d < l.0 {
                             l.2 = true;
+                        } else if d == l.0 {
+                            // A write to the closure's own parameter.
+                            if let Some(k) = &l.1 {
+                                self.pw_facts.insert((k.clone(), name.clone()));
+                            }
                         }
                     }
                 }
@@ -10837,12 +10866,74 @@ impl TypeChecker {
             if let (Some(c), Some(d)) = (&l.1, d) {
                 if d < l.0 {
                     self.pw_closure_edges.push((c.clone(), to.clone()));
+                } else if d == l.0 {
+                    self.pw_edges.push(((c.clone(), name.clone()), to.clone()));
                 }
             }
         }
         if let (Some(&outer), Some(d)) = (self.parallel_for_depths.last(), d) {
             if d < outer {
                 self.pw_checks.push((callee.to_string(), pname.to_string(), span, name.clone()));
+            }
+        }
+    }
+
+    /// G4 round 32: the key of the closure / function alias bound to `name` in scope `depth`.
+    fn pw_key(&self, name: &str, depth: usize) -> String {
+        format!("|{}|{name}|{depth}", self.current_function_name.as_deref().unwrap_or(""))
+    }
+
+    /// G4 round 32: could a callee write through this argument (an array, map, struct,
+    /// tuple, set or enum, or a type not known yet)?
+    fn pw_arg_is_aggregate(&mut self, arg: &Expr) -> bool {
+        let mut steps: Vec<bool> = Vec::new();
+        let mut root = arg;
+        loop {
+            match root {
+                Expr::IndexAccess { object, .. } => {
+                    steps.push(true);
+                    root = object;
+                }
+                Expr::FieldAccess { object, .. } => {
+                    steps.push(false);
+                    root = object;
+                }
+                _ => break,
+            }
+        }
+        let Expr::Identifier { name, .. } = root else { return false };
+        let Some(t) = self.env.lookup_var(name).cloned() else { return false };
+        let mut t = self.engine.resolve(&t);
+        for is_index in steps.into_iter().rev() {
+            if !is_index {
+                return true;
+            }
+            t = match t {
+                Type::Array { element, .. } => self.engine.resolve(&element),
+                Type::Map { value, .. } => self.engine.resolve(&value),
+                _ => return true,
+            };
+        }
+        matches!(
+            t,
+            Type::Array { .. }
+                | Type::Map { .. }
+                | Type::Set { .. }
+                | Type::Tuple { .. }
+                | Type::Struct { .. }
+                | Type::Enum { .. }
+                | Type::Option { .. }
+                | Type::Result { .. }
+                | Type::Var(_)
+        )
+    }
+
+    /// G4 round 32: a call whose target is not known statically (a function value from a
+    /// parameter, a field, an element, a call): every aggregate argument counts as written.
+    fn pw_unknown_call(&mut self, args: &[Expr], span: Span) {
+        for a in args {
+            if self.pw_arg_is_aggregate(a) {
+                self.note_parallel_write(a, span, true);
             }
         }
     }
@@ -10854,19 +10945,36 @@ impl TypeChecker {
                 Expr::FnCall { callee, args, span } => {
                     if let Expr::Identifier { name, .. } = callee.as_ref() {
                         if self.env.lookup_var(name).is_some() {
-                            // A call through a closure variable.
+                            // A call through a closure / function variable.
                             let d = self.env.var_depth(name);
-                            if let (Some(&outer), Some(d)) = (self.parallel_for_depths.last(), d) {
-                                if d < outer {
-                                    self.pw_closure_checks.push((name.clone(), *span));
+                            let key = self.pw_key(name, d.unwrap_or(0));
+                            if let Some(fname) = self.pw_fn_alias.get(&key).cloned() {
+                                let names: Vec<String> = self
+                                    .env
+                                    .lookup_function(&fname)
+                                    .map(|s| s.params.iter().map(|(n, _)| n.clone()).collect())
+                                    .unwrap_or_default();
+                                for (a, p) in args.iter().zip(names.iter()) {
+                                    self.note_param_flow(&fname, p, a, *span);
                                 }
-                            }
-                            for l in &self.pw_lambdas {
-                                if let (Some(c), Some(d)) = (&l.1, d) {
-                                    if d < l.0 {
-                                        self.pw_closure_calls.push((c.clone(), name.clone()));
+                            } else if let Some(names) = self.pw_closure_params.get(&key).cloned() {
+                                if let (Some(&outer), Some(d)) = (self.parallel_for_depths.last(), d) {
+                                    if d < outer {
+                                        self.pw_closure_checks.push((key.clone(), *span));
                                     }
                                 }
+                                for l in &self.pw_lambdas {
+                                    if let (Some(c), Some(d)) = (&l.1, d) {
+                                        if d < l.0 {
+                                            self.pw_closure_calls.push((c.clone(), key.clone()));
+                                        }
+                                    }
+                                }
+                                for (a, p) in args.iter().zip(names.iter()) {
+                                    self.note_param_flow(&key, p, a, *span);
+                                }
+                            } else {
+                                self.pw_unknown_call(args, *span);
                             }
                         } else if WRITES.contains(&name.as_str()) && !args.is_empty() {
                             self.note_parallel_write(&args[0], *span, true);
@@ -10880,6 +10988,9 @@ impl TypeChecker {
                                 self.note_param_flow(name, p, a, *span);
                             }
                         }
+                    } else {
+                        // A call of a computed function value (`fs[0](xs)`, `mk()(xs)`).
+                        self.pw_unknown_call(args, *span);
                     }
                 }
                 Expr::MethodCall { object, method, span, .. } if WRITES.contains(&method.as_str()) => {
@@ -10887,18 +10998,28 @@ impl TypeChecker {
                 }
                 Expr::MethodCall { object, method, args, span, .. } => {
                     self.note_param_flow(method, "self", object, *span);
-                    let mut names: Vec<String> = Vec::new();
-                    if let Expr::Identifier { name, .. } = object.as_ref() {
-                        if let Some(t) = self.env.lookup_var(name).cloned() {
-                            if let Type::Struct { name: sn, .. } = self.engine.resolve(&t) {
-                                if let Some(sig) = self.env.lookup_method(&sn, method) {
-                                    names = sig.params.iter().map(|(n, _)| n.clone()).filter(|n| n != "self").collect();
-                                }
-                            }
+                    // G4 round 32: every impl method of that name (a `dyn` receiver or a
+                    // generic bound reaches any of them).
+                    let cands = self.env.method_param_names_any(method);
+                    if cands.is_empty() {
+                        let builtin = self
+                            .env
+                            .lookup_function(method)
+                            .is_some_and(|s| s.own_cap_var == self.builtin_cap_var);
+                        let mut r = object.as_ref();
+                        while let Expr::FieldAccess { object: o, .. } | Expr::IndexAccess { object: o, .. } = r {
+                            r = o;
+                        }
+                        let on_value = !matches!(r, Expr::Identifier { name, .. } if self.env.lookup_var(name).is_none());
+                        if !builtin && on_value {
+                            // A function-typed field called as `h.f(xs)` (not `Option.Some(xs)`).
+                            self.pw_unknown_call(args, *span);
                         }
                     }
-                    for (a, p) in args.iter().zip(names.iter()) {
-                        self.note_param_flow(method, p, a, *span);
+                    for names in cands {
+                        for (a, p) in args.iter().zip(names.iter()) {
+                            self.note_param_flow(method, p, a, *span);
+                        }
                     }
                 }
                 _ => {}
@@ -13703,6 +13824,9 @@ impl TypeChecker {
                 }
 
                 let pw_name = self.pw_pending_closure.take();
+                if let Some(k) = &pw_name {
+                    self.pw_closure_params.insert(k.clone(), params.iter().map(|p| p.name.clone()).collect());
+                }
                 self.pw_lambdas.push((self.env.depth(), pw_name, false));
                 self.env.push_scope();
                 for (param, ty) in params.iter().zip(param_types.iter()) {

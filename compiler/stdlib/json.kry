@@ -559,10 +559,14 @@ fn _format_number(n: f64) -> str {
     if n == inf or n == 0.0 - inf {
         return "null"
     }
-    // If the number is an integer value, format without decimal
-    let i = int(n)
-    if float(i) == n {
-        return to_string(i)
+    // If the number is an integer value, format without decimal. G4 round 32:
+    // only below 2^53 - `int` saturates at 2^63, which turned 2^63 into
+    // 2^63 - 1; a larger integral f64 prints its digits through `to_string`.
+    if n < 9007199254740992.0 and n > -9007199254740992.0 {
+        let i = int(n)
+        if float(i) == n {
+            return to_string(i)
+        }
     }
     return to_string(n)
 }

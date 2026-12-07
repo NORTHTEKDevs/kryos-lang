@@ -1,0 +1,17 @@
+// expect-check: E0110
+// G4 round 32: a write reached through a function stored in a struct field.
+struct H {
+    f: fn([i64])
+}
+fn w(a: [i64]) {
+    push(a, 7)
+}
+fn main() {
+    let xs: [i64] = [0]
+    let h = H { f: w }
+    parallel for i in range(0, 4) {
+        let g = h.f
+        g(xs)
+    }
+    println(to_string(len(xs)))
+}

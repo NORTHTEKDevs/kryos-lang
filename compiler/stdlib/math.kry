@@ -68,6 +68,11 @@ fn sign(x: f64) -> f64 {
 
 /// Floor: largest integer <= x.
 fn floor(x: f64) -> f64 {
+    // G4 round 32: at or past 2^52 every f64 is already an integer, and NaN /
+    // +-inf have no integer part; `int` saturates there, so return x as is.
+    if x != x or x >= 4503599627370496.0 or x <= -4503599627370496.0 {
+        return x
+    }
     let truncated = int(x)
     let f = float(truncated)
     if x < 0.0 and f != x {
@@ -87,6 +92,10 @@ fn ceil(x: f64) -> f64 {
 
 /// Round to nearest integer (half rounds away from zero).
 fn round(x: f64) -> f64 {
+    // G4 round 32: past 2^52 x is integral (and x + 0.5 would round to even).
+    if x != x or x >= 4503599627370496.0 or x <= -4503599627370496.0 {
+        return x
+    }
     if x >= 0.0 {
         return floor(x + 0.5)
     }

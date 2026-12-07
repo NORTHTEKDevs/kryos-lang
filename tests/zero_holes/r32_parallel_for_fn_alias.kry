@@ -1,0 +1,13 @@
+// expect-check: E0110
+// G4 round 32: a write reached through `let f = w` (a function value).
+fn w(a: [i64]) {
+    push(a, 7)
+}
+fn main() {
+    let xs: [i64] = [0]
+    let f = w
+    parallel for i in range(0, 4) {
+        f(xs)
+    }
+    println(to_string(len(xs)))
+}

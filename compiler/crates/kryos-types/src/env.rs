@@ -361,6 +361,24 @@ impl TypeEnv {
         out
     }
 
+    /// G4 round 32: the parameter names (without `self`) of every impl method named
+    /// `method`, in any impl in scope: the candidates a method call can reach through a
+    /// concrete receiver, a generic bound or a `dyn`.
+    pub fn method_param_names_any(&self, method: &str) -> Vec<Vec<String>> {
+        let mut out: Vec<Vec<String>> = Vec::new();
+        for scope in self.scopes.iter() {
+            for methods in scope.impls.values() {
+                for m in methods.iter().filter(|m| m.name == method) {
+                    let names: Vec<String> = m.params.iter().map(|(n, _)| n.clone()).filter(|n| n != "self").collect();
+                    if !out.contains(&names) {
+                        out.push(names);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// The target names (`str`, `i64`, `Point`, ...) of every impl block in scope,
     /// inherent or trait, that declares a method named `method_name`, counting a
     /// default method a trait impl inherits. Sorted, one entry per name. Used to

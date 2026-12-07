@@ -1,0 +1,18 @@
+// expect-out: in | out | out
+// G4 round 32: a closure with a bare `return` trapped on the JIT (it was compiled returning i64).
+fn main() {
+    let c = || {
+        println("in")
+        return
+    }
+    c()
+    println("out")
+    let d = |n: i64| {
+        if n > 0 {
+            return
+        }
+        println("neg")
+    }
+    d(5)
+    println("out")
+}
