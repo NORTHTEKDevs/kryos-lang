@@ -1,0 +1,22 @@
+// expect-check: E0110
+// G4 round 36: a module-level closure writing a `let mut` global, called from a thread and from main (rc 139).
+let mut g: map<i64, i64> = {0: 0}
+let put = |k: i64| {
+    g[k] = k
+    return 0
+}
+@capabilities(all)
+fn main() {
+    let ch = chan()
+    spawn {
+        for k in range(0, 200000) {
+            put(k * 2 + 1)
+        }
+        send(ch, 1)
+    }
+    for k in range(0, 200000) {
+        put(k * 2)
+    }
+    recv(ch)
+    println(to_string(len(g)))
+}

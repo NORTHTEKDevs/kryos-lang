@@ -1,0 +1,25 @@
+// expect-check: E0110
+// G4 round 36: the same through a nested store: the moved copy of `mm` shares its inner maps (rc 127).
+@capabilities(all)
+fn main() {
+    let mut mm: [map<i64, i64>] = [{0: 0}]
+    let a = |v: i64| {
+        mm[0][v * 2 + 1] = v
+        if v < 0 {
+            mm = [{0: 0}]
+        }
+        return 0
+    }
+    let ch = chan()
+    spawn {
+        for k in range(0, 200000) {
+            a(k)
+        }
+        send(ch, 1)
+    }
+    for k in range(0, 200000) {
+        mm[0][k * 2] = k
+    }
+    recv(ch)
+    println(to_string(len(mm[0])))
+}

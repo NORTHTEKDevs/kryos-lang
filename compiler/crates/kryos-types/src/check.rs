@@ -358,8 +358,19 @@ pub struct TypeChecker {
     sh_valcalls: Vec<(String, Span)>,
     sh_fnvals: std::collections::HashSet<String>,
     sh_actor_fns: Vec<String>,
-    sh_fn_cross: bool,
+    /// G4 round 36: actor handlers with a function-typed parameter (a function value crosses
+    /// into the actor's thread once a reachable function sends that message).
+    sh_fn_cross: Vec<String>,
     sh_mut_globals: std::collections::HashSet<String>,
+    /// G4 round 36: the module-level `let` whose initializer is being checked (its sharing facts
+    /// are recorded under its name); the module-level constants inlined at every use
+    /// (`kryos_ast::inline_global_names`; every other module-level `let` is one shared slot);
+    /// each module-level value's type; identifiers only read (an element / field read giving a
+    /// value that holds no shared state, `len`, `contains`).
+    sh_global_ctx: Option<String>,
+    sh_inline_globals: std::collections::HashSet<String>,
+    sh_global_tys: std::collections::HashMap<String, Type>,
+    sh_pure: std::collections::HashSet<(u32, u32)>,
     /// G4 round 35: closure literals passed straight to a parameter (literal span, (callee,
     /// parameter)); `parallel for` bodies (run by several workers at once).
     sh_lamflows: Vec<(Span, (String, String))>,
@@ -1430,8 +1441,12 @@ impl TypeChecker {
             sh_valcalls: Vec::new(),
             sh_fnvals: std::collections::HashSet::new(),
             sh_actor_fns: Vec::new(),
-            sh_fn_cross: false,
+            sh_fn_cross: Vec::new(),
             sh_mut_globals: std::collections::HashSet::new(),
+            sh_global_ctx: None,
+            sh_inline_globals: std::collections::HashSet::new(),
+            sh_global_tys: std::collections::HashMap::new(),
+            sh_pure: std::collections::HashSet::new(),
             sh_lamflows: Vec::new(),
             sh_multi: std::collections::HashSet::new(),
             sh_actor_params: Vec::new(),
@@ -3375,6 +3390,17 @@ impl TypeChecker {
 
     /// Type-check an entire module.
     pub fn check_module(&mut self, module: &Module) {
+        {
+            let gl: Vec<(&str, &Expr)> = module
+                .declarations
+                .iter()
+                .filter_map(|d| match d {
+                    Decl::Const { name, value, mutable: false, .. } => Some((name.as_str(), value.as_ref())),
+                    _ => None,
+                })
+                .collect();
+            self.sh_inline_globals.extend(kryos_ast::inline_global_names(&gl));
+        }
         // An ACTOR name colliding with a struct/enum of the same name is a
         // hard error: an actor registers itself in the struct table (so
         // `self.field` resolves in handlers), so a same-named struct/enum
@@ -4668,9 +4694,10 @@ impl TypeChecker {
                 span,
                 ..
             } => {
-                if *mutable {
+                if *mutable || !self.sh_inline_globals.contains(name) {
                     self.sh_mut_globals.insert(name.clone());
                 }
+                let prev_global_ctx = self.sh_global_ctx.replace(name.clone());
                 // (Self-referential and mutual/function-indirected const
                 // cycles are detected up front by the interprocedural cycle
                 // pass in check_module; no per-const check needed here.)
@@ -4740,6 +4767,8 @@ impl TypeChecker {
                         self.global_konsts.insert(name.clone(), kv);
                     }
                 }
+                self.sh_global_ctx = prev_global_ctx;
+                self.sh_global_tys.insert(name.clone(), resolved_ty.clone());
                 if *mutable {
                     self.env.define_var_mut(name.clone(), resolved_ty);
                 } else {
@@ -5508,6 +5537,7 @@ impl TypeChecker {
             }
         }
         let refs = std::mem::take(&mut self.sh_refs);
+        let info = std::mem::take(&mut self.sh_ref_info);
         let lams = std::mem::take(&mut self.sh_lams);
         let threads = std::mem::take(&mut self.sh_threads);
         let binds = std::mem::take(&mut self.sh_binds);
@@ -5603,16 +5633,18 @@ impl TypeChecker {
                         continue;
                     }
                     let Some((_, _, ldepth)) = lams.iter().find(|(lf, s, _)| lf == tf && s == lsp) else { continue };
-                    let mut caps: std::collections::HashMap<(String, usize), u8> = std::collections::HashMap::new();
-                    for (cf, v, d, csp) in &refs {
+                    let mut caps: std::collections::HashMap<(String, usize), (u8, bool)> = std::collections::HashMap::new();
+                    for (ci, (cf, v, d, csp)) in refs.iter().enumerate() {
                         if cf == tf && *d < *ldepth && inside(csp, lsp) {
-                            let e = caps.entry((v.clone(), *d)).or_insert(0);
-                            *e = (*e).max(mark(csp));
+                            let owns = self.sh_owns_copy(&info.get(ci).map(|x| x.0.clone()).unwrap_or(Type::Error));
+                            let e = caps.entry((v.clone(), *d)).or_insert((0, true));
+                            e.0 = e.0.max(mark(csp));
+                            e.1 &= owns;
                             work.push((v.clone(), *d, at));
                         }
                     }
-                    for ((v, d), k) in caps {
-                        if k == 2 || binds.iter().any(|(f2, n2, d2, _)| f2 == tf && *n2 == v && *d2 == d) {
+                    for ((v, d), (k, owns)) in caps {
+                        if (k == 2 && owns) || binds.iter().any(|(f2, n2, d2, _)| f2 == tf && *n2 == v && *d2 == d) {
                             continue;
                         }
                         for (of, ov, od, osp) in &refs {
@@ -5648,17 +5680,45 @@ impl TypeChecker {
         // own - an array / map / struct, or a `let mut` - that it does not rebind) may not be used
         // in a thread body, nor be used as a value at all in a program that hands function values
         // to other threads.
-        let info = std::mem::take(&mut self.sh_ref_info);
         let calls = std::mem::take(&mut self.sh_calls);
         let valcalls = std::mem::take(&mut self.sh_valcalls);
         let fnvals = std::mem::take(&mut self.sh_fnvals);
         let handlers = std::mem::take(&mut self.sh_actor_fns);
-        let mut cross = std::mem::take(&mut self.sh_fn_cross);
+        let cross_handlers = std::mem::take(&mut self.sh_fn_cross);
         let mut_globals = std::mem::take(&mut self.sh_mut_globals);
+        let global_tys = std::mem::take(&mut self.sh_global_tys);
+        let pure = std::mem::take(&mut self.sh_pure);
         let ty_of = |i: usize| info.get(i).cloned().unwrap_or((Type::Error, false));
         let in_thread = |f: &String, d: usize, sp: &Span| threads.iter().any(|(tf, ts, to)| tf == f && d < *to && inside(sp, ts));
+        // G4 round 36: only code that can run matters - what `main` and the module-level
+        // initializers reach through calls (a call through a function value reaches every
+        // closure and function used as a value). A program with no `main` is judged whole.
+        let has_main = self.env.lookup_function("main").is_some();
+        let mut reach_fns: std::collections::HashSet<String> = std::collections::HashSet::new();
+        {
+            let mut work: Vec<String> = vec!["main".to_string()];
+            work.extend(global_tys.keys().cloned());
+            let mut vals = false;
+            while let Some(f) = work.pop() {
+                if !reach_fns.insert(f.clone()) {
+                    continue;
+                }
+                for (cf, callee, _) in &calls {
+                    if *cf == f {
+                        work.push(callee.clone());
+                    }
+                }
+                if !vals && valcalls.iter().any(|(vf, _)| *vf == f) {
+                    vals = true;
+                    work.extend(lams.iter().map(|(lf, _, _)| lf.clone()));
+                    work.extend(fnvals.iter().cloned());
+                }
+            }
+        }
+        let reachable = |f: &str| !has_main || reach_fns.contains(f);
+        let mut cross = cross_handlers.iter().any(|h| reachable(h));
         for (i, (rf, _, rd, rsp)) in refs.iter().enumerate() {
-            if *rd > 0 && in_thread(rf, *rd, rsp) && self.sh_fnty(&ty_of(i).0, 0) {
+            if *rd > 0 && in_thread(rf, *rd, rsp) && reachable(rf) && self.sh_fnty(&ty_of(i).0, 0) {
                 cross = true;
             }
         }
@@ -5668,7 +5728,7 @@ impl TypeChecker {
         for (lf, lsp, ld) in &lams {
             let mut first: Option<String> = None;
             let mut names: Vec<(String, usize)> = Vec::new();
-            let mut kinds: std::collections::HashMap<(String, usize), (u8, bool)> = std::collections::HashMap::new();
+            let mut kinds: std::collections::HashMap<(String, usize), (u8, bool, bool)> = std::collections::HashMap::new();
             for (i, (rf, rv, rd, rsp)) in refs.iter().enumerate() {
                 if rf != lf || *rd >= *ld || *rd == 0 || !inside(rsp, lsp) {
                     continue;
@@ -5678,15 +5738,18 @@ impl TypeChecker {
                     continue;
                 }
                 let (ty, m) = ty_of(i);
-                let e = kinds.entry((rv.clone(), *rd)).or_insert((0, false));
+                let e = kinds.entry((rv.clone(), *rd)).or_insert((0, false, true));
                 e.0 = e.0.max(mark(rsp));
                 e.1 |= m || self.sh_heap(&ty, 0);
+                // G4 round 36: a rebinding closure owns a moved copy, but the move copies only an
+                // array of plain values; a map, struct or nested container stays shared.
+                e.2 &= self.sh_owns_copy(&ty);
                 if !names.contains(&(rv.clone(), *rd)) {
                     names.push((rv.clone(), *rd));
                 }
             }
-            for ((v, d), (k, risky)) in &kinds {
-                if *k != 2 && *risky && !binds.iter().any(|(f2, n2, d2, _)| f2 == lf && n2 == v && d2 == d) {
+            for ((v, d), (k, risky, owns)) in &kinds {
+                if !(*k == 2 && *owns) && *risky && !binds.iter().any(|(f2, n2, d2, _)| f2 == lf && n2 == v && d2 == d) {
                     if first.as_ref().is_none_or(|x| v < x) {
                         first = Some(v.clone());
                     }
@@ -5785,6 +5848,18 @@ impl TypeChecker {
                 errs35.push((format!("this closure shares `{v}` with the function that created it (captured by reference, not copied) and leaves this function as a value (stored, returned, or passed on) in a program that hands function values to other threads (`spawn`, `parallel for`, an actor message), so it could run on another thread while `{v}` is used here (a crash or lost updates); share the state through a `Mutex`, an atomic or an actor, or only call the closure directly"), *lsp));
             }
         }
+        // G4 round 36: a thread body copies what it uses from outside, but a `dyn` value has no
+        // copy (its type is only known at run time): the thread shared it.
+        let mut dyn_seen: std::collections::HashSet<(String, String, u32, u32)> = std::collections::HashSet::new();
+        for (tf, ts, to) in &threads {
+            for (i, (rf, rv, rd, rsp)) in refs.iter().enumerate() {
+                if rf == tf && *rd < *to && *rd > 0 && inside(rsp, ts) && self.sh_dyn(&ty_of(i).0, 0)
+                    && dyn_seen.insert((rf.clone(), rv.clone(), ts.file_id, ts.start))
+                {
+                    errs35.push((format!("`{rv}` holds a `dyn` value, and a `spawn` / `parallel for` body cannot copy one for its thread (its type is only known at run time), so the thread would share it with this function (a crash or lost updates); pass the thread the concrete value, or share the state through a `Mutex`, an atomic or an actor"), *rsp));
+                }
+            }
+        }
         // Module-level `let mut` globals are shared by every thread with no lock. Each context that
         // can run at the same time as another - the main thread (`main` and what it calls, minus
         // thread bodies), every `spawn` / `parallel for` body and actor handler (and what they
@@ -5792,15 +5867,47 @@ impl TypeChecker {
         // once at a time (a `parallel for`, a thread started in a loop or outside `main`, an actor
         // handler), is a race.
         if !mut_globals.is_empty() {
+            // G4 round 36: a module-level `let` initialized from another (`let al = g`) is the same
+            // value: grouped. A group is written when any member is written in place, or when a
+            // member holding shared state is used other than by reading a plain value out of it
+            // (an alias `let y = g` then `y[k] = ..` writes it).
+            let mut group: std::collections::HashMap<String, String> =
+                mut_globals.iter().map(|g| (g.clone(), g.clone())).collect();
+            loop {
+                let mut changed = false;
+                for (rf, rv, rd, _) in &refs {
+                    if *rd != 0 || !mut_globals.contains(rf) || !mut_globals.contains(rv) {
+                        continue;
+                    }
+                    let (a, b) = (group[rf].clone(), group[rv].clone());
+                    if a != b {
+                        let (keep, drop) = if a < b { (a, b) } else { (b, a) };
+                        for v in group.values_mut() {
+                            if *v == drop {
+                                *v = keep.clone();
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            let heap = |g: &String| global_tys.get(g).is_none_or(|t| self.sh_heap(t, 0));
             let written: std::collections::HashSet<String> = refs
                 .iter()
-                .filter(|(_, rv, rd, rsp)| *rd == 0 && mut_globals.contains(rv) && mark(rsp) >= 1)
-                .map(|(_, rv, _, _)| rv.clone())
+                .filter(|(_, rv, rd, rsp)| {
+                    *rd == 0
+                        && mut_globals.contains(rv)
+                        && (mark(rsp) >= 1 || (heap(rv) && !is_callee(rsp) && !pure.contains(&(rsp.file_id, rsp.start))))
+                })
+                .map(|(_, rv, _, _)| group[rv].clone())
                 .collect();
             let multi = std::mem::take(&mut self.sh_multi);
             let mut by_fn: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
             for (i, (rf, rv, rd, _)) in refs.iter().enumerate() {
-                if *rd == 0 && written.contains(rv) {
+                if *rd == 0 && group.get(rv).is_some_and(|g| written.contains(g)) {
                     by_fn.entry(rf.as_str()).or_default().push(i);
                 }
             }
@@ -5819,7 +5926,7 @@ impl TypeChecker {
                     for &i in by_fn.get(f.as_str()).map(|v| v.as_slice()).unwrap_or(&[]) {
                         let (_, rv, _, rsp) = &refs[i];
                         if within(rsp) {
-                            used.entry(rv.clone()).or_insert(*rsp);
+                            used.entry(group[rv].clone()).or_insert(*rsp);
                         }
                     }
                     for (cf, callee, csp) in &calls {
@@ -5842,9 +5949,12 @@ impl TypeChecker {
                 if !tseen.insert((tf.clone(), ts.file_id, ts.start)) {
                     continue;
                 }
+                // G4 round 36: a thread started inside a closure starts once per call (the
+                // spawned `fn() { .. }` literal itself is not such a closure).
                 let many = tf != "main"
                     || multi.contains(&(ts.file_id, ts.start))
-                    || loops.iter().any(|(lf, l)| lf == tf && inside(ts, l) && l != ts);
+                    || loops.iter().any(|(lf, l)| lf == tf && inside(ts, l) && l != ts)
+                    || lams.iter().any(|(lf, ls, _)| lf == tf && inside(ts, ls) && !inside(ls, ts));
                 ctxs.push((follow(vec![(tf.clone(), Some(*ts))], false), many));
             }
             let mut hseen: std::collections::HashSet<&String> = std::collections::HashSet::new();
@@ -5864,7 +5974,7 @@ impl TypeChecker {
                     .collect();
                 if users.len() >= 2 || users.iter().any(|(_, many, _)| *many) {
                     let at = users.iter().find(|(_, _, ci)| *ci > 0).map(|(sp, _, _)| *sp).unwrap_or(users[0].0);
-                    errs35.push((format!("the module-level `let mut {g}` is used here by code that runs on another thread (a `spawn` / `parallel for` body, an actor handler, or a function they call) while other code can use it at the same time, and it is written: globals are shared by every thread with no lock, so the threads race on it (a crash or lost updates); keep it in a `Mutex`, an atomic or an actor, or pass the value to the thread"), at));
+                    errs35.push((format!("the module-level `{g}` is used here by code that runs on another thread (a `spawn` / `parallel for` body, an actor handler, or a function they call) while other code can use it at the same time, and it is written (directly, or through an alias of it): module-level values are shared by every thread with no lock, so the threads race on it (a crash or lost updates); keep it in a `Mutex`, an atomic or an actor, or pass the value to the thread"), at));
                 }
             }
         }
@@ -5928,13 +6038,53 @@ impl TypeChecker {
         }
     }
 
+    /// G4 round 36: the function sharing facts are recorded under - the enclosing function, or
+    /// the module-level `let` whose initializer is being checked.
+    fn sh_fname(&self) -> Option<String> {
+        self.current_function_name.clone().or_else(|| self.sh_global_ctx.clone())
+    }
+
+    /// G4 round 36: a closure that rebinds a capture of type `t` owns a real copy of it - a
+    /// value with no shared state, or an array of such values (the move copies the array; a
+    /// map is not copied and a nested container shares its inner values).
+    fn sh_owns_copy(&self, t: &Type) -> bool {
+        match self.engine.resolve(t) {
+            Type::Array { element, .. } => !self.sh_heap(&element, 0),
+            other => !self.sh_heap(&other, 0),
+        }
+    }
+
+    /// G4 round 36: a value of type `t` holds a `dyn` (directly, in a container or a field).
+    fn sh_dyn(&self, t: &Type, depth: u32) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let go = |x: &Type| self.sh_dyn(x, depth + 1);
+        match self.engine.resolve(t) {
+            Type::DynTrait { .. } => true,
+            Type::Array { element, .. } | Type::Set { element } | Type::Option { inner: element } => go(&element),
+            Type::Result { ok, err } => go(&ok) || go(&err),
+            Type::Map { key, value } => go(&key) || go(&value),
+            Type::Tuple { elements } => elements.iter().any(go),
+            Type::Struct { name, generics } => {
+                generics.iter().any(go) || self.env.lookup_struct(&name).is_some_and(|d| d.fields.iter().any(|(_, f)| go(f)))
+            }
+            Type::Enum { name, generics } => {
+                generics.iter().any(go)
+                    || self.env.lookup_enum(&name).is_some_and(|d| d.variants.iter().any(|(_, ps)| ps.iter().any(go)))
+            }
+            _ => false,
+        }
+    }
+
     /// G4 round 35: `t` carries a function value (also inside a struct / enum / container).
     fn sh_fnty(&self, t: &Type, depth: u32) -> bool {
         if depth > 8 {
             return true;
         }
         match self.engine.resolve(t) {
-            Type::Function { .. } | Type::Var(_) => true,
+            // G4 round 36: a `dyn` value may hold a closure (a struct field of function type).
+            Type::Function { .. } | Type::Var(_) | Type::DynTrait { .. } => true,
             Type::Array { element, .. } | Type::Set { element } | Type::Option { inner: element } => self.sh_fnty(&element, depth + 1),
             Type::Tuple { elements } => elements.iter().any(|e| self.sh_fnty(e, depth + 1)),
             Type::Map { key, value } => self.sh_fnty(&key, depth + 1) || self.sh_fnty(&value, depth + 1),
@@ -6484,7 +6634,7 @@ impl TypeChecker {
                     }
                     if let Some(hs) = &handler_sig {
                         if hs.params.iter().any(|(_, t)| self.sh_fnty(t, 0)) {
-                            self.sh_fn_cross = true;
+                            self.sh_fn_cross.push(h.name.clone());
                         }
                     }
                     if let Some(hs) = &handler_sig {
@@ -7391,13 +7541,13 @@ impl TypeChecker {
                 // parser. Flag it so the upcoming `Expr::Lambda` check can
                 // pre-bind `name` before checking its own body.
                 if pattern.is_none() && !matches!(value, Some(Expr::Lambda { .. })) {
-                    if let (Some(f), Some(v)) = (self.current_function_name.clone(), value) {
+                    if let (Some(f), Some(v)) = (self.sh_fname(), value) {
                         self.sh_lets.push((f, name.clone(), self.env.depth().saturating_sub(1), v.span()));
                     }
                 }
                 if pattern.is_none() && matches!(value, Some(Expr::Lambda { .. })) {
                     self.pending_self_recursive_name = Some(name.clone());
-                    if let (Some(f), Some(v)) = (self.current_function_name.clone(), value) {
+                    if let (Some(f), Some(v)) = (self.sh_fname(), value) {
                         self.sh_binds.push((f, name.clone(), self.env.depth().saturating_sub(1), v.span()));
                     }
                     // G4 round 32: only an immutable binding names one closure for good.
@@ -7689,7 +7839,7 @@ impl TypeChecker {
                 }
                 self.note_parallel_write(target, *span, false);
                 if let (Expr::Identifier { name, .. }, Expr::Lambda { span: ls, .. }) = (target, value) {
-                    if let (Some(f), Some(d)) = (self.current_function_name.clone(), self.env.var_depth(name)) {
+                    if let (Some(f), Some(d)) = (self.sh_fname(), self.env.var_depth(name)) {
                         self.sh_binds.push((f, name.clone(), d, *ls));
                     }
                 } else {
@@ -7698,7 +7848,7 @@ impl TypeChecker {
                         r = object;
                     }
                     if let Expr::Identifier { name, .. } = r {
-                        if let (Some(f), Some(d)) = (self.current_function_name.clone(), self.env.var_depth(name)) {
+                        if let (Some(f), Some(d)) = (self.sh_fname(), self.env.var_depth(name)) {
                             self.sh_lets.push((f, name.clone(), d, value.span()));
                         }
                     }
@@ -7869,7 +8019,7 @@ impl TypeChecker {
                 if let Err(diag) = self.engine.unify(&Type::Bool, &cond_ty, *span) {
                     self.diagnostics.push(diag);
                 }
-                if let Some(f) = self.current_function_name.clone() {
+                if let Some(f) = self.sh_fname() {
                     self.sh_loops.push((f, body.span));
                 }
                 self.env.push_scope();
@@ -7974,7 +8124,7 @@ impl TypeChecker {
                 if threaded {
                     self.parallel_for_depths.push(self.env.depth() - 1);
                 }
-                if let Some(f) = self.current_function_name.clone() {
+                if let Some(f) = self.sh_fname() {
                     if threaded {
                         self.sh_multi.insert((body.span.file_id, body.span.start));
                         self.sh_threads.push((f, body.span, self.env.depth() - 1));
@@ -8102,7 +8252,7 @@ impl TypeChecker {
                 self.env.pop_scope();
             }
             Stmt::Spawn { expr, .. } => {
-                if let Some(f) = self.current_function_name.clone() {
+                if let Some(f) = self.sh_fname() {
                     self.sh_threads.push((f, expr.span(), self.env.depth()));
                 }
                 let spawned = self.infer_expr(expr);
@@ -11513,7 +11663,7 @@ impl TypeChecker {
             r = object;
         }
         let Expr::Identifier { name, .. } = r else { return };
-        let (Some(f), Some(d)) = (self.current_function_name.clone(), self.env.var_depth(name)) else { return };
+        let (Some(f), Some(d)) = (self.sh_fname(), self.env.var_depth(name)) else { return };
         for v in vals {
             self.sh_lets.push((f.clone(), name.clone(), d, v.span()));
         }
@@ -11618,16 +11768,27 @@ impl TypeChecker {
             match expr {
                 Expr::FnCall { callee, args, span } => {
                     if let Expr::Identifier { name, span: csp } = callee.as_ref() {
-                        if let (Some(f), Some(d)) = (self.current_function_name.clone(), self.env.var_depth(name)) {
+                        if let (Some(f), Some(d)) = (self.sh_fname(), self.env.var_depth(name)) {
                             let ty = self.env.lookup_var(name).cloned().unwrap_or(Type::Error);
                             let m = self.env.is_mutable(name);
                             self.sh_refs.push((f.clone(), name.clone(), d, *csp));
                             self.sh_ref_info.push((ty, m));
                             self.sh_callees.insert((csp.file_id, csp.start));
                             self.sh_valcalls.push((f, *span));
-                        } else if let Some(f) = self.current_function_name.clone() {
+                        } else if let Some(f) = self.sh_fname() {
                             self.sh_callees.insert((csp.file_id, csp.start));
-                            self.sh_calls.push((f, name.clone(), *span));
+                            self.sh_calls.push((f.clone(), name.clone(), *span));
+                            // G4 round 36: printing a value calls its type's `to_string` method.
+                            if matches!(name.as_str(), "println" | "print" | "eprintln" | "eprint" | "to_string" | "assert_eq" | "assert_ne" | "panic") {
+                                self.sh_calls.push((f, "to_string".to_string(), *span));
+                            }
+                            if matches!(name.as_str(), "len" | "contains" | "map_keys" | "keys") {
+                                for a in args {
+                                    if let Expr::Identifier { span: asp, .. } = a {
+                                        self.sh_pure.insert((asp.file_id, asp.start));
+                                    }
+                                }
+                            }
                         }
                         if self.env.lookup_var(name).is_some() {
                             // A call through a closure / function variable.
@@ -11676,7 +11837,7 @@ impl TypeChecker {
                         }
                     } else {
                         // A call of a computed function value (`fs[0](xs)`, `mk()(xs)`).
-                        if let Some(f) = self.current_function_name.clone() {
+                        if let Some(f) = self.sh_fname() {
                             self.sh_valcalls.push((f, *span));
                         }
                         self.pw_unknown_call(args, *span);
@@ -11687,8 +11848,13 @@ impl TypeChecker {
                     self.note_store_into(object, args);
                 }
                 Expr::MethodCall { object, method, args, span, .. } => {
-                    if let Some(f) = self.current_function_name.clone() {
+                    if let Some(f) = self.sh_fname() {
                         self.sh_calls.push((f, method.clone(), *span));
+                    }
+                    if matches!(method.as_str(), "len" | "contains") {
+                        if let Expr::Identifier { span: osp, .. } = object.as_ref() {
+                            self.sh_pure.insert((osp.file_id, osp.start));
+                        }
                     }
                     self.note_param_flow(method, "self", object, *span);
                     // G4 round 32: every impl method of that name (a `dyn` receiver or a
@@ -11706,7 +11872,7 @@ impl TypeChecker {
                         let on_value = !matches!(r, Expr::Identifier { name, .. } if self.env.lookup_var(name).is_none());
                         if !builtin && on_value {
                             // A function-typed field called as `h.f(xs)` (not `Option.Some(xs)`).
-                            if let Some(f) = self.current_function_name.clone() {
+                            if let Some(f) = self.sh_fname() {
                                 self.sh_valcalls.push((f, *span));
                             }
                             self.pw_unknown_call(args, *span);
@@ -11719,7 +11885,7 @@ impl TypeChecker {
                     }
                 }
                 Expr::StaticMethodCall { method, span, .. } => {
-                    if let Some(f) = self.current_function_name.clone() {
+                    if let Some(f) = self.sh_fname() {
                         self.sh_calls.push((f, method.clone(), *span));
                     }
                 }
@@ -11770,6 +11936,18 @@ impl TypeChecker {
             _ => None,
         };
         let ty = self.infer_expr_inner(expr);
+        // G4 round 36: an element / field read that yields no shared state only reads the variable.
+        if let Expr::IndexAccess { .. } | Expr::FieldAccess { .. } = expr {
+            if !self.sh_heap(&ty, 0) {
+                let mut r = expr;
+                while let Expr::FieldAccess { object, .. } | Expr::IndexAccess { object, .. } = r {
+                    r = object;
+                }
+                if let Expr::Identifier { span: rsp, .. } = r {
+                    self.sh_pure.insert((rsp.file_id, rsp.start));
+                }
+            }
+        }
         if kryos_ast::is_int_literal_like(expr) {
             self.lit_like_spans.insert(expr.span());
         }
@@ -12029,6 +12207,12 @@ impl TypeChecker {
                 // Type-check every interpolated expression. Previously the
                 // parts were never visited, so an undefined identifier in
                 // `"{...}"` passed `kryos check` and ran as 0 (backlog #23).
+                if let Some(f) = self.sh_fname() {
+                    if parts.iter().any(|p| matches!(p, kryos_ast::StringPart::Expr(_))) {
+                        // G4 round 36: interpolating a value calls its type's `to_string` method.
+                        self.sh_calls.push((f, "to_string".to_string(), expr.span()));
+                    }
+                }
                 for part in parts {
                     if let kryos_ast::StringPart::Expr(e) = part {
                         let ty = self.infer_expr(e);
@@ -12096,7 +12280,7 @@ impl TypeChecker {
 
             // Identifier lookup.
             Expr::Identifier { name, span } => {
-                if let (Some(f), Some(d)) = (self.current_function_name.clone(), self.env.var_depth(name)) {
+                if let (Some(f), Some(d)) = (self.sh_fname(), self.env.var_depth(name)) {
                     let ty = self.env.lookup_var(name).cloned().unwrap_or(Type::Error);
                     let m = self.env.is_mutable(name);
                     self.sh_refs.push((f, name.clone(), d, *span));
@@ -14537,7 +14721,7 @@ impl TypeChecker {
                     self.pw_closure_params.insert(k.clone(), params.iter().map(|p| p.name.clone()).collect());
                 }
                 self.pw_lambdas.push((self.env.depth(), pw_name, false));
-                if let Some(f) = self.current_function_name.clone() {
+                if let Some(f) = self.sh_fname() {
                     self.sh_lams.push((f, *lambda_span, self.env.depth()));
                 }
                 self.env.push_scope();

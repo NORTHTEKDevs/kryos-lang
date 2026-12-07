@@ -1,0 +1,17 @@
+// expect-out: 320000
+// G4 round 36: two threads appending to one runtime buffer corrupted it (rc 127); buffer operations are serialized.
+fn main() {
+    let b = buf_new(0)
+    let ch = chan()
+    spawn {
+        for k in range(0, 20000) {
+            buf_write_str(b, "abcdefgh")
+        }
+        send(ch, 1)
+    }
+    for k in range(0, 20000) {
+        buf_write_str(b, "ABCDEFGH")
+    }
+    recv(ch)
+    println(to_string(buf_len(b)))
+}

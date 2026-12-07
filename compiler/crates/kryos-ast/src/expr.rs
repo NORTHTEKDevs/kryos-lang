@@ -263,7 +263,7 @@ pub enum Expr {
         body: Block,
         span: Span,
     },
-    /// `unsafe { ... }` — semantically a plain block, but the marker is
+    /// `unsafe { ... }` - semantically a plain block, but the marker is
     /// tracked by the type-checker so raw-pointer operations (`*ptr`) outside
     /// any unsafe block are rejected with E0500.
     UnsafeBlock {
@@ -360,6 +360,43 @@ pub fn is_int_literal_like(e: &Expr) -> bool {
         Expr::MatchExpr { arms, .. } => !arms.is_empty() && arms.iter().all(|a| is_int_literal_like(&a.body)),
         Expr::Block { block, .. } => block_is_int_literal_like(block),
         _ => false,
+    }
+}
+
+/// G4 round 36: the immutable module-level `let`s whose value is a scalar constant expression
+/// (literals, unary / binary operators, casts, `char_from` of those, and other such constants)
+/// and may therefore be inlined at every use. Every other module-level `let` is evaluated once
+/// and stored like a `let mut` (inlining re-ran its initializer at every use: a fresh
+/// `atomic_int(0)` per use, a write into a global array lost, a user function's side effects
+/// repeated). The checker and the MIR both decide this here, so they cannot disagree.
+pub fn inline_global_names<'a>(globals: &[(&'a str, &'a Expr)]) -> std::collections::HashSet<String> {
+    fn ok(e: &Expr, set: &std::collections::HashSet<String>) -> bool {
+        match e {
+            Expr::IntLiteral { .. }
+            | Expr::FloatLiteral { .. }
+            | Expr::StringLiteral { .. }
+            | Expr::CharLiteral { .. }
+            | Expr::BoolLiteral { .. } => true,
+            Expr::UnaryOp { operand, .. } => ok(operand, set),
+            Expr::BinaryOp { left, right, .. } => ok(left, set) && ok(right, set),
+            Expr::Cast { expr, .. } => ok(expr, set),
+            Expr::Identifier { name, .. } => set.contains(name),
+            Expr::FnCall { callee, args, .. } => {
+                matches!(callee.as_ref(), Expr::Identifier { name, .. } if name == "char_from")
+                    && args.iter().all(|a| ok(a, set))
+            }
+            _ => false,
+        }
+    }
+    let mut set: std::collections::HashSet<String> = globals.iter().map(|(n, _)| n.to_string()).collect();
+    loop {
+        let before = set.len();
+        let keep: std::collections::HashSet<String> =
+            globals.iter().filter(|(n, e)| set.contains(*n) && ok(e, &set)).map(|(n, _)| n.to_string()).collect();
+        set = keep;
+        if set.len() == before {
+            return set;
+        }
     }
 }
 

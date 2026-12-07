@@ -1457,14 +1457,46 @@ pub unsafe extern "C" fn kryos_buf_contents_to_str(handle: i64) -> i64 {
     crate::string::kryos_string_new(buf.data.as_ptr(), buf.data.len() as i64) as i64
 }
 
-/// The buffer behind a handle, pinned for the call. A null, freed or
+/// The buffer behind a handle, pinned and locked for the call. A null, freed or
 /// never-allocated handle panics (it read address 0 or freed memory).
-fn buf_at(handle: i64) -> crate::live_handles::Pinned<KryosBuf> {
+///
+/// G4 round 36: a buffer handle is a plain value (and `std::string`'s
+/// `StringBuilder` wraps one), so two threads could use one buffer at once; the
+/// pin kept it allocated but two appends grew the same `Vec` concurrently (heap
+/// corruption, rc 127). Every use now holds one of a fixed set of locks chosen
+/// by the handle, so operations on one buffer are serialized.
+fn buf_at(handle: i64) -> BufRef {
     if handle == 0 {
         let msg = "null buffer handle";
         crate::panic::kryos_panic(msg.as_ptr(), msg.len());
     }
-    LIVE_BUFS.pin(handle as usize)
+    let pin = LIVE_BUFS.pin(handle as usize);
+    let guard = BUF_LOCKS[(handle as usize) % BUF_LOCKS.len()]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    BufRef { _guard: guard, pin }
+}
+
+static BUF_LOCKS: [std::sync::Mutex<()>; 64] = [const { std::sync::Mutex::new(()) }; 64];
+
+/// A buffer pinned and locked for one native call. The lock is released before
+/// the pin (fields drop in order), so a deferred free never runs under it.
+struct BufRef {
+    _guard: std::sync::MutexGuard<'static, ()>,
+    pin: crate::live_handles::Pinned<KryosBuf>,
+}
+
+impl std::ops::Deref for BufRef {
+    type Target = KryosBuf;
+    fn deref(&self) -> &KryosBuf {
+        &self.pin
+    }
+}
+
+impl std::ops::DerefMut for BufRef {
+    fn deref_mut(&mut self) -> &mut KryosBuf {
+        &mut self.pin
+    }
 }
 
 fn buf_oob_panic(offset: i64, len: usize) -> ! {

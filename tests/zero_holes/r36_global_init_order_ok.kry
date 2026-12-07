@@ -1,0 +1,11 @@
+// expect-out: 3 | 7
+// G4 round 36: an evaluate-once module-level `let` may read a global declared after it.
+fn mk() -> [i64] {
+    return [len(T), 1]
+}
+let A: [i64] = mk()
+let T: [i64] = [7, 8, 9]
+fn main() {
+    println(to_string(A[0]))
+    println(to_string(T[0]))
+}

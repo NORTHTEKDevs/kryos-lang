@@ -1,0 +1,31 @@
+// expect-check: E0110
+// G4 round 36: a `dyn` value used in a spawn body is not copied for the thread; it shared the caller's map (rc 127).
+trait Run {
+    fn run(self, k: i64) -> i64
+}
+struct S { m: map<i64, i64> }
+impl Run for S {
+    fn run(self, k: i64) -> i64 {
+        self.m[k * 2 + 1] = k
+        return 0
+    }
+}
+fn mk(m: map<i64, i64>) -> dyn Run {
+    return S { m: m }
+}
+fn main() {
+    let mut m: map<i64, i64> = {0: 0}
+    let d: dyn Run = S { m: m }
+    let ch = chan()
+    spawn {
+        for k in range(0, 200000) {
+            d.run(k)
+        }
+        send(ch, 1)
+    }
+    for k in range(0, 200000) {
+        m[k * 2] = k
+    }
+    recv(ch)
+    println(to_string(len(m)))
+}

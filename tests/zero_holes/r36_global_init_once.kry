@@ -1,0 +1,24 @@
+// expect-out: 2
+// G4 round 36: a module-level `let` re-ran its initializer (which writes a global) at every use, on two threads (rc 139); it is now evaluated once.
+let mut cnt: map<i64, i64> = {0: 0}
+fn mk() -> i64 {
+    cnt[len(cnt)] = 1
+    return 1
+}
+let g: i64 = mk()
+fn main() {
+    let ch = chan()
+    spawn {
+        let mut s = 0
+        for k in range(0, 200000) {
+            s = s + g
+        }
+        send(ch, s)
+    }
+    let mut t = 0
+    for k in range(0, 200000) {
+        t = t + g
+    }
+    recv(ch)
+    println(to_string(len(cnt)))
+}

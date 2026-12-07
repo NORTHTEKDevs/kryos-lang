@@ -299,6 +299,16 @@ pub struct LoweringContext {
     /// Insertion order of mutable globals so initialization runs in source
     /// order (later globals may reference earlier ones).
     mutable_global_order: Vec<String>,
+    /// G4 round 36: immutable module-level `let`s that are not scalar constants
+    /// (`kryos_ast::inline_global_names`). They are stored like a `let mut` and
+    /// evaluated ONCE: every read first runs the initializer if the slot is still
+    /// unset (only possible while `main`'s prologue runs, or before it), so an
+    /// initializer may read a global declared after it.
+    lazy_globals: HashSet<String>,
+    /// Lazy initializers being lowered (a guard against re-entering one).
+    lazy_init_active: HashSet<String>,
+    /// The inlinable module-level constants, computed on first use.
+    inline_globals: Option<HashSet<String>>,
     /// Function parameter types: func_name -> ordered list of MirType.
     /// Used for dyn Trait coercion: when a concrete struct is passed to a `dyn Trait`
     /// param, the lowerer wraps it in `MakeTraitObject`.
@@ -634,6 +644,9 @@ impl LoweringContext {
             const_defs: HashMap::new(),
             mutable_globals: HashMap::new(),
             mutable_global_order: Vec::new(),
+            lazy_globals: HashSet::new(),
+            lazy_init_active: HashSet::new(),
+            inline_globals: None,
             func_param_types: HashMap::new(),
             dropped_locals: HashSet::new(),
             param_locals: HashSet::new(),
@@ -2368,12 +2381,27 @@ pub fn lower_module_with_lambda_params(
                     infer_expr_type(&mut ctx, value)
                 };
                 ctx.func_ret_types.insert(name.clone(), mir_ty.clone());
-                if *mutable {
+                if ctx.inline_globals.is_none() {
+                    let gl: Vec<(&str, &ast::Expr)> = module
+                        .declarations
+                        .iter()
+                        .filter_map(|d| match d {
+                            ast::Decl::Const { name, value, mutable: false, .. } => Some((name.as_str(), value.as_ref())),
+                            _ => None,
+                        })
+                        .collect();
+                    ctx.inline_globals = Some(ast::inline_global_names(&gl));
+                }
+                let lazy = !*mutable && !ctx.inline_globals.as_ref().is_some_and(|g| g.contains(name));
+                if *mutable || lazy {
                     if !ctx.mutable_globals.contains_key(name) {
                         ctx.mutable_global_order.push(name.clone());
                     }
                     ctx.mutable_globals
                         .insert(name.clone(), (mir_ty, *value.clone()));
+                    if lazy {
+                        ctx.lazy_globals.insert(name.clone());
+                    }
                 } else {
                     ctx.const_defs
                         .insert(name.clone(), (mir_ty, *value.clone()));
@@ -2474,7 +2502,7 @@ pub fn lower_module_with_lambda_params(
         if let ast::Decl::Const { name, ty: Some(t), mutable, .. } = decl {
             let resolved = ctx.resolve_type(t);
             ctx.func_ret_types.insert(name.clone(), resolved.clone());
-            if *mutable {
+            if *mutable || ctx.lazy_globals.contains(name) {
                 if let Some(slot) = ctx.mutable_globals.get_mut(name) {
                     slot.0 = resolved;
                 }
@@ -5202,6 +5230,11 @@ pub fn lower_function(
             .filter_map(|n| ctx.mutable_globals.get(n).map(|(_, e)| (n.clone(), e.clone())))
             .collect();
         for (gname, init_expr) in init_pairs {
+            if ctx.lazy_globals.contains(&gname) {
+                // Already set if an earlier initializer read it.
+                emit_lazy_global_init(ctx, &gname);
+                continue;
+            }
             let val = lower_expr_to_operand(ctx, &init_expr);
             emit_global_store(ctx, &gname, val);
         }
@@ -24032,6 +24065,7 @@ fn mir_type_to_type_expr(ty: &MirType) -> Option<ast::TypeExpr> {
 /// local of the global's declared MirType and lets the codegen pick the
 /// right ABI moves.
 fn emit_global_load(ctx: &mut LoweringContext, name: &str, mir_ty: MirType) -> LocalId {
+    emit_lazy_global_init(ctx, name);
     let temp = ctx.alloc_temp(mir_ty);
     ctx.emit(Instruction::Assign {
         dest: temp,
@@ -24041,6 +24075,43 @@ fn emit_global_load(ctx: &mut LoweringContext, name: &str, mir_ty: MirType) -> L
         },
     });
     temp
+}
+
+/// G4 round 36: run the initializer of the evaluate-once module-level `let`
+/// `name` when its slot is still unset (see `LoweringContext::lazy_globals`).
+fn emit_lazy_global_init(ctx: &mut LoweringContext, name: &str) {
+    if !ctx.lazy_globals.contains(name) || ctx.lazy_init_active.contains(name) {
+        return;
+    }
+    let Some((_, init)) = ctx.mutable_globals.get(name).cloned() else { return };
+    let has = ctx.alloc_temp(MirType::I64);
+    ctx.emit(Instruction::Assign {
+        dest: has,
+        value: RValue::Call {
+            func: "kryos_global_has".to_string(),
+            args: vec![Operand::Constant(Constant::Str(name.to_string()))],
+        },
+    });
+    let unset = ctx.alloc_temp(MirType::I64);
+    ctx.emit(Instruction::Assign {
+        dest: unset,
+        value: RValue::BinOp {
+            op: MirBinOp::Eq,
+            left: Operand::Local(has),
+            right: Operand::Constant(Constant::Int(0)),
+        },
+    });
+    let init_bb = ctx.alloc_block();
+    let join_bb = ctx.alloc_block();
+    ctx.finish_block(
+        Terminator::Branch { cond: Operand::Local(unset), then_block: init_bb, else_block: join_bb },
+        init_bb,
+    );
+    ctx.lazy_init_active.insert(name.to_string());
+    let val = lower_expr_to_operand(ctx, &init);
+    ctx.lazy_init_active.remove(name);
+    emit_global_store(ctx, name, val);
+    ctx.finish_block(Terminator::Goto(join_bb), join_bb);
 }
 
 /// Emit a runtime store to a mutable module-level global named `name`.

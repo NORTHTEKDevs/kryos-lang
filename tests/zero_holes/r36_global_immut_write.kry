@@ -1,0 +1,10 @@
+// expect-out: 2 | 99
+// G4 round 36: writes into a module-level `let` array / map were lost (each use was a fresh copy of the literal).
+let g: map<i64, i64> = {0: 0}
+let a: [i64] = [10, 20]
+fn main() {
+    g[5] = 7
+    a[0] = 99
+    println(to_string(len(g)))
+    println(to_string(a[0]))
+}
