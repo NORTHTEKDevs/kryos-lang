@@ -1,0 +1,14 @@
+// expect-out: val5
+// G4 round 43: a map literal stored a NAMED str / array / map value (a local, a
+// parameter) as a bit copy; the map's free released what the owner still read.
+fn count(v: str) -> i64 {
+    let n: map<str, str> = { "k": v }
+    return len(n)
+}
+
+fn main() {
+    let v = "val" + to_string(5)
+    let c = count(v)
+    let js = "JJJJJJ" + to_string(1)
+    println(v)
+}

@@ -20002,7 +20002,13 @@ fn vcopy_stored_value(ctx: &mut LoweringContext, e: &ast::Expr, force: bool) -> 
             return None;
         }
         let root = vcopy_place_root(e).unwrap_or_default().to_string();
+        // G4 round 43: a tuple with an enum / closure element has no share
+        // (`is_owned_tuple_ty` is false), so a holder that keeps it took a bit
+        // copy and its drop freed what the place still read (`Some(t)`,
+        // `S { t: t }`): such a holder always gets its own copy.
+        let unshareable = matches!(ty, MirType::Tuple(_)) && !is_owned_tuple_ty(ctx, &ty);
         let needed = (force
+            || unshareable
             || vcopy_root_kind(ctx, &root) == Some(true)
             || ctx.write_roots.contains(&root))
             && !vcopy_moved_last_use(ctx, e);
@@ -24119,7 +24125,10 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     // dangled once its owner freed it.
                     let lty = ctx.locals.iter().find(|l| l.id == local).map(|l| l.ty.clone());
                     match lty {
-                        Some(t) if is_owned_tuple_ty(ctx, &t) => {
+                        // G4 round 43: also a tuple with an enum / closure
+                        // element (no share): captured by alias, the env's
+                        // release freed what the local still read.
+                        Some(t) if matches!(t, MirType::Tuple(_)) => {
                             let copy = emit_tuple_clone(ctx, local, &t);
                             capture_ops.push(Operand::Local(copy));
                         }
@@ -24266,7 +24275,36 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 .map(|(k, v)| {
                     let kop = lower_expr_to_operand(ctx, k);
                     let before = ctx.partial_moved_locals.clone();
+                    // G4 round 43: a named tuple with no share (an enum / closure
+                    // element) is stored as its own copy: the map's free released
+                    // the bit copy the local still read (JIT).
+                    let vty0 = infer_expr_type(ctx, v);
+                    let copied;
+                    let v = if matches!(vty0, MirType::Tuple(_))
+                        && !is_owned_tuple_ty(ctx, &vty0)
+                        && vcopy_is_place(ctx, v)
+                    {
+                        copied = vcopy_wrap(ctx, v.clone(), &vty0);
+                        &copied
+                    } else {
+                        v
+                    };
                     let vop = lower_expr_to_operand(ctx, v);
+                    // G4 round 43: a NAMED str / array / map value (a local, a
+                    // parameter, a global) is an alias its owner still releases;
+                    // the map frees its values, so it takes its own reference
+                    // (`{ "k": v }` freed a caller's argument).
+                    if let (ast::Expr::Identifier { .. }, Operand::Local(vl)) = (v, &vop) {
+                        if let Some(rf) = retain_for_ty(&vty0).filter(|_| {
+                            matches!(vty0, MirType::Str | MirType::Array(..) | MirType::Map { .. })
+                        }) {
+                            let sink = ctx.alloc_temp(MirType::I64);
+                            ctx.emit(Instruction::Assign {
+                                dest: sink,
+                                value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(*vl)] },
+                            });
+                        }
+                    }
                     // A struct/enum/tuple VALUE takes its own owner, as an
                     // array literal element does: the map releases its values
                     // when freed, so `{"a": e}` with a live local `e` freed it

@@ -1,0 +1,21 @@
+// expect-out: 2 | tup7
+// G4 round 43: a tuple with an enum / closure element has no share; an enum payload,
+// struct field, map value or closure capture of a named one took a bit copy whose
+// release freed what the local still read. Each holder now gets its own copy.
+use std::result::{Result, Ok, Err}
+
+enum W<T> {
+    Has(T),
+    No,
+}
+
+fn main() {
+    let f = |x: i64| -> i64 { return x * 2 }
+    let t = (f, "tup" + to_string(7), [5, 6])
+    if true {
+        let o = W.Has(t)
+    }
+    let a = [111, 222, 333]
+    println(to_string(len(t.2)))
+    println(t.1)
+}
