@@ -1,0 +1,20 @@
+// expect-out: g={"q": "q"} | h={"h0": "0", "h1": "1", "h2": "2"}
+// G4 round 41: interpolation runs a type's own `to_string`, but the R39 hold counted
+// only call expressions; a store / read of a global through `"{s}"` whose `to_string`
+// reassigned that global used the freed buffer, already reused by another global.
+let mut g: map<str, str> = {"a": "1"}
+let mut h: map<str, str> = {"x": "1"}
+struct S { x: i64 }
+impl S {
+    fn to_string(self) -> str {
+        g = {"q": "q"}
+        h = {"h0": "0", "h1": "1", "h2": "2"}
+        return "SSSSSSSS"
+    }
+}
+fn main() {
+    let s = S { x: 1 }
+    g["k"] = "{s}"
+    println("g=" + to_string(g))
+    println("h=" + to_string(h))
+}

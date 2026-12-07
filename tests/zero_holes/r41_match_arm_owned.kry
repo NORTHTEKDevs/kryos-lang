@@ -1,0 +1,43 @@
+// expect-out: ol0 os0 p0 2 false l1l1 s1s1 p1 2 true end | global heap 1 l1
+// G4 round 41: leak shapes reworked by the round-41 match-arm ownership change (a bare
+// outer local arm now takes its own reference; a block arm's tail keeps its drop; an
+// inline enum-constructor subject is bound first). Pins the values on every backend.
+use std::option::{Option, Some, None}
+let mut g: [str] = ["global"]
+fn local_arm(k: i64) -> str {
+    let a = ["l" + to_string(k)]
+    let r = match k % 2 { 1 => a, _ => ["o"] }
+    return r[0] + a[0]
+}
+fn block_arm(k: i64) -> str {
+    let g = ["s" + to_string(k)]
+    let r = match k % 2 { 1 => { g }, _ => ["o"] }
+    return r[0] + g[0]
+}
+fn payload_block(k: i64) -> str {
+    let r = match Some(["p" + to_string(k)]) { Some(g) => { g }, None => ["n"] }
+    return r[0]
+}
+fn ctor_stmt(k: i64) -> i64 {
+    let mut n = 0
+    match Some(["q" + to_string(k)]) {
+        Some(x) => { n = len(x[0]) },
+        None => { n = 0 },
+    }
+    return n
+}
+fn in_contains(k: i64, loc: [str]) -> bool {
+    return contains(match k % 2 { 1 => loc, _ => ["o"] }, "l1")
+}
+fn main() {
+    g = ["global heap " + to_string(1)]
+    let loc = ["l" + to_string(1)]
+    let mut i = 0
+    let mut out = ""
+    while i < 2 {
+        out = out + local_arm(i) + " " + block_arm(i) + " " + payload_block(i) + " " + to_string(ctor_stmt(i)) + " " + to_string(in_contains(i, loc)) + " "
+        i = i + 1
+    }
+    println(out + "end")
+    println(g[0] + " " + loc[0])
+}

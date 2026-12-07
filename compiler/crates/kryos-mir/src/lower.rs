@@ -944,7 +944,8 @@ impl LoweringContext {
         }
         let Instruction::Assign { value: RValue::Call { func, args }, .. } = inst else { return Vec::new() };
         let user = self.user_fn_names.contains(func) && !self.builtin_fn_names.contains(func);
-        if !user && !BORROWING_CALL_ARGS.contains(&func.as_str()) {
+        if !user && !BORROWING_CALL_ARGS.contains(&func.as_str()) && !READ_ONLY_CONTAINER_CALLS.contains(&func.as_str())
+        {
             return Vec::new();
         }
         let mut out: Vec<LocalId> = Vec::new();
@@ -6054,6 +6055,58 @@ fn arm_names_outer_owned_struct(
         && ctx.locals.iter().any(|x| x.id == *id && is_owned_struct_ty(ctx, &x.ty))
 }
 
+/// G4 round 41: a match arm whose whole body is a bare name for a str / array
+/// / map / closure local declared OUTSIDE the arm (`match k { 1 => a, _ =>
+/// ["o"] }`). Like a block tail (`take_tail_identifier`) the result slot takes
+/// a reference of its own and the name keeps its scope-end drop. Moving it
+/// suppressed that drop on every path (the arm that did not run leaked the
+/// local), and the slot's mixed ownership made the `let` retain it again.
+/// Emits the retain and returns true when it applies.
+fn retain_outer_handle_arm(
+    ctx: &mut LoweringContext,
+    pattern: Option<&ast::Pattern>,
+    locals_mark: usize,
+    body: &ast::Expr,
+    body_val: &Operand,
+) -> bool {
+    // A block arm ending in a name the block does not bind (`1 => { a }`,
+    // `Some(g) => { g }`): the tail already took its own reference
+    // (`take_tail_identifier`), so the name must keep its drop -- the arm
+    // payload's release, or the outer local's scope-end drop.
+    if matches!(body, ast::Expr::Block { .. }) {
+        return arm_tail_name(body).is_some_and(|name| {
+            find_local_by_name(ctx, name)
+                .and_then(|l| ctx.locals.iter().find(|x| x.id == l))
+                .is_some_and(|x| retain_for_ty(&x.ty).is_some())
+        });
+    }
+    let (ast::Expr::Identifier { name, .. }, Operand::Local(id)) = (body, body_val) else {
+        return false;
+    };
+    if pattern.is_some_and(|p| pattern_binds(p, name)) || !outer_handle_local(ctx, name, locals_mark) {
+        return false;
+    }
+    let Some(rf) = ctx.locals.iter().find(|x| x.id == *id).and_then(|x| retain_for_ty(&x.ty)) else {
+        return false;
+    };
+    let sink = ctx.alloc_temp(MirType::I64);
+    ctx.emit(Instruction::Assign {
+        dest: sink,
+        value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(*id)] },
+    });
+    true
+}
+
+/// Does `name` read a str / array / map / closure local declared before
+/// `locals_mark` (`retain_outer_handle_arm`)?
+fn outer_handle_local(ctx: &LoweringContext, name: &str, locals_mark: usize) -> bool {
+    let Some(l) = find_local_by_name(ctx, name) else { return false };
+    ctx.locals
+        .iter()
+        .position(|x| x.id == l)
+        .is_some_and(|pos| pos < locals_mark && retain_for_ty(&ctx.locals[pos].ty).is_some())
+}
+
 /// Is unnamed temp `t` a fresh struct copy made in this block: defined by
 /// `__kryos_struct_index_clone`, possibly through plain `Use` copies of one
 /// (a nested block re-materializes its value)? Its reference is its own.
@@ -6281,7 +6334,14 @@ fn global_hold_pool(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> Vec<GlobalHo
         | ast::Stmt::If { .. } => format!("{stmt:?}"),
         _ => return Vec::new(),
     };
-    let calls = |t: &str| t.contains("FnCall {") || t.contains("MethodCall {") || t.contains("PipeExpr {");
+    // G4 round 41: interpolation runs a type's own `to_string` (`g[2] = "{s}"`
+    // with `S.to_string` reassigning `g`), so it counts as a call too.
+    let calls = |t: &str| {
+        t.contains("FnCall {")
+            || t.contains("MethodCall {")
+            || t.contains("PipeExpr {")
+            || t.contains("InterpolatedString {")
+    };
     // G4 round 40: reading a global whose initializer has not run yet runs
     // it there, so a global whose initializer calls something counts as a
     // call (`g + h` with `h`'s initializer reassigning `g`).
@@ -6319,6 +6379,35 @@ fn global_hold_pool(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> Vec<GlobalHo
 /// own scope-end Drop of an arg fed only to one of these). Deliberately
 /// small and conservative: an unlisted callee (including any user-defined
 /// function) keeps the existing consume-on-call-argument behavior.
+/// The runtime calls `contains` / `keys` lower to for an array or map
+/// receiver: they read the container and neither store nor free it, so a
+/// fresh `if` / `match` slot passed to one is released after the call
+/// (`owned_slot_args`; G4 round 41: `contains(match .., x)` leaked the slot).
+const READ_ONLY_CONTAINER_CALLS: &[&str] = &[
+    "kryos_array_contains",
+    "kryos_array_contains_str",
+    "kryos_array_contains_f64",
+    "kryos_map_has",
+    "kryos_map_has_str",
+    "kryos_map_keys",
+    "kryos_map_keys_str",
+];
+
+/// An `if` / `match` argument whose every branch hands its hidden str / array
+/// / map slot a reference of its own: the call releases the slot after it
+/// (`owned_slot_args`).
+fn mark_owned_branch_arg(ctx: &mut LoweringContext, operand: &Operand, a: &ast::Expr) {
+    let (Operand::Local(l), ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. }) = (operand, a) else {
+        return;
+    };
+    let container = ctx.locals.iter().any(|x| {
+        x.id == *l && x.name.is_none() && matches!(x.ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. })
+    });
+    if container && branch_value_is_fresh_ctx(ctx, a) {
+        ctx.owned_arg_slots.insert(l.0);
+    }
+}
+
 const BORROWING_CALL_ARGS: &[&str] = &[
     // The deep-clone markers only READ their source aggregate (the clone's
     // result is a fresh independent value owned by the destination); the
@@ -7818,6 +7907,18 @@ fn branch_value_is_fresh(e: &ast::Expr) -> bool {
 /// array / map / closure global counts too: the arm takes its own reference
 /// to it (`retain_global_arm`), as a block's tail name does.
 fn branch_value_is_fresh_ctx(ctx: &LoweringContext, e: &ast::Expr) -> bool {
+    // An arm naming an outer str / array / map / closure local takes its own
+    // reference too (`retain_outer_handle_arm`, G4 round 41).
+    if let ast::Expr::MatchExpr { arms, .. } = e {
+        return arms.iter().all(|a| match a.body.as_ref() {
+            ast::Expr::Identifier { name, .. }
+                if !pattern_binds(&a.pattern, name) && outer_handle_local(ctx, name, usize::MAX) =>
+            {
+                true
+            }
+            body => branch_value_is_fresh_ctx(ctx, body),
+        });
+    }
     let global_ident = |x: &ast::Expr| {
         matches!(x, ast::Expr::Identifier { name, .. } if global_arm_retain(ctx, name).is_some())
     };
@@ -15031,6 +15132,8 @@ fn lower_match_sequential(
         // is correctly str-typed both the tail local and the result free the
         // same pointer (Pass-18 latent double-free behind the type bug).
         let share_named = arm_names_outer_owned_struct(ctx, Some(&arm.pattern), usize::MAX, &arm.body, &body_val);
+        let retained_handle =
+            !share_named && retain_outer_handle_arm(ctx, Some(&arm.pattern), usize::MAX, &arm.body, &body_val);
         let arm_value = match env_owned_copy(ctx, &body_val) {
             Some(copy) => copy,
             None => {
@@ -15041,7 +15144,7 @@ fn lower_match_sequential(
                         .find(|l| l.id == *src)
                         .map(|l| l.ty.clone())
                         .unwrap_or(MirType::I64);
-                    if !is_copy_type(ctx, &src_ty) && !share_named {
+                    if !is_copy_type(ctx, &src_ty) && !share_named && !retained_handle {
                         ctx.dropped_locals.insert(src.0);
                     }
                 }
@@ -16054,6 +16157,8 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
         let body_val = lower_expr_to_operand(ctx, &first.body);
         retain_global_arm(ctx, &first.body, &body_val);
         let share_named = arm_names_outer_owned_struct(ctx, Some(&first.pattern), match_locals_mark, &first.body, &body_val);
+        let retained_handle = !share_named
+            && retain_outer_handle_arm(ctx, Some(&first.pattern), match_locals_mark, &first.body, &body_val);
         let arm_value = match env_owned_copy(ctx, &body_val) {
             Some(copy) => copy,
             None => {
@@ -16064,7 +16169,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
                         .find(|l| l.id == *src)
                         .map(|l| l.ty.clone())
                         .unwrap_or(MirType::I64);
-                    if !is_copy_type(ctx, &src_ty) && !share_named {
+                    if !is_copy_type(ctx, &src_ty) && !share_named && !retained_handle {
                         ctx.dropped_locals.insert(src.0);
                     }
                 }
@@ -16933,6 +17038,10 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
             RValue::Use(op) => arm_names_outer_owned_struct(ctx, None, match_locals_mark, body, op),
             _ => false,
         };
+        let retained_handle = match &arm_rvalue {
+            RValue::Use(op) if !share_named => retain_outer_handle_arm(ctx, None, match_locals_mark, body, op),
+            _ => false,
+        };
         // If the arm body moves a non-copy local into the result, mark the
         // source as consumed so the scope cleanup won't double-drop it.
         if let RValue::Use(Operand::Local(src)) = &arm_rvalue {
@@ -16942,7 +17051,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
                 .find(|l| l.id == *src)
                 .map(|l| l.ty.clone())
                 .unwrap_or(MirType::I64);
-            if !is_copy_type(ctx, &src_ty) && !share_named {
+            if !is_copy_type(ctx, &src_ty) && !share_named && !retained_handle {
                 ctx.dropped_locals.insert(src.0);
             }
         }
@@ -17032,6 +17141,10 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
             RValue::Use(op) => arm_names_outer_owned_struct(ctx, None, match_locals_mark, body, op),
             _ => false,
         };
+        let retained_handle = match &arm_rvalue {
+            RValue::Use(op) if !share_named => retain_outer_handle_arm(ctx, None, match_locals_mark, body, op),
+            _ => false,
+        };
         if let RValue::Use(Operand::Local(src)) = &arm_rvalue {
             let src_ty = ctx
                 .locals
@@ -17039,7 +17152,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
                 .find(|l| l.id == *src)
                 .map(|l| l.ty.clone())
                 .unwrap_or(MirType::I64);
-            if !is_copy_type(ctx, &src_ty) && !share_named {
+            if !is_copy_type(ctx, &src_ty) && !share_named && !retained_handle {
                 ctx.dropped_locals.insert(src.0);
             }
         }
@@ -21669,8 +21782,14 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                         }
                         _ => unreachable!(),
                     };
-                    let mir_args: Vec<Operand> =
-                        args.iter().map(|a| lower_expr_to_operand(ctx, a)).collect();
+                    let mir_args: Vec<Operand> = args
+                        .iter()
+                        .map(|a| {
+                            let op = lower_expr_to_operand(ctx, a);
+                            mark_owned_branch_arg(ctx, &op, a);
+                            op
+                        })
+                        .collect();
                     return RValue::Call {
                         func: rt.to_string(),
                         args: mir_args,
@@ -21706,8 +21825,14 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                         _ => Some("kryos_array_contains"),
                     };
                     if let Some(rt) = rt {
-                        let mut mir_args: Vec<Operand> =
-                            args.iter().map(|a| lower_expr_to_operand(ctx, a)).collect();
+                        let mut mir_args: Vec<Operand> = args
+                            .iter()
+                            .map(|a| {
+                                let op = lower_expr_to_operand(ctx, a);
+                                mark_owned_branch_arg(ctx, &op, a);
+                                op
+                            })
+                            .collect();
                         // The runtime compares full i64 slots. A narrow needle
                         // (`x: u8 = 200`) reaches the i64 param with undefined
                         // or sign-extended upper bits on the JIT and AOT, so
