@@ -97,8 +97,8 @@ impl Budget {
         // Reject a negative charge: a cost is spend, never a refund. A negative
         // token/call count would drive `spent` below zero and PERMANENTLY
         // disable the cap (every later charge stays under max).
-        if cost.tokens_used < 0 or cost.api_calls < 0 or cost.money_usd < 0.0 {
-            throw "cost error: negative charge is not allowed"
+        if cost.tokens_used < 0 or cost.api_calls < 0 or not (cost.money_usd >= 0.0) {
+            throw "cost error: a negative or NaN charge is not allowed"
         }
         // Overflow guard: a total past i64::MAX means the budget is definitively
         // exceeded (checked before the add, which would otherwise trap).
@@ -112,7 +112,8 @@ impl Budget {
         let new_tokens = self.spent_tokens + cost.tokens_used
         let new_calls = self.spent_api_calls + cost.api_calls
 
-        if new_usd > self.max_usd {
+        // G4 round 33: written so a NaN total (or limit) counts as exceeded.
+        if not (new_usd <= self.max_usd) {
             let max_usd_int: i64 = (self.max_usd * 1000000.0) as i64
             throw "BudgetExceeded: USD limit ($" + to_string(max_usd_int) + "e-6) exceeded"
         }

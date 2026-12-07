@@ -74,7 +74,10 @@ pub extern "C" fn kryos_actor_spawn(entry_fn: extern "C" fn(*mut u8), state_ptr:
 
     crate::arc::note_thread_start();
     let entry_for_thread = entry;
+    // G4 round 33: an actor runs under the `@budget` frames of the code that created it.
+    let frames = crate::budget::snapshot();
     let handle = std::thread::spawn(move || {
+        crate::budget::install(frames);
         CURRENT_ACTOR_ID.set(actor_id);
 
         let ptr = state_addr as *mut u8;

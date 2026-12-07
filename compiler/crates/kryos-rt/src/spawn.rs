@@ -36,7 +36,10 @@ pub extern "C" fn kryos_spawn(fn_ptr: i64, args_ptr: *const i64, arg_count: i64)
     };
 
     crate::arc::note_thread_start();
+    // G4 round 33: the thread runs under its creator's `@budget` frames.
+    let frames = crate::budget::snapshot();
     let handle = std::thread::spawn(move || {
+        crate::budget::install(frames);
         invoke_task(fn_ptr as usize, &args);
         // A `throw` that unwound out of the thread's entry function would
         // otherwise vanish with the thread-local state, silently skipping

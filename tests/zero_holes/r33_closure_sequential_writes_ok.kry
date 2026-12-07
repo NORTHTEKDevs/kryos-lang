@@ -1,0 +1,22 @@
+// expect-out: 3 | [0] | 6 | [1, 2, 3] | 2
+// G4 round 33 (OK case): a closure's documented capture semantics hold
+// (an `arr[i] = ..` write isolates, a `push` writes through).
+fn main() {
+    let xs: [i64] = [0]
+    let add = |v: i64| { xs[0] = xs[0] + v
+        return xs[0] }
+    add(1)
+    println(to_string(add(2)))
+    println(to_string(xs))
+    let ys: [i64] = []
+    let put = |v: i64| { push(ys, v)
+        return len(ys) }
+    put(1)
+    put(2)
+    let n = put(3)
+    println(to_string(n + n))
+    println(to_string(ys))
+    let k = 2
+    let get = |v: i64| v * k
+    println(to_string(get(1)))
+}

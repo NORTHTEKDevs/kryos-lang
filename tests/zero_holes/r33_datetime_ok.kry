@@ -1,0 +1,9 @@
+// expect-out: 1969-12-31T23:59:59Z | 0001-01-01T00:00:00Z | 1970-01-01T00:00:00Z | 2023-11-14T22:13:20Z
+// G4 round 33 (OK case): in-range timestamps format as before.
+use std::datetime::{format_timestamp}
+fn main() {
+    println(format_timestamp(-1))
+    println(format_timestamp(-62135596800))
+    println(format_timestamp(0))
+    println(format_timestamp(1700000000))
+}

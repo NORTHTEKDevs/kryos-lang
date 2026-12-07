@@ -49,8 +49,10 @@ fn main() {
 
     // datetime: ms visible on exact-minute boundary; huge timestamp does not hang
     expect(from_millis(60123).format() == "1m0.123s", "Duration.format keeps ms on minute boundary")
-    let big = from_timestamp(9223372036854775807)
-    expect(big.year > 1970, "from_timestamp bounded on huge epoch")
+    // G4 round 33: i64::MAX's year (292277026596) does not fit the i32 `year` and now panics
+    // instead of wrapping; the largest-scale epoch whose year fits still must not hang.
+    let big = from_timestamp(60000000000000000)
+    expect(big.year == 1901326280, "from_timestamp bounded on huge epoch")
     expect(from_timestamp(0).year == 1970, "from_timestamp epoch 0")
 
     // chan Once: callback runs exactly once, cached result returned (AOT-safe)

@@ -1,0 +1,19 @@
+// expect-out: false | 1 | false
+// G4 round 33: a thread spawned under `@budget` ran unbudgeted ($500 charge approved,
+// remaining -1 = no frame).
+use std::llm::{budget_charge_usd, budget_remaining_usd}
+@budget(usd = 1.0)
+fn work() {
+    spawn {
+        println(to_string(budget_charge_usd(500.0)))
+    }
+    sleep(500)
+    spawn {
+        println(to_string(budget_remaining_usd()))
+    }
+    sleep(500)
+    println(to_string(budget_charge_usd(1.5)))
+}
+fn main() {
+    work()
+}

@@ -1,0 +1,21 @@
+// expect-out: 20000000
+// G4 round 33 (OK case, pinned while ruling out a reported race): a closure writing a captured
+// array, called from 4 spawned threads, is serialized under its capture lock (exact total).
+fn main() {
+    let xs: [i64] = [0]
+    let add = |v: i64| { xs[0] = xs[0] + v
+        return xs[0] }
+    let ch = chan()
+    for t in range(0, 4) {
+        spawn {
+            for k in range(0, 5000000) {
+                add(1)
+            }
+            send(ch, 1)
+        }
+    }
+    for t in range(0, 4) {
+        recv(ch)
+    }
+    println(to_string(add(0)))
+}

@@ -398,6 +398,10 @@ fn from_timestamp(epoch_secs: i64) -> DateTime {
     let minute = remaining / 60
     let second = remaining % 60
 
+    // G4 round 33: `year as i32` wrapped a year past the i32 range.
+    if year > 2147483647 or year < -2147483648 {
+        panic("from_timestamp: the year " + to_string(year) + " is outside the i32 range")
+    }
     return DateTime {
         year: year as i32,
         month: month as i32,

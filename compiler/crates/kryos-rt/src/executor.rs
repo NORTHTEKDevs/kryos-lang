@@ -135,7 +135,10 @@ pub extern "C" fn kryos_coop_spawn(fn_ptr: i64, args_ptr: *const i64, arg_count:
 
     crate::arc::note_thread_start();
     let addr = fn_ptr as usize;
+    // G4 round 33: the task runs under its creator's `@budget` frames.
+    let frames = crate::budget::snapshot();
     std::thread::spawn(move || {
+        crate::budget::install(frames);
         CURRENT_TASK.with(|c| c.set(id));
         // Park until the scheduler first grants us the baton.
         wait_for_turn(s, id);

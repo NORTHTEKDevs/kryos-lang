@@ -82,5 +82,10 @@ fn variance_x1000(xs: [i64]) -> i64 {
         i = i + 1
     }
     let variance = acc / ((n - 1) as f64)
-    return (variance * 1000.0) as i64
+    let scaled = variance * 1000.0
+    // G4 round 33: `as i64` saturated a variance past i64 to i64::MAX.
+    if not (scaled < 9223372036854775807.0) {
+        panic("variance_x1000: the scaled variance does not fit in i64")
+    }
+    return scaled as i64
 }
