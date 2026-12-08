@@ -1,0 +1,13 @@
+// expect-out: 4 | 8 | 16
+// G4 round 47 (G4-R46-7): the same for a captured function value (`f = |x| old(x) * 2`).
+fn main() {
+    let mut f = |x: i64| x + 1
+    let q = || {
+        let old = f
+        f = |x: i64| old(x) * 2
+        return f(1)
+    }
+    println(q())
+    println(q())
+    println(q())
+}

@@ -1,0 +1,27 @@
+// expect-out: 2 | 3 | 4
+// G4 round 47 (G4-R46-7): the same for a captured `dyn Trait` value.
+trait Sz {
+    fn sz(self) -> i64
+}
+
+struct A {
+    n: i64,
+}
+
+impl Sz for A {
+    fn sz(self) -> i64 {
+        return self.n
+    }
+}
+
+fn main() {
+    let mut d: dyn Sz = A { n: 1 }
+    let g = || {
+        let k = d.sz()
+        d = A { n: k + 1 }
+        return d.sz()
+    }
+    println(g())
+    println(g())
+    println(g())
+}

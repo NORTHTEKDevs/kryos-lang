@@ -1,0 +1,69 @@
+// expect-out: 2 2 2 1102 | 3 3 3 2204 | 4 1 4 3308
+// G4 round 47 (G4-R46-7): a tuple holding an enum, a payload-less enum, a recursive enum, and two rebound captures in one closure.
+use std::option::{Option, Some, None}
+
+enum Color {
+    Red,
+    Green,
+    Blue,
+}
+
+enum Expr {
+    Num(i64),
+    Add(Expr, Expr),
+}
+
+fn ev(e: Expr) -> i64 {
+    return match e {
+        Expr.Num(n) => n,
+        Expr.Add(a, b) => ev(a) + ev(b),
+    }
+}
+
+fn cn(c: Color) -> i64 {
+    return match c {
+        Color.Red => 1,
+        Color.Green => 2,
+        Color.Blue => 3,
+    }
+}
+
+fn main() {
+    let mut u: (i64, Option<str>) = (1, Some("a"))
+    let a = || {
+        u = (u.0 + 1, Some("b"))
+        return u.0
+    }
+    let mut c = Color.Red
+    let b = || {
+        c = match c {
+            Color.Red => Color.Green,
+            Color.Green => Color.Blue,
+            Color.Blue => Color.Red,
+        }
+        return cn(c)
+    }
+    let mut x = Expr.Num(1)
+    let d = || {
+        x = Expr.Add(x, Expr.Num(1))
+        return ev(x)
+    }
+    let mut e1: Option<i64> = Some(1)
+    let mut t1 = (0, "")
+    let two = || {
+        e1 = match e1 {
+            Some(n) => Some(n * 2),
+            None() => None(),
+        }
+        t1 = (t1.0 + 1, t1.1 + "z")
+        return match e1 {
+            Some(n) => n + t1.0 * 100 + len(t1.1) * 1000,
+            None() => 0,
+        }
+    }
+    let mut i = 0
+    while i < 3 {
+        println(to_string(a()) + " " + to_string(b()) + " " + to_string(d()) + " " + to_string(two()))
+        i = i + 1
+    }
+}

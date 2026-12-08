@@ -380,6 +380,11 @@ pub struct LoweringContext {
     /// closure env owns such a capture (LLVM: the param aliases the env's
     /// storage; Cranelift: the env's box), so the body only borrows it.
     pending_env_owned_captures: HashSet<String>,
+    /// G4 round 47: every capture the lambda body rebinds, set beside
+    /// `pending_env_owned_captures`. A tuple one is owned by the body like
+    /// an enum parameter (entry share, a rebind drops the old value), so the
+    /// write-back can hand the body's reference to the env.
+    pending_env_rebound_captures: HashSet<String>,
     /// G4 round 46: per `__lambda_N`, the captures its body rebinds (the
     /// closure owns them by move). `push` on one returns the capture itself.
     owned_caps_by_fn: HashMap<String, HashSet<String>>,
@@ -717,6 +722,7 @@ impl LoweringContext {
             capture_boxes: HashMap::new(),
             pending_box_scalar_captures: false,
             pending_env_owned_captures: HashSet::new(),
+            pending_env_rebound_captures: HashSet::new(),
             owned_caps_by_fn: HashMap::new(),
             env_owned_locals: HashSet::new(),
             owned_slot_temps: HashSet::new(),
@@ -5340,6 +5346,7 @@ pub fn lower_function(
     body: &ast::Block,
 ) -> MirFunction {
     let env_owned = std::mem::take(&mut ctx.pending_env_owned_captures);
+    let env_rebound = std::mem::take(&mut ctx.pending_env_rebound_captures);
     sync_owned_struct_registry(ctx);
     ctx.reset();
     if !std::mem::take(&mut ctx.keep_closure_locals_once) {
@@ -5390,7 +5397,9 @@ pub fn lower_function(
             // the callee must NOT drop/free it.
             let owned_struct = matches!(&ty, MirType::Struct(n)
                 if !ctx.copy_structs.contains(n.as_str()) && struct_is_shareable(ctx, n))
-                || is_owned_enum_ty(ctx, &ty);
+                || is_owned_enum_ty(ctx, &ty)
+                || ((is_owned_tuple_ty(ctx, &ty) || matches!(ty, MirType::Function { .. } | MirType::DynTrait(_)))
+                    && env_rebound.contains(&p.name));
             // An async fn's str/array/map params are owned too: the call site
             // retained them for the future (consume_call_args).
             let async_owned = ctx.async_fn_names.contains(name)
@@ -5442,13 +5451,28 @@ pub fn lower_function(
     // taken at the call site (see consume_call_args), not here.
     if !ctx.async_fn_names.contains(name) {
         for p in &mir_params {
-            if matches!(p.ty, MirType::Struct(_) | MirType::Enum(_))
+            if matches!(p.ty, MirType::Struct(_) | MirType::Enum(_) | MirType::Tuple(_))
                 && !ctx.param_locals.contains(&p.local.0)
             {
                 emit_struct_share(ctx, p.local);
                 if !ctx.borrowed_locals.contains(&p.local.0) && is_owned_value_ty(ctx, &p.ty) {
                     ctx.owned_param_locals.push(p.local);
                 }
+            }
+            // G4 round 47: a function value a closure body rebinds is owned
+            // by the body too (`pending_env_rebound_captures`). A rebound
+            // `dyn` is owned as well, with no retain here: `dyn_own` gives
+            // its prologue load its own reference.
+            if matches!(p.ty, MirType::Function { .. }) && !ctx.param_locals.contains(&p.local.0) {
+                let sink = ctx.alloc_temp(MirType::I64);
+                ctx.emit(Instruction::Assign {
+                    dest: sink,
+                    value: RValue::Call {
+                        func: "kryos_fn_retain".to_string(),
+                        args: vec![Operand::Local(p.local)],
+                    },
+                });
+                ctx.owned_param_locals.push(p.local);
             }
         }
     }
@@ -5816,12 +5840,13 @@ pub fn lower_function(
 
     let mut blocks = ctx.blocks.clone();
     // Only tuples whose every element both backends' Drop can release, never
-    // a parameter (the caller owns it).
+    // a parameter the caller owns (a closure's rebound tuple capture is the
+    // body's own, G4 round 47).
     let droppable_tuples: HashSet<u32> = locals
         .iter()
         .filter(|l| is_owned_tuple_ty(ctx, &l.ty))
         .map(|l| l.id.0)
-        .filter(|id| !mir_params.iter().any(|p| p.local.0 == *id))
+        .filter(|id| !(mir_params.iter().any(|p| p.local.0 == *id) && ctx.param_locals.contains(id)))
         .collect();
     let user_fns = ctx.user_fn_names.clone();
     let unowned_tuples =
@@ -24143,6 +24168,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
 
             ctx.keep_closure_locals_once = true;
             ctx.pending_env_owned_captures = struct_capture_fields.keys().cloned().collect();
+            ctx.pending_env_rebound_captures = mutated_captures.iter().cloned().collect();
             ctx.owned_caps_by_fn.insert(lambda_name.clone(), mutated_captures.iter().cloned().collect());
             let mut mir_func =
                 lower_function(ctx, &lambda_name, &all_params, effective_ret, &body_block);
@@ -24284,7 +24310,21 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 // same prologue load and write-back, through the address of
                 // its env slot (`heap_capture_addr_slots`) instead of a box:
                 // the env keeps owning the handle the closure last bound.
-                let heap = matches!(orig_ty, MirType::Str | MirType::Array(..) | MirType::Map { .. });
+                // Round 47: an owned enum, tuple, function value or `dyn` too
+                // (G4-R46-7). The body owns it like an enum parameter (entry
+                // share, a rebind drops the old value, exit drop; the others
+                // through `pending_env_rebound_captures`); the epilogue below
+                // gives the env its own reference.
+                let owned_enum = is_owned_enum_ty(ctx, &orig_ty)
+                    || is_owned_tuple_ty(ctx, &orig_ty)
+                    || matches!(orig_ty, MirType::Function { .. } | MirType::DynTrait(_));
+                // Any other tuple / enum (an enum or closure element keeps a
+                // tuple unowned): the body owns no reference, so the plain
+                // write-back a `str` gets.
+                let heap = matches!(
+                    orig_ty,
+                    MirType::Str | MirType::Array(..) | MirType::Map { .. } | MirType::Tuple(_) | MirType::Enum(_)
+                ) || owned_enum;
                 if !is_boxable_scalar(&orig_ty) && !heap {
                     continue; // struct captures use `mutated_capture_ptr_slots` below
                 }
@@ -24329,13 +24369,60 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 // return-value-smuggling trick this does not care whether
                 // the tail expression is this identifier, or how many other
                 // captures are also mutated.
+                // An owned enum / tuple / function value: the env takes its
+                // own reference to what the body holds and releases the one
+                // it had, `old = *slot; share(v); *slot = v; drop(old)`,
+                // before the body's exit `drop(v)`. Balanced whether or not
+                // the body rebound it.
+                let owned_ids = owned_enum.then(|| {
+                    let old = LocalId(ptr_id.0 + 1);
+                    let sink = LocalId(ptr_id.0 + 2);
+                    mir_func.locals.push(MirLocal { id: old, name: None, ty: orig_ty.clone(), mutable: false });
+                    mir_func.locals.push(MirLocal { id: sink, name: None, ty: MirType::I64, mutable: false });
+                    (old, sink)
+                });
+                // `dyn_own` retains for a `dyn` stored through a pointer.
+                let share_fn = match orig_ty {
+                    MirType::Function { .. } => Some("kryos_fn_retain"),
+                    MirType::DynTrait(_) => None,
+                    _ => Some(STRUCT_SHARE_FN),
+                };
                 for block in mir_func.blocks.iter_mut() {
-                    if matches!(block.terminator, Terminator::Return(_)) {
+                    if !matches!(block.terminator, Terminator::Return(_)) {
+                        continue;
+                    }
+                    let Some((old, sink)) = owned_ids else {
                         block.instructions.push(Instruction::StoreDeref {
                             ptr: Operand::Local(ptr_id),
                             value: Operand::Local(orig_id),
                         });
-                    }
+                        continue;
+                    };
+                    // Before the exit drop: the last `drop(v)` with no later
+                    // rebind of `v` (else the end of the block).
+                    let ins = &block.instructions;
+                    let pos = ins
+                        .iter()
+                        .rposition(|i| matches!(i, Instruction::Drop { local } if *local == orig_id))
+                        .filter(|&p| {
+                            !ins[p + 1..]
+                                .iter()
+                                .any(|i| matches!(i, Instruction::Assign { dest, .. } if *dest == orig_id))
+                        })
+                        .unwrap_or(ins.len());
+                    let epilogue = [
+                        Instruction::Assign { dest: old, value: RValue::Deref { operand: Operand::Local(ptr_id) } },
+                        match share_fn {
+                            Some(f) => Instruction::Assign {
+                                dest: sink,
+                                value: RValue::Call { func: f.to_string(), args: vec![Operand::Local(orig_id)] },
+                            },
+                            None => Instruction::Nop,
+                        },
+                        Instruction::StoreDeref { ptr: Operand::Local(ptr_id), value: Operand::Local(orig_id) },
+                        Instruction::Drop { local: old },
+                    ];
+                    block.instructions.splice(pos..pos, epilogue);
                 }
                 // LEDGER item 21: also record this (ptr, value) pair so
                 // codegen can replay the SAME write-back at its own

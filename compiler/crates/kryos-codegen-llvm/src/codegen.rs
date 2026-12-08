@@ -1929,6 +1929,16 @@ impl LlvmCodegen {
                     .get(func_name.as_str())
                     .is_some_and(|slots| slots.contains(&(i as u32)))
                 {
+                    // Round 47: an enum or tuple capture's slot holds a pointer
+                    // to its boxed aggregate (the RValue::Closure box arm): that
+                    // box is the storage the body loads from and writes back to.
+                    let cap_ptr = if matches!(cap_ty, Some(MirType::Enum(_)) | Some(MirType::Tuple(_))) {
+                        let b = self.next_temp();
+                        self.emit_line(&format!("  {b} = load ptr, ptr {cap_ptr}"));
+                        b
+                    } else {
+                        cap_ptr
+                    };
                     if expected_ty == "ptr" {
                         call_args.push(format!("ptr {cap_ptr}"));
                     } else {

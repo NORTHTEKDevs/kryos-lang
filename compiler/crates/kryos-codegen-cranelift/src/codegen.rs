@@ -9560,12 +9560,15 @@ fn exception_cleanup_locals(translator: &FuncTranslator) -> Vec<(u32, MirType)> 
     // in a loop got freed here on a throw mid-`eval(f, ..)`, and again
     // (correctly) when the real owner (`forms`) was later dropped by the
     // enclosing try/catch -- a double-free once per unwound stack frame.
+    // G4 round 47: a capture the exit block just wrote back into the closure
+    // env belongs to the env now; dropping it here freed what the env holds.
     let non_owned_ids: std::collections::HashSet<u32> = translator
         .mir_func
         .attributes
         .non_owned_locals
         .iter()
         .copied()
+        .chain(translator.mir_func.attributes.mutated_scalar_writeback_pairs.iter().map(|p| p.1))
         .collect();
 
     // Collect the locals we need to drop: non-parameter, droppable types.
