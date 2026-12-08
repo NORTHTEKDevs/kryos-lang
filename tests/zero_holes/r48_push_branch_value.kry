@@ -1,0 +1,35 @@
+// expect-out: 3400190000 | 80001 | 20001
+// G4 round 48: `push(a, v)` as an `if` / `match` branch value was released by the result slot, freeing `a` (corrupt array header).
+struct S {
+    items: [i64],
+}
+
+fn keep(x: [i64]) -> i64 {
+    return len(x)
+}
+
+fn main() {
+    let mut a: [i64] = [0]
+    let c = true
+    let k = 1
+    let mut s = S { items: [5] }
+    let mut i = 0
+    let mut t = 0
+    while i < 20000 {
+        t = t + keep(if c { push(a, 2) } else { a })
+        t = t + keep(match k { 1 => push(a, 3), _ => a })
+        let r = if c { push(a, 4) } else { [9] }
+        t = t + len(r)
+        let q = match k { 1 => a.push(5), _ => [0] }
+        t = t + len(q)
+        let u = if c { push(s.items, 6) } else { [7] }
+        t = t + len(u)
+        let w = { let z = [1]
+            push(z, 2) }
+        t = t + len(w)
+        i = i + 1
+    }
+    println(t)
+    println(len(a))
+    println(len(s.items))
+}

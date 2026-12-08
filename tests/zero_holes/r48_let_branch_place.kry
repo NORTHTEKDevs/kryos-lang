@@ -1,0 +1,13 @@
+// expect-out: [1, 2] | [1, 2]
+// G4 round 48: `let ys = if c { xs } else { [0] }` shared `xs`; a later write to `xs` changed `ys` (R47-1).
+fn main() {
+    let c = true
+    let mut xs: [i64] = [1, 2]
+    let ys = if c { xs } else { [0] }
+    xs[0] = 500
+    println(ys)
+    let mut ws: [i64] = [1, 2]
+    let zs = ws
+    ws[0] = 500
+    println(zs)
+}

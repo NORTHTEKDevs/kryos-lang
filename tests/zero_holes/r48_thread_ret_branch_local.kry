@@ -1,0 +1,29 @@
+// expect-out: b[0] = 300000 (expected 300000), len = 2
+// G4 round 48: R47-1 with a second thread calling the closure (segfault / heap corruption before).
+@capabilities(all)
+fn main() {
+    let mut a: [i64] = [0]
+    let c = true
+    let f = || -> [i64] {
+        a = push(a, 1)
+        let r = if c { a } else { [5] }
+        return r
+    }
+    let mut b: [i64] = f()
+    let ch = chan()
+    spawn {
+        let mut i = 0
+        while i < 30000 {
+            let t: [i64] = f()
+            i = i + 1
+        }
+        send(ch, 1)
+    }
+    let mut j = 0
+    while j < 300000 {
+        b[0] = b[0] + 1
+        j = j + 1
+    }
+    let r = recv(ch)
+    println("b[0] = " + to_string(b[0]) + " (expected 300000), len = " + to_string(len(b)))
+}

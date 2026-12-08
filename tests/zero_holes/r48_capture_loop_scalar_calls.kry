@@ -1,0 +1,18 @@
+// expect-out: in-loop 1101 | in-loop 2102 | in-loop 3103 | 50104 50101 50101
+// G4 round 48: the same with the older closure called between iterations (R47-3).
+fn main() {
+    let mut rb: [fn() -> i64] = []
+    let mut j = 0
+    while j < 3 {
+        let mut c = 100
+        let g2 = || -> i64 {
+            c = c + 1
+            return j * 1000 + c
+        }
+        rb = push(rb, g2)
+        j = j + 1
+        println("in-loop {rb[0]()}")
+    }
+    j = 50
+    println("{rb[0]()} {rb[1]()} {rb[2]()}")
+}

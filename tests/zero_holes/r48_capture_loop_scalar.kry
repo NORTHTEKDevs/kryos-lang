@@ -1,0 +1,52 @@
+// expect-out: 40 40 40 | 42 42 | 502 502 | 7 107 207 | 2 3 100
+// G4 round 48: older closures built in a loop read a stale value of a `let mut` scalar they only read, and `j += 2` was not seen at all (R47-3).
+struct H {
+    f: fn() -> i64,
+}
+
+fn main() {
+    let mut j = 0
+    let mut c = 0
+    let mut rb: [fn() -> i64] = []
+    while j < 3 {
+        let h = || -> i64 {
+            c = c + 1
+            return j
+        }
+        rb = push(rb, h)
+        j = j + 1
+    }
+    j = 40
+    println("{rb[0]()} {rb[1]()} {rb[2]()}")
+    j += 2
+    println("{rb[0]()} {rb[2]()}")
+    let mut k = 5
+    let mut hs: [H] = []
+    let mut n = 0
+    while n < 2 {
+        hs = push(hs, H { f: || -> i64 { return k + n } })
+        k = k * 10
+        n = n + 1
+    }
+    println("{hs[0].f()} {hs[1].f()}")
+    let mut t = 0
+    let mut q = 0
+    while q < 3 {
+        let mut m = q * 100
+        let g = || -> i64 {
+            t = t + 1
+            return m
+        }
+        m = m + 7
+        rb = push(rb, g)
+        q = q + 1
+    }
+    println("{rb[3]()} {rb[4]()} {rb[5]()}")
+    let mut z = 1
+    let a = || -> i64 {
+        z = z + 1
+        return z
+    }
+    z = 100
+    println("{a()} {a()} {z}")
+}

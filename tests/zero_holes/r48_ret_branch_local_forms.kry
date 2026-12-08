@@ -1,0 +1,34 @@
+// expect-out: 2 | 2 | 2
+// G4 round 48: the assignment and block forms of R47-1.
+fn main() {
+    let mut a: [i64] = [0]
+    let c = true
+    let f = || -> [i64] {
+        a = push(a, 1)
+        let mut r: [i64] = [9]
+        r = if c { a } else { [5] }
+        return r
+    }
+    let mut b = f()
+    f()
+    println(len(b))
+    let mut a2: [i64] = [0]
+    let g = || -> [i64] {
+        a2 = push(a2, 1)
+        let r = { let q = 1
+            a2 }
+        return r
+    }
+    let mut d = g()
+    g()
+    println(len(d))
+    let mut a3: [i64] = [0]
+    let h = || -> [i64] {
+        a3 = push(a3, 1)
+        let (r, z) = (a3, 0)
+        return r
+    }
+    let mut e = h()
+    h()
+    println(len(e))
+}

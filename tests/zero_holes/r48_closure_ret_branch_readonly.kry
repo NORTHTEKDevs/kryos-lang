@@ -1,0 +1,19 @@
+// expect-out: [1, 2, 3]
+// G4 round 48: the same for a closure's read-only capture via `match` and a block (R47-1).
+fn main() {
+    let xs: [i64] = [1, 2, 3]
+    let k = 2
+    let f = || -> [i64] {
+        let r = match k { 2 => xs, _ => [0] }
+        return r
+    }
+    let g = || -> [i64] {
+        let r = { xs }
+        return r
+    }
+    let mut e = f()
+    e[0] = 40
+    let mut d = g()
+    d[2] = 60
+    println(xs)
+}

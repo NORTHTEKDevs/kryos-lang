@@ -1,0 +1,29 @@
+// expect-out: 2 | 3 | 4 | 5 | 2 | 2 | [0, 2, 3, 4, 5] | [5, 6]
+// G4 round 48: `{ let z = [1]  push(z, 2) }` read the freed `z`, and `push` branch values on arrays and struct fields.
+struct S {
+    items: [i64],
+}
+
+fn keep(x: [i64]) -> i64 {
+    return len(x)
+}
+
+fn main() {
+    let mut a: [i64] = [0]
+    let c = true
+    let k = 1
+    let mut s = S { items: [5] }
+    println(keep(if c { push(a, 2) } else { a }))
+    println(keep(match k { 1 => push(a, 3), _ => a }))
+    let r = if c { push(a, 4) } else { [9] }
+    println(len(r))
+    let q = match k { 1 => a.push(5), _ => [0] }
+    println(len(q))
+    let u = if c { push(s.items, 6) } else { [7] }
+    println(len(u))
+    let w = { let z = [1]
+        push(z, 2) }
+    println(len(w))
+    println(a)
+    println(s.items)
+}

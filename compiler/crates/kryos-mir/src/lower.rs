@@ -6216,6 +6216,42 @@ fn retain_outer_handle_arm(
     true
 }
 
+/// G4 round 48: a value-block tail or match arm that is the builtin `push` on
+/// a named array (`if c { push(a, 2) } else { a }`): its value is that
+/// array's own buffer, which keeps its own drop, but the result slot took it
+/// as a fresh value and released it, freeing `a` (a regression of the round
+/// 41 / 44 arm ownership). The slot takes a reference of its own, as a bare
+/// outer name does.
+/// A bare array local the block itself declared (at or after `scope_start`)
+/// moves into the result instead: its scope-end drop freed the buffer the
+/// result still held (`{ let z = [1]  push(z, 2) }` read freed memory).
+fn retain_push_tail(ctx: &mut LoweringContext, expr: &ast::Expr, result: LocalId, scope_start: usize) {
+    let Some(arr) = vcopy_push_target(ctx, expr) else { return };
+    if vcopy_place_root(arr).is_none() {
+        return;
+    }
+    if let ast::Expr::Identifier { name, .. } = arr {
+        let own = ctx
+            .locals
+            .iter()
+            .rposition(|l| l.name.as_deref() == Some(name.as_str()) && !ctx.hidden_locals.contains(&l.id.0))
+            .filter(|&pos| pos >= scope_start)
+            .map(|pos| ctx.locals[pos].id);
+        if let Some(id) = own {
+            ctx.dropped_locals.insert(id.0);
+            return;
+        }
+    }
+    let Some(rf) = ctx.locals.iter().find(|x| x.id == result).and_then(|x| retain_for_ty(&x.ty)) else {
+        return;
+    };
+    let sink = ctx.alloc_temp(MirType::I64);
+    ctx.emit(Instruction::Assign {
+        dest: sink,
+        value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(result)] },
+    });
+}
+
 /// Does `name` read a str / array / map / closure local declared before
 /// `locals_mark` (`retain_outer_handle_arm`)?
 fn outer_handle_local(ctx: &LoweringContext, name: &str, locals_mark: usize) -> bool {
@@ -6303,6 +6339,7 @@ fn lower_block_as_value(ctx: &mut LoweringContext, stmts: &[ast::Stmt], result_l
             if let ast::Expr::Identifier { name, .. } = expr {
                 take_tail_identifier(ctx, name, scope_start, Some(result_local));
             }
+            retain_push_tail(ctx, expr, result_local, scope_start);
             // (Enum-variant-wrapped tail moves like `catch e { Err(e) }` are
             // handled generally at the EnumVariant construction site, which
             // drop-suppresses bare heap-local fields in every context.)
@@ -6388,6 +6425,34 @@ fn lower_block_as_value(ctx: &mut LoweringContext, stmts: &[ast::Stmt], result_l
     hide_scope_locals(ctx, scope_start);
 }
 
+/// Name prefix of a `let mut` scalar's own capture box (`capvar_box_after_let`).
+const CAPVAR_PREFIX: &str = "__capvar_";
+
+/// G4 round 48 (R47-3): a `let mut` scalar a closure of this function names
+/// gets one box for its lifetime, right at its declaration, registered in
+/// `capture_boxes` so every later assignment writes through it. A boxing
+/// closure that only reads the variable shares this box (the Lambda arm)
+/// instead of making its own per construction: a closure built in a loop
+/// kept its own box, which the outer assignments stopped updating once the
+/// next iteration's closure replaced it in `capture_boxes`.
+fn capvar_box_after_let(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
+    let ast::Stmt::Let { name, mutable: true, pattern: None, .. } = stmt else { return };
+    if !ctx.vcopy_captured.contains(name.as_str()) {
+        return;
+    }
+    let Some(local) = find_local_by_name(ctx, name) else { return };
+    let Some(ty) = ctx.locals.iter().find(|l| l.id == local).map(|l| l.ty.clone()) else { return };
+    // A rewritten `let` (the value-copy rule) is lowered by a nested call.
+    let box_name = format!("{CAPVAR_PREFIX}{}", local.0);
+    if !is_boxable_scalar(&ty) || ctx.locals.iter().any(|l| l.name.as_deref() == Some(box_name.as_str())) {
+        return;
+    }
+    let box_id = ctx.alloc_local(Some(box_name), MirType::Shared(Box::new(ty)), false);
+    ctx.hidden_locals.insert(box_id.0);
+    ctx.emit(Instruction::Assign { dest: box_id, value: RValue::ArcAlloc { inner: Operand::Local(local) } });
+    ctx.capture_boxes.insert(local.0, vec![box_id]);
+}
+
 fn lower_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
     let inst_mark = ctx.current_instructions.len();
     let block_mark = ctx.next_block;
@@ -6413,6 +6478,7 @@ fn lower_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
     }
     ctx.global_hold_pools.push(pool);
     lower_stmt_inner(ctx, stmt);
+    capvar_box_after_let(ctx, stmt);
     if let Some(pool) = ctx.global_hold_pools.pop() {
         for h in pool {
             if h.used {
@@ -11818,6 +11884,17 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     right: rhs,
                                 },
                             });
+                            // G4 round 48: `j += 2` updates the capture boxes
+                            // a plain `j = ..` does (a closure that reads `j`
+                            // kept the old value).
+                            if let Some(boxes) = ctx.capture_boxes.get(&dest.0).cloned() {
+                                for box_id in boxes {
+                                    ctx.emit(Instruction::StoreDeref {
+                                        ptr: Operand::Local(box_id),
+                                        value: Operand::Local(dest),
+                                    });
+                                }
+                            }
                         } else {
                             // Compound assignment to a NON-identifier lvalue
                             // (`a.field += n`, `arr[i] += n`, `*p += n`): the arm
@@ -17216,6 +17293,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
         if share_named {
             emit_value_share(ctx, result_local);
         }
+        retain_push_tail(ctx, body, result_local, usize::MAX);
         share_temp_read_tail(ctx, body, result_local, &arm_partial_before);
         // The arm value's intermediate temps (`"A(" + s` feeding
         // `"A(" + s + ")"`) get the statement-end cleanup an expression arm
@@ -17300,6 +17378,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
         if share_named {
             emit_value_share(ctx, result_local);
         }
+        retain_push_tail(ctx, body, result_local, usize::MAX);
         share_temp_read_tail(ctx, body, result_local, &arm_partial_before);
         // The same statement-end cleanup the case arms get: a `_` arm computing
         // `"y{i}" + "z"` leaked the interpolated string on every evaluation.
@@ -19864,6 +19943,30 @@ fn vcopy_rewrite_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> bool {
             if !vcopy_is_place(ctx, v) =>
         {
             ctx.vcopy_alias.remove(name.as_str());
+            // Resolve the annotation only for a shape vcopy_indirect_value
+            // handles: resolve_type registers generic instances, and in a
+            // generic body an unrelated `let m: map<str, Option<V>> = {}`
+            // would register a phantom `Option<V>` (undefined drop on LLVM).
+            let indirect_shape = vcopy_push_target(ctx, v).is_some() || {
+                let mut tails = Vec::new();
+                vcopy_branch_tails(v, &mut tails)
+                    && tails.iter().any(|t| {
+                        matches!(t, ast::Expr::Identifier { .. } | ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. })
+                    })
+            };
+            let annotated_other = indirect_shape
+                && ty.as_ref().is_some_and(|t| vcopy_norm(&ctx.resolve_type(t)) != vcopy_norm(&infer_expr_type(ctx, v)));
+            if indirect_shape && !annotated_other {
+                match vcopy_indirect_value(ctx, name, false, v) {
+                    Some(Some(value)) => {
+                        let st = ast::Stmt::Let { name: name.clone(), mutable: *mutable, ty: ty.clone(), value: Some(value), pattern: None, span: *span };
+                        lower_stmt(ctx, &st);
+                        return true;
+                    }
+                    Some(None) => return false,
+                    None => {}
+                }
+            }
             // A literal bound to a holder that is written through: its
             // components are stored into that holder.
             if !ctx.write_roots.contains(name) {
@@ -19926,11 +20029,17 @@ fn vcopy_rewrite_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> bool {
                 vcopy_wrap(ctx, value.clone(), &vty)
             } else {
                 ctx.vcopy_alias.remove(name.as_str());
-                if !holder_global && !ctx.write_roots.contains(name) {
-                    return false;
+                match vcopy_indirect_value(ctx, name, holder_global, value) {
+                    Some(Some(v)) => v,
+                    Some(None) => return false,
+                    None => {
+                        if !holder_global && !ctx.write_roots.contains(name) {
+                            return false;
+                        }
+                        let Some(v) = vcopy_stored_value(ctx, value, true) else { return false };
+                        v
+                    }
                 }
-                let Some(v) = vcopy_stored_value(ctx, value, true) else { return false };
-                v
             };
             let st = ast::Stmt::Assign {
                 target: ast::Expr::Identifier { name: name.clone(), span: *span },
@@ -19980,15 +20089,25 @@ fn vcopy_rewrite_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> bool {
             // G4 round 46: so do a block value whose tail is such a place
             // (`|| { if c { a } else { .. } }`, `{ { a } }`) and `push` on a
             // capture the closure owns (its value is the capture).
+            if vcopy_ret_exempt(&ctx.cur_fn_name) {
+                return false;
+            }
             let shape = vcopy_place_root(v).is_some() || matches!(v, ast::Expr::Block { .. }) || vcopy_owned_push(ctx, v);
-            if !shape || vcopy_ret_exempt(&ctx.cur_fn_name) || !vcopy_ret_from_caller(ctx, v) {
+            if shape && vcopy_ret_from_caller(ctx, v) {
+                let vty = infer_expr_type(ctx, v);
+                if vcopy_ty(ctx, &vty) {
+                    let value = vcopy_wrap(ctx, v.clone(), &vty);
+                    lower_stmt(ctx, &ast::Stmt::Return { value: Some(value), span: *span });
+                    return true;
+                }
+            }
+            // G4 round 47 (R47-2): a closure's literal / variant value holding
+            // a capture copies that component (named functions keep the
+            // documented parameter-into-literal sharing, CLAUDE.md #23).
+            if !ctx.cur_fn_name.starts_with("__lambda_") {
                 return false;
             }
-            let vty = infer_expr_type(ctx, v);
-            if !vcopy_ty(ctx, &vty) {
-                return false;
-            }
-            let value = vcopy_wrap(ctx, v.clone(), &vty);
+            let Some(value) = vcopy_ret_components(ctx, v) else { return false };
             lower_stmt(ctx, &ast::Stmt::Return { value: Some(value), span: *span });
             true
         }
@@ -20041,20 +20160,202 @@ fn vcopy_ret_exempt(fn_name: &str) -> bool {
 /// The builtin `push(x, v)` / `x.push(v)` on a capture the current closure
 /// owns (rebinds): its value is the capture's own buffer.
 fn vcopy_owned_push(ctx: &LoweringContext, e: &ast::Expr) -> bool {
-    let arr = match e {
+    let Some(arr) = vcopy_push_target(ctx, e) else { return false };
+    let Some(owned) = ctx.owned_caps_by_fn.get(&ctx.cur_fn_name) else { return false };
+    vcopy_place_root(arr).is_some_and(|r| owned.contains(r))
+}
+
+/// The array the builtin `push(x, v)` / `x.push(v)` appends to: the call's
+/// value is that array's own buffer.
+fn vcopy_push_target<'a>(ctx: &LoweringContext, e: &'a ast::Expr) -> Option<&'a ast::Expr> {
+    match e {
         ast::Expr::FnCall { callee, args, .. }
             if args.len() == 2
                 && matches!(callee.as_ref(), ast::Expr::Identifier { name, .. } if name == "push")
                 && !(ctx.user_fn_names.contains("push") && !ctx.builtin_fn_names.contains("push"))
                 && find_local_by_name(ctx, "push").is_none() =>
         {
-            &args[0]
+            Some(&args[0])
         }
-        ast::Expr::MethodCall { object, method, args, .. } if method == "push" && args.len() == 1 => object.as_ref(),
-        _ => return false,
-    };
-    let Some(owned) = ctx.owned_caps_by_fn.get(&ctx.cur_fn_name) else { return false };
-    vcopy_place_root(arr).is_some_and(|r| owned.contains(r))
+        ast::Expr::MethodCall { object, method, args, .. } if method == "push" && args.len() == 1 => Some(object.as_ref()),
+        _ => None,
+    }
+}
+
+/// G4 round 47 (R47-1): a holder bound to an `if` / `match` / block whose
+/// value can be a named place (`let r = if c { a } else { [5] }`), or to the
+/// builtin `push` on one (`let r = push(a, 2)`), holds that place's buffer,
+/// but the rule saw a fresh value: a write through the holder changed the
+/// place, and a closure returning the holder handed out its capture. The
+/// branch form is copied when the rule would copy any such tail (a tail
+/// rooted at a block-local name always: its alias is not tracked);
+/// otherwise, and for `push` (whose result aliases its array by design,
+/// CLAUDE.md #22), the holder is noted as an alias of the place, so a later
+/// `return` of it is copied. None when `v` has neither shape.
+fn vcopy_indirect_value(
+    ctx: &mut LoweringContext,
+    holder: &str,
+    holder_global: bool,
+    v: &ast::Expr,
+) -> Option<Option<ast::Expr>> {
+    if let Some(arr) = vcopy_push_target(ctx, v) {
+        if !vcopy_is_place(ctx, arr) {
+            return None;
+        }
+        vcopy_note_alias(ctx, holder, Some(arr));
+        return Some(None);
+    }
+    let mut tails = Vec::new();
+    if !vcopy_branch_tails(v, &mut tails) {
+        return None;
+    }
+    let named: Vec<&ast::Expr> = tails
+        .into_iter()
+        .filter(|t| matches!(t, ast::Expr::Identifier { .. } | ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. }))
+        .collect();
+    if named.is_empty() {
+        return None;
+    }
+    let ty = infer_expr_type(ctx, v);
+    if !vcopy_ty(ctx, &ty) {
+        return None;
+    }
+    if named.iter().any(|t| !vcopy_is_place(ctx, t) || vcopy_needed(ctx, holder, holder_global, t)) {
+        return Some(Some(vcopy_wrap(ctx, v.clone(), &ty)));
+    }
+    let pick = named.iter().copied().find(|t| vcopy_ret_from_caller(ctx, t)).unwrap_or(named[0]);
+    vcopy_note_alias(ctx, holder, Some(pick));
+    Some(None)
+}
+
+/// G4 round 47 (R47-2): a closure returning a literal or an enum variant that
+/// holds one of its captures (`(xs, 1)`, `[xs]`, `Some(xs)`, `S { a: xs }`,
+/// also as an `if` / `match` / block tail) handed the caller the capture's
+/// own buffer, so the caller's writes changed an outer `let`. Each component
+/// that is a place the caller already holds is copied. None when nothing
+/// changes.
+fn vcopy_ret_components(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast::Expr> {
+    fn list(ctx: &mut LoweringContext, xs: &[ast::Expr]) -> Option<Vec<ast::Expr>> {
+        let mut changed = false;
+        let mut out = Vec::with_capacity(xs.len());
+        for x in xs {
+            match vcopy_ret_components(ctx, x) {
+                Some(n) => {
+                    changed = true;
+                    out.push(n);
+                }
+                None => out.push(x.clone()),
+            }
+        }
+        changed.then_some(out)
+    }
+    fn block(ctx: &mut LoweringContext, b: &ast::Block) -> Option<ast::Block> {
+        let (last, rest) = b.stmts.split_last()?;
+        let new_last = match last {
+            ast::Stmt::Expr { expr, span } => ast::Stmt::Expr { expr: vcopy_ret_components(ctx, expr)?, span: *span },
+            ast::Stmt::If { condition, then_block, elif_clauses, else_block, span } => {
+                let t = block(ctx, then_block);
+                let mut changed = t.is_some();
+                let mut elifs = Vec::with_capacity(elif_clauses.len());
+                for (c, b) in elif_clauses {
+                    match block(ctx, b) {
+                        Some(nb) => {
+                            changed = true;
+                            elifs.push((c.clone(), nb));
+                        }
+                        None => elifs.push((c.clone(), b.clone())),
+                    }
+                }
+                let e = else_block.as_ref().and_then(|b| block(ctx, b));
+                changed |= e.is_some();
+                if !changed {
+                    return None;
+                }
+                ast::Stmt::If {
+                    condition: condition.clone(),
+                    then_block: t.unwrap_or_else(|| then_block.clone()),
+                    elif_clauses: elifs,
+                    else_block: e.or_else(|| else_block.clone()),
+                    span: *span,
+                }
+            }
+            _ => return None,
+        };
+        let mut stmts = rest.to_vec();
+        stmts.push(new_last);
+        Some(ast::Block { stmts, span: b.span })
+    }
+    match e {
+        ast::Expr::Identifier { .. } | ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. } => {
+            if !vcopy_ret_from_caller(ctx, e) {
+                return None;
+            }
+            let ty = infer_expr_type(ctx, e);
+            vcopy_ty(ctx, &ty).then(|| vcopy_wrap(ctx, e.clone(), &ty))
+        }
+        ast::Expr::TupleLiteral { elements, span } => {
+            Some(ast::Expr::TupleLiteral { elements: list(ctx, elements)?, span: *span })
+        }
+        ast::Expr::ArrayLiteral { elements, span } => {
+            Some(ast::Expr::ArrayLiteral { elements: list(ctx, elements)?, span: *span })
+        }
+        ast::Expr::StructLiteral { name, fields, span } => {
+            let vals: Vec<ast::Expr> = fields.iter().map(|(_, v)| v.clone()).collect();
+            let new_vals = list(ctx, &vals)?;
+            let fields = fields.iter().zip(new_vals).map(|((f, _), v)| (f.clone(), v)).collect();
+            Some(ast::Expr::StructLiteral { name: name.clone(), fields, span: *span })
+        }
+        ast::Expr::FnCall { callee, args, span }
+            if matches!(callee.as_ref(), ast::Expr::Identifier { name, .. }
+                if find_local_by_name(ctx, name).is_none()
+                    && !ctx.user_fn_names.contains(name.as_str())
+                    && find_enum_variant(ctx, name).is_some()) =>
+        {
+            Some(ast::Expr::FnCall { callee: callee.clone(), args: list(ctx, args)?, span: *span })
+        }
+        ast::Expr::MethodCall { object, method, args, span }
+            if matches!(object.as_ref(), ast::Expr::Identifier { name, .. }
+                if find_local_by_name(ctx, name).is_none() && vcopy_is_variant(ctx, name, method)) =>
+        {
+            Some(ast::Expr::MethodCall { object: object.clone(), method: method.clone(), args: list(ctx, args)?, span: *span })
+        }
+        ast::Expr::StaticMethodCall { type_name, method, args, span } if vcopy_is_variant(ctx, type_name, method) => {
+            Some(ast::Expr::StaticMethodCall {
+                type_name: type_name.clone(),
+                method: method.clone(),
+                args: list(ctx, args)?,
+                span: *span,
+            })
+        }
+        ast::Expr::IfExpr { condition, then_branch, else_branch, span } => {
+            let t = block(ctx, then_branch);
+            let el = else_branch.as_ref().and_then(|b| block(ctx, b));
+            if t.is_none() && el.is_none() {
+                return None;
+            }
+            Some(ast::Expr::IfExpr {
+                condition: condition.clone(),
+                then_branch: t.unwrap_or_else(|| then_branch.clone()),
+                else_branch: el.or_else(|| else_branch.clone()),
+                span: *span,
+            })
+        }
+        ast::Expr::MatchExpr { subject, arms, span } => {
+            let mut changed = false;
+            let mut out = Vec::with_capacity(arms.len());
+            for a in arms {
+                let mut arm = a.clone();
+                if let Some(b) = vcopy_ret_components(ctx, &a.body) {
+                    changed = true;
+                    arm.body = Box::new(b);
+                }
+                out.push(arm);
+            }
+            changed.then(|| ast::Expr::MatchExpr { subject: subject.clone(), arms: out, span: *span })
+        }
+        ast::Expr::Block { block: b, span } => Some(ast::Expr::Block { block: block(ctx, b)?, span: *span }),
+        _ => None,
+    }
 }
 
 /// Does returning `e` hand the caller a value it already holds: a place rooted
@@ -23767,6 +24068,26 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                         if fn_field {
                             share_temp_read_tail(ctx, expr, tmp, &tail_partial_before);
                         }
+                        // G4 round 48: `{ let z = [1]  push(z, 2) }`: the value
+                        // is z's buffer, which the scope drops below freed
+                        // before the caller took its share of the block value
+                        // (a use-after-free). It keeps a reference of its own.
+                        // An outer array's `{ push(a, 2) }` already balances.
+                        if let Some(ast::Expr::Identifier { name, .. }) = vcopy_push_target(ctx, expr) {
+                            let inner = ctx
+                                .locals
+                                .iter()
+                                .rposition(|l| l.name.as_deref() == Some(name.as_str()) && !ctx.hidden_locals.contains(&l.id.0))
+                                .is_some_and(|pos| pos >= scope_start);
+                            let rf = ctx.locals.iter().find(|x| x.id == tmp).and_then(|x| retain_for_ty(&x.ty));
+                            if let (true, Some(rf)) = (inner, rf) {
+                                let sink = ctx.alloc_temp(MirType::I64);
+                                ctx.emit(Instruction::Assign {
+                                    dest: sink,
+                                    value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(tmp)] },
+                                });
+                            }
+                        }
                         emit_named_scope_drops(ctx, scope_start);
                         return RValue::Use(Operand::Local(tmp));
                     }
@@ -24513,6 +24834,25 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             for name in &captures {
                 let local = find_local_by_name(ctx, name)
                     .expect("internal: lambda capture local not found");
+                // G4 round 48 (R47-3): a read-only capture of a `let mut`
+                // scalar that has its own variable box (`capvar_box_after_let`)
+                // shares it: every closure built from that variable, in a loop
+                // too, sees each later assignment. A box per construction
+                // left the older closures reading the value of the iteration
+                // that built them.
+                let var_box = ctx.capture_boxes.get(&local.0).and_then(|bs| {
+                    bs.iter().copied().find(|b| {
+                        ctx.locals
+                            .iter()
+                            .any(|l| l.id == *b && l.name.as_deref().is_some_and(|n| n.starts_with(CAPVAR_PREFIX)))
+                    })
+                });
+                if let (true, false, Some(b)) =
+                    (boxed_capture_names.contains(name), mutated_scalar_boxed.contains(name), var_box)
+                {
+                    capture_ops.push(Operand::Local(b));
+                    continue;
+                }
                 if boxed_capture_names.contains(name) {
                     // Boxed scalar capture: allocate the box HERE (at
                     // construction time, in the ENCLOSING function's own
