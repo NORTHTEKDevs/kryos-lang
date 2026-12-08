@@ -1,0 +1,19 @@
+// expect-out: 1
+// G4 round 45: a value returned from a closure (a capture or a closure
+// parameter) skipped the A20 copy a named function makes; the caller wrote
+// the capture itself (an immutable outer `let`, a moved capture).
+struct P { xs: [i64] }
+
+impl P {
+    fn get(self) -> [i64] {
+        let f = || self.xs
+        return f()
+    }
+}
+
+fn main() {
+    let p: P = P { xs: [1, 2, 3] }
+    let mut b: [i64] = p.get()
+    b[0] = 99
+    println(to_string(p.xs[0]))
+}

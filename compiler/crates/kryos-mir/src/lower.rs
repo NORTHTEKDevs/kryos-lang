@@ -1594,6 +1594,8 @@ pub fn lower_module_with_lambda_params(
     ctx.lambda_param_types = lambda_param_types.clone();
     ctx.let_types = let_types.clone();
     collect_budget_bodies(&module.declarations, &mut ctx.budget_bodies);
+    let param_writes = compute_param_writes(&module.declarations);
+    PARAM_WRITES.with(|p| *p.borrow_mut() = param_writes);
 
     // Register built-in prelude enums (Option, Result) so they're available
     // to all programs without explicit import.
@@ -19939,7 +19941,13 @@ fn vcopy_rewrite_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> bool {
                 Some(id) => ctx.vcopy_param_ids.contains(&id.0),
                 None => ctx.mutable_globals.contains_key(root),
             };
-            if !from_caller || ctx.cur_fn_name.starts_with("__") {
+            // G4 round 45: a closure body is a `__lambda_N` function whose
+            // captures and parameters are its parameters; returning one of
+            // them handed the caller the capture itself (an immutable outer
+            // `let`, or a moved capture another thread grows under the
+            // closure's lock). Closures follow the rule; other synthesized
+            // `__` helpers do not.
+            if !from_caller || (ctx.cur_fn_name.starts_with("__") && !ctx.cur_fn_name.starts_with("__lambda_")) {
                 return false;
             }
             let vty = infer_expr_type(ctx, v);
@@ -20165,12 +20173,86 @@ fn vcopy_rewrite_expr(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast::E
     }
 }
 
+thread_local! {
+    /// G4 round 45: per function (`name`, or `.method` for impl / trait
+    /// methods, `self` counted), the parameter positions its body writes
+    /// through, directly or by passing them on to a callee that does.
+    static PARAM_WRITES: std::cell::RefCell<HashMap<String, Vec<usize>>> = std::cell::RefCell::new(HashMap::new());
+    /// The same for the `let name = |..| ..` closures of the body being scanned.
+    static LOCAL_FN_WRITES: std::cell::RefCell<HashMap<String, Vec<usize>>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// G4 round 45: a callee writing an array argument in place (`fn setz(a:
+/// [i64]) { a[0] = 99 }`) wrote the caller's root without the caller seeing
+/// it, so `let ys = xs` then `setz(xs)` skipped the snapshot. Computes the
+/// written parameter positions of every function to a fixed point.
+fn compute_param_writes(decls: &[ast::Decl]) -> HashMap<String, Vec<usize>> {
+    let mut fns: Vec<(String, Vec<String>, &ast::Block)> = Vec::new();
+    for d in decls {
+        match d {
+            ast::Decl::Function { name, params, body: Some(b), .. } => {
+                fns.push((name.clone(), params.iter().map(|p| p.name.clone()).collect(), b));
+            }
+            ast::Decl::Impl { methods, .. } | ast::Decl::Trait { methods, .. } => {
+                for m in methods {
+                    if let ast::Decl::Function { name, params, body: Some(b), .. } = m {
+                        fns.push((format!(".{name}"), params.iter().map(|p| p.name.clone()).collect(), b));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut map: HashMap<String, Vec<usize>> = HashMap::new();
+    for _ in 0..64 {
+        PARAM_WRITES.with(|p| *p.borrow_mut() = map.clone());
+        let mut changed = false;
+        for (key, params, body) in &fns {
+            let roots = collect_write_roots(&body.stmts);
+            let entry = map.entry(key.clone()).or_default();
+            for (i, p) in params.iter().enumerate() {
+                if roots.contains(p) && !entry.contains(&i) {
+                    entry.push(i);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    map.retain(|_, v| !v.is_empty());
+    LOCAL_FN_WRITES.with(|p| p.borrow_mut().clear());
+    map
+}
+
+/// The roots a call's arguments are written through by the callee.
+fn wr_call_args(key: &str, local: bool, receiver: Option<&ast::Expr>, args: &[ast::Expr], out: &mut HashSet<String>) {
+    let idx = if local {
+        LOCAL_FN_WRITES.with(|p| p.borrow().get(key).cloned())
+    } else {
+        PARAM_WRITES.with(|p| p.borrow().get(key).cloned())
+    };
+    for i in idx.unwrap_or_default() {
+        let arg = match receiver {
+            Some(r) if i == 0 => Some(r),
+            Some(_) => args.get(i - 1),
+            None => args.get(i),
+        };
+        if let Some(r) = arg.and_then(vcopy_place_root) {
+            out.insert(r.to_string());
+        }
+    }
+}
+
 /// Every name the statements write THROUGH: the root of an assignment target
-/// with a projection (`x.f = ..`, `x[i] += ..`, `x.0.y = ..`) and the root of
+/// with a projection (`x.f = ..`, `x[i] += ..`, `x.0.y = ..`), the root of
 /// the array argument of an in-place builtin (`push(x, v)`, `pop(x.items)`,
-/// `sort(..)`, `reverse(..)`). A whole reassignment (`x = ..`) does not write
-/// through. Closure bodies count (they write the captured value).
+/// `sort(..)`, `reverse(..)`) and an argument a callee writes through
+/// (`PARAM_WRITES`). A whole reassignment (`x = ..`) does not write through.
+/// Closure bodies count (they write the captured value).
 fn collect_write_roots(stmts: &[ast::Stmt]) -> HashSet<String> {
+    LOCAL_FN_WRITES.with(|p| p.borrow_mut().clear());
     let mut out = HashSet::new();
     for st in stmts {
         wr_stmt(st, &mut out);
@@ -20186,8 +20268,24 @@ fn wr_block(b: &ast::Block, out: &mut HashSet<String>) {
 
 fn wr_stmt(st: &ast::Stmt, out: &mut HashSet<String>) {
     match st {
-        ast::Stmt::Let { value, .. } => {
+        ast::Stmt::Let { name, value, .. } => {
             if let Some(v) = value {
+                if let ast::Expr::Lambda { params, body, .. } = v {
+                    let mut inner = HashSet::new();
+                    wr_expr(body, &mut inner);
+                    let idx: Vec<usize> =
+                        params.iter().enumerate().filter(|(_, p)| inner.contains(&p.name)).map(|(i, _)| i).collect();
+                    LOCAL_FN_WRITES.with(|p| {
+                        let mut p = p.borrow_mut();
+                        if idx.is_empty() {
+                            p.remove(name.as_str());
+                        } else {
+                            p.insert(name.clone(), idx);
+                        }
+                    });
+                } else {
+                    LOCAL_FN_WRITES.with(|p| p.borrow_mut().remove(name.as_str()));
+                }
                 wr_expr(v, out);
             }
         }
@@ -20275,6 +20373,8 @@ fn wr_expr(e: &ast::Expr, out: &mut HashSet<String>) {
                         out.insert(r.to_string());
                     }
                 }
+                let local = LOCAL_FN_WRITES.with(|p| p.borrow().contains_key(name.as_str()));
+                wr_call_args(name, local, None, args, out);
             }
             wr_expr(callee, out);
             for a in args {
@@ -20287,6 +20387,7 @@ fn wr_expr(e: &ast::Expr, out: &mut HashSet<String>) {
                     out.insert(r.to_string());
                 }
             }
+            wr_call_args(&format!(".{method}"), false, Some(object), args, out);
             wr_expr(object, out);
             for a in args {
                 wr_expr(a, out);

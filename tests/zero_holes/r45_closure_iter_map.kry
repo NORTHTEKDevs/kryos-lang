@@ -1,0 +1,12 @@
+// expect-out: 1
+// G4 round 45: a value returned from a closure (a capture or a closure
+// parameter) skipped the A20 copy a named function makes; the caller wrote
+// the capture itself (an immutable outer `let`, a moved capture).
+use std::iter::{map}
+
+fn main() {
+    let xs: [[i64]] = [[1, 2], [3, 4]]
+    let mut ys: [[i64]] = map(xs, |v: [i64]| v)
+    ys[0][0] = 99
+    println(to_string(xs[0][0]))
+}

@@ -1,0 +1,23 @@
+// expect-out: 3 1 5 99
+// G4 round 45: `let ys = xs` skipped the snapshot when `xs` was written
+// only through a callee (a function, method or closure writing its array
+// parameter in place).
+fn srt(a: [i64]) {
+    sort(a)
+}
+
+fn setz(a: [i64]) {
+    a[0] = 99
+}
+
+@capabilities(all)
+fn main() {
+    let xs: [i64] = [3, 1, 2]
+    let ys: [i64] = xs
+    srt(xs)
+    let zs: [i64] = [5, 6, 7]
+    let ws: [i64] = zs
+    let g = |q: [i64]| setz(q)
+    g(zs)
+    println(to_string(ys[0]) + " " + to_string(xs[0]) + " " + to_string(ws[0]) + " " + to_string(zs[0]))
+}
