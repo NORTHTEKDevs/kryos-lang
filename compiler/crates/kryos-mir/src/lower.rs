@@ -5528,6 +5528,22 @@ pub fn lower_function(
         ctx.dropped_locals.insert(box_id.0);
         ctx.capture_boxes.insert(p.0 .0, vec![box_id]);
     }
+    // G4 R50-2: a capture this closure itself writes (`x = 5`) is a local of
+    // the frame; a closure built here that reads it gets the frame's own
+    // variable box (seeded at entry, after the env load the Lambda arm puts
+    // first), so it sees the frame's later assignments, as a `let mut` does.
+    let rebound_ids: Vec<LocalId> = ctx
+        .locals
+        .iter()
+        .filter(|l| {
+            ctx.param_locals.contains(&l.id.0)
+                && l.name.as_deref().is_some_and(|n| env_rebound.contains(n) && ctx.vcopy_captured.contains(n))
+        })
+        .map(|l| l.id)
+        .collect();
+    for id in rebound_ids {
+        capvar_box_local(ctx, id);
+    }
 
     // Module-level globals initializer. For the program entry point (`main`)
     // we evaluate every `let mut NAME: TY = EXPR` top-level decl exactly once
@@ -5602,6 +5618,16 @@ pub fn lower_function(
                 }
                 None => body,
             }
+        }
+        // G4 R50-3: a tail `push(a, v)` on a named place takes the `return`
+        // path too, where the return-copy rule copies a parameter's array.
+        Some(ast::Stmt::Expr { expr, span })
+            if mir_ret_ty != MirType::Void && vcopy_push_target(ctx, expr).is_some_and(|a| vcopy_is_place(ctx, a)) =>
+        {
+            let mut stmts = body.stmts.clone();
+            *stmts.last_mut().unwrap() = ast::Stmt::Return { value: Some(expr.clone()), span: span.clone() };
+            per_branch_body = ast::Block { stmts, span: body.span.clone() };
+            &per_branch_body
         }
         // `fn f(x: str) -> str { x }`: a str/array/map PARAM (or mutable
         // global) as the tail takes the `return` path, which gives the caller
@@ -8616,16 +8642,26 @@ fn branch_value_is_fresh_in<V>(
     temp_read: &dyn Fn(&ast::Expr) -> bool,
 ) -> bool {
     let branch_value_is_fresh = |x: &ast::Expr| branch_value_is_fresh_in(x, enums, temp_read);
-    let block_fresh = |b: &ast::Block| -> bool {
+    fn block_fresh<V>(b: &ast::Block, enums: &HashMap<String, V>, temp_read: &dyn Fn(&ast::Expr) -> bool) -> bool {
         match b.stmts.last() {
             // A bare-identifier tail hands the result an owned reference
             // (moved, or retained -- see take_tail_identifier).
             Some(ast::Stmt::Expr { expr: ast::Expr::Identifier { .. }, .. }) => true,
             Some(ast::Stmt::Expr { expr, .. }) => branch_value_is_fresh_in(expr, enums, temp_read),
             Some(ast::Stmt::Return { .. }) | Some(ast::Stmt::Throw { .. }) => true,
+            // G4 R50-4: a nested `if` as the tail (`if c { if d { [i] } else
+            // { a } } else { a }`) is fresh when each of its branches is: the
+            // `let` took a second reference on top of the branch's own, and
+            // the value leaked every evaluation.
+            Some(ast::Stmt::If { then_block, elif_clauses, else_block, .. }) => {
+                block_fresh(then_block, enums, temp_read)
+                    && elif_clauses.iter().all(|(_, eb)| block_fresh(eb, enums, temp_read))
+                    && else_block.as_ref().is_some_and(|eb| block_fresh(eb, enums, temp_read))
+            }
             _ => false,
         }
-    };
+    }
+    let block_fresh = |b: &ast::Block| -> bool { block_fresh(b, enums, temp_read) };
     match e {
         ast::Expr::FieldAccess { object, .. }
             if matches!(object.as_ref(), ast::Expr::Identifier { name, .. } if enums.contains_key(name.as_str())) =>
@@ -13433,7 +13469,8 @@ fn lower_for(
     }
     // G4 R49-3: `for (mut a, b) in ..`: a captured scalar the pattern binds
     // gets its variable box, as a destructuring `let` does (R48-4).
-    if matches!(pattern, ast::Pattern::Tuple { .. }) {
+    // G4 R50-1: and so does a plain `for mut a in ..`.
+    if matches!(pattern, ast::Pattern::Tuple { .. } | ast::Pattern::Ident { .. }) {
         capvar_box_new_locals(ctx, loop_scope_start);
     }
     lower_block_stmts(ctx, &body.stmts);
@@ -13571,11 +13608,14 @@ fn lower_for_range(
         ast::Pattern::Ident { name, .. } => name.clone(),
         _ => "_anon".into(),
     };
+    let loop_var_mark = ctx.locals.len();
     let loop_var = ctx.alloc_local(Some(loop_var_name), range_ty, false);
     ctx.emit(Instruction::Assign {
         dest: loop_var,
         value: RValue::Use(Operand::Local(idx_local)),
     });
+    // G4 R50-1: `for mut i in 0..n` read by a stored closure: its box.
+    capvar_box_new_locals(ctx, loop_var_mark);
 
     // `continue` must jump to increment_bb so _idx advances (exclusive), or to
     // check_bb so the `_idx == end` exit test runs first (inclusive).
@@ -20290,7 +20330,12 @@ fn vcopy_rewrite_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> bool {
             if vcopy_ret_exempt(&ctx.cur_fn_name) {
                 return false;
             }
-            let shape = vcopy_place_root(v).is_some() || matches!(v, ast::Expr::Block { .. }) || vcopy_owned_push(ctx, v);
+            // G4 R50-3: `return push(a, v)` with `a` a parameter / capture is
+            // that parameter's own buffer, as `let r = push(a, v)  return r`.
+            let shape = vcopy_place_root(v).is_some()
+                || matches!(v, ast::Expr::Block { .. } | ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
+                || vcopy_owned_push(ctx, v)
+                || vcopy_push_target(ctx, v).is_some_and(|a| vcopy_is_place(ctx, a));
             if shape && vcopy_ret_from_caller(ctx, v) {
                 let vty = infer_expr_type(ctx, v);
                 if vcopy_ty(ctx, &vty) {
@@ -20577,6 +20622,10 @@ fn vcopy_ret_components(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast:
 fn vcopy_ret_from_caller(ctx: &LoweringContext, e: &ast::Expr) -> bool {
     if vcopy_owned_push(ctx, e) {
         return true;
+    }
+    // G4 R50-3: `push` on a place the caller holds returns that place.
+    if let Some(arr) = vcopy_push_target(ctx, e) {
+        return vcopy_is_place(ctx, arr) && vcopy_ret_from_caller(ctx, arr);
     }
     let mut tails = Vec::new();
     if vcopy_branch_tails(e, &mut tails) {

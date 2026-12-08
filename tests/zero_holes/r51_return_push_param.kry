@@ -1,0 +1,11 @@
+// expect-out: 1 99
+// G4 round 51: `return push(a, 3)` with `a` a parameter handed back the caller's array, so a write through the result changed it (R50-3).
+fn g(a: [i64]) -> [i64] {
+    return push(a, 3)
+}
+fn main() {
+    let a: [i64] = [1, 2]
+    let mut r1 = g(a)
+    r1[0] = 99
+    println("{a[0]} {r1[0]}")
+}

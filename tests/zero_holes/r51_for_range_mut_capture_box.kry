@@ -1,0 +1,10 @@
+// expect-out: 9
+// G4 round 51: the same for a range loop, `for mut i in 0..1` (R50-1).
+fn main() {
+    let mut fs: [fn() -> i64] = []
+    for mut i in 0..1 {
+        fs = push(fs, || -> i64 { return i })
+        i = 9
+    }
+    println(fs[0]())
+}

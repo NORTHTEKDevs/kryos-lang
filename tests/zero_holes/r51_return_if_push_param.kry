@@ -1,0 +1,11 @@
+// expect-out: 1 99
+// G4 round 51: `return if c { push(a, 3) } else { a }` on a parameter (R50-3).
+fn g(a: [i64], c: bool) -> [i64] {
+    return if c { push(a, 3) } else { a }
+}
+fn main() {
+    let a: [i64] = [1, 2]
+    let mut r1 = g(a, true)
+    r1[0] = 99
+    println("{a[0]} {r1[0]}")
+}

@@ -1,0 +1,10 @@
+// expect-out: 9
+// G4 round 51: a `for mut a in ..` loop variable read by a stored closure had no capture box: the closure kept the first value (R50-1).
+fn main() {
+    let mut fs: [fn() -> i64] = []
+    for mut a in [1] {
+        fs = push(fs, || -> i64 { return a })
+        a = 9
+    }
+    println(fs[0]())
+}

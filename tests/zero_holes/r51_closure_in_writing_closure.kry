@@ -1,0 +1,13 @@
+// expect-out: 9
+// G4 round 51: a closure built inside a closure that writes the captured scalar (`x = 5 ... x = 9  return inner`) kept the value of its construction (R50-2).
+fn main() {
+    let mut x = 1
+    let outer = || -> fn() -> i64 {
+        x = 5
+        let inner = || -> i64 { return x }
+        x = 9
+        return inner
+    }
+    let g = outer()
+    println(g())
+}

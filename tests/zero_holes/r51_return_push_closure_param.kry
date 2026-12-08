@@ -1,0 +1,11 @@
+// expect-out: 1 99
+// G4 round 51: a closure's `return push(p, 3)` on its parameter (R50-3).
+fn main() {
+    let a: [i64] = [1, 2]
+    let f = |p: [i64]| -> [i64] {
+        return push(p, 3)
+    }
+    let mut r1 = f(a)
+    r1[0] = 99
+    println("{a[0]} {r1[0]}")
+}
