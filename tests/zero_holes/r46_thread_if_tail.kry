@@ -1,0 +1,27 @@
+// expect-out: b[0] = 300000 (expected 300000), len = 2
+// G4 round 46: a thread-run closure returning its moved capture through an `if` tail handed out its locked buffer (heap corruption).
+@capabilities(all)
+fn main() {
+    let mut a: [i64] = [0]
+    let f = || {
+        a = push(a, 1)
+        if true { a } else { [5] }
+    }
+    let mut b: [i64] = f()
+    let ch = chan()
+    spawn {
+        let mut i = 0
+        while i < 30000 {
+            let t: [i64] = f()
+            i = i + 1
+        }
+        send(ch, 1)
+    }
+    let mut j = 0
+    while j < 300000 {
+        b[0] = b[0] + 1
+        j = j + 1
+    }
+    let r = recv(ch)
+    println("b[0] = " + to_string(b[0]) + " (expected 300000), len = " + to_string(len(b)))
+}

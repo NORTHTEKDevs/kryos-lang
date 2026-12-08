@@ -1948,11 +1948,19 @@ pub fn compile_module_with_options(
 
             // Load captures from env at offsets 8, 16, ...
             let mut call_args: Vec<cranelift_codegen::ir::Value> = Vec::new();
+            // G4 round 46: a rebound str / array / map capture is passed as
+            // the ADDRESS of its env slot (`heap_capture_addr_slots`).
+            let addr_slots: Vec<u32> = mir_func_map
+                .get(func_name.as_str())
+                .map(|f| f.attributes.heap_capture_addr_slots.clone())
+                .unwrap_or_default();
             for i in 0..*num_captures {
                 let offset = ((i + 1) * 8) as i32;
-                let cap = builder
-                    .ins()
-                    .load(types::I64, MemFlags::new(), env_val, offset);
+                let cap = if addr_slots.contains(&(i as u32)) {
+                    builder.ins().iadd_imm(env_val, offset as i64)
+                } else {
+                    builder.ins().load(types::I64, MemFlags::new(), env_val, offset)
+                };
                 call_args.push(cap);
             }
 

@@ -128,6 +128,9 @@ pub struct LlvmCodegen {
     /// to the persistent env block instead of a private byval copy discarded
     /// at return -- see `emit_closure_thunks` and `emit_function`.
     closure_struct_ptr_slot: HashMap<String, Vec<u32>>,
+    /// func_name -> capture indices passed as the ADDRESS of their env slot
+    /// (`MirAttributes::heap_capture_addr_slots`, G4 round 46).
+    closure_heap_addr_slots: HashMap<String, Vec<u32>>,
     /// Closures whose underlying-function call must be serialized under a
     /// lock (LEDGER item 7b), copied from `MirFunction::attributes.
     /// needs_capture_lock` (see kryos-mir/src/lower.rs). The lock word lives
@@ -196,6 +199,7 @@ impl LlvmCodegen {
             closure_user_sig: HashMap::new(),
             closure_mutated_slot: HashMap::new(),
             closure_struct_ptr_slot: HashMap::new(),
+            closure_heap_addr_slots: HashMap::new(),
             closure_needs_lock: HashSet::new(),
             trait_vtables: HashMap::new(),
             func_sig_aggs: HashMap::new(),
@@ -288,6 +292,7 @@ impl LlvmCodegen {
         self.closure_user_sig.clear();
         self.closure_mutated_slot.clear();
         self.closure_struct_ptr_slot.clear();
+        self.closure_heap_addr_slots.clear();
         self.closure_needs_lock.clear();
         self.module_can_throw = module_has_throw(&module.functions);
         for func in &module.functions {
@@ -353,6 +358,12 @@ impl LlvmCodegen {
                                     self.closure_struct_ptr_slot.insert(
                                         func_name.clone(),
                                         mf.attributes.mutated_capture_ptr_slots.clone(),
+                                    );
+                                }
+                                if !mf.attributes.heap_capture_addr_slots.is_empty() {
+                                    self.closure_heap_addr_slots.insert(
+                                        func_name.clone(),
+                                        mf.attributes.heap_capture_addr_slots.clone(),
                                     );
                                 }
                                 if mf.attributes.needs_capture_lock {
@@ -471,6 +482,7 @@ impl LlvmCodegen {
         self.closure_user_sig.clear();
         self.closure_mutated_slot.clear();
         self.closure_struct_ptr_slot.clear();
+        self.closure_heap_addr_slots.clear();
         self.closure_needs_lock.clear();
         self.module_can_throw = module_has_throw(functions);
 
@@ -550,6 +562,12 @@ impl LlvmCodegen {
                                     self.closure_struct_ptr_slot.insert(
                                         func_name.clone(),
                                         mf.attributes.mutated_capture_ptr_slots.clone(),
+                                    );
+                                }
+                                if !mf.attributes.heap_capture_addr_slots.is_empty() {
+                                    self.closure_heap_addr_slots.insert(
+                                        func_name.clone(),
+                                        mf.attributes.heap_capture_addr_slots.clone(),
                                     );
                                 }
                                 if mf.attributes.needs_capture_lock {
@@ -1904,6 +1922,23 @@ impl LlvmCodegen {
                     .get(i)
                     .cloned()
                     .unwrap_or_else(|| "i64".to_string());
+                // G4 round 46: a rebound str / array / map capture is passed
+                // as the ADDRESS of its env slot (`heap_capture_addr_slots`).
+                if self
+                    .closure_heap_addr_slots
+                    .get(func_name.as_str())
+                    .is_some_and(|slots| slots.contains(&(i as u32)))
+                {
+                    if expected_ty == "ptr" {
+                        call_args.push(format!("ptr {cap_ptr}"));
+                    } else {
+                        let a = self.next_temp();
+                        self.emit_line(&format!("  {a} = ptrtoint ptr {cap_ptr} to i64"));
+                        let coerced = self.coerce_value(&a, "i64", &expected_ty);
+                        call_args.push(format!("{expected_ty} {coerced}"));
+                    }
+                    continue;
+                }
                 // Load using the storage type matching the capture kind.
                 let raw = self.next_temp();
                 match cap_ty {

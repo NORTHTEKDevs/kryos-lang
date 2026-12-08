@@ -380,6 +380,9 @@ pub struct LoweringContext {
     /// closure env owns such a capture (LLVM: the param aliases the env's
     /// storage; Cranelift: the env's box), so the body only borrows it.
     pending_env_owned_captures: HashSet<String>,
+    /// G4 round 46: per `__lambda_N`, the captures its body rebinds (the
+    /// closure owns them by move). `push` on one returns the capture itself.
+    owned_caps_by_fn: HashMap<String, HashSet<String>>,
     /// The param locals of those captures in the function being lowered. Also
     /// in `borrowed_locals`; kept apart because the env does own the struct,
     /// so a field store through one still releases the field's old value.
@@ -714,6 +717,7 @@ impl LoweringContext {
             capture_boxes: HashMap::new(),
             pending_box_scalar_captures: false,
             pending_env_owned_captures: HashSet::new(),
+            owned_caps_by_fn: HashMap::new(),
             env_owned_locals: HashSet::new(),
             owned_slot_temps: HashSet::new(),
             owned_tuple_old_reads: HashSet::new(),
@@ -5343,7 +5347,8 @@ pub fn lower_function(
         ctx.closure_local_ids.clear();
     }
     ctx.cur_fn_name = name.to_string();
-    ctx.write_roots = collect_write_roots(&body.stmts);
+    let param_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+    ctx.write_roots = collect_write_roots_in(&param_names, &body.stmts);
     ctx.vcopy_live = vcopy_live_map(&body.stmts);
     ctx.vcopy_captured = vcopy_lambda_names(&body.stmts);
     ctx.vcopy_cur_stmt = None;
@@ -5512,14 +5517,21 @@ pub fn lower_function(
                 ast::Expr::IfExpr { .. }
                 | ast::Expr::MatchExpr { .. }
                 | ast::Expr::FieldAccess { .. }
-                | ast::Expr::IndexAccess { .. },
+                | ast::Expr::IndexAccess { .. }
+                | ast::Expr::Block { .. },
             ..
         }
         | ast::Stmt::If { .. }))
             if mir_ret_ty != MirType::Void =>
         {
+            // G4 round 46: a block tail (`fn k(a) -> [i64] { { a } }`) takes
+            // the `return` path like a closure body (`return { .. }`), where
+            // the value-copy rule sees its tails.
             let new_last = match last {
-                ast::Stmt::Expr { expr: expr @ (ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. }), span } => {
+                ast::Stmt::Expr {
+                    expr: expr @ (ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. } | ast::Expr::Block { .. }),
+                    span,
+                } => {
                     Some(ast::Stmt::Return { value: Some(expr.clone()), span: span.clone() })
                 }
                 ast::Stmt::Expr { expr, span } => {
@@ -5567,7 +5579,7 @@ pub fn lower_function(
         Some(ast::Stmt::Expr { expr: expr @ ast::Expr::Identifier { name, .. }, span })
             if mir_ret_ty != MirType::Void
                 && !name.starts_with("__")
-                && !ctx.cur_fn_name.starts_with("__")
+                && !vcopy_ret_exempt(&ctx.cur_fn_name)
                 && find_local_by_name(ctx, name).is_some_and(|l| {
                     ctx.vcopy_param_ids.contains(&l.0)
                         && ctx.locals.iter().any(|x| x.id == l && vcopy_ty(ctx, &x.ty))
@@ -19934,20 +19946,17 @@ fn vcopy_rewrite_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> bool {
             true
         }
         ast::Stmt::Return { value: Some(v), span } => {
-            let Some(root) = vcopy_place_root(v) else { return false };
-            let root = vcopy_resolve_alias(ctx, root);
-            let root = root.as_str();
-            let from_caller = match find_local_by_name(ctx, root) {
-                Some(id) => ctx.vcopy_param_ids.contains(&id.0),
-                None => ctx.mutable_globals.contains_key(root),
-            };
             // G4 round 45: a closure body is a `__lambda_N` function whose
             // captures and parameters are its parameters; returning one of
             // them handed the caller the capture itself (an immutable outer
             // `let`, or a moved capture another thread grows under the
             // closure's lock). Closures follow the rule; other synthesized
             // `__` helpers do not.
-            if !from_caller || (ctx.cur_fn_name.starts_with("__") && !ctx.cur_fn_name.starts_with("__lambda_")) {
+            // G4 round 46: so do a block value whose tail is such a place
+            // (`|| { if c { a } else { .. } }`, `{ { a } }`) and `push` on a
+            // capture the closure owns (its value is the capture).
+            let shape = vcopy_place_root(v).is_some() || matches!(v, ast::Expr::Block { .. }) || vcopy_owned_push(ctx, v);
+            if !shape || vcopy_ret_exempt(&ctx.cur_fn_name) || !vcopy_ret_from_caller(ctx, v) {
                 return false;
             }
             let vty = infer_expr_type(ctx, v);
@@ -19997,14 +20006,71 @@ fn vcopy_is_place(ctx: &LoweringContext, e: &ast::Expr) -> bool {
         && vcopy_place_root(e).is_some_and(|r| vcopy_root_kind(ctx, r).is_some())
 }
 
-/// The value tails of an `if` / `match` / block, nested forms flattened.
-/// False when `e` is none of those.
+/// Functions the return-copy rule skips: synthesized `__` helpers, except a
+/// closure body (`__lambda_N`) and a program function renamed because it
+/// shares a builtin's name (`__kry_shadow_<name>`, G4 round 46).
+fn vcopy_ret_exempt(fn_name: &str) -> bool {
+    fn_name.starts_with("__") && !fn_name.starts_with("__lambda_") && !fn_name.starts_with(kryos_errors::SHADOW_PREFIX)
+}
+
+/// The builtin `push(x, v)` / `x.push(v)` on a capture the current closure
+/// owns (rebinds): its value is the capture's own buffer.
+fn vcopy_owned_push(ctx: &LoweringContext, e: &ast::Expr) -> bool {
+    let arr = match e {
+        ast::Expr::FnCall { callee, args, .. }
+            if args.len() == 2
+                && matches!(callee.as_ref(), ast::Expr::Identifier { name, .. } if name == "push")
+                && !(ctx.user_fn_names.contains("push") && !ctx.builtin_fn_names.contains("push"))
+                && find_local_by_name(ctx, "push").is_none() =>
+        {
+            &args[0]
+        }
+        ast::Expr::MethodCall { object, method, args, .. } if method == "push" && args.len() == 1 => object.as_ref(),
+        _ => return false,
+    };
+    let Some(owned) = ctx.owned_caps_by_fn.get(&ctx.cur_fn_name) else { return false };
+    vcopy_place_root(arr).is_some_and(|r| owned.contains(r))
+}
+
+/// Does returning `e` hand the caller a value it already holds: a place rooted
+/// at a parameter (a closure's capture included) or a mutable global, an
+/// owned capture's `push`, or a block / `if` / `match` with such a tail?
+fn vcopy_ret_from_caller(ctx: &LoweringContext, e: &ast::Expr) -> bool {
+    if vcopy_owned_push(ctx, e) {
+        return true;
+    }
+    let mut tails = Vec::new();
+    if vcopy_branch_tails(e, &mut tails) {
+        return tails.iter().any(|t| vcopy_ret_from_caller(ctx, t));
+    }
+    let Some(root) = vcopy_place_root(e) else { return false };
+    let root = vcopy_resolve_alias(ctx, root);
+    match find_local_by_name(ctx, root.as_str()) {
+        Some(id) => ctx.vcopy_param_ids.contains(&id.0),
+        None => ctx.mutable_globals.contains_key(root.as_str()),
+    }
+}
+
+/// The value tails of an `if` / `match` / block, nested forms flattened (a
+/// block ending in an `if` statement included). False when `e` is none of those.
 fn vcopy_branch_tails<'a>(e: &'a ast::Expr, out: &mut Vec<&'a ast::Expr>) -> bool {
     fn block_tail<'a>(b: &'a ast::Block, out: &mut Vec<&'a ast::Expr>) {
-        if let Some(ast::Stmt::Expr { expr, .. }) = b.stmts.last() {
-            if !vcopy_branch_tails(expr, out) {
-                out.push(expr);
+        match b.stmts.last() {
+            Some(ast::Stmt::Expr { expr, .. }) => {
+                if !vcopy_branch_tails(expr, out) {
+                    out.push(expr);
+                }
             }
+            Some(ast::Stmt::If { then_block, elif_clauses, else_block, .. }) => {
+                block_tail(then_block, out);
+                for (_, b) in elif_clauses {
+                    block_tail(b, out);
+                }
+                if let Some(b) = else_block {
+                    block_tail(b, out);
+                }
+            }
+            _ => {}
         }
     }
     match e {
@@ -20178,8 +20244,14 @@ thread_local! {
     /// methods, `self` counted), the parameter positions its body writes
     /// through, directly or by passing them on to a callee that does.
     static PARAM_WRITES: std::cell::RefCell<HashMap<String, Vec<usize>>> = std::cell::RefCell::new(HashMap::new());
-    /// The same for the `let name = |..| ..` closures of the body being scanned.
-    static LOCAL_FN_WRITES: std::cell::RefCell<HashMap<String, Vec<usize>>> = std::cell::RefCell::new(HashMap::new());
+    /// G4 round 46: the same for every local name of the body being scanned
+    /// (parameter, `let`, closure parameter, pattern binding) a call could go
+    /// through: a `let`-bound closure's written parameters, a named function's
+    /// summary for `let g = f`, or None (unknown: every argument is written).
+    /// A name bound twice keeps the union, never the smaller summary.
+    static LOCAL_FN_WRITES: std::cell::RefCell<HashMap<String, Option<Vec<usize>>>> = std::cell::RefCell::new(HashMap::new());
+    /// Every method name an impl or trait declares.
+    static KNOWN_METHODS: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::new(HashSet::new());
 }
 
 /// G4 round 45: a callee writing an array argument in place (`fn setz(a:
@@ -20194,9 +20266,21 @@ fn compute_param_writes(decls: &[ast::Decl]) -> HashMap<String, Vec<usize>> {
                 fns.push((name.clone(), params.iter().map(|p| p.name.clone()).collect(), b));
             }
             ast::Decl::Impl { methods, .. } | ast::Decl::Trait { methods, .. } => {
+                // G4 round 46: `T::m(..)` (a static method, or an instance one
+                // called with `self` first) is keyed `T::m`.
+                let target = match d {
+                    ast::Decl::Impl { target, .. } => Some(target),
+                    _ => None,
+                };
                 for m in methods {
-                    if let ast::Decl::Function { name, params, body: Some(b), .. } = m {
-                        fns.push((format!(".{name}"), params.iter().map(|p| p.name.clone()).collect(), b));
+                    if let ast::Decl::Function { name, params, body, .. } = m {
+                        KNOWN_METHODS.with(|k| k.borrow_mut().insert(name.clone()));
+                        let Some(b) = body else { continue };
+                        let ps: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+                        fns.push((format!(".{name}"), ps.clone(), b));
+                        if let Some(t) = target {
+                            fns.push((format!("{t}::{name}"), ps, b));
+                        }
                     }
                 }
             }
@@ -20204,11 +20288,15 @@ fn compute_param_writes(decls: &[ast::Decl]) -> HashMap<String, Vec<usize>> {
         }
     }
     let mut map: HashMap<String, Vec<usize>> = HashMap::new();
-    for _ in 0..64 {
+    // Each pass that changes adds a position, so the fixed point is reached
+    // within (positions + 1) passes (G4 round 46: a fixed 64 stopped a
+    // 70-deep call chain short).
+    let positions: usize = fns.iter().map(|(_, ps, _)| ps.len()).sum();
+    for _ in 0..=positions {
         PARAM_WRITES.with(|p| *p.borrow_mut() = map.clone());
         let mut changed = false;
         for (key, params, body) in &fns {
-            let roots = collect_write_roots(&body.stmts);
+            let roots = collect_write_roots_in(params, &body.stmts);
             let entry = map.entry(key.clone()).or_default();
             for (i, p) in params.iter().enumerate() {
                 if roots.contains(p) && !entry.contains(&i) {
@@ -20226,14 +20314,61 @@ fn compute_param_writes(decls: &[ast::Decl]) -> HashMap<String, Vec<usize>> {
     map
 }
 
-/// The roots a call's arguments are written through by the callee.
-fn wr_call_args(key: &str, local: bool, receiver: Option<&ast::Expr>, args: &[ast::Expr], out: &mut HashSet<String>) {
-    let idx = if local {
-        LOCAL_FN_WRITES.with(|p| p.borrow().get(key).cloned())
-    } else {
-        PARAM_WRITES.with(|p| p.borrow().get(key).cloned())
-    };
-    for i in idx.unwrap_or_default() {
+/// The positions a call through the name `name` writes: a local's summary
+/// (None: unknown), else the named function's.
+fn wr_callee_writes(name: &str) -> Option<Vec<usize>> {
+    if let Some(l) = LOCAL_FN_WRITES.with(|p| p.borrow().get(name).cloned()) {
+        return l;
+    }
+    Some(PARAM_WRITES.with(|p| p.borrow().get(name).cloned()).unwrap_or_default())
+}
+
+/// Records what a call through the local `name` writes, keeping the union
+/// with what it was bound to before (an inner-block rebinding, or a
+/// reassignment, never shrinks it).
+fn wr_bind_local(name: &str, w: Option<Vec<usize>>) {
+    LOCAL_FN_WRITES.with(|p| {
+        let mut p = p.borrow_mut();
+        match (p.get_mut(name), w) {
+            (Some(Some(old)), Some(new)) => {
+                for i in new {
+                    if !old.contains(&i) {
+                        old.push(i);
+                    }
+                }
+            }
+            (Some(slot), None) => *slot = None,
+            (Some(None), Some(_)) => {}
+            (None, w) => {
+                p.insert(name.to_string(), w);
+            }
+        }
+    });
+}
+
+/// What a call through a local bound to `v` writes: a closure literal's
+/// written parameters, the summary of the function or local `v` names, or
+/// None (any other value: unknown).
+fn wr_value_writes(v: &ast::Expr) -> Option<Vec<usize>> {
+    match v {
+        ast::Expr::Lambda { params, body, .. } => {
+            for p in params {
+                wr_bind_local(&p.name, None);
+            }
+            let mut inner = HashSet::new();
+            wr_expr(body, &mut inner);
+            Some(params.iter().enumerate().filter(|(_, p)| inner.contains(&p.name)).map(|(i, _)| i).collect())
+        }
+        ast::Expr::Identifier { name, .. } => wr_callee_writes(name),
+        _ => None,
+    }
+}
+
+/// The roots a call's arguments are written through by the callee (`idx`
+/// None: every argument).
+fn wr_call_args(idx: Option<Vec<usize>>, receiver: Option<&ast::Expr>, args: &[ast::Expr], out: &mut HashSet<String>) {
+    let n = args.len() + usize::from(receiver.is_some());
+    for i in idx.unwrap_or_else(|| (0..n).collect()) {
         let arg = match receiver {
             Some(r) if i == 0 => Some(r),
             Some(_) => args.get(i - 1),
@@ -20251,8 +20386,13 @@ fn wr_call_args(key: &str, local: bool, receiver: Option<&ast::Expr>, args: &[as
 /// `sort(..)`, `reverse(..)`) and an argument a callee writes through
 /// (`PARAM_WRITES`). A whole reassignment (`x = ..`) does not write through.
 /// Closure bodies count (they write the captured value).
-fn collect_write_roots(stmts: &[ast::Stmt]) -> HashSet<String> {
+/// `params` are the body's parameters (a call through one writes every
+/// argument).
+fn collect_write_roots_in(params: &[String], stmts: &[ast::Stmt]) -> HashSet<String> {
     LOCAL_FN_WRITES.with(|p| p.borrow_mut().clear());
+    for p in params {
+        wr_bind_local(p, None);
+    }
     let mut out = HashSet::new();
     for st in stmts {
         wr_stmt(st, &mut out);
@@ -20266,33 +20406,41 @@ fn wr_block(b: &ast::Block, out: &mut HashSet<String>) {
     }
 }
 
+/// Binds every name of a pattern as an unknown callable.
+fn wr_bind_pattern(p: &ast::Pattern) {
+    let mut names = HashSet::new();
+    collect_pattern_names(p, &mut names);
+    for n in names {
+        wr_bind_local(&n, None);
+    }
+}
+
 fn wr_stmt(st: &ast::Stmt, out: &mut HashSet<String>) {
     match st {
-        ast::Stmt::Let { name, value, .. } => {
-            if let Some(v) = value {
-                if let ast::Expr::Lambda { params, body, .. } = v {
-                    let mut inner = HashSet::new();
-                    wr_expr(body, &mut inner);
-                    let idx: Vec<usize> =
-                        params.iter().enumerate().filter(|(_, p)| inner.contains(&p.name)).map(|(i, _)| i).collect();
-                    LOCAL_FN_WRITES.with(|p| {
-                        let mut p = p.borrow_mut();
-                        if idx.is_empty() {
-                            p.remove(name.as_str());
-                        } else {
-                            p.insert(name.clone(), idx);
-                        }
-                    });
-                } else {
-                    LOCAL_FN_WRITES.with(|p| p.borrow_mut().remove(name.as_str()));
+        ast::Stmt::Let { name, value, pattern, .. } => {
+            if let Some(p) = pattern {
+                wr_bind_pattern(p);
+            }
+            match value {
+                Some(v) => {
+                    let w = wr_value_writes(v);
+                    wr_bind_local(name, w);
+                    wr_expr(v, out);
                 }
-                wr_expr(v, out);
+                None => wr_bind_local(name, None),
             }
         }
         ast::Stmt::Assign { target, value, .. } => {
-            if !matches!(target, ast::Expr::Identifier { .. }) {
-                if let Some(r) = vcopy_place_root(target) {
-                    out.insert(r.to_string());
+            match target {
+                // `g = |q| ..`: a call through `g` may reach either value.
+                ast::Expr::Identifier { name, .. } => {
+                    let w = wr_value_writes(value);
+                    wr_bind_local(name, w);
+                }
+                _ => {
+                    if let Some(r) = vcopy_place_root(target) {
+                        out.insert(r.to_string());
+                    }
                 }
             }
             wr_expr(target, out);
@@ -20319,7 +20467,8 @@ fn wr_stmt(st: &ast::Stmt, out: &mut HashSet<String>) {
             wr_expr(condition, out);
             wr_block(body, out);
         }
-        ast::Stmt::For { iterable, body, .. } => {
+        ast::Stmt::For { pattern, iterable, body, .. } => {
+            wr_bind_pattern(pattern);
             wr_expr(iterable, out);
             wr_block(body, out);
         }
@@ -20351,6 +20500,7 @@ fn wr_expr(e: &ast::Expr, out: &mut HashSet<String>) {
         ast::Expr::MatchExpr { subject, arms, .. } => {
             wr_expr(subject, out);
             for a in arms {
+                wr_bind_pattern(&a.pattern);
                 if let Some(g) = &a.guard {
                     wr_expr(g, out);
                 }
@@ -20360,22 +20510,36 @@ fn wr_expr(e: &ast::Expr, out: &mut HashSet<String>) {
         ast::Expr::ComptimeBlock { body, .. } | ast::Expr::QuantumBlock { body, .. } | ast::Expr::UnsafeBlock { body, .. } => {
             wr_block(body, out)
         }
-        ast::Expr::Lambda { body, .. } => wr_expr(body, out),
-        ast::Expr::BinaryOp { left, right, .. } | ast::Expr::PipeExpr { left, right, .. } => {
+        ast::Expr::Lambda { params, body, .. } => {
+            for p in params {
+                wr_bind_local(&p.name, None);
+            }
+            wr_expr(body, out)
+        }
+        // G4 round 46: `xs |> setz` is the call `setz(xs)`.
+        ast::Expr::PipeExpr { left, right, span } => wr_expr(&desugar_pipe(left, right, *span), out),
+        ast::Expr::BinaryOp { left, right, .. } => {
             wr_expr(left, out);
             wr_expr(right, out);
         }
         ast::Expr::UnaryOp { operand, .. } => wr_expr(operand, out),
         ast::Expr::FnCall { callee, args, .. } => {
-            if let ast::Expr::Identifier { name, .. } = callee.as_ref() {
-                if matches!(name.as_str(), "push" | "pop" | "sort" | "reverse" | "insert" | "remove" | "clear" | "swap" | "truncate") {
-                    if let Some(r) = args.first().and_then(vcopy_place_root) {
-                        out.insert(r.to_string());
+            // G4 round 46: a callee the summary cannot name (a function value
+            // in a parameter, a field, an element, a call result) writes
+            // every argument, like the `parallel for` rule.
+            let idx = match callee.as_ref() {
+                ast::Expr::Identifier { name, .. } => {
+                    if matches!(name.as_str(), "push" | "pop" | "sort" | "reverse" | "insert" | "remove" | "clear" | "swap" | "truncate") {
+                        if let Some(r) = args.first().and_then(vcopy_place_root) {
+                            out.insert(r.to_string());
+                        }
                     }
+                    wr_callee_writes(name)
                 }
-                let local = LOCAL_FN_WRITES.with(|p| p.borrow().contains_key(name.as_str()));
-                wr_call_args(name, local, None, args, out);
-            }
+                ast::Expr::Lambda { .. } => wr_value_writes(callee),
+                _ => None,
+            };
+            wr_call_args(idx, None, args, out);
             wr_expr(callee, out);
             for a in args {
                 wr_expr(a, out);
@@ -20387,13 +20551,30 @@ fn wr_expr(e: &ast::Expr, out: &mut HashSet<String>) {
                     out.insert(r.to_string());
                 }
             }
-            wr_call_args(&format!(".{method}"), false, Some(object), args, out);
+            // A method no impl declares and no builtin spells is a function
+            // value read from a field (`h.f(xs)`): unknown.
+            let known = KNOWN_METHODS.with(|k| k.borrow().contains(method.as_str()))
+                || matches!(
+                    method.as_str(),
+                    "len" | "push" | "pop" | "contains" | "starts_with" | "ends_with" | "trim" | "to_upper" | "to_lower"
+                        | "replace" | "split" | "join" | "substr" | "sort" | "reverse" | "abs" | "to_string"
+                );
+            let idx = if known { PARAM_WRITES.with(|p| p.borrow().get(&format!(".{method}")).cloned()).or(Some(Vec::new())) } else { None };
+            wr_call_args(idx, Some(object), args, out);
             wr_expr(object, out);
             for a in args {
                 wr_expr(a, out);
             }
         }
-        ast::Expr::StaticMethodCall { args, .. } => {
+        ast::Expr::StaticMethodCall { type_name, method, args, .. } => {
+            // `T::m(..)`; a module-qualified call (`m::f(..)`) is `f`.
+            let idx = PARAM_WRITES
+                .with(|p| {
+                    let p = p.borrow();
+                    p.get(&format!("{type_name}::{method}")).or_else(|| p.get(method.as_str())).cloned()
+                })
+                .unwrap_or_default();
+            wr_call_args(Some(idx), None, args, out);
             for a in args {
                 wr_expr(a, out);
             }
@@ -23962,6 +24143,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
 
             ctx.keep_closure_locals_once = true;
             ctx.pending_env_owned_captures = struct_capture_fields.keys().cloned().collect();
+            ctx.owned_caps_by_fn.insert(lambda_name.clone(), mutated_captures.iter().cloned().collect());
             let mut mir_func =
                 lower_function(ctx, &lambda_name, &all_params, effective_ret, &body_block);
             ctx.restore_function_state(saved);
@@ -24098,7 +24280,12 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 };
                 let orig_id = param.local;
                 let orig_ty = param.ty.clone();
-                if !is_boxable_scalar(&orig_ty) {
+                // G4 round 46: a rebound `str` / array / map capture gets the
+                // same prologue load and write-back, through the address of
+                // its env slot (`heap_capture_addr_slots`) instead of a box:
+                // the env keeps owning the handle the closure last bound.
+                let heap = matches!(orig_ty, MirType::Str | MirType::Array(..) | MirType::Map { .. });
+                if !is_boxable_scalar(&orig_ty) && !heap {
                     continue; // struct captures use `mutated_capture_ptr_slots` below
                 }
                 let ptr_id = LocalId(
@@ -24116,6 +24303,9 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     ty: MirType::Shared(Box::new(orig_ty.clone())),
                     mutable: false,
                 });
+                if heap {
+                    mir_func.attributes.heap_capture_addr_slots.push(idx as u32);
+                }
                 mir_func.params[idx] = MirParam {
                     local: ptr_id,
                     ty: MirType::Shared(Box::new(orig_ty.clone())),
@@ -24158,8 +24348,11 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     .attributes
                     .mutated_scalar_writeback_pairs
                     .push((ptr_id.0, orig_id.0));
-                boxed_capture_names.insert(cap_name.clone());
-                mutated_scalar_boxed.insert(cap_name.clone());
+                // A heap capture stays a plain env slot (no box).
+                if !heap {
+                    boxed_capture_names.insert(cap_name.clone());
+                    mutated_scalar_boxed.insert(cap_name.clone());
+                }
             }
 
             // A captured array or map can be changed IN PLACE by the body

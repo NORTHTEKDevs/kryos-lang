@@ -1,0 +1,18 @@
+// expect-out: 1 99
+// G4 round 46: an inner-block `let g` that does not write must not hide the outer writing `g`.
+fn setz(a: [i64]) {
+    a[0] = 99
+}
+
+@capabilities(all)
+fn main() {
+    let xs: [i64] = [1, 2, 3]
+    let ys: [i64] = xs
+    let g = |q: [i64]| setz(q)
+    if len(xs) > 100 {
+        let g = |q: [i64]| println(len(q))
+        g(xs)
+    }
+    g(xs)
+    println(to_string(ys[0]) + " " + to_string(xs[0]))
+}

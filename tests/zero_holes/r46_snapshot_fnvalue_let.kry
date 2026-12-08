@@ -1,0 +1,14 @@
+// expect-out: 1 99
+// G4 round 46: `let g = setz` then `g(xs)`.
+fn setz(a: [i64]) {
+    a[0] = 99
+}
+
+@capabilities(all)
+fn main() {
+    let g = setz
+    let xs: [i64] = [1, 2, 3]
+    let ys: [i64] = xs
+    g(xs)
+    println(to_string(ys[0]) + " " + to_string(xs[0]))
+}

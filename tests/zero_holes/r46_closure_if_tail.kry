@@ -1,0 +1,10 @@
+// expect-out: 2
+// G4 round 46: a closure body ending in an `if` returned the captured array itself; the write changed the outer immutable `let`.
+@capabilities(all)
+fn main() {
+    let a: [i64] = [1, 2, 3]
+    let k = || { if true { a } else { [0] } }
+    let mut c = k()
+    c[1] = 98
+    println(to_string(a[1]))
+}

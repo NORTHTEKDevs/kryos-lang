@@ -410,6 +410,14 @@ pub struct MirAttributes {
     /// pre-Return `StoreDeref`), so this vec only ever holds Struct-typed
     /// capture indices.
     pub mutated_capture_ptr_slots: Vec<u32>,
+    /// G4 round 46: capture indices of a `str` / array / map capture the
+    /// closure rebinds. The env thunk passes the ADDRESS of the env slot
+    /// (`&env[i + 1]`) instead of its value; the body loads it at entry and
+    /// stores the current handle back before every return (the scalar
+    /// `StoreDeref` write-back), so the env keeps owning whatever value the
+    /// closure last bound. Passed by value, the body released the env's
+    /// handle on a rebind and the next call read the freed buffer.
+    pub heap_capture_addr_slots: Vec<u32>,
     /// Set (in lower.rs's Lambda arm) whenever this lambda has ANY mutated
     /// capture (scalar or struct -- same condition that populates
     /// `mutating_closures`/`mutated_capture_ptr_slots`). LEDGER item 7b: a

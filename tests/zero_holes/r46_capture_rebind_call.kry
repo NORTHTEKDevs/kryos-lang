@@ -1,0 +1,18 @@
+// expect-out: 2 | 2 | 2
+// G4 round 46: the same with the new value from a call (`o = id(o)`).
+fn id(o: [i64]) -> [i64] {
+    return [o[0], 5]
+}
+
+fn main() {
+    let mut o: [i64] = [0, 1, 2]
+    let g = || {
+        o = id(o)
+        return len(o)
+    }
+    let mut i = 0
+    while i < 3 {
+        println(g())
+        i = i + 1
+    }
+}
