@@ -1,0 +1,27 @@
+// expect-out: 76 2 5 qs 1
+// G4 round 52: a str / array / map read out of a struct field as an `if` / `match` branch value (`if c { p.items } else { [n] }`) takes its own reference, but the `let` / assignment retained it again and leaked every evaluation (R51-4); every branch path keeps its value and ownership.
+struct Q { items: [i64], s: str }
+struct P { items: [i64], q: Q, m: map<str, i64> }
+fn mkm(n: i64) -> map<str, i64> {
+    let mut m: map<str, i64> = {"b": n}
+    return m
+}
+fn pick(p: P, c: i64) -> [i64] {
+    let r = if c == 0 { p.items } elif c == 1 { p.q.items } else { [c] }
+    return r
+}
+fn main() {
+    let p = P { items: [1, 2], q: Q { items: [3, 4, 5], s: "qs" }, m: {"a": 1} }
+    let mut tot = 0
+    let mut n = 0
+    while n < 9 {
+        let r = if n % 3 == 0 { p.items } elif n % 3 == 1 { p.q.items } else { [n] }
+        let s = if n % 2 == 0 { p.q.s } else { "x{n}" }
+        let m = match n % 2 { 0 => p.m, _ => mkm(n) }
+        let mut w: [i64] = []
+        w = if n > 4 { p.items } else { [7] }
+        tot = tot + len(r) + len(s) + len(m) + len(w) + len(pick(p, n % 3))
+        n = n + 1
+    }
+    println("{tot} {p.items[1]} {p.q.items[2]} {p.q.s} {len(p.m)}")
+}

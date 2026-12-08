@@ -1,0 +1,19 @@
+// expect-out: 1 2 3 50 60 9 70 3
+// G4 round 52: `return if c { push(p.items, 3) } else { p.items }` / `return if c { p.items } else { [9] }` on a struct parameter the body writes through handed back the caller's array (R51-1), and copying the whole result slot left the fresh branch's value unreleased (R51-3); each tail is now copied on its own.
+struct P { items: [i64], n: i64 }
+fn g4(p: P, c: bool) -> [i64] { return if c { push(p.items, 3) } else { p.items } }
+fn k(p: P, c: bool) -> [i64] {
+    p.n = 1
+    return if c { p.items } else { [9] }
+}
+fn main() {
+    let p = P { items: [1, 2], n: 0 }
+    let mut a = g4(p, false)
+    a[0] = 50
+    let mut b = k(p, true)
+    b[1] = 60
+    let c = k(p, false)
+    let mut d = g4(p, true)
+    d[0] = 70
+    println("{p.items[0]} {p.items[1]} {len(p.items)} {a[0]} {b[1]} {c[0]} {d[0]} {len(d)}")
+}

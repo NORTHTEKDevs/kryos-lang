@@ -8261,10 +8261,39 @@ fn branch_value_is_fresh_ctx(ctx: &LoweringContext, e: &ast::Expr) -> bool {
             body => branch_value_is_fresh_ctx(ctx, body),
         });
     }
-    let global_ident = |x: &ast::Expr| {
-        matches!(x, ast::Expr::Identifier { name, .. } if global_arm_retain(ctx, name).is_some())
+    // G4 R51-2: the arm rule above holds for a `match` nested in an `if` /
+    // block branch too (`if c { match n { _ => a } } else { [n] }`): it was
+    // judged not fresh there, the `let` retained again, and the value leaked.
+    // G4 R51-4: a str / array / map read out of a struct field (`p.items`,
+    // `p.q.items`) is retained by the read itself (codegen `RValue::Field`),
+    // so the branch hands the slot a reference of its own; the `let` retained
+    // a second one (`if c { p.items } else { [n] }` leaked every evaluation).
+    let pred = |x: &ast::Expr| match x {
+        ast::Expr::MatchExpr { .. } => branch_value_is_fresh_ctx(ctx, x),
+        ast::Expr::Identifier { name, .. } => global_arm_retain(ctx, name).is_some(),
+        ast::Expr::FieldAccess { .. } => matches!(
+            struct_field_place_ty(ctx, x),
+            Some(MirType::Str | MirType::Array(_, _) | MirType::Map { .. })
+        ),
+        _ => false,
     };
-    branch_value_is_fresh_in(e, &HashMap::<String, ()>::new(), &global_ident)
+    branch_value_is_fresh_in(e, &HashMap::<String, ()>::new(), &pred)
+}
+
+/// The type of a plain struct-field place `x.f.g` (a local followed by struct
+/// field reads); None for anything else (a tuple or enum field, a call).
+fn struct_field_place_ty(ctx: &LoweringContext, e: &ast::Expr) -> Option<MirType> {
+    match e {
+        ast::Expr::Identifier { name, .. } => {
+            let id = find_local_by_name(ctx, name)?;
+            ctx.locals.iter().find(|l| l.id == id).map(|l| l.ty.clone())
+        }
+        ast::Expr::FieldAccess { object, field, .. } => {
+            let MirType::Struct(s) = struct_field_place_ty(ctx, object)? else { return None };
+            ctx.struct_defs.get(s.as_str())?.iter().find(|(n, _)| n == field).map(|(_, t)| t.clone())
+        }
+        _ => None,
+    }
 }
 
 /// The retain function for a bare name that reads a str / array / map /
@@ -8680,7 +8709,7 @@ fn branch_value_is_fresh_in<V>(
         ast::Expr::IfExpr { then_branch, else_branch, .. } => {
             block_fresh(then_branch) && else_branch.as_ref().is_some_and(block_fresh)
         }
-        ast::Expr::MatchExpr { arms, .. } => arms.iter().all(|a| branch_value_is_fresh(&a.body)),
+        ast::Expr::MatchExpr { arms, .. } => temp_read(e) || arms.iter().all(|a| branch_value_is_fresh(&a.body)),
         ast::Expr::Block { block, .. } => block_fresh(block),
         e if temp_read(e) => true,
         _ => false,
@@ -20339,7 +20368,11 @@ fn vcopy_rewrite_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> bool {
             if shape && vcopy_ret_from_caller(ctx, v) {
                 let vty = infer_expr_type(ctx, v);
                 if vcopy_ty(ctx, &vty) {
-                    let value = vcopy_wrap(ctx, v.clone(), &vty);
+                    // G4 R51-3: an `if` / `match` / block value is copied tail by
+                    // tail, so every branch hands the slot a value of its own.
+                    let branchy = matches!(v, ast::Expr::Block { .. } | ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. });
+                    let per_tail = if branchy { vcopy_ret_components_in(ctx, v, false) } else { None };
+                    let value = per_tail.unwrap_or_else(|| vcopy_wrap(ctx, v.clone(), &vty));
                     lower_stmt(ctx, &ast::Stmt::Return { value: Some(value), span: *span });
                     return true;
                 }
@@ -20478,11 +20511,22 @@ fn vcopy_indirect_value(
 /// that is a place the caller already holds is copied. None when nothing
 /// changes.
 fn vcopy_ret_components(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast::Expr> {
-    fn list(ctx: &mut LoweringContext, xs: &[ast::Expr]) -> Option<Vec<ast::Expr>> {
+    vcopy_ret_components_in(ctx, e, true)
+}
+
+/// `vcopy_ret_components`; with `literals` false only the value tails of an
+/// `if` / `match` / block are copied (a named function's `return`, G4 R51-3:
+/// copying the whole result slot left a fresh branch's value unreleased),
+/// literal components keep the documented sharing (CLAUDE.md #23).
+fn vcopy_ret_components_in(ctx: &mut LoweringContext, e: &ast::Expr, literals: bool) -> Option<ast::Expr> {
+    fn list(ctx: &mut LoweringContext, xs: &[ast::Expr], literals: bool) -> Option<Vec<ast::Expr>> {
+        if !literals {
+            return None;
+        }
         let mut changed = false;
         let mut out = Vec::with_capacity(xs.len());
         for x in xs {
-            match vcopy_ret_components(ctx, x) {
+            match vcopy_ret_components_in(ctx, x, literals) {
                 Some(n) => {
                     changed = true;
                     out.push(n);
@@ -20492,16 +20536,18 @@ fn vcopy_ret_components(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast:
         }
         changed.then_some(out)
     }
-    fn block(ctx: &mut LoweringContext, b: &ast::Block) -> Option<ast::Block> {
+    fn block(ctx: &mut LoweringContext, b: &ast::Block, literals: bool) -> Option<ast::Block> {
         let (last, rest) = b.stmts.split_last()?;
         let new_last = match last {
-            ast::Stmt::Expr { expr, span } => ast::Stmt::Expr { expr: vcopy_ret_components(ctx, expr)?, span: *span },
+            ast::Stmt::Expr { expr, span } => {
+                ast::Stmt::Expr { expr: vcopy_ret_components_in(ctx, expr, literals)?, span: *span }
+            }
             ast::Stmt::If { condition, then_block, elif_clauses, else_block, span } => {
-                let t = block(ctx, then_block);
+                let t = block(ctx, then_block, literals);
                 let mut changed = t.is_some();
                 let mut elifs = Vec::with_capacity(elif_clauses.len());
                 for (c, b) in elif_clauses {
-                    match block(ctx, b) {
+                    match block(ctx, b, literals) {
                         Some(nb) => {
                             changed = true;
                             elifs.push((c.clone(), nb));
@@ -20509,7 +20555,7 @@ fn vcopy_ret_components(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast:
                         None => elifs.push((c.clone(), b.clone())),
                     }
                 }
-                let e = else_block.as_ref().and_then(|b| block(ctx, b));
+                let e = else_block.as_ref().and_then(|b| block(ctx, b, literals));
                 changed |= e.is_some();
                 if !changed {
                     return None;
@@ -20537,29 +20583,38 @@ fn vcopy_ret_components(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast:
             // A map / enum capture is copied as a thread snapshot copies it
             // (G4 R48-2: `return m` of a captured map is E0300; a literal
             // holding it must not hand it out either).
-            if matches!(ty, MirType::Map { .. })
-                || matches!(&ty, MirType::Enum(n) if ctx.enum_defs.contains_key(n.as_str()))
+            if literals
+                && (matches!(ty, MirType::Map { .. })
+                    || matches!(&ty, MirType::Enum(n) if ctx.enum_defs.contains_key(n.as_str())))
             {
                 return Some(snap_wrap(ctx, e.clone(), &ty));
             }
             vcopy_ty(ctx, &ty).then(|| vcopy_wrap(ctx, e.clone(), &ty))
         }
+        // G4 R51-3: `push` on a place the caller holds is that place.
+        e if !literals && vcopy_push_target(ctx, e).is_some_and(|a| vcopy_is_place(ctx, a)) => {
+            if !vcopy_ret_from_caller(ctx, e) {
+                return None;
+            }
+            let ty = infer_expr_type(ctx, e);
+            vcopy_ty(ctx, &ty).then(|| vcopy_wrap(ctx, e.clone(), &ty))
+        }
         ast::Expr::TupleLiteral { elements, span } => {
-            Some(ast::Expr::TupleLiteral { elements: list(ctx, elements)?, span: *span })
+            Some(ast::Expr::TupleLiteral { elements: list(ctx, elements, literals)?, span: *span })
         }
         ast::Expr::ArrayLiteral { elements, span } => {
-            Some(ast::Expr::ArrayLiteral { elements: list(ctx, elements)?, span: *span })
+            Some(ast::Expr::ArrayLiteral { elements: list(ctx, elements, literals)?, span: *span })
         }
         ast::Expr::StructLiteral { name, fields, span } => {
             let vals: Vec<ast::Expr> = fields.iter().map(|(_, v)| v.clone()).collect();
-            let new_vals = list(ctx, &vals)?;
+            let new_vals = list(ctx, &vals, literals)?;
             let fields = fields.iter().zip(new_vals).map(|((f, _), v)| (f.clone(), v)).collect();
             Some(ast::Expr::StructLiteral { name: name.clone(), fields, span: *span })
         }
         // G4 R49-2: a map literal's values (`{"k": xs}`) as well.
         ast::Expr::MapLiteral { entries, span } => {
             let vals: Vec<ast::Expr> = entries.iter().map(|(_, v)| v.clone()).collect();
-            let new_vals = list(ctx, &vals)?;
+            let new_vals = list(ctx, &vals, literals)?;
             let entries = entries.iter().zip(new_vals).map(|((k, _), v)| (k.clone(), v)).collect();
             Some(ast::Expr::MapLiteral { entries, span: *span })
         }
@@ -20569,25 +20624,30 @@ fn vcopy_ret_components(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast:
                     && !ctx.user_fn_names.contains(name.as_str())
                     && find_enum_variant(ctx, name).is_some()) =>
         {
-            Some(ast::Expr::FnCall { callee: callee.clone(), args: list(ctx, args)?, span: *span })
+            Some(ast::Expr::FnCall { callee: callee.clone(), args: list(ctx, args, literals)?, span: *span })
         }
         ast::Expr::MethodCall { object, method, args, span }
             if matches!(object.as_ref(), ast::Expr::Identifier { name, .. }
                 if find_local_by_name(ctx, name).is_none() && vcopy_is_variant(ctx, name, method)) =>
         {
-            Some(ast::Expr::MethodCall { object: object.clone(), method: method.clone(), args: list(ctx, args)?, span: *span })
+            Some(ast::Expr::MethodCall {
+                object: object.clone(),
+                method: method.clone(),
+                args: list(ctx, args, literals)?,
+                span: *span,
+            })
         }
         ast::Expr::StaticMethodCall { type_name, method, args, span } if vcopy_is_variant(ctx, type_name, method) => {
             Some(ast::Expr::StaticMethodCall {
                 type_name: type_name.clone(),
                 method: method.clone(),
-                args: list(ctx, args)?,
+                args: list(ctx, args, literals)?,
                 span: *span,
             })
         }
         ast::Expr::IfExpr { condition, then_branch, else_branch, span } => {
-            let t = block(ctx, then_branch);
-            let el = else_branch.as_ref().and_then(|b| block(ctx, b));
+            let t = block(ctx, then_branch, literals);
+            let el = else_branch.as_ref().and_then(|b| block(ctx, b, literals));
             if t.is_none() && el.is_none() {
                 return None;
             }
@@ -20603,7 +20663,7 @@ fn vcopy_ret_components(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast:
             let mut out = Vec::with_capacity(arms.len());
             for a in arms {
                 let mut arm = a.clone();
-                if let Some(b) = vcopy_ret_components(ctx, &a.body) {
+                if let Some(b) = vcopy_ret_components_in(ctx, &a.body, literals) {
                     changed = true;
                     arm.body = Box::new(b);
                 }
@@ -20611,7 +20671,7 @@ fn vcopy_ret_components(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast:
             }
             changed.then(|| ast::Expr::MatchExpr { subject: subject.clone(), arms: out, span: *span })
         }
-        ast::Expr::Block { block: b, span } => Some(ast::Expr::Block { block: block(ctx, b)?, span: *span }),
+        ast::Expr::Block { block: b, span } => Some(ast::Expr::Block { block: block(ctx, b, literals)?, span: *span }),
         _ => None,
     }
 }
@@ -20633,8 +20693,10 @@ fn vcopy_ret_from_caller(ctx: &LoweringContext, e: &ast::Expr) -> bool {
     }
     let Some(root) = vcopy_place_root(e) else { return false };
     let root = vcopy_resolve_alias(ctx, root);
+    // G4 R51-1: a parameter the body writes through is rebound to its entry
+    // copy (`vcopy_param_entry_copies`), which still shares the caller's arrays.
     match find_local_by_name(ctx, root.as_str()) {
-        Some(id) => ctx.vcopy_param_ids.contains(&id.0),
+        Some(id) => ctx.vcopy_param_ids.contains(&id.0) || ctx.vcopy_pcopied.contains(root.as_str()),
         None => ctx.mutable_globals.contains_key(root.as_str()),
     }
 }
