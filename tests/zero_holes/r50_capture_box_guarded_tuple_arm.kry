@@ -1,0 +1,15 @@
+// expect-out: 9
+// G4 round 50: a captured scalar bound by a guarded tuple-pattern arm had no variable box; a stored closure read a stale value (R49-3).
+fn main() {
+    let t = (1, 2)
+    let mut fs: [fn() -> i64] = []
+    match t {
+        (0, _) => {}
+        (mut p, q) if q > 1 => {
+            fs = push(fs, || -> i64 { return p })
+            p = 9
+        }
+        _ => {}
+    }
+    println(fs[0]())
+}

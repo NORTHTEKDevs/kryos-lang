@@ -1,0 +1,8 @@
+// expect-out: [1, 2, 3, 4]
+// G4 round 50: `push` on a temporary inside a nested block that is an `if` branch value (`if c { { push([1, 2, 3], 4) } }`) was released after the call; the result read memory a later array reused (R49-1).
+fn main() {
+    let c = true
+    let r = if c { { push([1, 2, 3], 4) } } else { [0] }
+    let b: [i64] = [111, 222, 333, 444, 555]
+    println(r)
+}

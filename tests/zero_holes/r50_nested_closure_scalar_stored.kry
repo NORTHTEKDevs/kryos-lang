@@ -1,0 +1,13 @@
+// expect-out: 42 42
+// G4 round 50: a stored closure built by a closure read a stale outer scalar while a fresh one read the live value (R49-4).
+fn main() {
+    let mut x = 1
+    let outer = || -> fn() -> i64 {
+        let inner = || -> i64 { return x }
+        return inner
+    }
+    let mut fs: [fn() -> i64] = []
+    fs = push(fs, outer())
+    x = 42
+    println("{fs[0]()} {outer()()}")
+}

@@ -1,0 +1,10 @@
+// expect-out: 9
+// G4 round 50: a captured scalar bound by a `for` tuple pattern had no variable box (R49-3).
+fn main() {
+    let mut fs: [fn() -> i64] = []
+    for (mut a, b) in [(1, 2)] {
+        fs = push(fs, || -> i64 { return a })
+        a = 9
+    }
+    println(fs[0]())
+}

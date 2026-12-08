@@ -385,6 +385,10 @@ pub struct LoweringContext {
     /// an enum parameter (entry share, a rebind drops the old value), so the
     /// write-back can hand the body's reference to the env.
     pending_env_rebound_captures: HashSet<String>,
+    /// G4 R49-4: the captures of the lambda about to be lowered that arrive
+    /// as a `let mut` scalar's variable box; its frame registers each as that
+    /// box so a closure it builds shares it (`|| { return || x }`).
+    pending_capvar_params: HashSet<String>,
     /// G4 round 46: per `__lambda_N`, the captures its body rebinds (the
     /// closure owns them by move). `push` on one returns the capture itself.
     owned_caps_by_fn: HashMap<String, HashSet<String>>,
@@ -723,6 +727,7 @@ impl LoweringContext {
             pending_box_scalar_captures: false,
             pending_env_owned_captures: HashSet::new(),
             pending_env_rebound_captures: HashSet::new(),
+            pending_capvar_params: HashSet::new(),
             owned_caps_by_fn: HashMap::new(),
             env_owned_locals: HashSet::new(),
             owned_slot_temps: HashSet::new(),
@@ -5500,6 +5505,30 @@ pub fn lower_function(
         }
     }
 
+    // G4 R49-4: a capture that arrives as the outer variable's box. The box
+    // local stands for the parameter the Lambda arm turns it into (the env
+    // owns it: never released here), so a closure this frame builds from the
+    // capture shares the same box instead of snapshotting the entry value.
+    let capvar_params = std::mem::take(&mut ctx.pending_capvar_params);
+    for n in capvar_params {
+        let Some(p) = ctx
+            .locals
+            .iter()
+            .find(|l| l.name.as_deref() == Some(n.as_str()) && ctx.param_locals.contains(&l.id.0))
+            .map(|l| (l.id, l.ty.clone()))
+        else {
+            continue;
+        };
+        if !is_boxable_scalar(&p.1) {
+            continue;
+        }
+        let box_id = ctx.alloc_local(Some(format!("{CAPVAR_PREFIX}{}", p.0 .0)), MirType::Shared(Box::new(p.1)), false);
+        ctx.hidden_locals.insert(box_id.0);
+        ctx.borrowed_locals.insert(box_id.0);
+        ctx.dropped_locals.insert(box_id.0);
+        ctx.capture_boxes.insert(p.0 .0, vec![box_id]);
+    }
+
     // Module-level globals initializer. For the program entry point (`main`)
     // we evaluate every `let mut NAME: TY = EXPR` top-level decl exactly once
     // before any user code runs and store the resulting i64 slot into the
@@ -6223,6 +6252,7 @@ fn retain_outer_handle_arm(
 /// into the result: its release after the `push` call is removed. Call it
 /// after any temp cleanup that may emit that release.
 fn move_push_temp_tail(ctx: &mut LoweringContext, expr: &ast::Expr) {
+    let expr = push_tail_expr(expr);
     let Some(arr) = vcopy_push_target(ctx, expr) else { return };
     if vcopy_place_root(arr).is_some() {
         return;
@@ -6239,6 +6269,21 @@ fn move_push_temp_tail(ctx: &mut LoweringContext, expr: &ast::Expr) {
         _ => None,
     });
     if let Some((at, t)) = tmp {
+        // A receiver the call path already retained for the result (an arm
+        // lowered as an operand) is balanced by its drop: keep it (G4 r49
+        // leak: removing it leaked the temporary every iteration).
+        let retained = insts[..at].iter().any(|i| {
+            matches!(i, Instruction::Assign { value: RValue::Call { func, args }, .. }
+                if func.contains("retain") && matches!(args.as_slice(), [Operand::Local(a)] if *a == t))
+        });
+        if retained {
+            // ... and released here when that path emitted no release of its
+            // own (a guarded or struct-pattern arm leaked it, ~85 B a time).
+            if !insts[at + 1..].iter().any(|i| matches!(i, Instruction::Drop { local } if *local == t)) {
+                ctx.emit(Instruction::Drop { local: t });
+            }
+            return;
+        }
         if let Some(d) = insts[at + 1..].iter().position(|i| matches!(i, Instruction::Drop { local } if *local == t)) {
             insts.remove(at + 1 + d);
         }
@@ -6254,10 +6299,23 @@ fn move_push_temp_tail(ctx: &mut LoweringContext, expr: &ast::Expr) {
 /// A bare array local the block itself declared (at or after `scope_start`)
 /// moves into the result instead: its scope-end drop freed the buffer the
 /// result still held (`{ let z = [1]  push(z, 2) }` read freed memory).
+/// G4 R49-1: the value of a nested value block (`{ { push([1], 2) } }`,
+/// `{ let z = 1  { push(a, z) } }`) is its innermost tail.
+fn push_tail_expr(mut expr: &ast::Expr) -> &ast::Expr {
+    while let ast::Expr::Block { block, .. } = expr {
+        match block.stmts.last() {
+            Some(ast::Stmt::Expr { expr: e, .. }) => expr = e,
+            _ => break,
+        }
+    }
+    expr
+}
+
 fn retain_push_tail(ctx: &mut LoweringContext, expr: &ast::Expr, result: LocalId, scope_start: usize) {
     // A temporary target (`push([1, 2], 3)`, `push(f(), 3)`) is released
     // after the call like any temporary argument, so the result needs its
     // own reference as well (G4 R48-1: the slot kept freed memory).
+    let expr = push_tail_expr(expr);
     let Some(arr) = vcopy_push_target(ctx, expr) else { return };
     if vcopy_place_root(arr).is_none() {
         move_push_temp_tail(ctx, expr);
@@ -8286,6 +8344,15 @@ fn return_per_branch(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast::St
 /// `b` with its tail value returned (see `return_per_branch`).
 fn block_returning(ctx: &mut LoweringContext, b: &ast::Block) -> Option<ast::Block> {
     let (last, init) = b.stmts.split_last()?;
+    // G4 R49-1: a nested value block (`{ { push([1], 2) } }`) returns its own
+    // tail; nothing runs after that `return`, so its statements join this
+    // block's (the per-branch return rules then see the innermost tail).
+    if let ast::Stmt::Expr { expr: ast::Expr::Block { block: inner, .. }, .. } = last {
+        let inner = block_returning(ctx, inner)?;
+        let mut stmts = init.to_vec();
+        stmts.extend(inner.stmts);
+        return Some(ast::Block { stmts, span: b.span.clone() });
+    }
     let last = match last {
         ast::Stmt::Expr { expr, span } => {
             if matches!(infer_expr_type(ctx, expr), MirType::Void) {
@@ -13364,6 +13431,11 @@ fn lower_for(
     if iter_owned {
         ctx.loop_iter_drops.push(iter_local);
     }
+    // G4 R49-3: `for (mut a, b) in ..`: a captured scalar the pattern binds
+    // gets its variable box, as a destructuring `let` does (R48-4).
+    if matches!(pattern, ast::Pattern::Tuple { .. }) {
+        capvar_box_new_locals(ctx, loop_scope_start);
+    }
     lower_block_stmts(ctx, &body.stmts);
     if iter_owned {
         ctx.loop_iter_drops.pop();
@@ -15220,6 +15292,7 @@ fn lower_match_sequential(
     for arm in arms {
         let body_bb = ctx.alloc_block();
         let next_bb = ctx.alloc_block();
+        let arm_locals_mark = ctx.locals.len();
 
         // 1. Pattern test / binding in the current block.
         let matched: Option<Operand> = match &arm.pattern {
@@ -15390,7 +15463,9 @@ fn lower_match_sequential(
             }
         }
 
-        // 3. Arm body.
+        // 3. Arm body. G4 R49-3: a captured scalar the pattern bound gets
+        // its variable box first, as on the enum-arm path (R48-4).
+        capvar_box_new_locals(ctx, arm_locals_mark);
         let arm_partial_before = ctx.partial_moved_locals.clone();
         let body_val = lower_expr_to_operand(ctx, &arm.body);
         retain_global_arm(ctx, &arm.body, &body_val);
@@ -20010,16 +20085,25 @@ fn vcopy_rewrite_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> bool {
     // does (R47-2): whatever is later taken out of the binding and returned
     // was the capture's own buffer.
     if ctx.cur_fn_name.starts_with("__lambda_") {
-        let lit = |e: &ast::Expr| {
+        let direct = |e: &ast::Expr| {
             matches!(
                 e,
                 ast::Expr::TupleLiteral { .. }
                     | ast::Expr::ArrayLiteral { .. }
                     | ast::Expr::StructLiteral { .. }
+                    | ast::Expr::MapLiteral { .. }
                     | ast::Expr::FnCall { .. }
                     | ast::Expr::MethodCall { .. }
                     | ast::Expr::StaticMethodCall { .. }
             )
+        };
+        // G4 R49-2: also an `if` / `match` / block whose value can be such
+        // a literal (`let w = if c { [xs] } else { [[0]] }`, `{ [xs] }`).
+        let lit = |e: &ast::Expr| {
+            direct(e) || {
+                let mut tails = Vec::new();
+                vcopy_branch_tails(e, &mut tails) && tails.iter().any(|t| direct(t))
+            }
         };
         let rewritten = match stmt {
             ast::Stmt::Let { value: Some(v), .. } if lit(v) => vcopy_ret_components(ctx, v).map(|nv| {
@@ -20426,6 +20510,13 @@ fn vcopy_ret_components(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast:
             let new_vals = list(ctx, &vals)?;
             let fields = fields.iter().zip(new_vals).map(|((f, _), v)| (f.clone(), v)).collect();
             Some(ast::Expr::StructLiteral { name: name.clone(), fields, span: *span })
+        }
+        // G4 R49-2: a map literal's values (`{"k": xs}`) as well.
+        ast::Expr::MapLiteral { entries, span } => {
+            let vals: Vec<ast::Expr> = entries.iter().map(|(_, v)| v.clone()).collect();
+            let new_vals = list(ctx, &vals)?;
+            let entries = entries.iter().zip(new_vals).map(|((k, _), v)| (k.clone(), v)).collect();
+            Some(ast::Expr::MapLiteral { entries, span: *span })
         }
         ast::Expr::FnCall { callee, args, span }
             if matches!(callee.as_ref(), ast::Expr::Identifier { name, .. }
@@ -24513,6 +24604,33 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 false
             };
 
+            // G4 R48-3: a read-only capture of a `let mut` scalar that has its
+            // variable box (`capvar_box_after_let`, or a box parameter of the
+            // enclosing closure, R49-4) is read through it by every closure,
+            // so a copy that is stored, pushed, aliased or returned (which
+            // skips the direct-call re-read) still sees later assignments.
+            let capvar_caps: HashSet<String> = captures
+                .iter()
+                .filter(|c| {
+                    find_local_by_name(ctx, c).is_some_and(|local| {
+                        ctx.capture_boxes.get(&local.0).is_some_and(|bs| {
+                            bs.iter().any(|b| {
+                                ctx.locals.iter().any(|l| {
+                                    l.id == *b && l.name.as_deref().is_some_and(|n| n.starts_with(CAPVAR_PREFIX))
+                                })
+                            })
+                        })
+                    })
+                })
+                .cloned()
+                .collect();
+            let box_all = box_scalar_captures || !mutated_captures.is_empty();
+            ctx.pending_capvar_params = captures
+                .iter()
+                .filter(|c| (box_all || capvar_caps.contains(*c)) && !mutated_captures.contains(*c))
+                .cloned()
+                .collect();
+
             // Save state, lower the lambda as a standalone function.
             let saved = ctx.save_function_state();
 
@@ -24664,26 +24782,6 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             // by-reference-into-subobjects boundary, is left exactly as
             // before).
             let mut boxed_capture_names: HashSet<String> = HashSet::new();
-            // G4 R48-3: a read-only capture of a `let mut` scalar that has its
-            // variable box (`capvar_box_after_let`) is read through it by every
-            // closure, so a copy that is stored, pushed or aliased (which skips
-            // the direct-call re-read) still sees later assignments.
-            let capvar_caps: HashSet<String> = captures
-                .iter()
-                .filter(|c| {
-                    find_local_by_name(ctx, c).is_some_and(|local| {
-                        ctx.capture_boxes.get(&local.0).is_some_and(|bs| {
-                            bs.iter().any(|b| {
-                                ctx.locals.iter().any(|l| {
-                                    l.id == *b && l.name.as_deref().is_some_and(|n| n.starts_with(CAPVAR_PREFIX))
-                                })
-                            })
-                        })
-                    })
-                })
-                .cloned()
-                .collect();
-            let box_all = box_scalar_captures || !mutated_captures.is_empty();
             if box_all || !capvar_caps.is_empty() {
                 for (idx, cap_name) in captures.iter().enumerate() {
                     if mutated_captures.contains(cap_name) || (!box_all && !capvar_caps.contains(cap_name)) {
@@ -24697,21 +24795,30 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     if !is_boxable_scalar(&orig_ty) {
                         continue;
                     }
-                    let ptr_id = LocalId(
-                        mir_func
-                            .locals
-                            .iter()
-                            .map(|l| l.id.0)
-                            .max()
-                            .map(|m| m + 1)
-                            .unwrap_or(0),
-                    );
-                    mir_func.locals.push(MirLocal {
-                        id: ptr_id,
-                        name: None,
-                        ty: MirType::Shared(Box::new(orig_ty.clone())),
-                        mutable: false,
-                    });
+                    // G4 R49-4: the frame already named this box (a closure
+                    // it builds shares it); that local becomes the parameter.
+                    let frame_box = format!("{CAPVAR_PREFIX}{}", orig_id.0);
+                    let ptr_id = match mir_func.locals.iter().find(|l| l.name.as_deref() == Some(frame_box.as_str())) {
+                        Some(l) => l.id,
+                        None => {
+                            let ptr_id = LocalId(
+                                mir_func
+                                    .locals
+                                    .iter()
+                                    .map(|l| l.id.0)
+                                    .max()
+                                    .map(|m| m + 1)
+                                    .unwrap_or(0),
+                            );
+                            mir_func.locals.push(MirLocal {
+                                id: ptr_id,
+                                name: None,
+                                ty: MirType::Shared(Box::new(orig_ty.clone())),
+                                mutable: false,
+                            });
+                            ptr_id
+                        }
+                    };
                     mir_func.params[idx] = MirParam {
                         local: ptr_id,
                         ty: MirType::Shared(Box::new(orig_ty)),

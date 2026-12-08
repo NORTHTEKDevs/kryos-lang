@@ -1,0 +1,9 @@
+// expect-out: [111, 222, 333, 444, 555]
+// G4 round 50: a write through a nested-block temporary `push` result landed in an unrelated array (R49-1).
+fn main() {
+    let c = true
+    let mut r = if c { { push([1, 2, 3], 4) } } else { [0] }
+    let b: [i64] = [111, 222, 333, 444, 555]
+    r[0] = 9
+    println(b)
+}

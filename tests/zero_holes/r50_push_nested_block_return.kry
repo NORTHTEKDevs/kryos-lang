@@ -1,0 +1,10 @@
+// expect-out: [1, 2, 3, 4]
+// G4 round 50: the same nested-block temporary `push` under `return if ..` (R49-1).
+fn mk(c: bool) -> [i64] {
+    return if c { { push([1, 2, 3], 4) } } else { [0] }
+}
+fn main() {
+    let r = mk(true)
+    let b: [i64] = [111, 222, 333, 444, 555]
+    println(r)
+}

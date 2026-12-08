@@ -1,0 +1,8 @@
+// expect-out: [1, 2, 3, 4]
+// G4 round 50: the same nested-block temporary `push` as a `match` arm value (R49-1).
+fn main() {
+    let k = 1
+    let r = match k { 1 => { { push([1, 2, 3], 4) } }, _ => [0] }
+    let b: [i64] = [111, 222, 333, 444, 555]
+    println(r)
+}

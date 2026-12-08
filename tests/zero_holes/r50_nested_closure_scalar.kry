@@ -1,0 +1,11 @@
+// expect-out: 42
+// G4 round 50: a closure returned by a closure snapshotted an outer `let mut` scalar (R49-4).
+fn main() {
+    let mut x = 1
+    let outer = || -> fn() -> i64 {
+        return || -> i64 { return x }
+    }
+    let g = outer()
+    x = 42
+    println(g())
+}
