@@ -6216,6 +6216,35 @@ fn retain_outer_handle_arm(
     true
 }
 
+/// G4 R48-1: a branch / arm value that is `push` on a TEMPORARY array
+/// (`if c { push([1], 2) } else { .. }`) is that temporary's buffer, but the
+/// temporary was still released after the call (as an argument, or by the
+/// arm's temp cleanup), so the result held freed memory. The temporary moves
+/// into the result: its release after the `push` call is removed. Call it
+/// after any temp cleanup that may emit that release.
+fn move_push_temp_tail(ctx: &mut LoweringContext, expr: &ast::Expr) {
+    let Some(arr) = vcopy_push_target(ctx, expr) else { return };
+    if vcopy_place_root(arr).is_some() {
+        return;
+    }
+    let insts = &mut ctx.current_instructions;
+    let call_at = insts
+        .iter()
+        .rposition(|i| matches!(i, Instruction::Assign { value: RValue::Call { func, .. }, .. } if func == "push"));
+    let tmp = call_at.and_then(|at| match &insts[at] {
+        Instruction::Assign { value: RValue::Call { args, .. }, .. } => match args.first() {
+            Some(Operand::Local(t)) => Some((at, *t)),
+            _ => None,
+        },
+        _ => None,
+    });
+    if let Some((at, t)) = tmp {
+        if let Some(d) = insts[at + 1..].iter().position(|i| matches!(i, Instruction::Drop { local } if *local == t)) {
+            insts.remove(at + 1 + d);
+        }
+    }
+}
+
 /// G4 round 48: a value-block tail or match arm that is the builtin `push` on
 /// a named array (`if c { push(a, 2) } else { a }`): its value is that
 /// array's own buffer, which keeps its own drop, but the result slot took it
@@ -6226,8 +6255,12 @@ fn retain_outer_handle_arm(
 /// moves into the result instead: its scope-end drop freed the buffer the
 /// result still held (`{ let z = [1]  push(z, 2) }` read freed memory).
 fn retain_push_tail(ctx: &mut LoweringContext, expr: &ast::Expr, result: LocalId, scope_start: usize) {
+    // A temporary target (`push([1, 2], 3)`, `push(f(), 3)`) is released
+    // after the call like any temporary argument, so the result needs its
+    // own reference as well (G4 R48-1: the slot kept freed memory).
     let Some(arr) = vcopy_push_target(ctx, expr) else { return };
     if vcopy_place_root(arr).is_none() {
+        move_push_temp_tail(ctx, expr);
         return;
     }
     if let ast::Expr::Identifier { name, .. } = arr {
@@ -6435,12 +6468,40 @@ const CAPVAR_PREFIX: &str = "__capvar_";
 /// instead of making its own per construction: a closure built in a loop
 /// kept its own box, which the outer assignments stopped updating once the
 /// next iteration's closure replaced it in `capture_boxes`.
-fn capvar_box_after_let(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
-    let ast::Stmt::Let { name, mutable: true, pattern: None, .. } = stmt else { return };
-    if !ctx.vcopy_captured.contains(name.as_str()) {
+fn capvar_box_after_let(ctx: &mut LoweringContext, stmt: &ast::Stmt, locals_mark: usize) {
+    let ast::Stmt::Let { name, mutable, pattern, .. } = stmt else { return };
+    if pattern.is_none() {
+        if !*mutable || !ctx.vcopy_captured.contains(name.as_str()) {
+            return;
+        }
+        if let Some(local) = find_local_by_name(ctx, name) {
+            capvar_box_local(ctx, local);
+        }
         return;
     }
-    let Some(local) = find_local_by_name(ctx, name) else { return };
+    // G4 R48-4: `let (mut a, mut b) = ..` binds several mutable locals.
+    capvar_box_new_locals(ctx, locals_mark);
+}
+
+/// G4 R48-4: the variable box of every mutable, closure-captured scalar
+/// local bound since `mark` (destructuring `let`, match-arm bindings).
+fn capvar_box_new_locals(ctx: &mut LoweringContext, mark: usize) {
+    let ids: Vec<LocalId> = ctx.locals[mark.min(ctx.locals.len())..]
+        .iter()
+        .filter(|l| {
+            // A pattern binding's MIR local is not marked mutable even for
+            // `Some(mut p)`; a box for a binding nobody writes is harmless.
+            !ctx.hidden_locals.contains(&l.id.0)
+                && l.name.as_deref().is_some_and(|n| ctx.vcopy_captured.contains(n) && !n.starts_with("__"))
+        })
+        .map(|l| l.id)
+        .collect();
+    for id in ids {
+        capvar_box_local(ctx, id);
+    }
+}
+
+fn capvar_box_local(ctx: &mut LoweringContext, local: LocalId) {
     let Some(ty) = ctx.locals.iter().find(|l| l.id == local).map(|l| l.ty.clone()) else { return };
     // A rewritten `let` (the value-copy rule) is lowered by a nested call.
     let box_name = format!("{CAPVAR_PREFIX}{}", local.0);
@@ -6478,7 +6539,7 @@ fn lower_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
     }
     ctx.global_hold_pools.push(pool);
     lower_stmt_inner(ctx, stmt);
-    capvar_box_after_let(ctx, stmt);
+    capvar_box_after_let(ctx, stmt, locals_mark);
     if let Some(pool) = ctx.global_hold_pools.pop() {
         for h in pool {
             if h.used {
@@ -15368,6 +15429,7 @@ fn lower_match_sequential(
             // its scope-end drop (as a block tail does, take_tail_identifier).
             emit_value_share(ctx, result_local);
         }
+        retain_push_tail(ctx, &arm.body, result_local, usize::MAX);
         share_temp_read_tail(ctx, &arm.body, result_local, &arm_partial_before);
         ctx.finish_block(Terminator::Goto(merge_bb), next_bb);
     }
@@ -16393,6 +16455,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
             // its scope-end drop (as a block tail does, take_tail_identifier).
             emit_value_share(ctx, result_local);
         }
+        retain_push_tail(ctx, &first.body, result_local, usize::MAX);
         share_temp_read_tail(ctx, &first.body, result_local, &arm_partial_before);
         ctx.finish_block(Terminator::Goto(merge_bb), next_bb);
         arms_rest = &arms_rest[1..];
@@ -17234,6 +17297,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
             );
         }
 
+        capvar_box_new_locals(ctx, arm_scope_start);
         let arm_inst_mark = ctx.current_instructions.len();
         let arm_block_mark = ctx.next_block;
         let arm_locals_mark = ctx.locals.len();
@@ -17306,6 +17370,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
             &arm_partial_before,
             None,
         );
+        move_push_temp_tail(ctx, body);
         let next_bb = if i + 1 < arm_blocks.len() {
             arm_blocks[i + 1].0
         } else if let Some((db, _)) = default_arm {
@@ -17390,6 +17455,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
             &arm_partial_before,
             None,
         );
+        move_push_temp_tail(ctx, body);
         ctx.finish_block(Terminator::Goto(merge_bb), merge_bb);
     }
 
@@ -19938,6 +20004,54 @@ fn vcopy_rewrite_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> bool {
     if ctx.cur_fn_name.starts_with(VCOPY_PREFIX) || ctx.cur_fn_name.starts_with(PCOPY_PREFIX) {
         return false;
     }
+    // G4 R48-2: in a closure, a literal / variant holding a capture or
+    // parameter that is first bound (`let (p, q) = (xs, 1)`, `let w = [xs]`,
+    // `w = [xs]`, `for v in [xs]`) copies that component, as a returned one
+    // does (R47-2): whatever is later taken out of the binding and returned
+    // was the capture's own buffer.
+    if ctx.cur_fn_name.starts_with("__lambda_") {
+        let lit = |e: &ast::Expr| {
+            matches!(
+                e,
+                ast::Expr::TupleLiteral { .. }
+                    | ast::Expr::ArrayLiteral { .. }
+                    | ast::Expr::StructLiteral { .. }
+                    | ast::Expr::FnCall { .. }
+                    | ast::Expr::MethodCall { .. }
+                    | ast::Expr::StaticMethodCall { .. }
+            )
+        };
+        let rewritten = match stmt {
+            ast::Stmt::Let { value: Some(v), .. } if lit(v) => vcopy_ret_components(ctx, v).map(|nv| {
+                let mut s = stmt.clone();
+                if let ast::Stmt::Let { value, .. } = &mut s {
+                    *value = Some(nv);
+                }
+                s
+            }),
+            ast::Stmt::Assign { op: ast::AssignOp::Assign, value: v, .. } if lit(v) => {
+                vcopy_ret_components(ctx, v).map(|nv| {
+                    let mut s = stmt.clone();
+                    if let ast::Stmt::Assign { value, .. } = &mut s {
+                        *value = nv;
+                    }
+                    s
+                })
+            }
+            ast::Stmt::For { iterable: v, .. } if lit(v) => vcopy_ret_components(ctx, v).map(|nv| {
+                let mut s = stmt.clone();
+                if let ast::Stmt::For { iterable, .. } = &mut s {
+                    *iterable = nv;
+                }
+                s
+            }),
+            _ => None,
+        };
+        if let Some(s) = rewritten {
+            lower_stmt(ctx, &s);
+            return true;
+        }
+    }
     match stmt {
         ast::Stmt::Let { name, mutable, ty, value: Some(v), pattern: None, span }
             if !vcopy_is_place(ctx, v) =>
@@ -20291,6 +20405,14 @@ fn vcopy_ret_components(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast:
                 return None;
             }
             let ty = infer_expr_type(ctx, e);
+            // A map / enum capture is copied as a thread snapshot copies it
+            // (G4 R48-2: `return m` of a captured map is E0300; a literal
+            // holding it must not hand it out either).
+            if matches!(ty, MirType::Map { .. })
+                || matches!(&ty, MirType::Enum(n) if ctx.enum_defs.contains_key(n.as_str()))
+            {
+                return Some(snap_wrap(ctx, e.clone(), &ty));
+            }
             vcopy_ty(ctx, &ty).then(|| vcopy_wrap(ctx, e.clone(), &ty))
         }
         ast::Expr::TupleLiteral { elements, span } => {
@@ -24542,9 +24664,29 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             // by-reference-into-subobjects boundary, is left exactly as
             // before).
             let mut boxed_capture_names: HashSet<String> = HashSet::new();
-            if box_scalar_captures || !mutated_captures.is_empty() {
+            // G4 R48-3: a read-only capture of a `let mut` scalar that has its
+            // variable box (`capvar_box_after_let`) is read through it by every
+            // closure, so a copy that is stored, pushed or aliased (which skips
+            // the direct-call re-read) still sees later assignments.
+            let capvar_caps: HashSet<String> = captures
+                .iter()
+                .filter(|c| {
+                    find_local_by_name(ctx, c).is_some_and(|local| {
+                        ctx.capture_boxes.get(&local.0).is_some_and(|bs| {
+                            bs.iter().any(|b| {
+                                ctx.locals.iter().any(|l| {
+                                    l.id == *b && l.name.as_deref().is_some_and(|n| n.starts_with(CAPVAR_PREFIX))
+                                })
+                            })
+                        })
+                    })
+                })
+                .cloned()
+                .collect();
+            let box_all = box_scalar_captures || !mutated_captures.is_empty();
+            if box_all || !capvar_caps.is_empty() {
                 for (idx, cap_name) in captures.iter().enumerate() {
-                    if mutated_captures.contains(cap_name) {
+                    if mutated_captures.contains(cap_name) || (!box_all && !capvar_caps.contains(cap_name)) {
                         continue;
                     }
                     let Some(param) = mir_func.params.get(idx) else {
@@ -26521,7 +26663,28 @@ fn block_mutates_names(
     names: &std::collections::HashSet<&str>,
     out: &mut std::collections::HashSet<String>,
 ) {
-    for stmt in stmts {
+    fn pattern_idents<'a>(p: &'a ast::Pattern, out: &mut Vec<&'a str>) {
+        match p {
+            ast::Pattern::Ident { name, .. } => out.push(name.as_str()),
+            ast::Pattern::Tuple { elements, .. } | ast::Pattern::Enum { fields: elements, .. } => {
+                for e in elements {
+                    pattern_idents(e, out);
+                }
+            }
+            ast::Pattern::Struct { fields, .. } => {
+                for (_, e) in fields {
+                    pattern_idents(e, out);
+                }
+            }
+            ast::Pattern::Or { patterns, .. } => {
+                for e in patterns {
+                    pattern_idents(e, out);
+                }
+            }
+            ast::Pattern::Wildcard { .. } | ast::Pattern::Literal { .. } => {}
+        }
+    }
+    for (i, stmt) in stmts.iter().enumerate() {
         match stmt {
             ast::Stmt::Assign { target, value, .. } => {
                 if let Some(root) = assign_target_root_name(target) {
@@ -26532,8 +26695,24 @@ fn block_mutates_names(
                 expr_mutates_names(target, names, out);
                 expr_mutates_names(value, names, out);
             }
-            ast::Stmt::Let { value: Some(v), .. } => expr_mutates_names(v, names, out),
-            ast::Stmt::Let { value: None, .. } => {}
+            ast::Stmt::Let { name, value, pattern, .. } => {
+                if let Some(v) = value {
+                    expr_mutates_names(v, names, out);
+                }
+                // G4 R48-5: a closure-local `let` of a captured name shadows
+                // it: writes after it are to the local, not the capture.
+                let mut bound: Vec<&str> = Vec::new();
+                match pattern {
+                    Some(p) => pattern_idents(p, &mut bound),
+                    None => bound.push(name.as_str()),
+                }
+                if bound.iter().any(|b| names.contains(b)) {
+                    let rest: std::collections::HashSet<&str> =
+                        names.iter().copied().filter(|n| !bound.contains(n)).collect();
+                    block_mutates_names(&stmts[i + 1..], &rest, out);
+                    return;
+                }
+            }
             ast::Stmt::Return { value: Some(v), .. } => expr_mutates_names(v, names, out),
             ast::Stmt::Return { value: None, .. } => {}
             ast::Stmt::Expr { expr, .. } | ast::Stmt::Spawn { expr, .. } => {
@@ -26560,9 +26739,13 @@ fn block_mutates_names(
                 expr_mutates_names(condition, names, out);
                 block_mutates_names(&body.stmts, names, out);
             }
-            ast::Stmt::For { iterable, body, .. } => {
+            ast::Stmt::For { iterable, body, pattern, .. } => {
                 expr_mutates_names(iterable, names, out);
-                block_mutates_names(&body.stmts, names, out);
+                let mut bound: Vec<&str> = Vec::new();
+                pattern_idents(pattern, &mut bound);
+                let inner: std::collections::HashSet<&str> =
+                    names.iter().copied().filter(|n| !bound.contains(n)).collect();
+                block_mutates_names(&body.stmts, &inner, out);
             }
             ast::Stmt::TryCatch {
                 try_block,

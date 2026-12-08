@@ -1,0 +1,12 @@
+// expect-out: [1, 2, 3]
+// G4 round 49: the same through `let w = [xs]  return w[0]` (R48-2).
+fn main() {
+    let xs: [i64] = [1, 2, 3]
+    let f4 = || -> [i64] {
+        let w = [xs]
+        return w[0]
+    }
+    let mut d = f4()
+    d[0] = 400
+    println(xs)
+}

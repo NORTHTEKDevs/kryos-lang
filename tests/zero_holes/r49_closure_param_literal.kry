@@ -1,0 +1,18 @@
+// expect-out: [1, 2, 3] | [1, 2, 3]
+// G4 round 49: the same for a closure parameter (R48-2).
+fn main() {
+    let xs: [i64] = [1, 2, 3]
+    let f = |p: [i64]| -> [i64] {
+        let w = [p]
+        return w[0]
+    }
+    let g = |p: [i64]| -> [i64] {
+        return p
+    }
+    let mut a = f(xs)
+    a[0] = 100
+    println(xs)
+    let mut b = g(xs)
+    b[1] = 200
+    println(xs)
+}

@@ -1,0 +1,12 @@
+// expect-out: {"a": 1}
+// G4 round 49: the same for a map capture, whose direct `return m` is E0300 (R48-2).
+fn main() {
+    let m: map<str, i64> = {"a": 1}
+    let f = || -> map<str, i64> {
+        let (p, q) = (m, 1)
+        return p
+    }
+    let mut a = f()
+    a["b"] = 2
+    println(m)
+}

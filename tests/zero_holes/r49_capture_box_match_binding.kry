@@ -1,0 +1,24 @@
+// expect-out: 9 9
+// G4 round 49: the same for a `Some(mut p)` match binding (R48-4).
+use std::option::{Option, Some, None}
+fn main() {
+    let o: Option<i64> = Some(1)
+    let mut c = 0
+    let mut rb: [fn() -> i64] = []
+    match o {
+        Some(mut p) => {
+            let mut n = 0
+            while n < 2 {
+                let h = || -> i64 {
+                    c = c + 1
+                    return p
+                }
+                rb = push(rb, h)
+                n = n + 1
+            }
+            p = 9
+        }
+        None() => {}
+    }
+    println("{rb[0]()} {rb[1]()}")
+}

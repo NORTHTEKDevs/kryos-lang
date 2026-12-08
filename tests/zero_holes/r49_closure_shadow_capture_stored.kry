@@ -1,0 +1,18 @@
+// expect-out: 2051 2 | 3051 3051
+// G4 round 49: the same through a stored copy of the closure (R48-5).
+fn main() {
+    let mut j = 1
+    let h = || -> i64 {
+        let a = j
+        let mut j = 50
+        j = j + 1
+        return a * 1000 + j
+    }
+    j = 2
+    println("{h()} {j}")
+    let xs: [i64] = [1]
+    let mut fs: [fn() -> i64] = []
+    fs = push(fs, h)
+    j = 3
+    println("{fs[0]()} {h()}")
+}

@@ -1,0 +1,17 @@
+// expect-out: P { x: 1, v: [5] }
+// G4 round 49: the same for a struct capture (R48-2).
+struct P {
+    x: i64,
+    v: [i64],
+}
+fn main() {
+    let s: P = P { x: 1, v: [5] }
+    let f = || -> P {
+        let (p, q) = (s, 1)
+        return p
+    }
+    let mut a = f()
+    a.x = 100
+    a.v[0] = 77
+    println(s)
+}
