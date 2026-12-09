@@ -1,0 +1,290 @@
+//! The MIR ownership model (docs/plans/v1.4-ownership-model.md).
+//!
+//! A counted value (a str / array / map / closure handle) the lowering holds
+//! in a local is either OWNED (the local holds one reference of its own,
+//! which someone must release) or BORROWED (the local aliases a reference
+//! some other place keeps). Producers decide which (`rvalue_own`, the one
+//! producer table); every value-position `if` / `match` result slot is made
+//! owned on each path that writes it (`join_into_slot`) and recorded owned
+//! once every path did (`finish_join`); consumers ask the slot
+//! (`operand_own`) instead of re-deriving freshness from the AST shape.
+
+use std::collections::{HashMap, HashSet};
+
+use super::{is_map_get_fn, retain_for_ty, LoweringContext};
+use crate::ir::*;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Own {
+    /// Holds a reference of its own: the holder releases it.
+    Owned,
+    /// Aliases a reference another place keeps.
+    Borrowed,
+    /// Not reference-counted (a scalar, or a type outside the model).
+    Plain,
+}
+
+/// Per-function ownership facts.
+#[derive(Default)]
+pub(super) struct OwnState {
+    /// Unnamed temps whose ownership is known across blocks (join slots).
+    temp_own: HashMap<u32, Own>,
+    /// Value-position `if` / `match` result slots being lowered: only these
+    /// are normalized by `join_into_slot`. Value: the first block id of the
+    /// slot's lowering and the number of paths normalized so far.
+    join_slots: HashMap<u32, (u32, usize)>,
+    /// Join slots with a path whose tail could not be classified.
+    unsure: HashSet<u32>,
+}
+
+/// Is `ty` one of the counted handle types the model covers?
+pub(super) fn is_counted(ty: &MirType) -> bool {
+    retain_for_ty(ty).is_some()
+}
+
+fn local_ty(ctx: &LoweringContext, l: LocalId) -> Option<MirType> {
+    ctx.locals.iter().find(|x| x.id == l).map(|x| x.ty.clone())
+}
+
+fn is_unnamed(ctx: &LoweringContext, l: LocalId) -> bool {
+    ctx.locals.iter().any(|x| x.id == l && x.name.is_none())
+}
+
+/// Does `insts` hold a retain call whose sole argument is `l`?
+fn retains(insts: &[Instruction], l: LocalId) -> bool {
+    insts.iter().any(|i| {
+        matches!(i, Instruction::Assign { value: RValue::Call { func, args }, .. }
+            if (func.contains("_retain") || func == "kryos_fn_retain")
+                && args.len() == 1
+                && matches!(&args[0], Operand::Local(x) if *x == l))
+    })
+}
+
+/// THE producer table: does the value `rv` (of type `ty`) carry a reference
+/// of its own? Facts per backend (Cranelift / LLVM codegen): a struct field
+/// read of a str / array / map retains; an array element read of a str /
+/// array / map / closure retains (Cranelift clones a str); a call returns an
+/// owned result, except `push` (its receiver) and a raw map get (the map's
+/// own entry, retained by the MIR after the call); a tuple field, an enum
+/// payload and a closure field are raw loads.
+pub(super) fn rvalue_own(ctx: &LoweringContext, rv: &RValue, ty: &MirType) -> Own {
+    if !is_counted(ty) {
+        return Own::Plain;
+    }
+    match rv {
+        // A string constant is static, a null handle owns nothing to release.
+        RValue::Use(Operand::Constant(_)) | RValue::ConstString(_) | RValue::ConstNone | RValue::ConstInt(_) => {
+            Own::Owned
+        }
+        RValue::Use(Operand::Local(l)) => local_own(ctx, *l, 0),
+        // A module-level value read (`kryos_global_get`) is the global's own
+        // reference too.
+        RValue::Call { func, .. } if func == "push" || is_map_get_fn(func) || func.starts_with("kryos_global_get") => {
+            Own::Borrowed
+        }
+        RValue::Call { .. } | RValue::CallIndirect { .. } | RValue::VtableCall { .. } => Own::Owned,
+        RValue::Array(_)
+        | RValue::Map(_)
+        | RValue::Closure { .. }
+        | RValue::StringConcat(_)
+        | RValue::BinOp { .. } => Own::Owned,
+        RValue::Field { object: Operand::Local(o), .. } => match local_ty(ctx, *o) {
+            Some(MirType::Struct(_)) if !matches!(ty, MirType::Function { .. }) => Own::Owned,
+            _ => Own::Borrowed,
+        },
+        RValue::Index { object: Operand::Local(o), .. } => match local_ty(ctx, *o) {
+            Some(MirType::Array(_, _)) => Own::Owned,
+            _ => Own::Borrowed,
+        },
+        _ => Own::Borrowed,
+    }
+}
+
+/// Is `rv` a `push` onto an owned unnamed temp (`push([5, 6], 3)`)? Its value
+/// is that temp's buffer, which the temp still owns.
+pub(super) fn push_of_owned_temp(ctx: &LoweringContext, rv: &RValue) -> bool {
+    matches!(rv, RValue::Call { func, args } if func == "push"
+        && matches!(args.first(), Some(Operand::Local(r))
+            if is_unnamed(ctx, *r) && local_own(ctx, *r, 0) == Own::Owned))
+}
+
+/// Ownership of what local `l` holds at this point of the current block.
+fn local_own(ctx: &LoweringContext, l: LocalId, depth: u32) -> Own {
+    if let Some(o) = ctx.own.temp_own.get(&l.0) {
+        return *o;
+    }
+    if !is_unnamed(ctx, l) || depth > 8 {
+        return Own::Borrowed;
+    }
+    let insts = &ctx.current_instructions;
+    let Some(at) = insts.iter().rposition(|i| matches!(i, Instruction::Assign { dest, .. } if *dest == l)) else {
+        return Own::Borrowed;
+    };
+    let Instruction::Assign { value, .. } = &insts[at] else { return Own::Borrowed };
+    let ty = local_ty(ctx, l).unwrap_or(MirType::I64);
+    let own = match value {
+        RValue::Use(Operand::Local(src)) => local_own(ctx, *src, depth + 1),
+        v => rvalue_own(ctx, v, &ty),
+    };
+    if own == Own::Borrowed && retains(&insts[at + 1..], l) {
+        return Own::Owned;
+    }
+    own
+}
+
+/// Ownership of operand `op` at this point of the current block.
+pub(super) fn operand_own(ctx: &LoweringContext, op: &Operand) -> Own {
+    match op {
+        Operand::Local(l) => {
+            let counted = local_ty(ctx, *l).is_some_and(|t| is_counted(&t));
+            if counted { local_own(ctx, *l, 0) } else { Own::Plain }
+        }
+        Operand::Constant(_) => Own::Plain,
+    }
+}
+
+/// Is `op` an owned counted temp (one whose reference a consumer may take
+/// over or must release)?
+pub(super) fn is_owned_temp(ctx: &LoweringContext, op: &Operand) -> bool {
+    matches!(op, Operand::Local(l) if is_unnamed(ctx, *l)) && operand_own(ctx, op) == Own::Owned
+}
+
+/// Does the model hold a recorded fact for local `l` (a finished join slot)?
+/// Consumers keep their older shape rules only for slots it does not.
+pub(super) fn recorded(ctx: &LoweringContext, l: LocalId) -> bool {
+    ctx.own.temp_own.contains_key(&l.0)
+}
+
+/// The recorded fact behind operand `op` (a join slot, or a plain copy of one
+/// in the current block): `Some(owned)`, or `None` when the model holds none.
+pub(super) fn slot_fact(ctx: &LoweringContext, op: &Operand) -> Option<bool> {
+    let Operand::Local(mut l) = op else { return None };
+    for _ in 0..8 {
+        if let Some(o) = ctx.own.temp_own.get(&l.0) {
+            return Some(*o == Own::Owned);
+        }
+        if !is_unnamed(ctx, l) {
+            return None;
+        }
+        let def = ctx.current_instructions.iter().rev().find_map(|i| match i {
+            Instruction::Assign { dest, value } if *dest == l => Some(value),
+            _ => None,
+        });
+        match def {
+            Some(RValue::Use(Operand::Local(src))) => l = *src,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// A point in the instruction stream: (current block, instruction index).
+pub(super) type Mark = (BlockId, usize);
+
+pub(super) fn mark(ctx: &LoweringContext) -> Mark {
+    (ctx.current_block, ctx.current_instructions.len())
+}
+
+pub(super) fn note_own(ctx: &mut LoweringContext, l: LocalId, own: Own) {
+    ctx.own.temp_own.insert(l.0, own);
+}
+
+/// `slot` is the result slot of a value-position `if` / `match` about to be
+/// lowered: its branch tails are normalized (`join_into_slot`).
+pub(super) fn begin_join(ctx: &mut LoweringContext, slot: LocalId) {
+    if local_ty(ctx, slot).is_some_and(|t| is_counted(&t)) {
+        let mark = ctx.current_block.0;
+        ctx.own.join_slots.insert(slot.0, (mark, 0));
+    }
+}
+
+/// A path that reaches the join without writing `slot` in a way this model
+/// can classify.
+pub(super) fn join_unsure(ctx: &mut LoweringContext, slot: LocalId) {
+    if ctx.own.join_slots.contains_key(&slot.0) {
+        ctx.own.unsure.insert(slot.0);
+    }
+}
+
+/// One branch tail was just written into join slot `slot` (instructions from
+/// `mark` on belong to that tail, including whatever the per-shape tail code
+/// emitted). Afterwards the slot holds a reference of its own on this path:
+/// a borrowed tail (a name read, `push`'s receiver, a raw load) is retained;
+/// an owned one (a fresh value, a retained read, a block local moved into the
+/// slot) is taken as is.
+pub(super) fn join_into_slot(ctx: &mut LoweringContext, slot: LocalId, mark: Mark) {
+    let Some(entry) = ctx.own.join_slots.get_mut(&slot.0) else { return };
+    entry.1 += 1;
+    // The tail's instructions in the current block: from the mark, or all of
+    // them when the tail itself branched.
+    let mark = if mark.0 == ctx.current_block { mark.1.min(ctx.current_instructions.len()) } else { 0 };
+    let insts = &ctx.current_instructions;
+    let Some(at) = insts.iter().rposition(|i| matches!(i, Instruction::Assign { dest, .. } if *dest == slot)) else {
+        ctx.own.unsure.insert(slot.0);
+        return;
+    };
+    let Instruction::Assign { value, .. } = &insts[at] else { return };
+    let ty = local_ty(ctx, slot).unwrap_or(MirType::I64);
+    let own = if retains(&insts[at + 1..], slot) {
+        Own::Owned
+    } else {
+        match value {
+            // A named place read: owned when the tail code moved the name into
+            // the slot (its drop suppressed) or retained it for the slot.
+            RValue::Use(Operand::Local(x)) if !is_unnamed(ctx, *x) => {
+                if ctx.dropped_locals.contains(&x.0) || retains(&insts[mark..], *x) {
+                    Own::Owned
+                } else {
+                    Own::Borrowed
+                }
+            }
+            RValue::Use(Operand::Local(x)) => {
+                let o = local_own(ctx, *x, 0);
+                if o == Own::Borrowed && retains(&insts[mark..], *x) { Own::Owned } else { o }
+            }
+            // `push(<owned temp>, v)` returns its receiver: the slot takes
+            // over the temp's reference (nothing releases a temp built in a
+            // branch, so retaining here left the temp's own behind).
+            v if push_of_owned_temp(ctx, v) => Own::Owned,
+            v => rvalue_own(ctx, v, &ty),
+        }
+    };
+    if own == Own::Borrowed {
+        if let Some(rf) = retain_for_ty(&ty) {
+            let sink = ctx.alloc_temp(MirType::I64);
+            ctx.emit(Instruction::Assign {
+                dest: sink,
+                value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(slot)] },
+            });
+        }
+    }
+}
+
+/// Every path of join slot `slot` has been lowered: record it owned unless a
+/// path could not be classified.
+/// A path that writes the slot without going through `join_into_slot` (a
+/// lowering path this model was not wired into) makes the slot unsure: the
+/// writes of a non-constant value are counted against the normalized paths.
+pub(super) fn finish_join(ctx: &mut LoweringContext, slot: LocalId) {
+    let Some((block_mark, joined)) = ctx.own.join_slots.remove(&slot.0) else { return };
+    let writes = |insts: &[Instruction]| {
+        insts
+            .iter()
+            .filter(|i| {
+                matches!(i, Instruction::Assign { dest, value }
+                    if *dest == slot && !matches!(value, RValue::Use(Operand::Constant(_))))
+            })
+            .count()
+    };
+    let mut count = writes(&ctx.current_instructions);
+    for b in ctx.blocks.iter().rev() {
+        if b.id.0 < block_mark {
+            break;
+        }
+        count += writes(&b.instructions);
+    }
+    if ctx.own.unsure.remove(&slot.0) || count != joined {
+        return;
+    }
+    ctx.own.temp_own.insert(slot.0, Own::Owned);
+}

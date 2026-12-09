@@ -11,6 +11,8 @@ use kryos_types::Type;
 
 use crate::ir::*;
 
+mod own;
+
 // ---------------------------------------------------------------------------
 // Lowering context
 // ---------------------------------------------------------------------------
@@ -455,6 +457,8 @@ pub struct LoweringContext {
     /// released after an owning consumer that takes its own reference
     /// (`fresh_branch_consumed`).
     fresh_branch_operands: std::collections::HashSet<u32>,
+    /// Ownership facts of the ownership model (`own.rs`).
+    own: own::OwnState,
     /// G4 round 39: per statement being lowered (innermost last), the holder
     /// slots of its global reads (`GlobalHold`).
     global_hold_pools: Vec<Vec<GlobalHold>>,
@@ -740,6 +744,7 @@ impl LoweringContext {
             global_load_temps: std::collections::HashSet::new(),
             owned_arg_slots: std::collections::HashSet::new(),
             fresh_branch_operands: std::collections::HashSet::new(),
+            own: own::OwnState::default(),
             global_hold_pools: Vec::new(),
             loop_hold_depths: Vec::new(),
             pending_let_expected: None,
@@ -1273,6 +1278,7 @@ impl LoweringContext {
         self.global_load_temps.clear();
         self.owned_arg_slots.clear();
         self.fresh_branch_operands.clear();
+        self.own = own::OwnState::default();
         self.global_hold_pools.clear();
         self.loop_hold_depths.clear();
         // `borrowed_locals` was the one ownership set never reset here, and
@@ -1362,6 +1368,7 @@ impl LoweringContext {
             global_load_temps: std::mem::take(&mut self.global_load_temps),
             owned_arg_slots: std::mem::take(&mut self.owned_arg_slots),
             fresh_branch_operands: std::mem::take(&mut self.fresh_branch_operands),
+            own: std::mem::take(&mut self.own),
             global_hold_pools: std::mem::take(&mut self.global_hold_pools),
             loop_hold_depths: std::mem::take(&mut self.loop_hold_depths),
             owned_tuple_old_reads: std::mem::take(&mut self.owned_tuple_old_reads),
@@ -1408,6 +1415,7 @@ impl LoweringContext {
         self.global_load_temps = state.global_load_temps;
         self.owned_arg_slots = state.owned_arg_slots;
         self.fresh_branch_operands = state.fresh_branch_operands;
+        self.own = state.own;
         self.global_hold_pools = state.global_hold_pools;
         self.loop_hold_depths = state.loop_hold_depths;
         self.owned_tuple_old_reads = state.owned_tuple_old_reads;
@@ -1428,6 +1436,7 @@ struct FunctionState {
     global_load_temps: std::collections::HashSet<u32>,
     owned_arg_slots: std::collections::HashSet<u32>,
     fresh_branch_operands: std::collections::HashSet<u32>,
+    own: own::OwnState,
     global_hold_pools: Vec<Vec<GlobalHold>>,
     loop_hold_depths: Vec<usize>,
     env_owned_locals: HashSet<u32>,
@@ -6417,6 +6426,7 @@ fn env_owned_copy(ctx: &LoweringContext, op: &Operand) -> Option<RValue> {
 
 fn lower_block_as_value(ctx: &mut LoweringContext, stmts: &[ast::Stmt], result_local: LocalId) {
     if stmts.is_empty() {
+        own::join_unsure(ctx, result_local);
         return;
     }
     let scope_start = ctx.locals.len();
@@ -6427,6 +6437,7 @@ fn lower_block_as_value(ctx: &mut LoweringContext, stmts: &[ast::Stmt], result_l
     // Lower the last statement as a value.
     match stmts.last().unwrap() {
         ast::Stmt::Expr { expr, .. } => {
+            let tail_mark = own::mark(ctx);
             let inst_mark = ctx.current_instructions.len();
             let block_mark = ctx.next_block;
             let locals_mark = ctx.locals.len();
@@ -6460,6 +6471,7 @@ fn lower_block_as_value(ctx: &mut LoweringContext, stmts: &[ast::Stmt], result_l
             // (Enum-variant-wrapped tail moves like `catch e { Err(e) }` are
             // handled generally at the EnumVariant construction site, which
             // drop-suppresses bare heap-local fields in every context.)
+            own::join_into_slot(ctx, result_local, tail_mark);
         }
         ast::Stmt::If {
             condition,
@@ -6528,10 +6540,19 @@ fn lower_block_as_value(ctx: &mut LoweringContext, stmts: &[ast::Stmt], result_l
             // try/catch in value position: both the try tail (Ok payload)
             // and the catch tail write the result local.
             lower_try_catch(ctx, try_block, catch_name, catch_block, Some(result_local));
+            own::join_unsure(ctx, result_local);
         }
         // For any other statement kind (let, return, etc.), just lower it
         // normally - it doesn't produce a value.
-        other => lower_stmt(ctx, other),
+        other => {
+            if !matches!(
+                other,
+                ast::Stmt::Return { .. } | ast::Stmt::Throw { .. } | ast::Stmt::Break { .. } | ast::Stmt::Continue { .. }
+            ) {
+                own::join_unsure(ctx, result_local);
+            }
+            lower_stmt(ctx, other)
+        }
     }
     // The block's own names end with it: `let r = if c { let s = ..  s }
     // else { .. }` left the inner `s` visible, so every later read of an
@@ -6741,7 +6762,7 @@ fn mark_owned_branch_arg(ctx: &mut LoweringContext, operand: &Operand, a: &ast::
     let container = ctx.locals.iter().any(|x| {
         x.id == *l && x.name.is_none() && matches!(x.ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. })
     });
-    if container && branch_value_is_fresh_ctx(ctx, a) {
+    if container && own::slot_fact(ctx, operand).unwrap_or_else(|| branch_value_is_fresh_ctx(ctx, a)) {
         ctx.owned_arg_slots.insert(l.0);
     }
 }
@@ -7127,6 +7148,69 @@ fn drop_unescaped_str_temps(
     if ctx.next_block != block_mark && !ctx.owned_slot_temps.is_empty() {
         drop_branch_block_temps(ctx, block_mark, locals_mark, partial_moved_before, escaping);
     }
+    if ctx.next_block != block_mark {
+        drop_join_block_temps(ctx, inst_mark, block_mark, locals_mark, partial_moved_before, escaping);
+    }
+}
+
+/// Ownership model: statement-end cleanup at the JOIN of a branching window.
+/// The window's start block dominates its current (join) block, so a temp
+/// whose every mention sits in those two blocks -- none in a branch, none in
+/// a terminator -- is defined before each of its uses on every path, and the
+/// straight-line analysis applies to the two blocks' instructions read as one
+/// sequence. This releases an owned `if` / `match` value a borrowing consumer
+/// read (`(if c { a } else { b })[0]`: the slot's copy) and the statement's
+/// own temporaries around it (`push([x], if ..)`: the literal receiver), which
+/// the straight-line pass skipped because the statement branched.
+fn drop_join_block_temps(
+    ctx: &mut LoweringContext,
+    inst_mark: usize,
+    block_mark: u32,
+    locals_mark: usize,
+    partial_moved_before: &std::collections::HashSet<u32>,
+    escaping: Option<u32>,
+) {
+    if std::env::var_os("KRYOS_NO_TEMP_DROPS").is_some() || ctx.current_block.0 < block_mark {
+        return;
+    }
+    // The block the window started in: the last finished block below the mark
+    // (see drop_branch_block_temps); every later one is the window's.
+    let Some(start) = ctx.blocks.iter().rposition(|b| b.id.0 < block_mark) else { return };
+    if inst_mark > ctx.blocks[start].instructions.len() {
+        return;
+    }
+    let cand_ids: Vec<LocalId> = ctx.locals[locals_mark..]
+        .iter()
+        .filter(|l| l.name.is_none() && !l.mutable)
+        .map(|l| l.id)
+        .collect();
+    let mut confined: HashSet<u32> = HashSet::new();
+    for id in cand_ids {
+        let sb = &ctx.blocks[start];
+        let elsewhere = sb.instructions[..inst_mark].iter().any(|x| instruction_mentions_local(x, id))
+            || terminator_mentions_local(&sb.terminator, id)
+            || ctx.blocks[start + 1..].iter().any(|b| {
+                b.instructions.iter().any(|x| instruction_mentions_local(x, id))
+                    || terminator_mentions_local(&b.terminator, id)
+            });
+        if !elsewhere {
+            confined.insert(id.0);
+        }
+    }
+    if confined.is_empty() {
+        return;
+    }
+    let mut seq: Vec<Instruction> = ctx.blocks[start].instructions[inst_mark..].to_vec();
+    let head = seq.len();
+    let current = std::mem::take(&mut ctx.current_instructions);
+    seq.extend(current.iter().cloned());
+    let before = seq.len();
+    ctx.current_instructions = seq;
+    let nb = ctx.next_block;
+    drop_unescaped_str_temps_window(ctx, 0, nb, locals_mark, partial_moved_before, escaping, Some(&confined));
+    let seq = std::mem::replace(&mut ctx.current_instructions, current);
+    debug_assert!(seq.len() >= before && seq[head..before].len() == ctx.current_instructions.len());
+    ctx.current_instructions.extend(seq.into_iter().skip(before));
 }
 
 /// Does `inst` mention local `id`? Unmodelled instruction kinds say yes.
@@ -7543,6 +7627,13 @@ fn drop_unescaped_str_temps_window(
                                 .func_ret_types
                                 .get(func.as_str())
                                 .is_some_and(|rt| !is_copy_type(ctx, rt))
+                            // A closure called by its lambda name (`f()` on a
+                            // known `let f = || cap`) hands back an owned
+                            // result like any call; its recorded return type
+                            // can be the i64 default, so the temp's own
+                            // (counted) type decides.
+                            || (func.starts_with("__lambda_")
+                                && matches!(cand_ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. }))
                     }
                     // A CLOSURE call (`f(i)`) and a DYN method call
                     // (`obj.label()`) hand back an owned reference exactly
@@ -8161,7 +8252,19 @@ fn drop_unescaped_str_temps_window(
             // The release protocol only conflicts with a read it takes part
             // in; `acc = p.tags[0]` releases `acc`, not the `p.tags` temp,
             // which leaked a reference per assignment.
+            // `slot[0] = mks().items`: the read is the value of a container
+            // store that retained it for the container, and the slot's
+            // release only compares it -- the read keeps its own reference.
+            let stored_with_retain = ctx.current_instructions[inst_mark..].iter().any(|i| {
+                matches!(i, Instruction::Assign { value: RValue::Call { func, args }, .. }
+                    if matches!(func.as_str(), "kryos_array_set" | "kryos_map_insert" | "kryos_map_insert_str")
+                        && args.len() == 3 && mentions(&args[2], id))
+            }) && ctx.current_instructions[inst_mark..].iter().any(|i| {
+                    matches!(i, Instruction::Assign { value: RValue::Call { func, args }, .. }
+                        if func.contains("_retain") && args.len() == 1 && mentions(&args[0], id))
+                });
             let in_release_protocol = window_has_release_protocol
+                && !stored_with_retain
                 && ctx.current_instructions[inst_mark..].iter().any(|i| match i {
                     Instruction::DropIfNe { old, new, .. } => *old == id || mentions(new, id),
                     Instruction::Assign { value: RValue::Call { func, args }, .. }
@@ -8238,6 +8341,15 @@ fn drop_unescaped_str_temps_window(
         // double-free that corrupted the block value on AOT). Record each
         // drop so a later overlapping window skips it.
         if ctx.dropped_locals.contains(&id.0) {
+            continue;
+        }
+        // A consumer that releases an owned slot copy itself
+        // (`fresh_branch_consumed`, `owned_slot_args`) emits its Drop without
+        // recording it in `dropped_locals`.
+        if ctx.current_instructions[inst_mark..]
+            .iter()
+            .any(|i| matches!(i, Instruction::Drop { local } if *local == id))
+        {
             continue;
         }
         drop_tag(ctx, "str-temp-drop");
@@ -8831,6 +8943,25 @@ fn type_array_releases(blocks: &mut [BasicBlock], locals: &[MirLocal], copy_stru
             let Instruction::Assign { value: RValue::Call { func, args }, .. } = inst else {
                 continue;
             };
+            // A replaced map: `kryos_map_release_if_ne` frees the map untyped,
+            // leaving its str keys and heap values behind (`m = {"k": 1}` in a
+            // loop leaked both keys of every old map). The backends' typed map
+            // drop knows the key / value kinds.
+            if func == "kryos_map_release_if_ne" && args.len() == 2 {
+                if let Operand::Local(old) = &args[0] {
+                    if let Some(ty @ MirType::Map { .. }) = locals.iter().find(|l| l.id == *old).map(|l| &l.ty) {
+                        let (old, new_op, ty) = (*old, args[1].clone(), ty.clone());
+                        *inst = Instruction::DropIfNe {
+                            old,
+                            new: new_op,
+                            ty,
+                            retained_by_store: false,
+                            via_map: false,
+                        };
+                    }
+                }
+                continue;
+            }
             if func != "kryos_array_release_if_ne" || args.len() != 2 {
                 continue;
             }
@@ -9788,6 +9919,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                 // bindings (strings are immutable-by-reassignment) keep the
                 // cheap share-retain.
                 let mut dup_array_kind: Option<i64> = None;
+                let mut release_src_after_dup = false;
                 // For a STRUCT/ENUM `let copy = src`, the initializer is
                 // rewritten below to the deep-clone marker so the copy owns
                 // independent heap-field references (the documented
@@ -9820,14 +9952,25 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             .iter()
                             .any(|l| l.id == *src && l.name.is_none())
                             && is_retained_container_get(&ctx.current_instructions, *src);
+                        // Ownership model: an owned temp (an `if` / `match`
+                        // slot every path handed a reference, a retained read)
+                        // is taken over by the binding.
+                        let src_owned = own::is_owned_temp(ctx, &Operand::Local(*src));
                         if dup_array_kind.is_some() {
-                            // handled below (independent dup)
-                        } else if src_is_retained_get {
+                            // handled below (independent dup); the dup is the
+                            // binding's, so an owned source is released after it
+                            // (M3: `let mut v = if c { [..] } else { [..] }`
+                            // leaked the slot's array every evaluation).
+                            if src_owned {
+                                release_src_after_dup = true;
+                            }
+                        } else if src_is_retained_get || src_owned {
                             // `let a = m[k]`: the map read already retained
                             // its temp for this binding; a second retain
                             // leaked one reference per read.
                         } else if retain_for_ty(&src_ty).is_some()
                             && ctx.locals.iter().any(|l| l.id == *src && l.name.is_none())
+                            && !own::recorded(ctx, *src)
                             && value.as_ref().is_some_and(|v| {
                                 matches!(v, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
                                     && branch_value_is_fresh_ctx(ctx, v)
@@ -10078,6 +10221,9 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                         dest: local,
                         value: RValue::Use(Operand::Local(dup_tmp)),
                     });
+                    if let (true, Some(src)) = (release_src_after_dup, param_src) {
+                        ctx.emit(Instruction::Drop { local: src });
+                    }
                 } else if retain_shared_container {
                     if let Some(ref ty) = holder_ty_for_retain {
                         if let Some(rf) = retain_for_ty(ty) {
@@ -10893,10 +11039,13 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 // (take_tail_identifier), so `r` takes the slot
                                 // over, as `let` does (a retain leaked one
                                 // reference per assignment).
-                                let slot_owned = retain_for_ty(&src_ty).is_some()
-                                    && ctx.locals.iter().any(|l| l.id == *src && l.name.is_none())
-                                    && matches!(value, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
-                                    && branch_value_is_fresh_ctx(ctx, value);
+                                // Ownership model: any owned temp source.
+                                let slot_owned = own::is_owned_temp(ctx, &Operand::Local(*src))
+                                    || retain_for_ty(&src_ty).is_some()
+                                        && ctx.locals.iter().any(|l| l.id == *src && l.name.is_none())
+                                        && !own::recorded(ctx, *src)
+                                        && matches!(value, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
+                                        && branch_value_is_fresh_ctx(ctx, value);
                                 if src_is_retained_get || slot_owned {
                                 } else if let Some(rf) = retain_for_ty(&src_ty) {
                                     retain_container_src = Some(rf);
@@ -13320,10 +13469,31 @@ fn lower_for(
     let iter_locals_mark = ctx.locals.len();
     let iter_partial_before = ctx.partial_moved_locals.clone();
     let iter_rvalue = lower_expr_to_rvalue(ctx, iterable);
+    // An owned iterable value (an `if` / `match` slot every path handed a
+    // reference of its own) is the loop's to release, like a call result.
+    let iter_value_owned = matches!(iter_rvalue, RValue::Use(Operand::Local(_)))
+        && own::rvalue_own(ctx, &iter_rvalue, &iter_type) == own::Own::Owned;
+    // `for e in push(xs, v)`: the value is the receiver, borrowed (the
+    // producer table), so the loop takes its own reference -- before the
+    // statement-end cleanup releases a temp receiver (`push([5, 6], 3)`),
+    // which freed the array the loop then read and released again.
+    let iter_push_alias = matches!(iter_type, MirType::Array(_, _))
+        && matches!(&iter_rvalue, RValue::Call { func, .. } if func == "push")
+        && own::rvalue_own(ctx, &iter_rvalue, &iter_type) == own::Own::Borrowed;
     ctx.emit(Instruction::Assign {
         dest: iter_local,
         value: iter_rvalue,
     });
+    if iter_push_alias {
+        let sink = ctx.alloc_temp(MirType::I64);
+        ctx.emit(Instruction::Assign {
+            dest: sink,
+            value: RValue::Call {
+                func: "kryos_array_retain_opt".into(),
+                args: vec![Operand::Local(iter_local)],
+            },
+        });
+    }
     drop_unescaped_str_temps(
         ctx,
         iter_inst_mark,
@@ -13490,17 +13660,19 @@ fn lower_for(
         && matches!(iterable, ast::Expr::FieldAccess { object, .. }
             if matches!(object.as_ref(), ast::Expr::Identifier { name, .. } if name == "self"));
     let iter_owned = iter_borrowed_var
+        || iter_push_alias
         || matches!(iter_type, MirType::Array(_, _))
         && !actor_state_read
-        && matches!(
-            iterable,
-            ast::Expr::FnCall { .. }
-                | ast::Expr::MethodCall { .. }
-                | ast::Expr::StaticMethodCall { .. }
-                | ast::Expr::ArrayLiteral { .. }
-                | ast::Expr::IndexAccess { .. }
-                | ast::Expr::FieldAccess { .. }
-        );
+        && (iter_value_owned
+            || matches!(
+                iterable,
+                ast::Expr::FnCall { .. }
+                    | ast::Expr::MethodCall { .. }
+                    | ast::Expr::StaticMethodCall { .. }
+                    | ast::Expr::ArrayLiteral { .. }
+                    | ast::Expr::IndexAccess { .. }
+                    | ast::Expr::FieldAccess { .. }
+            ));
     if iter_owned {
         ctx.loop_iter_drops.push(iter_local);
     }
@@ -15544,6 +15716,7 @@ fn lower_match_sequential(
         // its variable box first, as on the enum-arm path (R48-4).
         capvar_box_new_locals(ctx, arm_locals_mark);
         let arm_partial_before = ctx.partial_moved_locals.clone();
+        let arm_mark = own::mark(ctx);
         let body_val = lower_expr_to_operand(ctx, &arm.body);
         retain_global_arm(ctx, &arm.body, &body_val);
         // If the arm body MOVES a non-copy local into the result (e.g. a block
@@ -15583,6 +15756,7 @@ fn lower_match_sequential(
         }
         retain_push_tail(ctx, &arm.body, result_local, usize::MAX);
         share_temp_read_tail(ctx, &arm.body, result_local, &arm_partial_before);
+        own::join_into_slot(ctx, result_local, arm_mark);
         ctx.finish_block(Terminator::Goto(merge_bb), next_bb);
     }
 
@@ -16418,7 +16592,17 @@ fn lower_match(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::Matc
     lower_match_inner(ctx, subject, arms)
 }
 
+/// `lower_match_arms`, whose result slot every arm hands a reference of its
+/// own (ownership model: join_into_slot / finish_join).
 fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::MatchArm]) -> Operand {
+    let result = lower_match_arms(ctx, subject, arms);
+    if let Operand::Local(slot) = result {
+        own::finish_join(ctx, slot);
+    }
+    result
+}
+
+fn lower_match_arms(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::MatchArm]) -> Operand {
     let match_locals_mark = ctx.locals.len();
     // Normalize BARE enum-variant idents (`Red =>`, parsed as Pattern::Ident)
     // into the qualified `Pattern::Enum` shape before any dispatch decision.
@@ -16453,6 +16637,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
     let subj_op = lower_expr_to_operand(ctx, subject);
     let result_ty = infer_match_result_type(ctx, subject, arms);
     let result_local = ctx.alloc_temp(result_ty);
+    own::begin_join(ctx, result_local);
     let merge_bb = ctx.alloc_block();
 
     // Scalar matches containing guards or binding arms cannot go through the
@@ -16576,6 +16761,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
             body_bb,
         );
         let arm_partial_before = ctx.partial_moved_locals.clone();
+        let arm_mark = own::mark(ctx);
         let body_val = lower_expr_to_operand(ctx, &first.body);
         retain_global_arm(ctx, &first.body, &body_val);
         let share_named = arm_names_outer_owned_struct(ctx, Some(&first.pattern), match_locals_mark, &first.body, &body_val);
@@ -16609,6 +16795,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
         }
         retain_push_tail(ctx, &first.body, result_local, usize::MAX);
         share_temp_read_tail(ctx, &first.body, result_local, &arm_partial_before);
+        own::join_into_slot(ctx, result_local, arm_mark);
         ctx.finish_block(Terminator::Goto(merge_bb), next_bb);
         arms_rest = &arms_rest[1..];
     }
@@ -17450,6 +17637,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
         }
 
         capvar_box_new_locals(ctx, arm_scope_start);
+        let arm_mark = own::mark(ctx);
         let arm_inst_mark = ctx.current_instructions.len();
         let arm_block_mark = ctx.next_block;
         let arm_locals_mark = ctx.locals.len();
@@ -17523,6 +17711,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
             None,
         );
         move_push_temp_tail(ctx, body);
+        own::join_into_slot(ctx, result_local, arm_mark);
         let next_bb = if i + 1 < arm_blocks.len() {
             arm_blocks[i + 1].0
         } else if let Some((db, _)) = default_arm {
@@ -17555,6 +17744,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
             }
             ctx.emit(Instruction::Assign { dest: bound, value: RValue::Use(subj_op.clone()) });
         }
+        let arm_mark = own::mark(ctx);
         let arm_inst_mark = ctx.current_instructions.len();
         let arm_block_mark = ctx.next_block;
         let arm_locals_mark = ctx.locals.len();
@@ -17608,6 +17798,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
             None,
         );
         move_push_temp_tail(ctx, body);
+        own::join_into_slot(ctx, result_local, arm_mark);
         ctx.finish_block(Terminator::Goto(merge_bb), merge_bb);
     }
 
@@ -21809,20 +22000,56 @@ fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand
             }
             let fresh_branch = matches!(rvalue, RValue::Use(Operand::Local(_)))
                 && matches!(expr, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. });
+            let slot = match &rvalue {
+                RValue::Use(Operand::Local(s)) if fresh_branch => Some(*s),
+                _ => None,
+            };
             ctx.emit(Instruction::Assign {
                 dest: temp,
                 value: rvalue,
             });
             // G4 round 42: an `if` / `match` str / array / map value whose
             // every branch handed the slot a reference of its own; an owning
-            // consumer releases it (`fresh_branch_consumed`).
+            // consumer releases it (`fresh_branch_consumed`). The ownership
+            // model's recorded slot decides; the shape rule only for a slot it
+            // has no fact for.
+            let slot_owned = slot.is_some_and(|s| {
+                if own::recorded(ctx, s) {
+                    own::is_owned_temp(ctx, &Operand::Local(s))
+                } else {
+                    branch_value_is_fresh_ctx(ctx, expr)
+                }
+            });
             if fresh_branch
                 && ctx.locals.iter().any(|x| {
                     x.id == temp && matches!(x.ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. })
                 })
-                && branch_value_is_fresh_ctx(ctx, expr)
+                && slot_owned
             {
                 ctx.fresh_branch_operands.insert(temp.0);
+                // Ownership model: the copy of an owned join slot is an owned
+                // temporary like a call result. A borrowing consumer
+                // (`(if ..)[0]`, `for x in (if ..)`) leaves it to the
+                // statement-end temp drop; a consumer that takes it over
+                // escapes it there.
+                if slot.is_some_and(|s| own::recorded(ctx, s)) {
+                    ctx.owned_slot_temps.insert(temp.0);
+                }
+            }
+            // A plain copy of a recorded owned temp (a block value, a join
+            // slot reached through another wrapper) carries its reference on:
+            // the copy is the owned temp from here.
+            if !fresh_branch {
+                let src = ctx.current_instructions.last().and_then(|i| match i {
+                    Instruction::Assign { dest, value: RValue::Use(Operand::Local(s)) } if *dest == temp => Some(*s),
+                    _ => None,
+                });
+                if let Some(s) = src {
+                    if own::slot_fact(ctx, &Operand::Local(s)) == Some(true) && own::is_owned_temp(ctx, &Operand::Local(s)) {
+                        own::note_own(ctx, temp, own::Own::Owned);
+                        ctx.owned_slot_temps.insert(temp.0);
+                    }
+                }
             }
             Operand::Local(temp)
         }
@@ -23034,7 +23261,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                             && (ctx.user_fn_names.contains(&func_name)
                                 && !ctx.builtin_fn_names.contains(&func_name)
                                 || BORROWING_CALL_ARGS.contains(&func_name.as_str()))
-                            && branch_value_is_fresh_ctx(ctx, a)
+                            && own::slot_fact(ctx, &operand).unwrap_or_else(|| branch_value_is_fresh_ctx(ctx, a))
                         {
                             ctx.owned_arg_slots.insert(l.0);
                         }
@@ -24301,15 +24528,20 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 then_bb,
             );
 
-            // Then.
+            // Then. Every path hands the slot a reference of its own
+            // (ownership model: join_into_slot / finish_join).
+            own::begin_join(ctx, result_local);
             lower_block_as_value(ctx, &then_branch.stmts, result_local);
             ctx.finish_block(Terminator::Goto(merge_bb), else_bb);
 
             // Else.
             if let Some(else_blk) = else_branch {
                 lower_block_as_value(ctx, &else_blk.stmts, result_local);
+            } else {
+                own::join_unsure(ctx, result_local);
             }
             ctx.finish_block(Terminator::Goto(merge_bb), merge_bb);
+            own::finish_join(ctx, result_local);
 
             RValue::Use(Operand::Local(result_local))
         }
@@ -24370,6 +24602,39 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                             }
                             take_tail_identifier(ctx, name, scope_start, None);
                             emit_named_scope_drops(ctx, scope_start);
+                            // Ownership model: a counted local named as the
+                            // tail was retained (declared outside the block)
+                            // or moved (declared in it) for the block's value,
+                            // so the value is an owned temporary. Returned as
+                            // the bare name, every consumer took it as a
+                            // borrowed place and retained it again.
+                            if let RValue::Use(Operand::Local(id)) = &rv {
+                                let id = *id;
+                                let named = ctx.locals.iter().find(|l| l.id == id).map(|l| (l.ty.clone(), l.name.is_some()));
+                                if let Some((ty, named)) = named.filter(|(t, _)| own::is_counted(t)) {
+                                    // A module-level value read (an unnamed
+                                    // `kryos_global_get` result) is the
+                                    // global's own reference: the block's
+                                    // value takes one of its own, as a
+                                    // branch tail naming a global does.
+                                    let borrowed_global = !named
+                                        && own::operand_own(ctx, &Operand::Local(id)) == own::Own::Borrowed;
+                                    if named || borrowed_global {
+                                        let tmp = ctx.alloc_temp(ty.clone());
+                                        ctx.emit(Instruction::Assign { dest: tmp, value: rv });
+                                        if let Some(rf) = retain_for_ty(&ty).filter(|_| borrowed_global) {
+                                            let sink = ctx.alloc_temp(MirType::I64);
+                                            ctx.emit(Instruction::Assign {
+                                                dest: sink,
+                                                value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(tmp)] },
+                                            });
+                                        }
+                                        own::note_own(ctx, tmp, own::Own::Owned);
+                                        ctx.owned_slot_temps.insert(tmp.0);
+                                        return RValue::Use(Operand::Local(tmp));
+                                    }
+                                }
+                            }
                             return rv;
                         }
                         // Any OTHER tail (a call, binop, ...) is returned as an
@@ -24390,10 +24655,31 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                         let fn_field = matches!(ty, MirType::Function { .. })
                             && matches!(expr, ast::Expr::FieldAccess { .. });
                         let tmp = ctx.alloc_temp(ty);
+                        // `{ push([5, 6], 3) }` / `{ push(pl, 3) }`: the value
+                        // is the receiver's buffer, which the statement-end
+                        // cleanup or the receiver's scope releases; it takes a
+                        // reference of its own, as a used `push` result does in
+                        // an operand (consume_call_args), and is an owned
+                        // temporary from here. (A receiver this block declared
+                        // is retained below, through vcopy_push_target.)
+                        let inner_push_target = matches!(
+                            vcopy_push_target(ctx, expr),
+                            Some(ast::Expr::Identifier { name, .. }) if ctx.locals.iter()
+                                .rposition(|l| l.name.as_deref() == Some(name.as_str()) && !ctx.hidden_locals.contains(&l.id.0))
+                                .is_some_and(|pos| pos >= scope_start)
+                        );
+                        let push_on_temp = matches!(&rv, RValue::Call { func, .. } if func == "push") && !inner_push_target;
                         ctx.emit(Instruction::Assign {
                             dest: tmp,
                             value: rv,
                         });
+                        if let Some(rf) = ctx.locals.iter().find(|x| x.id == tmp).and_then(|x| retain_for_ty(&x.ty)).filter(|_| push_on_temp) {
+                            let sink = ctx.alloc_temp(MirType::I64);
+                            ctx.emit(Instruction::Assign {
+                                dest: sink,
+                                value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(tmp)] },
+                            });
+                        }
                         // `{ h.f }` / `{ mk(i).f }`: the value takes its own
                         // reference to the closure before the struct is
                         // dropped or overwritten (see share_temp_read_tail).
@@ -24419,6 +24705,13 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                                     value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(tmp)] },
                                 });
                             }
+                        }
+                        // Ownership model: an owned tail (a call result, a
+                        // literal, a retained read) makes the block's value an
+                        // owned temporary consumers take over or release.
+                        if own::is_owned_temp(ctx, &Operand::Local(tmp)) {
+                            own::note_own(ctx, tmp, own::Own::Owned);
+                            ctx.owned_slot_temps.insert(tmp.0);
                         }
                         emit_named_scope_drops(ctx, scope_start);
                         return RValue::Use(Operand::Local(tmp));

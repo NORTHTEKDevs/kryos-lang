@@ -4501,7 +4501,9 @@ impl LlvmCodegen {
                 // against `new` (the handle now occupying the slot).
                 // Also a replaced TUPLE array element (a counted box) and a
                 // replaced array of tuples (a `ptr` local, not an i64 handle).
-                if matches!(ty, MirType::Struct(_) | MirType::Enum(_))
+                // A replaced map too (lower.rs `type_array_releases`): its typed
+                // drop releases the keys and values the untyped release left.
+                if matches!(ty, MirType::Struct(_) | MirType::Enum(_) | MirType::Map { .. })
                     || kryos_mir::ir::tuple_array_elem_releasable(ty)
                     || matches!(ty, MirType::Array(e, _) if kryos_mir::ir::array_overwrite_elem_releasable(e))
                 {
@@ -4626,6 +4628,11 @@ impl LlvmCodegen {
                         MirType::Array(elem, _) => {
                             let elem = elem.as_ref().clone();
                             self.emit_array_drop(&old_ptr, &elem, func);
+                        }
+                        // A replaced map: the typed free (a map handle is an i64).
+                        MirType::Map { key, value } => {
+                            let (key, value) = (key.as_ref().clone(), value.as_ref().clone());
+                            self.emit_map_free(&old_val, &key, &value);
                         }
                         _ => {}
                     }
@@ -12825,7 +12832,14 @@ impl LlvmCodegen {
                 // was an undefined `@__kryos_drop_U` symbol on AOT.
                 _ => ("i64".to_string(), String::new()),
             };
-            if !free_call.is_empty() {
+            if let MirType::Map { key, value } = elem_ty {
+                // The typed free: a bare kryos_map_free left every str key of
+                // a `[map<str, T>]` behind.
+                let (key, value) = (key.as_ref().clone(), value.as_ref().clone());
+                let fv = self.next_temp();
+                self.emit_line(&format!("  {fv} = load i64, ptr {elem_gep}"));
+                self.emit_map_free(&fv, &key, &value);
+            } else if !free_call.is_empty() {
                 let fv = self.next_temp();
                 self.emit_line(&format!("  {fv} = load {load_ty}, ptr {elem_gep}"));
                 self.emit_line(&format!("  {}", free_call.replace("{fv}", &fv)));

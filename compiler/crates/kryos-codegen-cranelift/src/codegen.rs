@@ -3960,7 +3960,9 @@ fn translate_instruction<M: Module>(
             // are a defensive no-op (never emitted by lower.rs today).
             // Also a replaced TUPLE array element, and a replaced array of
             // tuples (type-directed like the rest; both are plain handles).
-            if matches!(ty, MirType::Struct(_) | MirType::Enum(_))
+            // A replaced map too (lower.rs `type_array_releases`): its typed
+            // drop releases the keys and values the untyped release left.
+            if matches!(ty, MirType::Struct(_) | MirType::Enum(_) | MirType::Map { .. })
                 || kryos_mir::ir::tuple_array_elem_releasable(ty)
                 || matches!(ty, MirType::Array(e, _) if kryos_mir::ir::array_overwrite_elem_releasable(e))
             {
@@ -9170,7 +9172,9 @@ fn emit_drop_for_value<M: Module>(
                     .load(types::I64, MemFlags::new(), elem_addr, 0);
                 // An array of arrays releases each row element-wise too: a
                 // bare kryos_array_free on `[[str]]`'s rows leaked every string.
-                if matches!(elem_ty.as_ref(), MirType::Array(_, _) | MirType::Tuple(_)) {
+                // A map element too: the bare kryos_map_free left every str key
+                // of a `[map<str, T>]` behind.
+                if matches!(elem_ty.as_ref(), MirType::Array(_, _) | MirType::Tuple(_) | MirType::Map { .. }) {
                     let ety = elem_ty.as_ref().clone();
                     emit_drop_for_value(elem, &ety, builder, translator, module)?;
                 } else {

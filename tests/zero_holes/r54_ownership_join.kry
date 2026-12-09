@@ -1,0 +1,69 @@
+// expect-out: 34 | 10 | 2 | 23 | 3 | [5, 6, 3] | [5, 6, 3] | [11, 12] 2
+// free-diag: 1
+// Ownership model step 1 (docs/plans/v1.4-ownership-model.md): a `push` result is its receiver and a
+// global read is the global's own reference (borrowed producers); a value-position block whose tail
+// is one of them takes a reference of its own. Before: `for e in push([5, 6], 3)` released the
+// literal and then the loop's array (M2, double free); `{ ..  G }` iterated or stored released the
+// global itself (M1, double free, then G read freed memory); `return { ..  push(pl, 3) }` returned
+// `pl`'s buffer, which `pl`'s scope freed (use-after-free).
+let G: [i64] = [11, 12]
+
+fn m2(n: i64) -> i64 {
+    let mut acc = 0
+    for e in push([5, 6], n) {
+        acc = acc + e
+    }
+    return acc
+}
+
+fn m1_for() -> i64 {
+    let mut acc = 0
+    for e in {
+        let t = 1
+        while false {
+        }
+        G
+    } {
+        acc = acc + e
+    }
+    return acc
+}
+
+fn m1_map() -> i64 {
+    let mm = {"q": {
+            let t = 1
+            while false {
+            }
+            G
+        }}
+    return len(mm["q"])
+}
+
+fn ret_push_local() -> [i64] {
+    let mut pl: [i64] = [5, 6]
+    return {
+        let t = 1
+        while false {
+        }
+        push(pl, 3)
+    }
+}
+
+fn main() {
+    let mut i = 0
+    while i < 3 {
+        if i == 0 {
+            println(m2(23))
+            println(m1_for() + m1_for() - 23 - 23 + 10)
+        } elif i == 1 {
+            println(m1_map())
+            println(m1_for())
+            println(len(ret_push_local()))
+        } else {
+            println(ret_push_local())
+            println(ret_push_local())
+        }
+        i = i + 1
+    }
+    println("{G} {len(G)}")
+}
