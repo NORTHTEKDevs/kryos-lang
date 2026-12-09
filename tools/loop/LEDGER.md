@@ -14371,3 +14371,17 @@ Reproduced before fixing on the round-51 build (09670b75) with the verifier's pr
 - Measurements (both AOT backends): verifier shapes L8a / L7b / L8b / L6b / L7a / L6c / L5b / L9b 3.9-4.4 MB (4M); combined programs over every new path (lk52 written-param returns 500k, lk52h / lk52i field-read branches 500k / 900k) 3.9-4 MB, totals equal on both backends and to the pre-fix totals.
 - Ruling: R51-1 keys the pcopy check by name; a later `let` shadowing a written parameter's name is copied on return too - cost if wrong: one array copy per such return.
 - Ruling: R51-4 trusts the codegen contract that a struct field read of str / array / map retains (Cranelift `RValue::Field`, LLVM equal by measurement); a tuple or enum field is not covered - cost if wrong: an under-count, which the no-double-free gate and the fixtures would catch.
+## v1.4 G4 round 53: verifier r52 findings + ownership matrix baseline (2026-12-08)
+
+Per the finish plan the round-by-round loop stops here: r52's findings are folded into the root cause (scratchpad r50/rootcause.md) and the ownership-model plan (docs/plans/v1.4-ownership-model.md) instead of patched one by one. All reproduced on f372a8ed.
+
+- G4-R52-1 (MS, CRITICAL): a `let` inside a value-`if` branch block is dropped after the join at the loop-body end on every iteration (MIR: `drop(_6) // xs` after bb7), freeing a recycled array header: `while i < 2 { let u = if i == 0 { let xs = [10, 20]  len(xs) } else { 7 } ... }` prints `[[100, 200], [111, 222]]` (want `[101, 201]`), KRYOS_FREE_DIAG array DOUBLE-FREE on AOT. Also assignment / call-argument / `elif` / `for` forms. `match` arm blocks scope correctly. Plan: Task 2 Step 3b + matrix shape `if_let_side`.
+- G4-R52-2 (leak): branch with a field read rooted in a global / call / index / tuple element vs a fresh branch (`if c { G.items } else { [i] }` 180.5 MB / 4M vs 4 MB control). Matrix producers `field_global`, `field_call`, `field_elem`, `field_tuple`.
+- G4-R52-3 (leak): a branch / block value as a `for` iterable or index base is never released (274 MB / 3M). Matrix consumers `for_iter`, `index_base`.
+- G4-R52-4 (leak): `push(<temp literal>, <branch value>)` (800 MB / 3M). Matrix consumer `push_temp_base`.
+- G4-M1 (MS, found by the matrix): a map-literal value that is a block reading a global (`{"q": { let t = 1  G }}`, in a loop) over-releases the global: JIT index-out-of-bounds on `G[0]`, LLVM DOUBLE-FREE. Matrix row `global-block` (map_value).
+- G4-M2 (MS, found by the matrix, pre-existing on the 2026-11-26 build): `for e in push([5, 6], 3) { .. }` iterates nothing: the temporary is dropped right after the `push`, whose result is the same buffer. Matrix row `push_temp-bare` (for_iter).
+- G4-M3 (leak, found by the matrix): `let mut v = if c { [7, 8, 9] } else { [n, 1, 2] }` leaks one array per evaluation (arr_new 2000 vs 1000 freed over 1000 calls); the immutable `let` is clean. The copy of an already-owned slot never releases the original.
+- New gate: `tests/ownership_matrix_gate.sh` (176 rows x 3 legs: value on a normal run, KRYOS_FREE_DIAG double free, KRYOS_MEMSTATS live counts equal at 200 vs 400 iterations), ratchet `tests/ownership_matrix/EXPECTED_RED.txt` (baseline 501 red legs, 160 of 176 rows). `tools/ownership_matrix/isolate.py <row>` attributes a red row to its consumers.
+- Runtime diagnostics: KRYOS_MEMSTATS now also dumps at exit (atexit, only when set); `kryos_string_concat` counts its allocation (str live counts went negative on interpolation).
+

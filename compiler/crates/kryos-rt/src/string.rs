@@ -1,4 +1,4 @@
-//! KryosString — heap-allocated, length-tracked string type.
+//! KryosString - heap-allocated, length-tracked string type.
 //!
 //! Layout: `{ len: i64, cap: i64, data: *mut u8 }`.
 //! Data is always null-terminated for C interop. All functions are
@@ -274,6 +274,7 @@ pub unsafe extern "C" fn kryos_string_concat(
     (*s).cap = total as i64;
     (*s).data = data;
     (*s).ref_count = 1;
+    crate::memstats::note_str_new((total + 1 + 32) as i64);
     s
 }
 
