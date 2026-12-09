@@ -852,7 +852,7 @@ impl LoweringContext {
         let id = LocalId(self.next_local);
         self.next_local += 1;
         if let Some(n) = &name {
-            own::note_named_local(&mut self.own, n, id);
+            own::note_named_local(&mut self.own, n, id, &ty);
         }
         self.locals.push(MirLocal {
             id,
@@ -5230,6 +5230,7 @@ pub fn lower_function(
     ctx.write_roots = collect_write_roots_in(&param_names, &body.stmts);
     ctx.vcopy_live = vcopy_live_map(&body.stmts);
     ctx.vcopy_captured = vcopy_lambda_names(&body.stmts);
+    own::set_capture_table(ctx, capture_table(&body.stmts, &ctx.vcopy_captured));
     ctx.vcopy_cur_stmt = None;
     ctx.vcopy_alias.clear();
 
@@ -5405,7 +5406,7 @@ pub fn lower_function(
         .iter()
         .filter(|l| {
             ctx.param_locals.contains(&l.id.0)
-                && l.name.as_deref().is_some_and(|n| env_rebound.contains(n) && ctx.vcopy_captured.contains(n))
+                && l.name.as_deref().is_some_and(|n| env_rebound.contains(n) && own::capture_mode(ctx, n) == own::CaptureMode::Box)
         })
         .map(|l| l.id)
         .collect();
@@ -6430,49 +6431,14 @@ fn lower_block_as_value(ctx: &mut LoweringContext, stmts: &[ast::Stmt], result_l
     emit_named_scope_drops(ctx, scope_start);
 }
 
-/// Name prefix of a `let mut` scalar's own capture box (`capvar_box_after_let`).
+/// Name prefix of a `let mut` scalar's own capture box (`capvar_box_local`).
 const CAPVAR_PREFIX: &str = "__capvar_";
 
-/// G4 round 48 (R47-3): a `let mut` scalar a closure of this function names
-/// gets one box for its lifetime, right at its declaration, registered in
-/// `capture_boxes` so every later assignment writes through it. A boxing
-/// closure that only reads the variable shares this box (the Lambda arm)
-/// instead of making its own per construction: a closure built in a loop
-/// kept its own box, which the outer assignments stopped updating once the
-/// next iteration's closure replaced it in `capture_boxes`.
-fn capvar_box_after_let(ctx: &mut LoweringContext, stmt: &ast::Stmt, locals_mark: usize) {
-    let ast::Stmt::Let { name, mutable, pattern, .. } = stmt else { return };
-    if pattern.is_none() {
-        if !*mutable || !ctx.vcopy_captured.contains(name.as_str()) {
-            return;
-        }
-        if let Some(local) = find_local_by_name(ctx, name) {
-            capvar_box_local(ctx, local);
-        }
-        return;
-    }
-    // G4 R48-4: `let (mut a, mut b) = ..` binds several mutable locals.
-    capvar_box_new_locals(ctx, locals_mark);
-}
-
-/// G4 R48-4: the variable box of every mutable, closure-captured scalar
-/// local bound since `mark` (destructuring `let`, match-arm bindings).
-fn capvar_box_new_locals(ctx: &mut LoweringContext, mark: usize) {
-    let ids: Vec<LocalId> = ctx.locals[mark.min(ctx.locals.len())..]
-        .iter()
-        .filter(|l| {
-            // A pattern binding's MIR local is not marked mutable even for
-            // `Some(mut p)`; a box for a binding nobody writes is harmless.
-            !ctx.hidden_locals.contains(&l.id.0)
-                && l.name.as_deref().is_some_and(|n| ctx.vcopy_captured.contains(n) && !n.starts_with("__"))
-        })
-        .map(|l| l.id)
-        .collect();
-    for id in ids {
-        capvar_box_local(ctx, id);
-    }
-}
-
+/// The variable box of a `Box`-mode binding (`own::CaptureMode`): made once,
+/// right after the binding stored its value, and registered in
+/// `capture_boxes` so every later assignment writes through it and every
+/// closure built from the binding shares it (G4 rounds 47-50: a closure built
+/// in a loop that made its own box stopped seeing the outer assignments).
 fn capvar_box_local(ctx: &mut LoweringContext, local: LocalId) {
     let Some(ty) = ctx.locals.iter().find(|l| l.id == local).map(|l| l.ty.clone()) else { return };
     // A rewritten `let` (the value-copy rule) is lowered by a nested call.
@@ -6511,7 +6477,7 @@ fn lower_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
     }
     ctx.global_hold_pools.push(pool);
     lower_stmt_inner(ctx, stmt);
-    capvar_box_after_let(ctx, stmt, locals_mark);
+    own::box_bindings_since(ctx, locals_mark);
     if let Some(pool) = ctx.global_hold_pools.pop() {
         for h in pool {
             if h.used {
@@ -13420,12 +13386,8 @@ fn lower_for(
     if iter_owned {
         ctx.loop_iter_drops.push(iter_local);
     }
-    // G4 R49-3: `for (mut a, b) in ..`: a captured scalar the pattern binds
-    // gets its variable box, as a destructuring `let` does (R48-4).
-    // G4 R50-1: and so does a plain `for mut a in ..`.
-    if matches!(pattern, ast::Pattern::Tuple { .. } | ast::Pattern::Ident { .. }) {
-        capvar_box_new_locals(ctx, loop_scope_start);
-    }
+    // The loop variables are bound: box the `Box`-mode ones (G4 R49-3, R50-1).
+    own::box_bindings_since(ctx, loop_scope_start);
     lower_block_stmts(ctx, &body.stmts);
     if iter_owned {
         ctx.loop_iter_drops.pop();
@@ -13568,7 +13530,7 @@ fn lower_for_range(
         value: RValue::Use(Operand::Local(idx_local)),
     });
     // G4 R50-1: `for mut i in 0..n` read by a stored closure: its box.
-    capvar_box_new_locals(ctx, loop_var_mark);
+    own::box_bindings_since(ctx, loop_var_mark);
 
     // `continue` must jump to increment_bb so _idx advances (exclusive), or to
     // check_bb so the `_idx == end` exit test runs first (inclusive).
@@ -15456,9 +15418,9 @@ fn lower_match_sequential(
             }
         }
 
-        // 3. Arm body. G4 R49-3: a captured scalar the pattern bound gets
-        // its variable box first, as on the enum-arm path (R48-4).
-        capvar_box_new_locals(ctx, arm_locals_mark);
+        // 3. Arm body. G4 R49-3: the pattern's `Box`-mode bindings get
+        // their variable box first, as on the enum-arm path (R48-4).
+        own::box_bindings_since(ctx, arm_locals_mark);
         let arm_partial_before = ctx.partial_moved_locals.clone();
         let arm_mark = own::mark(ctx);
         let body_val = lower_expr_to_operand(ctx, &arm.body);
@@ -17380,7 +17342,7 @@ fn lower_match_arms(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast:
             );
         }
 
-        capvar_box_new_locals(ctx, arm_scope_start);
+        own::box_bindings_since(ctx, arm_scope_start);
         let arm_mark = own::mark(ctx);
         let arm_inst_mark = ctx.current_instructions.len();
         let arm_block_mark = ctx.next_block;
@@ -19802,6 +19764,93 @@ fn lv_expr_blocks(st: &ast::Stmt) -> Vec<&ast::Block> {
         });
     }
     blocks
+}
+
+/// The capture table (ownership model step 4): the names a closure of these
+/// statements captures (`captured`) that are also assigned somewhere in them,
+/// closure bodies included. Only such a binding can be seen differently
+/// through a snapshot than through a variable, so only these get a box
+/// (`own::CaptureMode::Box`). Name-keyed and scope-blind: a shadowing
+/// binding of the same name is boxed too, which costs a box, never a value.
+fn capture_table(stmts: &[ast::Stmt], captured: &HashSet<String>) -> HashSet<String> {
+    let mut assigned = HashSet::new();
+    assigned_in_stmts(stmts, &mut assigned);
+    assigned.retain(|n| captured.contains(n));
+    assigned
+}
+
+fn assigned_in_stmts(stmts: &[ast::Stmt], out: &mut HashSet<String>) {
+    for st in stmts {
+        match st {
+            ast::Stmt::Let { value: Some(v), .. } => assigned_in_expr(v, out),
+            ast::Stmt::Assign { target, value, .. } => {
+                if let ast::Expr::Identifier { name, .. } = target {
+                    out.insert(name.clone());
+                }
+                assigned_in_expr(target, out);
+                assigned_in_expr(value, out);
+            }
+            ast::Stmt::Return { value: Some(v), .. } => assigned_in_expr(v, out),
+            ast::Stmt::Expr { expr, .. } | ast::Stmt::Spawn { expr, .. } | ast::Stmt::Throw { expr, .. } => {
+                assigned_in_expr(expr, out)
+            }
+            ast::Stmt::If { condition, then_block, elif_clauses, else_block, .. } => {
+                assigned_in_expr(condition, out);
+                assigned_in_stmts(&then_block.stmts, out);
+                for (c, b) in elif_clauses {
+                    assigned_in_expr(c, out);
+                    assigned_in_stmts(&b.stmts, out);
+                }
+                if let Some(b) = else_block {
+                    assigned_in_stmts(&b.stmts, out);
+                }
+            }
+            ast::Stmt::While { condition, body, .. } => {
+                assigned_in_expr(condition, out);
+                assigned_in_stmts(&body.stmts, out);
+            }
+            ast::Stmt::For { iterable, body, .. } => {
+                assigned_in_expr(iterable, out);
+                assigned_in_stmts(&body.stmts, out);
+            }
+            ast::Stmt::TryCatch { try_block, catch_block, .. } => {
+                assigned_in_stmts(&try_block.stmts, out);
+                assigned_in_stmts(&catch_block.stmts, out);
+            }
+            ast::Stmt::Select { branches, .. } => {
+                for b in branches {
+                    assigned_in_expr(&b.channel, out);
+                    assigned_in_stmts(&b.body.stmts, out);
+                }
+            }
+            ast::Stmt::DenyBlock { body, .. } => assigned_in_stmts(&body.stmts, out),
+            _ => {}
+        }
+    }
+}
+
+/// `assigned_in_stmts` for the statements nested in an expression (blocks,
+/// `if` branches, closure bodies).
+fn assigned_in_expr(e: &ast::Expr, out: &mut HashSet<String>) {
+    vc_walk_expr(e, &mut |x| match x {
+        ast::Expr::Block { block, .. } => {
+            assigned_in_stmts(&block.stmts, out);
+            false
+        }
+        ast::Expr::IfExpr { condition, then_branch, else_branch, .. } => {
+            assigned_in_expr(condition, out);
+            assigned_in_stmts(&then_branch.stmts, out);
+            if let Some(b) = else_branch {
+                assigned_in_stmts(&b.stmts, out);
+            }
+            false
+        }
+        ast::Expr::ComptimeBlock { body, .. } | ast::Expr::QuantumBlock { body, .. } | ast::Expr::UnsafeBlock { body, .. } => {
+            assigned_in_stmts(&body.stmts, out);
+            false
+        }
+        _ => true,
+    });
 }
 
 /// Every name referenced inside a closure body of these statements.
@@ -24720,7 +24769,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             };
 
             // G4 R48-3: a read-only capture of a `let mut` scalar that has its
-            // variable box (`capvar_box_after_let`, or a box parameter of the
+            // variable box (`own::box_bindings_since`, or a box parameter of the
             // enclosing closure, R49-4) is read through it by every closure,
             // so a copy that is stored, pushed, aliased or returned (which
             // skips the direct-call re-read) still sees later assignments.
@@ -25198,7 +25247,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 let local = find_local_by_name(ctx, name)
                     .expect("internal: lambda capture local not found");
                 // G4 round 48 (R47-3): a read-only capture of a `let mut`
-                // scalar that has its own variable box (`capvar_box_after_let`)
+                // scalar that has its own variable box (`own::CaptureMode::Box`)
                 // shares it: every closure built from that variable, in a loop
                 // too, sees each later assignment. A box per construction
                 // left the older closures reading the value of the iteration

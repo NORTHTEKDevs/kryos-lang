@@ -48,6 +48,42 @@ pub(super) struct OwnState {
     /// Parameter names whose entry copy (`vcopy_param_entry_copies`) has not
     /// been bound yet: the next local of that name inherits the origin.
     pending_param_copy: HashSet<String>,
+    /// Names a closure of this function captures AND this function (or any
+    /// of its closures) assigns: the capture table, built once per function
+    /// by `capture_table` before any binding is lowered.
+    boxed_names: HashSet<String>,
+    /// Bindings whose capture mode is `Box`, allocated but not boxed yet:
+    /// the box needs the bound value, so it is made once the binding form
+    /// has stored it (`box_bindings_since`).
+    pending_boxes: Vec<LocalId>,
+}
+
+/// How a closure sees a named binding of the current function, decided
+/// once per function from the capture table.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum CaptureMode {
+    /// No closure can observe a write after it captured the binding (nobody
+    /// writes it, or no closure names it): the Lambda arm may share or
+    /// snapshot its value.
+    Value,
+    /// A closure captures it and someone assigns it: the binding lives in one
+    /// variable box for its whole lifetime (`capvar_box_local`), so every
+    /// assignment and every closure built from it see the same variable.
+    Box,
+}
+
+/// Install the current function's capture table (`super::capture_table`).
+pub(super) fn set_capture_table(ctx: &mut LoweringContext, names: HashSet<String>) {
+    ctx.own.boxed_names = names;
+}
+
+/// The capture mode of binding `name` in the current function.
+pub(super) fn capture_mode(ctx: &LoweringContext, name: &str) -> CaptureMode {
+    if !name.starts_with("__") && ctx.own.boxed_names.contains(name) {
+        CaptureMode::Box
+    } else {
+        CaptureMode::Value
+    }
 }
 
 /// Record `l` as one of the current function's parameters.
@@ -60,11 +96,34 @@ pub(super) fn expect_param_copy(ctx: &mut LoweringContext, name: &str) {
     ctx.own.pending_param_copy.insert(name.to_string());
 }
 
-/// A named local was allocated: the pending entry copy of that name takes
-/// the parameter's origin.
-pub(super) fn note_named_local(own: &mut OwnState, name: &str, l: LocalId) {
+/// A named local was allocated (the one allocation path every binding form
+/// goes through): the pending entry copy of that name takes the parameter's
+/// origin, and a binding whose capture mode is `Box` waits for its box.
+pub(super) fn note_named_local(own: &mut OwnState, name: &str, l: LocalId, ty: &MirType) {
     if own.pending_param_copy.remove(name) {
         own.param_origin.insert(l.0);
+    }
+    if !name.starts_with("__") && own.boxed_names.contains(name) && super::is_boxable_scalar(ty) {
+        own.pending_boxes.push(l);
+    }
+}
+
+/// Box every pending `Box`-mode binding allocated since local index `mark`
+/// that is still in scope. Called where a binding form has stored its
+/// values: the end of a statement (`let`, destructuring `let`), the top of a
+/// loop body (`for` variables) and the top of a match arm (pattern bindings).
+pub(super) fn box_bindings_since(ctx: &mut LoweringContext, mark: usize) {
+    if ctx.own.pending_boxes.is_empty() {
+        return;
+    }
+    let since: HashSet<u32> = ctx.locals[mark.min(ctx.locals.len())..].iter().map(|l| l.id.0).collect();
+    let (now, later): (Vec<LocalId>, Vec<LocalId>) =
+        std::mem::take(&mut ctx.own.pending_boxes).into_iter().partition(|l| since.contains(&l.0));
+    ctx.own.pending_boxes = later;
+    for l in now {
+        if !ctx.hidden_locals.contains(&l.0) {
+            super::capvar_box_local(ctx, l);
+        }
     }
 }
 
