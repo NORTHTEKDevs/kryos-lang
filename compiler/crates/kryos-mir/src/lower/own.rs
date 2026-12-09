@@ -35,6 +35,10 @@ pub(super) struct OwnState {
     join_slots: HashMap<u32, (u32, usize)>,
     /// Join slots with a path whose tail could not be classified.
     unsure: HashSet<u32>,
+    /// Owned unnamed temps (join slot copies, block values, owned struct
+    /// slots) whose reference no consumer has taken over yet: the
+    /// statement-end temp pass releases each one that does not escape.
+    pub(super) owned_temps: HashSet<u32>,
 }
 
 /// Is `ty` one of the counted handle types the model covers?
