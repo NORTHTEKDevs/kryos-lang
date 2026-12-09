@@ -6762,7 +6762,7 @@ fn mark_owned_branch_arg(ctx: &mut LoweringContext, operand: &Operand, a: &ast::
     let container = ctx.locals.iter().any(|x| {
         x.id == *l && x.name.is_none() && matches!(x.ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. })
     });
-    if container && own::slot_fact(ctx, operand).unwrap_or_else(|| branch_value_is_fresh_ctx(ctx, a)) {
+    if container && own::slot_fact(ctx, operand) == Some(true) {
         ctx.owned_arg_slots.insert(l.0);
     }
 }
@@ -7025,54 +7025,6 @@ const BORROWING_CALL_ARGS: &[&str] = &[
     "kryos_fn_release_if_ne",
     "kryos_tuple_handle_release_if_ne",
 ];
-
-/// Does `src`'s definition, within this instruction window, match the
-/// "Borrow-to-own" container-get pattern -- `src = call kryos_map_get(_str)`
-/// (a map read whose VALUE type is itself str/array/map) immediately
-/// compensated by a retain call on `src`? Both codegen backends emit this
-/// exact pair (`lower_expr_to_rvalue`'s Map IndexAccess arm) whenever a map's
-/// value type is a container, precisely so the destination independently
-/// owns a reference instead of aliasing the map's own entry. If so, whatever
-/// this value is subsequently `Use`d into inherits that owned reference.
-fn is_retained_container_get(instructions: &[Instruction], src: LocalId) -> bool {
-    const RETAIN_FNS: &[&str] = &[
-        "kryos_string_retain",
-        "kryos_string_retain_opt",
-        "kryos_array_retain",
-        "kryos_array_retain_opt",
-        "kryos_map_retain",
-        "kryos_map_retain_opt",
-        "kryos_fn_retain",
-    ];
-    let mut defined_by_map_get = false;
-    let mut retained = false;
-    for inst in instructions {
-        if let Instruction::Assign { dest, value } = inst {
-            if *dest == src {
-                if let RValue::Call { func, .. } = value {
-                    if is_map_get_fn(func) {
-                        defined_by_map_get = true;
-                    }
-                }
-                // A tuple element read is retained the same way in MIR
-                // (FieldAccess lowering); backends retain struct field reads
-                // themselves, so a MIR retain on a Field temp is the tuple one.
-                if matches!(value, RValue::Field { .. }) {
-                    defined_by_map_get = true;
-                }
-                continue;
-            }
-            if let RValue::Call { func, args } = value {
-                if RETAIN_FNS.contains(&func.as_str())
-                    && args.iter().any(|a| matches!(a, Operand::Local(l) if *l == src))
-                {
-                    retained = true;
-                }
-            }
-        }
-    }
-    defined_by_map_get && retained
-}
 
 /// A runtime call that stores its value argument into a container.
 fn is_container_store_fn(func: &str) -> bool {
@@ -7608,7 +7560,7 @@ fn drop_unescaped_str_temps_window(
                             // `Use(Local(src))` two-hop alias case below), so
                             // it owns exactly what it holds.
                             || (is_map_get_fn(func)
-                                && is_retained_container_get(
+                                && own::retained_read(
                                     &ctx.current_instructions[inst_mark..],
                                     id,
                                 ))
@@ -7661,7 +7613,7 @@ fn drop_unescaped_str_temps_window(
                         // every branch handed the slot a fresh struct: this
                         // temp is its sole owner, like a call result.
                         ctx.owned_slot_temps.contains(&id.0)
-                            || is_retained_container_get(&ctx.current_instructions[inst_mark..], *src)
+                            || own::retained_read(&ctx.current_instructions[inst_mark..], *src)
                     }
                     _ => false,
                 };
@@ -8363,41 +8315,6 @@ fn drop_unescaped_str_temps_window(
 /// that someone else owns? A diverging branch (`return` / `throw`) counts.
 fn branch_value_is_fresh(e: &ast::Expr) -> bool {
     branch_value_is_fresh_in(e, &HashMap::<String, ()>::new(), &|_| false)
-}
-
-/// `branch_value_is_fresh` where a match arm whose whole body is a bare str /
-/// array / map / closure global counts too: the arm takes its own reference
-/// to it (`retain_global_arm`), as a block's tail name does.
-fn branch_value_is_fresh_ctx(ctx: &LoweringContext, e: &ast::Expr) -> bool {
-    // An arm naming an outer str / array / map / closure local takes its own
-    // reference too (`retain_outer_handle_arm`, G4 round 41).
-    if let ast::Expr::MatchExpr { arms, .. } = e {
-        return arms.iter().all(|a| match a.body.as_ref() {
-            ast::Expr::Identifier { name, .. }
-                if !pattern_binds(&a.pattern, name) && outer_handle_local(ctx, name, usize::MAX) =>
-            {
-                true
-            }
-            body => branch_value_is_fresh_ctx(ctx, body),
-        });
-    }
-    // G4 R51-2: the arm rule above holds for a `match` nested in an `if` /
-    // block branch too (`if c { match n { _ => a } } else { [n] }`): it was
-    // judged not fresh there, the `let` retained again, and the value leaked.
-    // G4 R51-4: a str / array / map read out of a struct field (`p.items`,
-    // `p.q.items`) is retained by the read itself (codegen `RValue::Field`),
-    // so the branch hands the slot a reference of its own; the `let` retained
-    // a second one (`if c { p.items } else { [n] }` leaked every evaluation).
-    let pred = |x: &ast::Expr| match x {
-        ast::Expr::MatchExpr { .. } => branch_value_is_fresh_ctx(ctx, x),
-        ast::Expr::Identifier { name, .. } => global_arm_retain(ctx, name).is_some(),
-        ast::Expr::FieldAccess { .. } => matches!(
-            struct_field_place_ty(ctx, x),
-            Some(MirType::Str | MirType::Array(_, _) | MirType::Map { .. })
-        ),
-        _ => false,
-    };
-    branch_value_is_fresh_in(e, &HashMap::<String, ()>::new(), &pred)
 }
 
 /// The type of a plain struct-field place `x.f.g` (a local followed by struct
@@ -9947,11 +9864,6 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 dup_array_kind = Some(array_elem_dup_kind(elem));
                             }
                         }
-                        let src_is_retained_get = ctx
-                            .locals
-                            .iter()
-                            .any(|l| l.id == *src && l.name.is_none())
-                            && is_retained_container_get(&ctx.current_instructions, *src);
                         // Ownership model: an owned temp (an `if` / `match`
                         // slot every path handed a reference, a retained read)
                         // is taken over by the binding.
@@ -9964,7 +9876,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             if src_owned {
                                 release_src_after_dup = true;
                             }
-                        } else if src_is_retained_get || src_owned {
+                        } else if src_owned {
                             // `let a = m[k]`: the map read already retained
                             // its temp for this binding; a second retain
                             // leaked one reference per read.
@@ -9972,9 +9884,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             && ctx.locals.iter().any(|l| l.id == *src && l.name.is_none())
                             && !own::recorded(ctx, *src)
                             && value.as_ref().is_some_and(|v| {
-                                matches!(v, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
-                                    && branch_value_is_fresh_ctx(ctx, v)
-                                    || matches!(src_ty, MirType::Function { .. })
+                                matches!(src_ty, MirType::Function { .. })
                                         && matches!(
                                             v,
                                             ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. } | ast::Expr::Block { .. }
@@ -11029,24 +10939,14 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     .unwrap_or(MirType::I64);
                                 // `acc = m[k]` / `acc = t.0`: the read already
                                 // retained its temp for this destination.
-                                let src_is_retained_get = ctx
-                                    .locals
-                                    .iter()
-                                    .any(|l| l.id == *src && l.name.is_none())
-                                    && is_retained_container_get(&ctx.current_instructions, *src);
                                 // `r = if c { g } else { [0] }`: every branch
                                 // handed the hidden slot a reference of its own
                                 // (take_tail_identifier), so `r` takes the slot
                                 // over, as `let` does (a retain leaked one
                                 // reference per assignment).
                                 // Ownership model: any owned temp source.
-                                let slot_owned = own::is_owned_temp(ctx, &Operand::Local(*src))
-                                    || retain_for_ty(&src_ty).is_some()
-                                        && ctx.locals.iter().any(|l| l.id == *src && l.name.is_none())
-                                        && !own::recorded(ctx, *src)
-                                        && matches!(value, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
-                                        && branch_value_is_fresh_ctx(ctx, value);
-                                if src_is_retained_get || slot_owned {
+                                let slot_owned = own::is_owned_temp(ctx, &Operand::Local(*src));
+                                if slot_owned {
                                 } else if let Some(rf) = retain_for_ty(&src_ty) {
                                     retain_container_src = Some(rf);
                                 } else if !is_copy_type(ctx, &src_ty)
@@ -22013,13 +21913,7 @@ fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand
             // consumer releases it (`fresh_branch_consumed`). The ownership
             // model's recorded slot decides; the shape rule only for a slot it
             // has no fact for.
-            let slot_owned = slot.is_some_and(|s| {
-                if own::recorded(ctx, s) {
-                    own::is_owned_temp(ctx, &Operand::Local(s))
-                } else {
-                    branch_value_is_fresh_ctx(ctx, expr)
-                }
-            });
+            let slot_owned = slot.is_some_and(|s| own::recorded(ctx, s) && own::is_owned_temp(ctx, &Operand::Local(s)));
             if fresh_branch
                 && ctx.locals.iter().any(|x| {
                     x.id == temp && matches!(x.ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. })
@@ -23261,7 +23155,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                             && (ctx.user_fn_names.contains(&func_name)
                                 && !ctx.builtin_fn_names.contains(&func_name)
                                 || BORROWING_CALL_ARGS.contains(&func_name.as_str()))
-                            && own::slot_fact(ctx, &operand).unwrap_or_else(|| branch_value_is_fresh_ctx(ctx, a))
+                            && own::slot_fact(ctx, &operand) == Some(true)
                         {
                             ctx.owned_arg_slots.insert(l.0);
                         }
@@ -28993,16 +28887,12 @@ fn retain_or_move_literal_element(ctx: &mut LoweringContext, e: &ast::Expr, op: 
         emit_value_share(ctx, *id);
         return true;
     }
-    // A closure FIELD read (`[mkh(i).f]`, `[hs[0].f]`): the struct drop
-    // releases function fields, so the slot takes its own reference. (An
-    // element read `fs[i]` is retained by the read itself.)
-    if matches!(e, ast::Expr::FieldAccess { .. }) && matches!(ty, MirType::Function { .. }) {
-        let sink = ctx.alloc_temp(MirType::I64);
-        ctx.emit(Instruction::Assign {
-            dest: sink,
-            value: RValue::Call { func: "kryos_fn_retain".to_string(), args: vec![op.clone()] },
-        });
-        return true;
+    // A str / array / map / closure element: the ownership model's store
+    // consumer (an owned operand moves in, a borrowed one -- a name, a param,
+    // a closure field read, `push`'s receiver -- is retained for the slot).
+    // A closure field read's partial-move mark is undone by the caller.
+    if own::consume_store(ctx, op) {
+        return matches!(e, ast::Expr::FieldAccess { .. }) && matches!(ty, MirType::Function { .. });
     }
     if !matches!(e, ast::Expr::Identifier { .. }) {
         return false;
@@ -29015,38 +28905,9 @@ fn retain_or_move_literal_element(ctx: &mut LoweringContext, e: &ast::Expr, op: 
         emit_value_share(ctx, *id);
         return false;
     }
-    // Same for a str/array/map: the slot is the new owner, so a param or a
-    // borrowed alias is retained too (`fn tw(x: str) -> [str] { return [x, x] }`
-    // double-freed `x` on both backends).
     let borrowed = ctx.param_locals.contains(&id.0) || ctx.borrowed_locals.contains(&id.0);
-    if borrowed
-        && !matches!(ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. } | MirType::Function { .. })
-    {
-        return false;
-    }
-    let retain_fn = match ty {
-        // A closure value: array drops release function elements, so the
-        // slot needs its own reference (`[g, g]` released g's env three
-        // times -- the local's drop plus one per slot).
-        MirType::Function { .. } => Some("kryos_fn_retain"),
-        MirType::Str => Some("kryos_string_retain"),
-        MirType::Array(_, _) => Some("kryos_array_retain"),
-        MirType::Map { .. } => Some("kryos_map_retain"),
-        MirType::Struct(_) | MirType::Enum(_) => {
-            ctx.partial_moved_locals.insert(id.0);
-            None
-        }
-        _ => None,
-    };
-    if let Some(f) = retain_fn {
-        let scratch = ctx.alloc_temp(MirType::I64);
-        ctx.emit(Instruction::Assign {
-            dest: scratch,
-            value: RValue::Call {
-                func: f.into(),
-                args: vec![op.clone()],
-            },
-        });
+    if !borrowed && matches!(ty, MirType::Struct(_) | MirType::Enum(_)) {
+        ctx.partial_moved_locals.insert(id.0);
     }
     false
 }

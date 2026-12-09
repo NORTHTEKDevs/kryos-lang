@@ -108,6 +108,19 @@ pub(super) fn push_of_owned_temp(ctx: &LoweringContext, rv: &RValue) -> bool {
             if is_unnamed(ctx, *r) && local_own(ctx, *r, 0) == Own::Owned))
 }
 
+/// Producer fact over an instruction window (the statement-end temp pass,
+/// which sees instructions after the fact): is `src` a raw map get or a tuple
+/// field read followed by a retain of it, i.e. a read that took its own
+/// reference? (Struct field reads are retained by the backends themselves.)
+pub(super) fn retained_read(insts: &[Instruction], src: LocalId) -> bool {
+    let defined_by_read = insts.iter().any(|i| {
+        matches!(i, Instruction::Assign { dest, value } if *dest == src
+            && (matches!(value, RValue::Field { .. })
+                || matches!(value, RValue::Call { func, .. } if is_map_get_fn(func))))
+    });
+    defined_by_read && retains(insts, src)
+}
+
 /// Ownership of what local `l` holds at this point of the current block.
 fn local_own(ctx: &LoweringContext, l: LocalId, depth: u32) -> Own {
     if let Some(o) = ctx.own.temp_own.get(&l.0) {
@@ -176,6 +189,25 @@ pub(super) fn slot_fact(ctx: &LoweringContext, op: &Operand) -> Option<bool> {
         }
     }
     None
+}
+
+/// The STORE consumer (a literal component, a `push` value, an index / field
+/// store, an enum payload, a capture): the container ends up holding one
+/// reference of its own. An owned operand is moved in; a borrowed one is
+/// retained for the container. Returns false for a type outside the model
+/// (the caller keeps its own rule).
+pub(super) fn consume_store(ctx: &mut LoweringContext, op: &Operand) -> bool {
+    let Operand::Local(l) = op else { return false };
+    let Some(ty) = local_ty(ctx, *l) else { return false };
+    let Some(rf) = retain_for_ty(&ty) else { return false };
+    if local_own(ctx, *l, 0) == Own::Borrowed {
+        let sink = ctx.alloc_temp(MirType::I64);
+        ctx.emit(Instruction::Assign {
+            dest: sink,
+            value: RValue::Call { func: rf.to_string(), args: vec![op.clone()] },
+        });
+    }
+    true
 }
 
 /// A point in the instruction stream: (current block, instruction index).
