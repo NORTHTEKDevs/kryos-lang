@@ -39,6 +39,38 @@ pub(super) struct OwnState {
     /// slots) whose reference no consumer has taken over yet: the
     /// statement-end temp pass releases each one that does not escape.
     pub(super) owned_temps: HashSet<u32>,
+    /// Locals whose value is the caller's (A20 value copies): the current
+    /// function's parameters (a closure's captures are its parameters) and
+    /// the entry copy a written-through parameter is rebound to, which still
+    /// shares the caller's arrays. Keyed by MIR local, so a later `let` of
+    /// the same name is a local of its own.
+    param_origin: HashSet<u32>,
+    /// Parameter names whose entry copy (`vcopy_param_entry_copies`) has not
+    /// been bound yet: the next local of that name inherits the origin.
+    pending_param_copy: HashSet<String>,
+}
+
+/// Record `l` as one of the current function's parameters.
+pub(super) fn set_param_origin(ctx: &mut LoweringContext, l: LocalId) {
+    ctx.own.param_origin.insert(l.0);
+}
+
+/// The entry copy of parameter `name` is about to be bound.
+pub(super) fn expect_param_copy(ctx: &mut LoweringContext, name: &str) {
+    ctx.own.pending_param_copy.insert(name.to_string());
+}
+
+/// A named local was allocated: the pending entry copy of that name takes
+/// the parameter's origin.
+pub(super) fn note_named_local(own: &mut OwnState, name: &str, l: LocalId) {
+    if own.pending_param_copy.remove(name) {
+        own.param_origin.insert(l.0);
+    }
+}
+
+/// Does `l` hold the caller's value (a parameter or its entry copy)?
+pub(super) fn is_param_origin(ctx: &LoweringContext, l: LocalId) -> bool {
+    ctx.own.param_origin.contains(&l.0)
 }
 
 /// Is `ty` one of the counted handle types the model covers?

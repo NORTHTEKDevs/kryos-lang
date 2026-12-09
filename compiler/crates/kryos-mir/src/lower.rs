@@ -160,9 +160,6 @@ pub struct LoweringContext {
     /// `collect_write_roots`), the "can be written" half of the value-copy
     /// rule (`vcopy_rewrite_stmt`).
     write_roots: HashSet<String>,
-    /// Local ids of the current function's parameters (a `return` of a place
-    /// rooted at one hands the caller its own storage, see `vcopy_rewrite_stmt`).
-    vcopy_param_ids: HashSet<u32>,
     /// One-shot: the next statement / match is already value-copy rewritten.
     vcopy_suppress: bool,
     vcopy_arms_done: bool,
@@ -172,8 +169,6 @@ pub struct LoweringContext {
     /// not copied (see `vcopy_moved_last_use`).
     vcopy_live: HashMap<kryos_errors::Span, HashSet<String>>,
     vcopy_captured: HashSet<String>,
-    /// Parameters whose entry copy shares the caller's arrays (`pcopy_wrap`).
-    vcopy_pcopied: HashSet<String>,
     vcopy_cur_stmt: Option<kryos_errors::Span>,
     /// The variable a plain `x = ..` statement being lowered assigns: an array
     /// concatenation reading `x` itself need not copy its elements (the old
@@ -391,9 +386,6 @@ pub struct LoweringContext {
     /// as a `let mut` scalar's variable box; its frame registers each as that
     /// box so a closure it builds shares it (`|| { return || x }`).
     pending_capvar_params: HashSet<String>,
-    /// G4 round 46: per `__lambda_N`, the captures its body rebinds (the
-    /// closure owns them by move). `push` on one returns the capture itself.
-    owned_caps_by_fn: HashMap<String, HashSet<String>>,
     /// The param locals of those captures in the function being lowered. Also
     /// in `borrowed_locals`; kept apart because the env does own the struct,
     /// so a field store through one still releases the field's old value.
@@ -664,12 +656,10 @@ impl LoweringContext {
             synthesized_eq_helpers: HashSet::new(),
             vcopy_snapshot: false,
             write_roots: HashSet::new(),
-            vcopy_param_ids: HashSet::new(),
             vcopy_suppress: false,
             vcopy_arms_done: false,
             vcopy_live: HashMap::new(),
             vcopy_captured: HashSet::new(),
-            vcopy_pcopied: HashSet::new(),
             vcopy_cur_stmt: None,
             concat_assign_target: None,
             vcopy_alias: HashMap::new(),
@@ -717,7 +707,6 @@ impl LoweringContext {
             pending_env_owned_captures: HashSet::new(),
             pending_env_rebound_captures: HashSet::new(),
             pending_capvar_params: HashSet::new(),
-            owned_caps_by_fn: HashMap::new(),
             env_owned_locals: HashSet::new(),
             owned_tuple_old_reads: HashSet::new(),
             pending_self_recursive_name: None,
@@ -862,6 +851,9 @@ impl LoweringContext {
     fn alloc_local(&mut self, name: Option<String>, ty: MirType, mutable: bool) -> LocalId {
         let id = LocalId(self.next_local);
         self.next_local += 1;
+        if let Some(n) = &name {
+            own::note_named_local(&mut self.own, n, id);
+        }
         self.locals.push(MirLocal {
             id,
             name,
@@ -1254,10 +1246,8 @@ impl LoweringContext {
             param_locals: std::mem::take(&mut self.param_locals),
             partial_moved_locals: std::mem::take(&mut self.partial_moved_locals),
             write_roots: std::mem::take(&mut self.write_roots),
-            vcopy_param_ids: std::mem::take(&mut self.vcopy_param_ids),
             vcopy_live: std::mem::take(&mut self.vcopy_live),
             vcopy_captured: std::mem::take(&mut self.vcopy_captured),
-            vcopy_pcopied: std::mem::take(&mut self.vcopy_pcopied),
             vcopy_cur_stmt: self.vcopy_cur_stmt.take(),
             concat_assign_target: self.concat_assign_target.take(),
             vcopy_alias: std::mem::take(&mut self.vcopy_alias),
@@ -1296,10 +1286,8 @@ impl LoweringContext {
         self.loop_hold_depths = state.loop_hold_depths;
         self.owned_tuple_old_reads = state.owned_tuple_old_reads;
         self.write_roots = state.write_roots;
-        self.vcopy_param_ids = state.vcopy_param_ids;
         self.vcopy_live = state.vcopy_live;
         self.vcopy_captured = state.vcopy_captured;
-        self.vcopy_pcopied = state.vcopy_pcopied;
         self.vcopy_cur_stmt = state.vcopy_cur_stmt;
         self.concat_assign_target = state.concat_assign_target;
         self.vcopy_alias = state.vcopy_alias;
@@ -1342,11 +1330,8 @@ struct FunctionState {
     param_locals: HashSet<u32>,
     partial_moved_locals: HashSet<u32>,
     write_roots: HashSet<String>,
-    vcopy_param_ids: HashSet<u32>,
     vcopy_live: HashMap<kryos_errors::Span, HashSet<String>>,
     vcopy_captured: HashSet<String>,
-    /// Parameters whose entry copy shares the caller's arrays (`pcopy_wrap`).
-    vcopy_pcopied: HashSet<String>,
     vcopy_cur_stmt: Option<kryos_errors::Span>,
     /// The variable a plain `x = ..` statement being lowered assigns: an array
     /// concatenation reading `x` itself need not copy its elements (the old
@@ -5321,8 +5306,9 @@ pub fn lower_function(
             MirParam { local, ty }
         })
         .collect();
-    ctx.vcopy_param_ids = mir_params.iter().map(|p| p.local.0).collect();
-    ctx.vcopy_pcopied.clear();
+    for p in &mir_params {
+        own::set_param_origin(ctx, p.local);
+    }
     // A parameter the body writes through is the body's own value copy
     // (`vcopy_rewrite_stmt`): `fn inc(self: S) { self.x = .. }` started as an
     // alias of the caller's value on the JIT.
@@ -5542,7 +5528,7 @@ pub fn lower_function(
                 && !name.starts_with("__")
                 && !vcopy_ret_exempt(&ctx.cur_fn_name)
                 && find_local_by_name(ctx, name).is_some_and(|l| {
-                    ctx.vcopy_param_ids.contains(&l.0)
+                    own::is_param_origin(ctx, l)
                         && ctx.locals.iter().any(|x| x.id == l && vcopy_ty(ctx, &x.ty))
                 }) =>
         {
@@ -19095,8 +19081,7 @@ fn a20_owned_local_path(ctx: &mut LoweringContext, path: &ast::Expr) -> bool {
                 cur = object;
             }
             ast::Expr::Identifier { name, .. } => {
-                return find_local_by_name(ctx, name).is_some_and(|id| !ctx.vcopy_param_ids.contains(&id.0))
-                    && !ctx.vcopy_pcopied.contains(name.as_str())
+                return find_local_by_name(ctx, name).is_some_and(|id| !own::is_param_origin(ctx, id))
                     && !ctx.mutable_globals.contains_key(name.as_str())
                     && !ctx.vcopy_captured.contains(name.as_str());
             }
@@ -19716,7 +19701,7 @@ fn vcopy_moved_last_use(ctx: &LoweringContext, place: &ast::Expr) -> bool {
         return false;
     }
     match find_local_by_name(ctx, name) {
-        Some(id) if !ctx.vcopy_param_ids.contains(&id.0) => {}
+        Some(id) if !own::is_param_origin(ctx, id) => {}
         _ => return false,
     }
     ctx.vcopy_live.get(&span).is_some_and(|live| !live.contains(name))
@@ -20089,7 +20074,7 @@ fn vcopy_param_entry_copies(
             continue;
         }
         let value = pcopy_wrap(ctx, ast::Expr::Identifier { name: p.name.clone(), span: p.span }, &mp.ty);
-        ctx.vcopy_pcopied.insert(p.name.clone());
+        own::expect_param_copy(ctx, &p.name);
         lets.push(ast::Stmt::Let { name: p.name.clone(), mutable: true, ty: None, value: Some(value), pattern: None, span: p.span });
     }
     if lets.is_empty() {
@@ -20320,7 +20305,6 @@ fn vcopy_rewrite_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> bool {
             // that parameter's own buffer, as `let r = push(a, v)  return r`.
             let shape = vcopy_place_root(v).is_some()
                 || matches!(v, ast::Expr::Block { .. } | ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
-                || vcopy_owned_push(ctx, v)
                 || vcopy_push_target(ctx, v).is_some_and(|a| vcopy_is_place(ctx, a));
             if shape && vcopy_ret_from_caller(ctx, v) {
                 let vty = infer_expr_type(ctx, v);
@@ -20388,14 +20372,6 @@ fn vcopy_is_place(ctx: &LoweringContext, e: &ast::Expr) -> bool {
 /// shares a builtin's name (`__kry_shadow_<name>`, G4 round 46).
 fn vcopy_ret_exempt(fn_name: &str) -> bool {
     fn_name.starts_with("__") && !fn_name.starts_with("__lambda_") && !fn_name.starts_with(kryos_errors::SHADOW_PREFIX)
-}
-
-/// The builtin `push(x, v)` / `x.push(v)` on a capture the current closure
-/// owns (rebinds): its value is the capture's own buffer.
-fn vcopy_owned_push(ctx: &LoweringContext, e: &ast::Expr) -> bool {
-    let Some(arr) = vcopy_push_target(ctx, e) else { return false };
-    let Some(owned) = ctx.owned_caps_by_fn.get(&ctx.cur_fn_name) else { return false };
-    vcopy_place_root(arr).is_some_and(|r| owned.contains(r))
 }
 
 /// The array the builtin `push(x, v)` / `x.push(v)` appends to: the call's
@@ -20634,13 +20610,11 @@ fn vcopy_ret_components_in(ctx: &mut LoweringContext, e: &ast::Expr, literals: b
 }
 
 /// Does returning `e` hand the caller a value it already holds: a place rooted
-/// at a parameter (a closure's capture included) or a mutable global, an
-/// owned capture's `push`, or a block / `if` / `match` with such a tail?
+/// at a parameter (a closure's capture included) or a mutable global, a
+/// `push` on such a place, or a block / `if` / `match` with such a tail?
 fn vcopy_ret_from_caller(ctx: &LoweringContext, e: &ast::Expr) -> bool {
-    if vcopy_owned_push(ctx, e) {
-        return true;
-    }
-    // G4 R50-3: `push` on a place the caller holds returns that place.
+    // G4 R50-3: `push` on a place the caller holds returns that place (a
+    // capture the closure owns by move is one of its parameters, G4 round 46).
     if let Some(arr) = vcopy_push_target(ctx, e) {
         return vcopy_is_place(ctx, arr) && vcopy_ret_from_caller(ctx, arr);
     }
@@ -20651,9 +20625,10 @@ fn vcopy_ret_from_caller(ctx: &LoweringContext, e: &ast::Expr) -> bool {
     let Some(root) = vcopy_place_root(e) else { return false };
     let root = vcopy_resolve_alias(ctx, root);
     // G4 R51-1: a parameter the body writes through is rebound to its entry
-    // copy (`vcopy_param_entry_copies`), which still shares the caller's arrays.
+    // copy (`vcopy_param_entry_copies`), which still shares the caller's
+    // arrays: the copy carries the parameter's origin.
     match find_local_by_name(ctx, root.as_str()) {
-        Some(id) => ctx.vcopy_param_ids.contains(&id.0) || ctx.vcopy_pcopied.contains(root.as_str()),
+        Some(id) => own::is_param_origin(ctx, id),
         None => ctx.mutable_globals.contains_key(root.as_str()),
     }
 }
@@ -24870,7 +24845,6 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             ctx.keep_closure_locals_once = true;
             ctx.pending_env_owned_captures = struct_capture_fields.keys().cloned().collect();
             ctx.pending_env_rebound_captures = mutated_captures.iter().cloned().collect();
-            ctx.owned_caps_by_fn.insert(lambda_name.clone(), mutated_captures.iter().cloned().collect());
             let mut mir_func =
                 lower_function(ctx, &lambda_name, &all_params, effective_ret, &body_block);
             ctx.restore_function_state(saved);
