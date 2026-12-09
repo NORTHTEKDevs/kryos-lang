@@ -1,0 +1,103 @@
+// expect-out: [[100, 200], [101, 201]] | [[100, 200], [101, 201]] | 2 | 3 | [[100, 200], [101, 201]] | [[100, 200], [101, 201]] | 2 | 7 | [[100, 200], [101, 201]] | [[100, 200], [101, 201]] | [[100, 200], [101, 201]] | [4] [111, 222] [4]
+// free-diag: 1
+// G4 round 52 F1: a `let` inside an `if` / `elif` / `else` branch block used as a value was dropped
+// after the join, on every path and every iteration, freeing a recycled array header (use-after-free:
+// `keep` printed `[111, 222]`). Every value-position block is its own drop scope.
+struct P { items: [i64] }
+
+fn s26() {
+    let mut keep: [[i64]] = []
+    let mut i = 0
+    while i < 2 {
+        let u = if i == 0 { let xs = [10, 20]  len(xs) } else { 7 }
+        keep = push(keep, [100 + i, 200 + i])
+        i = i + 1
+    }
+    let j1 = [111, 222]
+    println(keep)
+}
+
+fn s31() {
+    let mut keep: [[i64]] = []
+    let mut i = 0
+    while i < 2 {
+        let u = if i == 0 { let q = P { items: [10, 20] }  len(q.items) } else { 7 }
+        keep = push(keep, [100 + i, 200 + i])
+        i = i + 1
+    }
+    let j1 = [111, 222]
+    println(keep)
+}
+
+fn s22(other: [i64]) {
+    let mut keep: [[i64]] = []
+    let mut i = 0
+    while i < 2 {
+        let u = if i % 2 == 0 { let p = P { items: [10 + i, 20] }  p.items } else { other }
+        keep = push(keep, [100 + i, 200 + i])
+        println(len(u))
+        i = i + 1
+    }
+    let j1 = [111, 222]
+    println(keep)
+}
+
+fn s30() {
+    let mut keep: [[i64]] = []
+    let mut i = 0
+    while i < 2 {
+        let mut u = 0
+        u = if i == 0 { let ys = [10, 20]  len(ys) } else { 7 }
+        keep = push(keep, [100 + i, 200 + i])
+        i = i + 1
+    }
+    let j1 = [111, 222]
+    println(keep)
+}
+
+fn s32() {
+    let mut keep: [[i64]] = []
+    let mut i = 0
+    while i < 2 {
+        println(if i == 0 { let ys = [10, 20]  len(ys) } else { 7 })
+        keep = push(keep, [100 + i, 200 + i])
+        i = i + 1
+    }
+    let j1 = [111, 222]
+    println(keep)
+}
+
+fn s33() {
+    let mut keep: [[i64]] = []
+    let mut i = 0
+    while i < 2 {
+        let u = if i == 5 { 5 } elif i == 0 { let ys = [10, 20]  len(ys) } else { 7 }
+        keep = push(keep, [100 + i, 200 + i])
+        i = i + 1
+    }
+    let j1 = [111, 222]
+    println(keep)
+}
+
+fn s38() {
+    let mut keep: [[i64]] = []
+    for i in 0..2 {
+        let u = if i == 0 { let ys = [10, 20]  len(ys) } else { 7 }
+        keep = push(keep, [100 + i, 200 + i + u - u])
+    }
+    let j1 = [111, 222]
+    println(keep)
+}
+
+fn main() {
+    let xs = [4]
+    s26()
+    s31()
+    s22([9, 9, 9])
+    s30()
+    s32()
+    s33()
+    s38()
+    let j1 = [111, 222]
+    println("{xs} {j1} {xs}")
+}

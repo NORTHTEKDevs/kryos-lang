@@ -14385,3 +14385,5 @@ Per the finish plan the round-by-round loop stops here: r52's findings are folde
 - New gate: `tests/ownership_matrix_gate.sh` (176 rows x 3 legs: value on a normal run, KRYOS_FREE_DIAG double free, KRYOS_MEMSTATS live counts equal at 200 vs 400 iterations), ratchet `tests/ownership_matrix/EXPECTED_RED.txt` (baseline 501 red legs, 160 of 176 rows). `tools/ownership_matrix/isolate.py <row>` attributes a red row to its consumers.
 - Runtime diagnostics: KRYOS_MEMSTATS now also dumps at exit (atexit, only when set); `kryos_string_concat` counts its allocation (str live counts went negative on interpolation).
 
+
+- Task 2 Step 3b (G4-R52-1 F1 UAF) fixed in lower_block_as_value: branch blocks drop their own locals on their own path. Fixture r53_if_branch_let_drop RED->GREEN on JIT/CL/LL. Note: matrix if_let_side rows never reproduced F1 (red set unchanged), so the zero_holes fixture is the gate for it.

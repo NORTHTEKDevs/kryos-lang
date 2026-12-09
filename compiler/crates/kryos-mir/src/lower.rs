@@ -6539,7 +6539,15 @@ fn lower_block_as_value(ctx: &mut LoweringContext, stmts: &[ast::Stmt], result_l
     // read a value freed on the previous iteration). Statement blocks
     // already hide their names; every lookup of a source name skips hidden
     // locals (visible_local).
-    hide_scope_locals(ctx, scope_start);
+    //
+    // It is also its own DROP scope (G4 round 52 F1): `if c { let xs = [..]
+    // len(xs) } else { 7 }` only hid `xs`, so the enclosing statement scope
+    // dropped it after the join, on every path and every iteration -- on the
+    // `else` path that freed a stale (recycled) array header, a use-after-free.
+    // The tail is already stored in `result_local`, so the block's own locals
+    // are released here, at the end of this path only (as `Expr::Block` and
+    // match arms do). emit_named_scope_drops also hides the names.
+    emit_named_scope_drops(ctx, scope_start);
 }
 
 /// Name prefix of a `let mut` scalar's own capture box (`capvar_box_after_let`).
