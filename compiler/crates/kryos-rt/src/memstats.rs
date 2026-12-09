@@ -84,7 +84,7 @@ pub fn note_arr_new(bytes: i64) {
     let c = ARR_NEW.fetch_add(1, Ordering::Relaxed) + 1;
     ARR_B.fetch_add(bytes as u64, Ordering::Relaxed);
     add_bytes(bytes);
-    if c % 500_000 == 0 {
+    if c.is_multiple_of(500_000) {
         dump();
     }
 }
@@ -133,7 +133,7 @@ pub fn note_str_new(bytes: i64) {
     STR_B.fetch_add(bytes as u64, Ordering::Relaxed);
     add_bytes(bytes);
     // Periodic dump on string-heavy workloads (arrays already had one).
-    if c % 500_000 == 0 {
+    if c.is_multiple_of(500_000) {
         dump();
     }
 }

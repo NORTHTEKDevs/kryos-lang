@@ -1127,10 +1127,6 @@ fn run_annotated_tests_internal(
 
     kryos_rt::set_test_mode(false);
 
-    // Release the mutable borrows `record` holds on the tallies and `results`
-    // so the report can read them.
-    drop(record);
-
     TestReport {
         total: results.len(),
         passed,

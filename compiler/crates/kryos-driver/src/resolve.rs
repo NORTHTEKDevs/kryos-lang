@@ -22,6 +22,12 @@ use kryos_errors::Diagnostic;
 use kryos_lexer::Lexer;
 use kryos_parser::parse;
 
+/// Diagnostics helper (`kryos doctor`): where the stdlib would resolve for a
+/// file in the current working directory. Same order as real imports.
+pub fn resolve_stdlib_dir_for_diagnostics() -> Option<PathBuf> {
+    find_stdlib_dir(Path::new("."))
+}
+
 /// Locate the Kryos stdlib directory.
 ///
 /// Search order:
@@ -29,12 +35,6 @@ use kryos_parser::parse;
 /// 2. `<exe_dir>/stdlib` or `<exe_dir>/../stdlib` (distribution layouts).
 /// 3. Walk up from `CARGO_MANIFEST_DIR` (compile-time) to find `stdlib/`.
 /// 4. Walk up from `importing_file` to find `stdlib/`.
-/// Diagnostics helper (`kryos doctor`): where the stdlib would resolve for a
-/// file in the current working directory. Same order as real imports.
-pub fn resolve_stdlib_dir_for_diagnostics() -> Option<PathBuf> {
-    find_stdlib_dir(Path::new("."))
-}
-
 fn find_stdlib_dir(importing_file: &Path) -> Option<PathBuf> {
     find_stdlib_dir_impl(importing_file, true)
 }
@@ -388,7 +388,7 @@ thread_local! {
     /// edit to an imported module (or a different stdlib directory) can never be
     /// answered with an artifact built from the old text (B8).
     static READ_SOURCES: RefCell<std::collections::BTreeMap<String, u64>> =
-        RefCell::new(std::collections::BTreeMap::new());
+        const { RefCell::new(std::collections::BTreeMap::new()) };
 }
 
 /// Forget the module files recorded so far. Call at the start of a compile.
@@ -1996,13 +1996,12 @@ fn rename_stmt_scoped(s: &mut Stmt, map: &HashMap<String, String>, shadowed: &Ha
 
 fn rename_expr_scoped(e: &mut Expr, map: &HashMap<String, String>, shadowed: &HashSet<String>) {
     match e {
-        Expr::Identifier { name, .. } => {
-            if !shadowed.contains(name.as_str()) {
+        Expr::Identifier { name, .. }
+            if !shadowed.contains(name.as_str()) => {
                 if let Some(new) = map.get(name) {
                     *name = new.clone();
                 }
             }
-        }
         Expr::FieldAccess { object, .. } => rename_expr_scoped(object, map, shadowed),
         Expr::IndexAccess { object, index, .. } => {
             rename_expr_scoped(object, map, shadowed);

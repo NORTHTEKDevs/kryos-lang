@@ -175,7 +175,7 @@ fn rvalue_is_effect_free(
         RValue::Call { func, args } => {
             verified.contains(func.as_str())
                 || is_read_only_builtin(func)
-                || (is_first_arg_mutator(func) && args.first().is_some_and(|a| is_fresh(a)))
+                || (is_first_arg_mutator(func) && args.first().is_some_and(is_fresh))
         }
         RValue::CallIndirect { .. } | RValue::VtableCall { .. } => false,
         RValue::Comptime(inner) => rvalue_is_effect_free(inner, verified, is_fresh),

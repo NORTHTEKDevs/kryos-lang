@@ -124,6 +124,7 @@ pub struct LoweringContext {
     /// (`extract_type_bindings`), then substitute the return. Without it,
     /// `to_string(box_of_f64.get())` inferred the erased i64 slot (the method
     /// is lowered once under the base name) and printed raw f64 bits.
+    #[allow(clippy::type_complexity)]
     impl_method_generic_info:
         HashMap<(String, String), (Vec<String>, Option<ast::TypeExpr>, Option<ast::TypeExpr>)>,
     /// Generic enum templates: enum_name -> (generic_params, AST enum variants).
@@ -1425,11 +1426,10 @@ fn inject_budget_frames(func: &mut MirFunction, annotations: &[ast::Annotation])
 fn collect_budget_bodies(decls: &[ast::Decl], out: &mut HashMap<kryos_errors::Span, Vec<ast::Annotation>>) {
     for d in decls {
         match d {
-            ast::Decl::Function { annotations, body: Some(body), .. } => {
-                if annotations.iter().any(|a| a.name == "budget") {
+            ast::Decl::Function { annotations, body: Some(body), .. }
+                if annotations.iter().any(|a| a.name == "budget") => {
                     out.insert(body.span, annotations.clone());
                 }
-            }
             ast::Decl::Impl { methods, .. } | ast::Decl::Trait { methods, .. } => {
                 collect_budget_bodies(methods, out);
             }
@@ -2173,7 +2173,7 @@ pub fn lower_module_with_lambda_params(
                         let body_operates_on_self = has_self
                             && body
                                 .as_ref()
-                                .is_some_and(|b| generic_instance_method_needs_body_monomorph(b));
+                                .is_some_and(generic_instance_method_needs_body_monomorph);
                         let is_ctor_instance_method = has_self
                             && (instance_ret_needs_monomorphization(ret_ty, &impl_generic_names)
                                 || has_generic_value_param
@@ -3118,6 +3118,7 @@ fn nt_field_needs(env: &CoerceEnv, x: &MirType, y: &MirType) -> bool {
 
 /// Emit the conversion of the local `e` (type `a`) into type `b` inside a generated
 /// helper; returns the local holding the result.
+#[allow(clippy::too_many_arguments)]
 fn nt_conv_field(
     env: &CoerceEnv,
     e: LocalId,
@@ -3257,6 +3258,7 @@ fn nt_conv_fn(env: &CoerceEnv, a: &MirType, b: &MirType, generated: &mut Vec<Mir
                     default: BlockId(nv as u32 + 1),
                 },
             }];
+            #[allow(clippy::needless_range_loop)] // k is also the variant tag and block id
             for k in 0..nv {
                 let mut insts: Vec<Instruction> = Vec::new();
                 let mut ops: Vec<Operand> = Vec::new();
@@ -3509,7 +3511,7 @@ fn inst_slots(inst: &Instruction, locals: &[MirLocal], declared: Option<&MirType
     out
 }
 
-fn slot_operand<'a>(inst: &'a mut Instruction, at: SlotAt) -> Option<&'a mut Operand> {
+fn slot_operand(inst: &mut Instruction, at: SlotAt) -> Option<&mut Operand> {
     match (inst, at) {
         (Instruction::Assign { value: RValue::Call { args, .. }, .. }, SlotAt::CallArg(k)) => args.get_mut(k),
         (Instruction::Assign { value: RValue::CallIndirect { args, .. }, .. }, SlotAt::IndirectArg(k)) => args.get_mut(k),
@@ -4425,8 +4427,6 @@ fn keep_closures_passed_to_escaping_params(functions: &mut [MirFunction]) {
     }
 }
 
-/// Lower a single AST function declaration to a `MirFunction`.
-
 // ---------------------------------------------------------------------------
 // Debug drop-site tagging (KRYOS_MIR_DROP_TAGS=<out.tsv> at compile time).
 // Every inserted Drop / reassignment-release is preceded by a
@@ -5074,7 +5074,7 @@ fn assign_per_branch(target: &ast::Expr, value: &ast::Expr) -> Option<ast::Stmt>
                 target: target.clone(),
                 op: ast::AssignOp::Assign,
                 value: expr.clone(),
-                span: span.clone(),
+                span: *span,
             },
             ast::Stmt::Return { .. } | ast::Stmt::Throw { .. } => last.clone(),
             ast::Stmt::If { condition, then_block, elif_clauses, else_block, span } => {
@@ -5087,14 +5087,14 @@ fn assign_per_branch(target: &ast::Expr, value: &ast::Expr) -> Option<ast::Stmt>
                     then_block: assign_block(target, then_block)?,
                     elif_clauses: elifs,
                     else_block: Some(assign_block(target, else_block.as_ref()?)?),
-                    span: span.clone(),
+                    span: *span,
                 }
             }
             _ => return None,
         };
         let mut stmts = init.to_vec();
         stmts.push(last);
-        Some(ast::Block { stmts, span: b.span.clone() })
+        Some(ast::Block { stmts, span: b.span })
     }
     match value {
         ast::Expr::IfExpr { condition, then_branch, else_branch, span } => Some(ast::Stmt::If {
@@ -5102,7 +5102,7 @@ fn assign_per_branch(target: &ast::Expr, value: &ast::Expr) -> Option<ast::Stmt>
             then_block: assign_block(target, then_branch)?,
             elif_clauses: vec![],
             else_block: Some(assign_block(target, else_branch.as_ref()?)?),
-            span: span.clone(),
+            span: *span,
         }),
         ast::Expr::MatchExpr { subject, arms, span } => {
             let mut out = Vec::with_capacity(arms.len());
@@ -5110,26 +5110,26 @@ fn assign_per_branch(target: &ast::Expr, value: &ast::Expr) -> Option<ast::Stmt>
                 let block = match a.body.as_ref() {
                     ast::Expr::Block { block, .. } => block.clone(),
                     other => ast::Block {
-                        stmts: vec![ast::Stmt::Expr { expr: other.clone(), span: a.span.clone() }],
-                        span: a.span.clone(),
+                        stmts: vec![ast::Stmt::Expr { expr: other.clone(), span: a.span }],
+                        span: a.span,
                     },
                 };
                 let block = assign_block(target, &block)?;
                 out.push(ast::MatchArm {
                     pattern: a.pattern.clone(),
                     guard: a.guard.clone(),
-                    body: Box::new(ast::Expr::Block { block, span: a.span.clone() }),
-                    span: a.span.clone(),
+                    body: Box::new(ast::Expr::Block { block, span: a.span }),
+                    span: a.span,
                 });
             }
             Some(ast::Stmt::Expr {
-                expr: ast::Expr::MatchExpr { subject: subject.clone(), arms: out, span: span.clone() },
-                span: span.clone(),
+                expr: ast::Expr::MatchExpr { subject: subject.clone(), arms: out, span: *span },
+                span: *span,
             })
         }
         ast::Expr::Block { block, span } => Some(ast::Stmt::Expr {
-            expr: ast::Expr::Block { block: assign_block(target, block)?, span: span.clone() },
-            span: span.clone(),
+            expr: ast::Expr::Block { block: assign_block(target, block)?, span: *span },
+            span: *span,
         }),
         _ => None,
     }
@@ -5470,19 +5470,19 @@ pub fn lower_function(
                     expr: expr @ (ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. } | ast::Expr::Block { .. }),
                     span,
                 } => {
-                    Some(ast::Stmt::Return { value: Some(expr.clone()), span: span.clone() })
+                    Some(ast::Stmt::Return { value: Some(expr.clone()), span: *span })
                 }
                 ast::Stmt::Expr { expr, span } => {
-                    return_per_branch(ctx, expr).map(|_| ast::Stmt::Return { value: Some(expr.clone()), span: span.clone() })
+                    return_per_branch(ctx, expr).map(|_| ast::Stmt::Return { value: Some(expr.clone()), span: *span })
                 }
-                _ => block_returning(ctx, &ast::Block { stmts: vec![last.clone()], span: body.span.clone() })
+                _ => block_returning(ctx, &ast::Block { stmts: vec![last.clone()], span: body.span })
                     .and_then(|b| b.stmts.into_iter().next()),
             };
             match new_last {
                 Some(s) => {
                     let mut stmts = body.stmts.clone();
                     *stmts.last_mut().unwrap() = s;
-                    per_branch_body = ast::Block { stmts, span: body.span.clone() };
+                    per_branch_body = ast::Block { stmts, span: body.span };
                     &per_branch_body
                 }
                 None => body,
@@ -5494,8 +5494,8 @@ pub fn lower_function(
             if mir_ret_ty != MirType::Void && vcopy_push_target(ctx, expr).is_some_and(|a| vcopy_is_place(ctx, a)) =>
         {
             let mut stmts = body.stmts.clone();
-            *stmts.last_mut().unwrap() = ast::Stmt::Return { value: Some(expr.clone()), span: span.clone() };
-            per_branch_body = ast::Block { stmts, span: body.span.clone() };
+            *stmts.last_mut().unwrap() = ast::Stmt::Return { value: Some(expr.clone()), span: *span };
+            per_branch_body = ast::Block { stmts, span: body.span };
             &per_branch_body
         }
         // `fn f(x: str) -> str { x }`: a str/array/map PARAM (or mutable
@@ -5517,8 +5517,8 @@ pub fn lower_function(
                 } =>
         {
             let mut stmts = body.stmts.clone();
-            *stmts.last_mut().unwrap() = ast::Stmt::Return { value: Some(expr.clone()), span: span.clone() };
-            per_branch_body = ast::Block { stmts, span: body.span.clone() };
+            *stmts.last_mut().unwrap() = ast::Stmt::Return { value: Some(expr.clone()), span: *span };
+            per_branch_body = ast::Block { stmts, span: body.span };
             &per_branch_body
         }
         // `fn id(p: P) -> P { p }`: a struct / tuple PARAM as the tail takes the
@@ -5534,8 +5534,8 @@ pub fn lower_function(
                 }) =>
         {
             let mut stmts = body.stmts.clone();
-            *stmts.last_mut().unwrap() = ast::Stmt::Return { value: Some(expr.clone()), span: span.clone() };
-            per_branch_body = ast::Block { stmts, span: body.span.clone() };
+            *stmts.last_mut().unwrap() = ast::Stmt::Return { value: Some(expr.clone()), span: *span };
+            per_branch_body = ast::Block { stmts, span: body.span };
             &per_branch_body
         }
         _ => body,
@@ -6004,7 +6004,7 @@ fn take_tail_identifier(ctx: &mut LoweringContext, name: &str, scope_start: usiz
                 emit_value_share(ctx, r);
             } else if let Some(rf) = ctx.mutable_globals.get(name).and_then(|(t, _)| retain_for_ty(t)) {
                 // G4 round 38: a str / array / map / closure global too: the
-                // `let` takes the slot over as fresh (branch_value_is_fresh),
+                // `let` takes the slot over as fresh (branch_value_is_fresh_in),
                 // so without its own reference the binding's drop freed the
                 // global (`let r = if c { g } else { [0] }`).
                 let sink = ctx.alloc_temp(MirType::I64);
@@ -6563,20 +6563,6 @@ fn global_hold_pool(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> Vec<GlobalHo
 /// own scope-end Drop of an arg fed only to one of these). Deliberately
 /// small and conservative: an unlisted callee (including any user-defined
 /// function) keeps the existing consume-on-call-argument behavior.
-/// The runtime calls `contains` / `keys` lower to for an array or map
-/// receiver: they read the container and neither store nor free it, so a
-/// fresh `if` / `match` slot passed to one is released after the call by the
-/// statement-end temp pass (G4 round 41: `contains(match .., x)` leaked it).
-const READ_ONLY_CONTAINER_CALLS: &[&str] = &[
-    "kryos_array_contains",
-    "kryos_array_contains_str",
-    "kryos_array_contains_f64",
-    "kryos_map_has",
-    "kryos_map_has_str",
-    "kryos_map_keys",
-    "kryos_map_keys_str",
-];
-
 const BORROWING_CALL_ARGS: &[&str] = &[
     // The deep-clone markers only READ their source aggregate (the clone's
     // result is a fresh independent value owned by the destination); the
@@ -6882,7 +6868,6 @@ fn is_map_get_fn(func: &str) -> bool {
 /// field, not just the one read) forever after the first field read
 /// anywhere in the function. See `consume_call_args` for the analogous fix
 /// on the "passed as a call argument" side of the same over-eager-move bug.
-
 fn drop_unescaped_str_temps(
     ctx: &mut LoweringContext,
     inst_mark: usize,
@@ -7589,7 +7574,7 @@ fn drop_unescaped_str_temps_window(
                         if matches!(func.as_str(), "__kryos_struct_index_clone" | "__kryos_enum_index_clone") {
                             continue;
                         }
-                        if !(ctx.user_fn_names.contains(func) && !ctx.builtin_fn_names.contains(func)) {
+                        if !ctx.user_fn_names.contains(func) || ctx.builtin_fn_names.contains(func) {
                             continue 'cand;
                         }
                         continue;
@@ -7662,14 +7647,12 @@ fn drop_unescaped_str_temps_window(
                             && !shared_store
                             && !clone_read
                             && (func == "push"
-                                || !(ctx.user_fn_names.contains(func)
-                                    && !ctx.builtin_fn_names.contains(func)))
+                                || !ctx.user_fn_names.contains(func)
+                                || ctx.builtin_fn_names.contains(func))
                         {
                             continue 'cand;
                         }
-                        if matches!(cand_ty, MirType::Struct(_)) && shared_store {
-                            true
-                        } else
+                        if (matches!(cand_ty, MirType::Struct(_)) && shared_store)
                         // NOTE: a USER function call is deliberately NOT treated
                         // as borrowing here, even though `consume_call_args`
                         // leaves the caller owning a NAMED heap argument.
@@ -7685,7 +7668,7 @@ fn drop_unescaped_str_temps_window(
                         // is worse than the leak this dropped temp was fixing,
                         // so the temp stays alive; closing the leak needs the
                         // struct literal to retain str fields first.
-                        if BORROWING_CALL_ARGS.contains(&func.as_str())
+                            || BORROWING_CALL_ARGS.contains(&func.as_str())
                             // `push` RETAINS a heap value argument for the
                             // array's own share (see the push_like path in
                             // `consume_call_args`), so the caller's temp still
@@ -8120,29 +8103,6 @@ fn drop_unescaped_str_temps_window(
     }
 }
 
-/// Does every value-producing branch of `e` yield a FRESH value -- a call
-/// result, a literal, or a concatenation -- rather than an existing binding
-/// that someone else owns? A diverging branch (`return` / `throw`) counts.
-fn branch_value_is_fresh(e: &ast::Expr) -> bool {
-    branch_value_is_fresh_in(e, &HashMap::<String, ()>::new(), &|_| false)
-}
-
-/// The type of a plain struct-field place `x.f.g` (a local followed by struct
-/// field reads); None for anything else (a tuple or enum field, a call).
-fn struct_field_place_ty(ctx: &LoweringContext, e: &ast::Expr) -> Option<MirType> {
-    match e {
-        ast::Expr::Identifier { name, .. } => {
-            let id = find_local_by_name(ctx, name)?;
-            ctx.locals.iter().find(|l| l.id == id).map(|l| l.ty.clone())
-        }
-        ast::Expr::FieldAccess { object, field, .. } => {
-            let MirType::Struct(s) = struct_field_place_ty(ctx, object)? else { return None };
-            ctx.struct_defs.get(s.as_str())?.iter().find(|(n, _)| n == field).map(|(_, t)| t.clone())
-        }
-        _ => None,
-    }
-}
-
 /// The retain function for a bare name that reads a str / array / map /
 /// closure global (no local of that name in view).
 fn global_arm_retain(ctx: &LoweringContext, name: &str) -> Option<&'static str> {
@@ -8213,7 +8173,7 @@ fn return_per_branch(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast::St
                 then_block,
                 elif_clauses: vec![],
                 else_block: Some(else_block),
-                span: span.clone(),
+                span: *span,
             })
         }
         ast::Expr::MatchExpr { subject, arms, span } => {
@@ -8222,21 +8182,21 @@ fn return_per_branch(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast::St
                 let block = match a.body.as_ref() {
                     ast::Expr::Block { block, .. } => block.clone(),
                     other => ast::Block {
-                        stmts: vec![ast::Stmt::Expr { expr: other.clone(), span: a.span.clone() }],
-                        span: a.span.clone(),
+                        stmts: vec![ast::Stmt::Expr { expr: other.clone(), span: a.span }],
+                        span: a.span,
                     },
                 };
                 let block = block_returning(ctx, &block)?;
                 out.push(ast::MatchArm {
                     pattern: a.pattern.clone(),
                     guard: a.guard.clone(),
-                    body: Box::new(ast::Expr::Block { block, span: a.span.clone() }),
-                    span: a.span.clone(),
+                    body: Box::new(ast::Expr::Block { block, span: a.span }),
+                    span: a.span,
                 });
             }
             Some(ast::Stmt::Expr {
-                expr: ast::Expr::MatchExpr { subject: subject.clone(), arms: out, span: span.clone() },
-                span: span.clone(),
+                expr: ast::Expr::MatchExpr { subject: subject.clone(), arms: out, span: *span },
+                span: *span,
             })
         }
         _ => None,
@@ -8253,14 +8213,14 @@ fn block_returning(ctx: &mut LoweringContext, b: &ast::Block) -> Option<ast::Blo
         let inner = block_returning(ctx, inner)?;
         let mut stmts = init.to_vec();
         stmts.extend(inner.stmts);
-        return Some(ast::Block { stmts, span: b.span.clone() });
+        return Some(ast::Block { stmts, span: b.span });
     }
     let last = match last {
         ast::Stmt::Expr { expr, span } => {
             if matches!(infer_expr_type(ctx, expr), MirType::Void) {
                 return None;
             }
-            ast::Stmt::Return { value: Some(expr.clone()), span: span.clone() }
+            ast::Stmt::Return { value: Some(expr.clone()), span: *span }
         }
         ast::Stmt::Return { .. } | ast::Stmt::Throw { .. } => last.clone(),
         ast::Stmt::If { condition, then_block, elif_clauses, else_block, span } => {
@@ -8273,14 +8233,14 @@ fn block_returning(ctx: &mut LoweringContext, b: &ast::Block) -> Option<ast::Blo
                 then_block: block_returning(ctx, then_block)?,
                 elif_clauses: elifs,
                 else_block: Some(block_returning(ctx, else_block.as_ref()?)?),
-                span: span.clone(),
+                span: *span,
             }
         }
         _ => return None,
     };
     let mut stmts = init.to_vec();
     stmts.push(last);
-    Some(ast::Block { stmts, span: b.span.clone() })
+    Some(ast::Block { stmts, span: b.span })
 }
 
 /// Is `e` a field or element READ out of a temporary (`mk(i).t`,
@@ -8314,7 +8274,7 @@ fn fn_value_owned(ctx: &LoweringContext, e: &ast::Expr) -> bool {
         ast::Expr::FieldAccess { .. } => !is_variant_expr(ctx, e),
         ast::Expr::FnCall { .. } | ast::Expr::MethodCall { .. } | ast::Expr::StaticMethodCall { .. } => true,
         ast::Expr::IfExpr { then_branch, else_branch, .. } => {
-            tail_owned(then_branch) && else_branch.as_ref().is_some_and(|b| tail_owned(b))
+            tail_owned(then_branch) && else_branch.as_ref().is_some_and(&tail_owned)
         }
         ast::Expr::MatchExpr { arms, .. } => arms.iter().all(|a| fn_value_owned(ctx, &a.body)),
         ast::Expr::Block { block, .. } => tail_owned(block),
@@ -8509,7 +8469,10 @@ fn struct_value_owned(ctx: &LoweringContext, e: &ast::Expr) -> bool {
     }
 }
 
-/// `branch_value_is_fresh`, also counting a nullary enum variant (`E.B`)
+/// Does every value-producing branch of `e` yield a FRESH value -- a call
+/// result, a literal, or a concatenation -- rather than an existing binding
+/// that someone else owns? A diverging branch (`return` / `throw`) counts.
+/// Also counts a nullary enum variant (`E.B`)
 /// as fresh -- it carries nothing to own -- and a value `temp_read` accepts
 /// (a read of a temporary, which the branch shares: share_temp_read_tail).
 fn branch_value_is_fresh_in<V>(
@@ -9982,7 +9945,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             field: field.clone(),
                             span: *fspan,
                         },
-                        op: op.clone(),
+                        op: *op,
                         value: value.clone(),
                         span: *span,
                     };
@@ -10015,7 +9978,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                     },
                     ast::Stmt::Assign {
                         target: a20_reroot(target, depth, &tmp_ident),
-                        op: op.clone(),
+                        op: *op,
                         value: value.clone(),
                         span: *span,
                     },
@@ -10792,7 +10755,6 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             // callee): evaluate it into a temp first, or the
                             // callee reads the freed tuple (JIT "array index
                             // out of bounds", AOT garbage).
-                            let mut rvalue = rvalue;
                             if matches!(dest_ty, Some(MirType::Tuple(_)))
                                 && !ctx.dropped_locals.contains(&dest.0)
                                 && !self_assign
@@ -10949,7 +10911,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                         _ => false,
                                     }
                                 }
-                                if !place_root_ok(coll) || !(needs_hoist(coll) || !is_simple(k)) {
+                                if !place_root_ok(coll) || (!needs_hoist(coll) && is_simple(k)) {
                                     return None;
                                 }
                                 fn hoist(ctx: &mut LoweringContext, e: &ast::Expr) -> ast::Expr {
@@ -13850,7 +13812,7 @@ fn lower_spawn(ctx: &mut LoweringContext, expr: &ast::Expr) {
             };
             let is_float = |t: &MirType| spawn_box_ty(t).is_some();
             let float_param = params.iter().any(is_float)
-                || mir_args.iter().any(|a| op_ty(ctx, a).map_or(false, |t| is_float(&t)));
+                || mir_args.iter().any(|a| op_ty(ctx, a).is_some_and(|t| is_float(&t)));
             if float_param {
                 let n = ctx.spawn_counter;
                 let mut call_args = Vec::new();
@@ -14032,7 +13994,7 @@ fn lower_spawn_block_prefixed(ctx: &mut LoweringContext, stmts: &[ast::Stmt], pr
         .collect();
     let float_caps: Vec<bool> = cap_mir_tys
         .iter()
-        .map(|t| t.as_ref().map_or(false, |t| spawn_box_ty(t).is_some()))
+        .map(|t| t.as_ref().is_some_and(|t| spawn_box_ty(t).is_some()))
         .collect();
     let capture_tys: Vec<Option<ast::TypeExpr>> = cap_mir_tys
         .iter()
@@ -14052,7 +14014,7 @@ fn lower_spawn_block_prefixed(ctx: &mut LoweringContext, stmts: &[ast::Stmt], pr
     // method/field resolution inside the spawn body sees the real type.
     let params: Vec<ast::Param> = captures
         .iter()
-        .zip(capture_tys.into_iter())
+        .zip(capture_tys)
         .zip(float_caps.iter())
         .map(|((name, ty), fl)| ast::Param {
             name: if *fl { format!("__spf_{}", name) } else { name.clone() },
@@ -15839,12 +15801,11 @@ fn arm_body_diverges(body: &ast::Expr) -> bool {
 /// truncates ctx.locals and restores ctx.next_local afterwards.
 fn overlay_arm_bindings(ctx: &mut LoweringContext, ty: &MirType, pat: &ast::Pattern) {
     match pat {
-        ast::Pattern::Ident { name, .. } => {
+        ast::Pattern::Ident { name, .. }
             // A bare variant name is a tag test, not a binding.
-            if ident_variant_of(ctx, name, ty).is_none() {
+            if ident_variant_of(ctx, name, ty).is_none() => {
                 ctx.alloc_local(Some(name.clone()), ty.clone(), false);
             }
-        }
         ast::Pattern::Tuple { elements, .. } => {
             let elem_tys = match ty {
                 MirType::Tuple(e) => e.clone(),
@@ -16105,7 +16066,7 @@ fn lower_match(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::Matc
                         ty: None,
                         value: Some(subject.clone()),
                         pattern: None,
-                        span: pspan.clone(),
+                        span: *pspan,
                     }];
                     match arms[0].body.as_ref() {
                         ast::Expr::Block { block, .. } => stmts.extend(block.stmts.iter().cloned()),
@@ -16115,8 +16076,8 @@ fn lower_match(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::Matc
                         }),
                     }
                     let block = ast::Expr::Block {
-                        block: ast::Block { stmts, span: arms[0].span.clone() },
-                        span: arms[0].span.clone(),
+                        block: ast::Block { stmts, span: arms[0].span },
+                        span: arms[0].span,
                     };
                     return lower_expr_to_operand(ctx, &block);
                 }
@@ -16148,14 +16109,14 @@ fn lower_match(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::Matc
         if readable && !is_copy_type(ctx, &sty) && !matches!(sty, MirType::Void) {
             let ws = format!("__ws_{}", ctx.locals.len());
             let sspan = subject.span();
-            let ws_ident = ast::Expr::Identifier { name: ws.clone(), span: sspan.clone() };
+            let ws_ident = ast::Expr::Identifier { name: ws.clone(), span: sspan };
             let bind_stmt = |name: &String, mutable: bool, span: &ast::Span| ast::Stmt::Let {
                 name: name.clone(),
                 mutable,
                 ty: None,
                 value: Some(ws_ident.clone()),
                 pattern: None,
-                span: span.clone(),
+                span: *span,
             };
             let new_arms: Vec<ast::MatchArm> = arms
                 .iter()
@@ -16174,9 +16135,9 @@ fn lower_match(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::Matc
                                     bind_stmt(name, *mutable, pspan),
                                     ast::Stmt::Expr { expr: (**g).clone(), span: g.span() },
                                 ],
-                                span: a.span.clone(),
+                                span: a.span,
                             },
-                            span: a.span.clone(),
+                            span: a.span,
                         })
                     });
                     let mut stmts = vec![bind_stmt(name, *mutable, pspan)];
@@ -16185,20 +16146,20 @@ fn lower_match(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::Matc
                         other => stmts.push(ast::Stmt::Expr { expr: other.clone(), span: other.span() }),
                     }
                     ast::MatchArm {
-                        pattern: ast::Pattern::Wildcard { span: pspan.clone() },
+                        pattern: ast::Pattern::Wildcard { span: *pspan },
                         guard,
                         body: Box::new(ast::Expr::Block {
-                            block: ast::Block { stmts, span: a.span.clone() },
-                            span: a.span.clone(),
+                            block: ast::Block { stmts, span: a.span },
+                            span: a.span,
                         }),
-                        span: a.span.clone(),
+                        span: a.span,
                     }
                 })
                 .collect();
             let inner = ast::Expr::MatchExpr {
                 subject: Box::new(ws_ident.clone()),
                 arms: new_arms,
-                span: sspan.clone(),
+                span: sspan,
             };
             let block = ast::Expr::Block {
                 block: ast::Block {
@@ -16209,11 +16170,11 @@ fn lower_match(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::Matc
                             ty: None,
                             value: Some(subject.clone()),
                             pattern: None,
-                            span: sspan.clone(),
+                            span: sspan,
                         },
-                        ast::Stmt::Expr { expr: inner, span: sspan.clone() },
+                        ast::Stmt::Expr { expr: inner, span: sspan },
                     ],
-                    span: sspan.clone(),
+                    span: sspan,
                 },
                 span: sspan,
             };
@@ -16431,8 +16392,7 @@ fn lower_match_arms(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast:
     // the REMAINING arms. (Bare-variant idents were normalized to
     // Pattern::Enum above, so a Pattern::Ident here is a genuine binding.)
     let mut arms_rest: &[ast::MatchArm] = arms;
-    loop {
-        let Some(first) = arms_rest.first() else { break };
+    while let Some(first) = arms_rest.first() {
         let is_catch_all = matches!(
             &first.pattern,
             ast::Pattern::Wildcard { .. } | ast::Pattern::Ident { .. }
@@ -18473,10 +18433,8 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
             // `transform: fn(i64) -> i64`. Return the closure's declared ret ty.
             if let Some(type_name) = infer_type_name_with(ctx, object, obj_ty.clone()) {
                 if let Some(fields) = ctx.struct_defs.get(type_name.as_str()) {
-                    if let Some((_, ty)) = fields.iter().find(|(n, _)| n == method) {
-                        if let MirType::Function { ret, .. } = ty {
-                            return (**ret).clone();
-                        }
+                    if let Some((_, MirType::Function { ret, .. })) = fields.iter().find(|(n, _)| n == method) {
+                        return (**ret).clone();
                     }
                 }
             }
@@ -18855,11 +18813,9 @@ fn lower_tuple_path_write(
                 && args.len() == 2
                 && same_field_place(target, &args[0])
                 && a20_mutating_builtin(ctx, callee, args)
-            {
-                if lower_tuple_path_call(ctx, callee, args, span, true).is_some() {
+                && lower_tuple_path_call(ctx, callee, args, span, true).is_some() {
                     return true;
                 }
-            }
         }
     }
     if a20_owned_local_path(ctx, target) && !a20_replaces_heap_tuple_element(ctx, target) {
@@ -18876,7 +18832,7 @@ fn lower_tuple_path_write(
             *mutable = false;
         }
     } else {
-        stmts.push(ast::Stmt::Assign { target: split.place, op: op.clone(), value: value.clone(), span });
+        stmts.push(ast::Stmt::Assign { target: split.place, op: *op, value: value.clone(), span });
     }
     stmts.push(split.writeback);
     lower_block_stmts(ctx, &stmts);
@@ -18982,7 +18938,7 @@ fn a20_owned_write(
     if stmts.is_empty() {
         return false;
     }
-    stmts.push(ast::Stmt::Assign { target: hoisted, op: op.clone(), value: value.clone(), span });
+    stmts.push(ast::Stmt::Assign { target: hoisted, op: *op, value: value.clone(), span });
     lower_block_stmts(ctx, &stmts);
     true
 }
@@ -19681,7 +19637,7 @@ fn vcopy_live_map(stmts: &[ast::Stmt]) -> HashMap<kryos_errors::Span, HashSet<St
 fn lv_block(stmts: &[ast::Stmt], live_out: &HashSet<String>, map: &mut HashMap<kryos_errors::Span, HashSet<String>>) {
     let mut live = live_out.clone();
     for st in stmts.iter().rev() {
-        map.entry(st.span()).or_insert_with(HashSet::new).extend(live.iter().cloned());
+        map.entry(st.span()).or_default().extend(live.iter().cloned());
         let mut names = HashSet::new();
         vc_walk_stmt(st, &mut |e| {
             if let ast::Expr::Identifier { name, .. } = e {
@@ -20027,12 +19983,11 @@ fn vc_walk_expr<'a>(e: &'a ast::Expr, f: &mut dyn FnMut(&'a ast::Expr) -> bool) 
 /// type `ty`.
 fn vcopy_pattern_bindings(ctx: &LoweringContext, pat: &ast::Pattern, ty: &MirType, out: &mut Vec<(String, MirType)>) {
     match pat {
-        ast::Pattern::Ident { name, .. } => {
+        ast::Pattern::Ident { name, .. }
             // A nullary variant name in a pattern position is not a binding.
-            if !ctx.enum_defs.values().any(|vs| vs.iter().any(|v| v.name == *name)) {
+            if !ctx.enum_defs.values().any(|vs| vs.iter().any(|v| v.name == *name)) => {
                 out.push((name.clone(), ty.clone()));
             }
-        }
         ast::Pattern::Tuple { elements, .. } => {
             if let MirType::Tuple(tys) = ty {
                 for (p, t) in elements.iter().zip(tys.iter()) {
@@ -20430,7 +20385,7 @@ fn vcopy_push_target<'a>(ctx: &LoweringContext, e: &'a ast::Expr) -> Option<&'a 
         ast::Expr::FnCall { callee, args, .. }
             if args.len() == 2
                 && matches!(callee.as_ref(), ast::Expr::Identifier { name, .. } if name == "push")
-                && !(ctx.user_fn_names.contains("push") && !ctx.builtin_fn_names.contains("push"))
+                && (!ctx.user_fn_names.contains("push") || ctx.builtin_fn_names.contains("push"))
                 && find_local_by_name(ctx, "push").is_none() =>
         {
             Some(&args[0])
@@ -20687,11 +20642,10 @@ fn vcopy_ret_from_caller(ctx: &LoweringContext, e: &ast::Expr) -> bool {
 fn vcopy_branch_tails<'a>(e: &'a ast::Expr, out: &mut Vec<&'a ast::Expr>) -> bool {
     fn block_tail<'a>(b: &'a ast::Block, out: &mut Vec<&'a ast::Expr>) {
         match b.stmts.last() {
-            Some(ast::Stmt::Expr { expr, .. }) => {
-                if !vcopy_branch_tails(expr, out) {
+            Some(ast::Stmt::Expr { expr, .. })
+                if !vcopy_branch_tails(expr, out) => {
                     out.push(expr);
                 }
-            }
             Some(ast::Stmt::If { then_block, elif_clauses, else_block, .. }) => {
                 block_tail(then_block, out);
                 for (_, b) in elif_clauses {
@@ -20837,7 +20791,7 @@ fn vcopy_rewrite_expr(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast::E
         ast::Expr::FnCall { callee, args, span }
             if args.len() == 2
                 && matches!(callee.as_ref(), ast::Expr::Identifier { name, .. } if name == "push")
-                && !(ctx.user_fn_names.contains("push") && !ctx.builtin_fn_names.contains("push"))
+                && (!ctx.user_fn_names.contains("push") || ctx.builtin_fn_names.contains("push"))
                 && find_local_by_name(ctx, "push").is_none() =>
         {
             let v = vcopy_stored_value(ctx, &args[1], true)?;
@@ -21077,11 +21031,7 @@ fn wr_stmt(st: &ast::Stmt, out: &mut HashSet<String>) {
             wr_expr(target, out);
             wr_expr(value, out);
         }
-        ast::Stmt::Return { value, .. } => {
-            if let Some(v) = value {
-                wr_expr(v, out);
-            }
-        }
+        ast::Stmt::Return { value: Some(v), .. } => wr_expr(v, out),
         ast::Stmt::Expr { expr, .. } | ast::Stmt::Spawn { expr, .. } | ast::Stmt::Throw { expr, .. } => wr_expr(expr, out),
         ast::Stmt::If { condition, then_block, elif_clauses, else_block, .. } => {
             wr_expr(condition, out);
@@ -21878,9 +21828,7 @@ fn int_arith_join_type(ctx: &mut LoweringContext, args: &[ast::Expr]) -> MirType
             (Some((wa, ua)), Some((wb, ub))) => {
                 if wa > wb {
                     ta.clone()
-                } else if wb > wa {
-                    tb.clone()
-                } else if ub && !ua {
+                } else if wb > wa || (ub && !ua) {
                     tb.clone()
                 } else {
                     ta.clone()
@@ -22886,8 +22834,8 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     let mir_args: Vec<Operand> = args
                         .iter()
                         .map(|a| {
-                            let op = lower_expr_to_operand(ctx, a);
-                            op
+                            
+                            lower_expr_to_operand(ctx, a)
                         })
                         .collect();
                     return RValue::Call {
@@ -22928,8 +22876,8 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                         let mut mir_args: Vec<Operand> = args
                             .iter()
                             .map(|a| {
-                                let op = lower_expr_to_operand(ctx, a);
-                                op
+                                
+                                lower_expr_to_operand(ctx, a)
                             })
                             .collect();
                         // The runtime compares full i64 slots. A narrow needle
@@ -24562,7 +24510,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 })
                 .collect();
             let rewritten_body;
-            let body: &Box<ast::Expr> = if struct_capture_fields.is_empty() {
+            let body: &ast::Expr = if struct_capture_fields.is_empty() {
                 body
             } else {
                 let mut b = (**body).clone();
@@ -24675,7 +24623,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                         });
                         continue;
                     }
-                } else if !ctx.active_generic_bindings.is_empty() {
+                } else if let (Some(pty), false) = (p.ty.as_ref(), ctx.active_generic_bindings.is_empty()) {
                     // An EXPLICITLY-annotated closure param can still name the
                     // enclosing generic function's own type parameter directly
                     // (`fn curry_add<T>(a: T) -> .. { return |b: T| (|c: T| ..) }`).
@@ -24694,7 +24642,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     // fails outright (`load %T, ptr %_1_arg`). Regression:
                     // tests/conformance/conf_curried_generic_closure.kry.
                     let substituted = substitute_type_expr(
-                        p.ty.as_ref().expect("p.ty checked Some in this branch"),
+                        pty,
                         &ctx.active_generic_bindings,
                     );
                     all_params.push(ast::Param {
@@ -24724,7 +24672,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     Some(Some(ast::TypeExpr::Simple { name, .. })) if name == "void"
                 );
             let body_is_void_call = if ret_ty.is_none() {
-                checker_void || match body.as_ref() {
+                checker_void || match body {
                     ast::Expr::FnCall { callee, .. } => {
                         if let ast::Expr::Identifier { name: cname, .. } = callee.as_ref() {
                             matches!(
@@ -24820,12 +24768,12 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             let body_block = ast::Block {
                 stmts: vec![if body_is_void_call {
                     ast::Stmt::Expr {
-                        expr: body.as_ref().clone(),
+                        expr: body.clone(),
                         span: kryos_errors::Span::DUMMY,
                     }
                 } else {
                     ast::Stmt::Return {
-                        value: Some(body.as_ref().clone()),
+                        value: Some(body.clone()),
                         span: kryos_errors::Span::DUMMY,
                     }
                 }],
@@ -25339,7 +25287,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             // direct call to an undefined symbol -> LNK2001), dyn coercion,
             // and call-arg consumption bookkeeping.
             let call = desugar_pipe(left, right, *span);
-            return lower_expr_to_rvalue(ctx, &call);
+            lower_expr_to_rvalue(ctx, &call)
         }
 
         ast::Expr::InterpolatedString { parts, .. } => {
@@ -26767,35 +26715,6 @@ fn find_mutated_captures(body: &ast::Expr, capture_names: &[String]) -> Vec<Stri
         .collect()
 }
 
-/// True if the lambda body's effective return value is exactly a bare
-/// reference to `name` -- the "mutate then return the same variable" idiom
-/// (`|| { count = count + 1  count }`, `|| { total = total + x  total }`).
-///
-/// Used to gate `MirAttributes::mutated_capture_slot`: it is only safe for
-/// the env-thunk to write a closure call's return value back into a
-/// mutated capture's persistent env slot when the return value on every
-/// path IS that capture's current value. Without this check, a closure
-/// that mutates a capture but returns something unrelated (`|| { count =
-/// count + 1  return 99 }`) would have 99 silently written into count's
-/// slot instead of the incremented value -- a real miscompile, not just an
-/// unoptimized case. Deliberately conservative: only the flat "last
-/// statement is the bare identifier" and "single bare-identifier body"
-/// shapes are recognized; anything branchier (if/match tails) returns
-/// false and falls back to the pre-fix behavior (no write-back).
-fn tail_value_is_identifier(body: &ast::Expr, name: &str) -> bool {
-    match body {
-        ast::Expr::Identifier { name: n, .. } => n == name,
-        ast::Expr::Block { block, .. } => match block.stmts.last() {
-            Some(ast::Stmt::Expr { expr, .. }) => tail_value_is_identifier(expr, name),
-            Some(ast::Stmt::Return {
-                value: Some(expr), ..
-            }) => tail_value_is_identifier(expr, name),
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
 fn expr_mutates_names(
     expr: &ast::Expr,
     names: &std::collections::HashSet<&str>,
@@ -27647,11 +27566,10 @@ fn extract_type_bindings(
                 }
             }
         }
-        (ast::TypeExpr::Simple { name, .. }, c) => {
-            if generic_params.iter().any(|gp| gp == name) {
+        (ast::TypeExpr::Simple { name, .. }, c)
+            if generic_params.iter().any(|gp| gp == name) => {
                 out.entry(name.clone()).or_insert_with(|| c.clone());
             }
-        }
         (ast::TypeExpr::Array { element, .. }, MirType::Array(elem_ty, _)) => {
             extract_type_bindings(ctx, element, elem_ty, generic_params, out);
         }
@@ -28233,7 +28151,7 @@ fn mono_base_name(ctx: &LoweringContext, name: &str) -> String {
     let mut best: Option<&str> = None;
     for b in ctx.struct_defs.keys().chain(ctx.enum_defs.keys()) {
         if let Some(rest) = name.strip_prefix(b.as_str()) {
-            if rest.starts_with("___") && best.map_or(true, |cur| b.len() > cur.len()) {
+            if rest.starts_with("___") && best.is_none_or(|cur| b.len() > cur.len()) {
                 best = Some(b.as_str());
             }
         }
@@ -28632,9 +28550,9 @@ fn block_mentions_self(b: &ast::Block) -> bool {
 fn stmt_mentions_self(s: &ast::Stmt) -> bool {
     use ast::Stmt::*;
     match s {
-        Let { value, .. } => value.as_ref().is_some_and(|v| expr_mentions_self(v)),
+        Let { value, .. } => value.as_ref().is_some_and(expr_mentions_self),
         Assign { target, value, .. } => expr_mentions_self(target) || expr_mentions_self(value),
-        Return { value, .. } => value.as_ref().is_some_and(|v| expr_mentions_self(v)),
+        Return { value, .. } => value.as_ref().is_some_and(expr_mentions_self),
         If {
             condition,
             then_block,
@@ -28696,22 +28614,6 @@ fn generic_instance_method_needs_body_monomorph(body: &ast::Block) -> bool {
     !is_single_bare_self_passthrough(body) && block_mentions_self(body)
 }
 
-/// Balance ownership for a BARE-IDENTIFIER heap element placed into an array or
-/// tuple LITERAL. Both backends store the element as a raw i64 slot (the box
-/// POINTER for a str/array/map, an inline aggregate for a struct/enum) with NO
-/// clone or refcount bump (see `RValue::Array` in both codegens), so a source
-/// local placed into the literal ends up sharing its box with the container:
-/// the container's teardown AND the source local's own scope-end Drop both free
-/// it -- a double-free (`let outer = [inner1]` then inner1 dropped freed inner1's
-/// buffer twice). Fix, mirroring the struct-literal path:
-///   - str/array/map -> RETAIN the box (kryos_string/array/map_retain) so the
-///     container's reference is its own and both drops balance;
-///   - struct/enum -> no refcounted box to retain (raw aggregate value), so mark
-///     the source local's scope-end drop as already accounted for (its ownership
-///     moved into the literal).
-/// Only a BARE IDENTIFIER is handled: a fresh temp (literal / call / concat)
-/// already hands over its own +1. A PARAM or BORROWED source is skipped -- it
-/// gets no scope-end Drop, so retaining/moving it would leak or double-account.
 /// A literal element that is a call of a user function: the callee BORROWS its
 /// arguments and hands back a value of its own, so the field reads that
 /// evaluated the arguments (`(cp(h.t.0), n)`, and every value copy the A20
@@ -28727,6 +28629,23 @@ fn literal_element_is_user_call(ctx: &LoweringContext, e: &ast::Expr) -> bool {
         && find_local_by_name(ctx, name).is_none()
 }
 
+/// Balance ownership for a BARE-IDENTIFIER heap element placed into an array or
+/// tuple LITERAL. Both backends store the element as a raw i64 slot (the box
+/// POINTER for a str/array/map, an inline aggregate for a struct/enum) with NO
+/// clone or refcount bump (see `RValue::Array` in both codegens), so a source
+/// local placed into the literal ends up sharing its box with the container:
+/// the container's teardown AND the source local's own scope-end Drop both free
+/// it -- a double-free (`let outer = [inner1]` then inner1 dropped freed inner1's
+/// buffer twice). Fix, mirroring the struct-literal path:
+///   - str/array/map -> RETAIN the box (kryos_string/array/map_retain) so the
+///     container's reference is its own and both drops balance;
+///   - struct/enum -> no refcounted box to retain (raw aggregate value), so mark
+///     the source local's scope-end drop as already accounted for (its ownership
+///     moved into the literal).
+///
+/// Only a BARE IDENTIFIER is handled: a fresh temp (literal / call / concat)
+/// already hands over its own +1. A PARAM or BORROWED source is skipped -- it
+/// gets no scope-end Drop, so retaining/moving it would leak or double-account.
 fn retain_or_move_literal_element(ctx: &mut LoweringContext, e: &ast::Expr, op: &Operand) -> bool {
     let Operand::Local(id) = op else { return false };
     let ty = ctx
@@ -29408,11 +29327,10 @@ fn rename_builtin_shadows(functions: &mut [MirFunction], helpers: &HashSet<Strin
                 match inst {
                     Instruction::Assign { value: RValue::Call { func, .. }, .. }
                     | Instruction::Assign { value: RValue::Closure { func_name: func, .. }, .. }
-                    | Instruction::Spawn { func, .. } => {
-                        if shadowed.contains(&func.as_str()) {
+                    | Instruction::Spawn { func, .. }
+                        if shadowed.contains(&func.as_str()) => {
                             *func = renamed(func);
                         }
-                    }
                     _ => {}
                 }
             }

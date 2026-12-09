@@ -271,44 +271,44 @@ pub unsafe extern "C" fn kryos_tensor_arange(
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_tensor_ndim(handle: i64) -> i64 {
-    (*as_tensor(handle)).ndim
+    as_tensor(handle).ndim
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kryos_tensor_numel(handle: i64) -> i64 {
-    (*as_tensor(handle)).numel
+    as_tensor(handle).numel
 }
 
 /// Returns shape[dim].
 #[no_mangle]
 pub unsafe extern "C" fn kryos_tensor_shape_dim(handle: i64, dim: i64) -> i64 {
     let t = as_tensor(handle);
-    if dim < 0 || dim >= (*t).ndim {
-        tensor_panic(&format!("tensor_shape_dim: dimension {dim} out of range for a {}-d tensor", (*t).ndim));
+    if dim < 0 || dim >= t.ndim {
+        tensor_panic(&format!("tensor_shape_dim: dimension {dim} out of range for a {}-d tensor", t.ndim));
     }
-    *(*t).shape.add(dim as usize)
+    *t.shape.add(dim as usize)
 }
 
 /// Get element at flat index. Returns f64 bits as i64.
 #[no_mangle]
 pub unsafe extern "C" fn kryos_tensor_get(handle: i64, idx: i64) -> i64 {
     let t = as_tensor(handle);
-    if idx < 0 || idx >= (*t).numel {
+    if idx < 0 || idx >= t.numel {
         // It returned NaN, a value a caller cannot tell from data.
-        tensor_panic(&format!("tensor_get: index {idx} out of range for {} elements", (*t).numel));
+        tensor_panic(&format!("tensor_get: index {idx} out of range for {} elements", t.numel));
     }
-    (*(*t).data.add(idx as usize)).to_bits() as i64
+    (*t.data.add(idx as usize)).to_bits() as i64
 }
 
 /// Set element at flat index. `val` is f64 bits as i64.
 #[no_mangle]
 pub unsafe extern "C" fn kryos_tensor_set(handle: i64, idx: i64, val: i64) {
     let t = as_tensor(handle);
-    if idx < 0 || idx >= (*t).numel {
+    if idx < 0 || idx >= t.numel {
         // The write was skipped silently.
-        tensor_panic(&format!("tensor_set: index {idx} out of range for {} elements", (*t).numel));
+        tensor_panic(&format!("tensor_set: index {idx} out of range for {} elements", t.numel));
     }
-    *(*t).data.add(idx as usize) = f64::from_bits(val as u64);
+    *t.data.add(idx as usize) = f64::from_bits(val as u64);
 }
 
 // ── Element-wise binary ops ─────────────────────────────────────────
@@ -316,36 +316,36 @@ pub unsafe extern "C" fn kryos_tensor_set(handle: i64, idx: i64, val: i64) {
 unsafe fn elementwise_binop(a: i64, b: i64, op: fn(f64, f64) -> f64) -> i64 {
     let ta = as_tensor(a);
     let tb = as_tensor(b);
-    let na = (*ta).numel as usize;
-    let nb = (*tb).numel as usize;
-    let sa = std::slice::from_raw_parts((*ta).shape, (*ta).ndim as usize);
-    let sb = std::slice::from_raw_parts((*tb).shape, (*tb).ndim as usize);
+    let na = ta.numel as usize;
+    let nb = tb.numel as usize;
+    let sa = std::slice::from_raw_parts(ta.shape, ta.ndim as usize);
+    let sb = std::slice::from_raw_parts(tb.shape, tb.ndim as usize);
     // Same shape: element-wise. (Equal element counts with different shapes,
     // `[2,3]` and `[3,2]`, paired elements that do not correspond.)
     if sa == sb {
-        let shape = std::slice::from_raw_parts((*ta).shape, (*ta).ndim as usize);
+        let shape = std::slice::from_raw_parts(ta.shape, ta.ndim as usize);
         let t = alloc_tensor(shape);
         for i in 0..na {
-            *(*t).data.add(i) = op(*(*ta).data.add(i), *(*tb).data.add(i));
+            *(*t).data.add(i) = op(*ta.data.add(i), *tb.data.add(i));
         }
         return publish(t);
     }
     // Scalar broadcast: if one is a single element.
     if nb == 1 {
-        let scalar = *(*tb).data;
-        let shape = std::slice::from_raw_parts((*ta).shape, (*ta).ndim as usize);
+        let scalar = *tb.data;
+        let shape = std::slice::from_raw_parts(ta.shape, ta.ndim as usize);
         let t = alloc_tensor(shape);
         for i in 0..na {
-            *(*t).data.add(i) = op(*(*ta).data.add(i), scalar);
+            *(*t).data.add(i) = op(*ta.data.add(i), scalar);
         }
         return publish(t);
     }
     if na == 1 {
-        let scalar = *(*ta).data;
-        let shape = std::slice::from_raw_parts((*tb).shape, (*tb).ndim as usize);
+        let scalar = *ta.data;
+        let shape = std::slice::from_raw_parts(tb.shape, tb.ndim as usize);
         let t = alloc_tensor(shape);
         for i in 0..nb {
-            *(*t).data.add(i) = op(scalar, *(*tb).data.add(i));
+            *(*t).data.add(i) = op(scalar, *tb.data.add(i));
         }
         return publish(t);
     }
@@ -383,11 +383,11 @@ pub unsafe extern "C" fn kryos_tensor_pow(a: i64, b: i64) -> i64 {
 pub unsafe extern "C" fn kryos_tensor_scale(handle: i64, scalar_bits: i64) -> i64 {
     let scalar = f64::from_bits(scalar_bits as u64);
     let t = as_tensor(handle);
-    let n = (*t).numel as usize;
-    let shape = std::slice::from_raw_parts((*t).shape, (*t).ndim as usize);
+    let n = t.numel as usize;
+    let shape = std::slice::from_raw_parts(t.shape, t.ndim as usize);
     let out = alloc_tensor(shape);
     for i in 0..n {
-        *(*out).data.add(i) = *(*t).data.add(i) * scalar;
+        *(*out).data.add(i) = *t.data.add(i) * scalar;
     }
     publish(out)
 }
@@ -396,11 +396,11 @@ pub unsafe extern "C" fn kryos_tensor_scale(handle: i64, scalar_bits: i64) -> i6
 
 unsafe fn elementwise_unary(handle: i64, op: fn(f64) -> f64) -> i64 {
     let t = as_tensor(handle);
-    let n = (*t).numel as usize;
-    let shape = std::slice::from_raw_parts((*t).shape, (*t).ndim as usize);
+    let n = t.numel as usize;
+    let shape = std::slice::from_raw_parts(t.shape, t.ndim as usize);
     let out = alloc_tensor(shape);
     for i in 0..n {
-        *(*out).data.add(i) = op(*(*t).data.add(i));
+        *(*out).data.add(i) = op(*t.data.add(i));
     }
     publish(out)
 }
@@ -446,10 +446,10 @@ pub unsafe extern "C" fn kryos_tensor_neg(h: i64) -> i64 {
 #[no_mangle]
 pub unsafe extern "C" fn kryos_tensor_sum(h: i64) -> i64 {
     let t = as_tensor(h);
-    let n = (*t).numel as usize;
+    let n = t.numel as usize;
     let mut acc = 0.0f64;
     for i in 0..n {
-        acc += *(*t).data.add(i);
+        acc += *t.data.add(i);
     }
     acc.to_bits() as i64
 }
@@ -458,7 +458,7 @@ pub unsafe extern "C" fn kryos_tensor_sum(h: i64) -> i64 {
 #[no_mangle]
 pub unsafe extern "C" fn kryos_tensor_mean(h: i64) -> i64 {
     let t = as_tensor(h);
-    let n = (*t).numel as usize;
+    let n = t.numel as usize;
     if n == 0 {
         // It returned a sentinel indistinguishable from a result.
         tensor_panic("tensor_mean: empty tensor");
@@ -471,14 +471,14 @@ pub unsafe extern "C" fn kryos_tensor_mean(h: i64) -> i64 {
 #[no_mangle]
 pub unsafe extern "C" fn kryos_tensor_max(h: i64) -> i64 {
     let t = as_tensor(h);
-    let n = (*t).numel as usize;
+    let n = t.numel as usize;
     if n == 0 {
         // It returned a sentinel indistinguishable from a result.
         tensor_panic("tensor_max: empty tensor");
     }
-    let mut m = *(*t).data;
+    let mut m = *t.data;
     for i in 1..n {
-        let v = *(*t).data.add(i);
+        let v = *t.data.add(i);
         if v > m {
             m = v;
         }
@@ -490,14 +490,14 @@ pub unsafe extern "C" fn kryos_tensor_max(h: i64) -> i64 {
 #[no_mangle]
 pub unsafe extern "C" fn kryos_tensor_min(h: i64) -> i64 {
     let t = as_tensor(h);
-    let n = (*t).numel as usize;
+    let n = t.numel as usize;
     if n == 0 {
         // It returned a sentinel indistinguishable from a result.
         tensor_panic("tensor_min: empty tensor");
     }
-    let mut m = *(*t).data;
+    let mut m = *t.data;
     for i in 1..n {
-        let v = *(*t).data.add(i);
+        let v = *t.data.add(i);
         if v < m {
             m = v;
         }
@@ -508,15 +508,15 @@ pub unsafe extern "C" fn kryos_tensor_min(h: i64) -> i64 {
 #[no_mangle]
 pub unsafe extern "C" fn kryos_tensor_argmax(h: i64) -> i64 {
     let t = as_tensor(h);
-    let n = (*t).numel as usize;
+    let n = t.numel as usize;
     if n == 0 {
         // It returned a sentinel indistinguishable from a result.
         tensor_panic("tensor_argmax: empty tensor");
     }
     let mut best = 0;
-    let mut best_val = *(*t).data;
+    let mut best_val = *t.data;
     for i in 1..n {
-        let v = *(*t).data.add(i);
+        let v = *t.data.add(i);
         if v > best_val {
             best = i;
             best_val = v;
@@ -528,15 +528,15 @@ pub unsafe extern "C" fn kryos_tensor_argmax(h: i64) -> i64 {
 #[no_mangle]
 pub unsafe extern "C" fn kryos_tensor_argmin(h: i64) -> i64 {
     let t = as_tensor(h);
-    let n = (*t).numel as usize;
+    let n = t.numel as usize;
     if n == 0 {
         // It returned a sentinel indistinguishable from a result.
         tensor_panic("tensor_argmin: empty tensor");
     }
     let mut best = 0;
-    let mut best_val = *(*t).data;
+    let mut best_val = *t.data;
     for i in 1..n {
-        let v = *(*t).data.add(i);
+        let v = *t.data.add(i);
         if v < best_val {
             best = i;
             best_val = v;
@@ -552,15 +552,15 @@ pub unsafe extern "C" fn kryos_tensor_argmin(h: i64) -> i64 {
 pub unsafe extern "C" fn kryos_tensor_matmul(a: i64, b: i64) -> i64 {
     let ta = as_tensor(a);
     let tb = as_tensor(b);
-    let a_ndim = (*ta).ndim as usize;
-    let b_ndim = (*tb).ndim as usize;
+    let a_ndim = ta.ndim as usize;
+    let b_ndim = tb.ndim as usize;
 
     // 2D x 2D: [M,K] x [K,N] -> [M,N]
     if a_ndim == 2 && b_ndim == 2 {
-        let m = *(*ta).shape as usize;
-        let k = *(*ta).shape.add(1) as usize;
-        let k2 = *(*tb).shape as usize;
-        let n = *(*tb).shape.add(1) as usize;
+        let m = *ta.shape as usize;
+        let k = *ta.shape.add(1) as usize;
+        let k2 = *tb.shape as usize;
+        let n = *tb.shape.add(1) as usize;
         if k != k2 {
             tensor_panic(&format!("tensor_matmul: inner dimensions differ ({k} vs {k2})"));
         }
@@ -570,7 +570,7 @@ pub unsafe extern "C" fn kryos_tensor_matmul(a: i64, b: i64) -> i64 {
             for j in 0..n {
                 let mut sum = 0.0;
                 for p in 0..k {
-                    sum += *(*ta).data.add(i * k + p) * *(*tb).data.add(p * n + j);
+                    sum += *ta.data.add(i * k + p) * *tb.data.add(p * n + j);
                 }
                 *(*out).data.add(i * n + j) = sum;
             }
@@ -580,17 +580,17 @@ pub unsafe extern "C" fn kryos_tensor_matmul(a: i64, b: i64) -> i64 {
 
     // 2D x 1D: [M,K] x [K] -> [M]
     if a_ndim == 2 && b_ndim == 1 {
-        let m = *(*ta).shape as usize;
-        let k = *(*ta).shape.add(1) as usize;
-        if (*tb).numel as usize != k {
-            tensor_panic(&format!("tensor_matmul: inner dimensions differ ({k} vs {})", (*tb).numel));
+        let m = *ta.shape as usize;
+        let k = *ta.shape.add(1) as usize;
+        if tb.numel as usize != k {
+            tensor_panic(&format!("tensor_matmul: inner dimensions differ ({k} vs {})", tb.numel));
         }
         let shape = [m as i64];
         let out = alloc_tensor(&shape);
         for i in 0..m {
             let mut sum = 0.0;
             for p in 0..k {
-                sum += *(*ta).data.add(i * k + p) * *(*tb).data.add(p);
+                sum += *ta.data.add(i * k + p) * *tb.data.add(p);
             }
             *(*out).data.add(i) = sum;
         }
@@ -599,15 +599,15 @@ pub unsafe extern "C" fn kryos_tensor_matmul(a: i64, b: i64) -> i64 {
 
     // 1D x 1D: dot product -> scalar (1-element tensor)
     if a_ndim == 1 && b_ndim == 1 {
-        let n = (*ta).numel as usize;
-        if (*tb).numel as usize != n {
-            tensor_panic(&format!("tensor_matmul: vector lengths differ ({n} vs {})", (*tb).numel));
+        let n = ta.numel as usize;
+        if tb.numel as usize != n {
+            tensor_panic(&format!("tensor_matmul: vector lengths differ ({n} vs {})", tb.numel));
         }
         let shape = [1i64];
         let out = alloc_tensor(&shape);
         let mut sum = 0.0;
         for i in 0..n {
-            sum += *(*ta).data.add(i) * *(*tb).data.add(i);
+            sum += *ta.data.add(i) * *tb.data.add(i);
         }
         *(*out).data = sum;
         return publish(out);
@@ -620,28 +620,28 @@ pub unsafe extern "C" fn kryos_tensor_matmul(a: i64, b: i64) -> i64 {
 #[no_mangle]
 pub unsafe extern "C" fn kryos_tensor_transpose(h: i64) -> i64 {
     let t = as_tensor(h);
-    if (*t).ndim <= 1 {
+    if t.ndim <= 1 {
         // A vector's transpose is itself: return an independent copy (returning
         // the input handle aliased it and double-freed).
-        let shape: Vec<i64> = (0..(*t).ndim as usize).map(|i| *(*t).shape.add(i)).collect();
+        let shape: Vec<i64> = (0..t.ndim as usize).map(|i| *t.shape.add(i)).collect();
         let out = alloc_tensor(&shape);
-        let numel = (*t).numel as usize;
+        let numel = t.numel as usize;
         if numel > 0 {
-            ptr::copy_nonoverlapping((*t).data, (*out).data, numel);
+            ptr::copy_nonoverlapping(t.data, (*out).data, numel);
         }
         return publish(out);
     }
-    if (*t).ndim != 2 {
+    if t.ndim != 2 {
         // G4 round 2: a 3-D "transpose" returned an unchanged copy.
-        tensor_panic(&format!("tensor_transpose: needs a 1-d or 2-d tensor, got {} dimensions", (*t).ndim));
+        tensor_panic(&format!("tensor_transpose: needs a 1-d or 2-d tensor, got {} dimensions", t.ndim));
     }
-    let rows = *(*t).shape as usize;
-    let cols = *(*t).shape.add(1) as usize;
+    let rows = *t.shape as usize;
+    let cols = *t.shape.add(1) as usize;
     let shape = [cols as i64, rows as i64];
     let out = alloc_tensor(&shape);
     for i in 0..rows {
         for j in 0..cols {
-            *(*out).data.add(j * rows + i) = *(*t).data.add(i * cols + j);
+            *(*out).data.add(j * rows + i) = *t.data.add(i * cols + j);
         }
     }
     publish(out)
@@ -658,7 +658,7 @@ pub unsafe extern "C" fn kryos_tensor_reshape(
 ) -> i64 {
     let t = as_tensor(h);
     let mut new_shape = read_shape(new_shape_ptr, new_ndim);
-    let numel = (*t).numel as usize;
+    let numel = t.numel as usize;
 
     // Handle -1 (infer dimension).
     let mut infer_idx: Option<usize> = None;
@@ -684,7 +684,7 @@ pub unsafe extern "C" fn kryos_tensor_reshape(
         ));
     }
     if numel > 0 {
-        ptr::copy_nonoverlapping((*t).data, (*out).data, numel);
+        ptr::copy_nonoverlapping(t.data, (*out).data, numel);
     }
     publish(out)
 }
@@ -693,10 +693,10 @@ pub unsafe extern "C" fn kryos_tensor_reshape(
 #[no_mangle]
 pub unsafe extern "C" fn kryos_tensor_flatten(h: i64) -> i64 {
     let t = as_tensor(h);
-    let n = (*t).numel;
+    let n = t.numel;
     let shape = [n];
     let out = alloc_tensor(&shape);
-    ptr::copy_nonoverlapping((*t).data, (*out).data, n as usize);
+    ptr::copy_nonoverlapping(t.data, (*out).data, n as usize);
     publish(out)
 }
 
@@ -708,27 +708,27 @@ pub unsafe extern "C" fn kryos_tensor_flatten(h: i64) -> i64 {
 #[no_mangle]
 pub unsafe extern "C" fn kryos_tensor_softmax(h: i64, dim: i64) -> i64 {
     let t = as_tensor(h);
-    let ndim = (*t).ndim as usize;
+    let ndim = t.ndim as usize;
     // Only the last dimension is implemented; another `dim` was ignored.
     if dim != -1 && dim != (ndim as i64 - 1).max(0) {
         tensor_panic(&format!("tensor_softmax: only the last dimension (-1 or {}) is supported, got {dim}", (ndim as i64 - 1).max(0)));
     }
-    let shape = std::slice::from_raw_parts((*t).shape, ndim);
+    let shape = std::slice::from_raw_parts(t.shape, ndim);
     let out = alloc_tensor(shape);
-    let n = (*t).numel as usize;
+    let n = t.numel as usize;
 
     if ndim <= 1 {
         // Softmax over all elements.
         let mut max_val = f64::NEG_INFINITY;
         for i in 0..n {
-            let v = *(*t).data.add(i);
+            let v = *t.data.add(i);
             if v > max_val {
                 max_val = v;
             }
         }
         let mut sum_exp = 0.0;
         for i in 0..n {
-            let e = (*(*t).data.add(i) - max_val).exp();
+            let e = (*t.data.add(i) - max_val).exp();
             *(*out).data.add(i) = e;
             sum_exp += e;
         }
@@ -740,19 +740,19 @@ pub unsafe extern "C" fn kryos_tensor_softmax(h: i64, dim: i64) -> i64 {
         // Every row of the LAST dimension: numel / cols rows (for 3-d and
         // up, shape[0] rows covered only the first slice).
         let cols = shape[ndim - 1] as usize;
-        let rows = if cols == 0 { 0 } else { n / cols };
+        let rows = n.checked_div(cols).unwrap_or(0);
         for r in 0..rows {
             let off = r * cols;
             let mut max_val = f64::NEG_INFINITY;
             for c in 0..cols {
-                let v = *(*t).data.add(off + c);
+                let v = *t.data.add(off + c);
                 if v > max_val {
                     max_val = v;
                 }
             }
             let mut sum_exp = 0.0;
             for c in 0..cols {
-                let e = (*(*t).data.add(off + c) - max_val).exp();
+                let e = (*t.data.add(off + c) - max_val).exp();
                 *(*out).data.add(off + c) = e;
                 sum_exp += e;
             }
@@ -773,9 +773,9 @@ pub unsafe extern "C" fn kryos_tensor_cross_entropy(logits: i64, targets: i64) -
     // G4-V3: a 3D `[1, 5, 0]` took batch/classes from the first two dims while
     // the data was empty -> out-of-bounds read; any other rank softmaxes over a
     // different axis than the one indexed, so it is rejected, not guessed.
-    let (batch, classes) = match (*tl).ndim {
-        1 => (1usize, *(*tl).shape as usize),
-        2 => (*(*tl).shape as usize, *(*tl).shape.add(1) as usize),
+    let (batch, classes) = match tl.ndim {
+        1 => (1usize, *tl.shape as usize),
+        2 => (*tl.shape as usize, *tl.shape.add(1) as usize),
         n => tensor_panic(&format!(
             "tensor_cross_entropy: logits must be [classes] or [batch, classes], got {n} dimensions"
         )),
@@ -785,18 +785,18 @@ pub unsafe extern "C" fn kryos_tensor_cross_entropy(logits: i64, targets: i64) -
             "tensor_cross_entropy: empty logits (batch {batch}, classes {classes})"
         ));
     }
-    if (*tt).numel as usize != batch {
+    if tt.numel as usize != batch {
         // Extra targets were ignored silently.
         tensor_panic(&format!(
             "tensor_cross_entropy: {} targets for a batch of {batch}",
-            (*tt).numel
+            tt.numel
         ));
     }
     // A target that is not a class index (negative, fractional, NaN, or past
     // the last class) was skipped, so the loss silently ignored that sample.
     let mut cls_of = Vec::with_capacity(batch);
     for b in 0..batch {
-        let t = *(*tt).data.add(b);
+        let t = *tt.data.add(b);
         if !(t >= 0.0 && t < classes as f64 && t.fract() == 0.0) {
             tensor_panic(&format!(
                 "tensor_cross_entropy: target {t} of sample {b} is not a class index in 0..{classes}"
@@ -808,7 +808,7 @@ pub unsafe extern "C" fn kryos_tensor_cross_entropy(logits: i64, targets: i64) -
     let probs = as_tensor(probs_h);
     let mut loss = 0.0f64;
     for (b, cls) in cls_of.into_iter().enumerate() {
-        let p = *(*probs).data.add(b * classes + cls);
+        let p = *probs.data.add(b * classes + cls);
         loss -= p.max(1e-12).ln();
     }
     kryos_tensor_free(probs_h);
@@ -821,16 +821,16 @@ pub unsafe extern "C" fn kryos_tensor_mse_loss(a: i64, b: i64) -> i64 {
     let ta = as_tensor(a);
     let tb = as_tensor(b);
     // Mismatched lengths compared a prefix, and an empty pair returned 0.
-    if (*ta).numel != (*tb).numel {
-        tensor_panic(&format!("tensor_mse_loss: {} and {} elements", (*ta).numel, (*tb).numel));
+    if ta.numel != tb.numel {
+        tensor_panic(&format!("tensor_mse_loss: {} and {} elements", ta.numel, tb.numel));
     }
-    let n = (*ta).numel as usize;
+    let n = ta.numel as usize;
     if n == 0 {
         tensor_panic("tensor_mse_loss: empty tensors");
     }
     let mut sum = 0.0f64;
     for i in 0..n {
-        let diff = *(*ta).data.add(i) - *(*tb).data.add(i);
+        let diff = *ta.data.add(i) - *tb.data.add(i);
         sum += diff * diff;
     }
     (sum / n as f64).to_bits() as i64
@@ -842,10 +842,10 @@ pub unsafe extern "C" fn kryos_tensor_mse_loss(a: i64, b: i64) -> i64 {
 #[no_mangle]
 pub unsafe extern "C" fn kryos_tensor_to_string(h: i64) -> i64 {
     let t = as_tensor(h);
-    let n = (*t).numel as usize;
-    let ndim = (*t).ndim as usize;
+    let n = t.numel as usize;
+    let ndim = t.ndim as usize;
     let shape: Vec<i64> = if ndim > 0 {
-        std::slice::from_raw_parts((*t).shape, ndim).to_vec()
+        std::slice::from_raw_parts(t.shape, ndim).to_vec()
     } else {
         vec![]
     };
@@ -857,7 +857,7 @@ pub unsafe extern "C" fn kryos_tensor_to_string(h: i64) -> i64 {
             if i > 0 {
                 s.push_str(", ");
             }
-            s.push_str(&format!("{:.4}", *(*t).data.add(i)));
+            s.push_str(&format!("{:.4}", *t.data.add(i)));
         }
         s.push(']');
     } else if ndim == 2 {
@@ -873,7 +873,7 @@ pub unsafe extern "C" fn kryos_tensor_to_string(h: i64) -> i64 {
                 if c > 0 {
                     s.push_str(", ");
                 }
-                s.push_str(&format!("{:.4}", *(*t).data.add(r * cols + c)));
+                s.push_str(&format!("{:.4}", *t.data.add(r * cols + c)));
             }
             s.push(']');
         }
@@ -885,7 +885,7 @@ pub unsafe extern "C" fn kryos_tensor_to_string(h: i64) -> i64 {
             if i > 0 {
                 s.push_str(", ");
             }
-            s.push_str(&format!("{:.4}", *(*t).data.add(i)));
+            s.push_str(&format!("{:.4}", *t.data.add(i)));
         }
         if n > 20 {
             s.push_str(", ...");

@@ -492,7 +492,7 @@ fn emit_json(report: &AuditReport) {
             r#"{{"file":"{}","line":{},"pattern":"{}","excerpt":"{}"}}"#,
             s.file.display().to_string().replace('\\', "/"),
             s.line,
-            json_escape(&s.pattern),
+            json_escape(s.pattern),
             json_escape(&s.excerpt)
         ));
     }

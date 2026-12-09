@@ -473,12 +473,11 @@ impl Parser {
     /// like `std::chan` importable even though `chan` is a keyword elsewhere.
     fn expect_path_segment(&mut self) -> (String, Span) {
         let tok = self.peek().clone();
-        if matches!(tok.kind, TokenKind::Ident | TokenKind::TypeIdent) || tok.kind.is_keyword() {
-            if !tok.text.is_empty() {
+        if (matches!(tok.kind, TokenKind::Ident | TokenKind::TypeIdent) || tok.kind.is_keyword())
+            && !tok.text.is_empty() {
                 self.advance();
                 return (tok.text.clone(), tok.span);
             }
-        }
         self.expect_ident()
     }
 
@@ -874,7 +873,7 @@ impl Parser {
     /// Parse `where T: Bound1 + Bound2, U: Other` and merge into the matching
     /// `GenericParam.bounds`. `where` is a soft keyword - recognised only when
     /// the next identifier is literally "where" *and* a generics list exists.
-    fn parse_where_clause_into(&mut self, generics: &mut Vec<GenericParam>) {
+    fn parse_where_clause_into(&mut self, generics: &mut [GenericParam]) {
         if generics.is_empty() {
             return;
         }

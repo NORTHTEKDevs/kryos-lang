@@ -107,7 +107,7 @@ fn classify(
 
     let start_offset = tok.span.start as usize;
     let (line, col) = offset_to_line_col(source, start_offset);
-    let len = (tok.span.end - tok.span.start) as u32;
+    let len = tok.span.end - tok.span.start;
     Some((kind, line, col, len))
 }
 

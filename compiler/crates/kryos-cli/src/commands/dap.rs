@@ -354,9 +354,7 @@ impl DapServer {
             // Snap a requested line to the nearest stoppable line at-or-after
             // it. Before `launch` (no instrumentation info yet) we trust the
             // requested line as-is.
-            let snapped = if self.instrumented_lines.is_empty() {
-                Some(l)
-            } else if self.instrumented_lines.contains(&l) {
+            let snapped = if self.instrumented_lines.is_empty() || self.instrumented_lines.contains(&l) {
                 Some(l)
             } else {
                 self.instrumented_lines.iter().copied().find(|&x| x >= l)

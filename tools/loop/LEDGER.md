@@ -14387,3 +14387,5 @@ Per the finish plan the round-by-round loop stops here: r52's findings are folde
 
 
 - Task 2 Step 3b (G4-R52-1 F1 UAF) fixed in lower_block_as_value: branch blocks drop their own locals on their own path. Fixture r53_if_branch_let_drop RED->GREEN on JIT/CL/LL. Note: matrix if_let_side rows never reproduced F1 (red set unchanged), so the zero_holes fixture is the gate for it.
+
+- Ownership model step 5 (plan Task 6, 2026-12-09): dead special cases removed (branch_value_is_fresh, struct_field_place_ty, tail_value_is_identifier, READ_ONLY_CONTAINER_CALLS in lower.rs; contains_array_or_map in kryos-types check.rs). `cargo clippy --workspace --all-targets -- -D warnings` is clean for the first time (about 210 pre-existing lints across 15 crates: auto-fixes, small rewrites, and allows for structural lints: type_complexity crate-wide in kryos-types, item-level type_complexity / too_many_arguments / needless_range_loop / single_match / map_entry elsewhere). Model documented in docs/claude/FULL-REFERENCE.md "MIR ownership model"; zero-holes rows OWN-1..5. EXPECTED_RED.txt empty, matrix 176 x 3 PASS.

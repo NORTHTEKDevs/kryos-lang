@@ -29,7 +29,7 @@ mod tests {
 
     #[test]
     fn roundtrip_preserves_value() {
-        for v in [0.0f64, 1.0, -1.0, 3.14159, 1e300, -1e-300, f64::MAX, f64::MIN] {
+        for v in [0.0f64, 1.0, -1.0, 1.234567, 1e300, -1e-300, f64::MAX, f64::MIN] {
             let bits = kryos_f64_to_bits(v);
             let back = kryos_f64_from_bits(bits);
             assert_eq!(v.to_bits(), back.to_bits(), "roundtrip changed {v}");

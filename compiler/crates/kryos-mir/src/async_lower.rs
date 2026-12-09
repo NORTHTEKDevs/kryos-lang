@@ -660,8 +660,7 @@ mod tests {
     }
 
     fn dummy_func(name: &str, is_async: bool) -> MirFunction {
-        let mut attrs = MirAttributes::default();
-        attrs.is_async = is_async;
+        let attrs = MirAttributes { is_async, ..Default::default() };
         MirFunction {
             name: name.into(),
             params: vec![MirParam {
@@ -850,8 +849,7 @@ mod tests {
     ///     _3 = _1 + _2                // uses both pre- and post-await values
     ///     return _3
     fn one_split_func() -> MirFunction {
-        let mut attrs = MirAttributes::default();
-        attrs.is_async = true;
+        let attrs = MirAttributes { is_async: true, ..Default::default() };
         MirFunction {
             name: "demo".into(),
             params: vec![MirParam {
@@ -991,8 +989,7 @@ mod tests {
     fn split_at_await_two_splits_create_two_resume_blocks() {
         // Two awaits in two different blocks so we don't trip the
         // "DuplicateBlock" guard.
-        let mut attrs = MirAttributes::default();
-        attrs.is_async = true;
+        let attrs = MirAttributes { is_async: true, ..Default::default() };
         let mut f = MirFunction {
             name: "twoawait".into(),
             params: vec![MirParam {
@@ -1098,8 +1095,7 @@ mod tests {
         // bb0: _1 = a();  goto bb1
         // bb1: _2 = b(_1); goto bb2
         // bb2: _3 = c(_2); return _3
-        let mut attrs = MirAttributes::default();
-        attrs.is_async = true;
+        let attrs = MirAttributes { is_async: true, ..Default::default() };
         let mut f = MirFunction {
             name: "three".into(),
             params: vec![MirParam {

@@ -2073,7 +2073,7 @@ fn the_rows_in_a_lambdas_parameter_types_are_frozen_while_its_body_is_checked() 
     engine.bind_cap_var(slot, CapRow::closed(CapBits::EMPTY));
     let lg = engine.fresh_cap_var();
     let param = fn_with(CapRow::var(lg));
-    let frozen = engine.freeze_rows_of(&[param.clone()]);
+    let frozen = engine.freeze_rows_of(std::slice::from_ref(&param));
     engine
         .unify(&fn_with(CapRow::var(slot)), &param, S)
         .unwrap();

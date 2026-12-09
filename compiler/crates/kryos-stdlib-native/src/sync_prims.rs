@@ -101,11 +101,11 @@ pub extern "C" fn kryos_mutex_lock(mutex: *mut u8) -> i32 {
     let key = mutex as usize;
     let already_held = HELD_MUTEX_LOCKS.with(|m| {
         let mut m = m.borrow_mut();
-        if m.contains_key(&key) {
-            true
-        } else {
-            m.insert(key, ());
+        if let std::collections::hash_map::Entry::Vacant(e) = m.entry(key) {
+            e.insert(());
             false
+        } else {
+            true
         }
     });
     if already_held {
@@ -412,11 +412,11 @@ pub extern "C" fn kryos_closure_lock_acquire(mutex: *mut u8) -> i32 {
     let key = mutex as usize;
     let already_held = HELD_CLOSURE_LOCKS.with(|m| {
         let mut m = m.borrow_mut();
-        if m.contains_key(&key) {
-            true
-        } else {
-            m.insert(key, ());
+        if let std::collections::hash_map::Entry::Vacant(e) = m.entry(key) {
+            e.insert(());
             false
+        } else {
+            true
         }
     });
     if already_held {

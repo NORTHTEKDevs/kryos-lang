@@ -71,7 +71,7 @@ pub fn execute(opts: CoverageOptions) -> Result<(), String> {
             None => missed.push(fn_name),
         }
     }
-    hit.sort_by(|a, b| b.1.cmp(&a.1));
+    hit.sort_by_key(|h| std::cmp::Reverse(h.1));
     missed.sort();
 
     let total = all_fns.len();

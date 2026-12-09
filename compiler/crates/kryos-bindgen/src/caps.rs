@@ -140,12 +140,12 @@ fn classify_symbol(name: &str, params: &[CParam]) -> (Capability, Provenance) {
 ///
 /// Patterns (checked in order net -> io -> process -> pure):
 /// - net:     `socket` `bind` `listen` `accept` `send` `recv`, `*_open`
-///            `*_connect` `*_socket`
+///   `*_connect` `*_socket`
 /// - io:      `fopen` `fread` `fwrite` `open` `close` `read` `write`,
-///            `*_read` `*_write`
+///   `*_read` `*_write`
 /// - process: `system` `fork` `popen`, `*_exec` `*_spawn`
 /// - compute: known-pure math / string functions (`strlen`, `strcmp`, `sin`,
-///            `cos`, `abs`, `memcpy`, ...)
+///   `cos`, `abs`, `memcpy`, ...)
 fn match_name(n: &str) -> Option<Capability> {
     if matches!(n, "socket" | "bind" | "listen" | "accept" | "send" | "recv")
         || n.ends_with("_open")

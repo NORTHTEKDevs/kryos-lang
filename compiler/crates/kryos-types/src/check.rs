@@ -1008,12 +1008,8 @@ impl<'a> AnyJudge<'a> {
                 }
                 _ => return None,
             };
-            let Some(sig) = self.env.lookup_method(tname, method) else {
-                return None;
-            };
-            let Some(&m) = self.scope_by_key.get(&sig.own_cap_var) else {
-                return None;
-            };
+            let sig = self.env.lookup_method(tname, method)?;
+            let &m = self.scope_by_key.get(&sig.own_cap_var)?;
             let mut map_m: std::collections::HashMap<u32, Type> = std::collections::HashMap::new();
             let def_ids = self
                 .env
@@ -1058,7 +1054,7 @@ impl<'a> AnyJudge<'a> {
         &self,
         k: usize,
         map: &std::collections::HashMap<u32, Type>,
-        at: Span,
+        _at: Span,
         via: bool,
         depth: usize,
         reqs_by_scope: &std::collections::HashMap<usize, Vec<usize>>,
@@ -1089,7 +1085,7 @@ impl<'a> AnyJudge<'a> {
                 let d = &self.dispatches[di];
                 let recv = TypeChecker::any_subst(&self.canon(&d.recv, Some(k)), map);
                 for (m, map_m) in self.method_targets(&recv, &d.method) {
-                    self.req_walk(m, &map_m, at, true, depth + 1, reqs_by_scope, req_events, seen, hits);
+                    self.req_walk(m, &map_m, _at, true, depth + 1, reqs_by_scope, req_events, seen, hits);
                 }
             }
         }
@@ -1104,7 +1100,7 @@ impl<'a> AnyJudge<'a> {
                     .iter()
                     .map(|(old, img)| (*old, TypeChecker::any_subst(&self.canon(img, Some(k)), map)))
                     .collect();
-                self.req_walk(c, &map_c, at, via, depth + 1, reqs_by_scope, req_events, seen, hits);
+                self.req_walk(c, &map_c, _at, via, depth + 1, reqs_by_scope, req_events, seen, hits);
             }
         }
     }
@@ -3086,9 +3082,7 @@ impl TypeChecker {
                     // i128/u128 arm below. Full f32 layout support is
                     // backlogged.
                     self.error_with_code(
-                        format!(
-                            "`f32` is currently supported only for scalar locals, arithmetic, and `as f32` casts -- use `f64` in this position (f32 struct fields, params, returns, and collection elements are not yet wired through the code generators)"
-                        ),
+                        "`f32` is currently supported only for scalar locals, arithmetic, and `as f32` casts -- use `f64` in this position (f32 struct fields, params, returns, and collection elements are not yet wired through the code generators)".to_string(),
                         *span,
                         kryos_errors::codes::E0110,
                     );
@@ -5765,10 +5759,12 @@ impl TypeChecker {
                 }
             }
             for ((v, d), (k, risky, owns)) in &kinds {
-                if !(*k == 2 && *owns) && *risky && !binds.iter().any(|(f2, n2, d2, _)| f2 == lf && n2 == v && d2 == d) {
-                    if first.as_ref().is_none_or(|x| v < x) {
-                        first = Some(v.clone());
-                    }
+                if !(*k == 2 && *owns)
+                    && *risky
+                    && !binds.iter().any(|(f2, n2, d2, _)| f2 == lf && n2 == v && d2 == d)
+                    && first.as_ref().is_none_or(|x| v < x)
+                {
+                    first = Some(v.clone());
                 }
             }
             shared_cap.push(first);
@@ -7419,6 +7415,7 @@ impl TypeChecker {
     /// what they return. `inst_params` / `inst_ret` / `cap_var_map` are the
     /// trait signature as instantiated for this call, its arguments already
     /// unified. Returns the row the call charges its caller.
+    #[allow(clippy::too_many_arguments)]
     fn reference_trait_dispatch(
         &mut self,
         trait_name: &str,
@@ -7699,10 +7696,8 @@ impl TypeChecker {
                         if any_annot {
                             match self.engine.resolve(&inferred) {
                                 // Reported just above for the literal `any` (item 24).
-                                Type::Bool | Type::F64 | Type::F32 => {
-                                    if !literal_any {
-                                        self.note_any_store(&decl, &inferred, *span, AnyStore::LetAny);
-                                    }
+                                Type::Bool | Type::F64 | Type::F32 if !literal_any => {
+                                    self.note_any_store(&decl, &inferred, *span, AnyStore::LetAny);
                                 }
                                 // An IMMUTABLE `let x: any = <str>` has exactly one value
                                 // for its whole life, so its concrete type is statically
@@ -9931,7 +9926,7 @@ impl TypeChecker {
             _ => return,
         };
         let Some((min, max)) = range::int_range(&ty) else { return };
-        if !shift && !(min <= a.min(b) && a.max(b) <= max) {
+        if !shift && (min > a.min(b) || a.max(b) > max) {
             return;
         }
         let bits = (max - min + 1).ilog2();
@@ -10232,68 +10227,6 @@ impl TypeChecker {
             }
         }
         walk(fty, &map)
-    }
-
-    /// True if `ty` is, or (recursively, through struct/enum fields/variant
-    /// payloads and `Option`/`Result`/tuple wrappers) contains, an array or
-    /// map type. Used to reject `==`/`!=` on a struct/enum whose structural
-    /// comparison is not yet implemented for array/map-shaped fields (see
-    /// the `BinOp::Eq | BinOp::Neq` arm in `check_binary_op`), rather than
-    /// let it through to codegen where it previously either silently
-    /// compared handles (Cranelift JIT) or failed the AOT LLVM build.
-    /// `visited` guards against infinite recursion on a self-referential
-    /// struct/enum definition.
-    fn contains_array_or_map(
-        &mut self,
-        ty: &Type,
-        visited: &mut std::collections::HashSet<String>,
-    ) -> bool {
-        let ty = self.engine.resolve(ty);
-        match &ty {
-            Type::Array { .. } | Type::Map { .. } => true,
-            Type::Option { inner } => self.contains_array_or_map(inner, visited),
-            Type::Result { ok, err } => {
-                self.contains_array_or_map(ok, visited) || self.contains_array_or_map(err, visited)
-            }
-            Type::Tuple { elements } => elements
-                .iter()
-                .any(|e| self.contains_array_or_map(e, visited)),
-            Type::Struct { name, generics } => {
-                if !visited.insert(format!("struct:{name}")) {
-                    return false;
-                }
-                let Some(def) = self.env.lookup_struct(name).cloned() else {
-                    return false;
-                };
-                let generics = generics.clone();
-                for (_, fty) in def.fields {
-                    let substituted = self.substitute_struct_generics(name, &generics, &fty);
-                    if self.contains_array_or_map(&substituted, visited) {
-                        return true;
-                    }
-                }
-                false
-            }
-            Type::Enum { name, generics } => {
-                if !visited.insert(format!("enum:{name}")) {
-                    return false;
-                }
-                let Some(def) = self.env.lookup_enum(name).cloned() else {
-                    return false;
-                };
-                let generics = generics.clone();
-                for (_, fields) in def.variants {
-                    for fty in fields {
-                        let substituted = self.substitute_enum_generics(name, &generics, &fty);
-                        if self.contains_array_or_map(&substituted, visited) {
-                            return true;
-                        }
-                    }
-                }
-                false
-            }
-            _ => false,
-        }
     }
 
     /// The stdlib bridge enums `Result`/`Option` are declared non-generic
@@ -10888,7 +10821,10 @@ impl TypeChecker {
                 }
                 Some(RVal::Int(iv))
             }
-            Expr::UnaryOp { op: UnOp::Neg, operand, span } => match { self.neg_u64_cast(operand, *span); self.narrow_neg(operand, *span); self.ranges.get(&operand.span()).cloned() } {
+            Expr::UnaryOp { op: UnOp::Neg, operand, span } => {
+                self.neg_u64_cast(operand, *span);
+                self.narrow_neg(operand, *span);
+                match self.ranges.get(&operand.span()).cloned() {
                 // The negation of a constant operation, or of a negated constant, is a constant
                 // operation too (`-(-9223372036854775808)` overflows i64). A negated literal
                 // (`-9223372036854775808`) is how a negative constant is written: its value.
@@ -10909,6 +10845,7 @@ impl TypeChecker {
                     big: iv.big,
                 })),
                 _ => None,
+            }
             },
             Expr::Lambda { body, .. } => self.ranges.get(&body.span()).cloned().map(|r| RVal::Closure(Box::new(r))),
             // A top-level integer constant is a constant operand of its declared type.
@@ -11490,7 +11427,7 @@ impl TypeChecker {
             .iter()
             .map(|a| self.int_arith_args.remove(&a.span()).flatten())
             .collect();
-        if !self.env.lookup_function(name).is_some_and(|s| s.own_cap_var == self.builtin_cap_var) || args.len() != 2 {
+        if self.env.lookup_function(name).is_none_or(|s| s.own_cap_var != self.builtin_cap_var) || args.len() != 2 {
             return;
         }
         // Two typed integer arguments of different types (`wrapping_add(u8, i64)`) have no one
@@ -11527,7 +11464,7 @@ impl TypeChecker {
             "sub_overflows" => "sub_overflows",
             _ => "mul_overflows",
         };
-        for (arg, t) in args.iter().zip(tys.into_iter()) {
+        for (arg, t) in args.iter().zip(tys) {
             let Some(t) = t else { continue };
             let t = self.engine.resolve(&t);
             if matches!(t, Type::Var(_)) {
@@ -12036,12 +11973,10 @@ impl TypeChecker {
         // A generic call's result instantiated at `dyn` is a supported shape
         // (`gen_wrap(d)`, conf_dyn_ownership); its element / field stores are
         // checked at the store instead.
-        if (false
-            || matches!(
-                expr,
-                Expr::ArrayLiteral { .. } | Expr::MapLiteral { .. } | Expr::TupleLiteral { .. } | Expr::StructLiteral { .. }
-            ))
-            && container_dyn(&rty)
+        if matches!(
+            expr,
+            Expr::ArrayLiteral { .. } | Expr::MapLiteral { .. } | Expr::TupleLiteral { .. } | Expr::StructLiteral { .. }
+        ) && container_dyn(&rty)
         {
             self.error_with_code(
                 format!("`{rty}` holds a `dyn` value inside a container -- trait objects in containers are unimplemented; use an enum with one variant per concrete type and `match`"),
@@ -13538,7 +13473,7 @@ impl TypeChecker {
                 // be unsound across same-named methods on different types), so
                 // any side effect it performs would be silently dropped by the
                 // @pure CSE/dead-call optimization. Reject outright.
-                let pure_method_diag = self.in_pure_function.then(|| self.diagnostics.len());
+                let pure_method_diag = self.in_pure_function.then_some(self.diagnostics.len());
                 if self.in_pure_function {
                     self.error(
                         format!(
@@ -15047,9 +14982,7 @@ impl TypeChecker {
                             seen_specific = true;
                         } else if arm.guard.is_some() && seen_specific {
                             self.error(
-                                format!(
-                                    "a guarded catch-all arm between specific variant arms is not supported by enum tag dispatch yet -- move it BEFORE the variant arms (it runs as an ordered pre-check there) or restructure the guard into the variant arms"
-                                ),
+                                "a guarded catch-all arm between specific variant arms is not supported by enum tag dispatch yet -- move it BEFORE the variant arms (it runs as an ordered pre-check there) or restructure the guard into the variant arms".to_string(),
                                 arm.body.span(),
                             );
                             break;
@@ -16583,7 +16516,7 @@ fn subst_dyn_named(t: &Type, tr: &str, with: &Type) -> Type {
         Type::Array { element, .. } => {
             let mut c = t.clone();
             if let Type::Array { element: e, .. } = &mut c {
-                *e = Box::new(go(element));
+                **e = go(element);
             }
             c
         }
@@ -19553,20 +19486,12 @@ fn collect_names_expr(expr: &Expr, out: &mut std::collections::HashSet<String>) 
 fn collect_names_stmt(stmt: &kryos_ast::Stmt, out: &mut std::collections::HashSet<String>) {
     use kryos_ast::Stmt as S;
     match stmt {
-        S::Let { value, .. } => {
-            if let Some(v) = value {
-                collect_names_expr(v, out);
-            }
-        }
+        S::Let { value: Some(v), .. } => collect_names_expr(v, out),
         S::Assign { target, value, .. } => {
             collect_names_expr(target, out);
             collect_names_expr(value, out);
         }
-        S::Return { value, .. } => {
-            if let Some(v) = value {
-                collect_names_expr(v, out);
-            }
-        }
+        S::Return { value: Some(v), .. } => collect_names_expr(v, out),
         S::If {
             condition,
             then_block,

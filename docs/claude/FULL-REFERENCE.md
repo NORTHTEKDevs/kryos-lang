@@ -462,3 +462,34 @@ Three shapes of capability-safe code that the checker used to refuse are accepte
 **Latent, not fixed.** An actor handler declared with an explicit `self` loses its hot-argument charge at the call site (the hot index counts `self`, the call site applies no offset for handlers), so only the row layer rejects `tests/security/attack_actor_explicit_self_swapped_params_deny.kry`. Actor state is documented private, but `h.field = v` from outside the actor passes `kryos check` and then fails at run time (`StoreField .. on unknown struct type`, exit 5). `let self = other` inside a handler passes `check`. A default value on a parameter parses and is never applied (`g()` is E0110, one argument expected).
 
 **Measurement trap.** `kryos run` links against `kryos_rt.lib` and `kryos_stdlib_native.lib` beside the exe. A baseline exe copied aside without them fails to link on every program, and a classifier that reads "no secret in the output" as clean then reports a clean baseline: 30 false lines (14 SEC-REGRESSION, 16 OUTPUT-CHANGED) in one oracle diff. Copy both libraries with the exe.
+
+## MIR ownership model (v1.4, 2026-12-09): how lowering decides who releases a value
+
+Background: G4 verifier rounds 35-52 kept finding leaks, double frees and silent wrong values in `kryos-mir/src/lower.rs`, each fixed by one more special case. The root cause was that lowering never recorded who owns a value: producers, 53 consumer-side "is this fresh?" predicates over the AST shape, a value-copy rewrite keyed on AST names, and a per-binding-form capture box each decided it separately, and every new expression shape had to be taught to all four. The model below replaced them (`docs/plans/v1.4-ownership-model.md`, commits `ee3dceb2`..`ca9b73e3`). The language did not change: every `tests/zero_holes` fixture and gate kept its expected output. The code is `compiler/crates/kryos-mir/src/lower/own.rs`.
+
+A COUNTED value is a str / array / map / closure handle (`own::is_counted`, the types `retain_for_ty` knows). A local holding one is either OWNED (it holds one reference of its own, which someone must release) or BORROWED (it aliases a reference another place keeps). Scalars are PLAIN.
+
+**Rule 1. The producer decides, once (`own::rvalue_own`, the producer table).** Read it before adding a lowering path that produces a counted value.
+
+| Producer (MIR rvalue) | Ownership | Why |
+|---|---|---|
+| string constant, `None`, null / int constant | Owned | static or nothing to release |
+| call, indirect call, `dyn` call | Owned | a callee returns a value of its own |
+| `push(..)` | Borrowed | returns its receiver's buffer |
+| raw map get (`is_map_get_fn`) | Borrowed | the map's own entry (the MIR retains after the call when it keeps it) |
+| `kryos_global_get*` | Borrowed | the global's own reference |
+| array / map literal, closure, string concat, binop | Owned | freshly built |
+| struct field read of a counted field | Owned | both backends retain a struct field read (not a fn-typed field) |
+| array element read | Owned | both backends retain (Cranelift clones a str) |
+| tuple field, enum payload, closure field, anything else | Borrowed | raw loads |
+| copy of an unnamed temp | the temp's | followed through up to 8 copies; a retain of the temp after its definition makes it Owned |
+
+**Rule 2. A branch join is always owned (`own::begin_join` / `join_into_slot` / `finish_join`).** The result slot of a value-position `if` / `match` / block is normalized on every path that writes it: a borrowed tail (a name read, `push`'s receiver, a raw load) is retained into the slot, an owned one is moved. When every path went through `join_into_slot`, the slot is recorded Owned; if a path wrote the slot some other way, or its tail could not be classified, nothing is recorded and consumers keep their older rule for that slot. Every value-position branch block is its own drop scope (`edba2b24`).
+
+**Rule 3. A consumer asks the slot, never the AST shape (`own::operand_own`, `own::consume_store`).** A STORE consumer (literal component, `push` value, index / field store, enum payload, capture) leaves the container holding one reference of its own: an owned operand moves in, a borrowed one is retained. A READ consumer (borrowing builtin argument, `len`, `==`, interpolation) takes nothing; an owned unnamed temp it read is in `owned_temps` and the statement-end temp pass releases it unless it escaped. A binding / assignment / return takes an owned value over and copies or retains a borrowed one.
+
+**Rule 4. Value copies and captures follow the MIR binding, not the name.** The A20 value-copy rule (gotcha #23) asks `own::is_param_origin(local)`: a function's parameters (a closure's captures are its parameters) and the entry copy a written-through parameter is rebound to hold the caller's value, keyed by MIR local, so a later `let` of the same name is its own local and a renamed one (`__lambda_N`, `__kry_shadow_`, a capture box) keeps its origin. Capture mode is decided once per function (`capture_table`, then `own::capture_mode`): a binding that a closure captures AND someone assigns (the function or any of its closures; the table is name-keyed and scope-blind, so it can only over-box) is `Box`; it lives in one variable box (`capvar_box_local`), made by `own::box_bindings_since` right after the binding form stored its value (statement end, loop body top, match arm top), and every assignment and every closure built from it share that box. Every other binding is `Value`: the Lambda arm shares or snapshots it. A captured binding nobody assigns gets no box.
+
+**Adding a lowering path.** A new producer of a counted value: add its row to `rvalue_own` (and check what the two codegens actually do: a raw load is Borrowed). A new branch-shaped value: `begin_join` the slot, `join_into_slot` each tail, `finish_join` at the end. A new consumer: route it through `consume_store` or the read path; do not add an AST-shape freshness predicate. A new binding form: allocate its locals with `alloc_local` (the one named-binding path, which queues `Box`-mode bindings) and call `own::box_bindings_since` where its values are stored.
+
+**Acceptance harness.** `tests/ownership_matrix_gate.sh` runs 176 producer x shape x consumer programs on JIT, Cranelift AOT and LLVM AOT: the value, `KRYOS_FREE_DIAG=1` (double free), and `KRYOS_MEMSTATS=1` live counts equal at 200 and 400 iterations (leak). `tests/ownership_matrix/EXPECTED_RED.txt` is a ratchet and is empty (started at 501 red legs). `tools/ownership_matrix/isolate.py <row>` attributes a red row to its consumers. Run the gate before and after any change to ownership lowering.

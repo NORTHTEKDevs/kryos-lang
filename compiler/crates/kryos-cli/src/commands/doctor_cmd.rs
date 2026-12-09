@@ -39,7 +39,7 @@ pub fn execute(opts: DoctorOptions) -> Result<(), String> {
     let mut have_cc = false;
     for cand in &["clang", "cc", "gcc"] {
         if let Some(v) = probe(cand, &["--version"], opts.verbose) {
-            ok(cand, &v.lines().next().unwrap_or(""));
+            ok(cand, v.lines().next().unwrap_or(""));
             have_cc = true;
         }
     }
@@ -54,12 +54,9 @@ pub fn execute(opts: DoctorOptions) -> Result<(), String> {
     if !have_cc {
         // PATH probing missed everything; ask the actual linker discovery
         // (vswhere/registry on Windows, which is what `kryos build` uses).
-        match kryos_linker::find_system_linker(&kryos_linker::Target::host()) {
-            Ok(path) => {
-                ok("system linker", &path.display().to_string());
-                have_cc = true;
-            }
-            Err(_) => {}
+        if let Ok(path) = kryos_linker::find_system_linker(&kryos_linker::Target::host()) {
+            ok("system linker", &path.display().to_string());
+            have_cc = true;
         }
     }
     if !have_cc {
@@ -117,11 +114,10 @@ pub fn execute(opts: DoctorOptions) -> Result<(), String> {
         "PATH",
     ] {
         match std::env::var(key) {
-            Ok(v) if !v.is_empty() => {
-                if opts.verbose || key.starts_with("KRYOS_") {
+            Ok(v) if !v.is_empty()
+                && (opts.verbose || key.starts_with("KRYOS_")) => {
                     info(key, &v);
                 }
-            }
             _ => {}
         }
     }

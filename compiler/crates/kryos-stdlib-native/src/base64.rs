@@ -20,7 +20,7 @@ pub extern "C" fn kryos_base64_encode(
     if input.is_null() || out.is_null() {
         return -1;
     }
-    let req = ((input_len + 2) / 3) * 4;
+    let req = input_len.div_ceil(3) * 4;
     if !needed.is_null() {
         unsafe { *needed = req as i64 };
     }
@@ -146,7 +146,7 @@ mod tests {
     use super::*;
 
     fn round(src: &[u8]) -> Vec<u8> {
-        let mut buf = vec![0u8; ((src.len() + 2) / 3) * 4];
+        let mut buf = vec![0u8; src.len().div_ceil(3) * 4];
         let mut needed = 0i64;
         let n = kryos_base64_encode(
             src.as_ptr(),

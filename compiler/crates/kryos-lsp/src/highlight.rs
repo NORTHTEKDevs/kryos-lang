@@ -28,12 +28,12 @@ pub fn document_highlight(source: &str, line: u32, character: u32) -> Value {
         if end > source.len() || start >= end {
             continue;
         }
-        if &source[start..end] != word {
+        if source[start..end] != word {
             continue;
         }
 
         // Write highlight if followed by `=` (excluding `==`). Otherwise read.
-        let kind = is_write_site(&tokens, idx).then_some(KIND_WRITE).unwrap_or(KIND_TEXT);
+        let kind = if is_write_site(&tokens, idx) { KIND_WRITE } else { KIND_TEXT };
 
         let (sl, sc) = offset_to_line_col(source, start);
         let (el, ec) = offset_to_line_col(source, end);
@@ -50,14 +50,16 @@ pub fn document_highlight(source: &str, line: u32, character: u32) -> Value {
 
 fn is_write_site(tokens: &[kryos_lexer::Token], idx: usize) -> bool {
     let next = tokens.get(idx + 1);
-    match next.map(|t| &t.kind) {
-        Some(kryos_lexer::TokenKind::Eq) => true,
-        Some(kryos_lexer::TokenKind::PlusEq)
-        | Some(kryos_lexer::TokenKind::MinusEq)
-        | Some(kryos_lexer::TokenKind::StarEq)
-        | Some(kryos_lexer::TokenKind::SlashEq) => true,
-        _ => false,
-    }
+    matches!(
+        next.map(|t| &t.kind),
+        Some(
+            kryos_lexer::TokenKind::Eq
+                | kryos_lexer::TokenKind::PlusEq
+                | kryos_lexer::TokenKind::MinusEq
+                | kryos_lexer::TokenKind::StarEq
+                | kryos_lexer::TokenKind::SlashEq
+        )
+    )
 }
 
 fn offset_to_line_col(source: &str, offset: usize) -> (u32, u32) {

@@ -647,6 +647,7 @@ impl InferenceEngine {
                 if ci < ns.len() {
                     let w = ns[ci];
                     frames.push((n, ci + 1));
+                    #[allow(clippy::map_entry)] // the else branch reads `index`
                     if !index.contains_key(&w) {
                         index.insert(w, next_index);
                         low.insert(w, next_index);
@@ -1321,10 +1322,10 @@ impl InferenceEngine {
         let mut unpaired: Vec<CapVarId> = imp.generic_cap_var_ids.clone();
         unpaired.sort_unstable();
         for v in unpaired {
-            if !map.contains_key(&v) {
+            if let std::collections::hash_map::Entry::Vacant(e) = map.entry(v) {
                 let u = self.fresh_cap_var();
                 self.bind_cap_var(u, CapRow::unknown());
-                map.insert(v, u);
+                e.insert(u);
             }
         }
         let (_own_row, ref_caps) = self.reference_row(imp.own_cap_var, &map, span);
@@ -1717,11 +1718,7 @@ impl InferenceEngine {
 
     fn storage_rows_in(ty: &Type, in_container: bool, out: &mut Vec<CapVarId>) {
         match ty {
-            Type::Function { caps, .. } => {
-                if in_container {
-                    out.extend_from_slice(caps.var_ids());
-                }
-            }
+            Type::Function { caps, .. } if in_container => out.extend_from_slice(caps.var_ids()),
             Type::Array { element, .. } | Type::Set { element } => {
                 Self::storage_rows_in(element, true, out)
             }
@@ -2705,10 +2702,10 @@ impl InferenceEngine {
                     caps: c2,
                 },
             ) => {
-                let is_opaque = |params: &Vec<Type>, ret: &Box<Type>| -> bool {
+                let is_opaque = |params: &Vec<Type>, ret: &Type| -> bool {
                     params.len() == 1
                         && matches!(&params[0], Type::Error)
-                        && matches!(ret.as_ref(), Type::Error)
+                        && matches!(ret, Type::Error)
                 };
                 if is_opaque(p1, r1) || is_opaque(p2, r2) {
                     // Opaque `fn` unifies with anything, capability row

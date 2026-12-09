@@ -239,6 +239,7 @@ pub extern "C" fn kryos_regex_capture_at_valid(
     capture_at_impl(re, text_ptr, text_len, start, group_idx, out_start, out_len, validated)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_at_impl(
     re: *mut u8,
     text_ptr: *const u8,

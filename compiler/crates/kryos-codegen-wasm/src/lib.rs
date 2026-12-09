@@ -1395,7 +1395,7 @@ impl WasmCodegen {
         self.string_bytes.extend_from_slice(bytes);
         self.string_cursor += len;
         // Align to 4 for cleanliness.
-        while self.string_cursor % 4 != 0 {
+        while !self.string_cursor.is_multiple_of(4) {
             self.string_bytes.push(0);
             self.string_cursor += 1;
         }

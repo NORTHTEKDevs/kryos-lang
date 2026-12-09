@@ -65,7 +65,7 @@ pub extern "C" fn kryos_ws_accept_key_ks(key_handle: i64) -> i64 {
     concat.push_str(GUID);
     let mut digest = [0u8; 20];
     let cb = concat.as_bytes();
-    let rc = crate::crypto::kryos_sha1(cb.as_ptr(), cb.len(), digest.as_mut_ptr() as *mut u8);
+    let rc = crate::crypto::kryos_sha1(cb.as_ptr(), cb.len(), digest.as_mut_ptr());
     if rc != 0 {
         return 0;
     }
@@ -213,6 +213,7 @@ pub extern "C" fn kryos_ws_decode_frame_ks(
 /// Control frames (close, ping, pong) are returned with a 1-byte prefix:
 ///   - first byte = opcode (0x8 close, 0x9 ping, 0xA pong)
 ///   - rest      = payload
+///
 /// Text/binary frames are returned with the raw payload only (opcode is implied).
 ///
 /// To distinguish: use a sentinel byte by checking length+content, or call the

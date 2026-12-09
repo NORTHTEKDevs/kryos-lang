@@ -62,6 +62,7 @@ pub struct LlvmCodegen {
     /// about to be emitted -- (result slot's (bits, unsigned), the operation's
     /// signedness by its wider operand, the left operand's own width). Set by
     /// the BinOp dispatch, taken by `emit_binop_to`.
+    #[allow(clippy::type_complexity)]
     pending_arith: Option<(Option<(u32, bool)>, bool, u32)>,
     /// Signedness of the operand of the integer negation about to be emitted.
     pending_neg_unsigned: Option<bool>,
@@ -2259,6 +2260,7 @@ impl LlvmCodegen {
     ///   2. coerces each i64 user-arg to the underlying parameter's LLVM type,
     ///   3. calls the real method (forwarding aggregate self by `byval`),
     ///   4. widens the return value back to i64.
+    ///
     /// This gives every method a uniform i64-only ABI suitable for indirect
     /// dispatch via the fat pointer, regardless of byval/sret usage.
     fn emit_vtable_thunks(&mut self) {
@@ -2744,7 +2746,7 @@ impl LlvmCodegen {
                             self.emit_line(&format!("  {fval} = load ptr, ptr {fgep}"));
                             self.emit_line(&format!("  store ptr {fval}, ptr %edrop_slot_{uid}"));
                         }
-                        MirType::Struct(ref n) | MirType::Enum(ref n) => {
+                        MirType::Struct(ref n) | MirType::Enum(ref n)
                             // Skip a nested field whose type is an UNRESOLVED
                             // generic placeholder (e.g. `Result<U, E>`
                             // monomorphized with U unbound because a closure --
@@ -2752,14 +2754,13 @@ impl LlvmCodegen {
                             // `__kryos_drop_U` is never defined, so the call was
                             // an undefined symbol (AOT build fail). The field is
                             // carried as an opaque i64 slot with no drop helper.
-                            if self.struct_defs.contains_key(n)
-                                || self.enum_defs.contains_key(n)
-                            {
+                            if (self.struct_defs.contains_key(n)
+                                || self.enum_defs.contains_key(n))
+                            => {
                                 let nested = format!("__kryos_drop_{n}");
                                 self.emit_line(&format!("  {fval} = load ptr, ptr {fgep}"));
                                 self.emit_line(&format!("  call void @{nested}(ptr {fval})"));
                             }
-                        }
                         _ => {}
                     }
                 }
@@ -4537,8 +4538,8 @@ impl LlvmCodegen {
                     ));
                     self.emit_line(&format!("{nn_label}:"));
                     match ty {
-                        MirType::Struct(name) => {
-                            if !self.copy_structs.contains(name) {
+                        MirType::Struct(name)
+                            if !self.copy_structs.contains(name) => {
                                 if !*via_map {
                                     // A kryos_calloc box can have other owners
                                     // (`let mut b = a` of an array of structs
@@ -4573,7 +4574,6 @@ impl LlvmCodegen {
                                     ));
                                 }
                             }
-                        }
                         MirType::Enum(name) => {
                             if *via_map {
                                 self.emit_enum_drop_payload(&old_ptr, name, func);
@@ -5464,6 +5464,7 @@ impl LlvmCodegen {
             .map(|fs| fs.iter().map(|(_, t)| self.sig_ty_to_llvm(t)).collect())
             .unwrap_or_default();
         let field_count = a_field_llvm_tys.len();
+        #[allow(clippy::needless_range_loop)] // i also indexes the expected-type fields
         for i in 0..field_count {
             let a_fty = a_field_llvm_tys[i].clone();
             let e_fty = e_field_llvm_tys
@@ -10047,6 +10048,7 @@ impl LlvmCodegen {
         0 // Fallback - should not be reached in well-typed programs.
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_binop(
         &mut self,
         dest: LocalId,
@@ -10062,6 +10064,7 @@ impl LlvmCodegen {
     }
 
     /// Emit a binary op to a named target (used for both direct SSA and mutable temp names).
+    #[allow(clippy::too_many_arguments)]
     fn emit_binop_to(
         &mut self,
         target: &str,
@@ -10149,7 +10152,6 @@ impl LlvmCodegen {
             return self.emit_checked_int_op(target, op, left, right, ty, is_unsigned, pending);
         }
         let right_owned2;
-        let mut right = right;
         if matches!(op, MirBinOp::Shl | MirBinOp::Shr) {
             let mask: i64 = match ty {
                 "i8" => 7,
@@ -10238,6 +10240,7 @@ impl LlvmCodegen {
     /// as the Cranelift `emit_checked_int_op`). The cold path calls
     /// `kryos_overflow_panic`, which does not return.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::type_complexity)]
     fn emit_checked_int_op(
         &mut self,
         target: &str,
@@ -11398,6 +11401,7 @@ impl LlvmCodegen {
     ///     placeholders, e.g. one match-fallback local copied into another).
     ///   - `ConstNone`: always stores a null `ptr` (`None()`/unit sentinel),
     ///     unconditionally, with no dest-type check at all.
+    ///
     /// Every other `RValue` arm either has a genuine non-void dest type
     /// already, or explicitly skips the store when `dest_ty == "void"` (the
     /// safe pattern) -- so no override is needed there, and this function
@@ -11708,7 +11712,7 @@ impl LlvmCodegen {
                     // top-level comma. Conservative: treat any comma as multi.
                     Some(if from.contains(',') { 2 } else { 1 })
                 };
-                if nfields.map_or(false, |n| n > 1) {
+                if nfields.is_some_and(|n| n > 1) {
                     let size_ptr = self.next_temp();
                     self.emit_line(&format!(
                         "  {size_ptr} = getelementptr {from}, ptr null, i64 1"
@@ -11782,7 +11786,7 @@ impl LlvmCodegen {
                 } else {
                     Some(if from.contains(',') { 2 } else { 1 })
                 };
-                if nfields.map_or(false, |n| n > 1) {
+                if nfields.is_some_and(|n| n > 1) {
                     let size_ptr = self.next_temp();
                     self.emit_line(&format!(
                         "  {size_ptr} = getelementptr {from}, ptr null, i64 1"
@@ -11822,7 +11826,7 @@ impl LlvmCodegen {
                 } else {
                     Some(if to.contains(',') { 2 } else { 1 })
                 };
-                if nfields.map_or(true, |n| n > 1) {
+                if nfields.is_none_or(|n| n > 1) {
                     // A null box (`m["missing"]` of a struct/enum-valued map)
                     // reads as the all-zero value instead of segfaulting.
                     let p = self.next_temp();
@@ -12220,13 +12224,13 @@ impl LlvmCodegen {
                     let fp = self.coerce_value(&fv, &fty_ll, "ptr");
                     self.emit_line(&format!("  call void @kryos_arc_retain(ptr {fp})"));
                 }
-                MirType::Struct(inner_name) => {
+                MirType::Struct(inner_name)
                     // Inline-embedded nested struct (see emit_struct_drop's
                     // layout comment): only recurse when it transitively
                     // owns heap fields worth cloning; a scalar-only or
                     // already-`@copy`-shared inner struct is left as a plain
                     // by-value share (matching Cranelift H21 for that case).
-                    if self.struct_has_heap_fields(inner_name) {
+                    if self.struct_has_heap_fields(inner_name) => {
                         let fv = self.next_temp();
                         self.emit_line(&format!(
                             "  {fv} = extractvalue {dest_ty} {cur}, {idx}"
@@ -12239,7 +12243,6 @@ impl LlvmCodegen {
                         ));
                         cur = nv;
                     }
-                }
                 _ => {}
             }
         }

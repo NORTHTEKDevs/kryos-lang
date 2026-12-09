@@ -11,11 +11,11 @@
 //!
 //! `KryosPoll` is a tagged value:
 //! - `KRYOS_PENDING (0)`   → the task has not yet completed; it parked
-//!                           itself on some wake source and must be
-//!                           re-polled when woken.
+//!   itself on some wake source and must be
+//!   re-polled when woken.
 //! - `KRYOS_READY_I64 (1)` → the task completed; its 64-bit result is
-//!                           written into the state-pointer-shaped slot
-//!                           returned by `kryos_async_take_result`.
+//!   written into the state-pointer-shaped slot
+//!   returned by `kryos_async_take_result`.
 //!
 //! For this MVP we model the result as a single `i64` (Kryos's universal
 //! tagged-value register width); structured results are returned via the

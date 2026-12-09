@@ -134,8 +134,8 @@ pub extern "C" fn kryos_random_bytes_ks(n: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn kryos_regex_new_ks(pattern_handle: i64) -> i64 {
     let s = unsafe { handle_to_str(pattern_handle) };
-    let ptr = re::kryos_regex_new(s.as_ptr(), s.len()) as i64;
-    ptr
+    
+    re::kryos_regex_new(s.as_ptr(), s.len()) as i64
 }
 
 /// `regex_match(re: i64, text: str) -> bool` (returns 0/1).
@@ -617,7 +617,7 @@ const BASE64_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 fn base64_encode(input: &[u8]) -> String {
-    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     let chunks = input.chunks(3);
     for chunk in chunks {
         let b0 = chunk[0];
@@ -791,7 +791,7 @@ pub extern "C" fn kryos_http2_request_ks(
 /// Decode a hex string into bytes. Returns None on odd length / bad digit.
 #[cfg(feature = "crypto")]
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     let bytes = s.as_bytes();
@@ -917,7 +917,7 @@ pub extern "C" fn kryos_hex_to_b64url_ks(hex_handle: i64) -> i64 {
     let Some(bytes) = hex_decode(hex) else {
         return str_to_handle("");
     };
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
         out.push(ALPHA[(b[0] >> 2) as usize] as char);

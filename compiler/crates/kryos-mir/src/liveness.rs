@@ -401,8 +401,7 @@ mod tests {
     ///     return _3
     /// Expected: after the call at idx 1, both _1 and _2 are live (needed by _3).
     fn make_func() -> MirFunction {
-        let mut attrs = MirAttributes::default();
-        attrs.is_async = true;
+        let attrs = MirAttributes { is_async: true, ..Default::default() };
         MirFunction {
             name: "demo".into(),
             params: vec![MirParam {
@@ -486,8 +485,7 @@ mod tests {
         //   return _3
         // bb2:
         //   return _2
-        let mut attrs = MirAttributes::default();
-        attrs.is_async = false;
+        let attrs = MirAttributes::default();
         let f = MirFunction {
             name: "b".into(),
             params: vec![],
@@ -557,8 +555,7 @@ mod tests {
         // bb0: _1 = 0; goto bb1
         // bb1: _2 = _1 + 1; branch _2 -> bb1 else bb2     (back-edge to itself)
         // bb2: return _2
-        let mut attrs = MirAttributes::default();
-        attrs.is_async = false;
+        let attrs = MirAttributes::default();
         let f = MirFunction {
             name: "loop".into(),
             params: vec![],

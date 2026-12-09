@@ -371,9 +371,9 @@ pub extern "C" fn kryos_tcp_try_accept(listener_fd: i64) -> i64 {
 
 /// Non-blocking recv. Returns:
 ///   > 0  : bytes actually read (data is in the returned string)
-///     0  : EOF (peer closed) OR no data ready (would-block)
-///   -1   : error
-/// Use tcp_recv_status() to disambiguate 0.
+/// > 0  : EOF (peer closed) OR no data ready (would-block)
+/// > -1   : error
+/// > Use tcp_recv_status() to disambiguate 0.
 ///
 /// For now we encode would-block as an empty string + a thread-local flag;
 /// callers can simply retry on empty until they want to time out.
@@ -441,10 +441,7 @@ pub extern "C" fn kryos_poll_readable(fds_arr: *const i64, n_fds: i64, timeout_m
                         let _ = clone.set_nonblocking(true);
                         let mut peek = [0u8; 1];
                         // peek without consuming
-                        match clone.peek(&mut peek) {
-                            Ok(n) if n > 0 => true,
-                            _ => false,
-                        }
+                        matches!(clone.peek(&mut peek), Ok(n) if n > 0)
                     } else { false }
                 }
                 Some(SocketEntry::Listener(_)) => true, // listeners reported as ready; caller uses try_accept

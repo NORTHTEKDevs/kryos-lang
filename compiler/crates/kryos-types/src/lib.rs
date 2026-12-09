@@ -6,6 +6,10 @@
 //! - `infer::InferenceEngine` — unification-based type inference
 //! - `check::TypeChecker` — AST type-checking pass
 
+// The checker's side tables (per-span maps of nested tuples) are
+// inherently wide; naming each one would add aliases used once.
+#![allow(clippy::type_complexity)]
+
 pub mod builtin_methods;
 pub mod check;
 pub mod env;

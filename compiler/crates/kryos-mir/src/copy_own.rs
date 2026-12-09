@@ -126,7 +126,7 @@ pub fn drop_overwritten_copies(module: &mut MirModule) {
             .map(|&(b, i, l)| (b, i, l, true))
             .chain(res.undefined_drops.iter().map(|&(b, i, l)| (b, i, l, false)))
             .collect();
-        pts.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+        pts.sort_by_key(|p| std::cmp::Reverse((p.0, p.1)));
         for (bi, ii, l, insert) in pts {
             if insert {
                 func.blocks[bi]
@@ -246,12 +246,11 @@ fn analyze(
                     }
                 }
             }
-            Instruction::Drop { local } => {
-                if cands.contains_key(&local.0) {
+            Instruction::Drop { local }
+                if cands.contains_key(&local.0) => {
                     ok_use = Some(local.0);
                     evs.push((local.0, Ev::Drop));
                 }
-            }
             _ => {}
         }
         // Any mention beyond the accounted ones disqualifies the candidate.

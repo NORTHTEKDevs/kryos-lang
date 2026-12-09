@@ -122,10 +122,7 @@ pub fn unit_at(bytes: &[u8], idx: usize) -> Option<i64> {
         let head = &bytes[..bytes.len().min(4)];
         let valid = match std::str::from_utf8(head) {
             Ok(s) => s,
-            Err(e) => match std::str::from_utf8(&head[..e.valid_up_to()]) {
-                Ok(prefix) => prefix,
-                Err(_) => "",
-            },
+            Err(e) => std::str::from_utf8(&head[..e.valid_up_to()]).unwrap_or_default(),
         };
         return Some(match valid.chars().next() {
             Some(c) => c as i64,

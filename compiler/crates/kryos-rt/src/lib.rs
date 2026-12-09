@@ -238,6 +238,12 @@ pub struct HeaderPool {
     list: std::sync::Mutex<Vec<usize>>,
 }
 
+impl Default for HeaderPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HeaderPool {
     pub const fn new() -> Self {
         Self { list: std::sync::Mutex::new(Vec::new()) }

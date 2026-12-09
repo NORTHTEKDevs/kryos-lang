@@ -880,6 +880,9 @@ struct CapabilityScope {
     annotated: bool,
 }
 
+/// Per callee, per hot parameter slot: the companion (parameter index,
+/// field path) each internal invocation decomposes to, `None` when it does not.
+type HotParamCompanions = HashMap<String, HashMap<usize, Vec<Option<(usize, Vec<PathStep>)>>>>;
 /// Internal checker state.
 struct CapabilityChecker {
     /// Stack of capability scopes. Each entry is the capability set for
@@ -1050,7 +1053,7 @@ struct CapabilityChecker {
     actor_handler_names: HashSet<String>,
     /// Every struct's field list, keyed by struct NAME, as `(field_name,
     /// declared_type)` pairs. Feeds `is_fn_bearing_type`/`resolve_type_path`
-    /// - the container-closure-laundering fix (LEDGER item 1) needs to know
+    /// -- the container-closure-laundering fix (LEDGER item 1) needs to know
     /// whether a parameter typed as a struct actually carries a
     /// function-typed field somewhere in its shape.
     struct_field_types: HashMap<String, Vec<(String, TypeExpr)>>,
@@ -1123,7 +1126,7 @@ struct CapabilityChecker {
     /// value elsewhere in this file: `Capability::All`, never a guess.
     /// Populated once by `compute_hot_param_companions`, alongside
     /// `hot_params`.
-    hot_param_companions: HashMap<String, HashMap<usize, Vec<Option<(usize, Vec<PathStep>)>>>>,
+    hot_param_companions: HotParamCompanions,
     /// For each function whose declared return type is `fn(...) -> ...`, the
     /// statically-resolved authority carried by the closure it returns (see
     /// `compute_fn_return_closure_caps`). Lets a call site resolve `let
@@ -3480,13 +3483,12 @@ impl CapabilityChecker {
     fn compute_hot_param_companions(
         &self,
         decls: &[Decl],
-    ) -> HashMap<String, HashMap<usize, Vec<Option<(usize, Vec<PathStep>)>>>> {
+    ) -> HotParamCompanions {
         let mut fns: Vec<(String, bool, &kryos_ast::Block, &[Param])> = Vec::new();
         Self::collect_functions(decls, &mut fns);
         Self::collect_actor_handler_bodies(decls, &mut fns);
 
-        let mut result: HashMap<String, HashMap<usize, Vec<Option<(usize, Vec<PathStep>)>>>> =
-            HashMap::new();
+        let mut result: HotParamCompanions = HashMap::new();
 
         for (name, _annotated, body, params) in &fns {
             let mut calls: Vec<(&str, &[Expr], bool)> = Vec::new();
@@ -5189,6 +5191,7 @@ impl CapabilityChecker {
     ///   infer), the DECLARED RETURN TYPE of a directly-called NAMED
     ///   function (`let registry = build_registry()`), via `fn_ret_ty`;
     /// - an alias of another already-tracked local (`let x = y`).
+    ///
     /// Unlike `build_local_container_lits`, a variable's STATIC type never
     /// changes after its `let` (Kryos is statically typed - a later
     /// `Stmt::Assign` can only write a value of the SAME declared/inferred
@@ -5673,6 +5676,7 @@ impl CapabilityChecker {
             .is_some_and(|p| p.name == "self")
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn accumulate_hot_extra_caps(
         &self,
         callee_name: &str,
@@ -5915,6 +5919,7 @@ impl CapabilityChecker {
     ///   Unknown must mean deny, not "this call needs nothing" - see
     ///   `docs/capability-roadmap.md` for why enumerating shapes here instead
     ///   (three rounds of it) does not converge.
+    ///
     /// The correct resolution for a `ClosureCapsResult::DependsOnParam` whose
     /// name is confirmed to be one of the CURRENT function's own parameters:
     /// empty (safely deferred to this function's own call sites) UNLESS the
@@ -6128,7 +6133,7 @@ impl CapabilityChecker {
     /// FIELD being read and invoked (`reg.reader()`), not a genuine
     /// method/trait dispatch. Engages in either of two ways, both requiring
     /// `method` to be POSITIVELY confirmed as a real fn-typed field/element
-    /// - never a blanket guess, so an ordinary method call
+    /// -- never a blanket guess, so an ordinary method call
     /// (`p.distance(other)`) is never misclassified as an unresolvable
     /// field read (which would otherwise force every method call in the
     /// language to require `all`):
@@ -6136,7 +6141,7 @@ impl CapabilityChecker {
     ///    (`local_container_lits`) that explicitly writes the field - the
     ///    precise, pre-existing case, which traces the actual value.
     /// 2. `object`'s root has a STATICALLY KNOWN TYPE (`local_container_types`
-    /// - see its doc; closes the container-BY-LOCAL-VARIABLE residual,
+    ///    -- see its doc; closes the container-BY-LOCAL-VARIABLE residual,
     ///    LEDGER item 1's ASSAULT round 3 finding: `let registry =
     ///    build_registry()` has no literal to trace, since the literal lives
     ///    inside `build_registry`'s own body) whose shape, walked via
@@ -7300,7 +7305,7 @@ impl CapabilityChecker {
                         "test `{name}` reads module-level `{g}`, whose initializer requires capabilities [{}] not granted to the test",
                         names.join(", ")
                     ))
-                    .with_label(span.clone(), "test declared here")
+                    .with_label(*span, "test declared here")
                     .with_note(
                         "under `kryos test` a module-level `let` is initialized at its first read, on the reading test's authority: add the capabilities to the test's `@capabilities(...)`"
                             .to_string(),

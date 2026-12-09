@@ -511,6 +511,7 @@ pub fn compile_module_with_options(
     // the underlying-function call with `kryos_mutex_lock`/`unlock` on a
     // lock word stored in one extra env slot (see the env-alloc site in
     // `RValue::Closure` codegen).
+    #[allow(clippy::type_complexity)]
     let mut closure_info: BTreeMap<String, (usize, usize, Vec<Option<MirType>>, Option<u32>, bool)> =
         BTreeMap::new();
     for mir_func in &module.functions {
@@ -6553,12 +6554,12 @@ fn translate_rvalue<M: Module>(
             // gates exercise every field-access shape), so failing loudly here
             // converts a latent data-corruption landmine into a clear codegen
             // error that names the gap instead of masking it.
-            return Err(CodegenError::Internal(format!(
+            Err(CodegenError::Internal(format!(
                 "cannot resolve the struct type for field access `.{field}`: the \
                  object's static type did not propagate to a unique struct \
                  definition. This is a compiler bug (type/struct-propagation gap) \
                  -- please report it with a minimal reproducer."
-            )));
+            )))
         }
 
         RValue::Index { object, index } => {
@@ -6912,6 +6913,7 @@ fn translate_rvalue<M: Module>(
                 .and_then(|variants| variants.get(*variant_idx as usize))
                 .and_then(|variant| variant.fields.get(*field_idx as usize))
                 .cloned();
+            #[allow(clippy::single_match)]
             match payload_mir_ty {
                 // A `shared` payload read is an ALIAS (as on the LLVM backend): the
                 // shared-handle ownership pass retains it where the bind keeps it.
