@@ -1,0 +1,34 @@
+// Ownership round A (OA-8, tuple part): a tuple branch value read by a call argument
+// (`use_t(if c { tl } else { tl })`, `use_t(if c { (..) } else { (..) })`). Known red (leak):
+// tuples are released only where `strip_escaping_tuple_drops` proves a single owner, and an
+// operand copy of a branch slot is not one of its shapes. Values and double-free stay green.
+fn use_t(t: ([i64], i64)) -> i64 {
+    return len(t.0) + t.1
+}
+
+fn body(n: i64) -> i64 {
+    let mut acc = 0
+    // consumer: fn_arg (tuple branch values)
+    let tl = ([n], 1)
+    acc = acc + use_t(if n % 2 == 0 { tl } else { tl })
+    acc = acc + use_t(if n % 2 == 0 { ([n], 1) } else { ([1, 2], 2) })
+    // consumer: let (green: the binding releases the slot)
+    let t = if n % 2 == 0 { tl } else { tl }
+    acc = acc + use_t(t)
+    return acc
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    println(total)
+}

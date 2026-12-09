@@ -1,0 +1,90 @@
+// expect-out: 5 6 2 777 | abc5 | 7 8 | 3 4 | 9 1 | 11 | 42 43
+// free-diag: 1
+// Ownership round A, OA-1: a `mut` element of a `for` tuple pattern was bound as a borrowed alias of
+// the array's element, so rebinding it (`a = [100]`) released the array's own element (use-after-free:
+// the next allocation reused it). A tuple-pattern element is a binding like `let (mut a, k) = t`: it
+// takes its own reference.
+fn f1() {
+    let src: [([i64], i64)] = [([5, 6], 1)]
+    for (mut a, k) in src {
+        a = [100]
+    }
+    let x: [i64] = [777, 888]
+    println("{src[0].0[0]} {src[0].0[1]} {len(src[0].0)} {x[0]}")
+}
+
+fn f2() {
+    let src: [(str, i64)] = [("abc" + to_string(5), 1)]
+    for (mut s, k) in src {
+        s = "zz"
+    }
+    let y = "q" + to_string(9)
+    println(src[0].0)
+}
+
+fn f3() {
+    let src: [(i64, ([i64], i64))] = [(1, ([7, 8], 2))]
+    for (a, (mut b, k)) in src {
+        if a == 1 {
+            b = [0]
+        }
+    }
+    let x: [i64] = [55, 66]
+    println("{src[0].1.0[0]} {src[0].1.0[1]}")
+}
+
+fn f4() {
+    let src: [([i64], i64)] = [([3, 4], 1), ([5, 6], 2)]
+    for (mut a, k) in src {
+        a = [k]
+        break
+    }
+    let x: [i64] = [99, 98]
+    println("{src[0].0[0]} {src[0].0[1]}")
+}
+
+fn f5() {
+    let m: map<str, ([i64], i64)> = {"k": ([9, 1], 3)}
+    for (mut a, k) in [m["k"]] {
+        a = [k]
+    }
+    let x: [i64] = [70, 71]
+    let e = m["k"]
+    println("{e.0[0]} {e.0[1]}")
+}
+
+fn f6() {
+    let src: [([i64], i64)] = [([1], 10), ([2], 20)]
+    let mut total = 0
+    let mut n = 0
+    while n < 50 {
+        for (mut a, k) in src {
+            if k == 20 {
+                continue
+            }
+            a = push(a, k)
+            total = total + len(a)
+        }
+        n = n + 1
+    }
+    println(len(src[0].0) + total / 10)
+}
+
+fn f7() {
+    let src: [(str, [i64])] = [("p", [42, 43])]
+    for (mut s, mut v) in src {
+        s = s + "!"
+        v = [0]
+    }
+    println("{src[0].1[0]} {src[0].1[1]}")
+}
+
+fn main() {
+    f1()
+    f2()
+    f3()
+    f4()
+    f5()
+    f6()
+    f7()
+}

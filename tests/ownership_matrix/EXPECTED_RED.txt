@@ -1,2 +1,7 @@
 # Known-red ownership matrix legs: <row> <leg> <class>. Ratchet: entries are only removed.
 # Baseline recorded on f372a8ed (+ memstats exit dump), 2026-12-08. Attribute a row: python tools/ownership_matrix/isolate.py <row> [leg]
+# Added 2026-12-09 (ownership round A, OA-8 tuple part): a tuple branch value read by a call argument leaks
+# (tuples are freed only where strip_escaping_tuple_drops proves one owner). Leak only: value and double-free green.
+oa_tuple_branch_arg CL leak
+oa_tuple_branch_arg JIT leak
+oa_tuple_branch_arg LL leak

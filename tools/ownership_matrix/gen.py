@@ -306,6 +306,9 @@ def expect(prod, shape):
     return f"{total} 21 3 31 51 11 71"
 
 
+EXTRA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "extra")
+
+
 def main():
     out = sys.argv[1]
     os.makedirs(out, exist_ok=True)
@@ -317,6 +320,18 @@ def main():
                 fh.write(program(prod, shape))
             with open(os.path.join(out, row + ".expect"), "w", newline="\n") as fh:
                 fh.write(expect(prod, shape) + "\n")
+            n += 1
+    # Hand-written rows (extra/<row>.kry + <row>.expect): verifier findings outside the generated
+    # axes (value-type branch slots, `for` tuple patterns, shadowed parameters). Same contract:
+    # ITERS is the last argument, the .expect line is the output at ITERS = 200.
+    for name in sorted(os.listdir(EXTRA)) if os.path.isdir(EXTRA) else []:
+        if name.endswith(".kry"):
+            row = name[:-4]
+            for ext in (".kry", ".expect"):
+                with open(os.path.join(EXTRA, row + ext), encoding="utf-8") as src:
+                    text = src.read().replace("\r\n", "\n")
+                with open(os.path.join(out, row + ext), "w", newline="\n") as fh:
+                    fh.write(text)
             n += 1
     print(f"{n} rows")
 

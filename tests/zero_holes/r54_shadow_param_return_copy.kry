@@ -1,0 +1,114 @@
+// expect-out: 21 21 21 21 | 21 21 | 31 41 | 21 21 21 | 5 | 21 22
+// free-diag: 1
+// Ownership round A, OA-2 / OA-3: the value-copy rule for a value returned out of a parameter
+// followed the NAME, so a shadowing `let p = p` (or `let p = if c { p } else { .. }`, a closure
+// parameter or capture shadow, `for p in [p]`) and a local container holding the parameter
+// (`let w = [p]  return w[0]`, `let t = (p, 1)  return t.0`) handed the caller its own array: a
+// write through the result changed the caller's value. The origin now follows the MIR binding.
+struct S { items: [i64] }
+
+fn k1(p: [i64]) -> [i64] {
+    let p = p
+    return p
+}
+
+fn k2(p: [i64], c: bool) -> [i64] {
+    let p = if c { p } else { [0] }
+    return p
+}
+
+fn k3(p: [i64]) -> [i64] {
+    for p in [p] {
+        return p
+    }
+    return [0]
+}
+
+fn k4(p: [[i64]]) -> [i64] {
+    let p = p
+    return p[0]
+}
+
+fn w1(p: [i64]) -> [i64] {
+    let w = [p]
+    return w[0]
+}
+
+fn w2(p: [i64]) -> [i64] {
+    let t = (p, 1)
+    return t.0
+}
+
+fn s1(p: S) -> [i64] {
+    let p = p
+    return p.items
+}
+
+fn s2(p: ([i64], i64)) -> [i64] {
+    let p = p
+    return p.0
+}
+
+fn idsh<T>(x: T) -> T {
+    let x = x
+    return x
+}
+
+fn main() {
+    let pa: [i64] = [21, 22]
+    let v1 = k1(pa)
+    v1[0] = 1000
+    let v2 = k2(pa, true)
+    v2[0] = 1000
+    let v3 = k3(pa)
+    v3[0] = 1000
+    let pn: [[i64]] = [[21, 1]]
+    let v4 = k4(pn)
+    v4[0] = 1000
+    println("{pa[0]} {pa[0]} {pa[0]} {pn[0][0]}")
+
+    let v5 = w1(pa)
+    v5[0] = 1000
+    let v6 = w2(pa)
+    v6[0] = 1000
+    println("{pa[0]} {pa[0]}")
+
+    let ps = S { items: [31, 32] }
+    let pt: ([i64], i64) = ([41], 1)
+    let v7 = s1(ps)
+    v7[0] = 1000
+    let v8 = s2(pt)
+    v8[0] = 1000
+    println("{ps.items[0]} {pt.0[0]}")
+
+    let f = |p: [i64]| {
+        let p = p
+        return p
+    }
+    let v9 = f(pa)
+    v9[0] = 1000
+    let g = || {
+        let pa = pa
+        return pa
+    }
+    let v10 = g()
+    v10[0] = 1000
+    let v11 = idsh(pa)
+    v11[0] = 1000
+    println("{pa[0]} {pa[0]} {pa[0]}")
+
+    let loc: [i64] = [5, 6]
+    let v12 = idsh(loc)
+    v12[0] = 99
+    println(loc[0])
+
+    let mut total = 0
+    let mut i = 0
+    while i < 100 {
+        let r = k2(pa, i % 2 == 0)
+        r[0] = i
+        total = total + len(r)
+        i = i + 1
+    }
+    println("{pa[0]} {pa[1] - 1 + total / 150}")
+}

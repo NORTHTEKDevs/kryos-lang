@@ -6091,11 +6091,19 @@ fn arm_names_outer_owned_struct(
     // Declared before the match began (a name an arm's pattern binds is
     // allocated after it).
     let outer = ctx.locals.iter().position(|x| x.id == l).is_some_and(|pos| pos < locals_mark);
+    // The same value types the block-tail rule shares (`take_tail_identifier`):
+    // an owned struct the arm does not borrow, and an owned tuple or enum. An
+    // enum named by an arm was moved, so its drop was suppressed on every path
+    // and one enum leaked per execution (ownership round A, OA-5).
     outer
         && l == *id
-        && !ctx.borrowed_locals.contains(&id.0)
         && !ctx.env_owned_locals.contains(&id.0)
-        && ctx.locals.iter().any(|x| x.id == *id && is_owned_struct_ty(ctx, &x.ty))
+        && ctx.locals.iter().any(|x| {
+            x.id == *id
+                && ((is_owned_struct_ty(ctx, &x.ty) && !ctx.borrowed_locals.contains(&id.0))
+                    || is_owned_tuple_ty(ctx, &x.ty)
+                    || is_owned_enum_ty(ctx, &x.ty))
+        })
 }
 
 /// G4 round 41: a match arm whose whole body is a bare name for a str / array
@@ -8519,7 +8527,19 @@ fn branch_value_is_fresh_in<V>(
         ast::Expr::IfExpr { then_branch, else_branch, .. } => {
             block_fresh(then_branch) && else_branch.as_ref().is_some_and(block_fresh)
         }
-        ast::Expr::MatchExpr { arms, .. } => temp_read(e) || arms.iter().all(|a| branch_value_is_fresh(&a.body)),
+        // A bare outer name as an arm body hands the slot an owned value like a
+        // block-tail name (shared by arm_names_outer_owned_struct, or moved);
+        // a name the arm's own pattern binds stays a borrow of the subject.
+        // Counting it not fresh kept the slot's reference unreleased: one
+        // enum / tuple leaked per `let e = match .. { 0 => el, _ => el }`
+        // (ownership round A, OA-5).
+        ast::Expr::MatchExpr { arms, .. } => {
+            temp_read(e)
+                || arms.iter().all(|a| match a.body.as_ref() {
+                    ast::Expr::Identifier { name, .. } => !pattern_binds(&a.pattern, name),
+                    body => branch_value_is_fresh(body),
+                })
+        }
         ast::Expr::Block { block, .. } => block_fresh(block),
         e if temp_read(e) => true,
         _ => false,
@@ -9549,8 +9569,20 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                 return;
             }
 
+            // Rule 4: a binding taken uncopied from a value the caller holds (a
+            // place rooted at a parameter or a mutable global, or a branch value
+            // with such a tail) carries that origin on its own MIR local. Asked
+            // before the allocation, while the name still resolves to the
+            // previous binding: a shadowing `let p = p` (or `let p = if c { p }
+            // else { .. }`) kept the name and lost the origin, so `return p`
+            // handed the caller its own array (ownership round A, OA-2).
+            let from_caller = vcopy_ty(ctx, &mir_ty)
+                && value.as_ref().is_some_and(|v| vcopy_holds_from_caller(ctx, v));
             // Now allocate the new local (after RHS is evaluated).
             let local = ctx.alloc_local(Some(name.clone()), mir_ty, *mutable);
+            if from_caller {
+                own::set_param_origin(ctx, local);
+            }
 
             // If this `let`'s declared type names an actor, `resolve_type`
             // (above, for `mir_ty`) just erased it to a bare `I64` handle.
@@ -13260,6 +13292,7 @@ fn lower_for(
         || tuple_elem_owned
         || value_elem_owned;
     let loop_scope_start = ctx.locals.len();
+    let iter_from_caller = vcopy_holds_from_caller(ctx, iterable);
     let loop_var = ctx.alloc_local(Some(loop_var_name), elem_type, false);
     if !loop_var_owned {
         ctx.borrowed_locals.insert(loop_var.0);
@@ -13279,7 +13312,18 @@ fn lower_for(
     // else a/b were undefined temporaries reading 0).
     // Nested tuple sub-patterns (`for ((p, s), n) in xs`) recurse; they used
     // to bind nothing (0 / "" / a crash for a struct element).
-    fn bind_for_tuple(ctx: &mut LoweringContext, src: LocalId, src_ty: &MirType, elements: &[ast::Pattern]) {
+    // A str / array / map / closure leaf is a binding (Rule 3, like
+    // `let (a, k) = t`): it takes its own reference, returned in `owned` for
+    // the per-iteration release. As a borrowed alias, rebinding a `mut` leaf
+    // (`for (mut a, k) in xs { a = [0] }`) released the array's own element
+    // (ownership round A, OA-1).
+    fn bind_for_tuple(
+        ctx: &mut LoweringContext,
+        src: LocalId,
+        src_ty: &MirType,
+        elements: &[ast::Pattern],
+        owned: &mut Vec<LocalId>,
+    ) {
         let elem_tys = if let MirType::Tuple(ts) = src_ty { ts.clone() } else { Vec::new() };
         for (ei, epat) in elements.iter().enumerate() {
             let ety = elem_tys.get(ei).cloned().unwrap_or(MirType::I64);
@@ -13288,7 +13332,11 @@ fn lower_for(
                 ast::Pattern::Tuple { .. } | ast::Pattern::Struct { .. } => ctx.alloc_temp(ety.clone()),
                 _ => continue,
             };
-            if !is_copy_type(ctx, &ety) {
+            let leaf_rf = match epat {
+                ast::Pattern::Ident { .. } => retain_for_ty(&ety),
+                _ => None,
+            };
+            if !is_copy_type(ctx, &ety) && leaf_rf.is_none() {
                 ctx.borrowed_locals.insert(dest.0);
                 if matches!(epat, ast::Pattern::Tuple { .. } | ast::Pattern::Struct { .. }) {
                     ctx.dropped_locals.insert(dest.0);
@@ -13298,8 +13346,16 @@ fn lower_for(
                 dest,
                 value: RValue::Field { object: Operand::Local(src), field: ei.to_string() },
             });
+            if let Some(rf) = leaf_rf {
+                let sink = ctx.alloc_temp(MirType::I64);
+                ctx.emit(Instruction::Assign {
+                    dest: sink,
+                    value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(dest)] },
+                });
+                owned.push(dest);
+            }
             if let ast::Pattern::Tuple { elements: inner, .. } = epat {
-                bind_for_tuple(ctx, dest, &ety, inner);
+                bind_for_tuple(ctx, dest, &ety, inner, owned);
             }
             if let ast::Pattern::Struct { name: sname, fields, .. } = epat {
                 let resolved = match (&ety, sname.is_empty()) {
@@ -13312,16 +13368,35 @@ fn lower_for(
             }
         }
     }
+    let mut owned_leaves: Vec<LocalId> = Vec::new();
     if let ast::Pattern::Tuple { elements, .. } = pattern {
-        bind_for_tuple(ctx, loop_var, &elem_type_for_destructure, elements);
+        bind_for_tuple(ctx, loop_var, &elem_type_for_destructure, elements, &mut owned_leaves);
+    }
+    // Rule 4: the loop bindings over an iterable that holds the caller's
+    // storage (`for p in [p]`, `for x in p`) carry the caller origin, so a
+    // value returned out of them is copied (ownership round A, OA-2). The
+    // iterable's names still resolve as they did before the loop bound its own.
+    if iter_from_caller {
+        for i in loop_scope_start..ctx.locals.len() {
+            let (id, ty) = (ctx.locals[i].id, ctx.locals[i].ty.clone());
+            if vcopy_ty(ctx, &ty) {
+                own::set_param_origin(ctx, id);
+            }
+        }
     }
 
     // `continue` must jump to increment_bb (not header), otherwise _idx
     // never advances and the loop spins forever.
     ctx.loop_headers.push(increment_bb);
     ctx.loop_exits.push(exit_bb);
-    // From the loop variable on: `break`/`continue` release an owned one.
-    ctx.loop_scope_starts.push(if loop_var_owned { loop_scope_start } else { ctx.locals.len() });
+    // From the loop variable on: `break`/`continue` release an owned one
+    // (and the owned tuple-pattern leaves; a borrowed loop variable is
+    // skipped by the scope drop).
+    ctx.loop_scope_starts.push(if loop_var_owned || !owned_leaves.is_empty() {
+        loop_scope_start
+    } else {
+        ctx.locals.len()
+    });
     ctx.loop_hold_depths.push(ctx.global_hold_pools.len());
     // The iterable's own reference (see the drop after the loop below): a
     // `return` inside the body releases it too.
@@ -13362,6 +13437,12 @@ fn lower_for(
         // The fallthrough path's release; then no later scope drop of it.
         ctx.emit(Instruction::Drop { local: loop_var });
         ctx.dropped_locals.insert(loop_var.0);
+    }
+    for leaf in owned_leaves {
+        if !ctx.dropped_locals.contains(&leaf.0) && !ctx.partial_moved_locals.contains(&leaf.0) {
+            ctx.emit(Instruction::Drop { local: leaf });
+        }
+        ctx.dropped_locals.insert(leaf.0);
     }
 
     // Fall through to increment block.
@@ -20637,6 +20718,21 @@ fn vcopy_ret_from_caller(ctx: &LoweringContext, e: &ast::Expr) -> bool {
     }
 }
 
+/// Does a value bound from `e` hold storage the caller holds: `e` itself
+/// (`vcopy_ret_from_caller`), or an array / tuple / struct literal with such a
+/// component (stored uncopied when nobody writes it)? A binding of it carries
+/// the caller origin (Rule 4), so a value later returned out of it (`w[0]`,
+/// `t.0`, a `for` binding over `[p]`) is copied (ownership round A, OA-2/OA-3).
+fn vcopy_holds_from_caller(ctx: &LoweringContext, e: &ast::Expr) -> bool {
+    match e {
+        ast::Expr::ArrayLiteral { elements, .. } | ast::Expr::TupleLiteral { elements, .. } => {
+            elements.iter().any(|c| vcopy_holds_from_caller(ctx, c))
+        }
+        ast::Expr::StructLiteral { fields, .. } => fields.iter().any(|(_, c)| vcopy_holds_from_caller(ctx, c)),
+        _ => vcopy_ret_from_caller(ctx, e),
+    }
+}
+
 /// The value tails of an `if` / `match` / block, nested forms flattened (a
 /// block ending in an `if` statement included). False when `e` is none of those.
 fn vcopy_branch_tails<'a>(e: &'a ast::Expr, out: &mut Vec<&'a ast::Expr>) -> bool {
@@ -21754,6 +21850,27 @@ fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand
             {
                 own::note_own(ctx, temp, own::Own::Owned);
                 ctx.own.owned_temps.insert(temp.0);
+            }
+            // The same rule for a struct / enum / tuple join slot (Rule 2 for
+            // value types): when every path handed the slot a value of its own
+            // (fresh, or an outer name shared into it), the operand copy is an
+            // owned temporary like a call result, for EVERY consumer at once.
+            // Only `push` and a field read registered it; a call argument
+            // (`use_s(if c { sl } else { sl })`, the value copy
+            // `__kryos_vcopy_S(..)`) leaked one value per execution
+            // (ownership round A, OA-8).
+            if fresh_branch && slot.is_some() {
+                let ty = ctx.locals.iter().find(|x| x.id == temp).map(|x| x.ty.clone());
+                let owned = match &ty {
+                    Some(t) if is_owned_struct_ty(ctx, t) => struct_value_owned(ctx, expr),
+                    Some(t) if is_owned_tuple_ty(ctx, t) || is_owned_enum_ty(ctx, t) => {
+                        branch_value_is_fresh_in(expr, &ctx.enum_defs, &|x| is_temp_read(ctx, x))
+                    }
+                    _ => false,
+                };
+                if owned {
+                    ctx.own.owned_temps.insert(temp.0);
+                }
             }
             // A plain copy of a recorded owned temp (a block value, a join
             // slot reached through another wrapper) carries its reference on:
