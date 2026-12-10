@@ -1,0 +1,53 @@
+// Ownership round F (leak L3): a struct field read as an earlier operand while a later operand
+// stores that field keeps the old value and releases it once (a str field and a closure field).
+struct H {
+    s: str
+    f: fn(i64) -> i64
+}
+
+fn cat(a: str, b: i64) -> i64 {
+    return len(a) * 10 + b
+}
+
+fn call2(f: fn(i64) -> i64, b: i64) -> i64 {
+    return f(b)
+}
+
+fn body(n: i64) -> i64 {
+    let ns = to_string(n)
+    let tag = "t-" + ns
+    let mut h = H { s: "old-" + ns, f: |k: i64| k + len(tag) }
+    let mut r = 0
+    let v = cat(h.s, {
+        h.s = "newer-" + ns
+        1
+    })
+    if v == len("old-" + ns) * 10 + 1 && h.s == "newer-" + ns {
+        r = r + 1
+    }
+    let w = call2(h.f, {
+        h.f = |k: i64| k * 2 + len(tag)
+        3
+    })
+    if w == 3 + len(tag) && call2(h.f, 1) == 2 + len(tag) {
+        r = r + 10
+    }
+    return r
+}
+
+// A call through a function value is conservatively `all` (capability inference).
+@capabilities(all)
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    println(total)
+}

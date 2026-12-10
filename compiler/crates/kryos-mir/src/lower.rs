@@ -6767,6 +6767,12 @@ const BORROWING_CALL_ARGS: &[&str] = &[
     // reach consume_call_args in the first place -- no entry needed here.)
     "kryos_map_get",
     "kryos_map_get_str",
+    // Ownership round F: the index store's read of the REPLACED element
+    // (`h.v[0] = s` reads the old slot through `kryos_array_get(base, i)`)
+    // only reads; as an unknown callee it disqualified the store's retained
+    // field-read base (`h.v`) from its drop -- one array and its elements
+    // leaked per store into an array field.
+    "kryos_array_get",
     "kryos_map_get_or_empty",
     "kryos_map_get_str_or_empty",
     "kryos_map_has",
@@ -9351,9 +9357,12 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
     // constructor or call itself (its own type and ownership rules) instead of
     // a block-value temp (a generic enum's block temp lost its instantiation:
     // the binding aliased it and one value leaked per execution).
+    // Round F: each hoisted statement is lowered as a statement of its own (its own temp
+    // cleanup window: a field store in the bound value no longer held back the drop of the
+    // place statement's retained base read).
     if let Some(stmts) = eval_order_hoist(ctx, stmt) {
         for s in &stmts {
-            lower_stmt_inner(ctx, s);
+            lower_stmt(ctx, s);
         }
         return;
     }
@@ -9644,10 +9653,25 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                 // references), which lets the tuple escape analysis keep
                 // `t`'s own release -- as an owner-less copy it was an escape
                 // and `t` was never freed.
-                let rhs_is_local = matches!(
-                    rvalue_and_meta.as_ref().map(|(rv, _, _, _)| rv),
-                    Some(RValue::Use(Operand::Local(_)))
-                );
+                let rhs_local = match rvalue_and_meta.as_ref().map(|(rv, _, _, _)| rv) {
+                    Some(RValue::Use(Operand::Local(l))) => Some(*l),
+                    _ => None,
+                };
+                let rhs_is_local = rhs_local.is_some();
+                // Ownership round F (L1): a tuple built in a block or an `if` / `match`
+                // (`let (a, b) = { (s, xs) }`) is held by that value's temp alone: the
+                // bindings take their own references, then the temp is released (as an
+                // alias of a named tuple it was never freed).
+                let fresh_rhs = rhs_local.filter(|l| {
+                    owned_tuple
+                        && ctx.locals.iter().any(|x| x.id == *l && x.name.is_none())
+                        && (fresh_ctor_root(ctx, *l).is_some()
+                            || ctx.own.owned_temps.contains(&l.0)
+                            || value.as_ref().is_some_and(|v| {
+                                matches!(v, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
+                                    && branch_value_is_fresh_in(v, &ctx.enum_defs, &|x| is_value_read(ctx, x))
+                            }))
+                });
                 if rhs_is_local && !is_copy_type(ctx, &mir_ty) {
                     ctx.borrowed_locals.insert(tmp.0);
                 }
@@ -9663,7 +9687,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                 // strip_escaping_tuple_drops turns this into a Nop when the
                 // RHS was not a fresh tuple.
                 if owned_tuple {
-                    ctx.emit(Instruction::Drop { local: tmp });
+                    ctx.emit(Instruction::Drop { local: fresh_rhs.unwrap_or(tmp) });
                 }
                 return;
             }
@@ -9874,13 +9898,9 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                         // Ownership round E: a block value built by a
                                         // constructor (`{ let __kry_eo_0 = s  E.Two(..) }`,
                                         // the evaluation-order rewrite) is a fresh value
-                                        // the temp alone holds.
-                                        || ctx.current_instructions.iter().rev().find_map(|i| match i {
-                                            Instruction::Assign { dest, value } if dest == src => {
-                                                Some(matches!(value, RValue::EnumVariant { .. } | RValue::Tuple(_)))
-                                            }
-                                            _ => None,
-                                        }) == Some(true)
+                                        // the temp alone holds (round F: also through
+                                        // nested value blocks, `{ { (s, xs) } }`).
+                                        || fresh_ctor_root(ctx, *src).is_some()
                                         || value.as_ref().is_some_and(|v| {
                                             matches!(v, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
                                                 && branch_value_is_fresh_in(v, &ctx.enum_defs, &|x| is_value_read(ctx, x))
@@ -22228,7 +22248,7 @@ const EVAL_ORDER_PREFIX: &str = "__kry_eo_";
 /// bound first, in order, to a snapshot `let` that holds its own reference:
 /// `{ let __kry_eo_0 = x  add(__kry_eo_0, { x = 5  2 }) }`. Any assignment counts, not only one
 /// to the operand's own name: a match binding aliases the matched variable's payload.
-fn eval_order_rewrite(ctx: &LoweringContext, expr: &ast::Expr) -> Option<ast::Expr> {
+fn eval_order_rewrite(ctx: &mut LoweringContext, expr: &ast::Expr) -> Option<ast::Expr> {
     let ops: Vec<&ast::Expr> = match expr {
         ast::Expr::FnCall { args, .. } | ast::Expr::StaticMethodCall { args, .. } => args.iter().collect(),
         ast::Expr::MethodCall { object, args, .. } => std::iter::once(&**object).chain(args.iter()).collect(),
@@ -22253,36 +22273,74 @@ fn eval_order_rewrite(ctx: &LoweringContext, expr: &ast::Expr) -> Option<ast::Ex
             .collect(),
         _ => return None,
     };
-    let snap = |e: &ast::Expr| match e {
-        ast::Expr::Identifier { name, .. } => {
-            !name.starts_with(EVAL_ORDER_PREFIX) && visible_local(ctx, name).is_some()
+    // Round F (SWV-1): an operand consumed as a value (a literal component, an operator, or an
+    // argument the callee does not write) may be a deep copy; a receiver or an argument the
+    // callee writes in place must stay the caller's own value.
+    let copy_ok = |i: usize| -> bool {
+        match expr {
+            ast::Expr::FnCall { callee, .. } => match callee.as_ref() {
+                ast::Expr::Identifier { name, .. } => {
+                    visible_local(ctx, name).is_none() && wr_callee_writes(name).is_some_and(|w| !w.contains(&i))
+                }
+                _ => false,
+            },
+            ast::Expr::StaticMethodCall { .. } | ast::Expr::MethodCall { .. } => false,
+            _ => true,
         }
-        _ => false,
     };
     let mut pick = vec![false; ops.len()];
+    let mut copy = vec![false; ops.len()];
     for i in 0..ops.len() {
-        if !snap(ops[i]) {
+        let is_ident = matches!(ops[i], ast::Expr::Identifier { .. });
+        let root = match ops[i] {
+            ast::Expr::Identifier { name, .. } if !name.starts_with(EVAL_ORDER_PREFIX) => Some(name.as_str()),
+            // Round F (L3): a pure field read (`h.s`) whose root a later operand stores into.
+            ast::Expr::FieldAccess { .. } => pure_field_root(ops[i]),
+            _ => None,
+        };
+        let Some(root) = root else { continue };
+        if visible_local(ctx, root).is_none() {
             continue;
         }
         let mut later = HashSet::new();
+        let mut through = HashSet::new();
         for e in &ops[i + 1..] {
             assigned_in_expr(e, &mut later);
+            through.extend(write_roots_of(e));
         }
-        pick[i] = !later.is_empty();
+        copy[i] = through.contains(root) && copy_ok(i);
+        pick[i] = copy[i] || if is_ident { !later.is_empty() } else { later.contains(root) || through.contains(root) };
     }
     if !pick.iter().any(|p| *p) {
         return None;
+    }
+    let mut vals: Vec<Option<ast::Expr>> = vec![None; ops.len()];
+    for i in 0..ops.len() {
+        if !pick[i] {
+            continue;
+        }
+        let e = ops[i].clone();
+        vals[i] = Some(if copy[i] {
+            let ty = match ops[i] {
+                ast::Expr::Identifier { name, .. } => visible_local(ctx, name).map(|l| l.ty.clone()),
+                _ => Some(infer_expr_type(ctx, ops[i])),
+            };
+            match ty {
+                Some(t) => vcopy_wrap(ctx, e, &t),
+                None => e,
+            }
+        } else {
+            e
+        });
     }
     let span = expr.span();
     let mut stmts = Vec::new();
     let mut k = 0usize;
     let mut take = |e: &ast::Expr, i: usize, stmts: &mut Vec<ast::Stmt>| -> ast::Expr {
-        if !pick[i] {
-            return e.clone();
-        }
+        let Some(v) = vals[i].clone() else { return e.clone() };
         let name = format!("{EVAL_ORDER_PREFIX}{k}");
         k += 1;
-        stmts.push(ast::Stmt::Let { name: name.clone(), mutable: false, ty: None, value: Some(e.clone()), pattern: None, span });
+        stmts.push(ast::Stmt::Let { name: name.clone(), mutable: false, ty: None, value: Some(v), pattern: None, span });
         ast::Expr::Identifier { name, span }
     };
     let rewritten = match expr {
@@ -22361,7 +22419,38 @@ fn eval_order_rewrite(ctx: &LoweringContext, expr: &ast::Expr) -> Option<ast::Ex
 
 /// The statement form of `eval_order_rewrite` (see its use in `lower_stmt_inner`):
 /// the snapshot `let`s, then `stmt` with its value replaced by the rewritten one.
-fn eval_order_hoist(ctx: &LoweringContext, stmt: &ast::Stmt) -> Option<Vec<ast::Stmt>> {
+fn eval_order_hoist(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> Option<Vec<ast::Stmt>> {
+    // Round F (SWV-2): `place = value` evaluates the value first, then the place (as Rust
+    // does). A value that assigns or writes a name the place uses (`h.v[0] = { h.v = [..]  s }`)
+    // is bound first, so the store lands in the place as the value left it -- for a field,
+    // tuple-element, nested or global base, as it already did for a local one.
+    if let ast::Stmt::Assign { target, op: ast::AssignOp::Assign, value, span } = stmt {
+        if !matches!(target, ast::Expr::Identifier { .. }) && !is_eval_order_name(value) {
+            let mut touched = HashSet::new();
+            assigned_in_expr(value, &mut touched);
+            touched.extend(write_roots_of(value));
+            let mut uses = false;
+            vc_walk_expr(target, &mut |e| {
+                if let ast::Expr::Identifier { name, .. } = e {
+                    uses |= touched.contains(name);
+                }
+                true
+            });
+            if uses {
+                let name = format!("{EVAL_ORDER_PREFIX}rhs");
+                let span = *span;
+                return Some(vec![
+                    ast::Stmt::Let { name: name.clone(), mutable: false, ty: None, value: Some(value.clone()), pattern: None, span },
+                    ast::Stmt::Assign {
+                        target: target.clone(),
+                        op: ast::AssignOp::Assign,
+                        value: ast::Expr::Identifier { name, span },
+                        span,
+                    },
+                ]);
+            }
+        }
+    }
     let value = match stmt {
         ast::Stmt::Let { value: Some(v), .. } | ast::Stmt::Return { value: Some(v), .. } => v,
         ast::Stmt::Assign { value, .. } => value,
@@ -22378,6 +22467,53 @@ fn eval_order_hoist(ctx: &LoweringContext, stmt: &ast::Stmt) -> Option<Vec<ast::
     }
     stmts.push(s2);
     Some(stmts)
+}
+
+/// Round F (L1 / L2): `l` is an unnamed temp whose value -- directly, or through plain copies of
+/// other unnamed temps in this block (nested value blocks) -- was built by a tuple / enum
+/// constructor that nothing else owns; returns the constructor's temp.
+fn fresh_ctor_root(ctx: &LoweringContext, l: LocalId) -> Option<LocalId> {
+    let mut cur = l;
+    for _ in 0..16 {
+        if !ctx.locals.iter().any(|x| x.id == cur && x.name.is_none()) {
+            return None;
+        }
+        let v = ctx.current_instructions.iter().rev().find_map(|i| match i {
+            Instruction::Assign { dest, value } if *dest == cur => Some(value),
+            _ => None,
+        })?;
+        match v {
+            RValue::EnumVariant { .. } | RValue::Tuple(_) => return Some(cur),
+            RValue::Use(Operand::Local(p)) => cur = *p,
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn is_eval_order_name(e: &ast::Expr) -> bool {
+    matches!(e, ast::Expr::Identifier { name, .. } if name.starts_with(EVAL_ORDER_PREFIX))
+}
+
+/// The root name of a pure field read (`h.s`, `g.h.v`); None for anything else.
+fn pure_field_root(e: &ast::Expr) -> Option<&str> {
+    match e {
+        ast::Expr::FieldAccess { object, .. } => match object.as_ref() {
+            ast::Expr::Identifier { name, .. } => Some(name.as_str()),
+            o => pure_field_root(o),
+        },
+        _ => None,
+    }
+}
+
+/// Every name `e` writes in place (an index / field store, `push`, a call that writes that
+/// argument), from the write-summary walk; the walk's scratch state is left as it was.
+fn write_roots_of(e: &ast::Expr) -> HashSet<String> {
+    let saved = LOCAL_FN_WRITES.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    let mut out = HashSet::new();
+    wr_expr(e, &mut out);
+    LOCAL_FN_WRITES.with(|p| *p.borrow_mut() = saved);
+    out
 }
 
 fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
