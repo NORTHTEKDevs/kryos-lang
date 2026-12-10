@@ -455,6 +455,11 @@ pub struct LoweringContext {
     /// defaulted to `List___i64` while the chained `.push("a")` wanted
     /// `List___str`: JIT printed raw pointers, AOT failed the build.
     pending_let_expected: Option<MirType>,
+    /// Ownership round J (leak): the annotated type of a `let` whose value is an `if` / `match`,
+    /// keyed by that expression's condition / subject span. The join's slot takes it when its
+    /// branches only name a generic enum's template (`Ok(xs)` / `Err("e")` give bare `Result`),
+    /// so the slot is the owned instance and is released.
+    join_let_hint: Option<(kryos_errors::Span, MirType)>,
     /// Set by `Stmt::Return` immediately before lowering a directly-returned
     /// Lambda literal, when the ENCLOSING function's return type
     /// (`current_ret_ty`) is a concrete `Function` type of matching arity.
@@ -726,6 +731,7 @@ impl LoweringContext {
             global_hold_pools: Vec::new(),
             loop_hold_depths: Vec::new(),
             pending_let_expected: None,
+            join_let_hint: None,
             pending_lambda_ret_hint: None,
         }
     }
@@ -5619,6 +5625,15 @@ pub fn lower_function(
         // Lower the tail expression and capture its result.
         if let ast::Stmt::Expr { expr, .. } = &last[0] {
             let mut tail_val = lower_expr_to_operand(ctx, expr);
+            // Ownership round J (MS-1 backstop): a value-returning body whose tail has no value
+            // (a call that returns nothing) fails loud instead of handing the caller an
+            // uninitialized result; after a real `panic` / `exit` it is never reached.
+            if matches!(expr, ast::Expr::FnCall { .. } | ast::Expr::MethodCall { .. })
+                && infer_expr_type(ctx, expr) == MirType::Void
+                && ctx.blocks.len() < ctx.next_block as usize
+            {
+                emit_missing_return_panic(ctx, name);
+            }
             // Same as a `return` of a tuple that is not freshly built.
             if let Operand::Local(src) = tail_val.clone() {
                 let src_ty = ctx.locals.iter().find(|l| l.id == src).map(|l| l.ty.clone());
@@ -5759,6 +5774,11 @@ pub fn lower_function(
                     drop_tag(ctx, "fn-exit-owned-param");
                     ctx.emit(Instruction::Drop { local: id });
                 }
+            }
+            // Ownership round J (MS-1 backstop): a value-returning body that falls off its end
+            // fails loud instead of returning an uninitialized result.
+            if mir_ret_ty != MirType::Void && !ctx.async_fn_names.contains(name) {
+                emit_missing_return_panic(ctx, name);
             }
             ctx.seal_block(Terminator::Return(None));
         }
@@ -9470,6 +9490,11 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
             if ty.is_some() {
                 ctx.pending_let_expected = Some(mir_ty.clone());
             }
+            ctx.join_let_hint = match value {
+                Some(ast::Expr::IfExpr { condition, .. }) => Some((condition.span(), mir_ty.clone())),
+                Some(ast::Expr::MatchExpr { subject, .. }) => Some((subject.span(), mir_ty.clone())),
+                _ => None,
+            };
             let rvalue_and_meta = if let Some(expr) = value {
                 // Mark source locals as non-owning when the initializer
                 // borrows from another value.
@@ -16676,6 +16701,7 @@ fn lower_match_arms(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast:
 
     let subj_op = lower_expr_to_operand(ctx, subject);
     let result_ty = infer_match_result_type(ctx, subject, arms);
+    let result_ty = take_join_let_hint(ctx, subject.span(), result_ty);
     let result_local = ctx.alloc_temp(result_ty);
     own::begin_join(ctx, result_local);
     let merge_bb = ctx.alloc_block();
@@ -22870,6 +22896,38 @@ fn eval_order_hoist(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> Option<Vec<a
     Some(stmts)
 }
 
+/// Ownership round J (leak): the `let` annotation's instance for the join at `sp` when the
+/// branches only gave the generic enum's template (see `join_let_hint`).
+fn take_join_let_hint(ctx: &mut LoweringContext, sp: kryos_errors::Span, ty: MirType) -> MirType {
+    if !matches!(&ctx.join_let_hint, Some((hs, _)) if *hs == sp) {
+        return ty;
+    }
+    let Some((_, hint)) = ctx.join_let_hint.take() else { return ty };
+    match (&ty, &hint) {
+        (MirType::Enum(stub), MirType::Enum(inst))
+            if is_template_stub(ctx, &ty) && inst.starts_with(&format!("{stub}__")) =>
+        {
+            hint
+        }
+        _ => ty,
+    }
+}
+
+/// Ownership round J: a runtime panic for a value-returning body that reached its end without a
+/// value (the checker rejects every such path it can see; this is the backstop).
+fn emit_missing_return_panic(ctx: &mut LoweringContext, fname: &str) {
+    let sink = ctx.alloc_temp(MirType::Void);
+    ctx.emit(Instruction::Assign {
+        dest: sink,
+        value: RValue::Call {
+            func: "panic".to_string(),
+            args: vec![Operand::Constant(Constant::Str(format!(
+                "function `{fname}` ended without returning a value"
+            )))],
+        },
+    });
+}
+
 /// Round F (L1 / L2): `l` is an unnamed temp whose value -- directly, or through plain copies of
 /// other unnamed temps in this block (nested value blocks) -- was built by a tuple / enum
 /// constructor that nothing else owns; returns the constructor's temp.
@@ -25342,6 +25400,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             // look at the tail expression of the then-branch, fall back to the
             // else-branch's tail, then to I64 as a last resort.
             let result_ty = infer_if_value_type(ctx, then_branch, else_branch.as_ref());
+            let result_ty = take_join_let_hint(ctx, condition.span(), result_ty);
             let result_local = ctx.alloc_temp(result_ty);
             // The condition's own heap temporaries are released before the
             // branch, as in `lower_if`: `if len(x.s) > 2 { .. } else { .. }`

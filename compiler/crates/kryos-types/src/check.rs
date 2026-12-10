@@ -1384,6 +1384,7 @@ impl Default for TypeChecker {
 
 impl TypeChecker {
     pub fn new() -> Self {
+        LOCAL_DIVERGER_CALLS.with(|c| c.borrow_mut().clear());
         let mut engine = InferenceEngine::new();
         let builtin_cap_var = engine.fresh_cap_var();
         engine.bind_cap_var(builtin_cap_var, crate::ty::CapRow::empty());
@@ -11815,6 +11816,15 @@ impl TypeChecker {
     }
 
     pub fn infer_expr(&mut self, expr: &Expr) -> Type {
+        // Ownership round J (MS-1): a local or parameter named `panic` / `exit` / `abort` is a
+        // function value that returns; a call through it is not a diverging tail.
+        if let Expr::FnCall { callee, .. } = expr {
+            if let Expr::Identifier { name, span: csp } = callee.as_ref() {
+                if matches!(name.as_str(), "panic" | "exit" | "abort") && self.env.lookup_var(name).is_some() {
+                    LOCAL_DIVERGER_CALLS.with(|c| c.borrow_mut().insert((csp.file_id, csp.start)));
+                }
+            }
+        }
         {
             const WRITES: &[&str] = &["push", "pop", "sort", "reverse", "insert", "map_delete", "map_set"];
             match expr {
@@ -19815,8 +19825,16 @@ fn expr_diverges(expr: &Expr) -> bool {
 /// A call to a builtin that never returns (`panic`, `exit`, ...), accepted as a body tail.
 fn is_diverging_builtin_call(expr: &Expr) -> bool {
     matches!(expr, Expr::FnCall { callee, .. }
-        if matches!(&**callee, Expr::Identifier { name, .. }
-            if matches!(name.as_str(), "panic" | "exit" | "abort")))
+        if matches!(&**callee, Expr::Identifier { name, span }
+            if matches!(name.as_str(), "panic" | "exit" | "abort")
+                && !LOCAL_DIVERGER_CALLS.with(|c| c.borrow().contains(&(span.file_id, span.start)))))
+}
+
+thread_local! {
+    /// Callee spans of calls to `panic` / `exit` / `abort` that name a local or parameter (a
+    /// function value that returns), recorded as they are inferred (ownership round J).
+    static LOCAL_DIVERGER_CALLS: std::cell::RefCell<std::collections::HashSet<(u32, u32)>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
 fn stmt_returns(stmt: &Stmt) -> bool {
