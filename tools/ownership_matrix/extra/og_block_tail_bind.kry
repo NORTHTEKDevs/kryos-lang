@@ -1,0 +1,52 @@
+// Ownership round G (leaks): a value block whose tail is a local it bound from a call
+// (`{ let u = mk(i)  u }`), for a tuple and a struct, bound whole or destructured (also a
+// nested pattern), and a destructured `if` inside single-value blocks, are released once.
+struct S {
+    a: [str]
+    b: [i64]
+}
+
+fn mk(i: i64) -> ([str], [i64]) {
+    return (["a" + to_string(i)], [i])
+}
+
+fn mks(i: i64) -> S {
+    return S { a: ["s" + to_string(i)], b: [i] }
+}
+
+fn mkn(i: i64) -> (([str], str), [i64]) {
+    return ((["n" + to_string(i)], "m" + to_string(i)), [i])
+}
+
+fn pick(i: i64, t0: ([str], str)) -> i64 {
+    let s = "s" + to_string(i)
+    let xs = ["x" + to_string(i)]
+    let (a, b) = { { if i % 2 == 0 { (xs, s) } else { t0 } } }
+    return len(a) + len(b)
+}
+
+fn body(n: i64) -> i64 {
+    let t = { let u = mk(n)  u }
+    let st = { let u = mks(n)  u }
+    let (a, b) = { let w = mk(n)  w }
+    let ((c, _), d) = { let w = mkn(n)  w }
+    let t2 = { let u = mkn(n)  u }
+    let ((e, _), f) = t2
+    let t0 = (["t"], "u")
+    return len(t.0) + len(st.a) + len(a) + len(b) + len(c) + len(d) + len(e) + len(f) + pick(n, t0)
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    println(total)
+}

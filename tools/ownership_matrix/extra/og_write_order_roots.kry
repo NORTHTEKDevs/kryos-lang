@@ -1,0 +1,74 @@
+// Ownership round G (SWV-1..4): an earlier operand keeps its value when a later operand writes
+// it in place -- for a mutable global root (`G`, `GH.v`), through a call to a local closure that
+// writes a capture (`f()` with `f = || { sort(xs) }`), for an element read (`ys[0]`), and for a
+// method receiver (`q.getx(..)`).
+struct H {
+    v: [str]
+}
+
+struct P {
+    x: i64
+    v: [str]
+}
+
+impl P {
+    fn getx(self, k: i64) -> i64 {
+        return self.x * 10 + len(self.v[0]) + k
+    }
+}
+
+let mut G: [str] = ["g"]
+let mut GH: H = H { v: ["gh"] }
+
+fn show(a: [str], k: i64) -> str {
+    return a[0]
+}
+
+fn body(n: i64) -> i64 {
+    let ns = to_string(n)
+    let mut r = 0
+    G = ["g-" + ns, "pad"]
+    if show(G, { G[0] = "w"  0 }) == "g-" + ns {
+        r = r + 1
+    }
+    GH = H { v: ["gh-" + ns] }
+    if show(GH.v, { GH.v[0] = "w"  0 }) == "gh-" + ns {
+        r = r + 10
+    }
+    let mut xs: [str] = ["c-" + ns, "a", "b"]
+    let f = || {
+        sort(xs)
+    }
+    if show(xs, { f()  0 }) == "c-" + ns {
+        r = r + 100
+    }
+    let mut ys: [[str]] = [["e-" + ns], ["z"]]
+    if show(ys[0], { ys[0][0] = "w"  0 }) == "e-" + ns {
+        r = r + 1000
+    }
+    let mut q = P { x: 1, v: ["abc"] }
+    if q.getx({ q.x = 5  0 }) == 13 {
+        r = r + 10000
+    }
+    let mut zs: [str] = ["p-" + ns]
+    zs = push(zs, { zs[0] = "q-" + ns  "r" })
+    if zs[0] == "q-" + ns && len(zs) == 2 {
+        r = r + 100000
+    }
+    return r
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    println(total)
+}

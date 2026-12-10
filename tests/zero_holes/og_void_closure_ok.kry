@@ -1,0 +1,14 @@
+// Ownership round G (MS-1): a void closure called for its effect still works.
+// expect-out: [1, 2, 3] | done
+fn main() {
+    let mut xs: [i64] = [3, 1, 2]
+    let f = || {
+        sort(xs)
+    }
+    f()
+    println(xs)
+    let g = |s: str| {
+        println(s)
+    }
+    g("done")
+}

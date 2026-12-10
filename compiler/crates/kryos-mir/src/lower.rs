@@ -170,6 +170,8 @@ pub struct LoweringContext {
     /// not copied (see `vcopy_moved_last_use`).
     vcopy_live: HashMap<kryos_errors::Span, HashSet<String>>,
     vcopy_captured: HashSet<String>,
+    /// Round G (SWV-2): closure local -> the outer names its body writes in place.
+    closure_capw: HashMap<String, HashSet<String>>,
     vcopy_cur_stmt: Option<kryos_errors::Span>,
     /// The variable a plain `x = ..` statement being lowered assigns: an array
     /// concatenation reading `x` itself need not copy its elements (the old
@@ -661,6 +663,7 @@ impl LoweringContext {
             vcopy_arms_done: false,
             vcopy_live: HashMap::new(),
             vcopy_captured: HashSet::new(),
+            closure_capw: HashMap::new(),
             vcopy_cur_stmt: None,
             concat_assign_target: None,
             vcopy_alias: HashMap::new(),
@@ -1249,6 +1252,7 @@ impl LoweringContext {
             write_roots: std::mem::take(&mut self.write_roots),
             vcopy_live: std::mem::take(&mut self.vcopy_live),
             vcopy_captured: std::mem::take(&mut self.vcopy_captured),
+            closure_capw: std::mem::take(&mut self.closure_capw),
             vcopy_cur_stmt: self.vcopy_cur_stmt.take(),
             concat_assign_target: self.concat_assign_target.take(),
             vcopy_alias: std::mem::take(&mut self.vcopy_alias),
@@ -1289,6 +1293,7 @@ impl LoweringContext {
         self.write_roots = state.write_roots;
         self.vcopy_live = state.vcopy_live;
         self.vcopy_captured = state.vcopy_captured;
+        self.closure_capw = state.closure_capw;
         self.vcopy_cur_stmt = state.vcopy_cur_stmt;
         self.concat_assign_target = state.concat_assign_target;
         self.vcopy_alias = state.vcopy_alias;
@@ -1333,6 +1338,8 @@ struct FunctionState {
     write_roots: HashSet<String>,
     vcopy_live: HashMap<kryos_errors::Span, HashSet<String>>,
     vcopy_captured: HashSet<String>,
+    /// Round G (SWV-2): closure local -> the outer names its body writes in place.
+    closure_capw: HashMap<String, HashSet<String>>,
     vcopy_cur_stmt: Option<kryos_errors::Span>,
     /// The variable a plain `x = ..` statement being lowered assigns: an array
     /// concatenation reading `x` itself need not copy its elements (the old
@@ -5228,6 +5235,7 @@ pub fn lower_function(
     ctx.cur_fn_name = name.to_string();
     let param_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
     ctx.write_roots = collect_write_roots_in(&param_names, &body.stmts);
+    ctx.closure_capw = LOCAL_FN_CAPW.with(|p| std::mem::take(&mut *p.borrow_mut()));
     ctx.vcopy_live = vcopy_live_map(&body.stmts);
     ctx.vcopy_captured = vcopy_lambda_names(&body.stmts);
     own::set_capture_table(ctx, capture_table(&body.stmts, &ctx.vcopy_captured));
@@ -9013,10 +9021,26 @@ fn strip_escaping_tuple_drops(
             .any(|inst| matches!(inst, Instruction::Assign { dest, .. } if dest.0 == r)
                 || matches!(inst, Instruction::Drop { local } if local.0 == r))
     };
+    // Round G (leak): a chain of such aliases (`_13 = _7  _14 = _13`, a destructure through
+    // single-value blocks) is transient when each link is.
+    let chain_transient = |alias: u32, r: u32| -> bool {
+        let mut x = alias;
+        for _ in 0..16 {
+            if !transient_alias(x, r) {
+                return false;
+            }
+            match alias_of.get(&x) {
+                Some(&up) if up == r => return true,
+                Some(&up) => x = up,
+                None => return false,
+            }
+        }
+        false
+    };
     for (&alias, _) in alias_of.iter() {
         unowned.insert(alias);
         let r = root(alias);
-        if def_count.get(&r).copied().unwrap_or(0) != 1 && !(alias_of.get(&alias) == Some(&r) && transient_alias(alias, r)) {
+        if def_count.get(&r).copied().unwrap_or(0) != 1 && !chain_transient(alias, r) {
             unowned.insert(r);
         }
     }
@@ -9664,13 +9688,23 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                 // alias of a named tuple it was never freed).
                 let fresh_rhs = rhs_local.filter(|l| {
                     owned_tuple
+                        && value.as_ref().is_some_and(|v| block_moves_own_local(ctx, v, *l))
+                        || owned_tuple
                         && ctx.locals.iter().any(|x| x.id == *l && x.name.is_none())
                         && (fresh_ctor_root(ctx, *l).is_some()
                             || ctx.own.owned_temps.contains(&l.0)
-                            || value.as_ref().is_some_and(|v| {
-                                matches!(v, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
-                                    && branch_value_is_fresh_in(v, &ctx.enum_defs, &|x| is_value_read(ctx, x))
-                            }))
+                            || value.as_ref().is_some_and(|v| fresh_branch_value(ctx, v)))
+                });
+                // Round G (leak): through single-value block wrappers (`{ { if c { .. } else { .. } } }`)
+                // the value is plain copies of the `if`'s own result temp: release that one.
+                // The copies in between are aliases of it (not escapes).
+                let fresh_rhs = fresh_rhs.map(|l| {
+                    let mut chain = Vec::new();
+                    let r = unnamed_use_root(ctx, l, &mut chain);
+                    for c in chain {
+                        ctx.borrowed_locals.insert(c.0);
+                    }
+                    r
                 });
                 if rhs_is_local && !is_copy_type(ctx, &mir_ty) {
                     ctx.borrowed_locals.insert(tmp.0);
@@ -9901,10 +9935,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                         // the temp alone holds (round F: also through
                                         // nested value blocks, `{ { (s, xs) } }`).
                                         || fresh_ctor_root(ctx, *src).is_some()
-                                        || value.as_ref().is_some_and(|v| {
-                                            matches!(v, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
-                                                && branch_value_is_fresh_in(v, &ctx.enum_defs, &|x| is_value_read(ctx, x))
-                                        })) =>
+                                        || value.as_ref().is_some_and(|v| fresh_branch_value(ctx, v))) =>
                                 {
                                     ctx.pending_let_share = true;
                                     drop_fresh_src = Some(*src);
@@ -20739,7 +20770,11 @@ fn vcopy_indirect_value(
         return None;
     }
     if named.iter().any(|t| !vcopy_is_place(ctx, t) || vcopy_needed(ctx, holder, holder_global, t)) {
-        return Some(Some(vcopy_wrap(ctx, v.clone(), &ty)));
+        // Ownership round G (leak): the copy is taken of each tail inside its branch, not of
+        // the whole value: `vcopy({ let u = mk(i)  u })` moved `u` out of its block into a
+        // temp the copy only read, so nothing released it. `{ let u = mk(i)  vcopy(u) }`
+        // leaves `u` a block local, released at the block's end.
+        return Some(Some(vcopy_wrap_tails(ctx, v, &ty)));
     }
     let pick = named.iter().copied().find(|t| vcopy_ret_from_caller(ctx, t)).unwrap_or(named[0]);
     vcopy_note_alias(ctx, holder, Some(pick));
@@ -20998,6 +21033,69 @@ fn vcopy_branch_tails<'a>(e: &'a ast::Expr, out: &mut Vec<&'a ast::Expr>) -> boo
     true
 }
 
+/// `e` (an `if` / `match` / block) with each branch tail that is a named place or a literal
+/// replaced by its value copy; a tail that builds a fresh value (a call) is left as it is.
+fn vcopy_wrap_tails(ctx: &mut LoweringContext, e: &ast::Expr, ty: &MirType) -> ast::Expr {
+    fn wrap(ctx: &mut LoweringContext, t: &mut ast::Expr, ty: &MirType) {
+        if matches!(
+            t,
+            ast::Expr::Identifier { .. }
+                | ast::Expr::FieldAccess { .. }
+                | ast::Expr::IndexAccess { .. }
+                | ast::Expr::ArrayLiteral { .. }
+                | ast::Expr::TupleLiteral { .. }
+                | ast::Expr::StructLiteral { .. }
+                | ast::Expr::MapLiteral { .. }
+        ) {
+            *t = vcopy_wrap(ctx, t.clone(), ty);
+        }
+    }
+    fn block(ctx: &mut LoweringContext, b: &mut ast::Block, ty: &MirType) {
+        match b.stmts.last_mut() {
+            Some(ast::Stmt::Expr { expr, .. }) => {
+                if !branch(ctx, expr, ty) {
+                    wrap(ctx, expr, ty);
+                }
+            }
+            Some(ast::Stmt::If { then_block, elif_clauses, else_block, .. }) => {
+                block(ctx, then_block, ty);
+                for (_, b) in elif_clauses.iter_mut() {
+                    block(ctx, b, ty);
+                }
+                if let Some(b) = else_block.as_mut() {
+                    block(ctx, b, ty);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn branch(ctx: &mut LoweringContext, e: &mut ast::Expr, ty: &MirType) -> bool {
+        match e {
+            ast::Expr::IfExpr { then_branch, else_branch, .. } => {
+                block(ctx, then_branch, ty);
+                if let Some(b) = else_branch.as_mut() {
+                    block(ctx, b, ty);
+                }
+            }
+            ast::Expr::MatchExpr { arms, .. } => {
+                for a in arms.iter_mut() {
+                    if !branch(ctx, &mut a.body, ty) {
+                        wrap(ctx, &mut a.body, ty);
+                    }
+                }
+            }
+            ast::Expr::Block { block: b, .. } => block(ctx, b, ty),
+            _ => return false,
+        }
+        true
+    }
+    let mut out = e.clone();
+    if !branch(ctx, &mut out, ty) {
+        wrap(ctx, &mut out, ty);
+    }
+    out
+}
+
 /// A value stored INTO a holder: a container slot (`push(xs, v)`, `x.f = v`,
 /// `a[i] = v`, `m[k] = v`) or a component of a struct / tuple / array literal.
 /// A named place is copied when `force` (the holder is written through or
@@ -21155,6 +21253,10 @@ thread_local! {
     /// summary for `let g = f`, or None (unknown: every argument is written).
     /// A name bound twice keeps the union, never the smaller summary.
     static LOCAL_FN_WRITES: std::cell::RefCell<HashMap<String, Option<Vec<usize>>>> = std::cell::RefCell::new(HashMap::new());
+    /// Ownership round G (SWV-2): for each local bound to a closure, the outer names its body
+    /// writes in place (`let f = || { sort(xs) }` writes `xs`). A reference to the local
+    /// (a call, or handing it to something that calls it) counts as those writes.
+    static LOCAL_FN_CAPW: std::cell::RefCell<HashMap<String, HashSet<String>>> = std::cell::RefCell::new(HashMap::new());
     /// Every method name an impl or trait declares.
     static KNOWN_METHODS: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::new(HashSet::new());
 }
@@ -21295,6 +21397,7 @@ fn wr_call_args(idx: Option<Vec<usize>>, receiver: Option<&ast::Expr>, args: &[a
 /// argument).
 fn collect_write_roots_in(params: &[String], stmts: &[ast::Stmt]) -> HashSet<String> {
     LOCAL_FN_WRITES.with(|p| p.borrow_mut().clear());
+    LOCAL_FN_CAPW.with(|p| p.borrow_mut().clear());
     for p in params {
         wr_bind_local(p, None);
     }
@@ -21330,6 +21433,7 @@ fn wr_stmt(st: &ast::Stmt, out: &mut HashSet<String>) {
                 Some(v) => {
                     let w = wr_value_writes(v);
                     wr_bind_local(name, w);
+                    wr_bind_capw(name, v);
                     wr_expr(v, out);
                 }
                 None => wr_bind_local(name, None),
@@ -21341,6 +21445,7 @@ fn wr_stmt(st: &ast::Stmt, out: &mut HashSet<String>) {
                 ast::Expr::Identifier { name, .. } => {
                     let w = wr_value_writes(value);
                     wr_bind_local(name, w);
+                    wr_bind_capw(name, value);
                 }
                 _ => {
                     if let Some(r) = vcopy_place_root(target) {
@@ -21523,8 +21628,35 @@ fn wr_expr(e: &ast::Expr, out: &mut HashSet<String>) {
                 }
             }
         }
+        // Round G (SWV-2): naming a closure local reaches what its body writes.
+        ast::Expr::Identifier { name, .. } => {
+            if let Some(w) = LOCAL_FN_CAPW.with(|p| p.borrow().get(name).cloned()) {
+                out.extend(w);
+            }
+        }
         _ => {}
     }
+}
+
+/// Records the outer names a closure bound to `name` writes in place (`v` a closure literal, or
+/// another closure local), keeping the union with what `name` held before.
+fn wr_bind_capw(name: &str, v: &ast::Expr) {
+    let w: HashSet<String> = match v {
+        ast::Expr::Lambda { params, body, .. } => {
+            let mut inner = HashSet::new();
+            wr_expr(body, &mut inner);
+            for p in params {
+                inner.remove(&p.name);
+            }
+            inner
+        }
+        ast::Expr::Identifier { name: src, .. } => LOCAL_FN_CAPW.with(|p| p.borrow().get(src).cloned()).unwrap_or_default(),
+        _ => return,
+    };
+    if w.is_empty() {
+        return;
+    }
+    LOCAL_FN_CAPW.with(|p| p.borrow_mut().entry(name.to_string()).or_default().extend(w));
 }
 
 /// `e` with every index that is not a name or a literal evaluated once, root
@@ -22276,15 +22408,36 @@ fn eval_order_rewrite(ctx: &mut LoweringContext, expr: &ast::Expr) -> Option<ast
     // Round F (SWV-1): an operand consumed as a value (a literal component, an operator, or an
     // argument the callee does not write) may be a deep copy; a receiver or an argument the
     // callee writes in place must stay the caller's own value.
+    // Round G (SWV-4): a method receiver (position 0) or argument the method does not write is
+    // consumed as a value too; an in-place builtin's array (`push(xs, ..)`, `xs.sort()`) is not.
+    let in_place = |name: &str| {
+        matches!(name, "push" | "pop" | "sort" | "reverse" | "insert" | "remove" | "clear" | "swap" | "truncate")
+    };
     let copy_ok = |i: usize| -> bool {
         match expr {
             ast::Expr::FnCall { callee, .. } => match callee.as_ref() {
                 ast::Expr::Identifier { name, .. } => {
-                    visible_local(ctx, name).is_none() && wr_callee_writes(name).is_some_and(|w| !w.contains(&i))
+                    visible_local(ctx, name).is_none()
+                        && !(i == 0 && in_place(name))
+                        && wr_callee_writes(name).is_some_and(|w| !w.contains(&i))
                 }
                 _ => false,
             },
-            ast::Expr::StaticMethodCall { .. } | ast::Expr::MethodCall { .. } => false,
+            ast::Expr::MethodCall { method, .. } => {
+                let known = KNOWN_METHODS.with(|k| k.borrow().contains(method.as_str()))
+                    || matches!(
+                        method.as_str(),
+                        "len" | "contains" | "starts_with" | "ends_with" | "trim" | "to_upper" | "to_lower" | "replace"
+                            | "split" | "join" | "substr" | "abs" | "to_string"
+                    );
+                known
+                    && !(i == 0 && in_place(method))
+                    && !PARAM_WRITES.with(|p| p.borrow().get(&format!(".{method}")).is_some_and(|w| w.contains(&i)))
+            }
+            ast::Expr::StaticMethodCall { type_name, method, .. } => !PARAM_WRITES.with(|p| {
+                let p = p.borrow();
+                p.get(&format!("{type_name}::{method}")).or_else(|| p.get(method.as_str())).is_some_and(|w| w.contains(&i))
+            }),
             _ => true,
         }
     };
@@ -22296,20 +22449,45 @@ fn eval_order_rewrite(ctx: &mut LoweringContext, expr: &ast::Expr) -> Option<ast
             ast::Expr::Identifier { name, .. } if !name.starts_with(EVAL_ORDER_PREFIX) => Some(name.as_str()),
             // Round F (L3): a pure field read (`h.s`) whose root a later operand stores into.
             ast::Expr::FieldAccess { .. } => pure_field_root(ops[i]),
+            // Round G (SWV-3): an element read (`ys[0]`, `h.v[i]`).
+            ast::Expr::IndexAccess { .. } => vcopy_place_root(ops[i]),
             _ => None,
         };
         let Some(root) = root else { continue };
-        if visible_local(ctx, root).is_none() {
+        if root.starts_with(EVAL_ORDER_PREFIX) {
+            continue;
+        }
+        // Round G (SWV-1): a mutable global root is snapshotted like a local one, by value copy
+        // only (a whole reassignment of a global is already ordered).
+        let global = visible_local(ctx, root).is_none();
+        if global && !ctx.mutable_globals.contains_key(root) {
             continue;
         }
         let mut later = HashSet::new();
         let mut through = HashSet::new();
         for e in &ops[i + 1..] {
             assigned_in_expr(e, &mut later);
-            through.extend(write_roots_of(e));
+            through.extend(write_roots_of(ctx, e));
         }
         copy[i] = through.contains(root) && copy_ok(i);
-        pick[i] = copy[i] || if is_ident { !later.is_empty() } else { later.contains(root) || through.contains(root) };
+        if global {
+            pick[i] = copy[i];
+            continue;
+        }
+        // Every name the operand reads (an index variable a later operand reassigns too).
+        let mut names = HashSet::new();
+        vc_walk_expr(ops[i], &mut |x| {
+            if let ast::Expr::Identifier { name, .. } = x {
+                names.insert(name.clone());
+            }
+            true
+        });
+        pick[i] = copy[i]
+            || if is_ident {
+                !later.is_empty()
+            } else {
+                through.contains(root) || names.iter().any(|n| later.contains(n))
+            };
     }
     if !pick.iter().any(|p| *p) {
         return None;
@@ -22322,7 +22500,9 @@ fn eval_order_rewrite(ctx: &mut LoweringContext, expr: &ast::Expr) -> Option<ast
         let e = ops[i].clone();
         vals[i] = Some(if copy[i] {
             let ty = match ops[i] {
-                ast::Expr::Identifier { name, .. } => visible_local(ctx, name).map(|l| l.ty.clone()),
+                ast::Expr::Identifier { name, .. } => visible_local(ctx, name)
+                    .map(|l| l.ty.clone())
+                    .or_else(|| ctx.mutable_globals.get(name.as_str()).map(|g| g.0.clone())),
                 _ => Some(infer_expr_type(ctx, ops[i])),
             };
             match ty {
@@ -22428,7 +22608,7 @@ fn eval_order_hoist(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> Option<Vec<a
         if !matches!(target, ast::Expr::Identifier { .. }) && !is_eval_order_name(value) {
             let mut touched = HashSet::new();
             assigned_in_expr(value, &mut touched);
-            touched.extend(write_roots_of(value));
+            touched.extend(write_roots_of(ctx, value));
             let mut uses = false;
             vc_walk_expr(target, &mut |e| {
                 if let ast::Expr::Identifier { name, .. } = e {
@@ -22484,11 +22664,73 @@ fn fresh_ctor_root(ctx: &LoweringContext, l: LocalId) -> Option<LocalId> {
         })?;
         match v {
             RValue::EnumVariant { .. } | RValue::Tuple(_) => return Some(cur),
+            // Round G (leak): a value copy (`{ let u = mk(i)  vcopy(u) }`) is fresh too.
+            RValue::Call { func, .. } if func.starts_with(VCOPY_PREFIX) => return Some(cur),
             RValue::Use(Operand::Local(p)) => cur = *p,
             _ => return None,
         }
     }
     None
+}
+
+/// Round G (leak): `v` is a value block whose tail is a local the block itself declares
+/// (`{ let t = mk(i)  t }`), moved out as the block's value (`take_tail_identifier`), and `l`
+/// is that local: the value's one reference is `l`'s, and nothing else releases it.
+fn block_moves_own_local(ctx: &LoweringContext, v: &ast::Expr, l: LocalId) -> bool {
+    let ast::Expr::Block { block, .. } = v else { return false };
+    let Some(ast::Stmt::Expr { expr: ast::Expr::Identifier { name, .. }, .. }) = block.stmts.last() else {
+        return false;
+    };
+    block.stmts[..block.stmts.len() - 1]
+        .iter()
+        .any(|s| matches!(s, ast::Stmt::Let { name: n, pattern: None, .. } if n == name))
+        && ctx.dropped_locals.contains(&l.0)
+        && ctx.locals.iter().any(|x| x.id == l && x.name.as_deref() == Some(name.as_str()))
+}
+
+/// The unnamed temp `l` is a plain copy of (through a chain in this block): `l` itself when it
+/// is not such a copy. A named local ends the chain.
+fn unnamed_use_root(ctx: &LoweringContext, l: LocalId, chain: &mut Vec<LocalId>) -> LocalId {
+    let mut cur = l;
+    for _ in 0..16 {
+        let def = ctx.current_instructions.iter().rev().find_map(|i| match i {
+            Instruction::Assign { dest, value } if *dest == cur => Some(value),
+            _ => None,
+        });
+        match def {
+            Some(RValue::Use(Operand::Local(p))) if ctx.locals.iter().any(|x| x.id == *p && x.name.is_none()) => {
+                chain.push(cur);
+                cur = *p
+            }
+            _ => break,
+        }
+    }
+    cur
+}
+
+/// `v` is an `if` / `match` value (also inside single-value blocks, `{ { if c { .. } else { .. } } }`)
+/// every branch of which hands its result slot an owned value.
+fn fresh_branch_value(ctx: &LoweringContext, v: &ast::Expr) -> bool {
+    let v = strip_value_blocks(v);
+    let branchy = match v {
+        ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. } => true,
+        ast::Expr::Block { block, .. } => {
+            matches!(block.stmts.as_slice(), [ast::Stmt::If { else_block: Some(_), .. }])
+        }
+        _ => false,
+    };
+    branchy && branch_value_is_fresh_in(v, &ctx.enum_defs, &|x| is_value_read(ctx, x))
+}
+
+/// `e` without single-value block wrappers (`{ { if c { a } else { b } } }` is the `if`).
+fn strip_value_blocks(mut e: &ast::Expr) -> &ast::Expr {
+    while let ast::Expr::Block { block, .. } = e {
+        match block.stmts.as_slice() {
+            [ast::Stmt::Expr { expr, .. }] => e = expr,
+            _ => break,
+        }
+    }
+    e
 }
 
 fn is_eval_order_name(e: &ast::Expr) -> bool {
@@ -22507,12 +22749,15 @@ fn pure_field_root(e: &ast::Expr) -> Option<&str> {
 }
 
 /// Every name `e` writes in place (an index / field store, `push`, a call that writes that
-/// argument), from the write-summary walk; the walk's scratch state is left as it was.
-fn write_roots_of(e: &ast::Expr) -> HashSet<String> {
+/// argument, a closure local of this function whose body writes it), from the write-summary
+/// walk; the walk's scratch state is left as it was.
+fn write_roots_of(ctx: &LoweringContext, e: &ast::Expr) -> HashSet<String> {
     let saved = LOCAL_FN_WRITES.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    let saved_capw = LOCAL_FN_CAPW.with(|p| std::mem::replace(&mut *p.borrow_mut(), ctx.closure_capw.clone()));
     let mut out = HashSet::new();
     wr_expr(e, &mut out);
     LOCAL_FN_WRITES.with(|p| *p.borrow_mut() = saved);
+    LOCAL_FN_CAPW.with(|p| *p.borrow_mut() = saved_capw);
     out
 }
 

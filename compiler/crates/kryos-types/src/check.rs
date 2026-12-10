@@ -14808,6 +14808,23 @@ impl TypeChecker {
                     if let Err(diag) = self.unify_no_dyn(&ret, &body_ty, body.span()) {
                         self.diagnostics.push(diag);
                     }
+                } else if !expected_is_opaque && !expr_diverges(body) {
+                    // Ownership round G (MS-1): a body that falls off its end with no value
+                    // (`|| { sort(xs) }`, `|| { println("x") }`) returns nothing. Its return
+                    // type was left open, so `let h: fn() -> i64 = f()` or `f()[0]` read an
+                    // uninitialized return slot as a function / array handle. An open return
+                    // is `void`; a value type the context or a `return` fixed is a mismatch.
+                    match self.engine.resolve(&ret) {
+                        Type::Var(_) => {
+                            let _ = self.engine.unify(&ret, &Type::Void, body.span());
+                        }
+                        Type::Void | Type::Never | Type::Error => {}
+                        other => self.error_with_code(
+                            format!("this closure can end without a value, but it must return `{other}`; end every path with a value or a `return`"),
+                            body.span(),
+                            kryos_errors::codes::E0100,
+                        ),
+                    }
                 }
 
                 self.log_fn_effect(

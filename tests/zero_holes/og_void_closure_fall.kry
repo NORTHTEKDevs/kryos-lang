@@ -1,0 +1,13 @@
+// Ownership round G (MS-1): a closure that may fall off its end with no value.
+// expect-check: E0100
+fn main() {
+    let c = len(args()) > 5
+    let f = || {
+        if c {
+            return [1]
+        }
+        println("x")
+    }
+    let v = f()
+    println(v[0])
+}
