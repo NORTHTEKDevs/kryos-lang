@@ -14397,3 +14397,23 @@ Per the finish plan the round-by-round loop stops here: r52's findings are folde
 - 2026-12-09 Task 7 round B leaks (0d963b09): OB-4 block outer value owned temp, OB-5 field store of join slot, OB-6 for struct sub-pattern, OB-8 closure for loop var; 4 rows red->green; matrix 186 rows PASS (ob_leak_ subset re-run after row fix), zero_holes 937/0, extra ALLDONE.
 - Task 7: Ruling: ob_leak_for_closures no longer calls f() -- an indirect call of an array element needs @capabilities(all) in the default capability mode (E0507, correct behavior); the row still leaks a captured array per iteration without the fix -- cost if wrong: the row stops proving OB-8, the permissive probe in scratch still does.
 - Task 7: Ruling: struct sub-pattern in a let tuple pattern / match arm leaks the bound counted field (leak only) -- deferred to KNOWN-ISSUES with OA-6/OA-7/OB-7 -- cost if wrong: a bounded per-iteration leak in that shape.
+
+## 2026-12-09 Task 7 round C fix 1
+- OC-1 (UAF, match arm payload freed by later arg reassigning the subject) and OC-2 (SWV, earlier plain-local operand read after later operand reassigns it) fixed by eval_order_rewrite: earlier plain-local operands snapshot into let __kry_eo_N when a later operand assigns a variable. Rows oc_eval_order, oc_match_arm_payload red then green. Matrix 188/188 x3, chain 24 rc=0, zero_holes 937/0, extra ALLDONE.
+- Ruling: snapshot only plain-local Identifier operands (not field / index places) -- field places are reads that already retain into a temp before later operands run; cost if wrong: a field-place variant of OC-2 survives, round D targets it.
+
+## 2026-12-09 Task 7 round C leaks closed -- commit 4ed3c7b1
+- OC-3/4/5 fixed (block-value arg copy owns owned temp; __lambda_ struct/enum/tuple results owned; field-store holdback narrowed to stored-into src or release_if_ne pair args; plain-place self-assign is a no-op). Rows oc_leak_{block_arg,lambda_struct,field_copy,self_assign}.
+- Gate: matrix PASS 192/192 x3 (3 known red); chain 24 rc=0, zero_holes 937/0, extra ALLDONE.
+- Ruling: k2/k4 (field store of the same field via branch/block) deferred -- leak-only, fix needs the equal-pointer release_if_ne protocol changed for every field store; too wide 2 days before deadline -- cost if wrong: one leaked ref per such store.
+- Ruling: self-assign skip also applies through the vcopy/pcopy wrapper -- binding-site copies already give independence, so the store is a no-op -- cost if wrong: a missed copy on x = x (no observable change found).
+- Next: round D verifier (fresh opus).
+- 2026-12-09 Task 7 round D: CLOSED. OD-1..4 (map literal order MS, self-reassigning assign rhs MS, index base order SWV, compound-assign rhs order SWV) fixed in eval_order_rewrite + plain-local assignment rewrite; rows od_map_literal_order/od_assign_rhs_reassign/od_index_compound_order. Commit 6f181729 pushed. Gates: matrix 195/195 x3 legs (3 known red), chain 24 rc=0, zero_holes 937/0. Clean-round counter: 0. Dispatching round E verifier (opus).
+
+- 2026-12-10 Task 7 round E closed: 5ea33c35 (OE-1 interp order, OE-2 range start order, OE-3/OE-4 E0509 reserved prefixes __kry_eo_/__kryos_/__capvar_, enum ctor snapshot leak via eval_order_hoist). Gates: matrix 198/198 x3 (3 known red), chain 24 rc=0, zero_holes 940/0. Clean-round counter 0. Round F dispatched.
+
+## 2026-12-10 Task 7 round F closed
+- Round F (opus verifier): 2 SWV (write-through order, place-after-value) + 4 leaks (block ctor bind, nested ctor, field snapshot, h.v[0]=s base read); 0 MS, 0 CAP. All fixed in model, rows of_write_through_order/of_assign_place_order/of_block_ctor_bind/of_field_snapshot (red before fix).
+- Commit 48e04de6 (pushed). Gates: matrix 202/202 x3 legs (3 known red), chain 24 rc=0, zero_holes 940/0, ALLDONE.
+- Ruling: value-then-place only for plain `=` with non-ident place whose names the value writes (Rust order); compound ops unchanged -- cost if wrong: a compound-op variant stays on old order, verifier will report.
+- Clean-round counter: 0. Round G dispatched.
