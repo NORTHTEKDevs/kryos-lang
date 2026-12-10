@@ -1,0 +1,34 @@
+// Ownership round B (OB-8): `for f in fs` over an array of closures. The loop variable holds the
+// element's reference for the iteration and releases it at the iteration's end. The closures are
+// not called: an indirect call needs @capabilities(all) in the default capability mode.
+fn body(n: i64) -> i64 {
+    let xs: [i64] = [n, 2]
+    let mut fs: [fn() -> i64] = []
+    let mut k = 0
+    while k < 3 {
+        let c = k
+        fs = push(fs, || xs[0] + c)
+        k = k + 1
+    }
+    let mut acc = 0
+    for f in fs {
+        let g = f
+        acc = acc + 1
+    }
+    return acc + len(fs)
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    println(total)
+}

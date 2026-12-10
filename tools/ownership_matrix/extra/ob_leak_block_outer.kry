@@ -1,0 +1,37 @@
+// Ownership round B (OB-4): a block value whose tail names an outer struct / enum / tuple local
+// (`{ let t = 1  a }`). The block's value is an owned temporary of its own; the outer local keeps
+// its reference and both are released exactly once.
+struct S { items: [i64] }
+
+fn body(n: i64) -> i64 {
+    let a = S { items: [n, 2] }
+    let x = {
+        let t = 1
+        a
+    }
+    let tp: ([i64], i64) = ([n, 5], 3)
+    let y = {
+        let u = 2
+        tp
+    }
+    let w = [{
+        let v = 3
+        a
+    }]
+    return a.items[0] + x.items[1] + y.0[1] + w[0].items[1]
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    println(total)
+}

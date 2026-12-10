@@ -9818,12 +9818,15 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 // as usual and the slot's own reference is
                                 // released right after; nothing released it,
                                 // one leaked tuple per execution.
+                                // Also any registered owned temp (a block value
+                                // naming an outer tuple / enum, OB-4).
                                 t if (is_owned_tuple_ty(ctx, t) || is_owned_enum_ty(ctx, t))
                                     && ctx.locals.iter().any(|l| l.id == *src && l.name.is_none())
-                                    && value.as_ref().is_some_and(|v| {
-                                        matches!(v, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
-                                            && branch_value_is_fresh_in(v, &ctx.enum_defs, &|x| is_value_read(ctx, x))
-                                    }) =>
+                                    && (ctx.own.owned_temps.contains(&src.0)
+                                        || value.as_ref().is_some_and(|v| {
+                                            matches!(v, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
+                                                && branch_value_is_fresh_in(v, &ctx.enum_defs, &|x| is_value_read(ctx, x))
+                                        })) =>
                                 {
                                     ctx.pending_let_share = true;
                                     drop_fresh_src = Some(*src);
@@ -11741,9 +11744,15 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 // Reading it is not a move out of the struct.
                                 ctx.partial_moved_locals = before;
                                 if let Operand::Local(vl) = &val_op {
+                                    // An owned join slot is fresh too: it holds its own
+                                    // reference, which the field takes over (ownership
+                                    // round B, OB-5: `h.s = if c { mk() } else { .. }`
+                                    // took a second one and leaked it).
                                     let fresh = !val_is_global_ident
                                         && ctx.locals.iter().any(|l| l.id == *vl && l.name.is_none())
-                                        && ctx.current_instructions.iter().rev().any(|i| {
+                                        && (own::is_owned_temp(ctx, &Operand::Local(*vl))
+                                            || ctx.own.owned_temps.contains(&vl.0)
+                                            || ctx.current_instructions.iter().rev().any(|i| {
                                             matches!(i, Instruction::Assign { dest, value }
                                                 if dest == vl && matches!(value,
                                                     RValue::EnumVariant { .. }
@@ -11751,7 +11760,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                                         | RValue::Tuple(_)
                                                         | RValue::Call { .. }
                                                         | RValue::CallIndirect { .. }))
-                                        });
+                                        }));
                                     if !fresh {
                                         // The FIELD is the new owner, also of
                                         // a borrowed value (a closure's env-
@@ -13343,8 +13352,12 @@ fn lower_for(
     // value the variable still read (empty string / use-after-free).
     let value_elem_owned = matches!(pattern, ast::Pattern::Ident { .. })
         && (is_owned_struct_ty(ctx, &elem_type) || is_owned_enum_ty(ctx, &elem_type));
-    let loop_var_owned = (matches!(elem_type, MirType::Str | MirType::Array(_, _) | MirType::Map { .. })
-        && matches!(pattern, ast::Pattern::Ident { .. }))
+    // A closure element's read takes a reference too (ownership round B, OB-8:
+    // `for f in fs` leaked every closure it visited).
+    let loop_var_owned = (matches!(
+        elem_type,
+        MirType::Str | MirType::Array(_, _) | MirType::Map { .. } | MirType::Function { .. }
+    ) && matches!(pattern, ast::Pattern::Ident { .. }))
         || tuple_elem_owned
         || value_elem_owned;
     let loop_scope_start = ctx.locals.len();
@@ -13420,7 +13433,25 @@ fn lower_for(
                     _ => String::new(),
                 };
                 let mut acc = None;
+                let mark = ctx.locals.len();
                 bind_struct_pattern(ctx, dest, &resolved, fields, &mut acc);
+                // A struct field read of a str / array / map takes its own
+                // reference, so a named field binding owns it and is released
+                // every iteration like a tuple leaf (ownership round B, OB-6:
+                // `for (P { q }, j) in ps` leaked `q` each iteration).
+                for i in mark..ctx.locals.len() {
+                    let (id, named, counted) = {
+                        let l = &ctx.locals[i];
+                        (
+                            l.id,
+                            l.name.is_some(),
+                            matches!(l.ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. }),
+                        )
+                    };
+                    if named && counted && ctx.borrowed_locals.remove(&id.0) {
+                        owned.push(id);
+                    }
+                }
             }
         }
     }
@@ -24471,6 +24502,38 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                                     ctx.emit(Instruction::Assign { dest: tmp, value: copy });
                                     emit_named_scope_drops(ctx, scope_start);
                                     return RValue::Use(Operand::Local(tmp));
+                                }
+                            }
+                            // An outer struct / tuple / enum local is shared for
+                            // the block's value (take_tail_identifier's cases), so
+                            // the value is an owned temporary: the copy takes the
+                            // share itself (`tmp = a  share(tmp)`, the shape the
+                            // tuple drop pass reads as an independent owner).
+                            // Returned as the bare name, the consumer applied its
+                            // own place rule and never released that share
+                            // (ownership round B, OB-4: `{ let t = 1  a }`).
+                            if let RValue::Use(Operand::Local(id)) = &rv {
+                                let id = *id;
+                                let outer = ctx
+                                    .locals
+                                    .iter()
+                                    .rposition(|l| l.name.as_deref() == Some(name.as_str()) && !ctx.hidden_locals.contains(&l.id.0))
+                                    .filter(|p| *p < scope_start)
+                                    .map(|p| (ctx.locals[p].id, ctx.locals[p].ty.clone()));
+                                if let Some((oid, ty)) = outer {
+                                    let shared = oid == id
+                                        && !ctx.env_owned_locals.contains(&oid.0)
+                                        && (is_owned_tuple_ty(ctx, &ty)
+                                            || is_owned_enum_ty(ctx, &ty)
+                                            || (is_owned_struct_ty(ctx, &ty) && !ctx.borrowed_locals.contains(&oid.0)));
+                                    if shared {
+                                        let tmp = ctx.alloc_temp(ty);
+                                        ctx.emit(Instruction::Assign { dest: tmp, value: rv });
+                                        take_tail_identifier(ctx, name, scope_start, Some(tmp));
+                                        emit_named_scope_drops(ctx, scope_start);
+                                        ctx.own.owned_temps.insert(tmp.0);
+                                        return RValue::Use(Operand::Local(tmp));
+                                    }
                                 }
                             }
                             take_tail_identifier(ctx, name, scope_start, None);
