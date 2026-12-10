@@ -14457,3 +14457,14 @@ Per the finish plan the round-by-round loop stops here: r52's findings are folde
 - Ruling: the missing-return backstop is fail-closed (a clean panic, not a compile error) for shapes the checker cannot see -- cost if wrong: a bug surfaces at run time as a panic instead of at compile time; never an uninitialized read.
 - Ruling: an if / match join in a `let` takes the binding's instance type when its branches only name a generic enum template -- cost if wrong: a join hinted with the wrong instance; guarded by the `{stub}__` prefix match so only the same enum's instance is taken.
 - Clean-round counter: 0. Round K dispatched.
+
+## 2026-12-10 Task 7 round K closed
+- Round K (opus verifier): 1 MS (a `-> !` function could return normally -- body fell off its end, ended in a value, or used `return`; JIT segfault on a struct, wrong integer, null array; `return n` broke the Cranelift verifier) + 1 leak (a generic-enum `if` / `match` join passed as a call argument, stored in a struct-literal field or assigned leaked its payload). 0 SWV, 0 CAP. Fixed in the model; commit 7f514334.
+- Found while fixing: (a) on LLVM a value bound from a `-> !` call did not build (void call left its destination undefined); (b) assigning an enum (any, generic or not) or tuple join into an existing variable orphaned the join slot's reference.
+- Red evidence: verifier probes a4/a7-a11/e2 and d4/d11/d14 on the round-J binary; enum and tuple assignment probes leaked before the fix; after: panic rc 101 / E0110, all leak probes flat at N=200/400, KRYOS_FREE_DIAG 0 double frees.
+- Gates: matrix 210/210 x3 (3 known red), chain 24 rc=0, zero_holes 965/0, extra gates all rc=0.
+- Ruling: `return` inside a `-> !` function is E0110 and a `-> !` body that reaches its end panics (fail-closed) -- cost if wrong: a deliberately-returning `-> !` body is rejected or panics; never an uninitialized read.
+- Ruling: a join's instance type comes from the checker export (JOIN_TYPE_FILE), accepted only when it names the same template (`{stub}__` prefix) and skipped for spans seen with different types or mentioning type variables -- cost if wrong: such joins fall back to the template type (the pre-K leak), never a wrong instance.
+- Ruling: LLVM defines the destination of a void (`-> !`) call with zero; the code after it is unreachable at run time -- cost if wrong: none at run time (the callee never returns).
+- Ruling: an assignment takes over an enum / tuple join slot every branch built fresh, as `let` does -- cost if wrong: a missed release (leak), guarded by fresh_branch_value so a borrowed branch value is never released.
+- Clean-round counter: 0. Round L dispatched.
