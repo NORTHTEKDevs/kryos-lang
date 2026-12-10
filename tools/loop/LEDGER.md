@@ -14426,3 +14426,13 @@ Per the finish plan the round-by-round loop stops here: r52's findings are folde
 - Ruling: a method receiver / argument is copied only when the method does not write it (PARAM_WRITES) and the array of an in-place builtin is never copied -- copying a written receiver would silently drop the write -- cost if wrong: a stale value for an unknown method, which falls back to no copy.
 - Known open surface handed to round H: a later operand calling a FUNCTION that writes a global internally.
 - Round H dispatched.
+
+## 2026-12-10 Task 7 round H closed (e1666291)
+- Findings: MS-1 void tail of value-returning fn/method (JIT segv); SWV-1 callee writes a global read by an earlier operand; SWV-2 local closure/alias/fn-param writes its array arg (closure-write table was cleared before operand walk); leak: value block ending in if choosing struct/enum.
+- Gates: matrix 206/206 x3 (3 known red), chain 24 rc=0, zero_holes 950 PASS 0 FAIL, extra gates all rc=0.
+- Rows: tests/zero_holes/oh_void_tail_{fn,method,option,try,ok}; ownership_matrix extra oh_callee_writes, oh_block_if_owner. Red evidence = pre-fix reproductions of p38 (rc=139), p39, p12, p42, p48 at round start; rows written after the fix mirror those probes.
+- Not a finding: p12 sub-checks (let b = N + setg(); S + to_string(setg())) expected values ignoring an earlier setg(); left-to-right output 50 / zz0 is correct and unchanged from the old binary.
+- Ruling: an unknown callee (fn value the summary cannot name) counts as writing every global -- sound over-approximation -- cost if wrong: extra copies only.
+- Ruling: a void tail of a value-returning body is E0110 except panic/exit/abort/unreachable/todo/unimplemented -- matches missing-return semantics -- cost if wrong: a user fn shadowing those names escapes the check (listed for round I to attack).
+- Ruling: block-if slot ownership is read from the slot MIR defs (user call, value copy, clone, or place copy immediately shared) -- cost if wrong: a missed shape leaks, not frees twice.
+- Clean-round counter: 0.
