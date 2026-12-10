@@ -14436,3 +14436,14 @@ Per the finish plan the round-by-round loop stops here: r52's findings are folde
 - Ruling: a void tail of a value-returning body is E0110 except panic/exit/abort/unreachable/todo/unimplemented -- matches missing-return semantics -- cost if wrong: a user fn shadowing those names escapes the check (listed for round I to attack).
 - Ruling: block-if slot ownership is read from the slot MIR defs (user call, value copy, clone, or place copy immediately shared) -- cost if wrong: a missed shape leaks, not frees twice.
 - Clean-round counter: 0.
+
+## 2026-12-10 Task 7 round I closed
+- Round I (opus verifier): 3 MS (user todo/unreachable/unimplemented exempt from void-tail check; methods and trait defaults had no missing-return check; deny! tail counted as a return) + 3 SWV (G[0] = f() with f reassigning G; x |> f not a global writer; interpolation running a user to_string not a global writer) + 1 leak (block-if picking Option/Result/tuple). 0 CAP. All fixed in the model; commit 0d4ae779.
+- Own find while fixing: `fn mk() -> P { deny!(net) { P {..} } }` (value tail inside deny) hit an illegal instruction; covered by oi_deny_value_tail.
+- Red evidence: the a*/g*/h* probes reproduced on the round-H binary at round start; the two leak rows were written after the fix, with the verifier's live-count measurements as their red evidence.
+- Gates: matrix 208/208 x3 (3 known red), chain 24 rc=0, zero_holes 958/0 (3 fixtures updated, see ruling), extra gates all rc=0.
+- Ruling: only real builtins (panic / exit / abort) are diverging tails; a user fn named todo / unreachable is an ordinary call -- a user function of that name is not renamed -- cost if wrong: a legal program needs an explicit return.
+- Ruling: a deny! block's value tail is not a return (lowering drops it); write `return` inside it -- cost if wrong: such code gets E0110 instead of running.
+- Ruling: interpolation and the formatting builtins count as calling a user `.to_string` for the global-write summary (over-approximation, only adds copies) -- cost if wrong: extra copies, never a wrong value.
+- Ruling: `place = value` runs the value first, also when the value calls a function that reassigns the global the place names (round F rule extended to calls). r39_global_index_store_call and r41_interp_hold_array / _map pinned the old place-first behaviour (store into the orphaned old value); updated to the value-first result, still pinning that the store never lands in another global's freed buffer -- cost if wrong: an index store whose value reassigns its own global now targets the new value (may panic out of bounds instead of silently dropping the store); memory safety unchanged.
+- Clean-round counter: 0. Round J dispatched.
