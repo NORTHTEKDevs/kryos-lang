@@ -14447,3 +14447,13 @@ Per the finish plan the round-by-round loop stops here: r52's findings are folde
 - Ruling: interpolation and the formatting builtins count as calling a user `.to_string` for the global-write summary (over-approximation, only adds copies) -- cost if wrong: extra copies, never a wrong value.
 - Ruling: `place = value` runs the value first, also when the value calls a function that reassigns the global the place names (round F rule extended to calls). r39_global_index_store_call and r41_interp_hold_array / _map pinned the old place-first behaviour (store into the orphaned old value); updated to the value-first result, still pinning that the store never lands in another global's freed buffer -- cost if wrong: an index store whose value reassigns its own global now targets the new value (may panic out of bounds instead of silently dropping the store); memory safety unchanged.
 - Clean-round counter: 0. Round J dispatched.
+
+## 2026-12-10 Task 7 round J closed
+- Round J (opus verifier): 1 MS (a parameter / local closure named panic / exit / abort as a value body's tail passed the missing-return check; JIT segfault, AOT uninitialized result, also inside deny!) + 1 leak (`let b = if c { Ok(xs) } else { Err(..) }` and match / nested / unannotated forms leaked the payload). 0 SWV, 0 CAP. Fixed in the model; commit fea51622.
+- New backstop: a value-returning body whose tail is a call with no value, or that falls off its end, panics at run time ("function `f` ended without returning a value") instead of returning an uninitialized slot (third round in a row with a missing-return hole: H, I, J).
+- Red evidence: the 3 oj_ zero_holes probes failed on the round-I binary (no E0110); oj_if_result_join leaked on all 3 backends before the fix; 10 verifier leak probes flat at N=200/400 after, KRYOS_FREE_DIAG clean.
+- Gates: matrix 209/209 x3 (3 known red), chain 24 rc=0, zero_holes 961/0, extra gates all rc=0.
+- Ruling: a callee that resolves to a local or parameter named panic / exit / abort is an ordinary call, never a diverging tail -- cost if wrong: such code gets E0110 and needs an explicit return.
+- Ruling: the missing-return backstop is fail-closed (a clean panic, not a compile error) for shapes the checker cannot see -- cost if wrong: a bug surfaces at run time as a panic instead of at compile time; never an uninitialized read.
+- Ruling: an if / match join in a `let` takes the binding's instance type when its branches only name a generic enum template -- cost if wrong: a join hinted with the wrong instance; guarded by the `{stub}__` prefix match so only the same enum's instance is taken.
+- Clean-round counter: 0. Round K dispatched.
