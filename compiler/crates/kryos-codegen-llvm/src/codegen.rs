@@ -5667,6 +5667,14 @@ impl LlvmCodegen {
             // reached this path. Naming a void call (`%t = call void @f(..)`) is
             // invalid IR. Emit the void call unnamed; the dest is unused.
             self.emit_line(&format!("  call void @{fname}({arg_list})"));
+            // Ownership round K: a `-> !` callee bound to a value (`let n: i64 = g()`) is void
+            // too, and its dest IS read after the call (never at run time: the callee panics
+            // before returning). Define it, or the IR names an undefined value.
+            if is_mutable {
+                self.emit_line(&format!("  store {dest_ty} zeroinitializer, ptr %_{}.addr", dest.0));
+            } else {
+                self.emit_line(&format!("  %_{} = freeze {dest_ty} zeroinitializer", dest.0));
+            }
         } else if let Some(callee_ret_ty) = self.needs_return_unbox(fname, dest_ty) {
             // The callee's actual `define` returns a narrow erased scalar
             // (`callee_ret_ty`), but the call site's resolved `dest_ty` is a
@@ -7950,6 +7958,23 @@ impl LlvmCodegen {
                                 self.emit_line(&format!(
                                     "  call void @{runtime_fname}({arg_list})"
                                 ));
+                                // Ownership round K: a `-> !` callee bound to a value
+                                // (`let n: i64 = g()`) returns void, and its dest IS read
+                                // after the call (never at run time: the callee panics
+                                // first). Define it, or the IR names an undefined value.
+                                if dest_ty != "void" {
+                                    if is_mutable {
+                                        self.emit_line(&format!(
+                                            "  store {dest_ty} zeroinitializer, ptr %_{}.addr",
+                                            dest.0
+                                        ));
+                                    } else {
+                                        self.emit_line(&format!(
+                                            "  %_{} = freeze {dest_ty} zeroinitializer",
+                                            dest.0
+                                        ));
+                                    }
+                                }
                             } else if actual_ret_ty == dest_ty {
                                 if is_mutable {
                                     let tmp = self.next_temp();

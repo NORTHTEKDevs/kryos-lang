@@ -1,0 +1,13 @@
+// expect-out: 42
+// expect-rc: 101
+// expect-err: is declared `-> !` but returned
+// Ownership round K (MS-1): `let n: i64 = g(6)` with a `-> !` `g` that returns read an
+// uninitialized result (printed `1` after `42`). `g` now panics at its end.
+fn g(x: i64) -> ! {
+    let y = x * 7
+    println(y)
+}
+fn main() {
+    let n: i64 = g(6)
+    println(n + 1)
+}

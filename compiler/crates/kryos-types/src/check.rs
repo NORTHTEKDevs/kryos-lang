@@ -254,6 +254,10 @@ pub struct TypeChecker {
     u64_call_spans: Vec<(Span, Type)>,
     /// Calls used as the receiver of another method call (`nb.get().get()`), outside generic bodies.
     recv_call_spans: Vec<(Span, Type)>,
+    /// Ownership round K (leak): every `if` / `match` value with its checked type, keyed by its
+    /// condition / subject span. A join whose branches only name a generic enum's template
+    /// (`Ok(xs)` / `Err("e")`) takes this instance type in the MIR wherever the join lands.
+    join_type_spans: Vec<(Span, Type)>,
     /// A `let` span recorded twice with a different type.
     let_collisions: Vec<(Span, Type)>,
     /// Same for `resolved_let_types` (empty-array / empty-map / block `let`s, `any` refinements).
@@ -1421,6 +1425,7 @@ impl TypeChecker {
             forced_export_spans: std::collections::HashSet::new(),
             u64_call_spans: Vec::new(),
             recv_call_spans: Vec::new(),
+            join_type_spans: Vec::new(),
             let_collisions: Vec::new(),
             let_type_collisions: Vec::new(),
             access_types: std::collections::HashMap::new(),
@@ -7992,6 +7997,19 @@ impl TypeChecker {
                 }
             }
             Stmt::Return { value, span } => {
+                // Ownership round K (MS-1): a `-> !` function never returns to its caller, which
+                // reads no result after the call; a `return` in it handed the caller an
+                // uninitialized value (or broke the Cranelift verifier).
+                if self.lambda_depth == 0
+                    && matches!(self.current_return_type.as_ref().map(|t| self.engine.resolve(t)), Some(Type::Never))
+                {
+                    self.error_with_code(
+                        "a function declared `-> !` never returns, so it cannot `return`; end it with `panic`, `exit` or an endless `loop`"
+                            .to_string(),
+                        *span,
+                        kryos_errors::codes::E0110,
+                    );
+                }
                 // G4 round 37: a module-level initializer is not a function;
                 // its `?` returned out of whichever function first read the
                 // global (or broke the Cranelift verifier in `main`).
@@ -10401,6 +10419,10 @@ impl TypeChecker {
     /// inferred type is exported (G4 round 28, written back into the AST).
     pub const PARAM_TYPE_FILE: u32 = 1 << 28;
 
+    /// Tag OR-ed into the file id under which an `if` / `match` value's generic-enum instance
+    /// type is exported, keyed by its condition / subject span (ownership round K).
+    pub const JOIN_TYPE_FILE: u32 = 1 << 27;
+
     /// The map key of an exported record for the expression at `sp` under `tag`.
     pub fn export_key(tag: u32, sp: Span) -> Span {
         Span::new(sp.file_id | tag, sp.start, sp.end)
@@ -11816,6 +11838,16 @@ impl TypeChecker {
     }
 
     pub fn infer_expr(&mut self, expr: &Expr) -> Type {
+        let ty = self.infer_expr_body(expr);
+        match expr {
+            Expr::IfExpr { condition, .. } => self.join_type_spans.push((condition.span(), ty.clone())),
+            Expr::MatchExpr { subject, .. } => self.join_type_spans.push((subject.span(), ty.clone())),
+            _ => {}
+        }
+        ty
+    }
+
+    fn infer_expr_body(&mut self, expr: &Expr) -> Type {
         // Ownership round J (MS-1): a local or parameter named `panic` / `exit` / `abort` is a
         // function value that returns; a call through it is not a diverging tail.
         if let Expr::FnCall { callee, .. } = expr {
@@ -19352,6 +19384,42 @@ fn type_check_with_lambda_params_inner(
         if is_flowable_param_type(&r) {
             if let Some(te) = concrete_type_to_type_expr(&r) {
                 let_types.insert(TypeChecker::export_key(TypeChecker::PARAM_TYPE_FILE, *sp), te);
+            }
+        }
+    }
+    // Ownership round K (leak): a generic-enum `if` / `match` value's instance type. A span with
+    // two different types (a generic body, two modules) is exported as neither.
+    {
+        let mut seen: std::collections::HashMap<Span, (String, Type)> = std::collections::HashMap::new();
+        let mut amb: std::collections::HashSet<Span> = std::collections::HashSet::new();
+        for (span, ty) in checker.join_type_spans.iter() {
+            let r = checker.engine.resolve(ty);
+            let k = format!("{r:?}");
+            match seen.get(span) {
+                Some((k0, _)) if *k0 != k => {
+                    amb.insert(*span);
+                }
+                Some(_) => {}
+                None => {
+                    seen.insert(*span, (k, r));
+                }
+            }
+        }
+        for (span, (_, r)) in seen {
+            let generic_enum = match &r {
+                Type::Result { .. } | Type::Option { .. } => true,
+                Type::Enum { generics, .. } => !generics.is_empty(),
+                _ => false,
+            };
+            if amb.contains(&span)
+                || !generic_enum
+                || TypeChecker::mentions_var(&r)
+                || type_mentions_actor(&r, &checker.actor_names)
+            {
+                continue;
+            }
+            if let Some(te) = concrete_type_to_type_expr(&r) {
+                let_types.insert(TypeChecker::export_key(TypeChecker::JOIN_TYPE_FILE, span), te);
             }
         }
     }

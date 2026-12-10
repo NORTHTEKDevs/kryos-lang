@@ -1,0 +1,15 @@
+// expect-out: g returned
+// expect-rc: 101
+// expect-err: is declared `-> !` but returned
+// Ownership round K (MS-1): a `-> !` function whose body falls off its end returned to a caller
+// that reads no result after the call -- the struct `p` was uninitialized (JIT segfault). It now
+// panics at the end of `g`.
+struct P { a: i64, s: str }
+fn g() -> ! {
+    println("g returned")
+}
+fn main() {
+    let p: P = g()
+    println(p.a)
+    println(p.s)
+}

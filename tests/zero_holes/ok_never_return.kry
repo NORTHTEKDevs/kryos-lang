@@ -1,0 +1,10 @@
+// expect-check: E0110
+// Ownership round K (MS-1): `return n` inside a `-> !` function passed the checker and then
+// failed in the Cranelift verifier; a `-> !` function cannot `return`.
+fn g(n: i64) -> ! {
+    return n
+}
+fn main() {
+    let s: [i64] = g(4096)
+    println(len(s))
+}

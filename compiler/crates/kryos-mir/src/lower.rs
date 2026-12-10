@@ -5780,6 +5780,11 @@ pub fn lower_function(
             if mir_ret_ty != MirType::Void && !ctx.async_fn_names.contains(name) {
                 emit_missing_return_panic(ctx, name);
             }
+            // Ownership round K (MS-1): a `-> !` body that reaches its end returned to a caller
+            // that reads no result after the call; fail loud instead.
+            if matches!(ret_ty, Some(ast::TypeExpr::Simple { name: n, .. }) if n == "never") {
+                emit_never_returned_panic(ctx, name);
+            }
             ctx.seal_block(Terminator::Return(None));
         }
     }
@@ -10999,14 +11004,26 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             // own, so `r` takes the slot's instead of sharing
                             // it (a share left the slot's reference orphaned,
                             // one struct per assignment).
+                            // Ownership round K (leak): the slot's recorded fact decides it for
+                            // every slot type (an enum join's slot was shared and orphaned, one
+                            // payload per assignment); the struct shape rule stays for a slot
+                            // the model holds no fact for.
                             let owned_slot_src = owned_agg_dest
                                 && matches!(value, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
-                                && matches!(&rvalue, RValue::Use(Operand::Local(src))
-                                    if *src != dest
-                                        && ctx.locals.iter().any(|l| l.id == *src
-                                            && l.name.is_none()
-                                            && is_owned_struct_ty(ctx, &l.ty)))
-                                && struct_value_owned(ctx, value);
+                                && match &rvalue {
+                                    RValue::Use(Operand::Local(src)) if *src != dest => {
+                                        (own::recorded(ctx, *src) && own::is_owned_temp(ctx, &Operand::Local(*src)))
+                                            || (ctx.locals.iter().any(|l| l.id == *src
+                                                && l.name.is_none()
+                                                && is_owned_enum_ty(ctx, &l.ty))
+                                                && fresh_branch_value(ctx, value))
+                                            || (ctx.locals.iter().any(|l| l.id == *src
+                                                && l.name.is_none()
+                                                && is_owned_struct_ty(ctx, &l.ty))
+                                                && struct_value_owned(ctx, value))
+                                    }
+                                    _ => false,
+                                };
                             let share_new = owned_agg_dest
                                 && !owned_slot_src
                                 && (owns_read
@@ -11136,6 +11153,21 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             } else if owned_agg_dest {
                                 if share_new {
                                     emit_struct_share(ctx, dest);
+                                    // Ownership round K (leak): `t = if c { (xs, "a") } else { .. }`
+                                    // -- every branch built the tuple slot fresh, so the slot's own
+                                    // reference is released once the destination shares it.
+                                    if let Some(src) = param_src.as_ref() {
+                                        if *src != dest
+                                            && matches!(dest_ty, Some(MirType::Tuple(_)))
+                                            && ctx.locals.iter().any(|l| l.id == *src && l.name.is_none())
+                                            && matches!(value, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
+                                            && fresh_branch_value(ctx, value)
+                                        {
+                                            drop_tag(ctx, "reassign-fresh-tuple-join");
+                                            ctx.emit(Instruction::Drop { local: *src });
+                                            ctx.dropped_locals.insert(src.0);
+                                        }
+                                    }
                                 }
                                 if let Some(old) = old_snapshot.filter(|_| !self_assign) {
                                     drop_tag(ctx, "reassign-release-owned-agg");
@@ -19080,10 +19112,11 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
             if let Some(t) = exported_subject_type(ctx, expr) {
                 return t;
             }
-            infer_match_result_type(ctx, subject, arms)
+            let t = infer_match_result_type(ctx, subject, arms);
+            exported_join_type(ctx, subject.span(), t)
         }
 
-        ast::Expr::IfExpr { then_branch, else_branch, .. } => {
+        ast::Expr::IfExpr { condition, then_branch, else_branch, .. } => {
             if let Some(t) = exported_subject_type(ctx, expr) {
                 return t;
             }
@@ -19095,7 +19128,8 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
             // `let f = if c { throw } else { "s" }` typed `f` as I64 (the throw
             // arm) while the str "s" was stored, so println(f) printed the raw
             // pointer bits. (Was: looked only at the then-branch's Stmt::Expr.)
-            infer_if_value_type(ctx, then_branch, else_branch.as_ref())
+            let t = infer_if_value_type(ctx, then_branch, else_branch.as_ref());
+            exported_join_type(ctx, condition.span(), t)
         }
 
         ast::Expr::ComptimeBlock { body, .. } => {
@@ -22896,21 +22930,61 @@ fn eval_order_hoist(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> Option<Vec<a
     Some(stmts)
 }
 
-/// Ownership round J (leak): the `let` annotation's instance for the join at `sp` when the
-/// branches only gave the generic enum's template (see `join_let_hint`).
+/// Ownership rounds J / K (leak): the instance type for the join at `sp` (its condition /
+/// subject span) when the branches only gave the generic enum's template (`Ok(xs)` / `Err("e")`
+/// give bare `Result`), so the join's slot is the owned instance and is released. Candidates:
+/// the `let` annotation (`join_let_hint`), then the checker's type of the join itself, which
+/// covers every place a join lands (argument, field, assignment, `return`).
 fn take_join_let_hint(ctx: &mut LoweringContext, sp: kryos_errors::Span, ty: MirType) -> MirType {
-    if !matches!(&ctx.join_let_hint, Some((hs, _)) if *hs == sp) {
+    let mut cands: Vec<MirType> = Vec::new();
+    if matches!(&ctx.join_let_hint, Some((hs, _)) if *hs == sp) {
+        if let Some((_, hint)) = ctx.join_let_hint.take() {
+            cands.push(hint);
+        }
+    }
+    let MirType::Enum(stub) = &ty else { return ty };
+    if !is_template_stub(ctx, &ty) {
         return ty;
     }
-    let Some((_, hint)) = ctx.join_let_hint.take() else { return ty };
-    match (&ty, &hint) {
-        (MirType::Enum(stub), MirType::Enum(inst))
-            if is_template_stub(ctx, &ty) && inst.starts_with(&format!("{stub}__")) =>
-        {
-            hint
+    let prefix = format!("{stub}__");
+    for c in cands {
+        if matches!(&c, MirType::Enum(inst) if inst.starts_with(&prefix)) {
+            return c;
         }
-        _ => ty,
     }
+    exported_join_type(ctx, sp, ty)
+}
+
+/// Ownership round K (leak): the checker's instance type of the `if` / `match` at `sp` (its
+/// condition / subject span) when `ty` is only the generic enum's template; else `ty`. The join's
+/// slot and every place that types the join (a call argument's temporary, a field) agree on it.
+fn exported_join_type(ctx: &mut LoweringContext, sp: kryos_errors::Span, ty: MirType) -> MirType {
+    let MirType::Enum(stub) = &ty else { return ty };
+    if !is_template_stub(ctx, &ty) {
+        return ty;
+    }
+    let key = kryos_types::TypeChecker::export_key(kryos_types::TypeChecker::JOIN_TYPE_FILE, sp);
+    let Some(te) = ctx.let_types.get(&key).cloned() else { return ty };
+    let c = ctx.resolve_type(&te);
+    if matches!(&c, MirType::Enum(inst) if inst.starts_with(&format!("{stub}__"))) {
+        return c;
+    }
+    ty
+}
+
+/// Ownership round K (MS-1): a runtime panic for a `-> !` body that reached its end (the checker
+/// rejects `return` in one; this catches a body that simply falls off).
+fn emit_never_returned_panic(ctx: &mut LoweringContext, fname: &str) {
+    let sink = ctx.alloc_temp(MirType::Void);
+    ctx.emit(Instruction::Assign {
+        dest: sink,
+        value: RValue::Call {
+            func: "panic".to_string(),
+            args: vec![Operand::Constant(Constant::Str(format!(
+                "function `{fname}` is declared `-> !` but returned"
+            )))],
+        },
+    });
 }
 
 /// Ownership round J: a runtime panic for a value-returning body that reached its end without a
