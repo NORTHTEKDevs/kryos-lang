@@ -21337,7 +21337,22 @@ fn compute_global_writes(fns: &[(String, Vec<String>, &ast::Block)], globals: &H
                         cs.insert(format!("{type_name}::{method}"));
                         cs.insert(method.clone());
                     }
+                    ast::Expr::PipeExpr { right, .. } => match right.as_ref() {
+                        ast::Expr::Identifier { name, .. } if params.contains(name) => {
+                            own.insert("*".to_string());
+                        }
+                        ast::Expr::Identifier { name, .. } => {
+                            cs.insert(name.clone());
+                        }
+                        ast::Expr::FnCall { .. } | ast::Expr::Lambda { .. } => {}
+                        _ => {
+                            own.insert("*".to_string());
+                        }
+                    },
                     _ => {}
+                }
+                if implicit_to_string(x) {
+                    cs.insert(".to_string".to_string());
                 }
                 true
             });
@@ -21410,12 +21425,34 @@ fn global_writes_in(ctx: &LoweringContext, e: &ast::Expr) -> (HashSet<String>, b
                     add(&format!("{type_name}::{method}"), &mut out, &mut all);
                     add(method, &mut out, &mut all);
                 }
+                // Round I (SWV-5): `x |> f` calls `f`.
+                ast::Expr::PipeExpr { right, .. } => match right.as_ref() {
+                    ast::Expr::Identifier { name, .. } if visible_local(ctx, name).is_some() => all = true,
+                    ast::Expr::Identifier { name, .. } => add(name, &mut out, &mut all),
+                    ast::Expr::FnCall { .. } | ast::Expr::Lambda { .. } => {}
+                    _ => all = true,
+                },
                 _ => {}
+            }
+            // Round I (SWV-6): interpolation / printing runs a user `to_string` method.
+            if implicit_to_string(x) {
+                add(".to_string", &mut out, &mut all);
             }
             true
         });
     });
     (out, all)
+}
+
+/// Round I (SWV-6): an expression that may call a user `to_string` method without naming it:
+/// string interpolation, and the builtins that format their argument.
+fn implicit_to_string(e: &ast::Expr) -> bool {
+    match e {
+        ast::Expr::InterpolatedString { .. } => true,
+        ast::Expr::FnCall { callee, .. } => matches!(callee.as_ref(), ast::Expr::Identifier { name, .. }
+            if matches!(name.as_str(), "to_string" | "println" | "print" | "eprintln" | "eprint" | "assert_eq" | "assert_ne")),
+        _ => false,
+    }
 }
 
 /// G4 round 45: a callee writing an array argument in place (`fn setz(a:
@@ -22784,12 +22821,21 @@ fn eval_order_hoist(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> Option<Vec<a
             let mut touched = HashSet::new();
             assigned_in_expr(value, &mut touched);
             touched.extend(write_roots_of(ctx, value));
-            let mut uses = false;
+            // Round I (SWV-4): a call in the value that writes a mutable global the place uses
+            // (`G[0] = seta()` with `seta` doing `G = [..]`).
+            let (gw, all) = global_writes_in(ctx, value);
+            let mut tnames: Vec<String> = Vec::new();
             vc_walk_expr(target, &mut |e| {
                 if let ast::Expr::Identifier { name, .. } = e {
-                    uses |= touched.contains(name);
+                    tnames.push(name.clone());
                 }
                 true
+            });
+            let uses = tnames.iter().any(|name| {
+                touched.contains(name)
+                    || ((all || gw.contains(name))
+                        && visible_local(ctx, name).is_none()
+                        && ctx.mutable_globals.contains_key(name))
             });
             if uses {
                 let name = format!("{EVAL_ORDER_PREFIX}rhs");
@@ -22876,6 +22922,9 @@ fn slot_defs_owned_by(ctx: &LoweringContext, l: LocalId, share_fn: &str) -> bool
                     matches!(nx, Instruction::Assign { value: RValue::Call { func, args }, .. }
                         if func == share_fn && matches!(args.first(), Some(Operand::Local(x)) if *x == l))
                 }),
+                // Round I (leak): a constructor built into the slot (`Some([k])`, `(xs, 6)`)
+                // owns its payload, like `fresh_ctor_root`.
+                RValue::EnumVariant { .. } | RValue::Tuple(_) => true,
                 _ => false,
             };
             if !ok {

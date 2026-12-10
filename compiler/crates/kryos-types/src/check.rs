@@ -1799,6 +1799,22 @@ impl TypeChecker {
         }
     }
 
+    /// Ownership round I: an impl or trait default method with a value return type must
+    /// return on every path, exactly like a plain function (the check ran for plain
+    /// functions only, so a method ending in `let` or an `if` without `else` returned
+    /// an uninitialized value).
+    fn check_missing_return(&mut self, name: &str, body: &Block) {
+        let Some(ret) = self.current_return_type.clone() else { return };
+        if matches!(self.engine.resolve(&ret), Type::Void | Type::Error) || block_returns(body) {
+            return;
+        }
+        self.error_with_code(
+            format!("method `{name}` has return type but not all paths return a value"),
+            body.span,
+            kryos_errors::codes::E0110,
+        );
+    }
+
     fn check_duplicate_generics(
         &mut self,
         generics: &[kryos_ast::GenericParam],
@@ -7224,6 +7240,7 @@ impl TypeChecker {
                             );
                             let prev_deferred = std::mem::take(&mut self.deferred_generic_reqs);
                             self.check_block(body);
+                            self.check_missing_return(mname, body);
                             self.flush_deferred_generic_reqs();
                             self.deferred_generic_reqs = prev_deferred;
                             self.current_generic_names = prev_gnames;
@@ -7280,6 +7297,7 @@ impl TypeChecker {
                             // enclosing accumulator.
                             self.cap_accum_stack.push(crate::ty::CapRow::empty());
                             self.check_block(body);
+                            self.check_missing_return(mname, body);
                             let _ = self.cap_accum_stack.pop();
                             self.current_function_name = prev_fn;
                             self.current_return_type = prev_ret;
@@ -7397,6 +7415,7 @@ impl TypeChecker {
                     }
                     self.cap_accum_stack.push(crate::ty::CapRow::empty());
                     self.check_block(body);
+                    self.check_missing_return(mname, body);
                     let method_caps = self
                         .cap_accum_stack
                         .pop()
@@ -19797,7 +19816,7 @@ fn expr_diverges(expr: &Expr) -> bool {
 fn is_diverging_builtin_call(expr: &Expr) -> bool {
     matches!(expr, Expr::FnCall { callee, .. }
         if matches!(&**callee, Expr::Identifier { name, .. }
-            if matches!(name.as_str(), "panic" | "exit" | "abort" | "unreachable" | "todo" | "unimplemented")))
+            if matches!(name.as_str(), "panic" | "exit" | "abort")))
 }
 
 fn stmt_returns(stmt: &Stmt) -> bool {
@@ -19824,8 +19843,29 @@ fn stmt_returns(stmt: &Stmt) -> bool {
         // An expression statement at the end of a block can serve as an
         // implicit return value (expression-bodied functions).
         Stmt::Expr { .. } => true,
-        // A deny block returns iff its body returns on all paths.
-        Stmt::DenyBlock { body, .. } => block_returns(body),
+        // A deny block returns iff its body returns on all paths. Its last expression is
+        // not the function's value (lowering drops it: round I, `fn mk() -> P { deny!(net)
+        // { P {..} } }` returned an uninitialized struct), so only an explicit `return` /
+        // `throw` / diverging call counts there.
+        Stmt::DenyBlock { body, .. } => deny_body_returns(body),
+        _ => false,
+    }
+}
+
+/// See `Stmt::DenyBlock` in `stmt_returns`: every path through `block` leaves the function.
+fn deny_body_returns(block: &Block) -> bool {
+    match block.stmts.last() {
+        Some(Stmt::Return { .. } | Stmt::Throw { .. }) => true,
+        Some(Stmt::If { then_block, elif_clauses, else_block, .. }) => {
+            deny_body_returns(then_block)
+                && elif_clauses.iter().all(|(_, b)| deny_body_returns(b))
+                && else_block.as_ref().is_some_and(deny_body_returns)
+        }
+        Some(Stmt::TryCatch { try_block, catch_block, .. }) => {
+            deny_body_returns(try_block) && deny_body_returns(catch_block)
+        }
+        Some(Stmt::Expr { expr, .. }) => expr_diverges(expr) || is_diverging_builtin_call(expr),
+        Some(Stmt::DenyBlock { body, .. }) => deny_body_returns(body),
         _ => false,
     }
 }

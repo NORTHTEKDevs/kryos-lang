@@ -1,0 +1,19 @@
+// Ownership round I (MS-2): an impl method whose if has no else misses a return.
+// expect-check: E0110
+struct P {
+    s: str,
+}
+
+impl P {
+    fn mk(self, c: bool) -> P {
+        if c {
+            return P { s: "ok" }
+        }
+    }
+}
+
+fn main() {
+    let p = P { s: "a" }
+    let q = p.mk(false)
+    println(q.s)
+}

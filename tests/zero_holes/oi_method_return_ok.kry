@@ -1,0 +1,58 @@
+// Ownership round I (MS-2 / MS-3): what stays legal -- a method with a value tail, a method whose
+// if / else both return, a trait default with a value tail, a deny block that returns, a panic tail.
+// expect-out: a | 2 | dflt | v4 | 5
+struct P {
+    s: str,
+}
+
+trait Named {
+    fn name(self) -> str {
+        "dflt"
+    }
+}
+
+impl Named for P {
+}
+
+impl P {
+    fn me(self) -> str {
+        self.s
+    }
+
+    fn pick(self, c: bool) -> i64 {
+        if c {
+            return 2
+        } else {
+            return 3
+        }
+    }
+
+    fn never(self) -> i64 {
+        panic("no")
+    }
+}
+
+fn mk(i: i64) -> P {
+    deny!(net) {
+        return P { s: "v" + to_string(i) }
+    }
+}
+
+fn five() -> i64 {
+    deny!(net) {
+        if true {
+            return 5
+        } else {
+            return 6
+        }
+    }
+}
+
+fn main() {
+    let p = P { s: "a" }
+    println(p.me())
+    println(p.pick(true))
+    println(p.name())
+    println(mk(4).s)
+    println(five())
+}

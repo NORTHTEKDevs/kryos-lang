@@ -1,0 +1,95 @@
+// Ownership round I (SWV-4 / 5 / 6): a store into a global lands in the global the value's callee
+// left (`G[0] = seta()` with `seta` reassigning `G`, also `H.v[0]` and `GA[0][0]`), and an
+// earlier operand keeps its value when a later one writes its global through a pipe
+// (`5 |> setg`) or through a user `to_string` run by interpolation (`"{s}"`).
+struct Bx {
+    v: [i64],
+}
+
+struct S {
+    k: i64,
+}
+
+impl S {
+    fn to_string(self) -> str {
+        W[0] = 99
+        return "S"
+    }
+}
+
+let mut G: [i64] = [1, 2]
+let mut H: Bx = Bx { v: [1, 2] }
+let mut GA: [[i64]] = [[1, 2], [3]]
+let mut W: [i64] = [1, 2, 3]
+
+fn seta(n: i64) -> i64 {
+    G = [7, n, 7]
+    return 3
+}
+
+fn seth(n: i64) -> i64 {
+    H = Bx { v: [7, n, 7] }
+    return 3
+}
+
+fn setga(n: i64) -> i64 {
+    GA = [[7, n, 7], [8]]
+    return 3
+}
+
+fn setw(x: i64) -> i64 {
+    W[0] = 99
+    return x
+}
+
+fn show(a: [i64], k: i64) -> i64 {
+    return a[0] * 100 + len(a)
+}
+
+fn shows(a: [i64], t: str) -> i64 {
+    return a[0] * 100 + len(a)
+}
+
+fn body(n: i64) -> i64 {
+    let mut r = 0
+    G = [1, 2]
+    G[0] = seta(n)
+    if G[0] == 3 && G[1] == n && len(G) == 3 {
+        r = r + 1
+    }
+    H = Bx { v: [1, 2] }
+    H.v[0] = seth(n)
+    if H.v[0] == 3 && H.v[1] == n {
+        r = r + 10
+    }
+    GA = [[1, 2], [3]]
+    GA[0][0] = setga(n)
+    if GA[0][0] == 3 && GA[0][1] == n && GA[1][0] == 8 {
+        r = r + 100
+    }
+    W = [n % 9 + 1, 2, 3]
+    if show(W, 5 |> setw) == (n % 9 + 1) * 100 + 3 {
+        r = r + 1000
+    }
+    W = [n % 7 + 1, 2, 3]
+    let s = S { k: n }
+    if shows(W, "{s}") == (n % 7 + 1) * 100 + 3 {
+        r = r + 10000
+    }
+    return r
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    println(total)
+}

@@ -1,0 +1,15 @@
+// Ownership round I (MS-3): a deny block value tail is not the function value (use return).
+// expect-check: E0110
+struct P {
+    s: str,
+}
+
+fn mk(i: i64) -> P {
+    deny!(net) {
+        P { s: "v" + to_string(i) }
+    }
+}
+
+fn main() {
+    println(mk(4).s)
+}

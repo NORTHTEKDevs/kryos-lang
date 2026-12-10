@@ -1,0 +1,16 @@
+// Ownership round I (MS-3): a deny block ending in a void call is not a return.
+// expect-check: E0110
+struct P {
+    s: str,
+}
+
+fn mk() -> P {
+    deny!(net) {
+        println("in")
+    }
+}
+
+fn main() {
+    let q = mk()
+    println(q.s)
+}

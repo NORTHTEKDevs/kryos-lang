@@ -1,0 +1,17 @@
+// Ownership round I (MS-2): an impl method ending in a let returns nothing.
+// expect-check: E0110
+struct P {
+    s: str,
+}
+
+impl P {
+    fn mk(self) -> P {
+        let z = 1
+    }
+}
+
+fn main() {
+    let p = P { s: "a" }
+    let q = p.mk()
+    println(q.s)
+}
