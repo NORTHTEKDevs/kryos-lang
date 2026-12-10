@@ -1,0 +1,57 @@
+// Ownership round B (OB-1): a struct branch value whose taken path READS a named place (an array
+// element, a struct field) while another path is fresh. Every path hands the join slot a reference
+// of its own (the place read is shared into it), so the slot is an owned temporary for every
+// consumer: a `let`, an array literal, a `for` over a literal, an enum payload, a map literal value.
+struct S { items: [i64] }
+
+struct H { s: S }
+
+enum W {
+    A(S),
+}
+
+fn mk(n: i64) -> S {
+    return S { items: [n] }
+}
+
+fn wv(w: W) -> i64 {
+    match w {
+        A(s) => {
+            return s.items[0]
+        }
+    }
+}
+
+fn body(n: i64) -> i64 {
+    let arr: [S] = [S { items: [5] }]
+    let h = H { s: S { items: [7] } }
+    let c = n % 2 == 0
+    let mut acc = 0
+    let x = if c { mk(n) } else { arr[0] }
+    acc = acc + x.items[0]
+    let w = [if c { mk(n) } else { arr[0] }]
+    acc = acc + w[0].items[0]
+    for s in [if c { mk(n) } else { h.s }] {
+        acc = acc + s.items[0]
+    }
+    acc = acc + wv(W.A(if c { mk(n) } else { arr[0] }))
+    let m = {"q": if c { mk(n) } else { arr[0] }}
+    acc = acc + m["q"].items[0]
+    acc = acc + arr[0].items[0] + h.s.items[0]
+    return acc
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    println(total)
+}

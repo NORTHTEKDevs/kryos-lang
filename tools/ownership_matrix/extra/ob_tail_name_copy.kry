@@ -1,0 +1,80 @@
+// Ownership round B (OB-3): a function / method / closure body ending in a bare name bound from a
+// value the caller holds (a parameter, `self`'s field, a capture) returns a copy, exactly like
+// `return z`: the caller writing the result never changes its own value.
+struct S { items: [i64] }
+
+struct B { items: [i64] }
+
+impl B {
+    fn items_of(self) -> [i64] {
+        let z = self.items
+        z
+    }
+}
+
+fn k1(p: [[i64]]) -> [i64] {
+    let z = p[0]
+    z
+}
+
+fn k3(p: S) -> S {
+    let z = p
+    z
+}
+
+fn k4(p: [i64]) -> [i64] {
+    let z = p
+    z
+}
+
+fn k5(p: ([i64], i64)) -> ([i64], i64) {
+    let z = p
+    z
+}
+
+fn k6(p: [i64], c: bool) -> [i64] {
+    let z = if c { p } else { [0] }
+    z
+}
+
+fn body(n: i64) -> i64 {
+    let a1: [[i64]] = [[1, 2]]
+    let a3 = S { items: [5, 6] }
+    let a4: [i64] = [7, 8]
+    let a5: ([i64], i64) = ([9, 10], 0)
+    let mut r1 = k1(a1)
+    r1[0] = 91
+    let mut r3 = k3(a3)
+    r3.items[0] = 93
+    let mut r4 = k4(a4)
+    r4[0] = 94
+    let mut r5 = k5(a5)
+    r5.0[0] = 95
+    let mut r6 = k6(a4, n % 2 == 0)
+    r6[0] = 96
+    let b = B { items: [3, 4] }
+    let mut r7 = b.items_of()
+    r7[0] = 97
+    let f = |q: [i64]| {
+        let z = q
+        z
+    }
+    let mut r8 = f(a4)
+    r8[0] = 98
+    return a1[0][0] + a3.items[0] + a4[0] + a5.0[0] + b.items[0] + r1[0] + r4[0] + r6[0] + r8[0]
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    println(total)
+}

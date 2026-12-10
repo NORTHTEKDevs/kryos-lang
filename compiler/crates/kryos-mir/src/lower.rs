@@ -5456,7 +5456,8 @@ pub fn lower_function(
                 | ast::Expr::MatchExpr { .. }
                 | ast::Expr::FieldAccess { .. }
                 | ast::Expr::IndexAccess { .. }
-                | ast::Expr::Block { .. },
+                | ast::Expr::Block { .. }
+                | ast::Expr::Identifier { .. },
             ..
         }
         | ast::Stmt::If { .. }))
@@ -5464,10 +5465,17 @@ pub fn lower_function(
         {
             // G4 round 46: a block tail (`fn k(a) -> [i64] { { a } }`) takes
             // the `return` path like a closure body (`return { .. }`), where
-            // the value-copy rule sees its tails.
+            // the value-copy rule sees its tails. So does a bare-name tail
+            // (`let z = p  z`): the copy rule decides on the `return` path
+            // only, and the tail handed the caller its own value (ownership
+            // round B, OB-3).
             let new_last = match last {
                 ast::Stmt::Expr {
-                    expr: expr @ (ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. } | ast::Expr::Block { .. }),
+                    expr:
+                        expr @ (ast::Expr::FieldAccess { .. }
+                        | ast::Expr::IndexAccess { .. }
+                        | ast::Expr::Block { .. }
+                        | ast::Expr::Identifier { .. }),
                     span,
                 } => {
                     Some(ast::Stmt::Return { value: Some(expr.clone()), span: *span })
@@ -8290,6 +8298,47 @@ fn fn_value_owned(ctx: &LoweringContext, e: &ast::Expr) -> bool {
     }
 }
 
+/// Is `e` a field or element READ of a struct / enum / tuple value -- out of a
+/// temporary or a named place (`arr[0]`, `h.s`, `t.0`)? A join slot such a
+/// branch fills takes a reference of its own (share_temp_read_tail), so every
+/// path hands the slot an owned value and the slot is an owned temporary for
+/// every consumer (ownership round B, OB-1: a mixed `if c { mk() } else
+/// { arr[0] }` slot was owned on one path only; a literal consumer took the
+/// element without a reference and freed it twice). A map read is left out:
+/// a missing key reads a fresh default.
+fn is_value_read(ctx: &LoweringContext, e: &ast::Expr) -> bool {
+    if is_temp_read(ctx, e) {
+        return true;
+    }
+    match e {
+        ast::Expr::FieldAccess { .. } => !is_variant_expr(ctx, e),
+        ast::Expr::IndexAccess { object, .. } => matches!(named_place_ty(ctx, object), Some(MirType::Array(..))),
+        _ => false,
+    }
+}
+
+/// The type of a named place (`x`, `x.f`, `x[i].f`, a mutable global), read
+/// from the locals and the struct definitions; None for anything else.
+fn named_place_ty(ctx: &LoweringContext, e: &ast::Expr) -> Option<MirType> {
+    match e {
+        ast::Expr::Identifier { name, .. } => match visible_local(ctx, name) {
+            Some(l) => Some(l.ty.clone()),
+            None => ctx.mutable_globals.get(name.as_str()).map(|(t, _)| t.clone()),
+        },
+        ast::Expr::FieldAccess { object, field, .. } => match named_place_ty(ctx, object)? {
+            MirType::Struct(sn) => {
+                ctx.struct_defs.get(&sn)?.iter().find(|(f, _)| f == field).map(|(_, t)| t.clone())
+            }
+            _ => None,
+        },
+        ast::Expr::IndexAccess { object, .. } => match named_place_ty(ctx, object)? {
+            MirType::Array(el, _) => Some(*el),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn share_temp_read_tail(ctx: &mut LoweringContext, tail: &ast::Expr, result: LocalId, partial_before: &HashSet<u32>) {
     let ty = ctx.locals.iter().find(|l| l.id == result).map(|l| l.ty.clone()).unwrap_or(MirType::I64);
     // A closure field of a NAMED place too (`hs[0].f`, `h.f`): the slot
@@ -8297,7 +8346,8 @@ fn share_temp_read_tail(ctx: &mut LoweringContext, tail: &ast::Expr, result: Loc
     let fn_field = matches!(ty, MirType::Function { .. })
         && matches!(tail, ast::Expr::FieldAccess { .. })
         && !is_variant_expr(ctx, tail);
-    if !fn_field && !is_temp_read(ctx, tail) {
+    let value_read = is_owned_value_ty(ctx, &ty) && is_value_read(ctx, tail);
+    if !fn_field && !value_read && !is_temp_read(ctx, tail) {
         return;
     }
     if matches!(ty, MirType::Function { .. }) {
@@ -8471,8 +8521,9 @@ fn struct_value_owned(ctx: &LoweringContext, e: &ast::Expr) -> bool {
         // owned" kept the clone the `let` makes and never released the slot:
         // `let r = if c { q } else { mk(i) }` leaked one struct per run.
         ast::Expr::FnCall { .. } | ast::Expr::MethodCall { .. } | ast::Expr::StaticMethodCall { .. } => true,
-        // A read of a temporary: the branch shares it (share_temp_read_tail).
-        e if is_temp_read(ctx, e) => true,
+        // A read of a temporary or a named place: the branch shares it
+        // (share_temp_read_tail).
+        e if is_value_read(ctx, e) => true,
         _ => false,
     }
 }
@@ -9771,7 +9822,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     && ctx.locals.iter().any(|l| l.id == *src && l.name.is_none())
                                     && value.as_ref().is_some_and(|v| {
                                         matches!(v, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
-                                            && branch_value_is_fresh_in(v, &ctx.enum_defs, &|x| is_temp_read(ctx, x))
+                                            && branch_value_is_fresh_in(v, &ctx.enum_defs, &|x| is_value_read(ctx, x))
                                     }) =>
                                 {
                                     ctx.pending_let_share = true;
@@ -9939,7 +9990,12 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                     if let (true, Some(src)) = (release_src_after_dup, param_src) {
                         ctx.emit(Instruction::Drop { local: src });
                     }
-                } else if retain_shared_container {
+                } else if retain_shared_container
+                    // A parameter source already gave the binding its one
+                    // reference (emit_param_source_retain above); a second
+                    // leaked one per `let z = p` (ownership round B, OB-3).
+                    && !param_src.is_some_and(|s| ctx.param_locals.contains(&s.0))
+                {
                     if let Some(ref ty) = holder_ty_for_retain {
                         if let Some(rf) = retain_for_ty(ty) {
                             let sink = ctx.alloc_temp(MirType::I64);
@@ -21864,7 +21920,7 @@ fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand
                 let owned = match &ty {
                     Some(t) if is_owned_struct_ty(ctx, t) => struct_value_owned(ctx, expr),
                     Some(t) if is_owned_tuple_ty(ctx, t) || is_owned_enum_ty(ctx, t) => {
-                        branch_value_is_fresh_in(expr, &ctx.enum_defs, &|x| is_temp_read(ctx, x))
+                        branch_value_is_fresh_in(expr, &ctx.enum_defs, &|x| is_value_read(ctx, x))
                     }
                     _ => false,
                 };
@@ -24451,6 +24507,20 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                                         return RValue::Use(Operand::Local(tmp));
                                     }
                                 }
+                                // The same for a module-level struct / enum /
+                                // tuple: the block's value takes a reference of
+                                // its own and is an owned temporary. Returned as
+                                // the global's read, a keeping consumer (a
+                                // literal, `return`) took over the global's own
+                                // reference and freed it (ownership round B, OB-2).
+                                let ty = ctx.locals.iter().find(|l| l.id == id && l.name.is_none()).map(|l| l.ty.clone());
+                                if let Some(ty) = ty.filter(|t| is_owned_value_ty(ctx, t) && is_owned_global_value_ident(ctx, name)) {
+                                    let tmp = ctx.alloc_temp(ty);
+                                    ctx.emit(Instruction::Assign { dest: tmp, value: rv });
+                                    emit_value_share(ctx, tmp);
+                                    ctx.own.owned_temps.insert(tmp.0);
+                                    return RValue::Use(Operand::Local(tmp));
+                                }
                             }
                             return rv;
                         }
@@ -24881,9 +24951,29 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     .insert(self_name, (lambda_name.clone(), Vec::new()));
             }
 
+            // A block body ending in a name it binds itself (`|q| { let z = q
+            // z }`) is lowered as its statements and then `return z`, as a
+            // named function's tail is: the value-copy rule decides on the
+            // `return` path once `z` exists, and saw an unknown name inside
+            // `return { .. }` (ownership round B, OB-3).
+            let flat_tail = match body {
+                ast::Expr::Block { block, .. } if !body_is_void_call && block.stmts.len() > 1 => {
+                    match block.stmts.last() {
+                        Some(ast::Stmt::Expr { expr: tail @ ast::Expr::Identifier { name, .. }, span })
+                            if block.stmts.iter().any(|s| matches!(s, ast::Stmt::Let { name: n, pattern: None, .. } if n == name)) =>
+                        {
+                            let mut stmts = block.stmts[..block.stmts.len() - 1].to_vec();
+                            stmts.push(ast::Stmt::Return { value: Some(tail.clone()), span: *span });
+                            Some(stmts)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
             // Create a block from the body expression.
             let body_block = ast::Block {
-                stmts: vec![if body_is_void_call {
+                stmts: if let Some(stmts) = flat_tail { stmts } else { vec![if body_is_void_call {
                     ast::Stmt::Expr {
                         expr: body.clone(),
                         span: kryos_errors::Span::DUMMY,
@@ -24893,7 +24983,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                         value: Some(body.clone()),
                         span: kryos_errors::Span::DUMMY,
                     }
-                }],
+                }] },
                 span: kryos_errors::Span::DUMMY,
             };
 

@@ -1,0 +1,68 @@
+// Ownership round B (OB-2): a block value whose tail names a module-level struct / enum. The block's
+// value takes a reference of its own (as a branch tail naming a global does), so a consumer that keeps
+// it (a map / array literal, `Some`, `return`, a call argument) never releases the global's.
+struct S { items: [i64] }
+
+enum E {
+    A([i64]),
+    B,
+}
+
+let GS = S { items: [71, 72] }
+let GT: E = E.A([7, 2])
+
+fn ev(e: E) -> i64 {
+    match e {
+        E.A(xs) => {
+            return xs[0]
+        }
+        E.B => {
+            return 0
+        }
+    }
+    return 0
+}
+
+fn get() -> E {
+    return {
+        let t = 1
+        GT
+    }
+}
+
+fn gets() -> S {
+    return {
+        let t = 2
+        GS
+    }
+}
+
+fn body(n: i64) -> i64 {
+    let mut acc = 0
+    let mm = {"q": { GS }}
+    acc = acc + mm["q"].items[0]
+    let w = [{ GS }]
+    acc = acc + w[0].items[1]
+    acc = acc + ev(get()) + gets().items[0]
+    acc = acc + ev({ let u = n  GT })
+    let o = [{ GT }]
+    acc = acc + ev(o[0])
+    acc = acc + GS.items[0] + ev(GT)
+    return acc
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    let junk = [4444, 5555]
+    println(to_string(total) + " " + to_string(GS.items) + " " + to_string(ev(GT)) + " " + to_string(len(junk)))
+}
