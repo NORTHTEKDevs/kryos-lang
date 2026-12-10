@@ -1,0 +1,17 @@
+// Ownership round H (MS-1): an impl method whose body ends in a void call.
+// expect-check: E0110
+struct P {
+    s: str,
+}
+
+impl P {
+    fn mk(self) -> P {
+        println("m")
+    }
+}
+
+fn main() {
+    let p = P { s: "a" }
+    let q = p.mk()
+    println(q.s)
+}

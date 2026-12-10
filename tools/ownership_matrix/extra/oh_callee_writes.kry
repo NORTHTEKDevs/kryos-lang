@@ -1,0 +1,84 @@
+// Ownership round H (SWV-1 / SWV-2): an earlier operand keeps its value when a later operand
+// calls a named function that writes a mutable global (`show(G, { setg()  0 })`, also a whole
+// reassignment through `push`), or calls a local closure -- directly, through an alias, or
+// through a function parameter -- that writes its own array parameter (`(zs, f(zs))`).
+let mut G: [i64] = [1, 2, 3]
+
+fn setg() -> i64 {
+    G[0] = 99
+    return 0
+}
+
+fn growg() {
+    let mut i = 0
+    while i < 5 {
+        G = push(G, i)
+        i = i + 1
+    }
+}
+
+fn show(a: [i64], k: i64) -> i64 {
+    return a[0] * 100 + len(a) + k
+}
+
+fn w(q: [i64]) -> i64 {
+    q[0] = 99
+    return 0
+}
+
+fn through(f: fn([i64]) -> i64, xs: [i64]) -> i64 {
+    return show(xs, f(xs))
+}
+
+fn body(n: i64) -> i64 {
+    let mut r = 0
+    G = [n % 7 + 1, 2, 3]
+    if show(G, { setg()
+        0 }) == (n % 7 + 1) * 100 + 3 {
+        r = r + 1
+    }
+    G = [4, 5]
+    if show(G, { growg()
+        0 }) == 402 {
+        r = r + 10
+    }
+    let ys: [i64] = [n % 5 + 1, 2]
+    let t = (ys, w(ys))
+    if t.0[0] == n % 5 + 1 {
+        r = r + 100
+    }
+    let f = |q: [i64]| {
+        q[0] = 99
+        return 0
+    }
+    let zs: [i64] = [n % 3 + 1, 2]
+    let u = (zs, f(zs))
+    if u.0[0] == n % 3 + 1 {
+        r = r + 1000
+    }
+    let g = f
+    let vs: [i64] = [6, 2]
+    if show(vs, g(vs)) == 602 {
+        r = r + 10000
+    }
+    let ps: [i64] = [8, 2]
+    if through(f, ps) == 802 {
+        r = r + 100000
+    }
+    return r
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    println(total)
+}

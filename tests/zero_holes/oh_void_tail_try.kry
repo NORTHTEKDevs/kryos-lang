@@ -1,0 +1,25 @@
+// Ownership round H (MS-1): a catch block ending in a void call of a value-returning function.
+// expect-check: E0110
+struct P {
+    s: str,
+}
+
+fn boom(n: i64) -> P {
+    if n > 3 {
+        throw "big"
+    }
+    return P { s: "ok" }
+}
+
+fn f(n: i64) -> P {
+    try {
+        return boom(n)
+    } catch e {
+        println("caught")
+    }
+}
+
+fn main() {
+    let p = f(5)
+    println(p.s)
+}

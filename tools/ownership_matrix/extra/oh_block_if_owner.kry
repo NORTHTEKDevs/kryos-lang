@@ -1,0 +1,60 @@
+// Ownership round H (leak): a value block whose last statement is an `if` choosing a struct or
+// enum -- a local declared before the block or inside it, or a fresh call -- hands the binding
+// one owned value, released once whichever branch runs.
+struct P {
+    s: str,
+}
+
+enum E {
+    A([str], i64),
+    B(str),
+}
+
+fn mk(i: i64) -> P {
+    return P { s: "y" + to_string(i) }
+}
+
+fn mke(i: i64) -> E {
+    if i % 2 == 0 {
+        return E.A(["x" + to_string(i)], i)
+    }
+    return E.B("b" + to_string(i))
+}
+
+fn elen(e: E) -> i64 {
+    match e {
+        E.A(xs, k) => {
+            return len(xs[0])
+        },
+        E.B(s) => {
+            return len(s)
+        },
+    }
+}
+
+fn body(i: i64) -> i64 {
+    let a = mk(i)
+    let e1 = {
+        if i % 3 == 0 { a } else { mk(i + 1) } }
+    let e2 = { let b = mk(i)
+        if i % 3 == 1 { b } else { mk(i + 2) } }
+    let e3 = { let c = mke(i)
+        let d = mke(i + 1)
+        if i % 3 == 2 { c } else { d } }
+    return len(e1.s) + len(e2.s) + elen(e3)
+}
+
+fn main() {
+    let args0 = args()
+    let mut it = 200
+    if len(args0) > 1 {
+        it = parse_int(args0[len(args0) - 1])
+    }
+    let mut total = 0
+    let mut i = 0
+    while i < it {
+        total = total + body(i)
+        i = i + 1
+    }
+    println(total)
+}

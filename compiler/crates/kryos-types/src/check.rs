@@ -8245,6 +8245,22 @@ impl TypeChecker {
                 if self.fn_tail_stmts.contains(&(stmt as *const Stmt as usize)) {
                     if let Some(ret) = self.current_return_type.clone() {
                         self.flow_lit(&ret, expr.span());
+                        // Ownership round H (MS-1): a void tail (`println("x")`) of a body
+                        // that must return a value is a missing return, not a value: the
+                        // caller would read an uninitialized result slot.
+                        let ret_is_value = !matches!(self.engine.resolve(&ret), Type::Void | Type::Never | Type::Error);
+                        if ret_is_value
+                            && matches!(self.engine.resolve(&ty), Type::Void)
+                            && !expr_diverges(expr)
+                            && !is_diverging_builtin_call(expr)
+                        {
+                            let fname = self.current_function_name.clone().unwrap_or_default();
+                            self.error_with_code(
+                                format!("function `{fname}` has return type but not all paths return a value: this path ends in a statement with no value"),
+                                expr.span(),
+                                kryos_errors::codes::E0110,
+                            );
+                        }
                         self.check_implicit_return(&ret, &ty, expr.span());
                     }
                 }
@@ -19775,6 +19791,13 @@ fn expr_diverges(expr: &Expr) -> bool {
         }
         _ => false,
     }
+}
+
+/// A call to a builtin that never returns (`panic`, `exit`, ...), accepted as a body tail.
+fn is_diverging_builtin_call(expr: &Expr) -> bool {
+    matches!(expr, Expr::FnCall { callee, .. }
+        if matches!(&**callee, Expr::Identifier { name, .. }
+            if matches!(name.as_str(), "panic" | "exit" | "abort" | "unreachable" | "todo" | "unimplemented")))
 }
 
 fn stmt_returns(stmt: &Stmt) -> bool {

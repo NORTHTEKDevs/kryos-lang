@@ -1,0 +1,18 @@
+// Ownership round H (MS-1): an Option-returning function that can fall off its end through a
+// void call (`match` on the result read garbage).
+// expect-check: E0110
+use std::option::{Option, Some, None}
+
+fn f(n: i64) -> Option<str> {
+    if n > 0 {
+        return Some("x")
+    }
+    println("fall")
+}
+
+fn main() {
+    match f(0) {
+        Some(s) => println(s),
+        None() => println("none"),
+    }
+}

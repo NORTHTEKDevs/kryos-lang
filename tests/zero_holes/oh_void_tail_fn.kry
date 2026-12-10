@@ -1,0 +1,15 @@
+// Ownership round H (MS-1): a function with a struct return type whose body ends in a void call
+// was accepted; the caller read an uninitialized result (JIT segfault, AOT zeroed struct).
+// expect-check: E0110
+struct P {
+    s: str,
+}
+
+fn f() -> P {
+    println("x")
+}
+
+fn main() {
+    let p = f()
+    println(p.s)
+}

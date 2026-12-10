@@ -172,6 +172,8 @@ pub struct LoweringContext {
     vcopy_captured: HashSet<String>,
     /// Round G (SWV-2): closure local -> the outer names its body writes in place.
     closure_capw: HashMap<String, HashSet<String>>,
+    /// Round H (SWV-2): every local a call could go through -> the argument positions it writes (None: unknown, every argument).
+    closure_writes: HashMap<String, Option<Vec<usize>>>,
     vcopy_cur_stmt: Option<kryos_errors::Span>,
     /// The variable a plain `x = ..` statement being lowered assigns: an array
     /// concatenation reading `x` itself need not copy its elements (the old
@@ -664,6 +666,7 @@ impl LoweringContext {
             vcopy_live: HashMap::new(),
             vcopy_captured: HashSet::new(),
             closure_capw: HashMap::new(),
+            closure_writes: HashMap::new(),
             vcopy_cur_stmt: None,
             concat_assign_target: None,
             vcopy_alias: HashMap::new(),
@@ -1253,6 +1256,7 @@ impl LoweringContext {
             vcopy_live: std::mem::take(&mut self.vcopy_live),
             vcopy_captured: std::mem::take(&mut self.vcopy_captured),
             closure_capw: std::mem::take(&mut self.closure_capw),
+            closure_writes: std::mem::take(&mut self.closure_writes),
             vcopy_cur_stmt: self.vcopy_cur_stmt.take(),
             concat_assign_target: self.concat_assign_target.take(),
             vcopy_alias: std::mem::take(&mut self.vcopy_alias),
@@ -1294,6 +1298,7 @@ impl LoweringContext {
         self.vcopy_live = state.vcopy_live;
         self.vcopy_captured = state.vcopy_captured;
         self.closure_capw = state.closure_capw;
+        self.closure_writes = state.closure_writes;
         self.vcopy_cur_stmt = state.vcopy_cur_stmt;
         self.concat_assign_target = state.concat_assign_target;
         self.vcopy_alias = state.vcopy_alias;
@@ -1340,6 +1345,8 @@ struct FunctionState {
     vcopy_captured: HashSet<String>,
     /// Round G (SWV-2): closure local -> the outer names its body writes in place.
     closure_capw: HashMap<String, HashSet<String>>,
+    /// Round H (SWV-2): every local a call could go through -> the argument positions it writes (None: unknown, every argument).
+    closure_writes: HashMap<String, Option<Vec<usize>>>,
     vcopy_cur_stmt: Option<kryos_errors::Span>,
     /// The variable a plain `x = ..` statement being lowered assigns: an array
     /// concatenation reading `x` itself need not copy its elements (the old
@@ -5236,6 +5243,7 @@ pub fn lower_function(
     let param_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
     ctx.write_roots = collect_write_roots_in(&param_names, &body.stmts);
     ctx.closure_capw = LOCAL_FN_CAPW.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    ctx.closure_writes = LOCAL_FN_WRITES.with(|p| std::mem::take(&mut *p.borrow_mut()));
     ctx.vcopy_live = vcopy_live_map(&body.stmts);
     ctx.vcopy_captured = vcopy_lambda_names(&body.stmts);
     own::set_capture_table(ctx, capture_table(&body.stmts, &ctx.vcopy_captured));
@@ -8541,6 +8549,11 @@ fn struct_value_owned(ctx: &LoweringContext, e: &ast::Expr) -> bool {
             }
             Some(ast::Stmt::Expr { expr, .. }) => struct_value_owned(ctx, expr),
             Some(ast::Stmt::Return { .. }) | Some(ast::Stmt::Throw { .. }) => true,
+            // Ownership round H (leak): a trailing `if` statement is the block's value
+            // (`{ if c { a } else { mk(i) } }`), owned when every branch is.
+            Some(ast::Stmt::If { then_block, elif_clauses, else_block: Some(eb), .. }) => {
+                block_owned(ctx, then_block) && elif_clauses.iter().all(|(_, b)| block_owned(ctx, b)) && block_owned(ctx, eb)
+            }
             _ => false,
         }
     }
@@ -9885,8 +9898,23 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     if is_owned_struct_ty(ctx, &src_ty)
                                         && ctx.locals.iter().any(|l| l.id == *src && l.name.is_none())
                                         && value.as_ref().is_some_and(|v| {
-                                            matches!(v, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
-                                                && struct_value_owned(ctx, v)
+                                            // Round H (leak): also inside single-value blocks
+                                            // (`{ if c { a } else { mk(i) } }`).
+                                            let core = strip_value_blocks(v);
+                                            let branchy = match core {
+                                                ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. } => true,
+                                                // A block ending in the `if` (`{ let a = mk(i)  if c { a } else { .. } }`).
+                                                ast::Expr::Block { block, .. } => matches!(
+                                                    block.stmts.last(),
+                                                    Some(ast::Stmt::If { else_block: Some(_), .. })
+                                                        | Some(ast::Stmt::Expr {
+                                                            expr: ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. },
+                                                            ..
+                                                        })
+                                                ),
+                                                _ => false,
+                                            };
+                                            branchy && (struct_value_owned(ctx, core) || slot_defs_all_owned(ctx, *src))
                                         }) =>
                                 {
                                     aggregate_clone = Some("__kryos_struct_index_clone");
@@ -9935,7 +9963,16 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                         // the temp alone holds (round F: also through
                                         // nested value blocks, `{ { (s, xs) } }`).
                                         || fresh_ctor_root(ctx, *src).is_some()
-                                        || value.as_ref().is_some_and(|v| fresh_branch_value(ctx, v))) =>
+                                        || value.as_ref().is_some_and(|v| fresh_branch_value(ctx, v))
+                                        // Round H (leak): a block ending in an `if` / `match` whose
+                                        // every branch handed the slot an owned value.
+                                        || value.as_ref().is_some_and(|v| {
+                                            matches!(strip_value_blocks(v), ast::Expr::Block { block, .. }
+                                                if matches!(block.stmts.last(),
+                                                    Some(ast::Stmt::If { else_block: Some(_), .. })
+                                                        | Some(ast::Stmt::Expr { expr: ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. }, .. })))
+                                                && slot_defs_all_owned(ctx, *src)
+                                        })) =>
                                 {
                                     ctx.pending_let_share = true;
                                     drop_fresh_src = Some(*src);
@@ -21259,6 +21296,126 @@ thread_local! {
     static LOCAL_FN_CAPW: std::cell::RefCell<HashMap<String, HashSet<String>>> = std::cell::RefCell::new(HashMap::new());
     /// Every method name an impl or trait declares.
     static KNOWN_METHODS: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::new(HashSet::new());
+    /// Ownership round H (SWV-1): per function key (as `PARAM_WRITES`), the module-level globals
+    /// its body reassigns or writes in place, directly or through a callee; `*` when it calls a
+    /// function value the summary cannot name (it may write any global).
+    static GLOBAL_WRITES: std::cell::RefCell<HashMap<String, HashSet<String>>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// See `GLOBAL_WRITES`.
+fn compute_global_writes(fns: &[(String, Vec<String>, &ast::Block)], globals: &HashSet<String>) -> HashMap<String, HashSet<String>> {
+    let mut map: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut calls: HashMap<String, HashSet<String>> = HashMap::new();
+    for (key, params, body) in fns {
+        let mut w = collect_write_roots_in(params, &body.stmts);
+        assigned_in_stmts(&body.stmts, &mut w);
+        let mut own: HashSet<String> = w.into_iter().filter(|n| globals.contains(n) && !params.contains(n)).collect();
+        let mut cs: HashSet<String> = HashSet::new();
+        for st in &body.stmts {
+            vc_walk_stmt(st, &mut |x| {
+                match x {
+                    ast::Expr::FnCall { callee, .. } => match callee.as_ref() {
+                        ast::Expr::Identifier { name, .. } if params.contains(name) => {
+                            own.insert("*".to_string());
+                        }
+                        ast::Expr::Identifier { name, .. } => {
+                            cs.insert(name.clone());
+                        }
+                        ast::Expr::Lambda { .. } => {}
+                        _ => {
+                            own.insert("*".to_string());
+                        }
+                    },
+                    ast::Expr::MethodCall { method, .. } => {
+                        if KNOWN_METHODS.with(|k| k.borrow().contains(method.as_str())) {
+                            cs.insert(format!(".{method}"));
+                        } else if !is_builtin_method_name(method) {
+                            own.insert("*".to_string());
+                        }
+                    }
+                    ast::Expr::StaticMethodCall { type_name, method, .. } => {
+                        cs.insert(format!("{type_name}::{method}"));
+                        cs.insert(method.clone());
+                    }
+                    _ => {}
+                }
+                true
+            });
+        }
+        map.entry(key.clone()).or_default().extend(own);
+        calls.entry(key.clone()).or_default().extend(cs);
+    }
+    for _ in 0..=fns.len() {
+        let mut changed = false;
+        for (key, cs) in &calls {
+            let mut add: HashSet<String> = HashSet::new();
+            for c in cs {
+                if let Some(w) = map.get(c) {
+                    add.extend(w.iter().cloned());
+                }
+            }
+            let e = map.entry(key.clone()).or_default();
+            for a in add {
+                changed |= e.insert(a);
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    map.retain(|_, v| !v.is_empty());
+    LOCAL_FN_WRITES.with(|p| p.borrow_mut().clear());
+    LOCAL_FN_CAPW.with(|p| p.borrow_mut().clear());
+    map
+}
+
+/// A method spelling of a builtin (`xs.len()`, `s.trim()`): no user code runs.
+fn is_builtin_method_name(m: &str) -> bool {
+    matches!(
+        m,
+        "len" | "push" | "pop" | "contains" | "starts_with" | "ends_with" | "trim" | "to_upper" | "to_lower"
+            | "replace" | "split" | "join" | "substr" | "sort" | "reverse" | "abs" | "to_string"
+    )
+}
+
+/// Round H (SWV-1): the module-level globals a call inside `e` may write (`GLOBAL_WRITES`), and
+/// whether it calls something the summary cannot name (a local function value, a call result).
+fn global_writes_in(ctx: &LoweringContext, e: &ast::Expr) -> (HashSet<String>, bool) {
+    let mut out: HashSet<String> = HashSet::new();
+    let mut all = false;
+    GLOBAL_WRITES.with(|g| {
+        let g = g.borrow();
+        let add = |k: &str, out: &mut HashSet<String>, all: &mut bool| {
+            if let Some(w) = g.get(k) {
+                *all |= w.contains("*");
+                out.extend(w.iter().cloned());
+            }
+        };
+        vc_walk_expr(e, &mut |x| {
+            match x {
+                ast::Expr::FnCall { callee, .. } => match callee.as_ref() {
+                    ast::Expr::Identifier { name, .. } if visible_local(ctx, name).is_some() => all = true,
+                    ast::Expr::Identifier { name, .. } => add(name, &mut out, &mut all),
+                    ast::Expr::Lambda { .. } => {}
+                    _ => all = true,
+                },
+                ast::Expr::MethodCall { method, .. } => {
+                    if KNOWN_METHODS.with(|k| k.borrow().contains(method.as_str())) {
+                        add(&format!(".{method}"), &mut out, &mut all);
+                    } else if !is_builtin_method_name(method) {
+                        all = true;
+                    }
+                }
+                ast::Expr::StaticMethodCall { type_name, method, .. } => {
+                    add(&format!("{type_name}::{method}"), &mut out, &mut all);
+                    add(method, &mut out, &mut all);
+                }
+                _ => {}
+            }
+            true
+        });
+    });
+    (out, all)
 }
 
 /// G4 round 45: a callee writing an array argument in place (`fn setz(a:
@@ -21316,6 +21473,15 @@ fn compute_param_writes(decls: &[ast::Decl]) -> HashMap<String, Vec<usize>> {
             break;
         }
     }
+    let globals: HashSet<String> = decls
+        .iter()
+        .filter_map(|d| match d {
+            ast::Decl::Const { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    let gw = compute_global_writes(&fns, &globals);
+    GLOBAL_WRITES.with(|g| *g.borrow_mut() = gw);
     map.retain(|_, v| !v.is_empty());
     LOCAL_FN_WRITES.with(|p| p.borrow_mut().clear());
     map
@@ -22469,11 +22635,20 @@ fn eval_order_rewrite(ctx: &mut LoweringContext, expr: &ast::Expr) -> Option<ast
             assigned_in_expr(e, &mut later);
             through.extend(write_roots_of(ctx, e));
         }
-        copy[i] = through.contains(root) && copy_ok(i);
         if global {
+            // Round H (SWV-1): a later operand calling a function that writes the global.
+            let mut gw = HashSet::new();
+            let mut all = false;
+            for e in &ops[i + 1..] {
+                let (w, a) = global_writes_in(ctx, e);
+                gw.extend(w);
+                all |= a;
+            }
+            copy[i] = (through.contains(root) || all || gw.contains(root)) && copy_ok(i);
             pick[i] = copy[i];
             continue;
         }
+        copy[i] = through.contains(root) && copy_ok(i);
         // Every name the operand reads (an index variable a later operand reassigns too).
         let mut names = HashSet::new();
         vc_walk_expr(ops[i], &mut |x| {
@@ -22673,6 +22848,44 @@ fn fresh_ctor_root(ctx: &LoweringContext, l: LocalId) -> Option<LocalId> {
     None
 }
 
+/// Ownership round H (leak): every assignment to the hidden result slot `l` (in this function's
+/// blocks so far) hands it an owned value -- a user function's result, a value copy, a struct
+/// clone, or a copy of a place immediately shared (`share_fn`, e.g. `kryos_struct_share`).
+fn slot_defs_all_owned(ctx: &LoweringContext, l: LocalId) -> bool {
+    slot_defs_owned_by(ctx, l, "kryos_struct_share")
+}
+
+fn slot_defs_owned_by(ctx: &LoweringContext, l: LocalId, share_fn: &str) -> bool {
+    let mut n = 0usize;
+    let lists = ctx.blocks.iter().map(|b| &b.instructions).chain(std::iter::once(&ctx.current_instructions));
+    for ins in lists {
+        for (k, i) in ins.iter().enumerate() {
+            let Instruction::Assign { dest, value } = i else { continue };
+            if *dest != l {
+                continue;
+            }
+            n += 1;
+            let ok = match value {
+                RValue::Call { func, .. } => {
+                    func.starts_with(VCOPY_PREFIX)
+                        || func == "__kryos_struct_index_clone"
+                        || func == "__kryos_enum_index_clone"
+                        || !(func.starts_with("kryos_") || func.starts_with("__kryos"))
+                }
+                RValue::Use(Operand::Local(_)) => ins.get(k + 1).is_some_and(|nx| {
+                    matches!(nx, Instruction::Assign { value: RValue::Call { func, args }, .. }
+                        if func == share_fn && matches!(args.first(), Some(Operand::Local(x)) if *x == l))
+                }),
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    n > 0
+}
+
 /// Round G (leak): `v` is a value block whose tail is a local the block itself declares
 /// (`{ let t = mk(i)  t }`), moved out as the block's value (`take_tail_identifier`), and `l`
 /// is that local: the value's one reference is `l`'s, and nothing else releases it.
@@ -22752,7 +22965,7 @@ fn pure_field_root(e: &ast::Expr) -> Option<&str> {
 /// argument, a closure local of this function whose body writes it), from the write-summary
 /// walk; the walk's scratch state is left as it was.
 fn write_roots_of(ctx: &LoweringContext, e: &ast::Expr) -> HashSet<String> {
-    let saved = LOCAL_FN_WRITES.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    let saved = LOCAL_FN_WRITES.with(|p| std::mem::replace(&mut *p.borrow_mut(), ctx.closure_writes.clone()));
     let saved_capw = LOCAL_FN_CAPW.with(|p| std::mem::replace(&mut *p.borrow_mut(), ctx.closure_capw.clone()));
     let mut out = HashSet::new();
     wr_expr(e, &mut out);
