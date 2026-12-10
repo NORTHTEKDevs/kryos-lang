@@ -1,0 +1,9 @@
+// expect-check: E0509
+// Ownership round E (OE-4): `__kryos_vcopy_` names the compiler's value-copy helpers; a user
+// closure with that name made `x = name(x)` a silent no-op. Reserved now.
+fn main() {
+    let __kryos_vcopy_up = |s: str| -> str { return s + "-CHANGED" }
+    let mut x = "orig"
+    x = __kryos_vcopy_up(x)
+    println(x)
+}

@@ -9345,6 +9345,18 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
     if !std::mem::take(&mut ctx.vcopy_suppress) && vcopy_rewrite_stmt(ctx, stmt) {
         return;
     }
+    // Ownership round E: a `let` / assignment / `return` whose value needs the
+    // evaluation-order rewrite lowers the snapshot `let`s as statements first,
+    // then the statement with the rewritten value, so the binding form sees the
+    // constructor or call itself (its own type and ownership rules) instead of
+    // a block-value temp (a generic enum's block temp lost its instantiation:
+    // the binding aliased it and one value leaked per execution).
+    if let Some(stmts) = eval_order_hoist(ctx, stmt) {
+        for s in &stmts {
+            lower_stmt_inner(ctx, s);
+        }
+        return;
+    }
 
     match stmt {
         ast::Stmt::Let {
@@ -9859,6 +9871,16 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 t if (is_owned_tuple_ty(ctx, t) || is_owned_enum_ty(ctx, t))
                                     && ctx.locals.iter().any(|l| l.id == *src && l.name.is_none())
                                     && (ctx.own.owned_temps.contains(&src.0)
+                                        // Ownership round E: a block value built by a
+                                        // constructor (`{ let __kry_eo_0 = s  E.Two(..) }`,
+                                        // the evaluation-order rewrite) is a fresh value
+                                        // the temp alone holds.
+                                        || ctx.current_instructions.iter().rev().find_map(|i| match i {
+                                            Instruction::Assign { dest, value } if dest == src => {
+                                                Some(matches!(value, RValue::EnumVariant { .. } | RValue::Tuple(_)))
+                                            }
+                                            _ => None,
+                                        }) == Some(true)
                                         || value.as_ref().is_some_and(|v| {
                                             matches!(v, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
                                                 && branch_value_is_fresh_in(v, &ctx.enum_defs, &|x| is_value_read(ctx, x))
@@ -13681,6 +13703,16 @@ fn lower_for_range(
     };
     // Lower start and end bounds.
     let start_op = lower_expr_to_operand(ctx, start_expr);
+    // Ownership round E (OE-2): the start is read before an end bound that
+    // reassigns it (`for i in a..{ a = 100  4 }`): copy a named local now.
+    let start_op = match start_op {
+        Operand::Local(l) => {
+            let t = ctx.alloc_temp(range_ty.clone());
+            ctx.emit(Instruction::Assign { dest: t, value: RValue::Use(Operand::Local(l)) });
+            Operand::Local(t)
+        }
+        op => op,
+    };
     let end_op = lower_expr_to_operand(ctx, end_expr);
 
     // Store end in a local so it's only evaluated once.
@@ -22211,6 +22243,14 @@ fn eval_order_rewrite(ctx: &LoweringContext, expr: &ast::Expr) -> Option<ast::Ex
         ast::Expr::MapLiteral { entries, .. } => entries.iter().flat_map(|(k, v)| [k, v]).collect(),
         // Round D (OD-3): the base of `xs[i]` before an index that reassigns it.
         ast::Expr::IndexAccess { object, index, .. } => vec![&**object, &**index],
+        // Round E (OE-1): interpolation parts in source order.
+        ast::Expr::InterpolatedString { parts, .. } => parts
+            .iter()
+            .filter_map(|p| match p {
+                ast::StringPart::Expr(e) => Some(&**e),
+                ast::StringPart::Literal(_) => None,
+            })
+            .collect(),
         _ => return None,
     };
     let snap = |e: &ast::Expr| match e {
@@ -22298,10 +22338,46 @@ fn eval_order_rewrite(ctx: &LoweringContext, expr: &ast::Expr) -> Option<ast::Ex
             let object = Box::new(take(object, 0, &mut stmts));
             ast::Expr::IndexAccess { object, index: index.clone(), span: *span }
         }
+        ast::Expr::InterpolatedString { parts, span } => {
+            let mut i = 0usize;
+            let parts = parts
+                .iter()
+                .map(|p| match p {
+                    ast::StringPart::Expr(e) => {
+                        let e2 = take(e, i, &mut stmts);
+                        i += 1;
+                        ast::StringPart::Expr(Box::new(e2))
+                    }
+                    lit => lit.clone(),
+                })
+                .collect();
+            ast::Expr::InterpolatedString { parts, span: *span }
+        }
         _ => return None,
     };
     stmts.push(ast::Stmt::Expr { expr: rewritten, span });
     Some(ast::Expr::Block { block: ast::Block { stmts, span }, span })
+}
+
+/// The statement form of `eval_order_rewrite` (see its use in `lower_stmt_inner`):
+/// the snapshot `let`s, then `stmt` with its value replaced by the rewritten one.
+fn eval_order_hoist(ctx: &LoweringContext, stmt: &ast::Stmt) -> Option<Vec<ast::Stmt>> {
+    let value = match stmt {
+        ast::Stmt::Let { value: Some(v), .. } | ast::Stmt::Return { value: Some(v), .. } => v,
+        ast::Stmt::Assign { value, .. } => value,
+        _ => return None,
+    };
+    let ast::Expr::Block { block, .. } = eval_order_rewrite(ctx, value)? else { return None };
+    let mut stmts = block.stmts;
+    let Some(ast::Stmt::Expr { expr: v2, .. }) = stmts.pop() else { return None };
+    let mut s2 = stmt.clone();
+    match &mut s2 {
+        ast::Stmt::Let { value: Some(v), .. } | ast::Stmt::Return { value: Some(v), .. } => *v = v2,
+        ast::Stmt::Assign { value, .. } => *value = v2,
+        _ => return None,
+    }
+    stmts.push(s2);
+    Some(stmts)
 }
 
 fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
@@ -25978,6 +26054,16 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             ..
         } => {
             let s = start.as_ref().map(|e| lower_expr_to_operand(ctx, e));
+            // Round E (OE-2): read the start before an end that reassigns it.
+            let s = s.map(|op| match op {
+                Operand::Local(l) => {
+                    let ty = ctx.locals.iter().find(|x| x.id == l).map(|x| x.ty.clone()).unwrap_or(MirType::I64);
+                    let t = ctx.alloc_temp(ty);
+                    ctx.emit(Instruction::Assign { dest: t, value: RValue::Use(Operand::Local(l)) });
+                    Operand::Local(t)
+                }
+                op => op,
+            });
             let e = end.as_ref().map(|e| lower_expr_to_operand(ctx, e));
             RValue::Range {
                 start: s,

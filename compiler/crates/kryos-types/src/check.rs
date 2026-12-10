@@ -60,6 +60,26 @@ pub fn reserved_name_diagnostics(module: &Module) -> Vec<Diagnostic> {
                 .with_code(kryos_errors::codes::E0509),
             );
         }
+        // Ownership round E (OE-3 / OE-4): the MIR lowering keys rewrites on the
+        // names of the locals and helpers it mints (`__kry_eo_*` evaluation-order
+        // snapshots, `__kryos_vcopy_*` / `__kryos_pcopy_*` value copies,
+        // `__capvar_*` variable boxes). A user binding or use of such a name
+        // switched those rewrites off (a double free) or made an assignment a
+        // no-op. Every binding form and use is an AST `name` field.
+        for prefix in ["__kry_eo_", "__kryos_", "__capvar_"] {
+            let needle = format!("name: \"{prefix}");
+            if let Some(i) = text.find(&needle) {
+                let rest = &text[i + "name: \"".len()..];
+                let used = rest.split('"').next().unwrap_or("");
+                diags.push(
+                    Diagnostic::error(format!(
+                        "name `{used}` is reserved -- the `{prefix}` prefix belongs to the compiler (rename it; see `kryos explain E0509`)"
+                    ))
+                    .with_label(decl.span(), "used in here")
+                    .with_code(kryos_errors::codes::E0509),
+                );
+            }
+        }
         let (name, span, what) = match decl {
             Decl::Function { name, span, .. } => (name, *span, "function"),
             Decl::Struct { name, span, .. } => (name, *span, "struct"),
