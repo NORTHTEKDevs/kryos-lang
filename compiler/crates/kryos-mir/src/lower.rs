@@ -10063,6 +10063,49 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
             if matches!(op, ast::AssignOp::Assign) && same_pure_place(target, value) {
                 return;
             }
+            // Ownership round D (OD-2, OD-4): `x = rhs` / `x op= rhs` where `rhs` itself assigns
+            // the plain local `x`. The store read `x`'s old value before `rhs` ran and released it
+            // after, but `rhs` had already released it (double free); `x += rhs` read `x` after.
+            // Evaluate in source order into snapshots, then store:
+            // `{ let __kry_eo_l = x  let __kry_eo_r = rhs  x = __kry_eo_l op __kry_eo_r }`.
+            if let ast::Expr::Identifier { name, .. } = target {
+                if !name.starts_with(EVAL_ORDER_PREFIX) && visible_local(ctx, name).is_some() {
+                    let mut asg = HashSet::new();
+                    assigned_in_expr(value, &mut asg);
+                    if asg.contains(name) {
+                        let mk_let = |n: &str, v: ast::Expr| ast::Stmt::Let {
+                            name: n.to_string(), mutable: false, ty: None, value: Some(v), pattern: None, span: *span,
+                        };
+                        let id = |n: &str| ast::Expr::Identifier { name: n.to_string(), span: *span };
+                        let l = format!("{EVAL_ORDER_PREFIX}l");
+                        let r = format!("{EVAL_ORDER_PREFIX}r");
+                        let mut stmts = Vec::new();
+                        let stored = match op {
+                            ast::AssignOp::Assign => {
+                                stmts.push(mk_let(&r, value.clone()));
+                                id(&r)
+                            }
+                            _ => {
+                                let bin_op = match op {
+                                    ast::AssignOp::AddAssign => ast::BinOp::Add,
+                                    ast::AssignOp::SubAssign => ast::BinOp::Sub,
+                                    ast::AssignOp::MulAssign => ast::BinOp::Mul,
+                                    ast::AssignOp::DivAssign => ast::BinOp::Div,
+                                    ast::AssignOp::ModAssign => ast::BinOp::Mod,
+                                    ast::AssignOp::Assign => unreachable!(),
+                                };
+                                stmts.push(mk_let(&l, target.clone()));
+                                stmts.push(mk_let(&r, value.clone()));
+                                ast::Expr::BinaryOp { left: Box::new(id(&l)), right: Box::new(id(&r)), op: bin_op, span: *span }
+                            }
+                        };
+                        stmts.push(ast::Stmt::Assign { target: target.clone(), op: ast::AssignOp::Assign, value: stored, span: *span });
+                        let block = ast::Expr::Block { block: ast::Block { stmts, span: *span }, span: *span };
+                        lower_stmt_inner(ctx, &ast::Stmt::Expr { expr: block, span: *span });
+                        return;
+                    }
+                }
+            }
             // `h.f = v` through a `shared Struct` handle auto-derefs exactly
             // like the read `h.f`: normalize it to `(*h).f = v` so the one
             // read-modify-writeback rule for shared payloads applies (the
@@ -22164,6 +22207,10 @@ fn eval_order_rewrite(ctx: &LoweringContext, expr: &ast::Expr) -> Option<ast::Ex
         ast::Expr::BinaryOp { left, right, op, .. } if !matches!(op, ast::BinOp::And | ast::BinOp::Or) => {
             vec![&**left, &**right]
         }
+        // Round D (OD-1): map literal entries in source order, key before value.
+        ast::Expr::MapLiteral { entries, .. } => entries.iter().flat_map(|(k, v)| [k, v]).collect(),
+        // Round D (OD-3): the base of `xs[i]` before an index that reassigns it.
+        ast::Expr::IndexAccess { object, index, .. } => vec![&**object, &**index],
         _ => return None,
     };
     let snap = |e: &ast::Expr| match e {
@@ -22235,6 +22282,21 @@ fn eval_order_rewrite(ctx: &LoweringContext, expr: &ast::Expr) -> Option<ast::Ex
         ast::Expr::BinaryOp { left, right, op, span } => {
             let left = Box::new(take(left, 0, &mut stmts));
             ast::Expr::BinaryOp { left, right: right.clone(), op: *op, span: *span }
+        }
+        ast::Expr::MapLiteral { entries, span } => ast::Expr::MapLiteral {
+            entries: entries
+                .iter()
+                .enumerate()
+                .map(|(i, (k, v))| {
+                    let k2 = take(k, 2 * i, &mut stmts);
+                    (k2, take(v, 2 * i + 1, &mut stmts))
+                })
+                .collect(),
+            span: *span,
+        },
+        ast::Expr::IndexAccess { object, index, span } => {
+            let object = Box::new(take(object, 0, &mut stmts));
+            ast::Expr::IndexAccess { object, index: index.clone(), span: *span }
         }
         _ => return None,
     };

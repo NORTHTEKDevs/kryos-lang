@@ -1,0 +1,77 @@
+// Ownership round D (OD-2): `x = <rhs>` where the right-hand side itself reassigns `x` releases
+// the value `x` held when the store happens, once.
+struct B { s: str }
+
+fn id(x: str) -> str {
+    return x
+}
+
+fn mk(a: i64, n: i64) -> [i64] {
+    return [a, n]
+}
+
+fn body(n: i64) -> i64 {
+    let mut keep = ""
+    let mut s = "old" + to_string(n)
+    s = {
+        s = "new" + to_string(n)
+        keep = "kep" + to_string(n)
+        "x" + to_string(n)
+    }
+    let a = "AAA" + to_string(n)
+    let mut r = 0
+    if keep == "kep" + to_string(n) {
+        r = r + 1
+    }
+    if s == "x" + to_string(n) {
+        r = r + 2
+    }
+    let mut xs = mk(1, n)
+    let mut kx = mk(0, n)
+    xs = {
+        xs = mk(7, n)
+        kx = mk(555, n)
+        mk(9, n)
+    }
+    let t = mk(3, n)
+    if kx[0] == 555 {
+        r = r + 4
+    }
+    if xs[0] == 9 {
+        r = r + 8
+    }
+    s = id({ s = "p" + to_string(n)  "q" })
+    if s == "q" {
+        r = r + 16
+    }
+    s = s + { s = "w" + to_string(n)  "v" }
+    if s == "qv" {
+        r = r + 32
+    }
+    let mut b = B { s: "b" + to_string(n) }
+    b = if n >= 0 {
+        b = B { s: "c" + to_string(n) }
+        B { s: "d" + to_string(n) }
+    } else {
+        B { s: "e" }
+    }
+    if b.s == "d" + to_string(n) {
+        r = r + 64
+    }
+    return r + len(a) - len(a) + t[0] - 3
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    println(total)
+}
