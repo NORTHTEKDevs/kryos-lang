@@ -14417,3 +14417,12 @@ Per the finish plan the round-by-round loop stops here: r52's findings are folde
 - Commit 48e04de6 (pushed). Gates: matrix 202/202 x3 legs (3 known red), chain 24 rc=0, zero_holes 940/0, ALLDONE.
 - Ruling: value-then-place only for plain `=` with non-ident place whose names the value writes (Rust order); compound ops unchanged -- cost if wrong: a compound-op variant stays on old order, verifier will report.
 - Clean-round counter: 0. Round G dispatched.
+
+## 2026-12-10 ownership round G closed (d2873fdd)
+- Findings: MS-1 (void closure result read as value), SWV-1..4 (globals, closure-capture writes, element reads, method receivers in eval-order snapshots), block-tail tuple/struct leaks. All reproduced red on the pre-fix binary (verifier probes + own runs); rows og_void_closure_{fn,index,ctx,fall,ok}, og_write_order_roots, og_block_tail_bind written alongside the fix mirroring those probes.
+- Gates: ownership matrix 204/204 x3 (3 known red), chain 24 rc=0, zero_holes 945 PASS 0 FAIL, extra gates rc=0.
+- Clean-round counter: 0 (round G had findings).
+- Ruling: mutable globals are snapshotted only by value copy, never by alias -- a global has no local owner to borrow from -- cost if wrong: one extra copy per affected call.
+- Ruling: a method receiver / argument is copied only when the method does not write it (PARAM_WRITES) and the array of an in-place builtin is never copied -- copying a written receiver would silently drop the write -- cost if wrong: a stale value for an unknown method, which falls back to no copy.
+- Known open surface handed to round H: a later operand calling a FUNCTION that writes a global internally.
+- Round H dispatched.
