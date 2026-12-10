@@ -7396,7 +7396,12 @@ fn drop_unescaped_str_temps_window(
                             // can be the i64 default, so the temp's own
                             // (counted) type decides.
                             || (func.starts_with("__lambda_")
-                                && matches!(cand_ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. }))
+                                && (matches!(cand_ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. })
+                                    // A struct / enum / tuple result is a fresh owner too
+                                    // (ownership round C, OC-4: `f().items[0]`).
+                                    || is_owned_struct_ty(ctx, &cand_ty)
+                                    || is_owned_enum_ty(ctx, &cand_ty)
+                                    || is_owned_tuple_ty(ctx, &cand_ty)))
                     }
                     // A CLOSURE call (`f(i)`) and a DYN method call
                     // (`obj.label()`) hand back an owned reference exactly
@@ -7425,6 +7430,20 @@ fn drop_unescaped_str_temps_window(
                         // temp is its sole owner, like a call result.
                         ctx.own.owned_temps.contains(&id.0)
                             || own::retained_read(&ctx.current_instructions[inst_mark..], *src)
+                            // The operand copy of an owned temporary (a block value
+                            // `{ .. a }` shared for the block, ownership round C,
+                            // OC-3): the source escapes into this copy below, so
+                            // the copy is the owner -- when it is the source's
+                            // only copy in the window.
+                            || (ctx.own.owned_temps.contains(&src.0)
+                                && ctx.current_instructions[inst_mark..]
+                                    .iter()
+                                    .filter(|i| {
+                                        matches!(i, Instruction::Assign { value: RValue::Use(Operand::Local(s2)), .. }
+                                            if s2 == src)
+                                    })
+                                    .count()
+                                    == 1)
                     }
                     _ => false,
                 };
@@ -8043,8 +8062,25 @@ fn drop_unescaped_str_temps_window(
             // corruption, caught by the pinned alias-refcount output. Item 54
             // only needs the pure intermediates dropped, and those take the
             // `owns` path above, not this one.
-            if (is_str_field && !window_has_store_field)
-                || (is_container_field && !window_has_store_field && !in_release_protocol)
+            // Ownership round C (OC-5): the hold-back applies to a read of the
+            // struct being stored into (`a.tag = a.tag + "!"`) and to the field
+            // store's own old-value read (an argument of its `release_if_ne`
+            // pair); a read of ANOTHER struct that only feeds the stored value
+            // (`h.xs = g.xs`, copied by `__kryos_vcopy_*`) is released like any
+            // retained field read.
+            let store_into_src = ctx.current_instructions[inst_mark..].iter().any(|i| {
+                matches!(i, Instruction::StoreField { object: Operand::Local(o), .. } if *o == src)
+            });
+            let protocol_arg = ctx.current_instructions[inst_mark..].iter().any(|i| match i {
+                Instruction::DropIfNe { old, new, .. } => *old == id || mentions(new, id),
+                Instruction::Assign { value: RValue::Call { func, args }, .. } if func.ends_with("_release_if_ne") => {
+                    args.iter().any(|a| mentions(a, id))
+                }
+                _ => false,
+            });
+            let held_by_store = window_has_store_field && (store_into_src || protocol_arg);
+            if (is_str_field && !held_by_store)
+                || (is_container_field && !held_by_store && !in_release_protocol)
             {
                 to_drop.push(id);
             }
@@ -10021,6 +10057,12 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
         ast::Stmt::Assign {
             target, op, value, span,
         } => {
+            // Ownership round C (OC-5): assigning a pure place to itself (`x = x`,
+            // `h.f = h.f`) changes nothing; lowered as a store it took a reference
+            // that the equal-pointer `release_if_ne` never gave back.
+            if matches!(op, ast::AssignOp::Assign) && same_pure_place(target, value) {
+                return;
+            }
             // `h.f = v` through a `shared Struct` handle auto-derefs exactly
             // like the read `h.f`: normalize it to `(*h).f = v` so the one
             // read-modify-writeback rule for shared payloads applies (the
@@ -22079,6 +22121,25 @@ fn lower_int_arith_builtin(ctx: &mut LoweringContext, name: &str, args: &[ast::E
         RValue::BinOp { op: MirBinOp::Neq, left: Operand::Local(r), right: Operand::Constant(Constant::Int(0)) }
     } else {
         RValue::Cast { operand: Operand::Local(r), ty }
+    }
+}
+
+/// `a` and `b` name the same place through plain names and field reads only
+/// (`x`, `h.f.g`): reading it has no side effect and cannot fail.
+fn same_pure_place(a: &ast::Expr, b: &ast::Expr) -> bool {
+    match (a, b) {
+        (ast::Expr::Identifier { name: n1, .. }, ast::Expr::Identifier { name: n2, .. }) => n1 == n2,
+        (
+            ast::Expr::FieldAccess { object: o1, field: f1, .. },
+            ast::Expr::FieldAccess { object: o2, field: f2, .. },
+        ) => f1 == f2 && same_pure_place(o1, o2),
+        // The value-copy rewrite has already wrapped the value (`h.xs = vcopy(h.xs)`).
+        (_, ast::Expr::FnCall { callee, args, .. }) if args.len() == 1 => {
+            matches!(callee.as_ref(), ast::Expr::Identifier { name, .. }
+                if name.starts_with(VCOPY_PREFIX) || name.starts_with(PCOPY_PREFIX))
+                && same_pure_place(a, &args[0])
+        }
+        _ => false,
     }
 }
 
