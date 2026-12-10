@@ -1,0 +1,49 @@
+// Ownership round C (OC-2): call arguments, array / tuple literals and binary operands are
+// evaluated left to right. A plain local read as an earlier operand keeps the value it had
+// before a later operand reassigns it (`add(x, { x = 5  2 })` is add(1, 2)).
+fn add(a: i64, b: i64) -> i64 {
+    return a * 100 + b
+}
+
+fn cat(a: str, b: i64) -> i64 {
+    return len(a) * 1000 + b
+}
+
+fn body(n: i64) -> i64 {
+    let mut x = 1
+    let r0 = add(x, {
+        x = 5
+        2
+    })
+    let mut z = 1
+    let arr = [z, {
+        z = 5
+        2
+    }]
+    let mut s = "abc"
+    let r2 = cat(s, {
+        s = "a"
+        n % 3
+    })
+    let mut y = 1
+    let r3 = y + {
+        y = 50
+        2
+    }
+    return r0 + arr[0] * 10000 + r2 + r3 * 100000 + x + z + len(s)
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    println(total)
+}

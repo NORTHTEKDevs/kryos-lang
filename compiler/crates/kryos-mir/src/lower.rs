@@ -22082,10 +22082,113 @@ fn lower_int_arith_builtin(ctx: &mut LoweringContext, name: &str, args: &[ast::E
     }
 }
 
+/// Prefix of the snapshot locals `eval_order_rewrite` introduces.
+const EVAL_ORDER_PREFIX: &str = "__kry_eo_";
+
+/// Ownership round C (OC-1 / OC-2): an operand that is a plain local is read where it is used, as
+/// `Operand::Local`, so a LATER operand that assigns a variable (`add(x, { x = 5  2 })`,
+/// `Some(v) => f(v, { o = None  0 })`) changed or freed the value the earlier operand names before
+/// the call ran. When a later operand assigns any variable, every earlier plain-local operand is
+/// bound first, in order, to a snapshot `let` that holds its own reference:
+/// `{ let __kry_eo_0 = x  add(__kry_eo_0, { x = 5  2 }) }`. Any assignment counts, not only one
+/// to the operand's own name: a match binding aliases the matched variable's payload.
+fn eval_order_rewrite(ctx: &LoweringContext, expr: &ast::Expr) -> Option<ast::Expr> {
+    let ops: Vec<&ast::Expr> = match expr {
+        ast::Expr::FnCall { args, .. } | ast::Expr::StaticMethodCall { args, .. } => args.iter().collect(),
+        ast::Expr::MethodCall { object, args, .. } => std::iter::once(&**object).chain(args.iter()).collect(),
+        ast::Expr::ArrayLiteral { elements, .. } | ast::Expr::TupleLiteral { elements, .. } => {
+            elements.iter().collect()
+        }
+        ast::Expr::StructLiteral { fields, .. } => fields.iter().map(|(_, e)| e).collect(),
+        ast::Expr::BinaryOp { left, right, op, .. } if !matches!(op, ast::BinOp::And | ast::BinOp::Or) => {
+            vec![&**left, &**right]
+        }
+        _ => return None,
+    };
+    let snap = |e: &ast::Expr| match e {
+        ast::Expr::Identifier { name, .. } => {
+            !name.starts_with(EVAL_ORDER_PREFIX) && visible_local(ctx, name).is_some()
+        }
+        _ => false,
+    };
+    let mut pick = vec![false; ops.len()];
+    for i in 0..ops.len() {
+        if !snap(ops[i]) {
+            continue;
+        }
+        let mut later = HashSet::new();
+        for e in &ops[i + 1..] {
+            assigned_in_expr(e, &mut later);
+        }
+        pick[i] = !later.is_empty();
+    }
+    if !pick.iter().any(|p| *p) {
+        return None;
+    }
+    let span = expr.span();
+    let mut stmts = Vec::new();
+    let mut k = 0usize;
+    let mut take = |e: &ast::Expr, i: usize, stmts: &mut Vec<ast::Stmt>| -> ast::Expr {
+        if !pick[i] {
+            return e.clone();
+        }
+        let name = format!("{EVAL_ORDER_PREFIX}{k}");
+        k += 1;
+        stmts.push(ast::Stmt::Let { name: name.clone(), mutable: false, ty: None, value: Some(e.clone()), pattern: None, span });
+        ast::Expr::Identifier { name, span }
+    };
+    let rewritten = match expr {
+        ast::Expr::FnCall { callee, args, span } => ast::Expr::FnCall {
+            callee: callee.clone(),
+            args: args.iter().enumerate().map(|(i, a)| take(a, i, &mut stmts)).collect(),
+            span: *span,
+        },
+        ast::Expr::StaticMethodCall { type_name, method, args, span } => ast::Expr::StaticMethodCall {
+            type_name: type_name.clone(),
+            method: method.clone(),
+            args: args.iter().enumerate().map(|(i, a)| take(a, i, &mut stmts)).collect(),
+            span: *span,
+        },
+        ast::Expr::MethodCall { object, method, args, span } => {
+            let object = Box::new(take(object, 0, &mut stmts));
+            ast::Expr::MethodCall {
+                object,
+                method: method.clone(),
+                args: args.iter().enumerate().map(|(i, a)| take(a, i + 1, &mut stmts)).collect(),
+                span: *span,
+            }
+        }
+        ast::Expr::ArrayLiteral { elements, span } => ast::Expr::ArrayLiteral {
+            elements: elements.iter().enumerate().map(|(i, a)| take(a, i, &mut stmts)).collect(),
+            span: *span,
+        },
+        ast::Expr::TupleLiteral { elements, span } => ast::Expr::TupleLiteral {
+            elements: elements.iter().enumerate().map(|(i, a)| take(a, i, &mut stmts)).collect(),
+            span: *span,
+        },
+        ast::Expr::StructLiteral { name, fields, span } => ast::Expr::StructLiteral {
+            name: name.clone(),
+            fields: fields.iter().enumerate().map(|(i, (f, a))| (f.clone(), take(a, i, &mut stmts))).collect(),
+            span: *span,
+        },
+        ast::Expr::BinaryOp { left, right, op, span } => {
+            let left = Box::new(take(left, 0, &mut stmts));
+            ast::Expr::BinaryOp { left, right: right.clone(), op: *op, span: *span }
+        }
+        _ => return None,
+    };
+    stmts.push(ast::Stmt::Expr { expr: rewritten, span });
+    Some(ast::Expr::Block { block: ast::Block { stmts, span }, span })
+}
+
 fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
     // A value stored into a literal or pushed is a value copy when the rule
     // says so (finish item A20 family, see `vcopy_rewrite_stmt`).
     if let Some(e2) = vcopy_rewrite_expr(ctx, expr) {
+        return lower_expr_to_rvalue(ctx, &e2);
+    }
+    // Operands are evaluated left to right (ownership round C, OC-1 / OC-2).
+    if let Some(e2) = eval_order_rewrite(ctx, expr) {
         return lower_expr_to_rvalue(ctx, &e2);
     }
     // `pop(u.0)` / `push(u.0.arr, v)` as a value (finish item A20).
