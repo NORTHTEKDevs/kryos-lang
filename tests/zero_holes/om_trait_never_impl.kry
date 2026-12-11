@@ -1,0 +1,21 @@
+// expect-check: E0100
+// Ownership round M (M-2): a trait method declared `-> !` accepts only a `-> !` impl; an impl
+// that returns let a call through a bound be typed `!` and land in any slot (segfault).
+trait D {
+    fn go(self) -> !
+}
+struct A {
+    v: i64,
+}
+impl D for A {
+    fn go(self) -> i64 {
+        return 4242
+    }
+}
+fn use_it<X: D>(x: X) -> [i64] {
+    return x.go()
+}
+fn main() {
+    let s = use_it(A { v: 1 })
+    println(len(s))
+}

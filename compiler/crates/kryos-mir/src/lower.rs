@@ -16577,7 +16577,18 @@ fn lower_match(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::Matc
                 if find_enum_variant(ctx, name).is_none())
         })
         .collect();
-    if (fresh || retained_read) && whole_flags.iter().any(|f| *f) {
+    // Ownership round M (M-1): a whole-subject bind of a NAMED str / map local
+    // (`match s { t => t }`, and the round L `__msubj` temporary) bound `t` as an alias the
+    // match result then took over while `s` kept its own release: a double free, and with the
+    // `__msubj` temporary a use after free of the match's value. Each such arm takes its own
+    // reference by `let t = s` (a copy retains), like the `__ws` path below.
+    let named_heap = matches!(subject, ast::Expr::Identifier { .. })
+        && whole_flags.iter().any(|f| *f)
+        && matches!(
+            infer_expr_type(ctx, subject),
+            MirType::Str | MirType::Array(_, _) | MirType::Map { .. }
+        );
+    if (fresh || retained_read || named_heap) && whole_flags.iter().any(|f| *f) {
         let sty = infer_expr_type(ctx, subject);
         // A field / element read is retained only for str / array / map (the
         // `owned` set below); `let __ws = <read>` is then an ordinary owning
@@ -16587,7 +16598,11 @@ fn lower_match(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::Matc
         if readable && !is_copy_type(ctx, &sty) && !matches!(sty, MirType::Void) {
             let ws = format!("__ws_{}", ctx.locals.len());
             let sspan = subject.span();
-            let ws_ident = ast::Expr::Identifier { name: ws.clone(), span: sspan };
+            let ws_ident = if named_heap {
+                subject.clone()
+            } else {
+                ast::Expr::Identifier { name: ws.clone(), span: sspan }
+            };
             let bind_stmt = |name: &String, mutable: bool, span: &ast::Span| ast::Stmt::Let {
                 name: name.clone(),
                 mutable,
@@ -16639,6 +16654,13 @@ fn lower_match(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::Matc
                 arms: new_arms,
                 span: sspan,
             };
+            if named_heap {
+                // Lowered directly, not as a new `MatchExpr` node: a node with the subject's span
+                // would take the subject's checked type as the match's value type.
+                if let ast::Expr::MatchExpr { arms: new_arms, .. } = &inner {
+                    return lower_match(ctx, subject, new_arms);
+                }
+            }
             let block = ast::Expr::Block {
                 block: ast::Block {
                     stmts: vec![

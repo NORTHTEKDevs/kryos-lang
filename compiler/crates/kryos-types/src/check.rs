@@ -6986,7 +6986,15 @@ impl TypeChecker {
                                     let impl_var = ground_name(&impl_ret).is_none()
                                         && ground_name(&trait_ret).is_some()
                                         && impl_body_tv_ids.iter().any(|v| Self::type_mentions_var(&impl_ret, *v));
+                                    // Ownership round M (M-2): a trait method declared `-> !` took an
+                                    // impl that returns (`fn go(self) -> i64`); a call through a bound
+                                    // or a `dyn` is typed `!` and its value landed in any slot. Only a
+                                    // `-> !` impl satisfies a `-> !` trait method (the reverse, a
+                                    // diverging impl of a returning method, is sound).
+                                    let never_mismatch = matches!(trait_ret, Type::Never)
+                                        && !matches!(impl_ret, Type::Never);
                                     if impl_var
+                                        || never_mismatch
                                         || matches!((ground_name(&impl_ret), ground_name(&trait_ret)), (Some(a), Some(b)) if a != b)
                                     {
                                         {
