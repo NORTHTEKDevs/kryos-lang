@@ -14492,3 +14492,19 @@ Per the finish plan the round-by-round loop stops here: r52's findings are folde
 - Ruling: whole binds of a named str / array / map take their own reference via `let t = s` -- one rule with the `__ws` call-result path -- cost if wrong: one extra retain/release per whole-bind arm.
 - Ruling: a `-> !` trait method requires a `-> !` impl; a diverging impl of a returning method stays legal -- cost if wrong: an impl that returns under a `-> !` trait method is now rejected (E0100).
 - Clean-round counter: 0. Round N dispatched.
+
+## 2026-12-10 Task 7 round N closed (commit 7ec719cc)
+- Findings (opus verifier, reproduced): 2 MS + 1 SWV.
+  - ON MS-1: a guard that reassigned a named str subject released the value later arms still compared (freed bytes read; output changed under KRYOS_FREE_DIAG), JIT and AOT. Predates round M.
+  - ON SWV-2: the round M whole-bind rewrite read the subject after a guard reassigned it (`second:new1`, should be `second:old1`); an Option subject bound the reassigned payload.
+  - ON MS-3: `impl B for S {}` missing a required trait method was accepted; a bound call reached inherent `S.go` under the trait's return type (i64 used as str handle: segfault).
+- Found while fixing (leak): finish_join ignored `Use(Constant(Str))` literal-arm writes, so guarded / binding matches with a literal arm left the result slot unsure and `let r = match ..` retained a fresh result (one str per call).
+- Red evidence: verify_on probes p6/p7/p9/p10/p11 (wrong values), p14-p18 (segfault / accepted), t7n/lk.kry (str 3601 vs 3200 at N=400) before the fix.
+- Fix: lower_match `guarded_name` routes a named subject through `__msubj` when any arm has a guard; check.rs `trait_required` -> E0100 for a missing required method; own.rs finish_join counts Str constant writes.
+- Rows: zero_holes on_guard_reassign_subject, on_trait_missing_method; matrix on_guard_subject_join (NITER=300, 51200). Leak probes flat at N=200/400, dbl=0.
+- Deferred leaks (not MS/SWV; repros scratchpad t7n/lkl.kry FN=tu / FN=ga, lkt*.kry): L1 tuple-valued `let r = match t { q => q }` on the sequential path keeps one tuple per call; L2 3-arm guarded array match whose guard pushes onto the bound array keeps 2 arrays per call.
+- Gates: matrix 213/213 x 3 legs (3 known red); zero_holes 977 PASS 0 FAIL; chain rc0=24; extra gates PASS.
+- Ruling: a guarded match on a named subject binds its own reference first -- one rule for named and built subjects -- cost if wrong: one extra retain/release per guarded match.
+- Ruling: an impl must define every trait method declared without a default body (E0100) -- cost if wrong: code relying on an inherent method to satisfy a trait is rejected.
+- Ruling: L1/L2 deferred as leaks (no double free or wrong value observed) -- cost if wrong: unbounded memory growth in those two shapes.
+- Clean-round counter: 0. Round O dispatched.
