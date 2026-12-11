@@ -14508,3 +14508,18 @@ Per the finish plan the round-by-round loop stops here: r52's findings are folde
 - Ruling: an impl must define every trait method declared without a default body (E0100) -- cost if wrong: code relying on an inherent method to satisfy a trait is rejected.
 - Ruling: L1/L2 deferred as leaks (no double free or wrong value observed) -- cost if wrong: unbounded memory growth in those two shapes.
 - Clean-round counter: 0. Round O dispatched.
+
+## 2026-12-10 Task 7 round O closed (commit 29c9990c)
+- Findings (opus verifier): 0 MS / 0 SWV / 0 CAP. The verifier ran JIT only (heat alert); JIT vs AOT parity on its probes l2c/l2d/c3a/c3d/c3e was checked separately and matches.
+- Leaks reported and reproduced (KRYOS_MEMSTATS N=200/400), fixed inside the model:
+  - OO leak-1a: a literal tail beside a binding arm (`t if c => t, _ => [9]`) was copied in place by vcopy_wrap_tails, so the literal had no owner (one array per call).
+  - OO leak-1b: a `push(xs, v)` arm on a parameter was retained by the push lowering and again by retain_push_tail (one array per call).
+  - OO leak-2/3: a binding retained for a guarded arm (`Some(w) if c`, `(a, b) if c`) was not released when the pattern or guard failed and the body had moved it (one str per call).
+- Found while fixing (double free): the first release blocks dropped every bound binding, which double-freed bindings that are already dropped at scope end (`d(6)` under KRYOS_FREE_DIAG). Fixed before commit: a release block is filled after the body is lowered and drops only the bindings in dropped_locals.
+- Fix: lower.rs vcopy_wrap_tails (a literal that holds no place is the slot's own value; one that holds a place is bound to a block local before the copy); retain_push_tail plus own::push_took_receiver; fail-edge release blocks in lower_match_sequential and in the switch path's structured-arm guard (own::retained_bindings_since, own::push_release_block).
+- Rows: zero_holes oo_guard_arm_release; matrix oo_guard_arm_release (NITER=300, 6980). Probes c3a-c3g, c4a-c4e, l2c and l2d are flat with dbl=0.
+- Deferred L1/L2 (from round N) still open and unchanged.
+- Gates: matrix 214/214 x 3 legs (3 known red); zero_holes 978 PASS 0 FAIL; chain rc0=24; extra gates PASS.
+- Ruling: on a failed pattern or guard, release only the bindings whose scope-end drop the body suppressed -- cost if wrong: a binding moved by a path outside dropped_locals still leaks once per failed guard.
+- Ruling: a literal tail that holds no place is not copied -- cost if wrong: aliasing between the result and a literal holding no place, which cannot happen.
+- Clean-round counter: 1. Round P dispatched.
