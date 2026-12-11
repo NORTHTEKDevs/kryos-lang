@@ -41,9 +41,14 @@ fn d(i: i64) -> i64 {
     return r
 }
 fn main() {
+    let args0 = args()
+    let mut it = 200
+    if len(args0) > 1 {
+        it = parse_int(args0[len(args0) - 1])
+    }
     let mut total = 0
     let mut i = 0
-    while i < 300 {
+    while i < it {
         total = total + a(i) + b(i) + c(i) + d(i) + e(i)
         i = i + 1
     }

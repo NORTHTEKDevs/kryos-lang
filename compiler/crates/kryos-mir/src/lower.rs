@@ -6365,6 +6365,21 @@ fn lower_block_as_value(ctx: &mut LoweringContext, stmts: &[ast::Stmt], result_l
             let locals_mark = ctx.locals.len();
             let partial_moved_before = ctx.partial_moved_locals.clone();
             let rv = lower_expr_to_rvalue(ctx, expr);
+            // Ownership round P (MS-1): a `push` tail written straight into the
+            // slot skipped consume_call_args, so the element never took the
+            // array's reference while the temp sweep below still released it
+            // (`if c { push(ys, "m" + s) } ..` held a freed str). The element
+            // goes through the push contract; the receiver stays with
+            // retain_push_tail (the slot stands in for it, so it is skipped).
+            if let RValue::Call { func, args } = &rv {
+                if func == "push"
+                    && args.len() == 2
+                    && (!ctx.user_fn_names.contains("push") || ctx.builtin_fn_names.contains("push"))
+                {
+                    let elem = [Operand::Local(result_local), args[1].clone()];
+                    consume_call_args(ctx, result_local, "push", &elem);
+                }
+            }
             ctx.emit(Instruction::Assign {
                 dest: result_local,
                 value: rv,
@@ -6902,6 +6917,19 @@ fn is_map_get_fn(func: &str) -> bool {
         func,
         "kryos_map_get" | "kryos_map_get_str" | "kryos_map_get_or_empty" | "kryos_map_get_str_or_empty"
     )
+}
+
+/// Ownership round P (L1): a match guard is a statement of its own for its
+/// temporaries. `k if len(s + "y") > 9 => ..` under `return match` left the
+/// concatenation with no release on any path (each arm returns directly).
+fn lower_guard_cond(ctx: &mut LoweringContext, g: &ast::Expr) -> Operand {
+    let inst_mark = ctx.current_instructions.len();
+    let block_mark = ctx.next_block;
+    let locals_mark = ctx.locals.len();
+    let partial_before = ctx.partial_moved_locals.clone();
+    let cond = lower_expr_to_operand(ctx, g);
+    drop_unescaped_str_temps(ctx, inst_mark, block_mark, locals_mark, &partial_before, None);
+    cond
 }
 
 /// Statement-end cleanup for string expression TEMPORARIES (leak fix).
@@ -7769,7 +7797,14 @@ fn drop_unescaped_str_temps_window(
                             // reference: an array built by push in a loop --
                             // which is how most of the stdlib builds arrays --
                             // never freed its elements.
-                            || func == "push"
+                            // Ownership round P (MS-1): only when that retain is
+                            // really in this window. A push written straight into
+                            // a join slot (a match arm, a `{ push(..) }` value)
+                            // skipped consume_call_args: the array took the temp's
+                            // own reference, so dropping it freed a live element.
+                            || (func == "push"
+                                && (mentions(&args[0], id)
+                                    || own::retains(&ctx.current_instructions[inst_mark..], id)))
                             // A USER function BORROWS its Str/Array/Map
                             // arguments -- the same contract consume_call_args
                             // already applies, which is why a NAMED heap local
@@ -15791,7 +15826,7 @@ fn lower_match_sequential(
         let cond: Option<Operand> = match (&matched, &arm.guard) {
             (Some(m), None) => Some(m.clone()),
             (None, None) => None,
-            (None, Some(g)) => Some(lower_expr_to_operand(ctx, g)),
+            (None, Some(g)) => Some(lower_guard_cond(ctx, g)),
             (Some(m), Some(g)) => {
                 // Pattern test first, then the guard in its own block so the
                 // guard only evaluates when the pattern matched.
@@ -15804,7 +15839,7 @@ fn lower_match_sequential(
                     },
                     guard_bb,
                 );
-                Some(lower_expr_to_operand(ctx, g))
+                Some(lower_guard_cond(ctx, g))
             }
         };
 
@@ -16944,7 +16979,7 @@ fn lower_match_arms(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast:
                 value: RValue::Use(subj_op.clone()),
             });
         }
-        let cond = lower_expr_to_operand(ctx, first.guard.as_deref().unwrap());
+        let cond = lower_guard_cond(ctx, first.guard.as_deref().unwrap());
         ctx.finish_block(
             Terminator::Branch {
                 cond,
@@ -17751,6 +17786,12 @@ fn lower_match_arms(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast:
                             });
                         }
                     }
+                    // Ownership round P (L3, deferred leak): a nested enum / struct
+                    // pattern's temp takes a share nothing releases, and the
+                    // bindings read out of it (`Out.W(In.X(s)) => s`) take no
+                    // reference of their own -- the share is what keeps a returned
+                    // binding alive. Dropping it needs those bindings to own their
+                    // values first (zero_holes op_nested_pattern_alias).
                     _ if is_owned_struct_ty(ctx, &field_type)
                         || is_owned_enum_ty(ctx, &field_type)
                         // An owned tuple bound by name takes its own owner like
@@ -17817,15 +17858,17 @@ fn lower_match_arms(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast:
         // The guard-true path continues into a fresh block that emits the body.
         let mut guard_release: Option<(BlockId, Vec<LocalId>, BlockId)> = None;
         if let Some(guard) = arm_guards.get(&arm_bb.0) {
-            let cond = lower_expr_to_operand(ctx, guard);
-            let body_bb = ctx.alloc_block();
-            let fail_bb = arm_fail_targets[i].unwrap_or(merge_bb);
             // Ownership round O (leak): a payload binding retained for this arm
             // (`Some(w) if c => ..`) is released when the guard is false; the
             // path to the next arm used to keep it (one str per call).
             // The block is filled once the body is lowered (`push_release_block`):
             // only a binding the body moved out loses its scope-end drop.
+            // Round P (L4): read before the guard is lowered -- a guard with `&&`
+            // ends in a later block, where the bindings' retains are not seen.
             let bound = own::retained_bindings_since(ctx, arm_scope_start);
+            let cond = lower_guard_cond(ctx, guard);
+            let body_bb = ctx.alloc_block();
+            let fail_bb = arm_fail_targets[i].unwrap_or(merge_bb);
             let else_block = if bound.is_empty() {
                 fail_bb
             } else {
@@ -21375,7 +21418,108 @@ fn vcopy_stored_value(ctx: &mut LoweringContext, e: &ast::Expr, force: bool) -> 
                 || vcopy_root_kind(ctx, root) == Some(true)
                 || ctx.write_roots.contains(root)
         });
-        return needed.then(|| vcopy_wrap(ctx, e.clone(), &ty));
+        if needed {
+            return Some(vcopy_wrap(ctx, e.clone(), &ty));
+        }
+        // Ownership round P (SWV-1): a literal tail holding a place (`if c { [ys] }
+        // else { [[9]] }`, `(ys, 1)`) stored the place's buffer bare: its
+        // components are copied as a literal bound to the holder directly is.
+        return lit_tails(ctx, e, force);
+    }
+    // Ownership round P (SWV-2): an element / field of a literal or branch value
+    // holding a place (`[x1][0]`, `[st][0]`, `(if c { [x7] } else { [] })[0]`) is
+    // that place's buffer: the projected value's components are copied first.
+    match e {
+        ast::Expr::IndexAccess { object, index, span } => {
+            let o = vcopy_stored_value(ctx, object, force)?;
+            return Some(ast::Expr::IndexAccess { object: Box::new(o), index: index.clone(), span: *span });
+        }
+        ast::Expr::FieldAccess { object, field, span } => {
+            let o = vcopy_stored_value(ctx, object, force)?;
+            return Some(ast::Expr::FieldAccess { object: Box::new(o), field: field.clone(), span: *span });
+        }
+        _ => {}
+    }
+    /// `e` (an `if` / `match` / block) with each value tail that is not a named
+    /// place rewritten by `vcopy_stored_value`; None when no tail changes.
+    fn lit_tails(ctx: &mut LoweringContext, e: &ast::Expr, force: bool) -> Option<ast::Expr> {
+        fn tail(ctx: &mut LoweringContext, t: &ast::Expr, force: bool) -> Option<ast::Expr> {
+            if matches!(t, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. } | ast::Expr::Block { .. }) {
+                return lit_tails(ctx, t, force);
+            }
+            if matches!(t, ast::Expr::Identifier { .. } | ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. })
+                && vcopy_place_root(t).is_some()
+            {
+                return None;
+            }
+            vcopy_stored_value(ctx, t, force)
+        }
+        fn block(ctx: &mut LoweringContext, b: &ast::Block, force: bool) -> Option<ast::Block> {
+            let (last, rest) = b.stmts.split_last()?;
+            let new_last = match last {
+                ast::Stmt::Expr { expr, span } => ast::Stmt::Expr { expr: tail(ctx, expr, force)?, span: *span },
+                ast::Stmt::If { condition, then_block, elif_clauses, else_block, span } => {
+                    let t = block(ctx, then_block, force);
+                    let mut changed = t.is_some();
+                    let mut elifs = Vec::with_capacity(elif_clauses.len());
+                    for (c, eb) in elif_clauses {
+                        match block(ctx, eb, force) {
+                            Some(nb) => {
+                                changed = true;
+                                elifs.push((c.clone(), nb));
+                            }
+                            None => elifs.push((c.clone(), eb.clone())),
+                        }
+                    }
+                    let el = else_block.as_ref().and_then(|eb| block(ctx, eb, force));
+                    changed |= el.is_some();
+                    if !changed {
+                        return None;
+                    }
+                    ast::Stmt::If {
+                        condition: condition.clone(),
+                        then_block: t.unwrap_or_else(|| then_block.clone()),
+                        elif_clauses: elifs,
+                        else_block: el.or_else(|| else_block.clone()),
+                        span: *span,
+                    }
+                }
+                _ => return None,
+            };
+            let mut stmts = rest.to_vec();
+            stmts.push(new_last);
+            Some(ast::Block { stmts, span: b.span })
+        }
+        match e {
+            ast::Expr::IfExpr { condition, then_branch, else_branch, span } => {
+                let t = block(ctx, then_branch, force);
+                let el = else_branch.as_ref().and_then(|b| block(ctx, b, force));
+                if t.is_none() && el.is_none() {
+                    return None;
+                }
+                Some(ast::Expr::IfExpr {
+                    condition: condition.clone(),
+                    then_branch: t.unwrap_or_else(|| then_branch.clone()),
+                    else_branch: el.or_else(|| else_branch.clone()),
+                    span: *span,
+                })
+            }
+            ast::Expr::MatchExpr { subject, arms, span } => {
+                let mut changed = false;
+                let mut out = Vec::with_capacity(arms.len());
+                for a in arms {
+                    let mut arm = a.clone();
+                    if let Some(b) = tail(ctx, &a.body, force) {
+                        changed = true;
+                        arm.body = Box::new(b);
+                    }
+                    out.push(arm);
+                }
+                changed.then(|| ast::Expr::MatchExpr { subject: subject.clone(), arms: out, span: *span })
+            }
+            ast::Expr::Block { block: b, span } => Some(ast::Expr::Block { block: block(ctx, b, force)?, span: *span }),
+            _ => None,
+        }
     }
     let mut changed = false;
     let mut visit = |ctx: &mut LoweringContext, c: &ast::Expr| -> ast::Expr {

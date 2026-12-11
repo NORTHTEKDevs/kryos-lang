@@ -146,7 +146,7 @@ fn is_unnamed(ctx: &LoweringContext, l: LocalId) -> bool {
 }
 
 /// Does `insts` hold a retain call whose sole argument is `l`?
-fn retains(insts: &[Instruction], l: LocalId) -> bool {
+pub(super) fn retains(insts: &[Instruction], l: LocalId) -> bool {
     insts.iter().any(|i| {
         matches!(i, Instruction::Assign { value: RValue::Call { func, args }, .. }
             if (func.contains("_retain") || func == "kryos_fn_retain")
@@ -222,7 +222,8 @@ pub(super) fn push_release_block(ctx: &mut LoweringContext, rel: BlockId, bound:
 
 /// Ownership round O (leak): is `x` (in the tail window `insts`, or a plain
 /// copy of such a local) the result of `push(r, v)` whose lowering retained the
-/// receiver `r` in the instruction right before the call? That result is `r`'s
+/// receiver `r` right before the call (consume_call_args: the receiver retain,
+/// then the element's when it is a heap value)? That result is `r`'s
 /// buffer with a reference the tail already took; retaining the join slot again
 /// kept one array per call (`match i { _ if c => xs, _ => push(xs, 4) }`).
 pub(super) fn push_took_receiver(insts: &[Instruction], mut x: LocalId) -> bool {
@@ -234,7 +235,7 @@ pub(super) fn push_took_receiver(insts: &[Instruction], mut x: LocalId) -> bool 
             Instruction::Assign { value: RValue::Use(Operand::Local(y)), .. } => x = *y,
             Instruction::Assign { value: RValue::Call { func, args }, .. } if func == "push" => {
                 return at > 0
-                    && matches!(args.first(), Some(Operand::Local(r)) if retains(&insts[at - 1..at], *r));
+                    && matches!(args.first(), Some(Operand::Local(r)) if retains(&insts[at.saturating_sub(2)..at], *r));
             }
             _ => return false,
         }
