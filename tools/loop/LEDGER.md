@@ -14553,3 +14553,16 @@ Per the finish plan the round-by-round loop stops here: r52's findings are folde
 - Ruling: `v += e` on str desugars to `v = v + e` -- cost if wrong: none for semantics (same value); the old string is now released.
 - Ruling: fn-field struct copy / tuple-from-pattern leaks deferred -- cost if wrong: memory growth proportional to such copies; no safety or value impact.
 - Clean-round counter: 0. Round R dispatched.
+
+## 2026-12-11 Task 7 round R closed (commit 41903fd4)
+- Findings (opus verifier): 1 MS / 0 SWV / 0 CAP, reproduced on JIT, Cranelift AOT and LLVM AOT and fixed inside the model:
+  - OR MS-1: a nested push as an if / match / block value whose outer element reassigns the inner receiver (`push(push(ws, "a"), { ws = ["q"]  "b" })`) freed the array before the join slot took its reference. join_into_slot now places the slot's retain right after the slot's write.
+- Leaks fixed: L-1 a join value pushing onto its own receiver assigned back (`xs = { push(xs, s) }`, if / match forms, and the global form `G = if .. { push(G, s) } ..`, found while re-checking the verifier's probes); L-2 a field store reading the same struct (`h.s = h.s + e`, `h.s += e`); L-3 a guarded arm binding a struct / enum payload kept its share when the guard failed.
+- Not a finding: p16 closure in-place push (documented gotcha 22).
+- Rows: zero_holes or_nested_push_join_reassign (red on all 3 backends before); matrix or_nested_push_join, or_join_self_push_assign, or_field_str_concat, or_guard_struct_payload (each leaked before).
+- Gates: matrix 222/222 x 3 legs (3 known red); zero_holes 984 PASS 0 FAIL; chain rc0=24; extra gates 10/10 rc=0; backend_divergence_pins PASS (alias-refcount pin on JIT and AOT).
+- Ruling: the join-slot retain goes right after the slot's write -- cost if wrong: none for semantics (the retain only moves ahead of releases).
+- Ruling: an owned join slot assigned back to its receiver releases the old value unconditionally (locals and globals) -- cost if wrong: a slot misclassified as owned double frees; pinned by or_join_self_push_assign and or_nested_push_join.
+- Ruling: the field-store hold-back in the temp pass is limited to the store's own protocol reads -- cost if wrong: the old aliasing corruption returns; guarded by the backend_divergence_pins alias-refcount pin.
+- Ruling: the guard-fail release covers bindings shared through kryos_struct_share -- cost if wrong: double free on the guard-fail path; pinned by or_guard_struct_payload.
+- Clean-round counter: 0. Round S dispatched.
