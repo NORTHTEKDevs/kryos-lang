@@ -14538,3 +14538,18 @@ Per the finish plan the round-by-round loop stops here: r52's findings are folde
 - Ruling: literal tails and projections of literals that hold a place are copied when the holder is written -- cost if wrong: one extra copy per such value (time, not correctness).
 - Ruling: L2 / L3 deferred as leaks -- cost if wrong: memory growth proportional to matches on nested patterns / tuple-in-enum payloads; no safety or value impact.
 - Clean-round counter: 0. Round Q dispatched.
+
+## 2026-12-11 Task 7 round Q closed (commit 244f6925)
+- Findings (opus verifier): 1 MS / 0 SWV / 0 CAP, reproduced on JIT, Cranelift AOT and LLVM AOT and fixed inside the model:
+  - OQ MS-1: `push(arr, <named str / map>)` as a match arm or block value never gave the element the array's reference (double free; an Option payload read back empty). push_tail_elem now covers every join-slot push.
+- SWV found by the implementer (pre-existing, not from round Q): a top-level struct pattern in `for` (`for P { q, s, n } in ps`) bound nothing; every field read 0 / "" / []. Now bound like the tuple-element case.
+- Leaks fixed: push result retained after the call (push_took_receiver), sequential-arm temp sweep, struct-pattern str/array/map bindings, nested `ys = push(push(ys, a), b)`, `str +=` on locals and globals, for-tuple struct pattern (OB-6 path).
+- Deferred (leaks only): struct with a `fn` field copied or read into another literal keeps the closure's captures; tuple built from struct-pattern bindings and destructured by `let` keeps the tuple.
+- Rows: zero_holes oq_push_arm_named_elem (red before), oq_for_struct_pattern (read 0 before); matrix oq_push_arm_release, oq_for_struct_pattern.
+- Gates: matrix 218/218 x 3 legs (3 known red); zero_holes 983 PASS 0 FAIL; chain rc0=24; extra gates 10/10 rc=0 (9 doc/decl/concurrency gates + kryos-rt tests).
+- Ruling: push_tail_elem applies to every join-slot push (block tails, sequential and switch arm values, block-expression tails) -- cost if wrong: an element pushed through a join slot that already retained leaks once.
+- Ruling: struct-pattern str/array/map bindings own their field read, including for-loop paths -- cost if wrong: a binding returned out of a scope that also drops it would double free; covered by oq_for_struct_pattern (return from loop) and ob_leak_for_struct_pat.
+- Ruling: the nested push skips the second retain only when its result is assigned back to the inner push's root -- cost if wrong: one leaked array per such statement.
+- Ruling: `v += e` on str desugars to `v = v + e` -- cost if wrong: none for semantics (same value); the old string is now released.
+- Ruling: fn-field struct copy / tuple-from-pattern leaks deferred -- cost if wrong: memory growth proportional to such copies; no safety or value impact.
+- Clean-round counter: 0. Round R dispatched.
