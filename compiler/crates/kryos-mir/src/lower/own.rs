@@ -226,6 +226,9 @@ pub(super) fn push_release_block(ctx: &mut LoweringContext, rel: BlockId, bound:
 /// then the element's when it is a heap value)? That result is `r`'s
 /// buffer with a reference the tail already took; retaining the join slot again
 /// kept one array per call (`match i { _ if c => xs, _ => push(xs, 4) }`).
+/// Round Q (leak): a push lowered as an ordinary call into a temp the arm then
+/// copies (`w => push(ys, w)`, `Some(w) => { push(ys, w) }`) retains its
+/// RESULT right after the call instead; that reference is the same one.
 pub(super) fn push_took_receiver(insts: &[Instruction], mut x: LocalId) -> bool {
     for _ in 0..4 {
         let Some(at) = insts.iter().rposition(|i| matches!(i, Instruction::Assign { dest, .. } if *dest == x)) else {
@@ -234,13 +237,26 @@ pub(super) fn push_took_receiver(insts: &[Instruction], mut x: LocalId) -> bool 
         match &insts[at] {
             Instruction::Assign { value: RValue::Use(Operand::Local(y)), .. } => x = *y,
             Instruction::Assign { value: RValue::Call { func, args }, .. } if func == "push" => {
-                return at > 0
+                let before = at > 0
                     && matches!(args.first(), Some(Operand::Local(r)) if retains(&insts[at.saturating_sub(2)..at], *r));
+                let after = retains(&insts[at + 1..(at + 2).min(insts.len())], x);
+                return before || after;
             }
             _ => return false,
         }
     }
     false
+}
+
+/// Round Q: is `t` (in the window `insts`) the result of `push(r, ..)` whose
+/// lowering retained the receiver `r` right before the call? `t` then holds a
+/// reference of its own (the operand path's push result).
+pub(super) fn push_result_owned(insts: &[Instruction], t: LocalId) -> bool {
+    let Some(at) = insts.iter().rposition(|i| matches!(i, Instruction::Assign { dest, .. } if *dest == t)) else {
+        return false;
+    };
+    matches!(&insts[at], Instruction::Assign { value: RValue::Call { func, args }, .. } if func == "push"
+        && matches!(args.first(), Some(Operand::Local(r)) if retains(&insts[at.saturating_sub(2)..at], *r)))
 }
 
 /// Is `rv` a `push` onto an owned unnamed temp (`push([5, 6], 3)`)? Its value

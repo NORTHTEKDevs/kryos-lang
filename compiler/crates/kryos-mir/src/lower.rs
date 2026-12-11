@@ -6228,7 +6228,10 @@ fn move_push_temp_tail(ctx: &mut LoweringContext, expr: &ast::Expr) {
             matches!(i, Instruction::Assign { value: RValue::Call { func, args }, .. }
                 if func.contains("retain") && matches!(args.as_slice(), [Operand::Local(a)] if *a == t))
         });
-        if retained {
+        // Round Q (leak): a receiver that is an inner push's result holds the
+        // reference that push took (`if c { push(push(ys, "a"), "b") } ..`);
+        // the slot has its own, so it is released like a retained receiver.
+        if retained || own::push_result_owned(&insts[..at], t) {
             // ... and released here when that path emitted no release of its
             // own (a guarded or struct-pattern arm leaked it, ~85 B a time).
             if !insts[at + 1..].iter().any(|i| matches!(i, Instruction::Drop { local } if *local == t)) {
@@ -6346,6 +6349,24 @@ fn env_owned_copy(ctx: &LoweringContext, op: &Operand) -> Option<RValue> {
     })
 }
 
+/// Ownership rounds P / Q (MS-1): a builtin `push` written straight into a
+/// join slot (a block tail, a match arm value) skips the call-site
+/// consume_call_args, so its element never took the array's reference: a
+/// named element (`1 => push(ys, s)`) was freed by the array and by its owner.
+/// The element goes through the push contract; the receiver stays with
+/// retain_push_tail (the slot stands in for it, so it is skipped).
+fn push_tail_elem(ctx: &mut LoweringContext, rv: &RValue, result_local: LocalId) {
+    if let RValue::Call { func, args } = rv {
+        if func == "push"
+            && args.len() == 2
+            && (!ctx.user_fn_names.contains("push") || ctx.builtin_fn_names.contains("push"))
+        {
+            let elem = [Operand::Local(result_local), args[1].clone()];
+            consume_call_args(ctx, result_local, "push", &elem);
+        }
+    }
+}
+
 fn lower_block_as_value(ctx: &mut LoweringContext, stmts: &[ast::Stmt], result_local: LocalId) {
     if stmts.is_empty() {
         own::join_unsure(ctx, result_local);
@@ -6371,15 +6392,7 @@ fn lower_block_as_value(ctx: &mut LoweringContext, stmts: &[ast::Stmt], result_l
             // (`if c { push(ys, "m" + s) } ..` held a freed str). The element
             // goes through the push contract; the receiver stays with
             // retain_push_tail (the slot stands in for it, so it is skipped).
-            if let RValue::Call { func, args } = &rv {
-                if func == "push"
-                    && args.len() == 2
-                    && (!ctx.user_fn_names.contains("push") || ctx.builtin_fn_names.contains("push"))
-                {
-                    let elem = [Operand::Local(result_local), args[1].clone()];
-                    consume_call_args(ctx, result_local, "push", &elem);
-                }
-            }
+            push_tail_elem(ctx, &rv, result_local);
             ctx.emit(Instruction::Assign {
                 dest: result_local,
                 value: rv,
@@ -12206,7 +12219,10 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     // `G += ys` on a global array is `G = G + ys`
                                     // (an integer add of the two handles crashed
                                     // the JIT and failed the LLVM build).
-                                    if *op == ast::AssignOp::AddAssign && matches!(mir_ty, MirType::Array(_, _)) {
+                                    // Round Q (leak): `G += "x"` on a global str is
+                                    // `G = G + "x"` too (the old string was never
+                                    // released).
+                                    if *op == ast::AssignOp::AddAssign && matches!(mir_ty, MirType::Array(_, _) | MirType::Str) {
                                         let sp = target.span();
                                         let synthetic = ast::Stmt::Assign {
                                             target: target.clone(),
@@ -12256,9 +12272,13 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 .locals
                                 .iter()
                                 .any(|l| l.id == dest && matches!(l.ty, MirType::Array(_, _)));
+                            // Round Q (leak): `v += "x"` on a str is `v = v + "x"`
+                            // as well: the bare BinOp overwrote `v` without
+                            // releasing the old string (one per execution).
+                            let dest_is_str = ctx.locals.iter().any(|l| l.id == dest && matches!(l.ty, MirType::Str));
                             if *op == ast::AssignOp::AddAssign
-                                && dest_is_array
-                                && matches!(infer_expr_type(ctx, value), MirType::Array(_, _))
+                                && ((dest_is_array && matches!(infer_expr_type(ctx, value), MirType::Array(_, _)))
+                                    || (dest_is_str && matches!(infer_expr_type(ctx, value), MirType::Str)))
                             {
                                 let sp = target.span();
                                 let synthetic = ast::Stmt::Assign {
@@ -13740,7 +13760,10 @@ fn lower_for(
                             matches!(l.ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. }),
                         )
                     };
-                    if named && counted && ctx.borrowed_locals.remove(&id.0) {
+                    // bind_struct_pattern no longer marks these borrowed
+                    // (round Q); every named counted binding it made is owned.
+                    if named && counted {
+                        ctx.borrowed_locals.remove(&id.0);
                         owned.push(id);
                     }
                 }
@@ -13750,6 +13773,30 @@ fn lower_for(
     let mut owned_leaves: Vec<LocalId> = Vec::new();
     if let ast::Pattern::Tuple { elements, .. } = pattern {
         bind_for_tuple(ctx, loop_var, &elem_type_for_destructure, elements, &mut owned_leaves);
+    }
+    // A top-level struct pattern (`for P { q, s, n } in ps`) bound nothing:
+    // every field read 0 / "" / an empty array on both backends (round Q,
+    // found with the for-pattern leak). Bind it like the tuple-element case;
+    // the str / array / map bindings own their field read and are released
+    // each iteration.
+    if let ast::Pattern::Struct { name: sname, fields, .. } = pattern {
+        let resolved = match (&elem_type_for_destructure, sname.is_empty()) {
+            (_, false) => sname.clone(),
+            (MirType::Struct(n), true) => n.clone(),
+            _ => String::new(),
+        };
+        let mut acc = None;
+        let mark = ctx.locals.len();
+        bind_struct_pattern(ctx, loop_var, &resolved, fields, &mut acc);
+        for i in mark..ctx.locals.len() {
+            let l = &ctx.locals[i];
+            let counted = matches!(l.ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. });
+            if l.name.is_some() && counted {
+                let id = l.id;
+                ctx.borrowed_locals.remove(&id.0);
+                owned_leaves.push(id);
+            }
+        }
     }
     // Rule 4: the loop bindings over an iterable that holds the caller's
     // storage (`for p in [p]`, `for x in p`) carry the caller origin, so a
@@ -15558,7 +15605,12 @@ fn bind_struct_pattern(
             }
             ast::Pattern::Ident { name, mutable, .. } => {
                 let bound = ctx.alloc_local(Some(name.clone()), fty.clone(), *mutable);
-                if !is_copy_type(ctx, &fty) {
+                // Round Q (leak): a str / array / map field read takes its own
+                // reference (producer table, own.rs), so the binding owns it
+                // and drops it at scope end (`P { s, n } => len(s)` kept one
+                // str per match). Other field types stay borrowed.
+                let owns_read = matches!(fty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. });
+                if !is_copy_type(ctx, &fty) && !owns_read {
                     ctx.borrowed_locals.insert(bound.0);
                 }
                 ctx.emit(Instruction::Assign {
@@ -15864,6 +15916,9 @@ fn lower_match_sequential(
         own::box_bindings_since(ctx, arm_locals_mark);
         let arm_partial_before = ctx.partial_moved_locals.clone();
         let arm_mark = own::mark(ctx);
+        let body_inst_mark = ctx.current_instructions.len();
+        let body_block_mark = ctx.next_block;
+        let body_locals_mark = ctx.locals.len();
         let body_val = lower_expr_to_operand(ctx, &arm.body);
         retain_global_arm(ctx, &arm.body, &body_val);
         // If the arm body MOVES a non-copy local into the result (e.g. a block
@@ -15892,6 +15947,7 @@ fn lower_match_sequential(
                 RValue::Use(body_val)
             }
         };
+        push_tail_elem(ctx, &arm_value, result_local);
         ctx.emit(Instruction::Assign {
             dest: result_local,
             value: arm_value,
@@ -15903,6 +15959,17 @@ fn lower_match_sequential(
         }
         retain_push_tail(ctx, &arm.body, result_local, usize::MAX);
         share_temp_read_tail(ctx, &arm.body, result_local, &arm_partial_before);
+        // Round Q (leak): the statement-end cleanup the switch-path arms get
+        // (`n if n >= 0 => push(ys, "m" + to_string(i))` kept both strs).
+        drop_unescaped_str_temps(
+            ctx,
+            body_inst_mark,
+            body_block_mark,
+            body_locals_mark,
+            &arm_partial_before,
+            None,
+        );
+        move_push_temp_tail(ctx, &arm.body);
         own::join_into_slot(ctx, result_local, arm_mark);
         ctx.finish_block(Terminator::Goto(merge_bb), next_bb);
         if let Some(rel) = release_bb {
@@ -17012,6 +17079,7 @@ fn lower_match_arms(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast:
                 RValue::Use(body_val)
             }
         };
+        push_tail_elem(ctx, &arm_value, result_local);
         ctx.emit(Instruction::Assign {
             dest: result_local,
             value: arm_value,
@@ -17933,6 +18001,7 @@ fn lower_match_arms(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast:
             None
         }
         .unwrap_or(arm_rvalue);
+        push_tail_elem(ctx, &arm_rvalue, result_local);
         ctx.emit(Instruction::Assign {
             dest: result_local,
             value: arm_rvalue,
@@ -18024,6 +18093,7 @@ fn lower_match_arms(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast:
             None
         }
         .unwrap_or(arm_rvalue);
+        push_tail_elem(ctx, &arm_rvalue, result_local);
         ctx.emit(Instruction::Assign {
             dest: result_local,
             value: arm_rvalue,
@@ -18106,6 +18176,29 @@ fn lower_match_arms(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast:
 // Expression type inference
 // ---------------------------------------------------------------------------
 
+/// Is `t` an unnamed temporary holding the result of `push(root, ..)` that
+/// took its own reference right before the call (the operand path's receiver
+/// retain), with `root == dest`? Then `dest = push(t, v)` hands `dest` its old
+/// buffer back: the reassignment's release_if_ne skips the same pointer, so
+/// `dest` keeps its own reference and the temporary releases the one it took.
+fn nested_push_onto(ctx: &LoweringContext, t: LocalId, dest: LocalId) -> bool {
+    if !ctx.locals.iter().any(|l| l.id == t && l.name.is_none()) {
+        return false;
+    }
+    let insts = &ctx.current_instructions;
+    let Some(at) = insts.iter().rposition(|i| matches!(i, Instruction::Assign { dest, .. } if *dest == t)) else {
+        return false;
+    };
+    match &insts[at] {
+        Instruction::Assign { value: RValue::Call { func, args }, .. } if func == "push" => match args.first() {
+            Some(Operand::Local(r)) if *r == dest => own::retains(&insts[at.saturating_sub(2)..at], *r),
+            Some(Operand::Local(r)) => nested_push_onto(ctx, *r, dest),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// Mark non-copy (str / enum) call arguments as consumed so scope cleanup
 /// won't emit a double-free after the callee takes ownership.
 ///
@@ -18182,6 +18275,14 @@ fn consume_call_args(ctx: &mut LoweringContext, dest: LocalId, func: &str, args:
         }
         if let Operand::Local(local_id) = arg {
             if *local_id == dest {
+                continue;
+            }
+            // Round Q (leak): `ys = push(push(ys, "a"), "b")` gives `ys` its own
+            // buffer back (the reassignment's release_if_ne skips the same
+            // pointer), so the outer push takes no reference for its result;
+            // the inner temporary releases the one it took. A second retain
+            // kept one array per statement.
+            if push_like && arg_idx == 0 && nested_push_onto(ctx, *local_id, dest) {
                 continue;
             }
             let local_ty = ctx
@@ -25976,6 +26077,9 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                                 .is_some_and(|pos| pos >= scope_start)
                         );
                         let push_on_temp = matches!(&rv, RValue::Call { func, .. } if func == "push") && !inner_push_target;
+                        // Round Q (MS-1): the element takes the array's reference
+                        // here too (`Some(w) => { push(ys, w) }`, a `w =>` arm).
+                        push_tail_elem(ctx, &rv, tmp);
                         ctx.emit(Instruction::Assign {
                             dest: tmp,
                             value: rv,
