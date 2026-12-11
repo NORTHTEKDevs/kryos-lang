@@ -14479,3 +14479,16 @@ Per the finish plan the round-by-round loop stops here: r52's findings are folde
 - Ruling: a match subject that is not a place or a call and not copy is bound by a hidden `let` (zero-width span) and dropped after the match -- cost if wrong: an extra copy/retain of the subject (performance), never a missing or double release (KRYOS_FREE_DIAG checked).
 - Ruling: the element self-store leak is deferred with the round C field-store equal-pointer case (same store protocol; fixing it means changing how every store releases the old value) -- cost if wrong: one leaked reference per self-store, no memory-safety impact.
 - Clean-round counter: 0. Round M dispatched.
+
+## 2026-12-10 Task 7 round M closed (commit 1613b15f)
+- Findings (opus verifier, reproduced): 2 MS.
+  - OM MS-1: whole-subject bind of a str / map (`match s { t => t }`) had no reference of its own: named local -> double free (KRYOS_FREE_DIAG); built subject (round L hidden temp) -> value freed at match end, read back "" / 0, JIT and AOT.
+  - OM MS-2: trait method declared `-> !` accepted a returning impl; calls via bound / `dyn` typed `!`, integer landed in array / str slot (segfault, wrong length).
+- Found while fixing: the named-local str / map double free predates round L (wider than reported); struct / enum / tuple / array / Option subjects were already correct.
+- Red evidence: probes t7m/p01-p07, p10 (wrong values / dbl>0), n01 (wrong len), n02 (segfault) before the fix.
+- Fix: lower_match `named_heap` rewrite -> each whole-bind arm on a named str / array / map becomes `_ => { let t = s; body }` (guards too); check.rs `never_mismatch` -> E0100.
+- Rows: zero_holes om_whole_bind_named, om_trait_never_impl, om_trait_never_dyn; matrix om_whole_bind_named (NITER=300, 48720). Leak probe flat at N=200/400, dbl=0; JIT == LLVM.
+- Gates: matrix 212/212 x 3 legs (3 known red); zero_holes 975 PASS 0 FAIL; chain rc0=24; extra gates PASS.
+- Ruling: whole binds of a named str / array / map take their own reference via `let t = s` -- one rule with the `__ws` call-result path -- cost if wrong: one extra retain/release per whole-bind arm.
+- Ruling: a `-> !` trait method requires a `-> !` impl; a diverging impl of a returning method stays legal -- cost if wrong: an impl that returns under a `-> !` trait method is now rejected (E0100).
+- Clean-round counter: 0. Round N dispatched.
