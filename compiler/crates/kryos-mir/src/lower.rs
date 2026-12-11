@@ -6284,7 +6284,13 @@ fn retain_push_tail(ctx: &mut LoweringContext, expr: &ast::Expr, result: LocalId
             .filter(|&pos| pos >= scope_start)
             .map(|pos| ctx.locals[pos].id);
         if let Some(id) = own {
-            ctx.dropped_locals.insert(id.0);
+            // Ownership round S (leak L1): a join slot takes its own reference
+            // of a `push` tail (join_into_slot: push returns its receiver), so
+            // the block local keeps its scope-end drop; moving it in as well
+            // kept one array per call (`if c { let t = xs  push(t, v) } ..`).
+            if !own::is_join_slot(ctx, result) {
+                ctx.dropped_locals.insert(id.0);
+            }
             return;
         }
     }
@@ -11925,7 +11931,12 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 && !obj_is_tuple
                             {
                                 let old_tmp = ctx.alloc_temp(field_ty.clone());
-                                let obj_op = lower_expr_to_operand(ctx, object);
+                                // Ownership round S (leak L2): reading the old value
+                                // is not a move out of the struct (`o.h.f = ..` read
+                                // `o.h`, and the mark suppressed `o`'s drop).
+                                let before = ctx.partial_moved_locals.clone();
+                                let obj_op = old_place_operand(ctx, object);
+                                ctx.partial_moved_locals = before;
                                 ctx.emit(Instruction::Assign {
                                     dest: old_tmp,
                                     value: RValue::Field { object: obj_op, field: field.clone() },
@@ -11946,7 +11957,12 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 {
                                     lower_expr_to_rvalue(ctx, target)
                                 } else {
-                                    let obj_op = lower_expr_to_operand(ctx, object);
+                                    // Ownership round S (leak L2): reading the old
+                                    // value through `o.h` is not a move out of `o`
+                                    // (`o.h.a = "x"` kept all of `o` per store).
+                                    let before = ctx.partial_moved_locals.clone();
+                                    let obj_op = old_place_operand(ctx, object);
+                                    ctx.partial_moved_locals = before;
                                     RValue::Field {
                                         object: obj_op,
                                         field: field.clone(),
@@ -12059,7 +12075,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             {
                                 let before = ctx.partial_moved_locals.clone();
                                 let old_tmp = ctx.alloc_temp(field_ty.clone());
-                                let obj_op = lower_expr_to_operand(ctx, object);
+                                let obj_op = old_place_operand(ctx, object);
                                 ctx.emit(Instruction::Assign {
                                     dest: old_tmp,
                                     value: RValue::Field {
@@ -21041,8 +21057,11 @@ fn vcopy_rewrite_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> bool {
 }
 
 /// `match` arms whose bindings the value-copy rule copies start with the
-/// copies (a guard still reads the matched value itself). None when no arm
-/// changes.
+/// copies. Ownership round S (MS-1 / SWV-1): a guard that names a copied
+/// binding gets its own copies too (`E.A(mut p) if { p.s = ..  false }`
+/// wrote the matched value itself, and on LLVM freed its str twice); the
+/// guard's writes stay in the guard and the body starts from the matched
+/// value. None when no arm changes.
 fn vcopy_rewrite_arms(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::MatchArm]) -> Option<Vec<ast::MatchArm>> {
     let subject_ty = infer_expr_type(ctx, subject);
     let mut changed = false;
@@ -21056,11 +21075,31 @@ fn vcopy_rewrite_arms(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[as
         }
         changed = true;
         let sp = arm.span;
+        let guard = arm.guard.as_ref().map(|g| {
+            let mut named: HashSet<&str> = HashSet::new();
+            vc_walk_expr(g, &mut |e| {
+                if let ast::Expr::Identifier { name, .. } = e {
+                    named.insert(name.as_str());
+                }
+                true
+            });
+            let mut gstmts: Vec<ast::Stmt> = copies
+                .iter()
+                .filter(|s| matches!(s, ast::Stmt::Let { name, .. } if named.contains(name.as_str())))
+                .cloned()
+                .collect();
+            if gstmts.is_empty() {
+                return g.clone();
+            }
+            let gsp = g.span();
+            gstmts.push(ast::Stmt::Expr { expr: (**g).clone(), span: gsp });
+            Box::new(ast::Expr::Block { block: ast::Block { stmts: gstmts, span: gsp }, span: gsp })
+        });
         let mut stmts = copies;
         stmts.push(ast::Stmt::Expr { expr: (*arm.body).clone(), span: sp });
         out.push(ast::MatchArm {
             pattern: arm.pattern.clone(),
-            guard: arm.guard.clone(),
+            guard,
             body: Box::new(ast::Expr::Block { block: ast::Block { stmts, span: sp }, span: sp }),
             span: sp,
         });
@@ -22375,6 +22414,52 @@ fn a20_reroot(e: &ast::Expr, depth: usize, root: &ast::Expr) -> ast::Expr {
             span: *span,
         },
         _ => root.clone(),
+    }
+}
+
+/// Ownership round S (leak L3): the old value of a field store is read through
+/// the place the store writes. A map element (`ms["k"].s = ..`, `ms["k"].h.s = ..`)
+/// is the raw entry the store itself fetches (the statement inserted the key
+/// first), so the read adds none of the has / default branches that stopped the
+/// statement's temp pass (`ms["k"].s = ms["k"].s + "x"` kept the field read,
+/// `ms["k"].s = "x" + to_string(k)` the to_string temp). Other places lower as
+/// before.
+fn old_place_operand(ctx: &mut LoweringContext, object: &ast::Expr) -> Operand {
+    fn on_map_entry(ctx: &mut LoweringContext, e: &ast::Expr) -> bool {
+        match e {
+            ast::Expr::IndexAccess { object: coll, .. } => matches!(infer_expr_type(ctx, coll), MirType::Map { .. }),
+            ast::Expr::FieldAccess { object: inner, .. } => {
+                matches!(infer_expr_type(ctx, inner), MirType::Struct(_)) && on_map_entry(ctx, inner)
+            }
+            _ => false,
+        }
+    }
+    if !on_map_entry(ctx, object) {
+        return lower_expr_to_operand(ctx, object);
+    }
+    match object {
+        ast::Expr::IndexAccess { object: coll, index, .. } => {
+            let MirType::Map { value, .. } = infer_expr_type(ctx, coll) else {
+                return lower_expr_to_operand(ctx, object);
+            };
+            let map_op = lower_expr_to_operand(ctx, coll);
+            let key_op = lower_expr_to_operand(ctx, index);
+            let get_fn = if infer_expr_type(ctx, index) == MirType::Str { "kryos_map_get_str" } else { "kryos_map_get" };
+            let t = ctx.alloc_temp(*value);
+            ctx.emit(Instruction::Assign {
+                dest: t,
+                value: RValue::Call { func: get_fn.to_string(), args: vec![map_op, key_op] },
+            });
+            Operand::Local(t)
+        }
+        ast::Expr::FieldAccess { object: inner, field, .. } => {
+            let base = old_place_operand(ctx, inner);
+            let fty = infer_expr_type(ctx, object);
+            let t = ctx.alloc_temp(fty);
+            ctx.emit(Instruction::Assign { dest: t, value: RValue::Field { object: base, field: field.clone() } });
+            Operand::Local(t)
+        }
+        _ => lower_expr_to_operand(ctx, object),
     }
 }
 
@@ -25532,7 +25617,32 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             }
 
             let obj_ty = infer_expr_type(ctx, object);
+            // Ownership round S (leak L2): the intermediate read of a place chain
+            // (`o.h` in `o.h.a`, `o.h.n`) is not a move out of `o` when the final
+            // field is a copy or a retained str / array / map read; its mark
+            // suppressed `o`'s drop (`o.h.n = len(o.h.a)` kept all of `o`).
+            let chain_read = matches!(object.as_ref(), ast::Expr::FieldAccess { .. }) && {
+                let mut root = object.as_ref();
+                while let ast::Expr::FieldAccess { object: inner, .. } = root {
+                    root = inner.as_ref();
+                }
+                let fty = match &obj_ty {
+                    MirType::Struct(sn) => ctx
+                        .struct_defs
+                        .get(sn.as_str())
+                        .and_then(|fs| fs.iter().find(|(n, _)| n == field.as_str()).map(|(_, t)| t.clone())),
+                    _ => None,
+                };
+                matches!(root, ast::Expr::Identifier { .. })
+                    && fty.is_some_and(|t| {
+                        matches!(t, MirType::Str | MirType::Array(_, _) | MirType::Map { .. }) || is_copy_type(ctx, &t)
+                    })
+            };
+            let partial_before_chain = chain_read.then(|| ctx.partial_moved_locals.clone());
             let obj = lower_expr_to_operand(ctx, object);
+            if let Some(before) = partial_before_chain {
+                ctx.partial_moved_locals = before;
+            }
 
             // A field read off an if / match whose every branch hands the
             // hidden result slot a fresh struct (A17): the operand copy of that

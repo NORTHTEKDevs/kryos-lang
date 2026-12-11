@@ -399,6 +399,12 @@ pub(super) fn begin_join(ctx: &mut LoweringContext, slot: LocalId) {
     }
 }
 
+/// Is `slot` the result slot of a join being lowered (its tails go through
+/// `join_into_slot`)?
+pub(super) fn is_join_slot(ctx: &LoweringContext, slot: LocalId) -> bool {
+    ctx.own.join_slots.contains_key(&slot.0)
+}
+
 /// A path that reaches the join without writing `slot` in a way this model
 /// can classify.
 pub(super) fn join_unsure(ctx: &mut LoweringContext, slot: LocalId) {

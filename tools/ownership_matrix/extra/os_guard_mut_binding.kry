@@ -1,0 +1,52 @@
+// Ownership round S (MS-1 / SWV-1): a `mut` binding written in a match guard
+// writes the guard's own copy (failed and successful guards, enum payloads,
+// Option payloads and tuple elements); the matched value never changes.
+use std::option::{Option, Some, None}
+
+struct P { s: str, xs: [i64] }
+enum E {
+    A(P),
+    B(i64),
+}
+
+fn f1(k: i64) -> i64 {
+    let e = E.A(P { s: "p" + to_string(k), xs: [k, 1] })
+    let r = match e {
+        E.A(mut p) if { p.s = "c" + to_string(k)  p.xs = push(p.xs, k)  k < 0 } => 0,
+        E.A(mut p) if { p.s = p.s + "!"  k % 2 == 0 } => len(p.s) + 100,
+        E.A(p) => len(p.s),
+        E.B(n) => n,
+    }
+    let back = match e { E.A(p) => len(p.s) + len(p.xs), E.B(n) => n }
+    return r + back
+}
+
+fn f2(k: i64) -> i64 {
+    let o: Option<[str]> = Some(["a" + to_string(k), "b"])
+    let r = match o {
+        Some(mut xs) if { xs[0] = "z"  xs = push(xs, "q" + to_string(k))  false } => 0,
+        Some(xs) => len(xs) + len(xs[0]),
+        None() => 0,
+    }
+    let t = (P { s: "t" + to_string(k), xs: [k] }, 3)
+    let c = match t {
+        (mut q, n) if { q.s = "tup" + to_string(k)  n > 5 } => 0,
+        (q, n) => len(q.s) + n,
+    }
+    return r + c + len(t.0.s)
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut t = 0
+    let mut n = 0
+    while n < it {
+        t = t + f1(n) + f2(n)
+        n = n + 1
+    }
+    println(t)
+}

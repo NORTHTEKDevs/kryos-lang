@@ -1,0 +1,55 @@
+// expect-out: 2 p1/1 | 1 [1, 2] | A1 t1 3 1 | t1 | 9 p1 | p1
+// Ownership round S (MS-1 / SWV-1): a `mut` pattern binding written inside a
+// match guard wrote the matched value itself (the arm's copy came after the
+// guard): an immutable enum / Option / tuple changed under a failed guard
+// (JIT, Cranelift AOT), and on LLVM AOT the tuple's str was freed twice.
+// A guard's writes to a binding stay in the guard: the matched value is
+// never changed and the arm body starts from the matched value.
+use std::option::{Option, Some, None}
+
+struct P { s: str, xs: [i64] }
+enum E {
+    A(P),
+    B(i64),
+}
+
+fn main() {
+    let k = len(args())
+    let e = E.A(P { s: "p" + to_string(k), xs: [k, 1] })
+    let r = match e {
+        E.A(mut p) if { p.s = "changed"  p.xs[0] = 99  false } => 0,
+        E.A(p) => len(p.s),
+        E.B(n) => n,
+    }
+    let after = match e { E.A(p) => p.s + "/" + to_string(p.xs[0]), E.B(n) => "" }
+    println("{r} {after}")
+
+    let o: Option<[i64]> = Some([k, 2])
+    let c2 = match o {
+        Some(mut xs) if { xs[0] = 55  xs = push(xs, 7)  false } => 0,
+        Some(xs) => xs[0],
+        None() => 0 - 1,
+    }
+    let seen = match o { Some(xs) => to_string(xs), None() => "" }
+    println("{c2} {seen}")
+
+    let t = (P { s: "t" + to_string(k), xs: [k] }, 3)
+    let c = match t {
+        (mut q, n) if { q.s = "tup"  false } => 0,
+        _ => 1,
+    }
+    let a = "A" + to_string(k)
+    println("{a} {t.0.s} {t.1} {c}")
+    let u = t.0.s
+    println(u)
+
+    let e2 = E.A(P { s: "p" + to_string(k), xs: [k] })
+    let r2 = match e2 {
+        E.A(mut p) if { p.s = "guarded"  true } => len(p.s) + 7,
+        E.A(p) => 0,
+        E.B(n) => n,
+    }
+    let back = match e2 { E.A(p) => p.s, E.B(n) => "" }
+    println("{r2} {back}")
+    println(back)
+}
