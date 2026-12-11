@@ -1,0 +1,27 @@
+// expect-check: E0100
+// Ownership round N (N-3): an impl that left out a method the trait declares without a default
+// body was accepted, and a call through a bound reached the inherent `S.go` under the trait's
+// return type: the i64 7 was used as a str handle (segfault on JIT and AOT).
+trait B {
+    fn go(self) -> !
+}
+struct S {
+    x: i64,
+}
+impl S {
+    fn go(self) -> i64 {
+        self.x
+    }
+}
+impl B for S {
+}
+fn viab<T: B>(t: T) -> str {
+    let v: str = t.go()
+    println("got value, len={len(v)}")
+    return v
+}
+fn main() {
+    println("start")
+    let s = S { x: 7 }
+    println(viab(s))
+}

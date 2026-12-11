@@ -1,0 +1,59 @@
+use std::option::{Option, Some, None}
+fn a(i: i64) -> i64 {
+    let mut s = "a" + to_string(i)
+    let r = match s {
+        _ if {
+            s = "n" + to_string(i)
+            false
+        } => "first",
+        t if len(t) > 50 => "long",
+        t => t,
+    }
+    return len(r) + len(s)
+}
+fn b(i: i64) -> i64 {
+    let mut xs = [i, i]
+    let r = match xs {
+        t if len(t) > 5 => 0,
+        t => len(t),
+    }
+    return r
+}
+fn c(i: i64) -> i64 {
+    let mut o = Some("p" + to_string(i))
+    let r = match o {
+        _ if {
+            o = Some("q" + to_string(i))
+            false
+        } => "g",
+        Some(v) => v,
+        None() => "none",
+    }
+    return len(r)
+}
+fn d(i: i64) -> i64 {
+    let m = {"k": i}
+    let r = match m {
+        t if len(t) > 5 => 0,
+        _ if i < 0 => 1,
+        t => t["k"],
+    }
+    return r
+}
+fn main() {
+    let mut total = 0
+    let mut i = 0
+    while i < 300 {
+        total = total + a(i) + b(i) + c(i) + d(i) + e(i)
+        i = i + 1
+    }
+    println(total)
+}
+fn e(i: i64) -> i64 {
+    let s = "a" + to_string(i)
+    let r = match i {
+        _ if i < 0 => "first",
+        _ => "k" + s,
+    }
+    return len(r) + len(s)
+}

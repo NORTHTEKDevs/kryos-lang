@@ -16478,15 +16478,24 @@ fn lower_match(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::Matc
     // scope's other locals. A call keeps its own handling below; a place (name, field, element)
     // is not a temporary. (Not wrapped in a block: a block given the subject's span took the
     // subject's checked type as its own value type.)
-    if !matches!(
-        subject,
-        ast::Expr::Identifier { .. }
-            | ast::Expr::FieldAccess { .. }
-            | ast::Expr::IndexAccess { .. }
-            | ast::Expr::FnCall { .. }
-            | ast::Expr::MethodCall { .. }
-            | ast::Expr::StaticMethodCall { .. }
-    ) {
+    // Ownership round N (N-1, N-2): a guard can reassign a NAMED subject (`match s { _ if { s =
+    // ..; false } => .., "abc7" => .., t => t }`). The later arms then compared freed bytes
+    // and a whole bind read the new value. With a guard in the match, a named heap subject is
+    // bound the same way -- `let __msubj = s` takes its own reference to the value matched --
+    // so every arm tests and binds that value whatever the guards do to `s`.
+    let guarded_name = matches!(subject, ast::Expr::Identifier { name, .. } if !name.starts_with("__msubj_"))
+        && arms.iter().any(|a| a.guard.is_some());
+    if guarded_name
+        || !matches!(
+            subject,
+            ast::Expr::Identifier { .. }
+                | ast::Expr::FieldAccess { .. }
+                | ast::Expr::IndexAccess { .. }
+                | ast::Expr::FnCall { .. }
+                | ast::Expr::MethodCall { .. }
+                | ast::Expr::StaticMethodCall { .. }
+        )
+    {
         let sty = infer_expr_type(ctx, subject);
         if !is_copy_type(ctx, &sty) && !matches!(sty, MirType::Void) {
             let ms = format!("__msubj_{}", ctx.locals.len());

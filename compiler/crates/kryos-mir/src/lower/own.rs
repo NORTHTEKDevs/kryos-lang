@@ -398,8 +398,15 @@ pub(super) fn finish_join(ctx: &mut LoweringContext, slot: LocalId) {
         insts
             .iter()
             .filter(|i| {
+                // A string literal arm written as `Use(Constant(Str))` (the sequential match
+                // path; the switch path writes `ConstString`) is a joined path like any other
+                // (ownership round N: not counting it made every guarded / binding match with
+                // a literal arm "unsure", and `let r = match ..` retained a fresh result that
+                // nothing released). Only the non-string constant of the no-arm fall-through
+                // is excluded.
                 matches!(i, Instruction::Assign { dest, value }
-                    if *dest == slot && !matches!(value, RValue::Use(Operand::Constant(_))))
+                    if *dest == slot
+                        && !matches!(value, RValue::Use(Operand::Constant(c)) if !matches!(c, Constant::Str(_))))
             })
             .count()
     };

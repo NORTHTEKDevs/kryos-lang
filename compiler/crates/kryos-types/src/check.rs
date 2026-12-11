@@ -652,6 +652,10 @@ pub struct TypeChecker {
     /// `self` is typed as the trait (the body is checked once for every
     /// implementer), but it is not a `dyn` value: see `reference_trait_dispatch`.
     trait_default_self: Option<String>,
+    /// Ownership round N (N-3): the methods each trait declares without a default body. An
+    /// impl must define every one of them; an empty `impl B for S {}` was accepted and a call
+    /// through a bound or `dyn` reached an inherent `S.go` under the trait's return type.
+    trait_required: std::collections::HashMap<String, Vec<String>>,
     /// The type each non-generic `type` alias resolved to when it was declared.
     /// An alias is its expansion at every use (`freshen_alias_rows`): the row
     /// vars written into it are not shared between the uses.
@@ -1536,6 +1540,7 @@ impl TypeChecker {
             callee_ident_span: None,
             denies_reported: std::collections::HashSet::new(),
             trait_default_self: None,
+            trait_required: std::collections::HashMap::new(),
             type_alias_types: std::collections::HashMap::new(),
             builtin_sugar: BuiltinMethodSugar::default(),
             cur_decl_addr: 0,
@@ -4686,6 +4691,14 @@ impl TypeChecker {
                     generic_params: generics.iter().map(|g| g.name.clone()).collect(),
                     methods: method_sigs,
                 });
+                let required: Vec<String> = methods
+                    .iter()
+                    .filter_map(|m| match m {
+                        Decl::Function { name, body: None, .. } => Some(name.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                self.trait_required.insert(name.clone(), required);
 
                 self.current_self_type = prev_self;
             }
@@ -6842,6 +6855,20 @@ impl TypeChecker {
                             );
                         }
                         Some(tdef) => {
+                            if let Some(required) = self.trait_required.get(tname).cloned() {
+                                for req in &required {
+                                    let defined = methods.iter().any(|m| {
+                                        matches!(m, Decl::Function { name, .. } if name == req)
+                                    });
+                                    if !defined {
+                                        self.error_with_code(
+                                            format!("`impl {tname} for {target}` does not define method `{req}`, which the trait declares without a default body"),
+                                            *impl_span,
+                                            kryos_errors::codes::E0100,
+                                        );
+                                    }
+                                }
+                            }
                             fn ground_name(t: &Type) -> Option<String> {
                                 match t {
                                     Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128
