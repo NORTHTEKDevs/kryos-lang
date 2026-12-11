@@ -1,0 +1,42 @@
+// expect-out: 10 | original-1 | 2 x5 | 2 y5 | 2 p5 | 2 x5 | 2 y5 | 2 p5 | 2 x5 | 2 y5 | 2 p5 | 15
+// free-diag: 1
+// Ownership round T (MS-2): `*r` of a `&str` / `&[T]` / `&Struct` made an
+// owner with no reference of its own (`let t = *r`): the binding's drop freed
+// the caller's value (a double free, then a wrong value).
+struct P { s: str, xs: [str] }
+
+fn peek(r: &str) -> i64 {
+    let t = *r
+    return len(t)
+}
+
+fn f1(k: i64) -> i64 {
+    let s = "x" + to_string(k)
+    let r = &s
+    let t = *r
+    let xs = ["y" + to_string(k)]
+    let r2 = &xs
+    let ys = *r2
+    let p = P { s: "p" + to_string(k), xs: ["q"] }
+    let r3 = &p
+    let pp = *r3
+    println(to_string(len(t)) + " " + s)
+    println(to_string(len(ys[0])) + " " + xs[0])
+    println(to_string(len(pp.s)) + " " + p.s)
+    return len(t) + len(ys[0]) + len(pp.s) + len(s) + len(xs[0]) + len(p.s)
+}
+
+fn main() {
+    let s = "original-" + to_string(1)
+    let n = peek(&s)
+    let other = "CLOBBERED" + to_string(22)
+    println(n)
+    println(s)
+    let mut t = 0
+    let mut i = 0
+    while i < 3 {
+        t = f1(5)
+        i = i + 1
+    }
+    println(t + len(other) - len(other) + 3)
+}

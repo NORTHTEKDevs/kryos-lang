@@ -145,8 +145,14 @@ async fn(str) -> Result<str>  // async function
 
 ### 2.4 References
 
-`&T` is a shared reference; `&mut T` is exclusive. Reference lifetimes
-are inferred - there is no explicit lifetime syntax (today).
+`&T` is a shared reference; `&mut T` is exclusive. There is no lifetime
+syntax; instead a reference is held to the frame that made it. A reference
+may be held only by a plain `let` initialized with `&name` (or with another
+reference binding) and by a parameter declared `&T` / `&mut T`. A reference
+in a return type, struct field, enum payload, module-level value, container,
+tuple, `Option`, closure type or generic argument, produced by a block / `if`
+/ `match`, assigned to an existing reference variable, or captured by a
+closure is `E0110`. `*r` gives an independent copy of the value.
 
 ### 2.5 Generics
 
@@ -816,7 +822,7 @@ What "implemented" means in v1.0.0:
 | Cross-compile (LLVM)        | Implemented         |
 | `--explain` for errors      | 32 codes documented |
 | Bounded channels            | Not yet             |
-| Explicit lifetimes          | Not yet (inferred)  |
+| Explicit lifetimes          | No (frame-local refs) |
 | Closures with explicit capture | Not yet          |
 | Const generics              | Not yet             |
 | Procedural macros           | Not yet             |

@@ -1,0 +1,27 @@
+// expect-out: 2 | 2 | first-1 | second-2 | 5
+// Ownership round T (MS-3 control): references that stay within their frame
+// keep working: `&mut` and `&` arguments, `let r = &x`, a reference bound from
+// another, a shadowed source, and a deref copy.
+fn bump(x: &mut i64) {
+    *x = *x + 1
+}
+
+fn peek(r: &str) -> i64 {
+    return len(*r)
+}
+
+fn main() {
+    let mut c = 1
+    bump(&mut c)
+    let r = &c
+    let r2 = r
+    println(*r2)
+    let s = "first-" + to_string(1)
+    let rs = &s
+    println(peek(&"ab"))
+    let s = "second-" + to_string(2)
+    let t = *rs
+    println(t)
+    println(s)
+    println(peek(rs) - 2)
+}

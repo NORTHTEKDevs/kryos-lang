@@ -4766,11 +4766,58 @@ fn is_owned_struct_ty(ctx: &LoweringContext, ty: &MirType) -> bool {
 /// (A field path `(*h).f` is NOT a copy: it lowers as an auto-deref of the
 /// handle, the way `h.f` does.) None for a scalar payload, or an `x` that is
 /// not a handle at all.
+/// `shared x` / `weak x`: the arc block becomes one more OWNER of the value.
+/// A value that something else still owns (a named local or param, a field or
+/// element read) is copied into the arc block, which then holds the SAME box /
+/// heap leaves: the arc takes its own reference and the source keeps and drops
+/// its own. As an alias the source's drop freed what the arc still pointed at
+/// (LEDGER items 137, 138 for structs / enums; ownership round T MS-1 for a
+/// str / array / map / closure local, MS-4 for `weak` of a struct). A fresh
+/// temp (`shared make(..)`) hands its own reference over.
+fn lower_arc_alloc(ctx: &mut LoweringContext, inner: &ast::Expr) -> RValue {
+    let partial_before = ctx.partial_moved_locals.clone();
+    let inner_op = lower_expr_to_operand(ctx, inner);
+    if matches!(
+        inner,
+        ast::Expr::Identifier { .. } | ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. }
+    ) {
+        if let Operand::Local(l) = &inner_op {
+            let lty = ctx.locals.iter().find(|x| x.id == *l).map(|x| x.ty.clone());
+            if lty
+                .as_ref()
+                .is_some_and(|t| is_owned_struct_ty(ctx, t) || is_owned_enum_ty(ctx, t))
+            {
+                emit_value_share(ctx, *l);
+                let added: Vec<u32> =
+                    ctx.partial_moved_locals.difference(&partial_before).copied().collect();
+                for id in added {
+                    ctx.partial_moved_locals.remove(&id);
+                }
+            } else if matches!(inner, ast::Expr::Identifier { .. }) {
+                // A field / element read of a str / array / map already
+                // yields its own reference; a named local does not.
+                if let Some(rf) = lty.as_ref().and_then(retain_for_ty) {
+                    let sink = ctx.alloc_temp(MirType::I64);
+                    ctx.emit(Instruction::Assign {
+                        dest: sink,
+                        value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(*l)] },
+                    });
+                }
+            }
+        }
+    }
+    RValue::ArcAlloc { inner: inner_op }
+}
+
 fn lower_shared_deref_owned(ctx: &mut LoweringContext, inner: &ast::Expr) -> Option<Operand> {
-    let MirType::Shared(t) = infer_expr_type(ctx, inner) else {
-        return None;
+    // Ownership round T (MS-2): `*r` of a `&T` reference is the same copy out
+    // of a place the reference does not own (`let t = *r` became a second owner
+    // with no reference of its own: the caller's value was freed twice).
+    let t = match infer_expr_type(ctx, inner) {
+        MirType::Shared(t) => *t,
+        MirType::Ref { inner: t, .. } => *t,
+        _ => return None,
     };
-    let t = *t;
     let share = is_owned_value_ty(ctx, &t);
     let retain = if share { None } else { retain_for_ty(&t) };
     if !share && retain.is_none() {
@@ -25921,37 +25968,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             RValue::Deref { operand: inner_op }
         }
 
-        ast::Expr::SharedExpr { inner, .. } => {
-            let partial_before = ctx.partial_moved_locals.clone();
-            let inner_op = lower_expr_to_operand(ctx, inner);
-            // `shared x` of a value that something else still owns (a named
-            // local or param, a field or element read) copies it into the arc
-            // block, which then holds the SAME box / heap leaves: the arc takes
-            // its own owner and the source keeps and drops its own. As an alias
-            // the source's drop freed what the arc still pointed at (LEDGER
-            // items 137, 138). A fresh temp (`shared make(..)`) hands its own
-            // reference over.
-            if matches!(
-                inner.as_ref(),
-                ast::Expr::Identifier { .. } | ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. }
-            ) {
-                if let Operand::Local(l) = &inner_op {
-                    let lty = ctx.locals.iter().find(|x| x.id == *l).map(|x| x.ty.clone());
-                    if lty
-                        .as_ref()
-                        .is_some_and(|t| is_owned_struct_ty(ctx, t) || is_owned_enum_ty(ctx, t))
-                    {
-                        emit_value_share(ctx, *l);
-                        let added: Vec<u32> =
-                            ctx.partial_moved_locals.difference(&partial_before).copied().collect();
-                        for id in added {
-                            ctx.partial_moved_locals.remove(&id);
-                        }
-                    }
-                }
-            }
-            RValue::ArcAlloc { inner: inner_op }
-        }
+        ast::Expr::SharedExpr { inner, .. } => lower_arc_alloc(ctx, inner),
 
         ast::Expr::Cast { expr, ty, .. } => {
             let inner = lower_expr_to_operand(ctx, expr);
@@ -27331,11 +27348,9 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             lower_expr_to_rvalue(ctx, inner)
         }
 
-        ast::Expr::WeakExpr { inner, .. } => {
-            // Weak reference - lower inner, ARC alloc is tracked separately.
-            let inner_op = lower_expr_to_operand(ctx, inner);
-            RValue::ArcAlloc { inner: inner_op }
-        }
+        // `weak x` is lowered as a strong arc handle (LEDGER: weak is not a
+        // separate count yet), so it takes its own owner exactly like `shared`.
+        ast::Expr::WeakExpr { inner, .. } => lower_arc_alloc(ctx, inner),
 
         ast::Expr::RangeExpr {
             start,

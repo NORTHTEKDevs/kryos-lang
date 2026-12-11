@@ -1,0 +1,19 @@
+// expect-out: 2 | 2 | 3
+// Ownership round T (MS-4): `weak p` of a struct local took no reference of
+// its own: the weak handle and the local both freed the struct box (a double
+// free on JIT and Cranelift AOT).
+struct P { s: str }
+
+fn f1(k: i64) -> i64 {
+    let p = P { s: "a" + to_string(k) }
+    let w = weak p
+    return len(p.s)
+}
+
+fn main() {
+    println(f1(1))
+    println(f1(2))
+    let q = P { s: "abc" }
+    let w2 = weak q
+    println(len(q.s))
+}

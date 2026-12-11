@@ -203,6 +203,14 @@ pub struct TypeChecker {
     /// already knew and bound `Ok(p)` as an i64 (a `str` printed as a raw
     /// pointer).
     exported_expr_types: Vec<(Span, Type, bool)>,
+    /// Ownership round T (MS-3): where a reference value may flow, judged once every type
+    /// is resolved (`report_ref_escapes`): `let` bindings (span, type, initializer is `&name`
+    /// or a name, destructuring), assignments to a variable, block / `if` / `match` values,
+    /// and module-level `let`s.
+    ref_lets: Vec<(Span, Type, bool, bool)>,
+    ref_assigns: Vec<(Span, Type)>,
+    ref_joins: Vec<(Span, Type)>,
+    ref_globals: Vec<(Span, Type)>,
     /// G4 round 26: function-typed expressions by span (the `key_fn` of a
     /// `group_by` call is judged against the keys it produces).
     fn_tys_by_span: std::collections::HashMap<Span, Type>,
@@ -1413,6 +1421,10 @@ impl TypeChecker {
             resolved_lambda_params: std::collections::HashMap::new(),
             resolved_let_types: std::collections::HashMap::new(),
             exported_expr_types: Vec::new(),
+            ref_lets: Vec::new(),
+            ref_assigns: Vec::new(),
+            ref_joins: Vec::new(),
+            ref_globals: Vec::new(),
             fn_tys_by_span: std::collections::HashMap::new(),
             ranges: std::collections::HashMap::new(),
             d1_types: std::collections::HashMap::new(),
@@ -3458,6 +3470,129 @@ impl TypeChecker {
                 .collect();
             self.sh_inline_globals.extend(kryos_ast::inline_global_names(&gl));
         }
+        // Ownership round T (MS-3): a reference points into the frame of the
+        // call that made it (`&x` is the address of a local), and nothing
+        // tracks how long that frame lives. `fn f() -> &str { .. return &s }`
+        // type-checked clean and handed the caller a pointer into a dead
+        // frame (wrong values, a segfault for `&str`). A reference may only
+        // be a parameter's whole type -- it flows down into a call and never
+        // out of one: a reference anywhere in a return type, a struct field,
+        // an enum payload, an actor's state or handler signature, a type
+        // alias, a module-level `let`, or nested inside another type (a
+        // parameter `[&T]`, `&&T`, `fn() -> &T`) is E0110.
+        {
+            fn ref_in(t: &TypeExpr) -> Option<Span> {
+                match t {
+                    TypeExpr::Reference { span, .. } => Some(*span),
+                    TypeExpr::Generic { args, .. } => args.iter().find_map(ref_in),
+                    TypeExpr::Tuple { elements, .. } => elements.iter().find_map(ref_in),
+                    TypeExpr::Function { params, ret, .. } => {
+                        params.iter().find_map(ref_in).or_else(|| ref_in(ret))
+                    }
+                    TypeExpr::Array { element: inner, .. }
+                    | TypeExpr::Optional { inner, .. }
+                    | TypeExpr::Shared { inner, .. }
+                    | TypeExpr::Weak { inner, .. }
+                    | TypeExpr::Pointer { inner, .. } => ref_in(inner),
+                    _ => None,
+                }
+            }
+            fn param_ref(p: &kryos_ast::Param, owner: &str, bad: &mut Vec<(String, Span)>) {
+                let nested = match &p.ty {
+                    Some(TypeExpr::Reference { inner, .. }) => ref_in(inner),
+                    Some(t) => ref_in(t),
+                    None => None,
+                };
+                if let Some(s) = nested {
+                    bad.push((
+                        format!(
+                            "parameter `{}` of `{owner}` holds a reference inside another type; a reference can only be a parameter's whole type (`{}: &T`)",
+                            p.name, p.name
+                        ),
+                        s,
+                    ));
+                }
+            }
+            fn ret_ref(ret: &Option<TypeExpr>, owner: &str, bad: &mut Vec<(String, Span)>) {
+                if let Some(s) = ret.as_ref().and_then(ref_in) {
+                    bad.push((
+                        format!(
+                            "`{owner}` cannot return a reference: `&x` points into the frame of the call that made it, which is gone once it returns; return the value itself"
+                        ),
+                        s,
+                    ));
+                }
+            }
+            fn field_ref(t: &TypeExpr, what: String, bad: &mut Vec<(String, Span)>) {
+                if let Some(s) = ref_in(t) {
+                    bad.push((
+                        format!("{what} cannot hold a reference: it would outlive the call that made it; store the value itself"),
+                        s,
+                    ));
+                }
+            }
+            fn walk(d: &Decl, bad: &mut Vec<(String, Span)>) {
+                match d {
+                    Decl::Function { name, params, ret_ty, .. } => {
+                        ret_ref(ret_ty, name, bad);
+                        for p in params {
+                            param_ref(p, name, bad);
+                        }
+                    }
+                    Decl::Struct { name, fields, .. } => {
+                        for f in fields {
+                            field_ref(&f.ty, format!("field `{}` of struct `{name}`", f.name), bad);
+                        }
+                    }
+                    Decl::Enum { name, variants, .. } => {
+                        for v in variants {
+                            for t in &v.fields {
+                                field_ref(t, format!("variant `{name}.{}`", v.name), bad);
+                            }
+                        }
+                    }
+                    Decl::Trait { methods, .. } | Decl::Impl { methods, .. } => {
+                        for m in methods {
+                            walk(m, bad);
+                        }
+                    }
+                    Decl::Extern { items, .. } => {
+                        for m in items {
+                            walk(m, bad);
+                        }
+                    }
+                    Decl::Actor { name, state_fields, handlers, .. } => {
+                        for f in state_fields {
+                            field_ref(&f.ty, format!("state field `{}` of actor `{name}`", f.name), bad);
+                        }
+                        for h in handlers {
+                            ret_ref(&h.ret_ty, &h.name, bad);
+                            for p in &h.params {
+                                field_ref(
+                                    p.ty.as_ref().unwrap_or(&TypeExpr::Inferred { span: p.span }),
+                                    format!("message parameter `{}` of `{name}.{}`", p.name, h.name),
+                                    bad,
+                                );
+                            }
+                        }
+                    }
+                    Decl::TypeAlias { name, ty, .. } => {
+                        field_ref(ty, format!("type alias `{name}`"), bad);
+                    }
+                    Decl::Const { name, ty: Some(t), .. } => {
+                        field_ref(t, format!("module-level `{name}`"), bad);
+                    }
+                    _ => {}
+                }
+            }
+            let mut bad: Vec<(String, Span)> = Vec::new();
+            for d in &module.declarations {
+                walk(d, &mut bad);
+            }
+            for (msg, span) in bad {
+                self.error_with_code(msg, span, kryos_errors::codes::E0110);
+            }
+        }
         // An ACTOR name colliding with a struct/enum of the same name is a
         // hard error: an actor registers itself in the struct table (so
         // `self.field` resolves in handlers), so a same-named struct/enum
@@ -4817,6 +4952,7 @@ impl TypeChecker {
                         kryos_errors::codes::E0110,
                     );
                 }
+                self.ref_globals.push((*span, resolved_ty.clone()));
                 self.global_konsts.remove(name);
                 self.global_narrow_konsts.remove(name);
                 if !*mutable {
@@ -7816,6 +7952,15 @@ impl TypeChecker {
                     }
                 };
 
+                // Ownership round T (MS-3): judged in `report_ref_escapes`.
+                {
+                    let init_ok = match value.as_ref() {
+                        Some(Expr::Identifier { .. }) => true,
+                        Some(Expr::Borrow { inner, .. }) => matches!(inner.as_ref(), Expr::Identifier { .. }),
+                        _ => false,
+                    };
+                    self.ref_lets.push((*span, final_ty.clone(), init_ok, pattern.is_some()));
+                }
                 // Record the checker's authoritative type for unannotated
                 // bindings the MIR's static inference gets wrong:
                 //   - empty-array `let a = []` (element type comes from later
@@ -7934,6 +8079,13 @@ impl TypeChecker {
                 span,
                 op,
             } => {
+                // Ownership round T (MS-3): a reference variable is never
+                // reassigned (judged in `report_ref_escapes`).
+                if let Expr::Identifier { name, .. } = target {
+                    if let Some(vt) = self.env.lookup_var(name).cloned() {
+                        self.ref_assigns.push((*span, vt));
+                    }
+                }
                 // A field or element store needs a place underneath: a variable
                 // (or `*p`). Rooted in a call or a literal, it wrote into a
                 // temporary that was dropped right after (ledger A6).
@@ -10760,6 +10912,68 @@ impl TypeChecker {
         self.widen_big(slot, next)
     }
 
+    /// Ownership round T (MS-3): a reference is the address of a variable in
+    /// the frame of the call that made it, and nothing tracks how long that
+    /// variable lives. It may be held only where the value it points at is
+    /// sure to outlive it: a plain `let` initialized with `&name` (the name is
+    /// visible, so it was declared in this scope or an enclosing one) or with
+    /// another reference binding, and a parameter declared `&T`. Everything
+    /// else that would carry it further is E0110: a reference inside another
+    /// type (an array / map / tuple / Option / closure type, a generic
+    /// argument), reassigning a reference variable, a block / `if` / `match`
+    /// producing one, a module-level `let` holding one (the signature, field
+    /// and closure-capture forms are judged where they are declared).
+    fn report_ref_escapes(&mut self) {
+        fn has_ref(t: &Type, top: bool) -> bool {
+            match t {
+                Type::Reference { inner, .. } => !top || has_ref(inner, false),
+                Type::Array { element, .. } | Type::Set { element } => has_ref(element, false),
+                Type::Option { inner } | Type::Shared { inner } | Type::Weak { inner } | Type::Pointer { inner, .. } => {
+                    has_ref(inner, false)
+                }
+                Type::Result { ok, err } => has_ref(ok, false) || has_ref(err, false),
+                Type::Map { key, value } => has_ref(key, false) || has_ref(value, false),
+                Type::Tuple { elements } => elements.iter().any(|e| has_ref(e, false)),
+                Type::Function { params, ret, .. } => params.iter().any(|e| has_ref(e, false)) || has_ref(ret, false),
+                Type::Struct { generics, .. } | Type::Enum { generics, .. } => generics.iter().any(|e| has_ref(e, false)),
+                _ => false,
+            }
+        }
+        let mut errs: Vec<(String, Span)> = Vec::new();
+        for (span, ty, init_ok, is_pattern) in std::mem::take(&mut self.ref_lets) {
+            let r = self.engine.resolve(&ty);
+            if has_ref(&r, true) {
+                errs.push((format!("this binding's type `{r}` holds a reference inside another value; a reference can only be held by a plain `let` or a parameter, never stored in a container, a closure or a generic value"), span));
+            } else if matches!(r, Type::Reference { .. }) && (!init_ok || is_pattern) {
+                errs.push(("a reference binding must be initialized with `&name` or with another reference binding: a reference made from a temporary, a block, an `if`, a `match` or a call can point at a value that is already gone".to_string(), span));
+            }
+        }
+        for (span, ty) in std::mem::take(&mut self.ref_assigns) {
+            let r = self.engine.resolve(&ty);
+            if matches!(r, Type::Reference { .. }) || has_ref(&r, true) {
+                errs.push(("a reference variable cannot be reassigned: the new target may not live as long as the variable; bind a new `let` instead".to_string(), span));
+            }
+        }
+        for (span, ty) in std::mem::take(&mut self.ref_joins) {
+            let r = self.engine.resolve(&ty);
+            if matches!(r, Type::Reference { .. }) || has_ref(&r, true) {
+                errs.push(("a block, `if` or `match` cannot produce a reference: it can point at a variable of the branch that is gone once the branch ends".to_string(), span));
+            }
+        }
+        for (span, ty) in std::mem::take(&mut self.ref_globals) {
+            let r = self.engine.resolve(&ty);
+            if matches!(r, Type::Reference { .. }) || has_ref(&r, true) {
+                errs.push(("a module-level value cannot hold a reference: it would outlive the call that made it".to_string(), span));
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (msg, span) in errs {
+            if seen.insert((span, msg.clone())) {
+                self.error_with_code(msg, span, kryos_errors::codes::E0110);
+            }
+        }
+    }
+
     fn record_let_type(&mut self, span: Span, ty: Type) {
         if let Some(prev) = self.resolved_let_types.insert(span, ty) {
             self.let_type_collisions.push((span, prev));
@@ -11878,6 +12092,9 @@ impl TypeChecker {
             Expr::IfExpr { condition, .. } => self.join_type_spans.push((condition.span(), ty.clone())),
             Expr::MatchExpr { subject, .. } => self.join_type_spans.push((subject.span(), ty.clone())),
             _ => {}
+        }
+        if matches!(expr, Expr::IfExpr { .. } | Expr::MatchExpr { .. } | Expr::Block { .. }) {
+            self.ref_joins.push((expr.span(), ty.clone()));
         }
         ty
     }
@@ -14722,6 +14939,22 @@ impl TypeChecker {
                 span: lambda_span,
             } => {
                 self.check_duplicate_params(params, "this closure");
+                // Ownership round T (MS-3): a closure can outlive the frame a
+                // reference it captures points into (`let r = &s` then
+                // `return || len(*r)`).
+                for vname in self.env.all_var_names() {
+                    if params.iter().any(|p| p.name == vname) {
+                        continue;
+                    }
+                    let Some(vt) = self.env.lookup_var(&vname).cloned() else { continue };
+                    if matches!(self.engine.resolve(&vt), Type::Reference { .. }) && expr_may_use_name(body, &vname) {
+                        self.error_with_code(
+                            format!("this closure captures the reference `{vname}`; a closure can outlive the value a reference points at -- capture the value instead (`let v = *{vname}`)"),
+                            *lambda_span,
+                            kryos_errors::codes::E0110,
+                        );
+                    }
+                }
                 // G4 round 2: a closure (or a nested `fn`, which lowers to one)
                 // with a parameter named `self` inside an actor handler made
                 // `self.n` read ANOTHER actor's state past the V6 rule.
@@ -19302,6 +19535,7 @@ fn type_check_with_lambda_params_inner(
     checker.report_any_flows();
     checker.judge_pending_casts();
     checker.report_any_operands();
+    checker.report_ref_escapes();
 
     // `KRYOS_DUMP_FN_EFFECTS=1` debug dump (Stage 1 -- capability-typed fn
     // values, docs/capability-effects-spec.md): print every logged

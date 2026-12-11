@@ -1,0 +1,15 @@
+// expect-check: E0110
+// Ownership round T (MS-3 variants): a reference may be held only by a plain
+// `let` initialized with `&name` / another reference, or a `&T` parameter.
+// Here: a returned closure that captured a reference to a local.
+fn mk(k: i64) -> fn() -> i64 {
+    let s = "heap-" + to_string(k)
+    let r = &s
+    return || len(*r)
+}
+
+fn main() {
+    let f = mk(5)
+    let junk = "JUNKJUNKJUNKJUNKJUNK" + to_string(4)
+    println(f())
+}
