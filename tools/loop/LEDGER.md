@@ -14523,3 +14523,18 @@ Per the finish plan the round-by-round loop stops here: r52's findings are folde
 - Ruling: on a failed pattern or guard, release only the bindings whose scope-end drop the body suppressed -- cost if wrong: a binding moved by a path outside dropped_locals still leaks once per failed guard.
 - Ruling: a literal tail that holds no place is not copied -- cost if wrong: aliasing between the result and a literal holding no place, which cannot happen.
 - Clean-round counter: 1. Round P dispatched.
+
+## 2026-12-11 Task 7 round P closed (commit 7ba81a26)
+- Findings (opus verifier): 1 MS / 2 SWV / 0 CAP, each reproduced on JIT, Cranelift AOT and LLVM AOT and fixed inside the model:
+  - OP MS-1: `push` of an owned temporary as an if / match / block tail double-freed the element (join-slot push skipped consume_call_args; the statement-end temp pass still treated push as a borrow).
+  - OP SWV-1: a literal tail holding a place (`if c { [ys] } else { [[9]] }`) aliased the place under a written holder.
+  - OP SWV-2: an element / field of a literal or branch value holding a place (`[x1][0]`, `[st][0]`) aliased the place; JIT and LLVM disagreed on p47.
+- Leaks fixed: L1 a guard's temporaries under `return match` (lower_guard_cond); L4 a failed `&&` guard on the switch path hid the bindings' retains (a hole in round O's fix).
+- Deferred (leaks only, no double free or wrong value): L2 enum payload holding a tuple holding `[str]` (codegen drop glue); L3 nested enum / struct pattern keeps one inner share per match. Removing that share made returned nested bindings read freed memory (`arr(5)` printed `[]`), so it was reverted; op_nested_pattern_alias pins it.
+- Own-test defect found: matrix rows om_whole_bind_named, on_guard_subject_join and oo_guard_arm_release hard-coded 300 iterations, so their leak leg compared equal runs. They now read ITERS (expects 22370 / 23950 / 4580; the old values reproduce at 300).
+- Rows: zero_holes op_push_tail_elem, op_literal_tail_alias (both red before the fix), op_nested_pattern_alias; matrix op_push_tail_elem, op_literal_tail_copy.
+- Gates: matrix 216/216 x 3 legs (3 known red); zero_holes 981 PASS 0 FAIL; chain rc0=24; extra gates 16/16 PASS.
+- Ruling: push counts as borrowing its element only when its retain is in the statement window; otherwise the element moved into the array -- cost if wrong: an element pushed through a path that retains outside the window leaks once.
+- Ruling: literal tails and projections of literals that hold a place are copied when the holder is written -- cost if wrong: one extra copy per such value (time, not correctness).
+- Ruling: L2 / L3 deferred as leaks -- cost if wrong: memory growth proportional to matches on nested patterns / tuple-in-enum payloads; no safety or value impact.
+- Clean-round counter: 0. Round Q dispatched.
