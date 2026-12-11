@@ -1,0 +1,37 @@
+// Ownership round R (leak L-2): a field store whose value reads the same
+// struct's field (`h.s = h.s + e`, `h.s += e`, `h.n = len(h.s + "y")`) never
+// released that read: one str per execution. Aliases of the struct keep
+// reading the right value.
+struct H { s: str, n: i64 }
+
+fn f1(k: i64) -> i64 {
+    let mut h = H { s: "a" + to_string(k), n: 0 }
+    h.s = h.s + "x"
+    h.s += "yz"
+    h.n = len(h.s + "q")
+    let g = h
+    return len(h.s) + h.n + len(g.s)
+}
+
+fn f2(k: i64) -> i64 {
+    let mut hs = [H { s: "b" + to_string(k), n: 1 }]
+    hs[0].s = hs[0].s + "!"
+    let mut h = hs[0]
+    h.s = h.s + "?"
+    return len(hs[0].s) + len(h.s)
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut t = 0
+    let mut n = 0
+    while n < it {
+        t = t + f1(n) + f2(n)
+        n = n + 1
+    }
+    println(t)
+}

@@ -198,12 +198,22 @@ pub(super) fn rvalue_own(ctx: &LoweringContext, rv: &RValue, ty: &MirType) -> Ow
 /// Ownership round O (leak): the named counted locals declared since
 /// `locals_mark` (a match arm's pattern bindings) whose binding retained them
 /// in the current block. A failed guard releases them before the next arm.
+/// Round R (leak L-3): a struct / enum payload binding (`E.A(p)`, `Some(p)`)
+/// takes its reference through STRUCT_SHARE_FN instead of a retain; a failed
+/// guard releases it the same way.
 pub(super) fn retained_bindings_since(ctx: &LoweringContext, locals_mark: usize) -> Vec<LocalId> {
+    let shared = |id: LocalId| {
+        ctx.current_instructions.iter().any(|i| {
+            matches!(i, Instruction::Assign { value: RValue::Call { func, args }, .. }
+                if func == STRUCT_SHARE_FN && matches!(args.as_slice(), [Operand::Local(x)] if *x == id))
+        })
+    };
     ctx.locals[locals_mark.min(ctx.locals.len())..]
         .iter()
-        .filter(|l| l.name.is_some() && is_counted(&l.ty) && !ctx.hidden_locals.contains(&l.id.0))
-        .map(|l| l.id)
-        .filter(|&id| retains(&ctx.current_instructions, id))
+        .filter(|l| l.name.is_some() && !ctx.hidden_locals.contains(&l.id.0))
+        .map(|l| (l.id, is_counted(&l.ty)))
+        .filter(|&(id, counted)| if counted { retains(&ctx.current_instructions, id) } else { shared(id) })
+        .map(|(id, _)| id)
         .collect()
 }
 
@@ -447,10 +457,18 @@ pub(super) fn join_into_slot(ctx: &mut LoweringContext, slot: LocalId, mark: Mar
     if own == Own::Borrowed {
         if let Some(rf) = retain_for_ty(&ty) {
             let sink = ctx.alloc_temp(MirType::I64);
-            ctx.emit(Instruction::Assign {
-                dest: sink,
-                value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(slot)] },
-            });
+            // Round R (MS-1): the retain goes right after the slot's write, before
+            // the tail's own releases. `push(push(ws, "a"), { ws = .. "b" })`
+            // left the inner push's temporary as the array's only owner, and the
+            // temp pass released it before an appended retain: the slot held
+            // freed memory.
+            ctx.current_instructions.insert(
+                at + 1,
+                Instruction::Assign {
+                    dest: sink,
+                    value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(slot)] },
+                },
+            );
         }
     }
 }

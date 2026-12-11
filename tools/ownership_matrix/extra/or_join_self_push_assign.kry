@@ -1,0 +1,51 @@
+// Ownership round R (leak L-1): a join value that pushes onto its own receiver,
+// assigned back (`xs = { push(xs, s) }`, `xs = if c { push(xs, s) } else { xs }`,
+// `xs = match ..`): the slot's own reference moved into `xs` and the old one was
+// never released (the pointer test skipped it): one array per run.
+fn f1(k: i64) -> i64 {
+    let mut xs = ["a" + to_string(k)]
+    let s = "b" + to_string(k)
+    xs = { push(xs, s) }
+    xs = if len(xs) > 0 { push(xs, "c" + to_string(k)) } else { xs }
+    xs = if k < 0 { push(xs, "n") } else { ["f" + to_string(k)] }
+    return len(xs) + len(xs[0])
+}
+
+fn f2(k: i64) -> i64 {
+    let mut ys = ["m"]
+    ys = match k % 3 {
+        0 => push(ys, "z" + to_string(k)),
+        1 => { push(ys, "w") },
+        _ => ys,
+    }
+    let f = |q: [str]| -> [str] {
+        let mut zs = q
+        zs = { push(zs, "e") }
+        return zs
+    }
+    let r = f(["p" + to_string(k)])
+    return len(ys) + len(r)
+}
+
+let mut G: [str] = []
+
+fn f3(k: i64) -> i64 {
+    G = ["g" + to_string(k)]
+    G = if k >= 0 { push(G, "x" + to_string(k)) } else { G }
+    return len(G) + len(G[1])
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut t = 0
+    let mut n = 0
+    while n < it {
+        t = t + f1(n) + f2(n) + f3(n)
+        n = n + 1
+    }
+    println(t)
+}

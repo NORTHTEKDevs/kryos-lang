@@ -8162,15 +8162,13 @@ fn drop_unescaped_str_temps_window(
             // corruption, caught by the pinned alias-refcount output. Item 54
             // only needs the pure intermediates dropped, and those take the
             // `owns` path above, not this one.
-            // Ownership round C (OC-5): the hold-back applies to a read of the
-            // struct being stored into (`a.tag = a.tag + "!"`) and to the field
+            // Ownership rounds C / R: the hold-back applies only to the field
             // store's own old-value read (an argument of its `release_if_ne`
-            // pair); a read of ANOTHER struct that only feeds the stored value
-            // (`h.xs = g.xs`, copied by `__kryos_vcopy_*`) is released like any
-            // retained field read.
-            let store_into_src = ctx.current_instructions[inst_mark..].iter().any(|i| {
-                matches!(i, Instruction::StoreField { object: Operand::Local(o), .. } if *o == src)
-            });
+            // pair). Any other field read -- of another struct (`h.xs = g.xs`)
+            // or of the struct being stored into (`h.s = h.s + "x"`,
+            // `h.n = len(h.s + "y")`, round R leak L-2: one str per execution)
+            // -- is a retained read the store's pair does not balance, so it is
+            // released like any other.
             let protocol_arg = ctx.current_instructions[inst_mark..].iter().any(|i| match i {
                 Instruction::DropIfNe { old, new, .. } => *old == id || mentions(new, id),
                 Instruction::Assign { value: RValue::Call { func, args }, .. } if func.ends_with("_release_if_ne") => {
@@ -8178,7 +8176,7 @@ fn drop_unescaped_str_temps_window(
                 }
                 _ => false,
             });
-            let held_by_store = window_has_store_field && (store_into_src || protocol_arg);
+            let held_by_store = window_has_store_field && protocol_arg;
             if (is_str_field && !held_by_store)
                 || (is_container_field && !held_by_store && !in_release_protocol)
             {
@@ -10705,6 +10703,13 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 // it and leave the extra reference behind.
                                 let new_owns_call_ref = owned_global && global_new_is_call_result(ctx, &rvalue);
                                 let mut retain_src: Option<&'static str> = None;
+                                // Ownership round R (leak L-1, global form): an owned
+                                // join slot (`G = if c { push(G, s) } else { G }`)
+                                // moves its own reference into the global: no retain,
+                                // and the old value is released unconditionally below.
+                                let owned_slot_src = matches!(&rvalue, RValue::Use(Operand::Local(src))
+                                    if own::slot_fact(ctx, &Operand::Local(*src)) == Some(true)
+                                        && own::is_owned_temp(ctx, &Operand::Local(*src)));
                                 if let RValue::Use(Operand::Local(src)) = &rvalue {
                                     let src_ty = ctx
                                         .locals
@@ -10712,7 +10717,8 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                         .find(|l| l.id == *src)
                                         .map(|l| l.ty.clone())
                                         .unwrap_or(MirType::I64);
-                                    if let Some(rf) = retain_for_ty(&src_ty) {
+                                    if owned_slot_src && retain_for_ty(&src_ty).is_some() {
+                                    } else if let Some(rf) = retain_for_ty(&src_ty) {
                                         retain_src = Some(rf);
                                     } else if !is_copy_type(ctx, &src_ty) && !share_global_new {
                                         ctx.dropped_locals.insert(src.0);
@@ -10811,6 +10817,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 }
                                 if let (Some(rel), Some(old)) = (release_fn, old_snapshot) {
                                     let new_arg = match retain_for_ty(&global_ty) {
+                                        Some(_) if owned_slot_src => Operand::Constant(Constant::Int(0)),
                                         Some(rf) if held_self_push && retain_src.is_none() => {
                                             let sink = ctx.alloc_temp(MirType::I64);
                                             ctx.emit(Instruction::Assign {
@@ -11192,15 +11199,29 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             // has fully evaluated by now.
                             if let (Some(f), Some(old)) = (release_fn, old_snapshot) {
                                 drop_tag(ctx, "reassign-release");
+                                // Ownership round R (leak L-1): an owned join slot
+                                // (`xs = if c { push(xs, s) } else { .. }`, `xs =
+                                // { push(xs, s) }`) moved its own reference into
+                                // `dest`, so the old value is released even when
+                                // the slot holds the same buffer (`new = 0`, as the
+                                // global self-push path does); the pointer test
+                                // skipped it and kept one array per run.
+                                let owned_slot = param_src.is_some_and(|s| {
+                                    s != dest
+                                        && own::slot_fact(ctx, &Operand::Local(s)) == Some(true)
+                                        && own::is_owned_temp(ctx, &Operand::Local(s))
+                                });
+                                let new_arg = if owned_slot {
+                                    Operand::Constant(Constant::Int(0))
+                                } else {
+                                    Operand::Local(dest)
+                                };
                                 let sink = ctx.alloc_temp(MirType::I64);
                                 ctx.emit(Instruction::Assign {
                                     dest: sink,
                                     value: RValue::Call {
                                         func: f.to_string(),
-                                        args: vec![
-                                            Operand::Local(old),
-                                            Operand::Local(dest),
-                                        ],
+                                        args: vec![Operand::Local(old), new_arg],
                                     },
                                 });
                             } else if owned_agg_dest {
