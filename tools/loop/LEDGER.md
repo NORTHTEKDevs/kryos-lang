@@ -14468,3 +14468,14 @@ Per the finish plan the round-by-round loop stops here: r52's findings are folde
 - Ruling: LLVM defines the destination of a void (`-> !`) call with zero; the code after it is unreachable at run time -- cost if wrong: none at run time (the callee never returns).
 - Ruling: an assignment takes over an enum / tuple join slot every branch built fresh, as `let` does -- cost if wrong: a missed release (leak), guarded by fresh_branch_value so a borrowed branch value is never released.
 - Clean-round counter: 0. Round L dispatched.
+
+## 2026-12-10 Task 7 round L closed
+- Round L (opus verifier): 2 MS (the never type `!` unified with every type both ways, so a returning function or a value could be typed `!` and then used as any type -- JIT segfault / wrong values; `type Nv = !` hid `!` from the round K fall-off panic) + 2 leaks (a match subject that builds a value was never released; an element self-store `rs[0] = if c { rs[0] } else { .. }` leaks one reference). 0 SWV, 0 CAP. Fixed in the model except the element self-store (deferred, below); commit 4360386b.
+- Found while fixing: `let mut f = g; f = h` and `[g, h]` with `g: fn() -> !` segfaulted; a `-> Never` body falling off its end returned garbage. All now E0100 / clean panic.
+- Red evidence: verifier probes p1/p1b/p2/p5/p5b and b3/b6/b7/b9/b10/b11 on the round-K binary; after: E0110 / E0100 / panic rc 101, all leak probes flat at N=200/400, KRYOS_FREE_DIAG 0 double frees; LLVM and JIT agree on the six match-subject shapes and on break/continue/return from an arm.
+- Gates: matrix 211/211 x3 (3 known red), chain 24 rc=0, zero_holes 972/0, extra gates all rc=0.
+- Ruling: the never type (`!`, `never`, `Never`) is written only as the whole return type of a named function; anywhere else is E0110 -- cost if wrong: a legal-but-unusual spelling (e.g. `fn() -> !` as a parameter type) is rejected; never a value of type `!` that returns.
+- Ruling: inside another type an expected `!` accepts only `!` (unify depth > 0), and a type variable bound only to `!` is rebound to the first real type it meets -- cost if wrong: a diverging function value in a collection or generic slot is rejected (E0100); never a returning function treated as diverging.
+- Ruling: a match subject that is not a place or a call and not copy is bound by a hidden `let` (zero-width span) and dropped after the match -- cost if wrong: an extra copy/retain of the subject (performance), never a missing or double release (KRYOS_FREE_DIAG checked).
+- Ruling: the element self-store leak is deferred with the round C field-store equal-pointer case (same store protocol; fixing it means changing how every store releases the old value) -- cost if wrong: one leaked reference per self-store, no memory-safety impact.
+- Clean-round counter: 0. Round M dispatched.
