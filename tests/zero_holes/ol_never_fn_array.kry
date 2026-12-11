@@ -1,0 +1,15 @@
+// expect-check: E0100
+// Ownership round L (found while fixing MS-1): `[g, h]` typed the array `[fn() -> !]`, so
+// calling the returning `h` through it read its result as a struct (JIT segfault).
+struct P { a: i64, s: str }
+fn g() -> ! {
+    panic("g")
+}
+fn h() -> i64 {
+    return 5
+}
+fn main() {
+    let fs = [g, h]
+    let p: P = fs[1]()
+    println(p.s)
+}

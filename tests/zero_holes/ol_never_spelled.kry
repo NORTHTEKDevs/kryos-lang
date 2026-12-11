@@ -1,0 +1,14 @@
+// expect-out: g returned
+// expect-rc: 101
+// expect-err: is declared `-> !` but returned
+// Ownership round L (found while fixing MS-2): the type name `Never` is the never type, and a
+// `-> Never` body that fell off its end returned an uninitialized struct (JIT segfault). It
+// panics at its end like `-> !`.
+struct P { a: i64, s: str }
+fn g() -> Never {
+    println("g returned")
+}
+fn main() {
+    let p: P = g()
+    println(p.s)
+}

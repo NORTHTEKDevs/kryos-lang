@@ -215,6 +215,11 @@ pub struct InferenceEngine {
     /// struct pattern): a struct there is not coerced, so `dyn` and struct do
     /// not unify. Set by the checker around those `unify` calls.
     pub no_dyn_coerce: bool,
+    /// Ownership round L (MS-1): how deep inside another type the current `unify` runs. The
+    /// never type stands for "this expression does not produce a value", which only makes sense
+    /// for a whole value: inside a function type, container or payload an expected `!` must be
+    /// met by a `!` (a function that returns cannot become one declared never to return).
+    pub unify_depth: u32,
     /// The row vars that stand for the STORAGE of a container the declaration
     /// being checked was HANDED: the element row of an array / map / set
     /// parameter, a generic argument of a struct parameter, the target of a
@@ -407,6 +412,7 @@ impl InferenceEngine {
             lambda_param_cap_vars: std::collections::HashSet::new(),
             contravariant: false,
             no_dyn_coerce: false,
+            unify_depth: 0,
             input_storage_cap_vars: std::collections::HashSet::new(),
             deferred_input_stores: HashMap::new(),
             lambda_input_cap_vars: std::collections::HashSet::new(),
@@ -2476,9 +2482,41 @@ impl InferenceEngine {
     fn unify_nd(&mut self, a: &Type, b: &Type, span: Span) -> Result<(), Diagnostic> {
         let saved = self.no_dyn_coerce;
         self.no_dyn_coerce = true;
-        let r = self.unify(a, b, span);
+        let r = self.unify_nested(a, b, span);
         self.no_dyn_coerce = saved;
         r
+    }
+
+    /// `unify` of a component type (see `unify_depth`).
+    fn unify_nested(&mut self, a: &Type, b: &Type, span: Span) -> Result<(), Diagnostic> {
+        self.unify_depth += 1;
+        let r = self.unify(a, b, span);
+        self.unify_depth -= 1;
+        r
+    }
+
+    /// Ownership round L (MS-1): the type variable at the end of `t`'s binding chain when that
+    /// chain ends in the never type. Such a variable was settled only by an expression that does
+    /// not produce a value, so a real type met later replaces the binding instead of being
+    /// accepted as `!` (`fn pick<T>(a: fn() -> T, x: T)` with `a` a `-> !` function and `x` an
+    /// `i64` makes `T` an `i64`, not a `!` the caller may read as anything).
+    fn never_bound_var(&self, t: &Type) -> Option<u32> {
+        let mut cur = t.clone();
+        let mut last = None;
+        for _ in 0..64 {
+            match cur {
+                Type::Var(id) => match self.substitutions.get(&id) {
+                    Some(next) => {
+                        last = Some(id);
+                        cur = next.clone();
+                    }
+                    None => return None,
+                },
+                Type::Never => return last,
+                _ => return None,
+            }
+        }
+        None
     }
 
     fn unify_in(
@@ -2490,7 +2528,7 @@ impl InferenceEngine {
     ) -> Result<(), Diagnostic> {
         let saved = self.in_container;
         self.in_container = container;
-        let r = self.unify(a, b, span);
+        let r = self.unify_nested(a, b, span);
         self.in_container = saved;
         r
     }
@@ -2504,6 +2542,22 @@ impl InferenceEngine {
         // A `dyn` reached through a type variable (a generic `T` bound to
         // `dyn Mk` by another argument) is not a boxing site either.
         let a_via_var = matches!(a, Type::Var(_));
+        if let Some(id) = self.never_bound_var(a) {
+            let rb = self.resolve(b);
+            if !matches!(rb, Type::Never | Type::Var(_)) && !self.occurs_in(id, &rb) {
+                self.check_var_bounds(id, &rb, span)?;
+                self.substitutions.insert(id, rb);
+                return Ok(());
+            }
+        }
+        if let Some(id) = self.never_bound_var(b) {
+            let ra = self.resolve(a);
+            if !matches!(ra, Type::Never | Type::Var(_)) && !self.occurs_in(id, &ra) {
+                self.check_var_bounds(id, &ra, span)?;
+                self.substitutions.insert(id, ra);
+                return Ok(());
+            }
+        }
         let a = self.resolve(a);
         let b = self.resolve(b);
 
@@ -2775,10 +2829,10 @@ impl InferenceEngine {
             ) if m1 == m2 => self.unify_in(self.in_container || *m1, i1, i2, span),
 
             // Shared: inner types must match.
-            (Type::Shared { inner: i1 }, Type::Shared { inner: i2 }) => self.unify(i1, i2, span),
+            (Type::Shared { inner: i1 }, Type::Shared { inner: i2 }) => self.unify_nested(i1, i2, span),
 
             // Weak: inner types must match.
-            (Type::Weak { inner: i1 }, Type::Weak { inner: i2 }) => self.unify(i1, i2, span),
+            (Type::Weak { inner: i1 }, Type::Weak { inner: i2 }) => self.unify_nested(i1, i2, span),
 
             // Pointer: mutability and inner type must match.
             (
@@ -2847,8 +2901,12 @@ impl InferenceEngine {
                 Ok(())
             }
 
-            // Never unifies with anything (diverging expressions).
-            (Type::Never, _) | (_, Type::Never) => Ok(()),
+            // Never unifies with anything (diverging expressions): a found `!` fits any slot.
+            // Ownership round L (MS-1): an expected `!` inside another type (a function type's
+            // return, an element, a payload) takes only a `!` -- `unify(expected, found)` -- so
+            // a returning function never becomes a `-> !` one (`let mut f = g` then `f = h`).
+            (_, Type::Never) => Ok(()),
+            (Type::Never, _) if self.unify_depth == 0 => Ok(()),
 
             // Integer widening: smaller signed → larger signed, smaller unsigned → larger unsigned.
             // This allows integer literals (default i32) to be used where i64 is expected.

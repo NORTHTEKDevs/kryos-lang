@@ -108,6 +108,10 @@ pub struct Parser {
     /// parsed (`u32::MAX` outside any statement). A newline-led `+`/`*`/`|`
     /// at or left of this indent is a fresh statement, not a continuation.
     stmt_indent: u32,
+    /// Ownership round L (MS-1): the never type (`!`, `never`, `Never`) is written only as the
+    /// whole return type of a named function. Set just before that one `parse_type` call and
+    /// cleared on entry to every `parse_type`, so a nested type never sees it.
+    never_ok: bool,
 }
 
 /// Maximum live AST-path depth (nesting levels + chained-operation spine).
@@ -132,6 +136,7 @@ impl Parser {
             rec_depth: 0,
             nesting_poisoned: false,
             stmt_indent: u32::MAX,
+            never_ok: false,
         }
     }
 
@@ -838,7 +843,7 @@ impl Parser {
         self.expect(TokenKind::RParen);
 
         let ret_ty = if self.eat(TokenKind::Arrow) {
-            Some(self.parse_type())
+            Some(self.parse_fn_return_type())
         } else {
             None
         };
@@ -2256,7 +2261,7 @@ impl Parser {
         self.expect(TokenKind::RParen);
 
         let ret_ty = if self.eat(TokenKind::Arrow) {
-            Some(self.parse_type())
+            Some(self.parse_fn_return_type())
         } else {
             None
         };
@@ -4129,6 +4134,7 @@ impl Parser {
     }
 
     pub fn parse_type(&mut self) -> TypeExpr {
+        let never_ok = std::mem::replace(&mut self.never_ok, false);
         // Nesting guard: `B<B<B<...>>>`, `**...*T`, `[[[...]]]` recurse here.
         if self.nesting_exhausted() {
             self.nesting_overflow();
@@ -4146,7 +4152,25 @@ impl Parser {
         let ty = self.parse_type_inner();
         self.rec_depth -= 1;
         self.nest_depth -= 1;
+        if !never_ok {
+            if let TypeExpr::Simple { name, span } = &ty {
+                if name == "never" || name == "Never" {
+                    let span = *span;
+                    self.error_with_code(
+                        "the never type `!` is only allowed as the whole return type of a named function (`fn f() -> !`); a value, parameter, field, alias or function type cannot be declared `!`".to_string(),
+                        span,
+                        kryos_errors::codes::E0110,
+                    );
+                }
+            }
+        }
         ty
+    }
+
+    /// A named function's return type: the one place the never type may be written.
+    fn parse_fn_return_type(&mut self) -> TypeExpr {
+        self.never_ok = true;
+        self.parse_type()
     }
 
     fn parse_type_inner(&mut self) -> TypeExpr {

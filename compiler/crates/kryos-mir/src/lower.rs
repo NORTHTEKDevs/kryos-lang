@@ -5782,7 +5782,7 @@ pub fn lower_function(
             }
             // Ownership round K (MS-1): a `-> !` body that reaches its end returned to a caller
             // that reads no result after the call; fail loud instead.
-            if matches!(ret_ty, Some(ast::TypeExpr::Simple { name: n, .. }) if n == "never") {
+            if matches!(ret_ty, Some(ast::TypeExpr::Simple { name: n, .. }) if n == "never" || n == "Never") {
                 emit_never_returned_panic(ctx, name);
             }
             ctx.seal_block(Terminator::Return(None));
@@ -16467,6 +16467,54 @@ fn lower_match(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::Matc
         if let Some(new_arms) = vcopy_rewrite_arms(ctx, subject, arms) {
             ctx.vcopy_arms_done = true;
             return lower_match(ctx, subject, &new_arms);
+        }
+    }
+    // Ownership round L (L-1): a subject that builds a value (an array / tuple / struct literal,
+    // an `if` / `match` / block join, an interpolated string, ...) is an owned temporary; matched
+    // in place, nothing released it (`match [i, i] { v => .. }`, `match (if c { Ok(xs) } else
+    // { Err(..) }) { .. }` leaked once per match). It is bound like any other value -- `let
+    // __msubj = <subject>`, then `match __msubj { .. }` -- so the `let` owns it; the fall-through
+    // after the match releases it, and an arm that leaves the match releases it with the
+    // scope's other locals. A call keeps its own handling below; a place (name, field, element)
+    // is not a temporary. (Not wrapped in a block: a block given the subject's span took the
+    // subject's checked type as its own value type.)
+    if !matches!(
+        subject,
+        ast::Expr::Identifier { .. }
+            | ast::Expr::FieldAccess { .. }
+            | ast::Expr::IndexAccess { .. }
+            | ast::Expr::FnCall { .. }
+            | ast::Expr::MethodCall { .. }
+            | ast::Expr::StaticMethodCall { .. }
+    ) {
+        let sty = infer_expr_type(ctx, subject);
+        if !is_copy_type(ctx, &sty) && !matches!(sty, MirType::Void) {
+            let ms = format!("__msubj_{}", ctx.locals.len());
+            let sspan = subject.span();
+            let let_span = ast::Span { start: sspan.start, end: sspan.start, ..sspan };
+            lower_stmt(
+                ctx,
+                &ast::Stmt::Let {
+                    name: ms.clone(),
+                    mutable: false,
+                    ty: None,
+                    value: Some(subject.clone()),
+                    pattern: None,
+                    span: let_span,
+                },
+            );
+            if let Some(subj) = find_local_by_name(ctx, &ms) {
+                let ident = ast::Expr::Identifier { name: ms, span: sspan };
+                let result = lower_match(ctx, &ident, arms);
+                // Reached only by fall-through: an arm that leaves the match marked the local in
+                // the path-insensitive `dropped_locals`, which must not skip this release (the
+                // same rule as the `__match_subj` path below).
+                drop_tag(ctx, "match-subject-temp");
+                ctx.emit(Instruction::Drop { local: subj });
+                ctx.dropped_locals.insert(subj.0);
+                ctx.hidden_locals.insert(subj.0);
+                return result;
+            }
         }
     }
     let fresh = matches!(
