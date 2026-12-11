@@ -6285,6 +6285,11 @@ fn retain_push_tail(ctx: &mut LoweringContext, expr: &ast::Expr, result: LocalId
             return;
         }
     }
+    // Ownership round O (leak): the push already retained its receiver for the
+    // value (the sequential match path); a second retain kept one array per call.
+    if own::push_took_receiver(&ctx.current_instructions, result) {
+        return;
+    }
     let Some(rf) = ctx.locals.iter().find(|x| x.id == result).and_then(|x| retain_for_ty(&x.ty)) else {
         return;
     };
@@ -15773,6 +15778,15 @@ fn lower_match_sequential(
             _ => None,
         };
 
+        // Ownership round O (leak): bindings above were emitted (and retained)
+        // before the pattern test and the guard; a path that fails either one
+        // releases them on its way to the next arm (`(a, b) if b < 0 => a`
+        // kept one str per call).
+        let bound = own::retained_bindings_since(ctx, arm_locals_mark);
+        let can_fail = matched.is_some() || arm.guard.is_some();
+        let release_bb = if bound.is_empty() || !can_fail { None } else { Some(ctx.alloc_block()) };
+        let fail_bb = release_bb.unwrap_or(next_bb);
+
         // 2. Combine with the guard.
         let cond: Option<Operand> = match (&matched, &arm.guard) {
             (Some(m), None) => Some(m.clone()),
@@ -15786,7 +15800,7 @@ fn lower_match_sequential(
                     Terminator::Branch {
                         cond: m.clone(),
                         then_block: guard_bb,
-                        else_block: next_bb,
+                        else_block: fail_bb,
                     },
                     guard_bb,
                 );
@@ -15800,7 +15814,7 @@ fn lower_match_sequential(
                     Terminator::Branch {
                         cond: c,
                         then_block: body_bb,
-                        else_block: next_bb,
+                        else_block: fail_bb,
                     },
                     body_bb,
                 );
@@ -15856,6 +15870,9 @@ fn lower_match_sequential(
         share_temp_read_tail(ctx, &arm.body, result_local, &arm_partial_before);
         own::join_into_slot(ctx, result_local, arm_mark);
         ctx.finish_block(Terminator::Goto(merge_bb), next_bb);
+        if let Some(rel) = release_bb {
+            own::push_release_block(ctx, rel, &bound, next_bb);
+        }
     }
 
     // Fallthrough: nothing matched.
@@ -17798,18 +17815,25 @@ fn lower_match_arms(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast:
         // guard and, on false, fall through to this arm's fail target (the
         // next same-tag arm, else the default, else the synthetic no-match).
         // The guard-true path continues into a fresh block that emits the body.
+        let mut guard_release: Option<(BlockId, Vec<LocalId>, BlockId)> = None;
         if let Some(guard) = arm_guards.get(&arm_bb.0) {
             let cond = lower_expr_to_operand(ctx, guard);
             let body_bb = ctx.alloc_block();
             let fail_bb = arm_fail_targets[i].unwrap_or(merge_bb);
-            ctx.finish_block(
-                Terminator::Branch {
-                    cond,
-                    then_block: body_bb,
-                    else_block: fail_bb,
-                },
-                body_bb,
-            );
+            // Ownership round O (leak): a payload binding retained for this arm
+            // (`Some(w) if c => ..`) is released when the guard is false; the
+            // path to the next arm used to keep it (one str per call).
+            // The block is filled once the body is lowered (`push_release_block`):
+            // only a binding the body moved out loses its scope-end drop.
+            let bound = own::retained_bindings_since(ctx, arm_scope_start);
+            let else_block = if bound.is_empty() {
+                fail_bb
+            } else {
+                let rel = ctx.alloc_block();
+                guard_release = Some((rel, bound, fail_bb));
+                rel
+            };
+            ctx.finish_block(Terminator::Branch { cond, then_block: body_bb, else_block }, body_bb);
         }
 
         own::box_bindings_since(ctx, arm_scope_start);
@@ -17896,6 +17920,9 @@ fn lower_match_arms(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast:
             merge_bb
         };
         ctx.finish_block(Terminator::Goto(merge_bb), next_bb);
+        if let Some((rel, bound, fail_bb)) = guard_release.take() {
+            own::push_release_block(ctx, rel, &bound, fail_bb);
+        }
         hide_scope_locals(ctx, arm_scope_start);
         // A guarded arm whose guard fails falls through with its bindings
         // assigned: only an unguarded arm's locals are off every later path.
@@ -21212,18 +21239,47 @@ fn vcopy_branch_tails<'a>(e: &'a ast::Expr, out: &mut Vec<&'a ast::Expr>) -> boo
 /// `e` (an `if` / `match` / block) with each branch tail that is a named place or a literal
 /// replaced by its value copy; a tail that builds a fresh value (a call) is left as it is.
 fn vcopy_wrap_tails(ctx: &mut LoweringContext, e: &ast::Expr, ty: &MirType) -> ast::Expr {
+    // Does a literal hold a named place anywhere inside it (directly, or as an
+    // argument of a variant / call component)?
+    fn holds_place(e: &ast::Expr) -> bool {
+        match e {
+            ast::Expr::Identifier { .. } | ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. } => true,
+            ast::Expr::ArrayLiteral { elements, .. } | ast::Expr::TupleLiteral { elements, .. } => {
+                elements.iter().any(holds_place)
+            }
+            ast::Expr::StructLiteral { fields, .. } => fields.iter().any(|(_, v)| holds_place(v)),
+            ast::Expr::MapLiteral { entries, .. } => entries.iter().any(|(_, v)| holds_place(v)),
+            ast::Expr::FnCall { args, .. }
+            | ast::Expr::MethodCall { args, .. }
+            | ast::Expr::StaticMethodCall { args, .. } => args.iter().any(holds_place),
+            _ => false,
+        }
+    }
     fn wrap(ctx: &mut LoweringContext, t: &mut ast::Expr, ty: &MirType) {
-        if matches!(
-            t,
-            ast::Expr::Identifier { .. }
-                | ast::Expr::FieldAccess { .. }
-                | ast::Expr::IndexAccess { .. }
-                | ast::Expr::ArrayLiteral { .. }
-                | ast::Expr::TupleLiteral { .. }
-                | ast::Expr::StructLiteral { .. }
-                | ast::Expr::MapLiteral { .. }
-        ) {
-            *t = vcopy_wrap(ctx, t.clone(), ty);
+        match t {
+            ast::Expr::Identifier { .. } | ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. } => {
+                *t = vcopy_wrap(ctx, t.clone(), ty);
+            }
+            ast::Expr::ArrayLiteral { .. }
+            | ast::Expr::TupleLiteral { .. }
+            | ast::Expr::StructLiteral { .. }
+            | ast::Expr::MapLiteral { .. } => {
+                // Ownership round O (leak): a literal tail is a fresh temporary.
+                // Copying it in place (`vcopy([9])`) left the literal itself with
+                // no owner (one array per call). A literal holding no place is
+                // already the slot's own value; one holding a place is bound to a
+                // block local first, so the copy reads it and the block releases it.
+                if !holds_place(t) {
+                    return;
+                }
+                let sp = t.span();
+                let name = format!("__vlit_{}_{}", ctx.locals.len(), sp.start);
+                let id = ast::Expr::Identifier { name: name.clone(), span: sp };
+                let bind = ast::Stmt::Let { name, mutable: false, ty: None, value: Some(t.clone()), pattern: None, span: sp };
+                let tail = ast::Stmt::Expr { expr: vcopy_wrap(ctx, id, ty), span: sp };
+                *t = ast::Expr::Block { block: ast::Block { stmts: vec![bind, tail], span: sp }, span: sp };
+            }
+            _ => {}
         }
     }
     fn block(ctx: &mut LoweringContext, b: &mut ast::Block, ty: &MirType) {

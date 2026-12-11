@@ -1,0 +1,43 @@
+// expect-out: [9] | [5, 4] | [-1] | p5 | qp-2 | p6 | w-3
+// Ownership round O: a literal arm beside a guarded binding arm, a `push` arm on a
+// parameter, and a failed guard on a payload / tuple binding keep their values
+// (the leak fixes must not release what an arm still returns).
+use std::option::{Option, Some, None}
+fn a(i: i64, xs: [i64]) -> [i64] {
+    let r = match xs {
+        t if i < 0 => t,
+        _ => [9],
+    }
+    return r
+}
+fn b(i: i64, xs: [i64]) -> [i64] {
+    let r = match xs {
+        t if i < 0 => t,
+        _ => push(xs, 4),
+    }
+    return r
+}
+fn c(i: i64) -> str {
+    let r = match Some("p" + to_string(i)) {
+        Some(w) if i < 0 => "q" + w,
+        Some(x) => x,
+        None() => "n",
+    }
+    return r
+}
+fn d(i: i64) -> str {
+    let r = match ("p" + to_string(i), i) {
+        (a, b) if b < 0 => "w" + to_string(b),
+        (a, b) => a,
+    }
+    return r
+}
+fn main() {
+    println(a(1, [1]))
+    println(b(1, [5]))
+    println(b(-1, [-1]))
+    println(c(5))
+    println(c(-2))
+    println(d(6))
+    println(d(-3))
+}

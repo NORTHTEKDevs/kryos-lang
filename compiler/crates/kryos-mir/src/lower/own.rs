@@ -195,6 +195,53 @@ pub(super) fn rvalue_own(ctx: &LoweringContext, rv: &RValue, ty: &MirType) -> Ow
     }
 }
 
+/// Ownership round O (leak): the named counted locals declared since
+/// `locals_mark` (a match arm's pattern bindings) whose binding retained them
+/// in the current block. A failed guard releases them before the next arm.
+pub(super) fn retained_bindings_since(ctx: &LoweringContext, locals_mark: usize) -> Vec<LocalId> {
+    ctx.locals[locals_mark.min(ctx.locals.len())..]
+        .iter()
+        .filter(|l| l.name.is_some() && is_counted(&l.ty) && !ctx.hidden_locals.contains(&l.id.0))
+        .map(|l| l.id)
+        .filter(|&id| retains(&ctx.current_instructions, id))
+        .collect()
+}
+
+/// Ownership round O (leak): fill `rel`, the block a failed pattern test or
+/// guard reaches before going on to `next`, once the arm body is lowered. A
+/// binding the body moved out (its scope-end drop suppressed for every path)
+/// is released there; any other binding keeps its scope-end drop.
+pub(super) fn push_release_block(ctx: &mut LoweringContext, rel: BlockId, bound: &[LocalId], next: BlockId) {
+    let instructions = bound
+        .iter()
+        .filter(|l| ctx.dropped_locals.contains(&l.0))
+        .map(|l| Instruction::Drop { local: *l })
+        .collect();
+    ctx.blocks.push(BasicBlock { id: rel, instructions, terminator: Terminator::Goto(next) });
+}
+
+/// Ownership round O (leak): is `x` (in the tail window `insts`, or a plain
+/// copy of such a local) the result of `push(r, v)` whose lowering retained the
+/// receiver `r` in the instruction right before the call? That result is `r`'s
+/// buffer with a reference the tail already took; retaining the join slot again
+/// kept one array per call (`match i { _ if c => xs, _ => push(xs, 4) }`).
+pub(super) fn push_took_receiver(insts: &[Instruction], mut x: LocalId) -> bool {
+    for _ in 0..4 {
+        let Some(at) = insts.iter().rposition(|i| matches!(i, Instruction::Assign { dest, .. } if *dest == x)) else {
+            return false;
+        };
+        match &insts[at] {
+            Instruction::Assign { value: RValue::Use(Operand::Local(y)), .. } => x = *y,
+            Instruction::Assign { value: RValue::Call { func, args }, .. } if func == "push" => {
+                return at > 0
+                    && matches!(args.first(), Some(Operand::Local(r)) if retains(&insts[at - 1..at], *r));
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Is `rv` a `push` onto an owned unnamed temp (`push([5, 6], 3)`)? Its value
 /// is that temp's buffer, which the temp still owns.
 pub(super) fn push_of_owned_temp(ctx: &LoweringContext, rv: &RValue) -> bool {
@@ -367,7 +414,11 @@ pub(super) fn join_into_slot(ctx: &mut LoweringContext, slot: LocalId, mark: Mar
             }
             RValue::Use(Operand::Local(x)) => {
                 let o = local_own(ctx, *x, 0);
-                if o == Own::Borrowed && retains(&insts[mark..], *x) { Own::Owned } else { o }
+                if o == Own::Borrowed && (retains(&insts[mark..], *x) || push_took_receiver(&insts[mark.min(at)..at], *x)) {
+                    Own::Owned
+                } else {
+                    o
+                }
             }
             // `push(<owned temp>, v)` returns its receiver: the slot takes
             // over the temp's reference (nothing releases a temp built in a

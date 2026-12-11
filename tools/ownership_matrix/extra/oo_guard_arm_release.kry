@@ -1,0 +1,45 @@
+// Ownership round O (leaks): a literal arm beside a binding arm was copied
+// in place (the literal kept no owner); a `push` arm on a parameter was
+// retained twice; a binding retained for a guarded arm was not released
+// when the guard failed (payload and tuple patterns).
+use std::option::{Option, Some, None}
+fn a(i: i64, xs: [i64]) -> [i64] {
+    let r = match xs {
+        t if i < 0 => t,
+        _ => [9],
+    }
+    return r
+}
+fn b(i: i64, xs: [i64]) -> [i64] {
+    let r = match xs {
+        t if i < 0 => t,
+        _ => push(xs, 4),
+    }
+    return r
+}
+fn c(i: i64) -> str {
+    let r = match Some("p" + to_string(i)) {
+        Some(w) if i < 0 => w,
+        Some(x) => x,
+        None() => "n",
+    }
+    return r
+}
+fn d(i: i64) -> str {
+    let r = match ("p" + to_string(i), 1) {
+        (a, b) if b < 0 => a,
+        (a, b) => a,
+    }
+    return r
+}
+fn main() {
+    let mut total = 0
+    let mut i = 0
+    while i < 300 {
+        let x = a(i, [i])
+        let y = b(i, [i])
+        total = total + len(x) + x[0] + len(y) + y[1] + len(c(i)) + len(d(i))
+        i = i + 1
+    }
+    println(total)
+}
