@@ -1,8 +1,8 @@
 {
   "floors": {
-    "kryos (native exe)": 0.009077399969100952,
-    "rust (native exe)": 0.008586300071328878,
-    "python interpreter": 0.37145089998375624
+    "kryos (native exe)": 0.00565679999999702,
+    "rust (native exe)": 0.005014599999412894,
+    "python interpreter": 0.24215870000625728
   },
   "runs": 5,
   "timeout_s": 180,
@@ -10,303 +10,303 @@
     "fib": {
       "kryos-llvm": {
         "status": "ok",
-        "median_s": 0.3567,
-        "min_s": 0.3426,
-        "max_s": 0.5352
+        "median_s": 0.3468,
+        "min_s": 0.3344,
+        "max_s": 0.349
       },
       "kryos-cranelift": {
         "status": "ok",
-        "median_s": 4.9392,
-        "min_s": 4.8484,
-        "max_s": 5.0185
+        "median_s": 2.7532,
+        "min_s": 2.711,
+        "max_s": 2.8292
       },
       "rust -O": {
         "status": "ok",
-        "median_s": 0.3485,
-        "min_s": 0.3423,
-        "max_s": 0.5118
+        "median_s": 0.2021,
+        "min_s": 0.1993,
+        "max_s": 0.2047
       },
       "clang -O2": {
         "status": "ok",
-        "median_s": 0.3565,
-        "min_s": 0.3405,
-        "max_s": 0.3683
+        "median_s": 0.201,
+        "min_s": 0.1998,
+        "max_s": 0.2057
       },
       "clang++ -O2": {
         "status": "ok",
-        "median_s": 0.3706,
-        "min_s": 0.3448,
-        "max_s": 0.5042
+        "median_s": 0.2026,
+        "min_s": 0.1981,
+        "max_s": 0.2158
       },
       "go": {
         "status": "ok",
-        "median_s": 0.7196,
-        "min_s": 0.7132,
-        "max_s": 0.8047
+        "median_s": 0.4039,
+        "min_s": 0.4031,
+        "max_s": 0.4059
       },
       "python": {
         "status": "ok",
-        "median_s": 17.1446,
-        "min_s": 17.1218,
-        "max_s": 17.5439
+        "median_s": 9.672,
+        "min_s": 9.5268,
+        "max_s": 10.3338
       }
     },
     "mandelbrot": {
       "kryos-llvm": {
         "status": "ok",
-        "median_s": 0.3849,
-        "min_s": 0.3684,
-        "max_s": 0.5105
+        "median_s": 0.3336,
+        "min_s": 0.3165,
+        "max_s": 0.3409
       },
       "kryos-cranelift": {
         "status": "ok",
-        "median_s": 0.435,
-        "min_s": 0.4228,
-        "max_s": 0.4753
+        "median_s": 0.3531,
+        "min_s": 0.3519,
+        "max_s": 0.3558
       },
       "rust -O": {
         "status": "ok",
-        "median_s": 0.3726,
-        "min_s": 0.3624,
-        "max_s": 0.5416
+        "median_s": 0.31,
+        "min_s": 0.3077,
+        "max_s": 0.3409
       },
       "clang -O2": {
         "status": "ok",
-        "median_s": 0.3801,
-        "min_s": 0.372,
-        "max_s": 0.5442
+        "median_s": 0.3111,
+        "min_s": 0.3075,
+        "max_s": 0.3461
       },
       "clang++ -O2": {
         "status": "ok",
-        "median_s": 0.4269,
-        "min_s": 0.3687,
-        "max_s": 0.5445
+        "median_s": 0.3267,
+        "min_s": 0.3101,
+        "max_s": 0.3462
       },
       "go": {
         "status": "ok",
-        "median_s": 0.495,
-        "min_s": 0.3949,
-        "max_s": 0.6805
+        "median_s": 0.3113,
+        "min_s": 0.3085,
+        "max_s": 0.3199
       },
       "python": {
         "status": "ok",
-        "median_s": 20.121,
-        "min_s": 20.0882,
-        "max_s": 20.4519
+        "median_s": 12.2086,
+        "min_s": 11.9582,
+        "max_s": 12.6141
       }
     },
     "nbody": {
       "kryos-llvm": {
         "status": "ok",
-        "median_s": 0.1518,
-        "min_s": 0.1438,
-        "max_s": 0.3146
+        "median_s": 0.1185,
+        "min_s": 0.1175,
+        "max_s": 0.1218
       },
       "kryos-cranelift": {
         "status": "ok",
-        "median_s": 0.943,
-        "min_s": 0.9373,
-        "max_s": 1.0581
+        "median_s": 0.5343,
+        "min_s": 0.5244,
+        "max_s": 0.5352
       },
       "rust -O": {
         "status": "ok",
-        "median_s": 0.109,
-        "min_s": 0.1048,
-        "max_s": 0.3226
+        "median_s": 0.0895,
+        "min_s": 0.0888,
+        "max_s": 0.0912
       },
       "clang -O2": {
         "status": "ok",
-        "median_s": 0.1501,
-        "min_s": 0.1456,
-        "max_s": 0.3051
+        "median_s": 0.1194,
+        "min_s": 0.1183,
+        "max_s": 0.1362
       },
       "clang++ -O2": {
         "status": "ok",
-        "median_s": 0.1504,
-        "min_s": 0.1474,
-        "max_s": 0.2621
+        "median_s": 0.1191,
+        "min_s": 0.1188,
+        "max_s": 0.1287
       },
       "go": {
         "status": "ok",
-        "median_s": 0.3091,
-        "min_s": 0.2477,
-        "max_s": 0.4849
+        "median_s": 0.2118,
+        "min_s": 0.2104,
+        "max_s": 0.2136
       },
       "python": {
         "status": "ok",
-        "median_s": 44.5921,
-        "min_s": 43.7415,
-        "max_s": 49.1604
+        "median_s": 27.2293,
+        "min_s": 26.0278,
+        "max_s": 27.7643
       }
     },
     "binary_trees": {
       "kryos-llvm": {
         "status": "ok",
-        "median_s": 1.4631,
-        "min_s": 1.438,
-        "max_s": 1.5156
+        "median_s": 0.6241,
+        "min_s": 0.5987,
+        "max_s": 0.6321
       },
       "kryos-cranelift": {
         "status": "ok",
-        "median_s": 3.2181,
-        "min_s": 3.1126,
-        "max_s": 3.4576
+        "median_s": 1.7326,
+        "min_s": 1.6921,
+        "max_s": 1.7568
       },
       "rust -O": {
         "status": "ok",
-        "median_s": 0.7952,
-        "min_s": 0.7588,
-        "max_s": 1.0302
+        "median_s": 0.4781,
+        "min_s": 0.4709,
+        "max_s": 0.4832
       },
       "clang -O2": {
         "status": "ok",
-        "median_s": 0.7457,
-        "min_s": 0.7411,
-        "max_s": 0.9173
+        "median_s": 0.4452,
+        "min_s": 0.4387,
+        "max_s": 0.4541
       },
       "clang++ -O2": {
         "status": "ok",
-        "median_s": 0.7687,
-        "min_s": 0.7539,
-        "max_s": 0.787
+        "median_s": 0.4626,
+        "min_s": 0.4573,
+        "max_s": 0.4704
       },
       "go": {
         "status": "ok",
-        "median_s": 0.4897,
-        "min_s": 0.4892,
-        "max_s": 0.5108
+        "median_s": 0.3266,
+        "min_s": 0.3208,
+        "max_s": 0.3297
       },
       "python": {
         "status": "ok",
-        "median_s": 2.3327,
-        "min_s": 2.1956,
-        "max_s": 2.4993
+        "median_s": 1.3299,
+        "min_s": 1.302,
+        "max_s": 1.3345
       }
     },
     "fannkuch": {
       "kryos-llvm": {
         "status": "ok",
-        "median_s": 0.1942,
-        "min_s": 0.1928,
-        "max_s": 0.6219
+        "median_s": 0.1558,
+        "min_s": 0.1547,
+        "max_s": 0.1574
       },
       "kryos-cranelift": {
         "status": "ok",
-        "median_s": 0.9299,
-        "min_s": 0.9078,
-        "max_s": 1.1299
+        "median_s": 0.5597,
+        "min_s": 0.5269,
+        "max_s": 0.577
       },
       "rust -O": {
         "status": "ok",
-        "median_s": 0.2001,
-        "min_s": 0.1955,
-        "max_s": 0.372
+        "median_s": 0.162,
+        "min_s": 0.1604,
+        "max_s": 0.1654
       },
       "clang -O2": {
         "status": "ok",
-        "median_s": 0.2175,
-        "min_s": 0.1904,
-        "max_s": 0.3467
+        "median_s": 0.1498,
+        "min_s": 0.1478,
+        "max_s": 0.1505
       },
       "clang++ -O2": {
         "status": "ok",
-        "median_s": 0.1924,
-        "min_s": 0.1882,
-        "max_s": 0.3432
+        "median_s": 0.1495,
+        "min_s": 0.1466,
+        "max_s": 0.1523
       },
       "go": {
         "status": "ok",
-        "median_s": 0.1981,
-        "min_s": 0.1967,
-        "max_s": 0.2453
+        "median_s": 0.1567,
+        "min_s": 0.1556,
+        "max_s": 0.16
       },
       "python": {
         "status": "ok",
-        "median_s": 6.4064,
-        "min_s": 6.2236,
-        "max_s": 6.5424
+        "median_s": 3.6531,
+        "min_s": 3.639,
+        "max_s": 3.7238
       }
     },
     "matmul": {
       "kryos-llvm": {
         "status": "ok",
-        "median_s": 0.6224,
-        "min_s": 0.6083,
-        "max_s": 0.7481
+        "median_s": 0.5569,
+        "min_s": 0.5553,
+        "max_s": 0.5581
       },
       "kryos-cranelift": {
         "status": "ok",
-        "median_s": 0.6189,
-        "min_s": 0.6021,
-        "max_s": 0.7287
+        "median_s": 0.4745,
+        "min_s": 0.4633,
+        "max_s": 0.4952
       },
       "rust -O": {
         "status": "ok",
-        "median_s": 0.6966,
-        "min_s": 0.6346,
-        "max_s": 0.918
+        "median_s": 0.6297,
+        "min_s": 0.628,
+        "max_s": 0.6324
       },
       "clang -O2": {
         "status": "ok",
-        "median_s": 0.6531,
-        "min_s": 0.6398,
-        "max_s": 0.8645
+        "median_s": 0.6296,
+        "min_s": 0.6279,
+        "max_s": 0.6305
       },
       "clang++ -O2": {
         "status": "ok",
-        "median_s": 0.6534,
-        "min_s": 0.6458,
-        "max_s": 0.8185
+        "median_s": 0.6294,
+        "min_s": 0.6275,
+        "max_s": 0.6311
       },
       "go": {
         "status": "ok",
-        "median_s": 0.5922,
-        "min_s": 0.5582,
-        "max_s": 0.8915
+        "median_s": 0.5263,
+        "min_s": 0.5239,
+        "max_s": 0.5399
       },
       "python": {
         "status": "ok",
-        "median_s": 34.3441,
-        "min_s": 33.0463,
-        "max_s": 37.4759
+        "median_s": 20.404,
+        "min_s": 18.3255,
+        "max_s": 29.006
       }
     },
     "hashmap": {
       "kryos-llvm": {
         "status": "ok",
-        "median_s": 0.0838,
-        "min_s": 0.0818,
-        "max_s": 0.0856
+        "median_s": 0.0548,
+        "min_s": 0.0541,
+        "max_s": 0.0567
       },
       "kryos-cranelift": {
         "status": "ok",
-        "median_s": 0.0911,
-        "min_s": 0.087,
-        "max_s": 0.1837
+        "median_s": 0.0598,
+        "min_s": 0.0583,
+        "max_s": 0.0607
       },
       "rust -O": {
         "status": "ok",
-        "median_s": 0.1437,
-        "min_s": 0.134,
-        "max_s": 0.2217
+        "median_s": 0.1018,
+        "min_s": 0.0955,
+        "max_s": 0.1028
       },
       "clang++ -O2": {
         "status": "ok",
-        "median_s": 0.5854,
-        "min_s": 0.4487,
-        "max_s": 0.8142
+        "median_s": 0.2742,
+        "min_s": 0.2652,
+        "max_s": 0.2879
       },
       "go": {
         "status": "ok",
-        "median_s": 0.2275,
-        "min_s": 0.182,
-        "max_s": 0.3492
+        "median_s": 0.0851,
+        "min_s": 0.0817,
+        "max_s": 0.0889
       },
       "python": {
         "status": "ok",
-        "median_s": 0.5481,
-        "min_s": 0.5384,
-        "max_s": 0.8376
+        "median_s": 0.3359,
+        "min_s": 0.3344,
+        "max_s": 0.3523
       }
     }
   }

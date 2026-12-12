@@ -167,8 +167,9 @@ reaching the block through parameters, locals, containers, struct fields, actor
 state, `spawn`, generics, `dyn` and the other shapes in section 2 of
 [10-capabilities.md](10-capabilities.md): gate `tests/security_gate.sh`
 (gate, run for the 1.3.0 revision: PASS, 342 `ok` lines, 0 FAIL) and `tools/loop/escape_status.sh` (260 of 260 repros rejected,
-executed 2026-11-26 on the `closeout/lane-cap` branch). **Exceptions: no row of the 4.1 corpus; the shape
-beside it, named at the end of 4.1, defeats `deny!`.** `deny!` does not bound a callee that is handed a closure (N16, B6).
+executed 2026-11-26 on the `closeout/lane-cap` branch). **Exceptions: no row of the 4.1 corpus. The shape
+beside it, named at the end of 4.1 (C01), defeated `deny!` on 1.3.0 and is
+rejected since v1.4.** `deny!` does not bound a callee that is handed a closure (N16, B6).
 
 **G4. `@pure` functions call no gated or impure builtin.**
 Rejected with `E0110` ("`@pure` function cannot call non-pure function

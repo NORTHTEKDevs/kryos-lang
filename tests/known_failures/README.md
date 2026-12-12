@@ -2,7 +2,9 @@
 
 Minimal repros for every defect that is still open in 1.4.0. Each file starts
 with the result measured on 2026-12-12 (branch `closeout/zero-holes`, commit
-`145b8360`) on the three backends: JIT (`kryos run`), CL (`kryos build`,
+`145b8360`; all re-run at `7adfcf3b` with `KRYOS_FREE_DIAG=1`: same output,
+same build failures, no free diagnostic; leak growth counters not re-taken)
+on the three backends: JIT (`kryos run`), CL (`kryos build`,
 Cranelift AOT) and LL (`kryos build --release`, LLVM AOT), followed by what the
 program should do and what it does. The ledger lines quoted in the headers are
 in [../../tools/loop/LEDGER.md](../../tools/loop/LEDGER.md).
@@ -68,6 +70,19 @@ delete the file here.
 | `loud_panic_arm_typing.kry` | a `panic(..)` arm in a value `match` is typed `void` (`E0100`) | all |
 | `loud_deep_recursive_eq.kry` | structural `==` / `to_string` of a 1,000,000-deep recursive enum stops at the stack guard (rc 253, fail-closed; fine at 100,000) | all |
 | `loud_deny_actor_forward.kry` | inside `deny!(..)`, a function value forwarded through two actor messages to a helper that calls it is charged `all` (`E0507`), even when it needs nothing; fail-closed, the attack twin stays rejected | all |
+
+## Hardening deferred to 1.4.1 (no repro found)
+
+Two review findings with no reachable program, so no file here:
+
+- `std::json` nodes are runtime blocks addressed by pointer, and a freed
+  block's address is reused. A stale JSON handle is safe only because MIR
+  ownership never releases a JSON value twice (`shared_own.rs`); there is no
+  live-set check behind it as there is for the `@opaque` handles (B9). Plan:
+  an id table or a live-set check.
+- `json.rs` `retain_child` could retain a node whose count already reached
+  zero if two threads raced on it. JSON handles cross threads only as
+  integers the MIR treats as escaped, so no program reaches it.
 
 ## Language limits that are rules, not bugs
 

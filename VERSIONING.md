@@ -56,6 +56,14 @@ every entry under its original number.
   ABI) is specified in [STABILITY-v4.0.md](STABILITY-v4.0.md), which carries
   over as the contract document (its guarantees were written against the
   internal v4 line and apply to 1.x unchanged).
+- **1.4.0 (public preview) - recorded SemVer exception.** 1.4.0 is a minor
+  number but is NOT additive: closing the v1.4 memory-safety, capability and
+  silent-wrong-value holes required rejecting shapes 1.3 accepted (overflow
+  traps, implicit narrowing `E0100`, `any` used as a handle, unsound generic /
+  `dyn` / trait shapes `E0110`). Every break is listed under "Changed" in the
+  1.4.0 CHANGELOG entry, and the release is marked a preview with its open
+  issues in `tests/known_failures/`. Fixes for soundness holes are treated as
+  outside the additive promise; any other break still needs a major version.
 
 ## What "feature-complete beta" means concretely
 

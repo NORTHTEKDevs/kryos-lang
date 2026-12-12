@@ -8,51 +8,45 @@ results table is [`benchmarks/results_table.md`](./benchmarks/results_table.md),
 copied verbatim; it and the startup floors come from `benchmarks/results.json`,
 written by the same run, and are not hand-edited.
 
-Measured at commit: `60071762016b4f27d669b88947953f2ec765f259` (Kryos 1.3.0)
+Measured at commit: `7adfcf3bc9555b766fa47fb44c121c250510bec0` (Kryos 1.4.0 public preview)
 
-- date: 2026-11-22, 05:58 to 06:17 UTC (the whole run took 19 min 7 s)
-- machine: AMD RYZEN AI MAX+ 395 w/ Radeon 8060S (16 cores, 32 threads), 31.6 GB RAM, Windows 11 Home 10.0.26200
-- toolchains: kryos 1.3.0 (the release build of this commit's compiler; later commits on the branch change no compiler file), rustc 1.95.0, clang and clang++ 21.1.8, go 1.25.7, CPython 3.14.2; no `mojo` on PATH
-- load: NOT an idle host, and CPU use was not sampled this time. The run held the machine-wide measurement lock, which serializes the measuring jobs of four parallel work branches, but other sessions' builds and tests were running alongside. The spreads show it: 9 of the 48 cells vary by 10% or less between fastest and slowest run (34 of 48 in the 2026-11-03 run). The medians below agree with that run to within run-to-run spread, but treat them as noisier.
+- date: 2026-12-12, run ended 23:10 UTC
+- machine: AMD RYZEN AI MAX+ 395 w/ Radeon 8060S (16 cores, 32 threads), 31.6 GB RAM, Windows 11 Home 10.0.26300
+- toolchains: kryos 1.4.0 (the release build of this commit's compiler), rustc 1.100.1, clang and clang++ 21.1.8, go 1.25.7, CPython 3.14.2; no `mojo` on PATH
+- load: the benchmark was the only measuring job on the host (no other build or test ran during it); CPU use was not sampled. 43 of the 48 cells vary by 10% or less between fastest and slowest run (9 of 48 on 2026-11-22), so this run is much quieter than the last one, and every toolchain's times are lower than there.
 - outputs: `check_outputs.py` PASS, every port of every benchmark printed the same output
 
 ## Headline
 
-On Kryos 1.3.0 the LLVM backend (`kryos build --release`) is level with Rust
-on four of the seven benchmarks, faster than Rust on one, and clearly behind
-on two.
+On Kryos 1.4.0 the LLVM backend (`kryos build --release`) is level with Rust
+on two of the seven benchmarks, faster than Rust on two, and behind on three.
 
-- **Behind Rust:** binary_trees **1.84x** and nbody **1.39x**. On binary_trees,
-  C (0.746 s) and Go (0.490 s) are also faster than Kryos (1.463 s).
-- **binary_trees has regressed.** It was 1.42x at 1.0.0-rc.2 (2026-07-10).
-  Built by each release's own compiler and timed side by side on this machine
-  (interleaved, 7 runs each after a warmup): rc.2 1.065 s, 0.9.0 1.223 s,
-  1.0.0 1.250 s, 1.0.1 1.217 s, 1.1.0 1.387 s, 1.2.0 1.392 s, 1.3.0 1.436 s,
-  against Rust's 0.742 s. It slowed in two steps of about 15% each: between
-  rc.2 and 0.9.0, and between 1.0.1 and 1.1.0. 1.3.0 is within 4% of 1.1.0 and
-  1.2.0, inside run-to-run spread. Found after this run: most of it is a memory
-  leak. The tree's `shared` nodes are never freed (since 0.9.0 in this program,
-  since 1.1.0 for any `shared` structure), and the run peaks at 1.1 GB, against
-  24 MB at rc.2: [LEDGER item 137](./tools/loop/LEDGER.md).
-- **Level with Rust (0.89x to 1.03x, inside run-to-run spread):** fib 1.02x,
-  mandelbrot 1.03x, fannkuch 0.97x, matmul 0.89x. On matmul Go is faster than
-  all of them (0.592 s against Kryos's 0.622 s).
-- **Faster than Rust:** hashmap 0.58x (and 7.0x faster than clang++ with
-  `std::unordered_map`).
-- **Against Python:** 1.6x faster on binary_trees, 6.5x on hashmap, and 33x to
-  294x on the other five.
+- **Behind Rust:** fib **1.72x**, nbody **1.32x**, binary_trees **1.31x**.
+- **fib's ratio moved, Kryos's time did not.** Kryos fib is 0.347 s here and
+  0.357 s on 2026-11-22; Rust (0.348 s -> 0.202 s) and C (0.356 s -> 0.201 s)
+  got 42% faster on the quieter host, Kryos did not. The cause is not
+  established; the overflow checks 1.4.0 adds on `+` and `-` are the first
+  suspect and are to be measured for 1.4.1.
+- **binary_trees recovered** from 1.84x to 1.31x (1.463 s -> 0.624 s): the
+  `shared` nodes are freed again (LEDGER item 137, fixed in 1.4.0). Go (0.327
+  s) is still faster than every other port.
+- **Level with Rust:** mandelbrot 1.08x, fannkuch 0.96x.
+- **Faster than Rust:** matmul 0.88x (Go 0.526 s, Kryos 0.557 s) and hashmap
+  0.54x (5.0x faster than clang++ with `std::unordered_map`).
+- **Against Python:** 2.1x faster on binary_trees, 6.1x on hashmap, and 23x to
+  231x on the other five.
 
 ## Results (medians of 5, seconds)
 
 | Benchmark | kryos-llvm | kryos-cranelift | rust -O | clang -O2 | clang++ -O2 | mojo | go | python | kryos-llvm / rust |
 |---|---|---|---|---|---|---|---|---|---|
-| fib | 0.357s | 4.939s | 0.348s | 0.356s | 0.371s | n/a | 0.720s | 17.145s | 1.02x |
-| mandelbrot | 0.385s | 0.435s | 0.373s | 0.380s | 0.427s | n/a | 0.495s | 20.121s | 1.03x |
-| nbody | 0.152s | 0.943s | 0.109s | 0.150s | 0.150s | n/a | 0.309s | 44.592s | 1.39x |
-| binary_trees | 1.463s | 3.218s | 0.795s | 0.746s | 0.769s | n/a | 0.490s | 2.333s | 1.84x |
-| fannkuch | 0.194s | 0.930s | 0.200s | 0.217s | 0.192s | n/a | 0.198s | 6.406s | 0.97x |
-| matmul | 0.622s | 0.619s | 0.697s | 0.653s | 0.653s | n/a | 0.592s | 34.344s | 0.89x |
-| hashmap | 0.084s | 0.091s | 0.144s | n/a | 0.585s | n/a | 0.228s | 0.548s | 0.58x |
+| fib | 0.347s | 2.753s | 0.202s | 0.201s | 0.203s | n/a | 0.404s | 9.672s | 1.72x |
+| mandelbrot | 0.334s | 0.353s | 0.310s | 0.311s | 0.327s | n/a | 0.311s | 12.209s | 1.08x |
+| nbody | 0.118s | 0.534s | 0.089s | 0.119s | 0.119s | n/a | 0.212s | 27.229s | 1.32x |
+| binary_trees | 0.624s | 1.733s | 0.478s | 0.445s | 0.463s | n/a | 0.327s | 1.330s | 1.31x |
+| fannkuch | 0.156s | 0.560s | 0.162s | 0.150s | 0.149s | n/a | 0.157s | 3.653s | 0.96x |
+| matmul | 0.557s | 0.474s | 0.630s | 0.630s | 0.629s | n/a | 0.526s | 20.404s | 0.88x |
+| hashmap | 0.055s | 0.060s | 0.102s | n/a | 0.274s | n/a | 0.085s | 0.336s | 0.54x |
 
 | Benchmark | Workload |
 |---|---|
@@ -65,11 +59,10 @@ on two.
 | hashmap | 1,000,000 inserts, then 1,000,000 lookups |
 
 Each cell is the median of 5 timed runs after one warmup run; the min..max of
-every cell is in `results.json`. Only 9 of the 48 cells vary by 10% or less
-between their fastest and slowest run (see the load note at the top); most of
-the others have one slow run (kryos-llvm fannkuch 0.193..0.622, rust nbody
-0.105..0.323). Differences of a few percent between toolchains, and the matmul
-and fannkuch ratios, are inside that spread: treat them as ties.
+every cell is in `results.json`. 43 of the 48 cells vary by 10% or less
+between their fastest and slowest run (see the load note at the top).
+Differences of a few percent between toolchains (fannkuch, mandelbrot) are
+inside that spread: treat them as ties.
 
 hashmap has no C port (n/a); the clang++ port uses `std::unordered_map`. The
 outputs `check_outputs.py` compared: fib(40) = 102334155, mandelbrot checksum
@@ -100,9 +93,9 @@ the run is **leak-free: 24 MB peak** (was 1.1 GB while the teardown was
 missing), an apples-to-apples comparison against the freeing C/Rust/Go ports.
 The residual 1.45x vs Rust is mostly Rc refcount traffic vs Rust's `Box`
 unique-ownership; Go (0.488s) wins via its GC bump allocator. checksum
-14723759, identical on both backends. (Measured 2026-06. It is no longer true:
-since 1.1.0 the `shared` nodes are never freed, the run peaks at 1.1 GB, and on
-1.3.0 binary_trees is 1.84x. See the headline and LEDGER item 137.)
+14723759, identical on both backends. (Measured 2026-06. From 1.1.0 to 1.3.0
+the `shared` nodes were never freed, the run peaked at 1.1 GB and binary_trees
+was 1.84x; LEDGER item 137 is fixed in 1.4.0 and it is 1.31x again.)
 
 ## Methodology
 
@@ -114,6 +107,20 @@ since 1.1.0 the `shared` nodes are never freed, the run peaks at 1.1 GB, and on
 4. **Same answer required**: `check_outputs.py` runs every measured port once
    and fails unless all ports of a benchmark print identical output.
 5. **Broken/absent ports are labeled n/a, not buried, and never fabricated.**
+
+## What changed (2026-12-12, 1.4.0 public preview)
+
+The v1.4 ownership model, integer overflow checks and the memory-safety fixes
+changed code generation, so the whole suite was re-run on a quiet host.
+
+- Kryos/Rust ratios, 2026-11-22 -> 2026-12-12: fib 1.02x -> 1.72x, mandelbrot
+  1.03x -> 1.08x, nbody 1.39x -> 1.32x, binary_trees 1.84x -> 1.31x, fannkuch
+  0.97x -> 0.96x, matmul 0.89x -> 0.88x, hashmap 0.58x -> 0.54x.
+- binary_trees: Kryos 1.463 s -> 0.624 s, from freeing the `shared` nodes
+  again (item 137).
+- fib: Kryos 0.357 s -> 0.347 s while Rust went 0.348 s -> 0.202 s; every
+  other column moved with the quieter host and Kryos fib did not. Unexplained
+  for now (overflow checks on `+` / `-` are the first suspect); a 1.4.1 item.
 
 ## What changed (2026-11-22, re-stamp after the Windows link-line fix)
 
@@ -191,10 +198,10 @@ bootstrap (stage-2 == stage-3 == stage-4, fixed point held):
 
 ## Still planned
 
-- binary_trees: fix the `shared` leak and the extra reference counting behind
-  most of its slowdown (LEDGER item 137), then re-measure. Beyond that, a
-  unique-ownership `Box` (no refcount) or an arena would close most of the
-  remaining gap to Rust.
+- fib: find why Kryos fib did not speed up with the other ports (1.72x); the
+  overflow checks are the first suspect.
+- binary_trees (1.31x after the item 137 fix): a unique-ownership `Box` (no
+  refcount) or an arena would close most of the remaining gap to Rust.
 - nbody's residual 1.34x: fair loop unroll/vectorize hints (the trip count is a
   runtime `let n = 5`, blocking full unroll).
 - A liveness-gated consuming string-append intrinsic (the sound version of the
@@ -206,9 +213,9 @@ bootstrap (stage-2 == stage-3 == stage-4, fixed point held):
 
 | Runtime | Floor |
 |---|---|
-| kryos native exe | 9.1ms |
-| rust native exe | 8.6ms |
-| python interpreter | 371.5ms |
+| kryos native exe | 5.7ms |
+| rust native exe | 5.0ms |
+| python interpreter | 242.2ms |
 
 Process start on Windows depends on antivirus scanning and file-cache state:
 the rc.2 sweep (July) measured these floors at 6.0, 5.5 and 364.7 ms. Treat

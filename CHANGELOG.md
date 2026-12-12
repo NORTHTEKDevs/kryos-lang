@@ -98,7 +98,9 @@ inventory are `docs/plans/v1.4-zero-holes.md` and
   (`tests/ownership_matrix_gate.sh`, 226 generated producer x shape programs on
   three backends, checked for value, double free and growth) and by 22
   adversarial verification rounds (A to V), every finding fixed and pinned
-  under `tests/zero_holes/`.
+  under `tests/zero_holes/`. The ownership matrix, `tests/zero_holes/` and
+  `tools/loop/escape_status.sh` are release gates run locally on Windows
+  (`tools/loop/LEDGER.md` records each run); CI does not run them yet.
 - Memory safety: use-after-free, double free and out-of-bounds reads found by
   the v1.4 inventory and the verification rounds (generic `[x, b]` with
   `T = str`, Cranelift unwind double frees, `shared` of an unshareable type,

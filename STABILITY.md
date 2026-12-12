@@ -25,6 +25,13 @@ Kryos follows **SemVer** at the language and CLI surface:
 - **Patch** - Bug fixes that do not change documented behavior; build,
   packaging, or documentation fixes.
 
+**Exception: 1.4.0 is a public preview and breaks this rule.** It rejects
+programs 1.3 accepted (integer overflow traps, implicit narrowing is `E0100`,
+`any` can no longer be used as a handle, unsound generic / `dyn` / trait
+shapes are `E0110`) because each of them was a memory-safety, capability or
+silent-wrong-value hole. The breaking list is the "Changed" section of
+[CHANGELOG.md](CHANGELOG.md) 1.4.0; see [VERSIONING.md](VERSIONING.md).
+
 The `kryos-rt` runtime crate is versioned in lockstep with the compiler
 in this repo; out-of-tree consumers should pin both.
 
