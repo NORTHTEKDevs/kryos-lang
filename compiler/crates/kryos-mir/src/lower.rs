@@ -20864,6 +20864,19 @@ fn vcopy_param_entry_copies(
     }
     let mut lets = Vec::new();
     for (p, mp) in params.iter().zip(mir_params.iter()) {
+        // A `@copy` struct parameter the body writes through is the body's own
+        // copy too: `let mut p = p` is a deep copy of an `@copy` struct on
+        // every backend. Without it a field store (`p.name = ..`) released the
+        // CALLER's old field: LLVM's by-value copy shares it (use after free,
+        // double free), Cranelift aliases the caller's struct
+        // (`tests/zero_holes/mem_copy_param_field_store.kry`).
+        if ctx.write_roots.contains(&p.name)
+            && matches!(&mp.ty, MirType::Struct(n) if ctx.copy_structs.contains(n.as_str()))
+        {
+            let value = ast::Expr::Identifier { name: p.name.clone(), span: p.span };
+            lets.push(ast::Stmt::Let { name: p.name.clone(), mutable: true, ty: None, value: Some(value), pattern: None, span: p.span });
+            continue;
+        }
         // An ARRAY parameter is the caller's array: an in-place `push(a, v)` /
         // `a[i] = v` in the callee is seen by the caller on both backends (finish
         // item M2 pins it), unlike a struct or tuple parameter.

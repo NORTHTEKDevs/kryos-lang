@@ -1,0 +1,49 @@
+// expect-out: 12 caller-0-orig | 12 caller-1-orig | 12 caller-2-orig | 12 caller-0-orig | m caller-0-orig
+// free-diag: 1
+// A heap-bearing `@copy` struct parameter the callee writes a `str` field of
+// (`p.name = ..`, also through a method's `self`) must be the callee's own
+// copy. Before the fix the callee released the CALLER's old field: on LLVM the
+// caller then read freed memory (printed an empty or garbage name), on
+// Cranelift the caller saw the callee's write.
+@copy
+struct P { name: str, n: i64 }
+
+impl P {
+    fn retag(self) -> str {
+        self.name = "method-" + to_string(self.n) + "-new"
+        return substr(self.name, 0, 1)
+    }
+}
+
+fn rename(p: P) -> i64 {
+    p.name = "callee-" + to_string(p.n) + "-new"
+    return len(p.name)
+}
+
+fn rename_twice(p: P) -> i64 {
+    p.name = "first-" + to_string(p.n)
+    p.name = "second-" + to_string(p.n) + "-new"
+    return len(p.name)
+}
+
+fn main() {
+    let mut i = 0
+    while i < 3 {
+        let p = P { name: "caller-" + to_string(i) + "-orig", n: i }
+        let r = rename(p)
+        let mut j = 0
+        let mut acc = 0
+        while j < 20 {
+            let s = "churn-" + to_string(j) + "-xxxxxxxxxxxxxxxxxxxxxxxx"
+            acc = acc + len(s)
+            j = j + 1
+        }
+        println("{r} {p.name}")
+        i = i + 1
+    }
+    let q = P { name: "caller-" + to_string(0) + "-orig", n: 0 }
+    let r2 = rename_twice(q)
+    println("{r2} {q.name}")
+    let m = q.retag()
+    println("{m} {q.name}")
+}

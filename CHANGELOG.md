@@ -105,7 +105,13 @@ inventory are `docs/plans/v1.4-zero-holes.md` and
   raw-pointer casts from integers, handles reused after free, stale actor and
   thread snapshots, null function values, empty-array `pop`, map natives
   taking any value, and the rest of the G1-G6 list). Each is a row in
-  `tests/zero_holes/` (1019 fixtures, all three backends).
+  `tests/zero_holes/` (1020 fixtures, all three backends).
+- A `@copy` struct parameter whose `str` field the callee wrote
+  (`p.name = ..`) released the caller's string: a use after free and double
+  free on LLVM, and the caller saw the write on Cranelift. The written
+  parameter is now the callee's own deep copy on every backend
+  (`tests/zero_holes/mem_copy_param_field_store.kry`); the Cranelift/LLVM
+  divergence for heap-bearing `@copy` parameters is gone.
 - Silent wrong values: narrowing and literal wrap-around, tuple-keyed maps,
   `let r = 0..5` ranges, `sort` of aggregates by address, `assert_eq` on
   aggregates with equal text, struct patterns nested in tuple and payload
@@ -149,7 +155,6 @@ is a memory-safety bug or a capability escape**: every repro runs clean under
 |---|---|---|
 | `tests/known_failures/swv_map_alias.kry` | `let mut m2 = m` then `m2["k"] = v` writes through to `m`: map values are outside the value-copy rule (CLAUDE.md #23) | all |
 | `tests/known_failures/swv_param_into_returned_literal.kry` | a parameter stored into a struct / tuple / enum literal that a NAMED function returns shares the caller's arrays (`fn mk(t) -> W { return W { t: t } }`); copy in the caller | all |
-| `tests/known_failures/swv_copy_param_divergence.kry` | a heap-bearing `@copy` struct parameter written by the callee is aliased with the caller on Cranelift, copied on LLVM | CL, JIT |
 | `tests/known_failures/swv_closure_struct_reassign.kry` | a closure's whole reassignment of a captured struct (`p = P {..}`) is seen by a value the struct was shared into earlier | CL, JIT |
 | `tests/known_failures/swv_float_key_signed_zero.kry` | map float keys compare by bit pattern: `0.0` and `-0.0` are two keys | all |
 
@@ -173,6 +178,7 @@ is a memory-safety bug or a capability escape**: every repro runs clean under
 | `tests/known_failures/leak_enum_tuple_strarr.kry` | an enum payload holding a tuple holding `[str]` (`Some((1, ["b" + s]))`) | CL, JIT |
 | `tests/known_failures/leak_map_entry_field_store.kry` | the old value of a field store through a map entry into a struct / `Option` / tuple field | CL (JIT not measured) |
 | `tests/known_failures/leak_closure_struct_param_llvm.kry` | one arc block per call of a closure that takes a struct parameter | LL |
+| `tests/known_failures/leak_copy_struct_call.kry` | a `@copy` struct with a `str` field passed to a call (one string per call; one more when the callee writes the field) | CL, LL (JIT not measured) |
 | `tools/ownership_matrix/extra/oa_tuple_branch_arg.kry` | a tuple branch value read by a call argument (`use_t(if c { tl } else { tl })`); the one known-red row of `tests/ownership_matrix/EXPECTED_RED.txt` | all |
 
 #### Valid programs that fail to build, or fail loudly

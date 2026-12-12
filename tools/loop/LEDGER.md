@@ -14671,3 +14671,9 @@ Review findings recorded, not fixed (no reproduction):
 Lint: `code-vibecode-lint` reads only JS/TS/Markdown (`.rs` is skipped, so the 115 changed Rust files are NOT covered by it); on the 37 changed Markdown/JS files: 0 HIGH, 15 MEDIUM (banned words and emoji in older CHANGELOG sections and the zero-holes plan).
 
 Gates on the fixed build (before commit): ownership matrix 226/226 x 3 legs (3 known red), g1a 20/20 rc=0, zero_holes 1019 PASS 0 FAIL, extra + docs gates rc=0. d07 recorded as tests/known_failures/loud_deny_actor_forward.kry (E0507 re-measured). New gate wired into CI (.github/workflows/ci.yml).
+
+## 2026-12-12 close-out (preview path): CERT-A-002 confirmed and fixed
+- accept.sh run 2 (accept_runs/20261212-120511, d4892b11): 7104 PASS / 21 FAIL; the 21 = 20 stale oracle rows + d07 (known, fail-closed). Stale rows need the oracle owner.
+- CERT-A-002 CONFIRMED memory-safety bug: @copy struct param with a written str field released the caller field (LL double free / UAF, CL aliasing). Fix: vcopy_param_entry_copies gives a written @copy param a `let mut p = p` deep entry copy. Pin tests/zero_holes/mem_copy_param_field_store.kry RED on 3 backends before, GREEN after. swv_copy_param_divergence now prints `2 1` on JIT/CL/LL: retired.
+- Ruling: @copy struct with a str field passed to a call leaks 1 str/call (2 when the callee writes it), memory-safe, pre-existing in the read shape; recorded as tests/known_failures/leak_copy_struct_call.kry for 1.4.1 -- widening copy_own to str field stores is ownership-model risk not worth taking in the preview -- cost if wrong: a bounded per-call leak in programs passing heap-bearing @copy structs.
+- Gates on the fix: matrix 226x3 (3 known red), g1a rc0=20, zero_holes 1020 PASS 0 FAIL, extra + docs gates rc=0.

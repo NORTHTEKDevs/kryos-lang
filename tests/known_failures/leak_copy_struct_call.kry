@@ -1,0 +1,18 @@
+// Measured 2026-12-12 on closeout/zero-holes (JIT = kryos run, CL = kryos build, LL = kryos build --release): CL and LL: str unreleased +1 per call (KRYOS_MEMSTATS=1).
+// EXPECTED: str_new == str_dealloc at exit (every caller-built name is released).
+// ACTUAL (LEDGER, 1.4.0 preview, memory-safe leak): a `@copy` struct with a `str` field passed to a call is not proven owned by copy_own, so its Drop is
+// skipped and one string per call leaks; a callee that writes the field (`p.name = ..`) leaks one more for its entry copy. Values are correct.
+@copy
+struct P { name: str, n: i64 }
+fn rename(p: P) -> i64 {
+    return len(p.name)
+}
+fn main() {
+    let mut i = 0
+    while i < 40 {
+        let p = P { name: "caller-" + to_string(i) + "-orig", n: i }
+        let r = rename(p)
+        if i == 0 { println("{r} {p.name}") }
+        i = i + 1
+    }
+}

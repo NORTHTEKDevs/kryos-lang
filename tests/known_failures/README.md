@@ -25,17 +25,16 @@ blocks) at two loop counts, as `tests/ownership_matrix_gate.sh` does. When one
 is fixed, turn it into a `tests/zero_holes/` row or an ownership-matrix row and
 delete the file here.
 
-## Silent wrong values (5)
+## Silent wrong values (4)
 
 | File | Defect | Backends |
 |---|---|---|
 | `swv_map_alias.kry` | `let mut m2 = m` then `m2["k"] = v` writes through to `m`: map values are outside the value-copy rule (CLAUDE.md #23) | all |
 | `swv_param_into_returned_literal.kry` | a parameter stored into a struct / tuple / enum literal that a NAMED function returns shares the caller's arrays (`fn mk(t) -> W { return W { t: t } }`); copy in the caller | all |
-| `swv_copy_param_divergence.kry` | a heap-bearing `@copy` struct parameter written by the callee is aliased with the caller on Cranelift, copied on LLVM | CL, JIT |
 | `swv_closure_struct_reassign.kry` | a closure's whole reassignment of a captured struct (`p = P {..}`) is seen by a value the struct was shared into earlier | CL, JIT |
 | `swv_float_key_signed_zero.kry` | map float keys compare by bit pattern: `0.0` and `-0.0` are two keys | all |
 
-## Leaks (16, plus one ownership-matrix row)
+## Leaks (17, plus one ownership-matrix row)
 
 | File | What is not released | Backends |
 |---|---|---|
@@ -55,6 +54,7 @@ delete the file here.
 | `leak_enum_tuple_strarr.kry` | an enum payload holding a tuple holding `[str]` (`Some((1, ["b" + s]))`) | CL, JIT |
 | `leak_map_entry_field_store.kry` | the old value of a field store through a map entry into a struct / `Option` / tuple field | CL (JIT not measured) |
 | `leak_closure_struct_param_llvm.kry` | one arc block per call of a closure that takes a struct parameter | LL |
+| `leak_copy_struct_call.kry` | a `@copy` struct with a `str` field passed to a call (one string per call; one more when the callee writes the field) | CL, LL (JIT not measured) |
 | `tools/ownership_matrix/extra/oa_tuple_branch_arg.kry` | a tuple branch value read by a call argument (`use_t(if c { tl } else { tl })`); the one known-red row of `tests/ownership_matrix/EXPECTED_RED.txt` | all |
 
 ## Valid programs that fail to build, or fail loudly (7)

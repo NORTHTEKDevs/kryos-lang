@@ -257,14 +257,15 @@ three backends, is in [tests/known_failures/README.md](tests/known_failures/READ
 and the [CHANGELOG](CHANGELOG.md). None of it is a memory-safety bug or a
 capability escape:
 
-- **5 silent wrong values:** map values alias (`let mut m2 = m; m2["k"] = v`
+- **4 silent wrong values:** map values alias (`let mut m2 = m; m2["k"] = v`
   writes `m`); a parameter stored into a literal that a named function returns
-  shares the caller's arrays; `@copy` struct parameters and a closure's whole
-  reassignment of a captured struct behave differently on Cranelift and LLVM;
-  `0.0` and `-0.0` are different map keys.
-- **17 leaks** (memory not released, no unsafety): temporaries on `?` and on a
+  shares the caller's arrays; a closure's whole reassignment of a captured
+  struct behaves differently on Cranelift and LLVM; `0.0` and `-0.0` are
+  different map keys.
+- **18 leaks** (memory not released, no unsafety): temporaries on `?` and on a
   throw out of `try`, `map_delete`, `shared` payloads that are not structs,
-  closures inside enum payloads (Cranelift), and twelve narrower shapes.
+  closures inside enum payloads (Cranelift), a `@copy` struct with a `str`
+  field passed to a call, and twelve narrower shapes.
 - **7 valid programs that fail loudly:** three link errors after a clean
   `kryos check`, one LLVM-only build failure, a `panic(..)` match arm typed
   `void`, the stack guard on 1,000,000-deep structural `==`, and a function
