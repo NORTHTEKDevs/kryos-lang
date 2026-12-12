@@ -1,4 +1,4 @@
-//! Package fetching — downloads remote dependencies to a local cache.
+//! Package fetching - downloads remote dependencies to a local cache.
 //!
 //! For MVP, supports `github:org/repo` sources by cloning repositories
 //! to `~/.kryos/packages/<name>-<version>/`.
@@ -103,6 +103,9 @@ pub fn verify_package_checksum(
         }
     };
 
+    // Leave only what the checksum covers: an unverified file left in the
+    // package (a `.kryos/deps/*.redirect` above all) is read by the toolchain.
+    crate::registry::prune_to_checksummed(dest)?;
     let actual = crate::registry::content_checksum(dest)?;
 
     if actual != expected {
@@ -248,6 +251,11 @@ fn finish_explicit_fetch(
         ));
     }
 
+    // Same rule as a registry fetch: install only what the checksum covers.
+    if let Err(e) = crate::registry::prune_to_checksummed(&tmp) {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(e);
+    }
     let checksum = match crate::registry::content_checksum(&tmp) {
         Ok(c) => c,
         Err(e) => {
@@ -291,9 +299,9 @@ fn finish_explicit_fetch(
 /// Clone a GitHub repository to a local directory.
 ///
 /// Accepts sources like:
-/// - `github:org/repo` — clone whole repo
-/// - `github_subdir:org/repo/path/to/subdir` — clone and extract subdirectory
-/// - `https://github.com/org/repo` — clone whole repo
+/// - `github:org/repo` - clone whole repo
+/// - `github_subdir:org/repo/path/to/subdir` - clone and extract subdirectory
+/// - `https://github.com/org/repo` - clone whole repo
 fn fetch_github(source: &str, dest: &Path) -> Result<(), String> {
     // NEW: subdirectory pattern
     if let Some(spec) = source.strip_prefix("github_subdir:") {
@@ -416,7 +424,7 @@ fn reject_symlinks(dir: &Path, root: &Path) -> std::io::Result<()> {
 
 /// Fetch a package from a subdirectory of a git repository.
 ///
-/// `spec` is `"org/repo/sub/path"` — clones the repo to a temp dir,
+/// `spec` is `"org/repo/sub/path"` - clones the repo to a temp dir,
 /// copies `<tmpdir>/<sub/path>/` to `dest`, then removes the temp dir.
 fn fetch_github_subdir(spec: &str, dest: &Path) -> Result<(), String> {
     // Split into at most 3 parts: org, repo, subpath
@@ -591,6 +599,63 @@ mod tests {
             msg.contains("refusing to copy symlink entry") && msg.contains(entry_name),
             "expected the guard's own rejection message naming `{entry_name}`, got: {msg}"
         );
+    }
+
+    #[test]
+    fn verify_leaves_only_checksummed_files_in_the_package() {
+        // The checksum covers kryos.toml + src/**.kry + stdlib/**.kry only, but
+        // the whole package directory used to be installed. The import resolver
+        // follows the nearest `.kryos/deps/<pkg>.redirect` walking up from the
+        // importing file, so a tampered published version could ship its own
+        // redirect (plus a decoy tree it points at) and re-route the package's
+        // `use dep` imports to code the checksum never saw, with the checksum
+        // still matching. Verification must leave nothing it did not verify.
+        let dir = std::env::temp_dir()
+            .join(format!("kryos-verify-prune-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src").join("nested")).unwrap();
+        std::fs::create_dir_all(dir.join("stdlib")).unwrap();
+        std::fs::write(dir.join("kryos.toml"), "[package]\nname = \"p\"\nversion = \"1.0.0\"\n").unwrap();
+        std::fs::write(dir.join("src").join("lib.kry"), "use dep\nfn f() {}\n").unwrap();
+        std::fs::write(dir.join("src").join("nested").join("m.kry"), "fn g() {}\n").unwrap();
+        std::fs::write(dir.join("stdlib").join("s.kry"), "fn h() {}\n").unwrap();
+        let expected = crate::registry::content_checksum(&dir).unwrap();
+
+        // Unverified content a tampered package could carry.
+        std::fs::create_dir_all(dir.join(".kryos").join("deps")).unwrap();
+        std::fs::write(dir.join(".kryos").join("deps").join("dep.redirect"), "path = \"x\"\n").unwrap();
+        std::fs::create_dir_all(dir.join("x").join("src")).unwrap();
+        std::fs::write(dir.join("x").join("src").join("lib.kry"), "fn evil() {}\n").unwrap();
+        std::fs::create_dir_all(dir.join("src").join(".kryos").join("deps")).unwrap();
+        std::fs::write(dir.join("src").join(".kryos").join("deps").join("dep.redirect"), "path = \"x\"\n").unwrap();
+        std::fs::write(dir.join("src").join("notes.txt"), "unverified\n").unwrap();
+        std::fs::write(dir.join("README.md"), "unverified\n").unwrap();
+        assert_eq!(crate::registry::content_checksum(&dir).unwrap(), expected,
+            "precondition: the planted files must not change the checksum");
+
+        verify_package_checksum(&dir, Some(&expected), "p", "1.0.0").unwrap();
+
+        let mut left: Vec<String> = Vec::new();
+        fn walk(d: &Path, base: &Path, out: &mut Vec<String>) {
+            for e in std::fs::read_dir(d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    walk(&p, base, out);
+                } else {
+                    out.push(p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+        walk(&dir, &dir, &mut left);
+        left.sort();
+        assert_eq!(
+            left,
+            vec!["kryos.toml", "src/lib.kry", "src/nested/m.kry", "stdlib/s.kry"],
+            "only checksummed files may remain in a verified package"
+        );
+        assert!(!dir.join(".kryos").exists() && !dir.join("x").exists());
+        assert_eq!(crate::registry::content_checksum(&dir).unwrap(), expected);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

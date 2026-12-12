@@ -12929,12 +12929,17 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                     // invisible to `drop_unescaped_str_temps`, so every call
                     // leaked its result (~300MB per 1.6M struct results).
                     // Builtins keep Void: a discarded `push` relies on it.
+                    // Enum and tuple results too, not only structs: `pop` of an
+                    // aggregate array lowers to a generated helper that lands
+                    // here, and a discarded `pop(xs)` / `mk_pair(i)` of a tuple
+                    // or enum leaked the value and its heap fields
+                    // (tests/mem_discard_result_gate.sh).
                     let ret_ty = if ctx.user_fn_names.contains(func)
                         && !ctx.builtin_fn_names.contains(func)
                     {
                         ctx.func_ret_types.get(func.as_str()).cloned().filter(|t| {
                             matches!(t, MirType::Str | MirType::Array(_, _) | MirType::Map { .. })
-                                || is_owned_struct_ty(ctx, t)
+                                || is_owned_value_ty(ctx, t)
                         })
                     } else if func == "pop" && args.len() == 1 {
                         // `pop(xs)` as a statement: the element leaves the

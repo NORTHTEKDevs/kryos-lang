@@ -10594,7 +10594,12 @@ impl TypeChecker {
     /// `Option`, which is judged as `Option<any>` (G4 round 10).
     fn nullary_enum_generics(&mut self, edef: &EnumDef) -> Vec<Type> {
         if edef.name == "Option" && edef.generic_var_ids.is_empty() {
-            return vec![self.engine.fresh_var()];
+            // Open like the bridged `None()` (see `stdlib_bridge_generics`).
+            let open = self.engine.fresh_var();
+            if let Type::Var(id) = &open {
+                self.bridge_open_vars.push(*id);
+            }
+            return vec![open];
         }
         edef.generic_var_ids.iter().map(|_| self.engine.fresh_var()).collect()
     }
@@ -10622,7 +10627,17 @@ impl TypeChecker {
                 vec![open, payload]
             }
             ("Option", "Some") => vec![payload],
-            ("Option", "None") => vec![self.engine.fresh_var()],
+            // `None()`'s payload type is open like the other slot of `Ok` / `Err`:
+            // left unregistered, a never-constrained one blocked the export of the
+            // whole type at its span, and the MIR typed the value (`Ok(None())`'s
+            // payload) as a bare i64, printing a raw address (swv_ctor_open_payload).
+            ("Option", "None") => {
+                let open = self.engine.fresh_var();
+                if let Type::Var(id) = &open {
+                    self.bridge_open_vars.push(*id);
+                }
+                vec![open]
+            }
             _ => Vec::new(),
         }
     }

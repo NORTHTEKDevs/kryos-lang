@@ -105,7 +105,7 @@ inventory are `docs/plans/v1.4-zero-holes.md` and
   raw-pointer casts from integers, handles reused after free, stale actor and
   thread snapshots, null function values, empty-array `pop`, map natives
   taking any value, and the rest of the G1-G6 list). Each is a row in
-  `tests/zero_holes/` (1016 fixtures, all three backends).
+  `tests/zero_holes/` (1019 fixtures, all three backends).
 - Silent wrong values: narrowing and literal wrap-around, tuple-keyed maps,
   `let r = 0..5` ranges, `sort` of aggregates by address, `assert_eq` on
   aggregates with equal text, struct patterns nested in tuple and payload
@@ -121,6 +121,17 @@ inventory are `docs/plans/v1.4-zero-holes.md` and
   __imp_WakeByAddressSingle`); the runtime link line includes `synchronization`.
 - Compiler denial-of-service shapes: cubic struct-cycle check, quadratic
   match-arm drops, huge `buf_new` / `repeat` counts.
+- A discarded call result of tuple or enum type (`mk_pair(i)` as a statement,
+  `pop(xs)` on an array of tuples, enums or `Option`s) was never released, on
+  both AOT backends (`tests/mem_discard_result_gate.sh`).
+- `Ok(None())` and a bare `None` whose payload type nothing constrains printed
+  a raw address (`"{o}"`, `println("{r}")`), compared unequal to `None()`, and
+  produced invalid LLVM IR (`tests/zero_holes/swv_ctor_open_payload.kry`).
+- Packages: the installer kept every file of a fetched package while the
+  checksum covers only `kryos.toml` and the `.kry` sources, so a tampered
+  version could ship a `.kryos/deps/*.redirect` that re-routed its imports to
+  unverified code. Everything the checksum does not cover is now deleted before
+  verification, on every install and cache hit.
 
 ### Known issues (1.4.0 public preview)
 
@@ -174,6 +185,7 @@ is a memory-safety bug or a capability escape**: every repro runs clean under
 | `tests/known_failures/loud_self_default_llvm_build.kry` | `let s: Self = self` in a trait default runs on Cranelift, fails to build on LLVM | LL |
 | `tests/known_failures/loud_panic_arm_typing.kry` | a `panic(..)` arm in a value `match` is typed `void` (`E0100`) | all |
 | `tests/known_failures/loud_deep_recursive_eq.kry` | structural `==` / `to_string` of a 1,000,000-deep recursive enum stops at the stack guard (rc 253, fail-closed; fine at 100,000) | all |
+| `tests/known_failures/loud_deny_actor_forward.kry` | inside `deny!(..)`, a function value forwarded through two actor messages to a helper that calls it is charged `all` (`E0507`), even when it needs nothing; fail-closed, the attack twin stays rejected | all |
 
 Language rules that reject some valid-looking code on purpose (frame-local
 references, the `!` type, unsupported patterns, `Self` in `dyn`, `f32` outside

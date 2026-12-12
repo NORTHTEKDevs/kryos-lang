@@ -403,6 +403,13 @@ jobs:
         # 1M: every leg over the ceiling. Windows-only -- SKIPs elsewhere.
         run: bash tests/mem_tuple_struct_arr_gate.sh
 
+      - name: Discarded call result memory gate
+        # A statement-position call or `pop` whose tuple / enum / Option / struct
+        # result is discarded releases it (finish item A11); before the fix 12 of
+        # 16 legs leaked per iteration. Counter-based (KRYOS_MEMSTATS /
+        # KRYOS_ALLOC_STATS), so it does not depend on the OS.
+        run: bash tests/mem_discard_result_gate.sh
+
       - name: Whole-subject match bind memory gate
         # `match <call> { x => body }` owns the call result like `let x = <call>`
         # (A19); master at 1M: every non-copy leg over the ceiling. Windows-only --

@@ -1,0 +1,15 @@
+// expect-out: None | true | none | None | none | Ok(None)
+// free-diag: 1
+// accept.sh 1.4.0 (finish row swa d12): a constructor whose inner payload type nothing constrains (`Ok(None())`) lost its checker type, so MIR typed the payload as a bare i64: `"{o}"` printed a raw address, `o == None()` was false (silent, exit 0) and the LLVM build emitted invalid IR.
+use std::result::{Result, Ok, Err}
+use std::option::{Option, Some, None}
+
+fn main() {
+    match Ok(None()) { Ok(o) => println("{o}"), Err(e) => println("err") }
+    match Ok(None()) { Ok(o) => println(to_string(o == None())), Err(e) => println("err") }
+    match Ok(None) { Ok(o) => match o { Some(s) => println(s), None => println("none") }, Err(e) => println(e) }
+    let r = Ok(None())
+    match r { Ok(o) => println("{o}"), Err(e) => println("err") }
+    match r { Ok(o) => match o { Some(s) => println("some"), None => println("none") }, Err(e) => println("err") }
+    println("{r}")
+}

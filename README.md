@@ -265,9 +265,11 @@ capability escape:
 - **17 leaks** (memory not released, no unsafety): temporaries on `?` and on a
   throw out of `try`, `map_delete`, `shared` payloads that are not structs,
   closures inside enum payloads (Cranelift), and twelve narrower shapes.
-- **6 valid programs that fail loudly:** three link errors after a clean
+- **7 valid programs that fail loudly:** three link errors after a clean
   `kryos check`, one LLVM-only build failure, a `panic(..)` match arm typed
-  `void`, and the stack guard on 1,000,000-deep structural `==`.
+  `void`, the stack guard on 1,000,000-deep structural `==`, and a function
+  value forwarded through two actor messages inside `deny!` being charged every
+  capability (fail-closed).
 
 ## What ships in 1.4.0 (public preview)
 

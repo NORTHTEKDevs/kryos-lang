@@ -57,7 +57,7 @@ delete the file here.
 | `leak_closure_struct_param_llvm.kry` | one arc block per call of a closure that takes a struct parameter | LL |
 | `tools/ownership_matrix/extra/oa_tuple_branch_arg.kry` | a tuple branch value read by a call argument (`use_t(if c { tl } else { tl })`); the one known-red row of `tests/ownership_matrix/EXPECTED_RED.txt` | all |
 
-## Valid programs that fail to build, or fail loudly (6)
+## Valid programs that fail to build, or fail loudly (7)
 
 | File | Defect | Backends |
 |---|---|---|
@@ -67,6 +67,7 @@ delete the file here.
 | `loud_self_default_llvm_build.kry` | `let s: Self = self` in a trait default runs on Cranelift, fails to build on LLVM | LL |
 | `loud_panic_arm_typing.kry` | a `panic(..)` arm in a value `match` is typed `void` (`E0100`) | all |
 | `loud_deep_recursive_eq.kry` | structural `==` / `to_string` of a 1,000,000-deep recursive enum stops at the stack guard (rc 253, fail-closed; fine at 100,000) | all |
+| `loud_deny_actor_forward.kry` | inside `deny!(..)`, a function value forwarded through two actor messages to a helper that calls it is charged `all` (`E0507`), even when it needs nothing; fail-closed, the attack twin stays rejected | all |
 
 ## Language limits that are rules, not bugs
 

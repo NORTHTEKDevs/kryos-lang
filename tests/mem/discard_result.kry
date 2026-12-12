@@ -1,0 +1,50 @@
+// A call whose heap result is discarded (a bare statement) must release that
+// result. Probe for tests/mem_discard_result_gate.sh; LEAK_MODE picks the
+// shape, LEAK_ITERS the iteration count. Every mode prints `done <sink>`.
+use std::option::{Option, Some, None}
+
+struct P { name: str, n: i64 }
+enum E { A(str), B(i64) }
+
+fn mk_tuple(i: i64) -> (str, i64) { return ("t{i}", i) }
+fn mk_enum(i: i64) -> E { return E.A("e{i}") }
+fn mk_opt(i: i64) -> Option<str> { return Some("o{i}") }
+fn mk_struct(i: i64) -> P { return P { name: "p{i}", n: i } }
+
+@capabilities(process)
+fn main() {
+    let n = parse_int(env_get("LEAK_ITERS"))
+    let mode = env_get("LEAK_MODE")
+    let mut kt: [(str, i64)] = []
+    let mut ke: [E] = []
+    let mut ko: [Option<str>] = []
+    let mut kp: [P] = []
+    let mut sink = 0
+    let mut i = 0
+    while i < n {
+        if mode == "pop_tuple" {
+            kt = push(kt, ("t{i}", i))
+            pop(kt)
+        } elif mode == "pop_enum" {
+            ke = push(ke, E.A("e{i}"))
+            pop(ke)
+        } elif mode == "pop_option" {
+            ko = push(ko, Some("o{i}"))
+            pop(ko)
+        } elif mode == "pop_struct" {
+            kp = push(kp, P { name: "p{i}", n: i })
+            pop(kp)
+        } elif mode == "call_tuple" {
+            mk_tuple(i)
+        } elif mode == "call_enum" {
+            mk_enum(i)
+        } elif mode == "call_option" {
+            mk_opt(i)
+        } elif mode == "call_struct" {
+            mk_struct(i)
+        }
+        sink = sink + 1
+        i = i + 1
+    }
+    println("done {sink}")
+}
