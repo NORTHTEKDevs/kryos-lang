@@ -14,5 +14,5 @@ fn main() -> i32 {
     score = score + bool_to_int(5 <= 5)
     score = score + bool_to_int(5 == 5)
     score = score + bool_to_int(5 != 3)
-    return score
+    return score as i32
 }

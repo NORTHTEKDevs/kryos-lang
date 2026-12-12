@@ -43,13 +43,9 @@ pub fn execute(opts: DoctorOptions) -> Result<(), String> {
             have_cc = true;
         }
     }
-    if cfg!(windows) {
-        for cand in &["link"] {
-            if probe(cand, &[], opts.verbose).is_some() {
-                ok(cand, "available (Visual Studio link.exe)");
-                have_cc = true;
-            }
-        }
+    if cfg!(windows) && probe("link", &[], opts.verbose).is_some() {
+        ok("link", "available (Visual Studio link.exe)");
+        have_cc = true;
     }
     if !have_cc {
         // PATH probing missed everything; ask the actual linker discovery

@@ -3,33 +3,33 @@
 //! Lowers `@derive(Trait, ...)` annotations on `Decl::Struct` / `Decl::Enum`
 //! into concrete declarations the rest of the pipeline already understands:
 //!
-//! * `@derive(Copy)` — pushes an `@copy` annotation onto the same declaration,
+//! * `@derive(Copy)` - pushes an `@copy` annotation onto the same declaration,
 //!   so the ownership analyzer treats the struct as a copy type.
-//! * `@derive(Debug)` — synthesises an inherent
+//! * `@derive(Debug)` - synthesises an inherent
 //!   `impl <Name> { fn fmt_debug(self) -> str { ... } }` block. The body
 //!   walks the declared fields and concatenates them as
 //!   `"<Name>(f1=<v1>, f2=<v2>, ...)"`. Field values are converted via
 //!   `to_string(self.<field>)`; non-stringifiable fields fall back to the
 //!   field name placeholder.
 //!
-//! * `@derive(Eq)` — synthesises an inherent
+//! * `@derive(Eq)` - synthesises an inherent
 //!   `impl <Name> { fn eq(self, other: <Name>) -> bool { ... } }` block that
 //!   compares every field pairwise with `and`. Only valid when every field
 //!   itself supports `==` (primitives, strings, and other structs that
 //!   themselves derive `Eq`).
-//! * `@derive(Hash)` — synthesises an inherent
+//! * `@derive(Hash)` - synthesises an inherent
 //!   `impl <Name> { fn hash(self) -> i64 { ... } }` block that combines the
 //!   field hashes using a FNV-style multiply-add fold. Primitive fields are
 //!   used as-is; non-primitive fields fall back to `0` (stable but coarse).
 //!
-//! Unknown derive names are silently ignored — the pass is conservative by
+//! Unknown derive names are silently ignored - the pass is conservative by
 //! design and never inserts an error of its own.
 //!
 //! The pass is invoked once per module, before type-checking. It is a pure
 //! AST → AST transformation; it never reads or writes outside the module.
 
 use crate::decl::{Annotation, Decl, GenericParam, Module, StructField};
-use crate::expr::{BinOp, Expr, Param};
+use crate::expr::{BinOp, Expr, Param, UnOp};
 use crate::stmt::{Block, Stmt};
 use crate::types::TypeExpr;
 use kryos_errors::Span;
@@ -192,7 +192,7 @@ fn build_debug_body(name: &str, fields: &[StructField], span: Span) -> Block {
                 span,
             }
         } else {
-            // Fallback placeholder — keeps the synthesised body type-correct
+            // Fallback placeholder - keeps the synthesised body type-correct
             // when a field's type can't be passed through `to_string`.
             str_lit(format!("<{}>", field.name), span)
         };
@@ -386,29 +386,26 @@ fn synthesize_hash_impl(name: &str, fields: &[StructField], span: Span) -> Decl 
 /// where needed); non-primitive fields contribute 0.
 fn build_hash_body(fields: &[StructField], span: Span) -> Block {
     let fnv_prime: i64 = 1099511628211;
-    let fnv_offset: i64 = -3750763034362895579; // FNV-1a 64-bit offset basis as i64
+    // FNV-1a 64-bit offset basis as i64, spelled the way source writes it
+    // (`-3750763034362895579`): a negative `IntLiteral` is read as its u64 bits.
+    let fnv_offset_mag: i64 = 3750763034362895579;
 
-    let mut expr: Expr = Expr::IntLiteral {
-        value: fnv_offset,
+    // FNV wraps by definition, and integer `+` / `*` trap on overflow (v1.4
+    // decision 2), so the fold uses `wrapping_mul` / `wrapping_add`.
+    let wrapping = |name: &str, a: Expr, b: Expr| Expr::FnCall {
+        callee: Box::new(Expr::Identifier { name: name.to_string(), span }),
+        args: vec![a, b],
+        span,
+    };
+    let mut expr: Expr = Expr::UnaryOp {
+        op: UnOp::Neg,
+        operand: Box::new(Expr::IntLiteral { value: fnv_offset_mag, span }),
         span,
     };
     for field in fields {
-        // expr = (expr * fnv_prime) + field_hash
-        let mul = Expr::BinaryOp {
-            op: BinOp::Mul,
-            left: Box::new(expr),
-            right: Box::new(Expr::IntLiteral {
-                value: fnv_prime,
-                span,
-            }),
-            span,
-        };
-        expr = Expr::BinaryOp {
-            op: BinOp::Add,
-            left: Box::new(mul),
-            right: Box::new(field_hash(field, span)),
-            span,
-        };
+        // expr = wrapping_add(wrapping_mul(expr, fnv_prime), field_hash)
+        let mul = wrapping("wrapping_mul", expr, Expr::IntLiteral { value: fnv_prime, span });
+        expr = wrapping("wrapping_add", mul, field_hash(field, span));
     }
     Block {
         stmts: vec![Stmt::Return {

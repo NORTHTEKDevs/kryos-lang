@@ -2505,13 +2505,11 @@ impl InferenceEngine {
         let mut last = None;
         for _ in 0..64 {
             match cur {
-                Type::Var(id) => match self.substitutions.get(&id) {
-                    Some(next) => {
-                        last = Some(id);
-                        cur = next.clone();
-                    }
-                    None => return None,
-                },
+                Type::Var(id) => {
+                    let next = self.substitutions.get(&id)?;
+                    last = Some(id);
+                    cur = next.clone();
+                }
                 Type::Never => return last,
                 _ => return None,
             }

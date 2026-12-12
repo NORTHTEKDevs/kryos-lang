@@ -752,13 +752,21 @@ fn unary_op_lowering() {
         "negate",
         vec![],
         None,
+        // A negated literal is a constant (folded); negating a variable is a `Neg`.
         block(vec![Stmt::Let {
+            name: "x".into(),
+            mutable: false,
+            ty: None,
+            value: Some(int_lit(5)),
+            pattern: None,
+            span: S,
+        }, Stmt::Let {
             name: "neg".into(),
             mutable: false,
             ty: None,
             value: Some(ast::Expr::UnaryOp {
                 op: UnOp::Neg,
-                operand: Box::new(int_lit(5)),
+                operand: Box::new(ident("x")),
                 span: S,
             }),
             pattern: None,

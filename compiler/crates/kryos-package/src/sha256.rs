@@ -7,7 +7,7 @@
 //!
 //! This is a faithful FIPS 180-4 implementation; verified against the
 //! NIST published vectors in the unit tests at the bottom of the file.
-//! Not constant-time — but checksums don't carry secret data, so the
+//! Not constant-time - but checksums don't carry secret data, so the
 //! threat model doesn't require it.
 
 const K: [u32; 64] = [
@@ -40,7 +40,7 @@ pub fn sha256(input: &[u8]) -> [u8; 32] {
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes(

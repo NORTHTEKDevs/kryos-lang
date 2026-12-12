@@ -248,6 +248,15 @@ fn main() { let x: u8 = g(300) }", "generic call"),
         ("fn main() { let a: u8 = 1
     let x: u8 = max(a, 300) }", "max literal second"),
         ("fn main() { let x: i64 = 9223372036854775808 }", "above i64 max"),
+        // v1.4 G1b: a literal that does not fit a narrow operand of arithmetic
+        // is E0111 into any slot (replaces D1 widening); comparisons and
+        // min / max still compare at 64 bits.
+        ("fn main() { let a: u8 = 5
+    let c: i64 = a + 300 }", "narrow arithmetic into i64"),
+        ("fn main() { let a: u8 = 5
+    let c = a + 300 }", "narrow arithmetic, no slot"),
+        ("fn main() { let a: u8 = 5
+    let c: u16 = a + 300 }", "narrow arithmetic into u16"),
     ] {
         let (diags, _) = check_source(src, "range.kry");
         assert!(
@@ -265,13 +274,8 @@ fn check_narrow_int_literal_in_range_is_ok() {
         "fn main() { let c: u16 = 65535 }",
         // Explicit cast keeps truncation semantics.
         "fn main() { let e: u8 = (999 as u8) }",
-        // D1: a literal that does not fit a narrow operand widens arithmetic and comparison.
-        "fn main() { let a: u8 = 5
-    let c: i64 = a + 300 }",
-        "fn main() { let a: u8 = 5
-    let c = a + 300 }",
-        "fn main() { let a: u8 = 5
-    let c: u16 = a + 300 }",
+        // A comparison or min / max with a literal that does not fit the narrow operand is
+        // evaluated at 64 bits (arithmetic is E0111 since v1.4 G1b, above).
         "fn main() { let a: u8 = 5
     let c = a == 300 }",
         "fn main() { let a: u8 = 5

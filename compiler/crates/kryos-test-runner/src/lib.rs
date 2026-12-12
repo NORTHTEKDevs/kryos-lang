@@ -1,14 +1,14 @@
-//! Kryos test runner — discovers and runs `// expect:` test programs.
+//! Kryos test runner - discovers and runs `// expect:` test programs.
 //!
 //! Scans directories for `.kry` files containing `// expect:` annotations,
 //! compiles them using the Kryos driver, and verifies the compiler output
 //! matches the expected results.
 //!
 //! Supported annotations:
-//! - `// expect: <text>` — the compiler should succeed and output should contain `<text>`
-//! - `// expect-error: <text>` — the compiler should produce an error containing `<text>`
-//! - `// run-expect: <text>` — compile to a binary, execute it, and verify stdout contains `<text>`
-//! - `// skip` — skip this test file entirely
+//! - `// expect: <text>` - the compiler should succeed and output should contain `<text>`
+//! - `// expect-error: <text>` - the compiler should produce an error containing `<text>`
+//! - `// run-expect: <text>` - compile to a binary, execute it, and verify stdout contains `<text>`
+//! - `// skip` - skip this test file entirely
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -230,8 +230,8 @@ pub struct RunOptions {
     /// when `nocapture` is set.
     pub nocapture: bool,
     /// Capability enforcement mode for the test compile. Defaults to
-    /// `Inferred` — the same deny-by-default the rest of the toolchain
-    /// (`check`/`run`/`build`) uses — so `kryos test` is a real CI gate for
+    /// `Inferred` - the same deny-by-default the rest of the toolchain
+    /// (`check`/`run`/`build`) uses - so `kryos test` is a real CI gate for
     /// capability regressions instead of silently forcing Permissive
     /// (backlog #51).
     pub capability_mode: kryos_driver::CapabilityMode,
@@ -372,36 +372,32 @@ pub fn run_test_with(test: &TestCase, opts: RunOptions) -> TestResult {
             // During `cargo test` the CWD is the crate directory, but the
             // runtime libs live under the workspace `target/` directory. Set
             // the environment variables so `find_runtime_lib()` can locate them.
-            if std::env::var("KRYOS_RT_LIB").is_err() {
-                let workspace_target = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("..")
-                    .join("..")
-                    .join("target")
-                    .join("debug");
-                let rt_lib_name = if cfg!(all(windows, target_env = "msvc")) {
-                    "kryos_rt.lib"
-                } else {
-                    "libkryos_rt.a"
-                };
-                let rt_path = workspace_target.join(rt_lib_name);
-                if rt_path.is_file() {
-                    std::env::set_var("KRYOS_RT_LIB", &rt_path);
+            // The staticlibs exist only where a `cargo build` of that profile
+            // made them (`cargo test` builds none), so look in this test's own
+            // profile first, then the other one.
+            let profiles: [&str; 2] =
+                if cfg!(debug_assertions) { ["debug", "release"] } else { ["release", "debug"] };
+            let msvc = cfg!(all(windows, target_env = "msvc"));
+            for (var, lib_name) in [
+                ("KRYOS_RT_LIB", if msvc { "kryos_rt.lib" } else { "libkryos_rt.a" }),
+                (
+                    "KRYOS_STDLIB_NATIVE_LIB",
+                    if msvc { "kryos_stdlib_native.lib" } else { "libkryos_stdlib_native.a" },
+                ),
+            ] {
+                if std::env::var(var).is_ok() {
+                    continue;
                 }
-            }
-            if std::env::var("KRYOS_STDLIB_NATIVE_LIB").is_err() {
-                let workspace_target = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("..")
-                    .join("..")
-                    .join("target")
-                    .join("debug");
-                let stdlib_lib_name = if cfg!(all(windows, target_env = "msvc")) {
-                    "kryos_stdlib_native.lib"
-                } else {
-                    "libkryos_stdlib_native.a"
-                };
-                let stdlib_path = workspace_target.join(stdlib_lib_name);
-                if stdlib_path.is_file() {
-                    std::env::set_var("KRYOS_STDLIB_NATIVE_LIB", &stdlib_path);
+                let found = profiles.iter().map(|p| {
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("..")
+                        .join("..")
+                        .join("target")
+                        .join(p)
+                        .join(lib_name)
+                });
+                if let Some(path) = found.into_iter().find(|p| p.is_file()) {
+                    std::env::set_var(var, &path);
                 }
             }
 
@@ -758,7 +754,7 @@ pub fn format_report_plain(report: &TestReport) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// @test annotation runner — discover and JIT-execute @test functions
+// @test annotation runner - discover and JIT-execute @test functions
 // ---------------------------------------------------------------------------
 
 /// Discover `.kry` files containing `@test`-annotated functions in a directory.
@@ -794,7 +790,7 @@ pub fn discover_annotated_tests_in_file(path: &Path) -> Vec<(PathBuf, Vec<String
         }
         let mut config = BuildConfig::for_file(path.to_string_lossy().to_string());
         config.capability_mode = kryos_driver::CapabilityMode::Inferred;
-        // Stop at MIR — we only need attributes to discover @test fns. This
+        // Stop at MIR - we only need attributes to discover @test fns. This
         // also avoids the "no main function" error when the file only contains
         // tests.
         config.output_type = OutputType::Mir;
@@ -852,7 +848,7 @@ fn discover_annotated_recursive(dir: &Path, results: &mut Vec<(PathBuf, Vec<Stri
                 }
                 let mut config = BuildConfig::for_file(path.to_string_lossy().to_string());
         config.capability_mode = kryos_driver::CapabilityMode::Inferred;
-                // Stop at MIR — we only need attributes to discover @test fns,
+                // Stop at MIR - we only need attributes to discover @test fns,
                 // and the test file may not have a `main()` entry point.
                 config.output_type = OutputType::Mir;
                 // Use compile_file so `use` imports (sibling modules) resolve
@@ -881,7 +877,7 @@ fn discover_annotated_recursive(dir: &Path, results: &mut Vec<(PathBuf, Vec<Stri
 /// Run all `@test`-annotated functions found in `.kry` files under `dir`.
 ///
 /// Each file is compiled via the driver, then JIT-compiled using the
-/// Cranelift backend. Each `@test` function is called as `fn()` — a panic
+/// Cranelift backend. Each `@test` function is called as `fn()` - a panic
 /// from `assert()` or `panic()` counts as a failure.
 pub fn run_annotated_tests(dir: &Path, filter: Option<&str>) -> TestReport {
     run_annotated_tests_with(dir, filter, false)
@@ -1000,14 +996,14 @@ fn run_annotated_tests_internal(
 
     for (path, test_fns) in &discovered {
         // `compile_file` is required so `use` imports of sibling modules
-        // resolve correctly. Stop at MIR — we then hand the MIR module to
+        // resolve correctly. Stop at MIR - we then hand the MIR module to
         // the JIT directly, and the file may not have a `main()` entry point.
         let mut config = BuildConfig::for_file(path.to_string_lossy().to_string());
         config.capability_mode = kryos_driver::CapabilityMode::Inferred;
         config.output_type = OutputType::Mir;
         let result = compile_file(path, &config);
         if !result.success {
-            // File-level compilation failure — report all test fns as failed.
+            // File-level compilation failure - report all test fns as failed.
             let diags = render_diagnostics(&result);
             for fn_name in test_fns {
                 if let Some(f) = filter {
@@ -1075,7 +1071,7 @@ fn run_annotated_tests_internal(
 
             let test_start = Instant::now();
             if let Some(&ptr) = ptrs.get(fn_name.as_str()) {
-                // Safety: the JIT-compiled function has signature `fn()` — @test
+                // Safety: the JIT-compiled function has signature `fn()` - @test
                 // functions take no parameters and return void.
                 let f: fn() = unsafe { std::mem::transmute(ptr) };
                 // Clear any previous failure, call the test, then check the

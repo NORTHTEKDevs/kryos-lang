@@ -1094,9 +1094,9 @@ impl WasmCodegen {
             }
             // capture temps.
             let mut cap_locals: Vec<LocalId> = Vec::new();
-            for i in 0..num_caps {
+            for (i, cp) in lambda.params.iter().enumerate().take(num_caps) {
                 let id = LocalId(next);
-                locals.push(MirLocal { id, name: Some(format!("__c{i}")), ty: lambda.params[i].ty.clone(), mutable: false });
+                locals.push(MirLocal { id, name: Some(format!("__c{i}")), ty: cp.ty.clone(), mutable: false });
                 next += 1;
                 cap_locals.push(id);
             }

@@ -7,5 +7,5 @@ fn main() -> i32 {
     let prod = a * b
     let quot = a / b
     let rem = a % b
-    return sum + diff + prod + quot + rem
+    return (sum + diff + prod + quot + rem) as i32
 }

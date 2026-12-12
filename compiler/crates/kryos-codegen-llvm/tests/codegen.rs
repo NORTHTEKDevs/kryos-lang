@@ -85,8 +85,9 @@ fn test_emit_add_function() {
     // User functions get `internal` linkage to avoid colliding with libc
     // symbols (see emit_function_as in codegen.rs); only `main` is external.
     assert!(ir.contains("define internal i32 @add(i32 %_0, i32 %_1)"));
-    // Should contain the add instruction.
-    assert!(ir.contains("add i32 %_0, %_1"));
+    // Should contain the add, overflow-checked (v1.4 decision 2: integer
+    // `+ - *` trap on overflow).
+    assert!(ir.contains("@llvm.sadd.with.overflow.i32(i32 %_0, i32 %_1)"));
     // Should contain a return.
     assert!(ir.contains("ret i32 %_2"));
 }
@@ -847,7 +848,7 @@ fn test_multiple_functions() {
 
     assert!(ir.contains("define internal i32 @add("));
     assert!(ir.contains("define internal i32 @sub("));
-    assert!(ir.contains("sub i32 %_0, %_1"));
+    assert!(ir.contains("@llvm.ssub.with.overflow.i32(i32 %_0, i32 %_1)"));
 }
 
 #[test]

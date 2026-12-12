@@ -1154,7 +1154,6 @@ mod tests {
                 nocapture,
                 format,
                 list,
-                path: _,
                 ..
             } => {
                 assert_eq!(filter.as_deref(), Some("math"));
