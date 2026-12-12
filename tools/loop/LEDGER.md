@@ -14617,3 +14617,16 @@ Per the finish plan the round-by-round loop stops here: r52's findings are folde
 - Ruling: stale v1.4 tests were updated to the v1.4 rules (G1b narrowing, decision 2 checked ops, range values) rather than relaxing a rule -- cost if wrong: none; no checker rule changed.
 - Docs debt found: docs/19 (integer literal section) and CLAUDE.md gotcha 22 still describe D1 widening (`let c: i64 = a + 300` is `301`), which G1b replaced with E0111; corrected in U2.
 - Clean-round counter: 0. Round V dispatched.
+
+## 2026-12-11 Task 7 round V closed (commit 9936f28b)
+- Findings (opus verifier): 2 MS / 1 SWV / 0 CAP, reproduced on JIT and LLVM AOT and fixed inside the model:
+  - OV F1: a reference passed through a generic `T` (`mk(&s, ..)` returning `|| f(x)`, `later(&s, ..)` spawning `f(x)`) outlived the caller's frame (segfault). A generic call whose type parameter binds to a reference, or to a type holding one, is E0110 (ref_generic, filled by note_any_site, judged in report_ref_escapes).
+  - OV F2: an unannotated closure parameter typed `&str` through `T` released the caller's string on `*r` (double free, wrong output). Closed by the same rule.
+  - OV F3: `&mut xs[0]` / `&mut p.s` / `&mut m["k"]` pointed at a temporary copy; the write was lost. `&mut` of anything but a variable name is E0110.
+- Own probes (not verifier findings; 1 SWV class): `println(&s)` / `to_string(r)` printed an address, `assert_eq(&s, &t)` failed for equal strings, `==` on `&str` / `&i64` compared addresses. Printing / asserting / comparing a reference is E0110 (ref_print_spans in the infer_expr wrapper; reference check in the comparison arm).
+- Rows: zero_holes ov_generic_ref_escape, ov_generic_ref_deref, ov_mut_ref_elem, ov_mut_ref_field, ov_mut_ref_map, ov_print_ref, ov_to_string_ref, ov_eq_ref, ov_assert_eq_ref (red before), controls ov_ref_ok_controls, ov_ref_value_ok. docs/19 2.4 states all three rules.
+- Gates (post-reboot rerun, fix_v2 binary): chain + 19 gates rc=0, zero_holes 1016 PASS / 0 FAIL (3 backends), ownership matrix 226/226 (3 known red), extra docs+threat-model+kryos-rt rc=0, cargo test --workspace rc=0, backend-divergence-pins PASS.
+- Ruling: a generic type parameter cannot be a reference (E0110 at the call) -- cost if wrong: a generic helper over references (`app(&s, |r: &str| len(*r))`) is rejected; workaround: pass the value (parameters are borrows already).
+- Ruling: `&mut` borrows only a variable by name; `&` of a place stays legal -- cost if wrong: `incr(&mut p.n)` must be written `let mut n = p.n  incr(&mut n)  p.n = n`.
+- Ruling: a reference cannot be printed, asserted or `==`/`<`-compared (E0110) rather than auto-dereferencing -- cost if wrong: `r == s` on references must be written `*r == *s`; auto-deref would be a language change with its own ownership questions.
+- Clean-round counter: 0. Round W NOT dispatched: deadline (Fri Dec 11) passed during the round V gate run (CORSAIRAI reboot 22:33). Per kryos-resume-dec12 + finish-plan addendum, 1.4.0 takes the PUBLIC PREVIEW path; verifier rounds resume on closeout/ownership-1.4.1 after the preview ships.
