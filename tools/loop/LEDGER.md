@@ -14595,3 +14595,25 @@ Per the finish plan the round-by-round loop stops here: r52's findings are folde
 - Ruling: `*r` of `&T` is an owned copy -- cost if wrong: one extra retain / copy per deref.
 - Ruling: the `shared` / `weak` non-struct payload leak is deferred rather than adding drop thunks for every payload type this round -- cost if wrong: memory growth in programs that create many shared str / array handles.
 - Clean-round counter: 0. Round U dispatched.
+
+## 2026-12-11 Task 7 round U closed (commits 8c3f85a7, e2b58080)
+- Findings (opus verifier): 6 MS / SWV / 0 CAP, reproduced on JIT, Cranelift AOT and LLVM AOT and fixed inside the model:
+  - OU F1: a closure called in place or through a generic `call(|| ..)` returned `&local`. A closure whose return type holds a reference is E0110 (report_ref_escapes over ref_closures).
+  - OU F2 / F6: reassigning a variable while a reference to it is held (`let r = &x` then `x = v`; `f(&x, { x = v  0 })`) left the reference on the released value (freed read, double free; i64 `&x` read old vs new value by backend). Assignment to `x` while a `let` reference to it is in scope or a call argument borrows it is E0110 (live_borrows + per-scope ids in TypeEnv).
+  - Found by the control row: the Cranelift borrow slot of an address-taken local kept the value from the `&x`, and every later call reloaded it, so `s = v` reverted (stale read, double free). Every definition now writes the slot (mirror_exc_slot) and the slot is created at function entry.
+  - OU F3: `&Option<str>` resolved its inner type without type arguments (i64 payload): `match *r` double-freed, LLVM rejected the IR. resolve_type maps `TypeExpr::Reference` to `MirType::Ref` of the resolved inner type.
+  - OU F4: a `spawn` / `parallel for` body could use an outer reference (dangling read after return). Closures, `spawn` and `parallel for` are one per-use rule (ref_frames); this replaces round T's closure-capture name walk, which failed closed on blocks and rejected legal code.
+  - OU F5: `*r = q` through `&mut` with a named value took no reference of its own (double free). The store gives the place its own reference (own_named_value, shared with `shared` / `weak`).
+  - `&G` of a module-level value crashed the compiler (rc 101); now E0110.
+- Close-out finding (U2): `cargo test --workspace` / `clippy -D warnings` were red, hidden because the gate chain ran three crates' tests. `@derive(Hash)` no longer compiled (constant-folded FNV overflow) and would trap at run time on large fields under v1.4 decision 2; it now folds with wrapping_mul / wrapping_add (row ou_derive_hash_wrap). Stale tests for the v1.4 rules updated (LLVM checked-op IR, folded `-5`, G1b `a + 300` E0111, seven `-> i32` fixtures, e2e range-as-value), the e2e harness finds the runtime staticlibs in either profile, rustc 1.100 clippy lints fixed. The gate chain now runs `cargo test --workspace --no-fail-fast`.
+- Rows: zero_holes ou_closure_return_ref, ou_borrow_arg_reassign, ou_match_deref_ref_option, ou_spawn_ref, ou_store_deref_named, ou_store_deref_local, ou_reassign_borrowed, ou_borrow_global, ou_reassign_after_borrow_call, ou_derive_hash_wrap (red before), control ou_ref_ok_scopes. docs/19 2.4 states the round U rules.
+- Gates (run b436z0j9x, rebuilt binary): 24 gate scripts rc=0, zero_holes 1005 PASS 0 FAIL, ownership matrix 226/226 x 3 legs, extras 10/10, backend divergence pins PASS, `cargo test --workspace --no-fail-fast` rc=0, clippy -D warnings rc=0; docs gates re-run after the D1 text fix: PASS.
+- Ruling: assigning a variable while a `let` reference to it is in scope, or while a call argument borrows it, is E0110 -- cost if wrong: legal code is rejected (e.g. writing `x` while an unused `let r = &x` is still in scope); workaround is a narrower scope for the reference.
+- Ruling: a closure / `spawn` / `parallel for` body cannot name a reference from outside it (per use) -- cost if wrong: a same-frame closure reading a reference is rejected; workaround `let v = *r` outside it.
+- Ruling: a closure's return type cannot hold a reference -- cost if wrong: identity closures over references are rejected.
+- Ruling: `&G` of a module-level value is E0110 -- cost if wrong: `let g = G` first is needed.
+- Ruling: the Cranelift borrow slot mirrors every definition of an address-taken local -- cost if wrong: one extra stack store per definition.
+- Ruling: `@derive(Hash)` wraps (FNV semantics) instead of trapping -- cost if wrong: none for correctness; hash values of structs with fields near the integer limits differ from a checked fold that never compiled.
+- Ruling: stale v1.4 tests were updated to the v1.4 rules (G1b narrowing, decision 2 checked ops, range values) rather than relaxing a rule -- cost if wrong: none; no checker rule changed.
+- Docs debt found: docs/19 (integer literal section) and CLAUDE.md gotcha 22 still describe D1 widening (`let c: i64 = a + 300` is `301`), which G1b replaced with E0111; corrected in U2.
+- Clean-round counter: 0. Round V dispatched.
