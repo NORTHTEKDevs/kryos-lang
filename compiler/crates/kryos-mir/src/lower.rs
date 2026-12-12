@@ -836,6 +836,9 @@ impl LoweringContext {
             ast::TypeExpr::Shared { inner, .. } => {
                 return MirType::Shared(Box::new(self.resolve_type(inner)));
             }
+            ast::TypeExpr::Reference { inner, mutable, .. } => {
+                return MirType::Ref { inner: Box::new(self.resolve_type(inner)), mutable: *mutable };
+            }
             _ => {}
         }
 
@@ -4777,6 +4780,20 @@ fn is_owned_struct_ty(ctx: &LoweringContext, ty: &MirType) -> bool {
 fn lower_arc_alloc(ctx: &mut LoweringContext, inner: &ast::Expr) -> RValue {
     let partial_before = ctx.partial_moved_locals.clone();
     let inner_op = lower_expr_to_operand(ctx, inner);
+    own_named_value(ctx, inner, &inner_op, &partial_before);
+    RValue::ArcAlloc { inner: inner_op }
+}
+
+/// `inner` (already lowered to `inner_op`) is about to get one more owner (an
+/// arc block, or the place a `*r = inner` store writes): a value something else
+/// still owns -- a named local or param, a field or element read -- takes its
+/// own reference here. A fresh temp hands its reference over unchanged.
+fn own_named_value(
+    ctx: &mut LoweringContext,
+    inner: &ast::Expr,
+    inner_op: &Operand,
+    partial_before: &std::collections::HashSet<u32>,
+) {
     if matches!(
         inner,
         ast::Expr::Identifier { .. } | ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. }
@@ -4789,7 +4806,7 @@ fn lower_arc_alloc(ctx: &mut LoweringContext, inner: &ast::Expr) -> RValue {
             {
                 emit_value_share(ctx, *l);
                 let added: Vec<u32> =
-                    ctx.partial_moved_locals.difference(&partial_before).copied().collect();
+                    ctx.partial_moved_locals.difference(partial_before).copied().collect();
                 for id in added {
                     ctx.partial_moved_locals.remove(&id);
                 }
@@ -4806,7 +4823,6 @@ fn lower_arc_alloc(ctx: &mut LoweringContext, inner: &ast::Expr) -> RValue {
             }
         }
     }
-    RValue::ArcAlloc { inner: inner_op }
 }
 
 fn lower_shared_deref_owned(ctx: &mut LoweringContext, inner: &ast::Expr) -> Option<Operand> {
@@ -9179,7 +9195,7 @@ fn strip_escaping_tuple_drops(
         }
         false
     };
-    for (&alias, _) in alias_of.iter() {
+    for &alias in alias_of.keys() {
         unowned.insert(alias);
         let r = root(alias);
         if def_count.get(&r).copied().unwrap_or(0) != 1 && !chain_transient(alias, r) {
@@ -11850,7 +11866,12 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                         } else if let ast::Expr::Deref { inner, .. } = target {
                             // Deref assignment: *ptr = value → store through pointer.
                             let ptr_op = lower_expr_to_operand(ctx, inner);
+                            // Ownership round U (F5): the place `*r` names
+                            // becomes one more owner of a named value
+                            // (`*r = q`); as an alias both freed it.
+                            let partial_before = ctx.partial_moved_locals.clone();
                             let val_op = lower_expr_to_operand(ctx, value);
+                            own_named_value(ctx, value, &val_op, &partial_before);
                             ctx.emit(Instruction::StoreDeref {
                                 ptr: ptr_op,
                                 value: val_op,

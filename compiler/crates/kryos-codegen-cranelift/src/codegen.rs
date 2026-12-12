@@ -3626,6 +3626,35 @@ pub fn translate_function<M: Module>(
         }
     }
 
+    // Ownership round U: every address-taken local gets its borrow slot up
+    // front, holding the local's entry value, so each definition of it in any
+    // block (in whatever order blocks are translated) keeps the slot current.
+    for bb in &mir_func.blocks {
+        for instr in &bb.instructions {
+            if let Instruction::Assign { value: RValue::AddrOf { local, .. }, .. } = instr {
+                if translator.borrow_slots.contains_key(&local.0) {
+                    continue;
+                }
+                let Some(&var) = translator.variables.get(&local.0) else { continue };
+                let cl_ty = mir_func
+                    .locals
+                    .iter()
+                    .find(|l| l.id == *local)
+                    .and_then(|l| mir_type_to_cl(&l.ty).ok().flatten())
+                    .unwrap_or(types::I64);
+                let slot_size = if cl_ty == types::I128 { 16 } else { 8 };
+                let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    slot_size,
+                    0,
+                ));
+                let cur = builder.use_var(var);
+                builder.ins().stack_store(cur, slot, 0);
+                translator.borrow_slots.insert(local.0, slot);
+            }
+        }
+    }
+
     // Emit trace_enter at the start of the function for stack trace support.
     emit_trace_enter(mir_func, builder, &mut translator, module)?;
 
@@ -9618,6 +9647,14 @@ fn exception_cleanup_locals(translator: &FuncTranslator) -> Vec<(u32, MirType)> 
 /// Z15: keep a local's exception-cleanup stack slot in step with its SSA value.
 fn mirror_exc_slot(builder: &mut FunctionBuilder, translator: &FuncTranslator, id: u32, val: cranelift_codegen::ir::Value) {
     if let Some(&slot) = translator.exc_slots.get(&id) {
+        builder.ins().stack_store(val, slot, 0);
+    }
+    // Ownership round U: an address-taken local's borrow slot follows every
+    // new value. Calls reload borrowed locals from their slot (a callee may
+    // write through `&mut`), so a slot left at the value from the `&x` turned a
+    // later `x = v` back into the old value after the next call (a stale read,
+    // and `v`'s old-value release freed the restored value: a double free).
+    if let Some(&slot) = translator.borrow_slots.get(&id) {
         builder.ins().stack_store(val, slot, 0);
     }
 }

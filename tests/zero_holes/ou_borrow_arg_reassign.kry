@@ -1,0 +1,13 @@
+// expect-check: E0110
+// Ownership round U (F2): `f(&mut c, { c = 10  0 })` reassigned a variable
+// an earlier argument holds a reference to (the update was lost; a str
+// source was freed twice).
+fn bump(x: &mut i64, k: i64) {
+    *x = *x + 1
+}
+
+fn main() {
+    let mut c = 1
+    bump(&mut c, { c = 10  0 })
+    println(c)
+}

@@ -1,0 +1,23 @@
+// expect-check: E0110
+// Ownership round U (F6): reassigning a variable while `let r = &x` is held
+// left `r` reading a freed value (another allocation's text, double frees).
+struct P { s: str, n: i64 }
+
+fn main() {
+    let mut s = "first-" + to_string(1)
+    let r = &s
+    s = "second-" + to_string(2)
+    let j = "JJJJJJJJJJJJJ" + to_string(3)
+    println(*r)
+    let mut xs = ["xa-" + to_string(1)]
+    let rx = &xs
+    xs = ["xb-" + to_string(2)]
+    let j2 = ["KKKKKKKKKKKKK" + to_string(3)]
+    println((*rx)[0])
+    let mut p = P { s: "pa-" + to_string(1), n: 1 }
+    let rp = &p
+    p = P { s: "pb-" + to_string(2), n: 2 }
+    let j3 = P { s: "LLLLLLLLLLLLL" + to_string(3), n: 3 }
+    println((*rp).s)
+    println(len(j) + len(j2) + j3.n)
+}

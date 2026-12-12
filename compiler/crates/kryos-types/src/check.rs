@@ -211,6 +211,18 @@ pub struct TypeChecker {
     ref_assigns: Vec<(Span, Type)>,
     ref_joins: Vec<(Span, Type)>,
     ref_globals: Vec<(Span, Type)>,
+    /// Ownership round U (F1): closure types, judged in `report_ref_escapes`
+    /// (a closure cannot return a reference).
+    ref_closures: Vec<(Span, Type)>,
+    /// Ownership round U (F2, F6): variables a reference is held to -- (name,
+    /// id of the scope binding it, id of the scope the reference lives in).
+    /// While the reference's scope is open the variable is not reassigned.
+    live_borrows: Vec<(String, u64, u64)>,
+    /// Ownership rounds T / U (MS-3, F4): bodies that can outlive the frame
+    /// they are written in (a closure, a `spawn`, a `parallel for` body):
+    /// (env depth at entry -- a variable bound at a lower index is outside --,
+    /// what the body is). A reference named there from outside is E0110.
+    ref_frames: Vec<(usize, &'static str)>,
     /// G4 round 26: function-typed expressions by span (the `key_fn` of a
     /// `group_by` call is judged against the keys it produces).
     fn_tys_by_span: std::collections::HashMap<Span, Type>,
@@ -1425,6 +1437,9 @@ impl TypeChecker {
             ref_assigns: Vec::new(),
             ref_joins: Vec::new(),
             ref_globals: Vec::new(),
+            ref_closures: Vec::new(),
+            live_borrows: Vec::new(),
+            ref_frames: Vec::new(),
             fn_tys_by_span: std::collections::HashMap::new(),
             ranges: std::collections::HashMap::new(),
             d1_types: std::collections::HashMap::new(),
@@ -7961,6 +7976,13 @@ impl TypeChecker {
                     };
                     self.ref_lets.push((*span, final_ty.clone(), init_ok, pattern.is_some()));
                 }
+                let ref_borrow_target = match value.as_ref() {
+                    Some(Expr::Borrow { inner, .. }) if pattern.is_none() => match inner.as_ref() {
+                        Expr::Identifier { name: bn, .. } => self.env.var_scope_id(bn).map(|sid| (bn.clone(), sid)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
                 // Record the checker's authoritative type for unannotated
                 // bindings the MIR's static inference gets wrong:
                 //   - empty-array `let a = []` (element type comes from later
@@ -8072,6 +8094,10 @@ impl TypeChecker {
                 } else {
                     self.env.define_var(name.clone(), final_ty);
                 }
+                if let Some((bn, sid)) = ref_borrow_target {
+                    let here = self.env.current_scope_id();
+                    self.live_borrows.push((bn, sid, here));
+                }
             }
             Stmt::Assign {
                 target,
@@ -8084,6 +8110,22 @@ impl TypeChecker {
                 if let Expr::Identifier { name, .. } = target {
                     if let Some(vt) = self.env.lookup_var(name).cloned() {
                         self.ref_assigns.push((*span, vt));
+                    }
+                    // Ownership round U (F2, F6): a reference holds the value
+                    // the variable had when it was taken; reassigning the
+                    // variable frees that value under it (freed reads, double
+                    // frees) or leaves it reading the old value.
+                    let sid = self.env.var_scope_id(name);
+                    let held = self
+                        .live_borrows
+                        .iter()
+                        .any(|(n, tid, lid)| n == name && Some(*tid) == sid && self.env.scope_is_open(*lid));
+                    if held {
+                        self.error_with_code(
+                            format!("cannot assign to `{name}` while a reference to it is held: the reference would point at the value this assignment releases -- assign after the reference's scope ends"),
+                            *span,
+                            kryos_errors::codes::E0110,
+                        );
                     }
                 }
                 // A field or element store needs a place underneath: a variable
@@ -8432,7 +8474,15 @@ impl TypeChecker {
                         self.sh_loops.push((f, body.span));
                     }
                 }
+                // Ownership round U (F4): worker threads use copies of what the
+                // body names; a reference is not copied with its value.
+                if *parallel {
+                    self.ref_frames.push((self.env.depth() - 1, "parallel for"));
+                }
                 self.check_block(body);
+                if *parallel {
+                    self.ref_frames.pop();
+                }
                 if threaded {
                     self.parallel_for_depths.pop();
                 }
@@ -8571,7 +8621,11 @@ impl TypeChecker {
                 if let Some(f) = self.sh_fname() {
                     self.sh_threads.push((f, expr.span(), self.env.depth()));
                 }
+                // Ownership round U (F4): the thread can outlive the frame a
+                // reference it uses points into.
+                self.ref_frames.push((self.env.depth(), "spawn"));
                 let spawned = self.infer_expr(expr);
+                self.ref_frames.pop();
                 // LEDGER root R4. `spawn <lambda>` RUNS the lambda body on
                 // the new thread (MIR `lower_spawn` Case 3), but inferring the
                 // literal only yields a closure VALUE whose row was never
@@ -10960,6 +11014,14 @@ impl TypeChecker {
                 errs.push(("a block, `if` or `match` cannot produce a reference: it can point at a variable of the branch that is gone once the branch ends".to_string(), span));
             }
         }
+        for (span, ty) in std::mem::take(&mut self.ref_closures) {
+            if let Type::Function { ret, .. } = self.engine.resolve(&ty) {
+                let r = self.engine.resolve(&ret);
+                if has_ref(&r, false) {
+                    errs.push(("a closure cannot return a reference: it would point at the closure's own frame, or at one it can outlive".to_string(), span));
+                }
+            }
+        }
         for (span, ty) in std::mem::take(&mut self.ref_globals) {
             let r = self.engine.resolve(&ty);
             if matches!(r, Type::Reference { .. }) || has_ref(&r, true) {
@@ -12087,7 +12149,47 @@ impl TypeChecker {
     }
 
     pub fn infer_expr(&mut self, expr: &Expr) -> Type {
+        // Ownership round U (F2): `f(&x, { x = .. })` -- the reference an
+        // argument takes is held for the whole call.
+        let mark = self.live_borrows.len();
+        if let Expr::FnCall { args, .. } | Expr::MethodCall { args, .. } | Expr::StaticMethodCall { args, .. } = expr {
+            for a in args {
+                if let Expr::Borrow { inner, .. } = a {
+                    if let Expr::Identifier { name, .. } = inner.as_ref() {
+                        if let Some(sid) = self.env.var_scope_id(name) {
+                            let here = self.env.current_scope_id();
+                            self.live_borrows.push((name.clone(), sid, here));
+                        }
+                    }
+                }
+            }
+        }
+        let is_lambda = matches!(expr, Expr::Lambda { .. });
+        if is_lambda {
+            self.ref_frames.push((self.env.depth(), "closure"));
+        }
         let ty = self.infer_expr_body(expr);
+        if is_lambda {
+            self.ref_frames.pop();
+        }
+        self.live_borrows.truncate(mark);
+        if let Expr::Identifier { name, span } = expr {
+            if !self.ref_frames.is_empty() && matches!(self.engine.resolve(&ty), Type::Reference { .. }) {
+                if let Some(vd) = self.env.var_depth(name) {
+                    if let Some((_, what)) = self.ref_frames.iter().rev().find(|(d, _)| vd < *d) {
+                        let what = *what;
+                        self.error_with_code(
+                            format!("this {what} uses the reference `{name}` from outside it; the {what} can outlive the value the reference points at -- use the value instead (`let v = *{name}` outside it)"),
+                            *span,
+                            kryos_errors::codes::E0110,
+                        );
+                    }
+                }
+            }
+        }
+        if matches!(expr, Expr::Lambda { .. }) {
+            self.ref_closures.push((expr.span(), ty.clone()));
+        }
         match expr {
             Expr::IfExpr { condition, .. } => self.join_type_spans.push((condition.span(), ty.clone())),
             Expr::MatchExpr { subject, .. } => self.join_type_spans.push((subject.span(), ty.clone())),
@@ -14941,20 +15043,8 @@ impl TypeChecker {
                 self.check_duplicate_params(params, "this closure");
                 // Ownership round T (MS-3): a closure can outlive the frame a
                 // reference it captures points into (`let r = &s` then
-                // `return || len(*r)`).
-                for vname in self.env.all_var_names() {
-                    if params.iter().any(|p| p.name == vname) {
-                        continue;
-                    }
-                    let Some(vt) = self.env.lookup_var(&vname).cloned() else { continue };
-                    if matches!(self.engine.resolve(&vt), Type::Reference { .. }) && expr_may_use_name(body, &vname) {
-                        self.error_with_code(
-                            format!("this closure captures the reference `{vname}`; a closure can outlive the value a reference points at -- capture the value instead (`let v = *{vname}`)"),
-                            *lambda_span,
-                            kryos_errors::codes::E0110,
-                        );
-                    }
-                }
+                // `return || len(*r)`): judged per use in `infer_expr`
+                // (`ref_frames`).
                 // G4 round 2: a closure (or a nested `fn`, which lowers to one)
                 // with a parameter named `self` inside an actor handler made
                 // `self.n` read ANOTHER actor's state past the V6 rule.
@@ -15552,7 +15642,20 @@ impl TypeChecker {
             }
 
             // Borrow expression: &x or &mut x.
-            Expr::Borrow { inner, mutable, .. } => {
+            Expr::Borrow { inner, mutable, span: bspan } => {
+                // Ownership round U: a module-level value has no slot in any
+                // frame to point at (the reference was a crash at compile
+                // time, and a callee reassigning the global would free what
+                // it points at).
+                if let Expr::Identifier { name, .. } = inner.as_ref() {
+                    if self.env.is_global_var(name) {
+                        self.error_with_code(
+                            format!("cannot take a reference to the module-level value `{name}`: pass it by value (parameters are borrows already), or copy it into a local first"),
+                            *bspan,
+                            kryos_errors::codes::E0110,
+                        );
+                    }
+                }
                 let inner_ty = self.infer_expr(inner);
                 Type::Reference {
                     inner: Box::new(inner_ty),

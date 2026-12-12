@@ -77,6 +77,9 @@ pub struct TraitDef {
 /// A single lexical scope level.
 #[derive(Debug, Clone)]
 struct Scope {
+    /// Unique per pushed scope (0 = the global scope): a scope that was popped
+    /// never comes back, so an id says whether a scope is still open.
+    id: u64,
     /// Variable name -> type
     variables: HashMap<String, Type>,
     /// Variables declared with `let mut` - assignment allowed.
@@ -96,6 +99,7 @@ struct Scope {
 impl Scope {
     fn new() -> Self {
         Self {
+            id: 0,
             variables: HashMap::new(),
             mutable_vars: HashSet::new(),
             functions: HashMap::new(),
@@ -114,6 +118,7 @@ impl Scope {
 #[derive(Debug)]
 pub struct TypeEnv {
     scopes: Vec<Scope>,
+    next_scope_id: u64,
 }
 
 impl Default for TypeEnv {
@@ -127,12 +132,31 @@ impl TypeEnv {
     pub fn new() -> Self {
         Self {
             scopes: vec![Scope::new()],
+            next_scope_id: 0,
         }
     }
 
     /// Push a new nested scope.
     pub fn push_scope(&mut self) {
-        self.scopes.push(Scope::new());
+        self.next_scope_id += 1;
+        let mut s = Scope::new();
+        s.id = self.next_scope_id;
+        self.scopes.push(s);
+    }
+
+    /// The id of the innermost open scope.
+    pub fn current_scope_id(&self) -> u64 {
+        self.scopes.last().map_or(0, |s| s.id)
+    }
+
+    /// The id of the scope that binds `name`.
+    pub fn var_scope_id(&self, name: &str) -> Option<u64> {
+        self.scopes.iter().rev().find(|s| s.variables.contains_key(name)).map(|s| s.id)
+    }
+
+    /// Is the scope with this id still open?
+    pub fn scope_is_open(&self, id: u64) -> bool {
+        self.scopes.iter().any(|s| s.id == id)
     }
 
     /// Pop the innermost scope.

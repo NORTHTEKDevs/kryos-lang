@@ -1,0 +1,20 @@
+// expect-out: start | o-1
+// free-diag: 1
+// Ownership round U (F3): `match *r` on a `&Option<str>` resolved the
+// parameter's inner type without its arguments; the bound payload was
+// returned with no reference of its own (double free; LLVM rejected the IR).
+use std::option::{Option, Some, None}
+
+fn mt(r: &Option<str>) -> str {
+    match *r {
+        Some(s) => { return s }
+        None => { return "none" }
+    }
+}
+
+fn main() {
+    println("start")
+    let o: Option<str> = Some("o-" + to_string(1))
+    let f = mt(&o)
+    println(f)
+}
