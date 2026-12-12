@@ -1,247 +1,100 @@
-# Known failures
+# Known failures (Kryos 1.4.0 public preview)
 
-Minimal repros for bugs that are currently OPEN. Each is described in
-[../../docs/BUGS.md](../../docs/BUGS.md).
+Minimal repros for every defect that is still open in 1.4.0. Each file starts
+with the result measured on 2026-12-12 (branch `closeout/zero-holes`, commit
+`145b8360`) on the three backends: JIT (`kryos run`), CL (`kryos build`,
+Cranelift AOT) and LL (`kryos build --release`, LLVM AOT), followed by what the
+program should do and what it does. The ledger lines quoted in the headers are
+in [../../tools/loop/LEDGER.md](../../tools/loop/LEDGER.md).
+
+**None of these is a memory-safety bug or a capability escape.** Every program
+here ran with `KRYOS_FREE_DIAG=1` on all three backends with no free
+diagnostic. Each was re-run before it was listed; inventory rows that no longer
+reproduce are listed at the end and were left out.
 
 These files are deliberately **outside** the `tests/conformance/conf_*.kry`
-glob, so `run_conformance.sh` stays a real signal rather than a suite with
-expected-red entries in it. Run them by hand:
+and `tests/zero_holes/` globs, so those suites stay a real signal rather than
+suites with expected-red entries. Run one by hand:
 
-    kryos run tests/known_failures/NAME.kry                                  # Cranelift
-    kryos build tests/known_failures/NAME.kry --release --backend llvm -o /tmp/x && /tmp/x
+    kryos run tests/known_failures/NAME.kry
+    kryos build --release tests/known_failures/NAME.kry -o x && ./x
 
-When one is fixed, fold it into the conformance test it belongs to and delete
-the file here.
+A leak repro loops; to see the growth compare
+`KRYOS_MEMSTATS=1` (strings, arrays) or `KRYOS_ALLOC_STATS=1` (arc and box
+blocks) at two loop counts, as `tests/ownership_matrix_gate.sh` does. When one
+is fixed, turn it into a `tests/zero_holes/` row or an ownership-matrix row and
+delete the file here.
 
-Currently empty -- both rows this table used to carry described files that no
-longer exist. Re-probed 2026-08-28 (hygiene wave): `generic_struct_closure_field_passthrough_f64.kry`
-(generic struct `fn() -> T` field passthrough at T=f64) was already fixed and
-its exact repro shape lives on, non-vacuously, as
-`tests/conformance/conf_generic_closure_field_passthrough.kry` (asserts the
-rendered string `"4.5"`, not just a bit pattern -- reconfirmed live this
-session, `4.5` prints correctly on both `kryos run` and `kryos build
---release`). `test_repl_jit_missing_rt_symbols.kry` (kryos test/repl
-panicking on a struct literal, missing `kryos_calloc` in the JIT symbol
-table) is also fixed and gated two ways: `tests/jit_symbols_gate.sh`
-(source-level, PASS -- 396/396 runtime symbols now registered with the JIT,
-up from the 141-missing baseline the bug was found at) and the repro itself,
-kept as `tests/jit_struct_alloc_test.kry`. Reconfirmed live this session:
-`kryos test` on an `@test` fn building a struct literal PASSES; `kryos repl`
-accepts `struct Point { x: i64, y: i64 }` / `let p = Point { x: 1, y: 2 }`
-and prints the field read correctly, no panic. A third stale row,
-`wasm_narrow_int_no_truncation.kry`, was already removed by the wasm-backend
-wave (2026-08-27, see LEDGER) for the same reason -- described an
-already-fixed, nonexistent file.
+## Silent wrong values (5)
 
-| File | Bug |
-|---|---|
+| File | Defect | Backends |
+|---|---|---|
+| `swv_map_alias.kry` | `let mut m2 = m` then `m2["k"] = v` writes through to `m`: map values are outside the value-copy rule (CLAUDE.md #23) | all |
+| `swv_param_into_returned_literal.kry` | a parameter stored into a struct / tuple / enum literal that a NAMED function returns shares the caller's arrays (`fn mk(t) -> W { return W { t: t } }`); copy in the caller | all |
+| `swv_copy_param_divergence.kry` | a heap-bearing `@copy` struct parameter written by the callee is aliased with the caller on Cranelift, copied on LLVM | CL, JIT |
+| `swv_closure_struct_reassign.kry` | a closure's whole reassignment of a captured struct (`p = P {..}`) is seen by a value the struct was shared into earlier | CL, JIT |
+| `swv_float_key_signed_zero.kry` | map float keys compare by bit pattern: `0.0` and `-0.0` are two keys | all |
 
-FIXED and folded into `tests/harden-probes/probe_wasm_shortcircuit_loop_strcat.kry`
-(so `wasm_differential_gate.sh` covers it permanently): `wasm_shortcircuit_loop_strcat.kry`
-(LEDGER, wasm-backend wave, 2026-08-27) -- a short-circuit `&&`/`||` if/else
-condition INSIDE A LOOP where both branches reassign a `mut str` local by
-concatenation made `kryos build --backend wasm` refuse to write a
-structurally invalid module ("type mismatch: expected i64 but nothing on
-stack"), blocking `examples/showcase/wordscope.kry`'s wasm leg. ROOT CAUSE
-was NOT the short-circuit lowering itself: the structured control-flow
-translator correctly detects this CFG shape is beyond what it can express
-and falls back to the dispatch relooper (`emit_relooper` in
-`kryos-codegen-wasm`), which emits an `if pc==i {...}` case for EVERY block
-position unconditionally -- including a dead, zero-incoming-edge "drop
-locals; return" epilogue block MIR appends after this function's real
-`return`, a block only ever reached by the relooper's blanket emission,
-never dynamically. `wasmparser` validates every code path statically
-regardless of reachability, so a bare `return` (no value) inside a non-void
-function failed type-checking even though the path can never execute. Fixed
-by pushing a placeholder of the function's declared return type before a
-valueless `Return` in `emit_relooper_terminator`
-(`compiler/crates/kryos-codegen-wasm/src/lib.rs`), mirroring the identical
-fallback `emit_function` already uses for a body that falls off the end.
-PROVEN BOTH WAYS: reverting the fix and rebuilding reproduces the exact
-original error (`type mismatch: expected i64 but nothing on stack (at
-offset 0x70e)`) on the minimal repro; restoring it, both the repro AND
-`examples/showcase/wordscope.kry` build clean and produce output
-byte-identical to native via `node tools/wasm-host/run.mjs`.
-`wasm_differential_gate.sh`: 65/65 compiled programs agree with native (was
-62/63 before this fix -- the repro moved from a compile-refusal count into
-the compiled-and-agreed count). `tests/run_examples_e2e.sh` layer 1b now
-hard-fails (`fail=1`) on a wordscope wasm build failure instead of treating
-it as a known, disclosed skip.
+## Leaks (16, plus one ownership-matrix row)
 
-BONUS (same fix, same session): this also closed the wasm-contract's own
-documented "last remaining gap" -- `tests/harden-probes/probe_23_string_ops.kry`
-(complex control flow / irreducible CFG) hit the identical dispatch-relooper
-`Return(None)` bug and is now correctly accepted and byte-identical to
-native too (confirmed by reverting the fix and reproducing the same error
-class at a different byte offset, 0x92c). See `docs/wasm-contract.md`.
+| File | What is not released | Backends |
+|---|---|---|
+| `leak_try_early_exit.kry` | the statement's temporaries on a `?` early return | all |
+| `leak_try_temps_on_throw.kry` | `try` body temporaries when the body throws | all |
+| `leak_tuple_match_bind.kry` | a tuple bound by `let r = match t { q => q }` | all |
+| `leak_nested_pattern_share.kry` | one inner share per match of a nested enum pattern (`Out.W(In.X(s))`) | all |
+| `leak_tuple_enum_element.kry` | a local tuple holding an enum or closure element | all |
+| `leak_fn_field_struct_copy.kry` | the captures of a closure in a struct `fn` field when the struct is copied into another literal | all |
+| `leak_map_struct_entry_double_read.kry` | the first read when one statement reads a map-of-struct entry twice | all |
+| `leak_chain_field_store.kry` | the old value of a three-level field store under `m.o.h` after `let hh = m.o.h` | all |
+| `leak_map_delete.kry` | the key and value removed by `map_delete` | all |
+| `leak_ref_store_str.kry` | the old value of `*r = ..` through a `&mut str` parameter | all |
+| `leak_shared_nonstruct_payload.kry` | the payload of a `shared` / `weak` str, array, map or closure (struct payloads are released) | all |
+| `leak_fn_value_pass.kry` | one arc block per pass of a named function as a function value | CL, LL (JIT not measured) |
+| `leak_closure_enum_payload.kry` | a closure stored in a user enum payload | CL, JIT |
+| `leak_enum_tuple_strarr.kry` | an enum payload holding a tuple holding `[str]` (`Some((1, ["b" + s]))`) | CL, JIT |
+| `leak_map_entry_field_store.kry` | the old value of a field store through a map entry into a struct / `Option` / tuple field | CL (JIT not measured) |
+| `leak_closure_struct_param_llvm.kry` | one arc block per call of a closure that takes a struct parameter | LL |
+| `tools/ownership_matrix/extra/oa_tuple_branch_arg.kry` | a tuple branch value read by a call argument (`use_t(if c { tl } else { tl })`); the one known-red row of `tests/ownership_matrix/EXPECTED_RED.txt` | all |
 
-FIXED and folded into `tests/no_double_free.sh` (4 new cases):
-`rt3_fmt_audit_crash/enum_struct_array_rebuild_double_free.kry` (had no row
-here or in `docs/BUGS.md` to begin with -- this session's own wave brief
-carried the repro and observed output directly) -- a struct FIELD typed
-Enum (or a nested Struct holding one) got no compensating owner when copied
-into a rebuilt array element on Cranelift/JIT, in TWO distinct missing-arm
-gaps: `RValue::Struct`'s non-`@copy` field-init match (a fresh struct
-literal copying a field off a shared array-element alias, e.g. `Task {
-priority: t.priority, .. }`) and `emit_struct_deep_copy_inner`'s per-field
-match (the `__kryos_struct_index_clone` helper `push(dest, t)` uses to give
-a re-pushed whole-struct alias its own independent copy) -- both handled
-Array/Str/Map fields but fell through to a bare pointer share for
-Struct/Enum, `_ => val` / `_ => field_val`. The source struct's field and
-the rebuilt array's field ended up pointing at the SAME enum box with zero
-compensating owner; each side's later independent drop then freed it once
--> `KRYOS-FREE-DIAG: double free` (correct printed output up to that
-point -- output alone would have missed this). AOT (LLVM) was never
-affected (it materializes an enum field as an inline aggregate value, not a
-heap alias, per CLAUDE.md gotcha #23/item 15's documented backend
-divergence) -- confirmed live, zero diagnostics on the unmodified pre-fix
-AOT binary. Fix: added the missing `MirType::Enum` arm to
-`emit_struct_deep_copy_inner` (mirrors the existing `MirType::Struct` arm,
-recursing into `emit_enum_deep_copy`) and a `MirType::Struct`/`MirType::Enum`
-arm to `RValue::Struct`'s non-`@copy` field match (a `kryos_struct_retain`
-owner-count bump, matching the existing convention already used for an
-Array-of-Struct/Enum ELEMENT a few lines above in the same function).
-`compiler/crates/kryos-codegen-cranelift/src/codegen.rs` only. PROVEN BOTH
-WAYS: pre-fix binary shows 3x `KRYOS-FREE-DIAG` on the original repro and
-3/4 of the new gate cases go RED (`enum_field_struct_rebuild`,
-`_two_fields`, `nested_struct_enum_field_rebuild`); post-fix, zero
-diagnostics on the repro (both `kryos run` and `kryos build --release`) and
-all 4 gate cases GREEN. The 4th case (`enum_field_struct_rebuild_under_spawn`,
-added per the wave's own "check under spawn" instruction) was ALREADY clean
-pre-fix on 8/8 runs -- spawn's own capture mechanism (a prior, separate
-fix, LEDGER "Cranelift shared one box for a loop-local enum captured by
-spawn") deep-clones the captured array independently at spawn time and MIR
-elides `new_tasks`'s own end-of-main drop once it is moved into the spawn
-capture, so this exact shape never exercised two independent drops of the
-same box either way -- kept as a non-regression guard, not a proof of this
-fix. Original repro file deleted per rule 9 (folded into the gate script
-above, not left as a standalone fixture).
+## Valid programs that fail to build, or fail loudly (6)
 
-FIXED and folded into `tests/conformance/conf_spawn_closure_capture_lock.kry`:
-`spawn_closure_shared_env_race.kry` (LEDGER item 7b) -- a closure captured
-by `spawn` and called from multiple OS threads was a genuine DATA RACE (a
-mutated-scalar capture's non-atomic call-then-writeback persistence
-mechanism lost updates under contention: 10/10 failures on JIT, 7/10 on AOT
-at 50 threads x 2000 calls). Fix: every call to a mutating closure's
-underlying function is now serialized under a lock scoped to that
-closure's own env allocation (one extra i64 "lock word" slot at the end of
-the env, same ARC lifetime as the env itself -- no new allocation), applied
-inside the `{name}_env` thunk that every call to a mutating closure value
-goes through (the direct-call fast path is unconditionally disabled for
-mutating closures already). See `docs/09-concurrency.md`'s spawn section.
+| File | Defect | Backends |
+|---|---|---|
+| `loud_bare_range_link.kry` | `range(a, b)` used as a value without `use std::iter::{range}` passes `check` and fails to link | all |
+| `loud_impl_bound_self_field_link.kry` | `impl<T: Sh> Sh for Box<T>` calling the bound's method on `self.v` fails to link | all |
+| `loud_str_byte_len_link.kry` | the self-host intrinsic `str_byte_len` passes `check`; no backend defines it (link error) | all |
+| `loud_self_default_llvm_build.kry` | `let s: Self = self` in a trait default runs on Cranelift, fails to build on LLVM | LL |
+| `loud_panic_arm_typing.kry` | a `panic(..)` arm in a value `match` is typed `void` (`E0100`) | all |
+| `loud_deep_recursive_eq.kry` | structural `==` / `to_string` of a 1,000,000-deep recursive enum stops at the stack guard (rc 253, fail-closed; fine at 100,000) | all |
 
-DETECTED (not eliminated -- the underlying grammar ambiguity is a documented,
-accepted limitation, see CLAUDE.md hard rule 1) and folded into
-`tests/diagnostics_gate.sh` section 7: `closure_pipe_continuation_silent_wrong.kry`
-(LEDGER item 9) -- a fresh line starting with `||` right after a newline
-silently continued the PREVIOUS statement's expression as boolean-or instead
-of starting a new statement, with zero diagnostic. The parser genuinely has
-no newline awareness, so the merge itself is NOT fixed (still happens,
-unchanged, for backward compatibility) -- but it is no longer SILENT: a new
-`W0001` warning fires on the dangerous shape (the first `||` encountered
-while building an expression, immediately after a newline), while staying
-silent on an already-established multi-line `||` chain (`is_digit`-style,
-shipped in this repo's own `examples/real/*.kry`) so real code doesn't
-false-positive. Deliberately scoped to `||` only, not single `|` -- an
-empirical sweep found single-`|` bitwise-or bit-packing (`examples/cdp_bot.kry`,
-`examples/websocket_client.kry`) hits the identical "first occurrence,
-newline-led" shape as a common, legitimate pattern, so warning there would
-false-positive on real shipped code.
+## Language limits that are rules, not bugs
 
-DETECTED (not eliminated -- same accepted-limitation status as item 9 above)
-and folded into `tests/diagnostics_gate.sh` sections 7b/7c: `rt3_fmt_audit_crash/
-fmt_launders_asi_trap.kry` (Wave W0001, this session; had no row here or in
-docs/BUGS.md to begin with) -- W0001 covered only `||`, so a fresh line
-starting with `-` (subtraction) or `[` (index access) right after a newline
-still silently continued the PREVIOUS statement's expression with zero
-diagnostic (`let a = 5` then `-1` gave `a=4`; `let x = arr` then `[0]` gave
-`x=arr[0]`), and `kryos fmt` LAUNDERED all three shapes (including the
-already-detected `||` one) into clean, canonical, permanently-merged source
-with NO warning at all -- because `format_source` parsed via the
-diagnostic-discarding `kryos_parser::parse()`, not `parse_with_diagnostics()`,
-so fmt could not have surfaced W0001 even for the shape it already covered.
-Fix, same "detect, don't change the grammar" policy as item 9: W0001 now
-also fires on the first newline-led `-`/`[`/`(` encountered while building
-an expression (an established multi-line chain -- `matrix[0]` then `[1]`,
-or an operator-TRAILING `a - / b` (operator ending the line) subtraction chain -- stays silent, same
-heuristic as `||`'s `is_digit` case); `kryos fmt` now calls
-`kryos_fmt::source_has_ambiguous_continuation` before formatting and REFUSES
-(skips, leaves the file untouched) any file carrying a live W0001, the same
-policy it already used for an un-anchorable comment. Single `|` remains
-deliberately uncovered for the reason above; `*`/`&` share the identical
-grammar collision and are also not yet covered (see the W0001 explain
-article). Verified false-positive-free by re-running the original item-9
-corpus sweep methodology across the full repo (`examples/`, `tests/`,
-`compiler/stdlib`, `compiler/self-host`, `stdlib/`, `ecosystem/`, 1106
-files): only the known repro fired, on all three shapes, and nothing else.
+Rejected with a diagnostic on purpose; documented in
+[../../docs/19-language-reference.md](../../docs/19-language-reference.md) and
+CLAUDE.md: references are frame-local (`let r = if c { &a } else { &b }`, a
+closure naming an outer reference, assigning `x` while `&x` is live, a generic
+`T` bound to a reference, `&mut` of an element / field / map entry are
+`E0110`); the never type `!` only as a named function's whole return type;
+range patterns, char-literal patterns and `let [a, b] = ..` are not syntax;
+two impl blocks of one generic type do not combine (`E0107`); a trait whose
+methods take or return `Self` cannot be used as `dyn` or through a bound that
+needs it (`E0100` / `E0110`); `f32` only in scalar locals (`E0110`); `exit`
+cannot be a function value (`E0110`). Capability choices of the same kind
+(B5, B6, B7) are in [../../docs/THREAT-MODEL.md](../../docs/THREAT-MODEL.md)
+section 4.5.
 
-FIXED and folded into `tests/diagnostics_gate.sh` section 9:
-`diag_e0009_misattributed_span_in_loop.kry` -- an unescaped `{` opening a
-string interpolation (CLAUDE.md hard rule 4) whose content was not a valid
-Kryos expression (e.g. a stray `\` from unescaped embedded-JSON quoting) sent
-`kryos check`/`run` to report E0009 "unterminated string literal" on an
-unrelated, correctly-closed string statement 6 lines later, instead of the
-true bad line. Root cause: the lexer's interpolation-tracking sub-loop
-delegated to the general tokenizer with no awareness it was inside `{...}`;
-a byte that could not start any valid token (the stray `\`) fell through as
-a silent, diagnostic-less `Error` token, and the loop kept consuming tokens
--- including recursing into `scan_string` on the following `"`, which could
-swallow real, unrelated source (here: an entire `while` loop body) until it
-happened to close on the loop's own `}`, corrupting the token stream. Fix:
-the interpolation loop now recognizes an `Error`-kind token immediately and
-reports E0009 at that exact byte, with a note pointing at the real cause (a
-bare `{` starts interpolation; escape it `{{`/`\{` for a literal brace).
+## Re-probed and not reproduced (left out)
 
-FIXED (already, by a prior commit) and folded into `tests/run_examples_e2e.sh`
-layer 1 (`DIFFERENTIAL`) as `examples/showcase/taskstore.kry`:
-`rt3_fmt_audit_crash/taskstore_stack_overflow.kry` (2026-08-27 taskstore
-wave; had no row here or in `docs/BUGS.md` to begin with) -- a plain
-real-world CLI task tracker printed correct output through "--- after
-completing #2 ---" and then died with `kryos: stack overflow (unbounded
-recursion?)`, rc=253, on `kryos run` (JIT/Cranelift only). ROOT CAUSE:
-NOT a new bug -- the SAME corruption the "enum-in-struct array rebuild"
-wave above (commit `e4b0d70`) already fixed, just left unverified against
-this specific real-program repro (that wave's own closing note explicitly
-listed `taskstore_stack_overflow.kry` as "left untouched, out of scope").
-`complete_task()`'s rebuild loop (`push(new_tasks, Task { id: t.id, ...,
-priority: t.priority })` / `push(new_tasks, t)`) is exactly the
-enum-typed-struct-field rebuild pattern that wave's two missing-arm gaps
-(`emit_struct_deep_copy_inner`, `RValue::Struct`'s non-`@copy` field
-match) double-freed with zero compensating owner. Confirmed same
-mechanism directly: `KRYOS_BOX_DIAG=1 KRYOS_FREE_DIAG=1` on the
-pre-`e4b0d70` binary shows the double-free/use-after-free diagnostics on
-this program too; the STACK OVERFLOW (rather than an immediate crash-at-
-free, as `enum_struct_array_rebuild_double_free.kry` showed) is a
-downstream symptom of the same corrupted allocator state -- taskstore's
-longer run (more tasks, a save/reload round-trip, more struct rebuilds
-after the corrupting double-free) gives the corrupted heap more chances to
-have a freed block's memory reused and handed back into the recursive
-struct/array drop routine, which then recurses on a cycle formed out of
-stale/overlapping freed memory instead of a real self-reference. PROVEN
-BOTH WAYS, live, fresh (`git revert --no-commit e4b0d70`, full `cargo
-build --release` from `compiler/`, rerun, `git revert --abort`, rebuild,
-rerun -- per rule 2/3, this crate links into `kryos_rt`/`kryos-cli`):
-commit reverted -> `kryos run examples/showcase/taskstore.kry` prints
-through "--- after completing #2 ---" then `kryos: stack overflow
-(unbounded recursion?)`, rc=253 (exact match to the wave brief's observed
-output); commit restored -> rc=0, full correct output on `kryos run` AND
-`kryos build --release`, zero `KRYOS_BOX_DIAG`/`KRYOS_FREE_DIAG` lines.
-No code change was needed this session -- only proving the connection and
-closing the loop `e4b0d70`'s own closing note left open. Folded into
-`tests/run_examples_e2e.sh` layer 1's differential (JIT vs AOT,
-byte-identical stdout + rc=0 required) as `taskstore`, the observable the
-bug actually corrupted (a full-program crash), rather than re-adding a
-diagnostic-only `no_double_free.sh` case that would not have caught the
-overflow symptom specifically. The file's one hardcoded path
-(`scratchpad/rt3/taskstore_data.txt`, specific to a prior session's scratch
-directory) was changed to a plain relative `taskstore_data.txt` so the
-program is self-contained and safe to run from any cwd, matching every
-other showcase program's convention. Wiring it into `strict_caps_examples.sh`
-(every showcase program must pass `kryos check --strict-capabilities`) surfaced
-one more real gap while doing so, unrelated to the crash: `save_store`/
-`load_store` called `file_write`/`file_read` with no `@capabilities` of their
-own (fine under the default `inferred` mode, where only `main` needs to
-declare and helpers are inferred, but `strict` requires every function to
-self-declare) -- fixed by adding `@capabilities(fs:write)` /
-`@capabilities(fs:read)` to those two functions, least-privilege per function
-rather than reusing `main`'s combined `fs:read, fs:write`.
+`while g[f()] > 0` with `f` reassigning the global `g` (and the same shape in a
+`for` over the global): correct output, no free diagnostic on any backend.
+A stale buffer handle after `buf_free`: a clean "not a live buffer handle"
+panic on every backend. A generic lambda calling `keys`: runs. Fifteen leak
+rows of the inventory (tuple of `shared`, `Option` tuple payload of a struct
+parameter, element and field self-store, guard pushing a bound array, element
+store of a branch, closure mutating a struct's str field, block tail array,
+enum rebind by `match`, `f = g` rebind, map rebind, `match Some([..])`, tuple
+from a struct pattern, struct sub-pattern, map-entry store whose right side
+reassigns the map): flat str / array counters on all three backends, flat arc
+and box counters and about 4 MB peak RSS at the full loop count (up to 2,000,000 iterations) on both AOT
+backends.

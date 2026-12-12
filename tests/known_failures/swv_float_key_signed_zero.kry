@@ -1,0 +1,11 @@
+// Measured 2026-12-12 on closeout/zero-holes 145b8360 (JIT = kryos run, CL = kryos build, LL = kryos build --release): prints 2 on JIT, CL and LL.
+// EXPECTED (IEEE: 0.0 == -0.0): len(m) is 1.
+// ACTUAL (LEDGER 13312, "Float keys stay ... compared by bit pattern: -0.0 and 0.0 are different keys; minor, deferred"): prints 2.
+fn main() {
+    let z = 0.0
+    let nz = 0.0 * (0.0 - 1.0)
+    let mut m: map<f64, i64> = {}
+    m[z] = 1
+    m[nz] = 2
+    println(len(m))
+}

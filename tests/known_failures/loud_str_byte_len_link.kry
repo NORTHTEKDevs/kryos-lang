@@ -1,0 +1,6 @@
+// Measured 2026-12-12 on closeout/zero-holes 145b8360 (JIT = kryos run, CL = kryos build, LL = kryos build --release): passes `kryos check`; link fails on JIT and CL, LL: undefined value @str_byte_len.
+// EXPECTED: prints 3 or a check-time diagnostic.
+// ACTUAL (LEDGER 13996, R19-3; also 10144 and THREAT-MODEL 4.4 "latent ambient self-host intrinsics"): `str_byte_len` passes `kryos check` but no backend defines the symbol, so the build fails at LINK.
+fn main() {
+    println(str_byte_len("abc"))
+}

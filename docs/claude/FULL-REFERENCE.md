@@ -45,7 +45,7 @@ kryos build --release -g hello.kry -o hello  # with debug info (.pdb on Windows,
 
 | Type        | Notes                                                              |
 | ----------- | ------------------------------------------------------------------ |
-| `i64`       | Default integer. Overflow wraps modulo 2^64 on both backends.      |
+| `i64`       | Default integer. `+ - * **` overflow traps at run time (v1.4); use `wrapping_*` to wrap. |
 | `f64`       | Default float. IEEE 754.                                           |
 | `bool`      | `true` / `false`. No truthy coercion.                              |
 | `str`       | UTF-8 owned string. `+` concatenates. `len(s)` returns byte count. |

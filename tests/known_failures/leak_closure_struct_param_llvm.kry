@@ -1,0 +1,16 @@
+// Measured 2026-12-12 on closeout/zero-holes 145b8360 (JIT = kryos run, CL = kryos build, LL = kryos build --release): LL: arc live +200 per 200 calls, 239 MB peak RSS at full size; CL flat.
+// EXPECTED: flat RSS (Cranelift AOT is flat at about 4.5 MB). Compare `kryos build` with `kryos build --release --backend llvm`.
+// ACTUAL (LEDGER 14278, round 44, PRE-MODEL, status after the model unverified): on LLVM only, calling a closure that takes a struct parameter leaks about 60 bytes per call (247 MB / 4M calls).
+struct P { n: i64, s: str }
+fn main() {
+    let p = P { n: 1, s: "abc" }
+    let f = |q: P| q
+    let mut i = 0
+    let mut tot = 0
+    while i < 4000000 {
+        let r = f(p)
+        tot = tot + r.n
+        i = i + 1
+    }
+    println(tot)
+}

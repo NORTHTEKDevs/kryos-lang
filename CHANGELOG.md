@@ -6,28 +6,179 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.4.0] - PUBLIC PREVIEW (unreleased)
+
+**1.4.0 is a public preview, not a final release.** It closes every known
+memory-safety and capability hole on the v1.4 list and changes three language
+rules, but the ownership model's finish line (two consecutive independent
+adversarial verification rounds with zero memory-safety or silent-wrong-value
+findings) was not reached: the last round (V) found three bugs, all fixed
+before this preview. Verification rounds continue toward 1.4.1. Everything
+still known to be wrong is listed under **Known issues** below, each with a
+minimal repro; nothing on that list is a memory-safety bug or a capability
+escape.
+
+Scope since 1.3.0: 452 commits on `closeout/zero-holes`. The per-item record
+(repro, root cause, fix, proof) is `tools/loop/LEDGER.md`; the plan and its
+inventory are `docs/plans/v1.4-zero-holes.md` and
+`docs/plans/v1.4-ownership-model.md`.
+
+### Changed (breaking)
+
+- **Integer overflow traps (decision 2).** `+ - * **`, unary `-` and `abs`
+  on every integer type panic (exit 98, `integer overflow: ...`) when the
+  result does not fit the type the operation computes in, and a shift by the
+  operand's width or more panics; identical on the JIT, Cranelift AOT and
+  LLVM AOT. 1.3 wrapped silently. Use `wrapping_add/sub/mul` to wrap,
+  `saturating_*` to clamp, `add/sub/mul_overflows` to test. Constant-only
+  arithmetic is exact at compile time; an overflow there is `E0115`.
+  Measured cost: every benchmark within run-to-run spread except LLVM `fib`,
+  1.65x (the checked recursion stops LLVM's accumulator rewrite).
+  See [docs/16-integer-overflow.md](docs/16-integer-overflow.md).
+- **`checked_add/sub/mul` moved to `std::num` and return `Option<T>`**
+  (`None()` on overflow). In 1.3 they were global builtins on `i64` that
+  panicked. They now work at every integer width.
+- **No implicit integer narrowing (decision 1).** A non-literal value of a
+  wider or other-signedness integer type going into a narrower slot (a `let`,
+  assignment, argument, return, `push`, element or map store, literal
+  element, payload, or a whole container) is `E0100`; literals are
+  range-checked in every position (`E0111`). Write `as` to truncate on purpose.
+- **Generic parameters bind from all arguments (decision 3)** with the same
+  order-independent join as arrays and `if`/`match`; conflicting typed
+  arguments are `E0100` (`pick(true, x_i64, b_u8)` used to return 260).
+- **References are frame-local.** `&x` may be held only by a plain `let` of
+  `&name` (or another reference) or a `&T` parameter. It cannot be stored in a
+  container, captured by a closure, returned, sent to a thread or actor, or
+  bound to a generic `T`; `&mut` borrows only a variable by name
+  (`&mut xs[0]` / `&mut p.f` / `&mut m["k"]` are rejected); a reference cannot
+  be printed, asserted or compared directly (use `*r`); assigning `x` while a
+  reference to it is live is rejected. All `E0110`.
+  See [docs/19-language-reference.md](docs/19-language-reference.md) 2.4.
+- Stricter generic, trait and `dyn` checking: requirements a generic body puts
+  on `T` (arithmetic, comparison, `len`, indexing, map keys, `as f64`) are
+  judged at every instantiation, including through `self` in `impl<T>`, trait
+  bounds, `dyn` and default methods; impls for one instantiation
+  (`impl Box<[i64]>`), `Self` in a generic method body, and a few `dyn` /
+  trait shapes that were unsound are `E0110` / `E0100`. Details in CLAUDE.md
+  gotcha 17.
+- An `any` value can no longer be used as a `str`, array, map, struct, enum,
+  tuple or function, directly or through a generic (it turned an integer into
+  a dereferenceable handle); `E0110`.
+- The never type `!` is allowed only as the whole return type of a named
+  function; a value-returning body that ends in a void call is `E0110`.
+- An unannotated `@test` function is a capability boundary like `main`.
+- stdlib runtime-handle structs (`Mutex`, `AtomicInt`, `StringBuilder`,
+  `Regex`, `File`, `TcpStream`, tensors, buffers, ...) are `@opaque`; handles
+  are checked against a live set at run time, so a forged or freed handle
+  panics instead of reading memory.
+
 ### Added
 
-- **Builtins as methods.** `len`, `push`, `pop`, `contains`, `starts_with`, `ends_with`, `trim`, `to_upper`, `to_lower`,
-  `replace`, `split`, `join`, `substr`, `sort`, `reverse`, `abs` and `to_string` can be written as methods of a builtin
-  receiver (`str`, `[T]`, `map`, a number, `bool`): `xs.len()` is `len(xs)`, `s.trim().to_upper()` is
-  `to_upper(trim(s))`, `xs.push(v)` is `push(xs, v)`. It is spelling only. After type checking the compiler rewrites the
-  call to the global form, so type checking, ownership analysis, capability inference and both backends see the same
-  call, and no capability, ownership or `@pure` rule differs between `x.f(a)` and `f(x, a)`; the rewrite fails closed.
-  A method of the receiver's own type always wins, and a user struct or enum receiver never gets the spelling. A method
-  the program declares for a builtin type itself (`impl Meas for str { fn len(self) -> i64 { .. } }`, `impl i64 { fn
-  abs(self) -> i64 { .. } }`) is that type's own method and the builtin never silently replaces it: method syntax cannot
-  call a method declared on a builtin type yet, so `s.len()` stays E0107 with a note that names the impl (the global
-  form `len(s)` is still the builtin, and other receiver types keep the spelling). A receiver the builtin does not take
-  (`5.len()`), an unknown receiver type, and a builtin name that is shadowed (a variable, a function declared or
-  imported with that name, or an enum variant of that name) stay E0107, now with a note that says which case it is
-  (before, `s.len()` carried the note "`len` is a global builtin, not a method"). See
-  [docs/19-language-reference.md](docs/19-language-reference.md) 3.2.1; pinned by `tests/builtin_method_gate.sh`.
+- `wrapping_*`, `saturating_*`, `*_overflows` integer builtins at every width;
+  `std::num`.
+- **Builtins as methods.** `len`, `push`, `pop`, `contains`, `starts_with`,
+  `ends_with`, `trim`, `to_upper`, `to_lower`, `replace`, `split`, `join`,
+  `substr`, `sort`, `reverse`, `abs` and `to_string` can be written as methods
+  of a builtin receiver (`xs.len()`, `s.trim().to_upper()`, `xs.push(v)`).
+  Spelling only: the call is rewritten to the global form after type checking,
+  so every capability, ownership and `@pure` rule is the global call's, and
+  the rewrite fails closed. A method of the receiver's own type always wins; a
+  user struct or enum never gets the spelling; a builtin type's own impl
+  method, a shadowed builtin name or an unsupported receiver is `E0107` with a
+  note saying which. See docs/19 3.2.1; pinned by `tests/builtin_method_gate.sh`.
+- `to_string` / interpolation / `println` format arrays, tuples, maps,
+  structs and enums by content (they printed addresses on some backends).
 
 ### Fixed
 
-- Windows AOT builds (`kryos build --release`) failed to link with a current Rust toolchain (rustc 1.100: `LNK2019 unresolved
-  external symbol __imp_WakeByAddressSingle`). The runtime link line now includes `synchronization`.
+- **Ownership model.** Copy and release decisions in MIR lowering now follow
+  one rule (an owned temporary vs a borrowed place) at every binding, capture,
+  return, push, field store and branch join, replacing the scattered special
+  cases behind the 1.3 leaks and double frees. Proven by the ownership matrix
+  (`tests/ownership_matrix_gate.sh`, 226 generated producer x shape programs on
+  three backends, checked for value, double free and growth) and by 22
+  adversarial verification rounds (A to V), every finding fixed and pinned
+  under `tests/zero_holes/`.
+- Memory safety: use-after-free, double free and out-of-bounds reads found by
+  the v1.4 inventory and the verification rounds (generic `[x, b]` with
+  `T = str`, Cranelift unwind double frees, `shared` of an unshareable type,
+  raw-pointer casts from integers, handles reused after free, stale actor and
+  thread snapshots, null function values, empty-array `pop`, map natives
+  taking any value, and the rest of the G1-G6 list). Each is a row in
+  `tests/zero_holes/` (1016 fixtures, all three backends).
+- Silent wrong values: narrowing and literal wrap-around, tuple-keyed maps,
+  `let r = 0..5` ranges, `sort` of aggregates by address, `assert_eq` on
+  aggregates with equal text, struct patterns nested in tuple and payload
+  patterns binding nothing, or-patterns with payloads matching the wrong arm,
+  `min`/`max`/`abs` on strings comparing addresses, and the other G2 items.
+- Capabilities: the unannotated-lambda store into a container read by a
+  `deny!` block (C01), ambient builtins dereferencing raw handles (G4-N2,
+  B9), user externs reaching ambient natives (C05), self-host intrinsics with
+  zero caps, an implicit `to_string` running with the caller's authority, and
+  a user `extern kryos_budget_pop_to` deleting an `@budget` frame. 260 of 260
+  escape repros are rejected; `docs/THREAT-MODEL.md` section 4.1 lists none.
+- Windows AOT builds failed to link with rustc 1.100 (`LNK2019
+  __imp_WakeByAddressSingle`); the runtime link line includes `synchronization`.
+- Compiler denial-of-service shapes: cubic struct-cycle check, quadratic
+  match-arm drops, huge `buf_new` / `repeat` counts.
+
+### Known issues (1.4.0 public preview)
+
+Every defect still open, each with a minimal repro that was re-run on all three
+backends on 2026-12-12 (JIT `kryos run`, CL `kryos build`, LL `kryos build
+--release`). Measured results, expected vs actual and ledger references are in
+each file's header and in
+[tests/known_failures/README.md](tests/known_failures/README.md). **No open item
+is a memory-safety bug or a capability escape**: every repro runs clean under
+`KRYOS_FREE_DIAG=1`, and 260 of 260 escape repros are rejected.
+
+#### Silent wrong values
+
+| File | Defect | Backends |
+|---|---|---|
+| `tests/known_failures/swv_map_alias.kry` | `let mut m2 = m` then `m2["k"] = v` writes through to `m`: map values are outside the value-copy rule (CLAUDE.md #23) | all |
+| `tests/known_failures/swv_param_into_returned_literal.kry` | a parameter stored into a struct / tuple / enum literal that a NAMED function returns shares the caller's arrays (`fn mk(t) -> W { return W { t: t } }`); copy in the caller | all |
+| `tests/known_failures/swv_copy_param_divergence.kry` | a heap-bearing `@copy` struct parameter written by the callee is aliased with the caller on Cranelift, copied on LLVM | CL, JIT |
+| `tests/known_failures/swv_closure_struct_reassign.kry` | a closure's whole reassignment of a captured struct (`p = P {..}`) is seen by a value the struct was shared into earlier | CL, JIT |
+| `tests/known_failures/swv_float_key_signed_zero.kry` | map float keys compare by bit pattern: `0.0` and `-0.0` are two keys | all |
+
+#### Leaks (memory is not released; no unsafety)
+
+| File | What is not released | Backends |
+|---|---|---|
+| `tests/known_failures/leak_try_early_exit.kry` | the statement's temporaries on a `?` early return | all |
+| `tests/known_failures/leak_try_temps_on_throw.kry` | `try` body temporaries when the body throws | all |
+| `tests/known_failures/leak_tuple_match_bind.kry` | a tuple bound by `let r = match t { q => q }` | all |
+| `tests/known_failures/leak_nested_pattern_share.kry` | one inner share per match of a nested enum pattern (`Out.W(In.X(s))`) | all |
+| `tests/known_failures/leak_tuple_enum_element.kry` | a local tuple holding an enum or closure element | all |
+| `tests/known_failures/leak_fn_field_struct_copy.kry` | the captures of a closure in a struct `fn` field when the struct is copied into another literal | all |
+| `tests/known_failures/leak_map_struct_entry_double_read.kry` | the first read when one statement reads a map-of-struct entry twice | all |
+| `tests/known_failures/leak_chain_field_store.kry` | the old value of a three-level field store under `m.o.h` after `let hh = m.o.h` | all |
+| `tests/known_failures/leak_map_delete.kry` | the key and value removed by `map_delete` | all |
+| `tests/known_failures/leak_ref_store_str.kry` | the old value of `*r = ..` through a `&mut str` parameter | all |
+| `tests/known_failures/leak_shared_nonstruct_payload.kry` | the payload of a `shared` / `weak` str, array, map or closure (struct payloads are released) | all |
+| `tests/known_failures/leak_fn_value_pass.kry` | one arc block per pass of a named function as a function value | CL, LL (JIT not measured) |
+| `tests/known_failures/leak_closure_enum_payload.kry` | a closure stored in a user enum payload | CL, JIT |
+| `tests/known_failures/leak_enum_tuple_strarr.kry` | an enum payload holding a tuple holding `[str]` (`Some((1, ["b" + s]))`) | CL, JIT |
+| `tests/known_failures/leak_map_entry_field_store.kry` | the old value of a field store through a map entry into a struct / `Option` / tuple field | CL (JIT not measured) |
+| `tests/known_failures/leak_closure_struct_param_llvm.kry` | one arc block per call of a closure that takes a struct parameter | LL |
+| `tools/ownership_matrix/extra/oa_tuple_branch_arg.kry` | a tuple branch value read by a call argument (`use_t(if c { tl } else { tl })`); the one known-red row of `tests/ownership_matrix/EXPECTED_RED.txt` | all |
+
+#### Valid programs that fail to build, or fail loudly
+
+| File | Defect | Backends |
+|---|---|---|
+| `tests/known_failures/loud_bare_range_link.kry` | `range(a, b)` used as a value without `use std::iter::{range}` passes `check` and fails to link | all |
+| `tests/known_failures/loud_impl_bound_self_field_link.kry` | `impl<T: Sh> Sh for Box<T>` calling the bound's method on `self.v` fails to link | all |
+| `tests/known_failures/loud_str_byte_len_link.kry` | the self-host intrinsic `str_byte_len` passes `check`; no backend defines it (link error) | all |
+| `tests/known_failures/loud_self_default_llvm_build.kry` | `let s: Self = self` in a trait default runs on Cranelift, fails to build on LLVM | LL |
+| `tests/known_failures/loud_panic_arm_typing.kry` | a `panic(..)` arm in a value `match` is typed `void` (`E0100`) | all |
+| `tests/known_failures/loud_deep_recursive_eq.kry` | structural `==` / `to_string` of a 1,000,000-deep recursive enum stops at the stack guard (rc 253, fail-closed; fine at 100,000) | all |
+
+Language rules that reject some valid-looking code on purpose (frame-local
+references, the `!` type, unsupported patterns, `Self` in `dyn`, `f32` outside
+scalar locals) are listed in the same README; capability design choices B5-B7
+are in docs/THREAT-MODEL.md section 4.5.
 
 ## [1.3.0] - 2026-11-03
 

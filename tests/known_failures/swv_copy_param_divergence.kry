@@ -1,0 +1,15 @@
+// Measured 2026-12-12 on closeout/zero-holes 145b8360 (JIT = kryos run, CL = kryos build, LL = kryos build --release): JIT and CL print `2 2`, LL prints `2 1`.
+// EXPECTED: "2 1" on every backend (the callee writes its own copy of a by-value struct param; it returns 2, the caller keeps 1).
+// ACTUAL (documented, CLAUDE.md #23, heap-bearing @copy params): the Cranelift backends (`kryos run`, `kryos build`) alias the caller's struct and print "2 2";
+// LLVM (`kryos build --release`) passes a shallow by-value copy and prints "2 1".
+@copy
+struct P { name: str, n: i64 }
+fn bump(p: P) -> i64 {
+    p.n = p.n + 1
+    return p.n
+}
+fn main() {
+    let p = P { name: "abc", n: 1 }
+    let r = bump(p)
+    println("{r} {p.n}")
+}

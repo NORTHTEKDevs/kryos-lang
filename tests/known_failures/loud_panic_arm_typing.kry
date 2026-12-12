@@ -1,0 +1,12 @@
+// Measured 2026-12-12 on closeout/zero-holes 145b8360 (JIT = kryos run, CL = kryos build, LL = kryos build --release): rejected: E0100 expected `void`, found `i64`.
+// EXPECTED: prints 7.
+// ACTUAL (LEDGER 13198 and 13232, plan row Z22, post-1.4): a `panic(..)` arm is void, so `match b { 0 => panic(..), 1 => 7, _ => b }` is E0100 against the other arm types.
+fn main() {
+    let b: i64 = 1
+    let v = match b {
+        0 => panic("zero"),
+        1 => 7,
+        _ => b,
+    }
+    println(v)
+}

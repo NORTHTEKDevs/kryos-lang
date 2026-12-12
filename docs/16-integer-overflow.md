@@ -1,99 +1,91 @@
 # Integer Overflow Policy
 
 This document defines Kryos' semantics for integer overflow and the
-overflow-aware arithmetic builtins.
+overflow-aware arithmetic builtins. It changed in 1.4 (v1.4 language
+decision 2); 1.3 and earlier wrapped silently.
 
-## Default behavior
+## Default behavior (1.4)
 
-All Kryos integer types — `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64` —
-**wrap on overflow using two's-complement semantics**, both in debug and
-release builds. This matches C, Rust release, Go, and Java.
+On every integer type (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`)
+`+`, `-`, `*`, `**`, unary `-` and `abs` **trap** when the result does not
+fit the type, and `<<` / `>>` trap when the shift amount is the operand's
+width or more (or negative). The trap is a runtime panic with exit code 98
+and a stack trace, identical on the JIT (`kryos run`), Cranelift AOT
+(`kryos build`) and LLVM AOT (`kryos build --release`):
 
 ```kryos
-let imax: i64 = 9223372036854775807   // INT64_MAX
-let x = imax + 1                       // = -9223372036854775808 (INT64_MIN)
-
-let imin: i64 = -9223372036854775808   // INT64_MIN
-let y = imin - 1                       // = 9223372036854775807  (INT64_MAX)
-
-let m: i64 = 9223372036854775807
-let z = m * 2                          // = -2
+fn id(x: i64) -> i64 { return x }
+fn main() {
+    let imax = id(9223372036854775807)
+    let x = imax + 1
+    // kryos panic: integer overflow: `+` on i64 (use wrapping_add,
+    //   saturating_add or std::num::checked_add for intended wrap-around)
+}
 ```
 
-Overflow is never undefined behavior in Kryos. It is always a defined
-2's-complement wrap. This makes Kryos a memory- *and* arithmetic-safe
-language: a program cannot enter undefined-behavior land just because
-some intermediate computation overflows.
+The check is made in the type the operation computes in: `a + b` with
+`a, b: u8` and `a = 200`, `b = 100` traps (`+` on u8); it does not widen to
+`i64`. When the result lands in a narrower slot the value must also fit the
+slot.
 
-## Why wrap by default?
+Arithmetic whose operands are all constants is computed exactly at compile
+time instead, and an overflow there is a compile error, `E0115`
+(`let k = 9223372036854775807 + 1`). Casts (`as`) never trap: they truncate
+or extend by design. Overflow is never undefined behavior.
 
-- **No silent UB.** Some languages (C, C++ with signed overflow) say
-  overflow is undefined and the compiler is free to assume it can't
-  happen, which leads to surprising miscompilations. Kryos refuses to
-  do that.
-- **Performance.** Trap-on-overflow checks at every arithmetic op cost
-  ~10–20% in numeric kernels in current benchmarks. Wrap is free.
-- **Predictability.** "Always wrap" is the easiest rule to teach and the
-  easiest to reason about when the program does need overflow (hashing,
-  PRNGs, bit twiddling, fixed-point math).
-- **Migration.** Most existing code from C, Rust, Go, and Java already
-  expects wrap-on-overflow under release builds.
+## Why trap by default?
+
+- **No silent wrong values.** A wrap that nobody asked for is a wrong
+  answer that keeps running (a balance that goes negative, a length that
+  becomes small). Trapping turns it into a loud, located failure.
+- **Same answer on every backend.** The checks are emitted by both code
+  generators and pinned by `tests/zero_holes/ovf_*.kry` on all three.
+- **Wrap stays available.** Code that wants modular arithmetic (hashes,
+  PRNGs, checksums) says so with `wrapping_*`; the compiler's own hashes
+  and the stdlib were moved to it.
+
+Cost: measured against 1.3 on the benchmark set, every benchmark is
+within run-to-run spread except LLVM `fib`, 1.65x slower: the checked
+`fib(n-1) + fib(n-2)` stops LLVM's accumulator-recursion rewrite, the same
+cost Rust pays with overflow checks on. Hot pure-integer recursion can use
+`wrapping_add` where wrap-around is impossible or intended.
 
 ## Explicit overflow-aware operations
 
-When the default isn't what you want, use the explicit overflow
-builtins. All operate on `i64`:
+Each works at every integer width; both operands are one type.
 
-| Name                | Behavior on overflow                              |
-| ------------------- | ------------------------------------------------- |
-| `wrapping_add(a,b)` | Wrap (same as `a + b`).                            |
-| `wrapping_sub(a,b)` | Wrap (same as `a - b`).                            |
-| `wrapping_mul(a,b)` | Wrap (same as `a * b`).                            |
-| `checked_add(a,b)`  | **Panic** with `kryos panic: integer overflow…`. |
-| `checked_sub(a,b)`  | **Panic** with `kryos panic: integer overflow…`. |
-| `checked_mul(a,b)`  | **Panic** with `kryos panic: integer overflow…`. |
-| `saturating_add`    | Clamp to `INT64_MIN..=INT64_MAX`.                  |
-| `saturating_sub`    | Clamp to `INT64_MIN..=INT64_MAX`.                  |
-| `saturating_mul`    | Clamp to `INT64_MIN..=INT64_MAX`.                  |
+| Name                        | On overflow                                         |
+| --------------------------- | --------------------------------------------------- |
+| `wrapping_add/sub/mul(a,b)` | Wrap modulo 2^N (global builtins).                  |
+| `saturating_add/sub/mul`    | Clamp to the type's range (global builtins).        |
+| `add/sub/mul_overflows`     | `true` if the plain operation would trap (global).  |
+| `std::num::checked_add/sub/mul` | `None()` on overflow, `Some(result)` otherwise. |
 
-Examples:
+`checked_*` are no longer global builtins: import them
+(`use std::num::{checked_add}`). In 1.3 they were global, took `i64` and
+panicked; in 1.4 they return `Option<T>`.
 
 ```kryos
-let imax: i64 = 9223372036854775807
+use std::num::{checked_add}
+use std::option::{Option, Some, None}
 
-// Default: wrap
-let a = imax + 1                   // -9223372036854775808
-
-// Explicit wrap (same value, but documents intent)
-let b = wrapping_add(imax, 1)      // -9223372036854775808
-
-// Saturate to INT64_MAX
-let c = saturating_add(imax, 1)    // 9223372036854775807
-
-// Panic with stack trace
-let d = checked_add(imax, 1)
-// kryos panic: integer overflow in checked_add
-// stack trace (most recent call last):
-//   0: main() at file.kry:N
+fn main() {
+    let a: u8 = 200
+    println(wrapping_add(a, 100))    // 44
+    println(saturating_add(a, 100))  // 255
+    match checked_add(a, 100) {
+        Some(v) => println(v),
+        None() => println("overflow"),   // printed
+    }
+}
 ```
 
 ## Division and remainder
 
-Integer division and remainder still trap when the divisor is zero —
-this is a real bug, not an arithmetic edge case, and we panic with a
-stack trace:
-
-```kryos
-let x = 10 / 0
-// kryos panic: integer division by zero
-// stack trace (most recent call last):
-//   0: main() at file.kry:N
-```
-
-Integer division or remainder of `INT64_MIN / -1` (and `INT64_MIN % -1`)
-**panics** with `integer division overflow` on both backends, because the
-mathematically-correct quotient (2^63) is not representable in `i64`. Guard the
-divisor if this input is reachable (`if d != -1 || n != INT64_MIN { ... }`).
+Integer division and remainder by zero panic (`integer division by zero`).
+`INT64_MIN / -1` and `INT64_MIN % -1` panic with `integer division
+overflow` on every backend, because the quotient (2^63) is not
+representable in `i64`.
 
 ## Float overflow
 
@@ -103,6 +95,3 @@ IEEE-754 floats (`f32`, `f64`) follow IEEE rules: overflow produces
 ## Roadmap
 
 - `checked_div`, `wrapping_div`, `saturating_div` (and `_rem`).
-- Generic-over-width variants so the same name works for `i32`, `i16`, etc.
-- Compile-time-detectable overflow on constant expressions becomes an
-  error rather than a silent wrap.

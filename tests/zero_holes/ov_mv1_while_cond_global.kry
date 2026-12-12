@@ -1,0 +1,18 @@
+// expect-out: 3
+// free-diag: 1
+// MV-1 (LEDGER R39): a `while` condition indexes a global that the call inside it reassigns; the read must not see the freed array.
+let mut g: [i64] = [1, 2, 3]
+fn f() -> i64 {
+    g = [9, 9, 9, 9]
+    return 0
+}
+fn main() {
+    let mut n = 0
+    while g[f()] > 0 {
+        n = n + 1
+        if n > 2 {
+            break
+        }
+    }
+    println(n)
+}

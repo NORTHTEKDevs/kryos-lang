@@ -1,0 +1,8 @@
+// Measured 2026-12-12 on closeout/zero-holes 145b8360 (JIT = kryos run, CL = kryos build, LL = kryos build --release): passes `kryos check`; link fails on JIT and CL (LNK1120), LL: undefined value @range.
+// EXPECTED: prints 3 or a check-time diagnostic naming the missing `use std::iter::{range}`.
+// ACTUAL (LEDGER 14115, round 31, post-1.4 backlog): a bare `range(a, b)` used as a value without `use std::iter::{range}` fails to LINK for any bound type.
+fn main() {
+    let b: u8 = 3
+    let r = range(0, b)
+    println(len(r))
+}

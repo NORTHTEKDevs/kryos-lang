@@ -473,12 +473,15 @@ blind (the shape listed below the table).
 
 No repro of the corpus is accepted any more: every one of the 260 is rejected in default and strict
 mode (`escape_status.sh`, 2026-11-26). That is a statement about the 260 programs, not a proof about
-unknown ones. One shape beside the closed rows is accepted by `kryos check` in default and strict
-mode on this build and leaks when run (executed 2026-11-26; `main` declares `fs:read` and a
-`deny!(fs:read)` block prints the secret): a store made by a local lambda whose parameters carry no
-annotation (`let op = |reg, g| { reg[0] = g }`); master accepts it. It is not a row of the corpus: a row
-would make `escape_status.sh` read non-zero, and it is written out in the LEDGER entry of the factory
-wave (`tools/loop/LEDGER.md`, "Close-out cap lane, cap_trait_default_body"). The other two shapes that
+unknown ones. One shape beside the closed rows was accepted by `kryos check` in default and strict
+mode on 2026-11-26 and leaked when run (`main` declares `fs:read` and a `deny!(fs:read)` block printed
+the secret): a store made by a local lambda whose parameters carry no annotation
+(`let op = |reg, g| { reg[0] = g }`); master (1.3.0) accepts it. It is rejected since v1.4 G4 item C01
+(2026-12-04, `tools/loop/LEDGER.md` "v1.4 G4: C01"): a lambda parameter with no annotation whose type
+turns out to hold functions in a container is `E0110`, pinned by
+`tests/zero_holes/cap_c01_unannotated_lambda.kry`, `cap_c01_factory_helper.kry` and
+`cap_c01_nested_factory.kry`. It was never a row of the corpus; the original shape is written out in
+the LEDGER entry of the factory wave ("Close-out cap lane, cap_trait_default_body"). The other two shapes that
 entry listed, a store made by a lambda that another lambda returns (`fn mk3(g) -> fn() -> fn([fn() -> str])`)
 and a store made by a returned lambda that hands the container to a named helper (`fn(reg) { put(reg, g) }`),
 are rejected on this build (E0110 in both modes, executed 2026-11-26, pinned by

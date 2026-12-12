@@ -1,0 +1,19 @@
+// Measured 2026-12-12 on closeout/zero-holes 145b8360 (JIT = kryos run, CL = kryos build, LL = kryos build --release): rc 253, `kryos: stack overflow` on JIT, CL and LL (fail-closed).
+// EXPECTED: prints true.
+// ACTUAL (LEDGER 13345, A9 ruling, documented depth limit, fail-closed): structural `==` (and `to_string`) of a 1,000,000-deep recursive enum recurses per level and stops with
+// "kryos: stack overflow (unbounded recursion?)", rc 253, on JIT, Cranelift AOT and LLVM AOT. Works at 100,000 levels. No memory unsafety.
+enum L {
+    Cons(i64, L),
+    Nil,
+}
+fn main() {
+    let mut a = L.Nil
+    let mut b = L.Nil
+    let mut i = 0
+    while i < 1000000 {
+        a = L.Cons(i, a)
+        b = L.Cons(i, b)
+        i = i + 1
+    }
+    println(a == b)
+}

@@ -1,0 +1,26 @@
+// Measured 2026-12-12 on closeout/zero-holes 145b8360 (JIT = kryos run, CL = kryos build, LL = kryos build --release): JIT and CL: arrays live +200 and arc live +200 per 200 calls, 261 MB peak RSS at full size; LL flat.
+// EXPECTED: flat RSS over 2,000,000 iterations.
+// ACTUAL (LEDGER 14399 + progress.md:51,55, OA-6 / OA-7 / OB-7): a closure stored in a user enum payload (capturing an array) is never
+// released by the Cranelift backends (JIT and `kryos build`); LLVM releases it. Needs a codegen change. Leak only.
+enum H {
+    F(fn() -> i64),
+    N,
+}
+fn run(i: i64) -> i64 {
+    let xs = [i, i + 1]
+    let h = H.F(|| len(xs))
+    let r = match h {
+        H.F(f) => 1,
+        H.N => 0,
+    }
+    return r
+}
+fn main() {
+    let mut i = 0
+    let mut tot = 0
+    while i < 2000000 {
+        tot = tot + run(i)
+        i = i + 1
+    }
+    println(tot)
+}

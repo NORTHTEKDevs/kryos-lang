@@ -1,0 +1,9 @@
+// Measured 2026-12-12 on closeout/zero-holes 145b8360 (JIT = kryos run, CL = kryos build, LL = kryos build --release): prints 99 on JIT, CL and LL.
+// EXPECTED: prints 1 (m is unchanged by a write to its copy m2).
+// ACTUAL (documented limit, CLAUDE.md #23 "map values are not covered by the rule"; LEDGER 12905, 14267, 14592): prints 99, m2 aliases m.
+fn main() {
+    let m: map<str, i64> = {"k": 1}
+    let mut m2 = m
+    m2["k"] = 99
+    println(m["k"])
+}

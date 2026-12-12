@@ -1,0 +1,24 @@
+// Measured 2026-12-12 on closeout/zero-holes 145b8360 (JIT = kryos run, CL = kryos build, LL = kryos build --release): str/array live grows 600 per 200 calls on JIT, CL and LL.
+// EXPECTED: flat RSS (about 5 MB) over 2,000,000 iterations.
+// ACTUAL (LEDGER 14393 round A OA-4, detail in .superpowers/sdd/v1.4-ownership-model/progress.md:51): temporaries live in a statement
+// leak when `?` leaves early. Shape is a best effort from a one-line description. Check with KRYOS_MEMSTATS=1 or peak RSS.
+use std::result::{Result, Ok, Err}
+fn bad(i: i64) -> Result<i64, str> {
+    return Err("e")
+}
+fn f(i: i64) -> Result<i64, str> {
+    let n = len([i, i, i] + [1]) + bad(i)?
+    return Ok(n)
+}
+fn main() {
+    let mut i = 0
+    let mut tot = 0
+    while i < 2000000 {
+        match f(i) {
+            Ok(v) => { tot = tot + v }
+            Err(e) => { tot = tot + 1 }
+        }
+        i = i + 1
+    }
+    println(tot)
+}

@@ -1,0 +1,15 @@
+// Measured 2026-12-12 on closeout/zero-holes 145b8360 (JIT = kryos run, CL = kryos build, LL = kryos build --release): JIT and CL print 1; LL build fails (type mismatch in emitted IR).
+// EXPECTED: prints 1 on every backend.
+// ACTUAL (LEDGER 13984, round 18, pre-existing, post-1.4): `let s: Self = self` in a trait default with a valid generic instantiation runs on the JIT and Cranelift AOT but fails to BUILD on LLVM
+trait Sz {
+    fn sz(self) -> i64 {
+        let s: Self = self
+        return 1
+    }
+}
+struct Box<T> { v: T }
+impl<T> Sz for Box<T> {}
+fn main() {
+    let b = Box { v: "x" }
+    println(b.sz())
+}
