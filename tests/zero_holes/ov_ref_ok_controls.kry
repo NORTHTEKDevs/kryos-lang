@@ -1,0 +1,29 @@
+// expect-out: 101 | SET | 12 | alive-77 | 8
+// free-diag: 1
+// Ownership round V (control): `&mut` of a local by name writes through; a generic
+// call over plain values and a reference parameter of a non-generic function stay legal.
+fn incn(r: &mut i64) {
+    *r = *r + 100
+}
+fn sets(r: &mut str) {
+    *r = "SET"
+}
+fn app<T>(x: T, f: fn(T) -> i64) -> i64 {
+    return f(x)
+}
+fn rl(r: &str) -> i64 {
+    return len(*r)
+}
+fn main() {
+    let mut x = 1
+    incn(&mut x)
+    println(x)
+    let mut s = "a"
+    sets(&mut s)
+    println(s)
+    println(app(5, |v| v + 7))
+    let t = "alive-" + to_string(77)
+    let n = rl(&t)
+    println(t)
+    println(n)
+}

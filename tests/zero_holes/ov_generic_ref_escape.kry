@@ -1,0 +1,22 @@
+// expect-check: E0110
+// Ownership round V F1: a reference passed through a generic `T` escaped its frame
+// (the returned closure kept `&s` of a finished call: segfault on JIT and AOT).
+fn mk<T>(x: T, f: fn(T) -> str) -> fn() -> str {
+    return || f(x)
+}
+fn bad() -> fn() -> str {
+    let s = "alive-" + to_string(77)
+    return mk(&s, |r: &str| *r + "")
+}
+fn churn(n: i64) -> i64 {
+    let a = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz" + to_string(n)
+    let b = [n, n, n, n, n, n]
+    return len(a) + len(b)
+}
+fn main() {
+    let g = bad()
+    println(churn(3))
+    let out = g()
+    println(len(out))
+    println(out)
+}

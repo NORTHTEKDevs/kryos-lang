@@ -156,7 +156,14 @@ reference variable is `E0110`. A closure, `spawn` or `parallel for` body that
 names a reference from outside it is `E0110`, and so is `&G` of a
 module-level value (bind it to a local first). While a `let` reference to
 `x` is in scope, or a call argument is `&x`, assigning `x` is `E0110`.
-`*r` gives an independent copy of the value.
+`*r` gives an independent copy of the value. A generic type parameter cannot
+be a reference: a generic call whose `T` binds to a reference, or to a type
+holding one, is `E0110` at the call (pass the value; parameters are borrows
+already). `&mut` borrows only a variable by name: `&mut xs[0]`, `&mut p.f`
+and `&mut m["k"]` are `E0110` (`&` of a place stays legal and reads a
+snapshot). A reference cannot be printed or compared directly (`println(r)`,
+`to_string(r)`, `assert_eq(r, s)`, `a == b` on references are `E0110`); use
+the value, `*r`.
 
 ### 2.5 Generics
 

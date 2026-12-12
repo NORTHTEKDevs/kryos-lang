@@ -211,6 +211,10 @@ pub struct TypeChecker {
     ref_assigns: Vec<(Span, Type)>,
     ref_joins: Vec<(Span, Type)>,
     ref_globals: Vec<(Span, Type)>,
+    /// Ownership round V: what each generic call bound its declaration's type
+    /// parameters to. A reference there is E0110 (the generic body can keep it
+    /// in a closure, a thread or a returned value past the referent's frame).
+    ref_generic: Vec<(Span, Type)>,
     /// Ownership round U (F1): closure types, judged in `report_ref_escapes`
     /// (a closure cannot return a reference).
     ref_closures: Vec<(Span, Type)>,
@@ -476,6 +480,9 @@ pub struct TypeChecker {
     /// G4 round 24: expressions whose value holds a `dyn` (directly, in a
     /// container, or in a struct / enum field), with their type.
     dyn_print_spans: std::collections::HashMap<Span, Type>,
+    /// Ownership round V: expressions whose type is a reference; printing or
+    /// `assert_eq` of one showed / compared the address, not the value.
+    ref_print_spans: std::collections::HashSet<Span>,
     /// Method calls on a generic struct / enum receiver: (callee `own_cap_var`, method,
     /// receiver, item-6 scope, span); the ones that reach a default method are
     /// dispatches into the implementer's methods (`derive_dispatch_reqs`).
@@ -1437,6 +1444,7 @@ impl TypeChecker {
             ref_assigns: Vec::new(),
             ref_joins: Vec::new(),
             ref_globals: Vec::new(),
+            ref_generic: Vec::new(),
             ref_closures: Vec::new(),
             live_borrows: Vec::new(),
             ref_frames: Vec::new(),
@@ -1532,6 +1540,7 @@ impl TypeChecker {
             trait_slots: std::collections::HashMap::new(),
             lambda_depth: 0,
             dyn_print_spans: std::collections::HashMap::new(),
+            ref_print_spans: std::collections::HashSet::new(),
             recv_method_calls: Vec::new(),
             generic_insts: Vec::new(),
             unsafe_depth: 0,
@@ -2312,6 +2321,9 @@ impl TypeChecker {
     ) {
         if sig.own_cap_var == self.builtin_cap_var {
             return;
+        }
+        for new in var_map.values() {
+            self.ref_generic.push((span, Type::Var(*new)));
         }
         let mut map: Vec<(u32, Type)> = var_map
             .iter()
@@ -11022,6 +11034,12 @@ impl TypeChecker {
                 }
             }
         }
+        for (span, ty) in std::mem::take(&mut self.ref_generic) {
+            let r = self.engine.resolve(&ty);
+            if matches!(r, Type::Reference { .. }) || has_ref(&r, true) {
+                errs.push((format!("a generic type parameter cannot be a reference (here `{r}`): the generic function can keep it in a closure, a thread or its result after the referenced variable is gone; pass the value itself (parameters are borrows already)"), span));
+            }
+        }
         for (span, ty) in std::mem::take(&mut self.ref_globals) {
             let r = self.engine.resolve(&ty);
             if matches!(r, Type::Reference { .. }) || has_ref(&r, true) {
@@ -12440,6 +12458,11 @@ impl TypeChecker {
         } else {
             self.dyn_print_spans.remove(&expr.span());
         }
+        if matches!(rty, Type::Reference { .. }) {
+            self.ref_print_spans.insert(expr.span());
+        } else {
+            self.ref_print_spans.remove(&expr.span());
+        }
         // G4 round 24: printing / comparing a value that holds a `dyn` printed or
         // compared the box's address.
         let printed: Vec<Span> = match expr {
@@ -12473,6 +12496,13 @@ impl TypeChecker {
             }
             _ => vec![],
         };
+        if printed.iter().any(|sp| self.ref_print_spans.contains(sp)) {
+            self.error_with_code(
+                "a reference cannot be printed or compared directly (it would show or compare the address); use the value, `*r`",
+                expr.span(),
+                kryos_errors::codes::E0110,
+            );
+        }
         if printed.iter().any(|sp| self.dyn_print_spans.contains_key(sp)) {
             self.error_with_code(
                 "a value holding a `dyn` cannot be printed or compared (it would show the box's address); print what its trait methods return",
@@ -15656,6 +15686,15 @@ impl TypeChecker {
                         );
                     }
                 }
+                // Ownership round V: `&mut` of an element, field or map entry
+                // took the address of a temporary copy, so the write was lost.
+                if *mutable && !matches!(inner.as_ref(), Expr::Identifier { .. }) {
+                    self.error_with_code(
+                        "`&mut` can only borrow a variable by name: an element, field or map entry has no place of its own to write through; assign it directly (`xs[i] = ..`, `p.f = ..`) or borrow a local and store it back".to_string(),
+                        *bspan,
+                        kryos_errors::codes::E0110,
+                    );
+                }
                 let inner_ty = self.infer_expr(inner);
                 Type::Reference {
                     inner: Box::new(inner_ty),
@@ -16152,6 +16191,15 @@ impl TypeChecker {
                 if self.holds_dyn(&lr, 0) || self.holds_dyn(&rr, 0) {
                     self.error_with_code(
                         "`dyn` values cannot be compared; compare what their trait methods return",
+                        span,
+                        kryos_errors::codes::E0110,
+                    );
+                }
+                // Ownership round V: `==` on two references compared their
+                // addresses (`&s == &t` was `false` for equal strings).
+                if matches!(lr, Type::Reference { .. }) || matches!(rr, Type::Reference { .. }) {
+                    self.error_with_code(
+                        "references cannot be compared directly (that compares addresses); compare the values, `*a == *b`",
                         span,
                         kryos_errors::codes::E0110,
                     );
