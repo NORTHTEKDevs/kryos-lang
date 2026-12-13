@@ -1,0 +1,6 @@
+// expect-check: E0506
+// SEC-1: same hole through kryos_process_exec (argv handles read as
+// pointers) with only `process` declared.
+extern { fn kryos_process_exec(cmd_ptr: i64, cmd_len: i64, args_ptr: i64, args_count: i64) -> i64 }
+@capabilities(process)
+fn main() { println(kryos_process_exec(4096, 1, 0, 0)) }

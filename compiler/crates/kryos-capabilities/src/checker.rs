@@ -980,6 +980,9 @@ struct CapabilityChecker {
     /// The extern-declared functions whose declared signature names a raw
     /// pointer type (`*T` / `*mut T`) anywhere (G4-V1).
     pointer_externs: std::collections::HashSet<String>,
+    /// The extern-declared functions that take at least one parameter (SEC-1:
+    /// a native with no parameter receives no caller-supplied address).
+    externs_with_params: std::collections::HashSet<String>,
     /// Names bound as LOCALS (params + let/for/match/catch bindings) in the
     /// function currently being checked. A value-position identifier in this
     /// set is a local variable, NOT a function reference, so it must not be
@@ -1296,6 +1299,7 @@ impl CapabilityChecker {
             fn_capabilities: HashMap::new(),
             extern_fns: std::collections::HashSet::new(),
             pointer_externs: std::collections::HashSet::new(),
+            externs_with_params: std::collections::HashSet::new(),
             current_locals: std::collections::HashSet::new(),
             defined_fns: std::collections::HashSet::new(),
             declared_type_names: std::collections::HashSet::new(),
@@ -1892,6 +1896,40 @@ impl CapabilityChecker {
         }
     }
 
+    /// SEC-1 (1.4.0 close-out): a `kryos_*` native that carries authority
+    /// (`fs:*`, `net:*`, `process`, `db`, ..) takes its path / buffer / argv /
+    /// output-array arguments as raw addresses. Declared by a USER module (the
+    /// raw-memory gate is on for every user module, never for the stdlib) any
+    /// integer reaches it as an address: `kryos_dir_list(4096, 1, 0, 0)` read
+    /// and wrote arbitrary memory under `fs:read` alone. Such a call needs
+    /// `ffi` IN ADDITION to the native's own capability (never instead of it).
+    /// Exempt only a native that takes no argument in the RUNTIME (the vetted
+    /// list below) AND is declared with none: a user declaration's parameter
+    /// list is not trusted (`fn kryos_dir_list() -> i64` would still hand the
+    /// native whatever sits in the argument registers).
+    fn user_native_needs_ffi(&self, name: &str) -> bool {
+        const ZERO_ARG_AUTHORITY_NATIVES: &[&str] = &[
+            "ed25519_generate_ks", "env_cwd", "env_home", "term_height",
+            "term_raw_disable", "term_raw_enable", "term_width",
+        ];
+        if !crate::model::raw_memory_gated() || !self.extern_fns.contains(name) {
+            return false;
+        }
+        match name.strip_prefix("kryos_") {
+            Some(stripped)
+                if !self.externs_with_params.contains(name)
+                    && ZERO_ARG_AUTHORITY_NATIVES.contains(&stripped) =>
+            {
+                false
+            }
+            Some(stripped) => matches!(
+                required_capability_for_native_symbol(stripped),
+                Some(cap) if cap != Capability::Ffi
+            ),
+            None => false,
+        }
+    }
+
     /// The capability a CALL to `name` requires because `name` is an
     /// extern-declared function. `kryos_*` runtime exports resolve through the
     /// NATIVE-SYMBOL table (which maps the raw runtime symbol names -- `_ks`
@@ -1975,6 +2013,9 @@ impl CapabilityChecker {
                         } = item
                         {
                             self.extern_fns.insert(name.clone());
+                            if !params.is_empty() {
+                                self.externs_with_params.insert(name.clone());
+                            }
                             if params.iter().any(|p| p.ty.as_ref().is_some_and(type_expr_has_pointer))
                                 || ret_ty.as_ref().is_some_and(type_expr_has_pointer)
                             {
@@ -6877,6 +6918,9 @@ impl CapabilityChecker {
                     {
                         acc.insert(cap);
                     }
+                    if self.user_native_needs_ffi(&segments[0]) {
+                        acc.insert(Capability::Ffi);
+                    }
                     if let Some(caps) = working.get(&segments[0]) {
                         acc = acc.union(caps);
                     }
@@ -8430,6 +8474,25 @@ impl CapabilityChecker {
                 }
             }
         }
+        if self.user_native_needs_ffi(name) {
+            if let Some(caps) = self.current_caps() {
+                if !caps.satisfies_required(&Capability::Ffi) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "extern function `{name}` requires `ffi` capability"
+                        ))
+                        .with_label(call_span, "requires `ffi`")
+                        .with_note(
+                            "a runtime native declared in your own `extern` block takes its \
+                             path / buffer arguments as raw addresses, so calling it needs `ffi` \
+                             as well as its own capability; call the builtin or stdlib wrapper \
+                             instead",
+                        )
+                        .with_code(kryos_errors::codes::E0506),
+                    );
+                }
+            }
+        }
 
         // Union in the call-site-specific authority carried by any hot
         // fn-typed argument (see `compute_hot_extra_caps`) - this is what
@@ -8503,6 +8566,19 @@ impl CapabilityChecker {
                                 "extern function `{name}` used as a value requires `{required_cap}` capability"
                             ))
                             .with_label(span, format!("requires `{required_cap}`"))
+                            .with_code(kryos_errors::codes::E0506),
+                        );
+                    }
+                }
+            }
+            if self.user_native_needs_ffi(name) {
+                if let Some(caps) = self.current_caps() {
+                    if !caps.satisfies_required(&Capability::Ffi) {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "extern function `{name}` used as a value requires `ffi` capability"
+                            ))
+                            .with_label(span, "requires `ffi`")
                             .with_code(kryos_errors::codes::E0506),
                         );
                     }

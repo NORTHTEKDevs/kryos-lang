@@ -228,7 +228,12 @@ three (pinned: claims.tsv G7-extern-c-default, G7-extern-c-strict,
 G7-extern-c-E0508-*). A `kryos_*` extern is charged what the native does:
 `kryos_env_get` and `kryos_process_exec_simple` externs need `process` (`E0506`,
 pinned: claims.tsv G7-kryos_env_get-*, G7-kryos_process_exec-*, default and
-strict). The first version's exception (B4) is **closed in this build**: a
+strict). Since v1.4 a user-declared `kryos_*` native whose capability is not
+`ffi` also needs `ffi` (`E0506` in every mode), because its arguments are raw
+addresses: `kryos_dir_list(4096, 1, 0, 0)` under `fs:read` alone compiled and
+wrote through an arbitrary address. Only vetted zero-argument natives declared
+with no parameters are exempt (pinned: `tests/zero_holes/cap_sec1_*`). The
+first version's exception (B4) is **closed in this build**: a
 `kryos_*` native that the capability table does not map used to need no
 capability (the table's default arm was "ambient"); since PR #40 the table
 classifies all of the runtime's exported symbols and an unclassified `kryos_*`

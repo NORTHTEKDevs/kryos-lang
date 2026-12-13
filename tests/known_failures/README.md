@@ -84,6 +84,17 @@ Two review findings with no reachable program, so no file here:
   zero if two threads raced on it. JSON handles cross threads only as
   integers the MIR treats as escaped, so no program reaches it.
 
+Resource limits from the 1.4.0 security audit (no capability bypass; a
+program must already hold the capability involved):
+
+- HTTP responses are read to the end with no total size or time cap
+  (`kryos-stdlib-native/src/bindings.rs`), so a hostile server can exhaust
+  a client's memory.
+- `recv` buffers on TCP, TLS and unix sockets are sized from the caller's
+  argument with no ceiling.
+- `dir_walk` follows symlinks, so a symlink loop never ends.
+- A spawned process inherits the whole environment of its parent.
+
 ## Language limits that are rules, not bugs
 
 Rejected with a diagnostic on purpose; documented in

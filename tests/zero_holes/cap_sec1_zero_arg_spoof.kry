@@ -1,0 +1,9 @@
+// expect-check: E0506
+// SEC-1: declaring an authority native with NO parameters does not exempt it:
+// the native still reads its argument registers. Only natives that take no
+// argument in the runtime are exempt (kryos_term_width and the like).
+extern {
+    fn kryos_dir_list() -> i64
+}
+@capabilities(fs:read)
+fn main() { println(kryos_dir_list()) }

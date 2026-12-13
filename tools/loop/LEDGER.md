@@ -14684,3 +14684,35 @@ Gates on the fixed build (before commit): ownership matrix 226/226 x 3 legs (3 k
 - A-006 known_failures re-run at 7adfcf3b, 28 files x JIT/CL/LL with KRYOS_FREE_DIAG=1: same outputs and build failures, 0 free diagnostics; leak growth counters not re-taken.
 - clippy --workspace -D warnings rc=0 (cargo unused-dependency manifest warnings remain, not covered by -D warnings). cargo test --workspace rc=0: 1186 passed, 0 failed, 2 ignored, 76 suites.
 - Bench at 7adfcf3b (quiet host, 43/48 cells within 10%): fib 1.72x, mandelbrot 1.08x, nbody 1.32x, binary_trees 1.31x (from 1.84x, item 137), fannkuch 0.96x, matmul 0.88x, hashmap 0.54x; check_outputs PASS. fib: Kryos time unchanged (0.357 -> 0.347 s) while Rust/C ran 42% faster; cause not established (overflow checks first suspect, wrapping_* builtins too slow to isolate it) -- 1.4.1 item. Docs gates incl. check-bench-current rc=0.
+
+## 2026-12-12 - SEC-1: user-declared kryos_* natives need ffi (security auditor finding 3)
+
+- Finding (SaaS Security Auditor, verified live): a `kryos_*` runtime native hand-declared in a
+  user `extern` block was charged only the native's own capability. `kryos_dir_list(4096,1,0,0)`
+  under `@capabilities(fs:read)` compiled and segfaulted (rc 139): arbitrary read/write through a
+  raw address with no `ffi`. Same shape for `kryos_process_exec` under `process`.
+- Fix (kryos-capabilities/src/checker.rs `user_native_needs_ffi`): in user modules, calling or
+  taking as a value a user-declared `kryos_*` extern whose classified capability is not `ffi` is
+  E0506 "requires `ffi` capability" in every mode (inference adds `ffi`). Nothing weakened: the
+  native's own capability is still required (probe: ffi alone is rejected, fs:read alone is
+  rejected, fs:read+ffi accepted).
+- Over-rejection found and fixed: tests/smoke/test_term.kry calls `kryos_term_width()`. Zero-arg
+  natives are exempt only if declared with no params AND on a vetted list of natives that take no
+  arguments in kryos-rt/kryos-stdlib-native (a native declared with no params still reads its
+  argument registers, so the declaration alone is untrusted). Unlisted natives fail closed.
+- Pins: tests/zero_holes/cap_sec1_user_authority_native, cap_sec1_user_process_native,
+  cap_sec1_zero_arg_spoof (E0506, 3 backends). tests/bypass/ctl_file_open_read_mode.kry control
+  now declares `fs:read, ffi` (it still proves mode 0 needs fs:read, not fs:write).
+  compiler/crates/kryos-test-runner/tests/e2e/error_cases/extern_kryos_str_signature.kry now
+  declares `process, ffi` so E0508 (the signature check it pins) is what rejects it.
+- Gates: matrix 226x3 (3 known red); zero_holes 1023 PASS 0 FAIL; extra + docs gates rc=0;
+  cargo test --workspace (solo) 1186 passed 0 failed 2 ignored. The first chain run collided with
+  a second concurrent chain (an earlier `&` launch did run), so its cargo test failures were
+  LNK1104 / os error 32 file locks on the shared temp dir, plus the real str_signature change
+  above; re-run alone green.
+- Ruling: auditor findings 1 (HTTP read_to_end has no total size/time cap), 2 (recv buffers sized
+  from user input), 4 (dir_walk follows symlink loops), 5 (children inherit the full environment)
+  and 6 (model.rs spelling fallback before ffi default) are HARDEN-class with no capability bypass;
+  deferred to 1.4.1; 1, 2, 4 and 5 are listed in tests/known_failures/README.md, 6 is internal
+  (it still ends at the ffi default). Cost if wrong: a hostile peer can exhaust memory of
+  a Kryos HTTP/TCP client (1, 2) or hang a dir_walk (4).

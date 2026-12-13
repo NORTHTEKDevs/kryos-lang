@@ -107,7 +107,13 @@ inventory are `docs/plans/v1.4-zero-holes.md` and
   raw-pointer casts from integers, handles reused after free, stale actor and
   thread snapshots, null function values, empty-array `pop`, map natives
   taking any value, and the rest of the G1-G6 list). Each is a row in
-  `tests/zero_holes/` (1020 fixtures, all three backends).
+  `tests/zero_holes/` (1023 fixtures, all three backends).
+- Capability escape: a `kryos_*` runtime native hand-declared in the user's own
+  `extern` block was charged only its own capability, so
+  `kryos_dir_list(4096, 1, 0, 0)` under `@capabilities(fs:read)` compiled and
+  read and wrote through an arbitrary address. Such a call (or use as a value)
+  now also needs `ffi` (`E0506`, every mode); only vetted zero-argument natives
+  declared with no parameters are exempt (`tests/zero_holes/cap_sec1_*`).
 - A `@copy` struct parameter whose `str` field the callee wrote
   (`p.name = ..`) released the caller's string: a use after free and double
   free on LLVM, and the caller saw the write on Cranelift. The written
