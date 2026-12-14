@@ -891,7 +891,51 @@ impl LoweringContext {
 
     // ----- block management -----
 
-    fn emit(&mut self, inst: Instruction) {
+    /// An f64 map key is canonicalised before it reaches the runtime, which
+    /// hashes the key's raw bits: `k + 0.0` turns `-0.0` into `0.0` and leaves
+    /// every other value (NaN included) unchanged, so `0.0` and `-0.0` are one
+    /// key as `0.0 == -0.0` says (1.4.1 swv). The runtime cannot do this: it
+    /// sees i64 and f64 keys alike as 64 bits, and the i64 key `i64::MIN` has
+    /// the bits of `-0.0`. Every keyed map call passes through `emit`.
+    fn canon_f64_map_key(&mut self, inst: &mut Instruction) {
+        // The key slots of a keyed map call (`m[k]`, `m[k] = v`, `contains`,
+        // `map_delete`) or of a map literal (`{-0.0: 1}`).
+        let keys: Vec<&mut Operand> = match inst {
+            Instruction::Assign { value: RValue::Call { func, args }, .. }
+                if matches!(
+                    func.as_str(),
+                    "kryos_map_get" | "kryos_map_get_or_empty" | "kryos_map_has" | "kryos_map_insert" | "kryos_map_delete"
+                ) =>
+            {
+                args.get_mut(1).into_iter().collect()
+            }
+            Instruction::Assign { value: RValue::Map(pairs), .. } => pairs.iter_mut().map(|(k, _)| k).collect(),
+            _ => return,
+        };
+        for key in keys {
+            let is_f64 = match key {
+                Operand::Constant(Constant::Float(_)) => true,
+                Operand::Local(l) => self.locals.iter().any(|m| m.id == *l && m.ty == MirType::F64),
+                _ => false,
+            };
+            if !is_f64 {
+                continue;
+            }
+            let t = self.alloc_temp(MirType::F64);
+            self.current_instructions.push(Instruction::Assign {
+                dest: t,
+                value: RValue::BinOp {
+                    op: MirBinOp::Add,
+                    left: key.clone(),
+                    right: Operand::Constant(Constant::Float(0.0)),
+                },
+            });
+            *key = Operand::Local(t);
+        }
+    }
+
+    fn emit(&mut self, mut inst: Instruction) {
+        self.canon_f64_map_key(&mut inst);
         // Inside a try block, every call that can carry a cross-function
         // `throw` is followed IMMEDIATELY by a pending-exception check that
         // routes to the enclosing catch. This covers calls at any nesting

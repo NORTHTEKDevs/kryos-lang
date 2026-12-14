@@ -27,12 +27,11 @@ blocks) at two loop counts, as `tests/ownership_matrix_gate.sh` does. When one
 is fixed, turn it into a `tests/zero_holes/` row or an ownership-matrix row and
 delete the file here.
 
-## Silent wrong values (2)
+## Silent wrong values (1)
 
 | File | Defect | Backends |
 |---|---|---|
 | `swv_map_alias.kry` | `let mut m2 = m` then `m2["k"] = v` writes through to `m`: map values are outside the value-copy rule (CLAUDE.md #23) | all |
-| `swv_float_key_signed_zero.kry` | map float keys compare by bit pattern: `0.0` and `-0.0` are two keys | all |
 
 ## Leaks (17, plus one ownership-matrix row)
 

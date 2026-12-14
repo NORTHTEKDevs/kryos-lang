@@ -14746,3 +14746,14 @@ CI never runs on closeout/zero-holes pushes (ci.yml: push to master, pull_reques
 - Ruling: the plan located the fix at closure reassignment on Cranelift; it sits at dyn coercion because the closure behaviour (field stores into the env box) is by design and the defect was the sharing into dyn. Cost if wrong: another sharing site (not dyn) could still alias; the pin covers closure, dyn, generic id, enum wrap, tuple, map store and a 1e5 loop.
 - Pin tests/zero_holes/swv_closure_struct_reassign.kry: RED on JIT/CL before (1 3 ... | 7 7 | ... | 100000), GREEN x3 after. ALLOC_STATS live=0 on JIT/CL/LL; FREE_DIAG 0 hits on all three.
 - Gate b3: 33 gates rc=0 (matrix 226x3, minilisp 22/22, mem_balance 16, security, ecosystem 259/259, docs-examples 187/187), zero_holes 1030 PASS 0 FAIL, cargo test rc=0, ALLDONE.
+
+## 2026-12-14 1.4.1 Task 4: float key signed zero - FIXED
+
+- Bug: `0.0` and `-0.0` were two different map keys although `0.0 == -0.0` is true. m[-0.0] missed a value stored under 0.0, the literal `{0.0:1, -0.0:2}` held two entries, and map_keys printed `-0`.
+- RED (all 3 backends): `2 | 1 | true | true | 1 | 1 | 0 | -0 | 2 | 2 | 1 | 2 | 2`. GREEN: `1 | 2 | true | true | 0 | 1 | 7 | 0 | 1 | 1 | 3 | 1 | 1` (pin tests/zero_holes/swv_float_key_signed_zero.kry, PASS x3).
+- Fix: LoweringContext::emit canonicalises every f64 key on the way in (key + 0.0 turns -0.0 into 0.0 and changes nothing else), for kryos_map_get / get_or_empty / has / insert / delete (args[1]) and for map literals (RValue::Map pairs). The literal path was found by the pin: a literal lowers to RValue::Map, not to an insert call.
+- Ruling: the canonicalisation sits in the compiler at emit, not in the runtime. The runtime hashes the key's 64 raw bits and cannot tell an f64 key from an i64 key; i64::MIN has the same bits as -0.0, so a runtime rewrite would merge i64::MIN with 0 (a new silent wrong value). Probe: i64 map with keys i64::MIN and 0 keeps len 2. Cost if wrong: an f64 key reaching a map call through a path that does not pass emit keeps the old behaviour; every MIR instruction goes through emit.
+- Ruling: NaN keys keep bit identity (a NaN key matches only a NaN with the same bits). Changing that is a language change. Cost if wrong: none new; unchanged behaviour.
+- Ruling: std::collections Set is not pinned; it keys by to_string and already maps -0 to 0.
+- Memory: the change allocates nothing. KRYOS_ALLOC_STATS counts arc/box only (allocs=0, not applicable to maps); KRYOS_FREE_DIAG hits=0 on CL and LL for the probe (1e5-iteration loop with a -0.0 key).
+- Gate b4: 33 gates rc=0, zero_holes 1031 PASS 0 FAIL, cargo test rc=0, ALLDONE.

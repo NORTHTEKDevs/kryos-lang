@@ -18,6 +18,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `kryos run` / `kryos build` a later `p.n = ..` or a closure's whole
   reassignment `p = P { .. }` showed through `d`, while LLVM kept the old
   value (`tests/zero_holes/swv_closure_struct_reassign.kry`).
+- `0.0` and `-0.0` are one map key, as `0.0 == -0.0` says: `m[-0.0]` reads
+  the `0.0` entry, `contains` / `map_delete` find it and a literal
+  `{0.0: 1, -0.0: 2}` has one entry. A NaN key still matches only a NaN with
+  the same bits (`tests/zero_holes/swv_float_key_signed_zero.kry`).
 
 ## [1.4.0] - 2026-12-13 - PUBLIC PREVIEW
 
