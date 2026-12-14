@@ -1,0 +1,77 @@
+// expect-out: 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1
+// 1.4.1 Task 1 (was tests/known_failures/swv_param_into_returned_literal.kry): a parameter
+// stored into a literal or payload that a named function returns shared the caller's
+// arrays, so a later caller write showed through the returned value (printed 9).
+use std::option::{Option, Some, None}
+struct W { t: (i64, [i64]) }
+struct I { t: (i64, [i64]) }
+struct O { i: I }
+enum E { A((i64, [i64])) }
+struct Box<T> { v: T }
+struct Mk { k: i64 }
+impl Mk {
+    fn wrap(self, t: (i64, [i64])) -> W { return W { t: t } }
+}
+fn mk(t: (i64, [i64])) -> W { return W { t: t } }
+fn mk_tuple(t: (i64, [i64])) -> ((i64, [i64]), i64) { return (t, 0) }
+fn mk_enum(t: (i64, [i64])) -> E { return E.A(t) }
+fn mk_nested(t: (i64, [i64])) -> O { return O { i: I { t: t } } }
+fn mk_box<T>(v: T) -> Box<T> { return Box { v: v } }
+fn mk_tail(t: (i64, [i64])) -> W {
+    W { t: t }
+}
+fn mk_some(t: (i64, [i64])) -> Option<(i64, [i64])> { return Some(t) }
+fn mk_if(t: (i64, [i64]), c: bool) -> W {
+    if c { W { t: t } } else { W { t: (0, [0]) } }
+}
+fn mk_match(t: (i64, [i64]), n: i64) -> W {
+    match n {
+        0 => W { t: (0, [0]) },
+        _ => W { t: t },
+    }
+}
+fn mk_arr(xs: [i64]) -> [[i64]] { return [xs] }
+fn main() {
+    let mut t = (1, [1, 2])
+    let w = mk(t)
+    let tp = mk_tuple(t)
+    let e = mk_enum(t)
+    let o = mk_nested(t)
+    let b = mk_box(t)
+    let wt = mk_tail(t)
+    let s = mk_some(t)
+    let wi = mk_if(t, true)
+    let wm = mk_match(t, 1)
+    let mw = Mk { k: 0 }.wrap(t)
+    let mut xs = [1]
+    let ax = mk_arr(xs)
+    t.1[0] = 9
+    xs[0] = 9
+    println(to_string(w.t.1[0]))
+    println(to_string(tp.0.1[0]))
+    match e {
+        E.A(x) => println(to_string(x.1[0])),
+    }
+    println(to_string(o.i.t.1[0]))
+    println(to_string(b.v.1[0]))
+    println(to_string(wt.t.1[0]))
+    match s {
+        Some(x) => println(to_string(x.1[0])),
+        None() => println("none"),
+    }
+    println(to_string(wi.t.1[0]))
+    println(to_string(wm.t.1[0]))
+    println(to_string(mw.t.1[0]))
+    println(to_string(ax[0][0]))
+    let mut k = 0
+    let mut ok = 0
+    while k < 100000 {
+        let mut u = (k, [k])
+        let r = mk(u)
+        let q = mk_tail(u)
+        u.1[0] = -1
+        if r.t.1[0] == k && q.t.1[0] == k { ok = ok + 1 }
+        k = k + 1
+    }
+    println(to_string(ok / 100000))
+}

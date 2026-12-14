@@ -579,12 +579,10 @@ cannot be observed. Precisely, on both backends:
   `Some(s)` or `o = Option.Some(t)`, a later write to `t` / `s` does not
   show through the payload (all constructor spellings: `Some(x)`,
   `E.A(x)`, `Option.Some(x)`, `E::A(x)`).
-- Known gap (post-1.4, value-semantics aliasing): a PARAMETER the callee
-  stores into a struct, array or enum literal it returns
-  (`fn mk(t: (i64, [i64])) -> W { return W { t: t } }`, `[t]`, `E.A(t)`)
-  still shares the caller's arrays, so a later caller write to `t.1[0]`
-  shows through the returned value. Copy it in the caller
-  (`mk(t)` after `let u = t`) if both sides are written.
+- A parameter the callee returns inside a struct, tuple, array or enum
+  literal (`fn mk(t: (i64, [i64])) -> W { W { t: t } }`, `[t]`, `E.A(t)`,
+  with or without `return`) is a copy: a later caller write to `t.1[0]`
+  does not show through the returned value.
 - `str` is immutable and shared. Map values are not covered by the copy
   rule.
 

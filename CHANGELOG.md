@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A parameter a named function returns inside a struct, tuple, array or enum
+  literal (`fn mk(t) -> W { W { t: t } }`, `Some(t)`, `[t]`, an `if` /
+  `match` branch, with or without `return`) is now a copy, as it already was
+  for closures: a later caller write no longer shows through the returned
+  value (`tests/zero_holes/swv_param_into_returned_literal.kry`).
+
 ## [1.4.0] - 2026-12-13 - PUBLIC PREVIEW
 
 **1.4.0 is a public preview, not a final release.** It closes every known

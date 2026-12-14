@@ -27,12 +27,11 @@ blocks) at two loop counts, as `tests/ownership_matrix_gate.sh` does. When one
 is fixed, turn it into a `tests/zero_holes/` row or an ownership-matrix row and
 delete the file here.
 
-## Silent wrong values (4)
+## Silent wrong values (3)
 
 | File | Defect | Backends |
 |---|---|---|
 | `swv_map_alias.kry` | `let mut m2 = m` then `m2["k"] = v` writes through to `m`: map values are outside the value-copy rule (CLAUDE.md #23) | all |
-| `swv_param_into_returned_literal.kry` | a parameter stored into a struct / tuple / enum literal that a NAMED function returns shares the caller's arrays (`fn mk(t) -> W { return W { t: t } }`); copy in the caller | all |
 | `swv_closure_struct_reassign.kry` | a closure's whole reassignment of a captured struct (`p = P {..}`) is seen by a value the struct was shared into earlier | CL, JIT |
 | `swv_float_key_signed_zero.kry` | map float keys compare by bit pattern: `0.0` and `-0.0` are two keys | all |
 

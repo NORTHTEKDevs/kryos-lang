@@ -5631,6 +5631,29 @@ pub fn lower_function(
             per_branch_body = ast::Block { stmts, span: body.span };
             &per_branch_body
         }
+        // 1.4.1 swv: `fn mk(t: T) -> W { W { t: t } }`: a literal / variant tail
+        // holding a parameter takes the `return` path, where the component is
+        // copied (`vcopy_ret_components`) as for an explicit `return`.
+        Some(ast::Stmt::Expr { expr, span })
+            if mir_ret_ty != MirType::Void
+                && !vcopy_ret_exempt(&ctx.cur_fn_name)
+                && matches!(
+                    expr,
+                    ast::Expr::TupleLiteral { .. }
+                        | ast::Expr::ArrayLiteral { .. }
+                        | ast::Expr::StructLiteral { .. }
+                        | ast::Expr::MapLiteral { .. }
+                        | ast::Expr::FnCall { .. }
+                        | ast::Expr::MethodCall { .. }
+                        | ast::Expr::StaticMethodCall { .. }
+                )
+                && vcopy_literal_holds_caller(ctx, expr) =>
+        {
+            let mut stmts = body.stmts.clone();
+            *stmts.last_mut().unwrap() = ast::Stmt::Return { value: Some(expr.clone()), span: *span };
+            per_branch_body = ast::Block { stmts, span: body.span };
+            &per_branch_body
+        }
         _ => body,
     };
     let last_stmt = body.stmts.last();
@@ -21129,11 +21152,9 @@ fn vcopy_rewrite_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> bool {
                 }
             }
             // G4 round 47 (R47-2): a closure's literal / variant value holding
-            // a capture copies that component (named functions keep the
-            // documented parameter-into-literal sharing, CLAUDE.md #23).
-            if !ctx.cur_fn_name.starts_with("__lambda_") {
-                return false;
-            }
+            // a capture copies that component. 1.4.1 swv: a named function's
+            // literal / variant value holding a parameter does too (it shared
+            // the caller's arrays, tests/zero_holes/swv_param_into_returned_literal.kry).
             let Some(value) = vcopy_ret_components(ctx, v) else { return false };
             lower_stmt(ctx, &ast::Stmt::Return { value: Some(value), span: *span });
             true
@@ -21286,8 +21307,7 @@ fn vcopy_ret_components(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast:
 
 /// `vcopy_ret_components`; with `literals` false only the value tails of an
 /// `if` / `match` / block are copied (a named function's `return`, G4 R51-3:
-/// copying the whole result slot left a fresh branch's value unreleased),
-/// literal components keep the documented sharing (CLAUDE.md #23).
+/// copying the whole result slot left a fresh branch's value unreleased).
 fn vcopy_ret_components_in(ctx: &mut LoweringContext, e: &ast::Expr, literals: bool) -> Option<ast::Expr> {
     fn list(ctx: &mut LoweringContext, xs: &[ast::Expr], literals: bool) -> Option<Vec<ast::Expr>> {
         if !literals {
@@ -21352,8 +21372,12 @@ fn vcopy_ret_components_in(ctx: &mut LoweringContext, e: &ast::Expr, literals: b
             let ty = infer_expr_type(ctx, e);
             // A map / enum capture is copied as a thread snapshot copies it
             // (G4 R48-2: `return m` of a captured map is E0300; a literal
-            // holding it must not hand it out either).
+            // holding it must not hand it out either). Closures only: a
+            // named function's map / enum parameter keeps its shared rule
+            // (CLAUDE.md #23), and a snapshot of an enum reaching a map that
+            // holds it never ends (1.4.1: examples/showcase/minilisp.kry).
             if literals
+                && ctx.cur_fn_name.starts_with("__lambda_")
                 && (matches!(ty, MirType::Map { .. })
                     || matches!(&ty, MirType::Enum(n) if ctx.enum_defs.contains_key(n.as_str())))
             {
@@ -21482,6 +21506,39 @@ fn vcopy_holds_from_caller(ctx: &LoweringContext, e: &ast::Expr) -> bool {
         }
         ast::Expr::StructLiteral { fields, .. } => fields.iter().any(|(_, c)| vcopy_holds_from_caller(ctx, c)),
         _ => vcopy_ret_from_caller(ctx, e),
+    }
+}
+
+/// Is `e` a literal or enum-variant construction with a component (at any
+/// depth) that is a place the caller holds (`vcopy_ret_from_caller`)? The
+/// shapes `vcopy_ret_components` copies.
+fn vcopy_literal_holds_caller(ctx: &LoweringContext, e: &ast::Expr) -> bool {
+    let any = |xs: &[ast::Expr]| xs.iter().any(|x| vcopy_literal_holds_caller(ctx, x));
+    match e {
+        ast::Expr::Identifier { .. } | ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. } => {
+            vcopy_ret_from_caller(ctx, e)
+        }
+        ast::Expr::ArrayLiteral { elements, .. } | ast::Expr::TupleLiteral { elements, .. } => any(elements),
+        ast::Expr::StructLiteral { fields, .. } => fields.iter().any(|(_, v)| vcopy_literal_holds_caller(ctx, v)),
+        ast::Expr::MapLiteral { entries, .. } => entries.iter().any(|(_, v)| vcopy_literal_holds_caller(ctx, v)),
+        ast::Expr::FnCall { callee, args, .. }
+            if matches!(callee.as_ref(), ast::Expr::Identifier { name, .. }
+                if find_local_by_name(ctx, name).is_none()
+                    && !ctx.user_fn_names.contains(name.as_str())
+                    && find_enum_variant(ctx, name).is_some()) =>
+        {
+            any(args)
+        }
+        ast::Expr::MethodCall { object, method, args, .. }
+            if matches!(object.as_ref(), ast::Expr::Identifier { name, .. }
+                if find_local_by_name(ctx, name).is_none() && vcopy_is_variant(ctx, name, method)) =>
+        {
+            any(args)
+        }
+        ast::Expr::StaticMethodCall { type_name, method, args, .. } if vcopy_is_variant(ctx, type_name, method) => {
+            any(args)
+        }
+        _ => false,
     }
 }
 
