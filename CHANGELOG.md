@@ -29,6 +29,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the caller's array (a double free)
   (`tests/zero_holes/swv_closure_struct_param.kry`,
   `tests/zero_holes/swv_copy_closure_param_field.kry`).
+- An `@copy` struct stored into or read out of a container is its own value
+  on `kryos run` / `kryos build`, as it already was on `--release`: before, a
+  write to the source after `[a]`, `W { c: b }`, `(c, 1)`, `ys[0] = d`,
+  `m["k"] = e`, `push(out, c)` or `ws.c = f` showed in the container, and a
+  write to a `for` / `match` / `let` binding taken out of one showed in the
+  element. One heap-bearing `@copy` value stored twice (`[c, c]`, a `push`
+  of the same value in a loop) had its fields released twice (a double free)
+  (`tests/zero_holes/swv_copy_aggregate_alias.kry`).
 
 ## [1.4.0] - 2026-12-13 - PUBLIC PREVIEW
 

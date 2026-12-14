@@ -1,0 +1,82 @@
+// expect-out: 0 | 0 | 0 | 0 | 0 | 0 | 1 | 1 | 1 | 11 | 0 2 | 600
+// free-diag: 1
+// 1.4.1 Task 4b: an @copy struct stored into or read out of a container is
+// its own value on every backend. Cranelift boxed the struct and aliased the
+// box at every container store and read (writes showed through both ways),
+// and one box stored twice had its fields released twice (double free).
+@copy
+struct C { n: i64, a: [i64] }
+
+struct W { c: C }
+
+fn mk() -> [C] {
+    let c = C { n: 1, a: [2] }
+    return [c, c]
+}
+
+fn main() {
+    // stores: the container keeps the value it was given
+    let mut a = C { n: 0, a: [0] }
+    let arr = [a]
+    a.n = 5
+    println(arr[0].n)
+    let mut b = C { n: 0, a: [0] }
+    let w = W { c: b }
+    b.n = 5
+    println(w.c.n)
+    let mut c = C { n: 0, a: [0] }
+    let t = (c, 1)
+    c.n = 5
+    println(t.0.n)
+    let mut d = C { n: 0, a: [0] }
+    let mut ys = [C { n: 7, a: [0] }]
+    ys[0] = d
+    d.n = 5
+    println(ys[0].n)
+    let mut e = C { n: 0, a: [0] }
+    let mut m: map<str, C> = {}
+    m["k"] = e
+    e.n = 5
+    println(m["k"].n)
+    let mut f = C { n: 0, a: [0] }
+    let mut ws = W { c: C { n: 7, a: [0] } }
+    ws.c = f
+    f.n = 5
+    println(ws.c.n)
+    // reads: a binding taken out of a container is its own value
+    let xs = [C { n: 1, a: [1] }]
+    for x in xs {
+        x.n = 9
+    }
+    println(xs[0].n)
+    let mut y = xs[0]
+    y.n = 9
+    println(xs[0].n)
+    let mut z = w.c
+    z.n = 9
+    println(w.c.n + 1)
+    // write through the container still writes the element
+    let mut arr2 = [C { n: 0, a: [0] }]
+    arr2[0].n = 5
+    let mut y2 = arr2[0]
+    y2.n = 9
+    let mut ww = W { c: C { n: 1, a: [0] } }
+    ww.c.n = 6
+    println(arr2[0].n + ww.c.n)
+    // one value pushed in a loop: every element its own
+    let mut c6 = C { n: 0, a: [0] }
+    let mut out: [C] = []
+    for i in 0..3 {
+        out = push(out, c6)
+        c6.n = i + 1
+        c6.a[0] = i + 1
+    }
+    println("{out[0].a[0]} {out[2].n}")
+    // one value stored twice, released by the caller
+    let mut s = 0
+    for i in 0..200 {
+        let zs = mk()
+        s = s + zs[0].a[0] + zs[1].n
+    }
+    println(s)
+}

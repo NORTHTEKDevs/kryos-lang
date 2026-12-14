@@ -20016,8 +20016,11 @@ fn a20_split(ctx: &mut LoweringContext, path: &ast::Expr, span: ast::Span, into_
 // global, `let (..)`, `for` and `match` pattern bindings (guarded arms
 // included), parameters, and `return`. The copy is deep through structs,
 // tuples and arrays (so an array of structs held by a struct is copied
-// element by element); `str` is immutable and shared, maps, enums, closures
-// and `@copy` structs keep their own (unchanged) rules. A holder that is
+// element by element); `str` is immutable and shared, maps, enums and
+// closures keep their own (unchanged) rules. `@copy` structs follow this rule
+// too (1.4.1 Task 4b: Cranelift boxes them and aliased the box at every
+// container store and read); `copy_own::copy_stored_copies` additionally
+// copies one at every container store, written or not. A holder that is
 // never written through, bound from a root never written through, aliases
 // its source: nobody can observe the difference, and that keeps reads
 // (`let tok = p.toks[i]` with `p` unwritten) free.
@@ -20036,7 +20039,6 @@ fn vcopy_ty(ctx: &LoweringContext, ty: &MirType) -> bool {
             // thread), never a value to copy.
             ctx.struct_defs.contains_key(n.as_str())
                 && !ctx.actor_defs.contains_key(n.as_str())
-                && !ctx.copy_structs.contains(n.as_str())
                 && n.chars().all(|c| c.is_alphanumeric() || c == '_')
         }
         MirType::Tuple(es) => !es.is_empty(),

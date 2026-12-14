@@ -117,6 +117,7 @@ pub fn drop_overwritten_copies(module: &mut MirModule) {
     let copy_structs = module.copy_structs.clone();
     let struct_defs = module.struct_defs.clone();
     for func in module.functions.iter_mut() {
+        copy_stored_copies(func, &copy_structs);
         let res = analyze(func, &copy_structs, &struct_defs);
         // (block, instruction, local, insert?) back to front so earlier
         // indices stay valid
@@ -135,6 +136,137 @@ pub fn drop_overwritten_copies(module: &mut MirModule) {
             } else {
                 func.blocks[bi].instructions.remove(ii);
             }
+        }
+    }
+}
+
+/// Calls that store an argument into a container.
+const STORING_CALLS: &[&str] = &["push", "kryos_array_set", "kryos_map_insert", "kryos_map_insert_str"];
+
+/// Give every `@copy` struct stored into an aggregate (array / tuple / struct
+/// literal, enum payload, map literal, `push`, index or map store, field
+/// store) its own deep copy (`tmp = src`, which both backends deep-copy).
+/// Cranelift boxes an `@copy` struct, and releasing an array, struct or map
+/// releases the fields of each `@copy` value it holds, so one box stored
+/// twice (`[c, c]`, a `push(xs, c)` in a loop) had its fields freed twice
+/// (1.4.1 Task 4b); LLVM stores the value inline and retains its fields,
+/// which is what the copy reproduces. A fresh single-use value (a literal or
+/// a call result stored once) is already its own and is not copied.
+fn copy_stored_copies(func: &mut MirFunction, copy_structs: &HashSet<String>) {
+    let copy_ty: HashMap<u32, MirType> = func
+        .locals
+        .iter()
+        .filter(|l| matches!(&l.ty, MirType::Struct(n) if copy_structs.contains(n.as_str())))
+        .map(|l| (l.id.0, l.ty.clone()))
+        .collect();
+    if copy_ty.is_empty() {
+        return;
+    }
+    // Definition kinds and use counts, to recognise fresh single-use temps.
+    let mut defs: HashMap<u32, (usize, bool)> = HashMap::new();
+    let mut uses: HashMap<u32, usize> = HashMap::new();
+    let mut term_used: HashSet<u32> = HashSet::new();
+    for b in &func.blocks {
+        for inst in &b.instructions {
+            let (ds, us) = inst_defs_uses(inst);
+            let fresh = matches!(
+                inst,
+                Instruction::Assign { value: RValue::Struct { .. } | RValue::Call { .. } | RValue::CallIndirect { .. }, .. }
+            );
+            for d in ds {
+                let e = defs.entry(d.0).or_insert((0, true));
+                e.0 += 1;
+                e.1 &= fresh;
+            }
+            for u in us {
+                *uses.entry(u.0).or_insert(0) += 1;
+            }
+        }
+        let mut tu = std::collections::BTreeSet::new();
+        terminator_uses(&b.terminator, &mut tu);
+        term_used.extend(tu.iter().map(|l| l.0));
+    }
+    let is_param = |id: u32, f: &MirFunction| f.params.iter().any(|p| p.local.0 == id);
+    let needs_copy = |op: &Operand, f: &MirFunction| -> Option<u32> {
+        let Operand::Local(id) = op else { return None };
+        if !copy_ty.contains_key(&id.0) {
+            return None;
+        }
+        let fresh_temp = !is_param(id.0, f)
+            && defs.get(&id.0) == Some(&(1, true))
+            && uses.get(&id.0) == Some(&1)
+            && !term_used.contains(&id.0);
+        (!fresh_temp).then_some(id.0)
+    };
+    let mut next = func.locals.iter().map(|l| l.id.0).max().map_or(0, |m| m + 1);
+    for bi in 0..func.blocks.len() {
+        let mut ii = 0;
+        while ii < func.blocks[bi].instructions.len() {
+            // The stored operands of this instruction, by position.
+            let mut srcs: Vec<u32> = Vec::new();
+            {
+                let f: &MirFunction = func;
+                let mut note = |op: &Operand| {
+                    if let Some(id) = needs_copy(op, f) {
+                        srcs.push(id);
+                    }
+                };
+                match &f.blocks[bi].instructions[ii] {
+                    Instruction::Assign { value, .. } => match value {
+                        RValue::Array(ops) | RValue::Tuple(ops) => ops.iter().for_each(&mut note),
+                        RValue::Struct { fields, .. } => fields.iter().for_each(|(_, o)| note(o)),
+                        RValue::EnumVariant { fields, .. } => fields.iter().for_each(&mut note),
+                        RValue::Map(kvs) => kvs.iter().for_each(|(_, v)| note(v)),
+                        RValue::Call { func: name, args } if STORING_CALLS.contains(&name.as_str()) => {
+                            args.iter().skip(1).for_each(&mut note)
+                        }
+                        _ => {}
+                    },
+                    Instruction::StoreField { value, .. } => note(value),
+                    _ => {}
+                }
+            }
+            if srcs.is_empty() {
+                ii += 1;
+                continue;
+            }
+            // One copy per stored operand occurrence, in order.
+            let mut tmps: Vec<(u32, u32)> = Vec::new();
+            for src in &srcs {
+                let t = next;
+                next += 1;
+                func.locals.push(MirLocal { id: LocalId(t), name: None, ty: copy_ty[src].clone(), mutable: false });
+                tmps.push((*src, t));
+            }
+            let mut k = 0;
+            let mut swap = |op: &mut Operand| {
+                if let Operand::Local(id) = op {
+                    if k < tmps.len() && tmps[k].0 == id.0 {
+                        *id = LocalId(tmps[k].1);
+                        k += 1;
+                    }
+                }
+            };
+            match &mut func.blocks[bi].instructions[ii] {
+                Instruction::Assign { value, .. } => match value {
+                    RValue::Array(ops) | RValue::Tuple(ops) => ops.iter_mut().for_each(&mut swap),
+                    RValue::Struct { fields, .. } => fields.iter_mut().for_each(|(_, o)| swap(o)),
+                    RValue::EnumVariant { fields, .. } => fields.iter_mut().for_each(&mut swap),
+                    RValue::Map(kvs) => kvs.iter_mut().for_each(|(_, v)| swap(v)),
+                    RValue::Call { args, .. } => args.iter_mut().skip(1).for_each(&mut swap),
+                    _ => {}
+                },
+                Instruction::StoreField { value, .. } => swap(value),
+                _ => {}
+            }
+            let n = tmps.len();
+            for (j, (src, t)) in tmps.into_iter().enumerate() {
+                func.blocks[bi].instructions.insert(
+                    ii + j,
+                    Instruction::Assign { dest: LocalId(t), value: RValue::Use(Operand::Local(LocalId(src))) },
+                );
+            }
+            ii += n + 1;
         }
     }
 }
