@@ -1,0 +1,21 @@
+// Follow-up 11: `-127 as i8` parses as `-(127 as i8)`; a negative constant cast is a narrow constant, folded in its type.
+let N: i8 = -100
+let M: i32 = -5
+fn main() {
+    let a = (-100 as i8) + 50
+    let b = (-1 as i8) << 7
+    let c = (-129 as i8)
+    let d = (-1 as u8)
+    let e = (300 as u8) + 1
+    let f = -N
+    let g = (-128 as i8) + 1
+    let h = (-1 as i8) * 127
+    let i = (-2147483648 as i32) + 1
+    let j = (-1 as i16) << 15
+    let k = (-129 as i8) - 1
+    let l = (-1 as u8) - 5
+    let m = -M
+    println("{a} {b} {c} {d} {e}")
+    println("{f} {g} {h} {i} {j}")
+    println("{k} {l} {m}")
+}

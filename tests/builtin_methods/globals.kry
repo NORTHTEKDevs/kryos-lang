@@ -1,0 +1,40 @@
+// The global-call twin of methods.kry: same program, every builtin spelled as
+// a call of the global function.
+
+fn main() {
+    let s: str = "  Hello, World  "
+    let t = trim(s)
+    println(t)
+    println(len(t))
+    println(to_upper(t))
+    println(to_lower(t))
+    println(starts_with(t, "Hello"))
+    println(ends_with(t, "World"))
+    println(contains(t, "lo, W"))
+    println(replace(t, "World", "Kryos"))
+    println(substr(t, 0, 5))
+    let parts = split(t, ", ")
+    println(len(parts))
+    println(join(parts, "+"))
+    let mut xs: [i64] = [3, 1, 2]
+    push(xs, 0)
+    println(len(xs))
+    sort(xs)
+    println(to_string(xs))
+    reverse(xs)
+    println(to_string(xs))
+    let last = pop(xs)
+    println(last)
+    println(contains(xs, 2))
+    let n: i64 = -7
+    println(abs(n))
+    let f: f64 = -2.5
+    println(abs(f))
+    println(to_string(n) + "!")
+    let mut m: map<str, i64> = {}
+    m["a"] = 1
+    m["b"] = 2
+    println(len(m))
+    println(contains(m, "a"))
+    println(contains(m, "z"))
+}

@@ -1,0 +1,16 @@
+// expect-out: true | false
+// G4 round 27: `|a, b| a < b` on strings in a generic body ordered by allocation.
+trait Sh { fn area(self: Self) -> i64 }
+struct A { v: i64, s: str }
+impl Sh for A { fn area(self: A) -> i64 { return self.v + len(self.s) } }
+fn mk(n: i64) -> dyn Sh { return A { v: n, s: "abc" + to_string(n) } }
+fn lt<T>(x: T, y: T) -> bool {
+    let f = |a, b| a < b
+    return f(x, y)
+}
+fn main() {
+    let s1 = "a" + to_string(1)
+    let s2 = "b" + to_string(1)
+    println(lt(s1, s2))
+    println(lt(s2, s1))
+}

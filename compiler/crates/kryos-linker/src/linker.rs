@@ -568,6 +568,7 @@ fn build_wasm_command(cmd: &mut Command, config: &LinkerConfig) {
 /// - Windows/MSVC: VS Build Tools `link.exe`, then PATH
 /// - Windows/GNU (MinGW): `gcc`, `cc`
 /// - Unix: `cc`, `gcc`, `clang`
+///
 /// Find clang, used as the link driver when LTO is enabled so the linker
 /// can invoke LLVM's LTO plugin to read bitcode object files.
 pub fn find_clang_linker(_target: &Target) -> Result<PathBuf, String> {

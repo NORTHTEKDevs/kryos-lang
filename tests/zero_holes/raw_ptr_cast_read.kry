@@ -1,0 +1,10 @@
+// expect-check: E0505
+// G4-V1: `&x as *i64` then `unsafe { *p }` read the string header with no
+// capability; a cast to a raw pointer type is ffi authority in user code.
+fn main() {
+    let secret = "TOPSECRET-TOKEN"
+    let r = &secret
+    let p = r as *i64
+    let a = unsafe { *p }
+    println(a)
+}

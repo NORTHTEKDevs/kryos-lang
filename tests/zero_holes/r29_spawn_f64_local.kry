@@ -1,0 +1,10 @@
+// expect-out: 2.5
+// G4 round 29: `spawn w(a)` with an `f64` local (wrong value / AOT build failure).
+fn w(x: f64) {
+    println(x)
+}
+fn main() {
+    let a: f64 = 2.5
+    spawn w(a)
+    sleep(300)
+}

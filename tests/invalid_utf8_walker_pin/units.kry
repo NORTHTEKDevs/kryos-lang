@@ -1,0 +1,37 @@
+use std::string::{chars, char_at, reverse, split}
+
+// Invalid text is PARTITIONED, never guessed at: std::string walkers use the same unit model as byte_at
+// (a well-formed sequence is one unit, every other byte is one raw unit), so no byte is dropped,
+// duplicated or merged, and the two layers agree on how many units a string has.
+fn check(label: str, s: str) {
+    let parts = chars(s)
+    let mut joined = ""
+    let mut i = 0
+    while i < len(parts) {
+        joined = joined + parts[i]
+        i = i + 1
+    }
+    let mut n = 0
+    while byte_at(s, n) >= 0 {
+        n = n + 1
+    }
+    let mut same = true
+    i = 0
+    while i < len(parts) {
+        if char_at(s, i) != parts[i] {
+            same = false
+        }
+        i = i + 1
+    }
+    println("{label} {len(parts)} {n} {joined == s} {same} {len(split(s, ""))} {len(reverse(s)) == len(s)}")
+}
+
+fn main() {
+    check("lone", substr("é", 0, 1))
+    check("trunc", "a" + substr("€", 0, 2) + "b")
+    check("cont", "a" + substr("é", 1, 2))
+    check("overlong", substr("ࠀ", 0, 1) + substr("€", 1, 2) + substr("€", 1, 2))
+    check("surrogate", substr("퟿", 0, 1) + substr("ࠀ", 1, 2) + substr("ࠀ", 2, 3))
+    check("toobig", substr("􏿿", 0, 1) + substr("𐀀", 1, 2) + substr("€", 1, 2) + substr("€", 1, 2))
+    check("ctl", "café€")
+}

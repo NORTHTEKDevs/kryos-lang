@@ -1,0 +1,20 @@
+// expect-out: 5 | 7
+// C04 control: actors used through handlers, self fields read inside.
+actor Holder {
+    n: i64
+    fn set(self, v: i64) {
+        self.n = v
+    }
+    fn show(self) {
+        println(self.n)
+    }
+}
+
+fn main() {
+    let h = Holder()
+    h.set(5)
+    h.show()
+    sleep(50)
+    let self_like = 7
+    println(self_like)
+}

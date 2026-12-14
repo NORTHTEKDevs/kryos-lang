@@ -1,0 +1,26 @@
+// expect-out: 4 | 9 | 7 | 4 | 9 | 12
+// G4 round 21: (no-cascade) a struct still coerces into `dyn` in every position: let, argument, return, struct field, assignment, and a callback taking `dyn`.
+trait Ar { fn area(self: Self) -> i64 }
+struct Sq { s: i64 }
+struct Ln { n: i64 }
+impl Ar for Sq { fn area(self: Self) -> i64 { return self.s * self.s } }
+impl Ar for Ln { fn area(self: Self) -> i64 { return self.n } }
+struct H { d: dyn Ar }
+fn show(d: dyn Ar) -> i64 { return d.area() }
+fn mk(big: bool) -> dyn Ar {
+    if big { return Sq { s: 3 } }
+    return Ln { n: 7 }
+}
+fn ap(f: fn(dyn Ar) -> i64, x: dyn Ar) -> i64 { return f(x) }
+fn main() {
+    let a: dyn Ar = Sq { s: 2 }
+    println(a.area())
+    println(show(Sq { s: 3 }))
+    println(mk(false).area())
+    let h = H { d: Sq { s: 2 } }
+    println(h.d.area())
+    let mut m: dyn Ar = Ln { n: 1 }
+    m = Sq { s: 3 }
+    println(m.area())
+    println(ap(show, Ln { n: 12 }))
+}

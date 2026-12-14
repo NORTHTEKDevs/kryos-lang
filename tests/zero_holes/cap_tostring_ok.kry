@@ -1,0 +1,12 @@
+// expect-out: v=<7>
+// G4 round 5: control: a capability-free `to_string` still formats.
+struct S { x: i64 }
+impl S {
+    fn to_string(self) -> str {
+        return "<" + to_string(self.x) + ">"
+    }
+}
+fn main() {
+    let s = S { x: 7 }
+    println("v={s}")
+}

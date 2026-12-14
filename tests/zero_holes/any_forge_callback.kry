@@ -1,0 +1,8 @@
+// expect-check: E0110
+// G4 round 3: a typed closure handed to a bare `fn` parameter received an integer as an array.
+fn app(f: fn, x: i64) -> i64 {
+    return f(x)
+}
+fn main() {
+    println(app(|a: [i64]| a[0], 4096))
+}

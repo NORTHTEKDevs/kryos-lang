@@ -1,0 +1,5 @@
+// expect: E0111
+fn main() {
+    let a = -(9223372036854775809)
+    println("{a}")
+}

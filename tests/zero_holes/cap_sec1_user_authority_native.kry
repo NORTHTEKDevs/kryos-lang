@@ -1,0 +1,8 @@
+// expect-check: E0506
+// SEC-1 (1.4.0 close-out): a user extern of an AUTHORITY native took any
+// integer as an address under that authority alone: kryos_dir_list read the
+// path from address 4096 and writes through out_array (arbitrary read/write
+// under fs:read). A user-declared kryos_* authority native needs `ffi` too.
+extern { fn kryos_dir_list(path_ptr: i64, path_len: i64, out_array: i64, max_entries: i64) -> i64 }
+@capabilities(fs:read)
+fn main() { println(kryos_dir_list(4096, 1, 0, 0)) }

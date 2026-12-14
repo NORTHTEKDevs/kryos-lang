@@ -1,0 +1,17 @@
+fn main() {
+    let ys: [u8] = [3, 250, 128, 0, 255]
+    let mut cnt = 0
+    let mut m8: u8 = 0
+    let mut n8: u8 = 255
+    for y in ys { cnt = cnt + 1 m8 = max(m8, y) n8 = min(n8, y) }
+    println("{cnt} {m8} {n8}")
+    let mut m2: u8 = 0
+    for y in ys { if y > m2 { m2 = y } }
+    println("{m2}")
+    let mut m3: u8 = 0
+    for y in ys { m3 = max(m3, y) }
+    println("{m3}")
+    let mut n3: u8 = 255
+    for y in ys { n3 = min(n3, y) }
+    println("{n3}")
+}

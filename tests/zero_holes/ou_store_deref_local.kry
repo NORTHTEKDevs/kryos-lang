@@ -1,0 +1,15 @@
+// expect-out: new-1
+// free-diag: 1
+// Ownership round U (F5): `*r = q` with a local struct `q` (double free).
+struct P { s: str, n: i64 }
+
+fn setf(r: &mut P) {
+    let q = P { s: "new-" + to_string(1), n: 2 }
+    if true { *r = q }
+}
+
+fn main() {
+    let mut p = P { s: "p" + to_string(0), n: 1 }
+    setf(&mut p)
+    println(p.s)
+}

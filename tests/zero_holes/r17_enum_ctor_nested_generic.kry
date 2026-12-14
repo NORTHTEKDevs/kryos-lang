@@ -1,0 +1,11 @@
+// expect-out: 2.5 | false
+// G4 round 17: the same through `W<Box<T>>`.
+enum W<T> { One(T) }
+struct Box<T> { v: T }
+fn cnt<T>(w: W<Box<T>>) -> T { match w { W.One(b) => return b.v } }
+fn main() {
+    let y = cnt(W.One(Box { v: 1.5 })) + 1.0
+    println(to_string(y))
+    let z = cnt(W.One(Box { v: 0.5 })) < 0.25
+    println(to_string(z))
+}

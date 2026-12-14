@@ -1,0 +1,29 @@
+// expect-out: [1, 2] | [5, 6] | [7, 8]
+// G4 round 48: the same through a struct, a returned field and an `if` tail (R47-2).
+struct S {
+    a: [i64],
+}
+
+fn main() {
+    let t: ([i64], i64) = ([1, 2], 3)
+    let s: S = S { a: [5, 6] }
+    let xs: [i64] = [7, 8]
+    let f1 = || -> ([i64], i64) { return t }
+    let f2 = || -> [i64] { return t.0 }
+    let f4 = || -> (S, i64) { return (s, 0) }
+    let f5 = || -> [i64] { if true { return xs } else { return [0] } }
+    let f6 = || -> ([i64], i64) { if len(xs) > 0 { (xs, 1) } else { ([0], 0) } }
+    let mut a = f1()
+    a.0[0] = 100
+    let mut b = f2()
+    b[1] = 200
+    let mut d = f4()
+    d.0.a[1] = 400
+    let mut e = f5()
+    e[0] = 500
+    let mut g = f6()
+    g.0[1] = 600
+    println(t.0)
+    println(s.a)
+    println(xs)
+}

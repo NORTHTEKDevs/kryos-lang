@@ -1,0 +1,12 @@
+// expect-check: E0110
+// G4 round 10: `std::result::collect` of `[Result]` into `Result<[[i64]], str>`.
+use std::result::{Result, Ok, Err, collect}
+
+fn main() {
+    let parts: [Result] = [Result.Ok(305419896)]
+    let r: Result<[[i64]], str> = collect(parts)
+    match r {
+        Ok(a) => println(len(a[0])),
+        Err(e) => println(e),
+    }
+}

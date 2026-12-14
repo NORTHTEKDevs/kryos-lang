@@ -1,0 +1,9 @@
+// expect-out: true
+// G4 round 31: `contains` compared a str payload by pointer (a computed equal string was false).
+use std::result::{Result, Ok, Err, contains}
+fn main() {
+    let a: str = "ab"
+    let b: str = a + "c"
+    let r: Result<str, str> = Ok(b)
+    println(to_string(contains(r, "abc")))
+}

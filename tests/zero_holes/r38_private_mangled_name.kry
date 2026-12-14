@@ -1,0 +1,9 @@
+// expect-check: E0509
+// G4 round 38: an imported module's private global is renamed `__kry_pm_<module>_<name>`, and
+// naming that directly (`__kry_pm_ma_counter = 40`) read or wrote it; any use of the prefix is
+// reserved now.
+use std::math::{sin}
+fn main() {
+    let t = __kry_pm_math_TAU
+    println(to_string(sin(t)))
+}

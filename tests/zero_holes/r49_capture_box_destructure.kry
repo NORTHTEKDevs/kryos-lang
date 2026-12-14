@@ -1,0 +1,20 @@
+// expect-out: 53 53
+// G4 round 49: a destructured `let (mut a, ..)` scalar had no capture box: older loop closures read a stale value (R48-4).
+fn main() {
+    let (mut a, mut z) = (1, 0)
+    let mut b = 2
+    let mut c = 0
+    let mut rb: [fn() -> i64] = []
+    let mut n = 0
+    while n < 2 {
+        let h = || -> i64 {
+            c = c + 1
+            return a * 10 + b
+        }
+        rb = push(rb, h)
+        n = n + 1
+    }
+    a = 5
+    b = 3
+    println("{rb[0]()} {rb[1]()}")
+}

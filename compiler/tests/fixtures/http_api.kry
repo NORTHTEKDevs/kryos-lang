@@ -96,9 +96,13 @@ fn handle_health(req: Request) -> Response {
     return json_response(200, ob + "\"status\":\"ok\",\"version\":\"1.0.0\"" + cb)
 }
 
+// The handlers run on the server's threads, so they capture what they serve
+// (an immutable str / i64), never the `[Task]` array itself: a closure that
+// shares an array of structs by reference may not cross threads (E0110).
 fn make_handle_get_tasks(tasks: [Task]) -> fn(Request) -> Response {
+    let body = tasks_to_json(tasks)
     return fn(req: Request) -> Response {
-        return json_response(200, tasks_to_json(tasks))
+        return json_response(200, body)
     }
 }
 
@@ -117,10 +121,11 @@ fn make_handle_post_tasks(tasks: [Task], next_id: i64) -> fn(Request) -> Respons
 }
 
 fn make_handle_count(tasks: [Task]) -> fn(Request) -> Response {
+    let n = len(tasks)
     return fn(req: Request) -> Response {
         let ob = char_from(123)
         let cb = char_from(125)
-        return json_response(200, ob + "\"count\":" + to_string(len(tasks)) + cb)
+        return json_response(200, ob + "\"count\":" + to_string(n) + cb)
     }
 }
 

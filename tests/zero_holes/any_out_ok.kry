@@ -1,0 +1,23 @@
+// expect-out: 5 | 7 | fine | 9 | x | 3
+// G4 round 3 control: `any` still carries integers, and a typed Result still unwraps to its payload.
+use std::result::{Result, Ok, Err, unwrap, unwrap_err, unwrap_or}
+fn launder(a: any) -> any {
+    return a
+}
+fn main() {
+    let x: any = launder(5)
+    let n: i64 = x
+    println(n)
+    let xs: [any] = [7, 8]
+    let m: i64 = xs[0]
+    println(m)
+    let r: Result<str, str> = Ok("fine")
+    let s: str = unwrap(r)
+    println(s)
+    let q: Result<i64, str> = Err("x")
+    println(unwrap_or(q, 9))
+    println(unwrap_err(q))
+    let arrs: Result<[i64], str> = Ok([1, 2, 3])
+    let a: [i64] = unwrap(arrs)
+    println(len(a))
+}

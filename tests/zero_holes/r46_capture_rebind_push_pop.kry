@@ -1,0 +1,22 @@
+// expect-out: [0, 2] | [0, 2, 2] | [0, 2, 2, 2]
+// G4 round 46: push, a rebind from a helper and an owned-capture `return push(..)` in one closure (corrupt array header).
+fn pop_one(o: [i64]) -> [i64] {
+    let mut r = o
+    let x = pop(r)
+    return r
+}
+
+fn main() {
+    let mut o: [i64] = [0]
+    let g = || {
+        o = push(o, 1)
+        o = pop_one(o)
+        return push(o, 2)
+    }
+    let mut i = 0
+    while i < 3 {
+        let e = g()
+        println(e)
+        i = i + 1
+    }
+}

@@ -1,0 +1,17 @@
+// expect-out: 1
+// G4 round 33: `@budget` frames were per thread, so parallel-for workers charged with no limit
+// (all four $0.90 charges against a $1 budget were approved).
+use std::llm::{budget_charge_usd}
+use std::sync::{atomic_int}
+@budget(usd = 1.0)
+fn work() {
+    let ok = atomic_int(0)
+    parallel for i in range(0, 4) {
+        if budget_charge_usd(0.9) { ok.fetch_add(1) }
+    }
+    sleep(300)
+    println(to_string(ok.load()))
+}
+fn main() {
+    work()
+}

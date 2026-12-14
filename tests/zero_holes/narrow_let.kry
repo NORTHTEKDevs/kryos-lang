@@ -1,0 +1,6 @@
+// expect-check: E0100
+fn main() {
+    let x: i32 = 70000
+    let y: i16 = x
+    println("{y}")
+}

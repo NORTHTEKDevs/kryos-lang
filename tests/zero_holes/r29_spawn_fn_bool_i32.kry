@@ -1,0 +1,11 @@
+// expect-out: true | -5
+// G4 round 29: `spawn` of a function with `bool` and `i32` parameters (AOT build failure).
+fn w(b: bool, c: i32) {
+    println(b)
+    println(c)
+}
+fn main() {
+    let b: bool = true
+    spawn w(b, -5)
+    sleep(300)
+}

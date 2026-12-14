@@ -1,0 +1,8 @@
+// expect-rc: 98
+// expect-err: buffer index out of bounds: index -1 but length is 8
+fn main() {
+    let b = buf_new(8)
+    buf_write_i64_le(b, 0)
+    buf_patch_i32_le(b, -1, 5)
+    println("not reached")
+}

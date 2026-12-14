@@ -1,0 +1,9 @@
+// expect-out: abc
+// G4 round 38: the same with a `str` global.
+let mut g: str = "a" + "bc"
+fn main() {
+    let r = if len(args()) < 100 { g } else { "z" }
+    g = "q" + "q"
+    let junk = "r" + "rrrrrrrrrrrr"
+    println(r)
+}

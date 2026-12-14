@@ -1,0 +1,17 @@
+// expect-check: E0110
+// G4-V6: an actor destructured by a struct pattern outside its handlers (was rc 139).
+actor Holder {
+    n: i64
+    fn bump(self) {
+        self.n = self.n + 1
+    }
+}
+
+fn main() {
+    let h = Holder()
+    h.bump()
+    sleep(50)
+    match h {
+        Holder { n } => println("n {n}")
+    }
+}

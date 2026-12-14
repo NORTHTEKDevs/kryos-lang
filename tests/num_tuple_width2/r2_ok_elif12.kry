@@ -1,0 +1,5 @@
+fn main() {
+ let a: u8 = 7
+ let x: u8 = if a == 0 { 200 } else if a == 1 { 201 } else if a == 2 { 202 } else if a == 3 { 203 } else if a == 4 { 204 } else if a == 5 { 205 } else if a == 6 { 206 } else if a == 7 { 207 } else if a == 8 { 208 } else if a == 9 { 209 } else if a == 10 { 210 } else if a == 11 { 211 } else { 99 }
+ println("{x}")
+}

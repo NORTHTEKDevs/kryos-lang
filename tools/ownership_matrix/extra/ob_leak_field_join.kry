@@ -1,0 +1,36 @@
+// Ownership round B (OB-5): a field store of a branch / match value. The join slot is already an
+// owned temporary, so the field takes it without a second reference; the old field value is released.
+struct S { items: [i64] }
+
+struct H { s: S }
+
+fn mk(n: i64) -> S {
+    return S { items: [n, 4] }
+}
+
+fn body(n: i64) -> i64 {
+    let mut hh = H { s: mk(4) }
+    hh.s = if n > 0 { mk(n) } else { mk(1) }
+    let mut acc = hh.s.items[0]
+    hh.s = match n % 2 {
+        0 => mk(7),
+        _ => mk(9),
+    }
+    acc = acc + hh.s.items[0]
+    return acc
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    println(total)
+}

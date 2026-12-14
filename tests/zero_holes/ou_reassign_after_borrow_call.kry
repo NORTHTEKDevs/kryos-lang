@@ -1,0 +1,16 @@
+// expect-out: first-1 | second-2
+// free-diag: 1
+// Ownership round U (found by the round U control row): after `show(&s)` the
+// Cranelift backends reloaded `s` from its borrow slot after every call, and
+// the slot still held the value from the `&s`: `s = v` turned back into the old
+// value (stale read, then a double free of it).
+fn show(r: &str) {
+    println(*r)
+}
+
+fn main() {
+    let mut s = "first-" + to_string(1)
+    show(&s)
+    s = "second-" + to_string(2)
+    println(s)
+}

@@ -1,0 +1,8 @@
+// expect-out: [7, 3000000000, 4000000000] | true
+// G4 round 30: `sort_by` / `any` over `[u32]` compared signed.
+use std::iter::{sort_by, any}
+fn main() {
+    let xs: [u32] = [4000000000, 7, 3000000000]
+    println(to_string(sort_by(xs, |a, b| if a < b { -1 } elif a > b { 1 } else { 0 })))
+    println(to_string(any(xs, |v| v > 3500000000)))
+}

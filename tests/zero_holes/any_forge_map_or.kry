@@ -1,0 +1,8 @@
+// expect-check: E0100
+// G4 round 3: std::result's bare `fn` callback handed a typed closure an integer as an array.
+use std::result::{Result, Ok, map_or}
+fn main() {
+    let r: Result<i64, str> = Ok(4096)
+    let v = map_or(r, 0, |a: [i64]| a[0])
+    println(v)
+}

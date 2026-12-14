@@ -1,0 +1,6 @@
+// expect: E0115
+// follow-up 11: shift drops a bit
+fn main() {
+    let a = (-3 as i16) << 15
+    println("{a}")
+}

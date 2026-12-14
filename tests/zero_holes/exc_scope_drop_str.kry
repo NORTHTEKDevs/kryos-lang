@@ -1,0 +1,23 @@
+// expect-out: c:odd 1
+// free-diag: 1
+// G3-N8: a str bound in an if block and moved into an outer local.
+fn may(i: i64) -> i64 {
+    if i % 2 == 1 { throw "odd {i}" }
+    return i
+}
+fn step(i: i64) -> i64 {
+    let mut s = "s"
+    if i == 0 {
+        let only = "only{i}"
+        s = only
+    }
+    let r2 = may(i + 1)
+    return r2
+}
+fn main() {
+    try {
+        println(step(0))
+    } catch (e) {
+        println("c:{e}")
+    }
+}

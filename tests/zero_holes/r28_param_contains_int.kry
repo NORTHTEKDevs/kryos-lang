@@ -1,0 +1,8 @@
+// expect-check: E0100
+// G4 round 28: `contains(a, b)` on unannotated parameters bound to `i64` (segfault).
+fn c(a, b) -> bool {
+    return contains(a, b)
+}
+fn main() {
+    println(c(7, 1))
+}

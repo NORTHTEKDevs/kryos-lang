@@ -1,0 +1,13 @@
+// expect-check: E0110
+// Ownership round U: `&G` of a module-level value crashed the compiler
+// (rc 101, no message); it is rejected now.
+let mut G = "gstr-" + to_string(1)
+
+fn peek(r: &str) -> i64 {
+    return len(*r)
+}
+
+fn main() {
+    println("start")
+    println(peek(&G))
+}

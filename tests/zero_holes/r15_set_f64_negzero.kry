@@ -1,0 +1,13 @@
+// expect-out: 1 true 2
+// G4 round 15: `Set<f64>` kept `0.0` and `-0.0` as two elements (`0.0 == -0.0`); a `Set<str>` keeps "-0" and "0" apart.
+use std::collections::{Set}
+fn main() {
+    let mut s: Set<f64> = Set.new()
+    s = s.add(0.0)
+    let z = 0.0 * -1.0
+    s = s.add(z)
+    let mut t: Set<str> = Set.new()
+    t = t.add("-0")
+    t = t.add("0")
+    println(to_string(s.len()) + " " + to_string(s.contains(z)) + " " + to_string(t.len()))
+}

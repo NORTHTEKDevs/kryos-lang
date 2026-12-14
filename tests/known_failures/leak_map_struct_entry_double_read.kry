@@ -1,0 +1,19 @@
+// Measured 2026-12-12 on closeout/zero-holes 145b8360 (JIT = kryos run, CL = kryos build, LL = kryos build --release): arrays live grow 200 per 200 calls on JIT, CL and LL.
+// EXPECTED: flat RSS over 2,000,000 iterations.
+// ACTUAL (LEDGER 14574, round S): a statement reading a map-of-struct entry twice keeps the first read's reference
+// (`ms["k"].v = push(ms["k"].v, ms["k"].s)`); needs a dominance-aware temp window. Leak only.
+struct E { v: [str], s: str }
+fn run(i: i64) -> i64 {
+    let mut ms: map<str, E> = {"k": E { v: ["a"], s: "x" }}
+    ms["k"].v = push(ms["k"].v, ms["k"].s)
+    return len(ms["k"].v)
+}
+fn main() {
+    let mut i = 0
+    let mut tot = 0
+    while i < 2000000 {
+        tot = tot + run(i)
+        i = i + 1
+    }
+    println(tot)
+}

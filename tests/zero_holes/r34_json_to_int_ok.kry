@@ -1,0 +1,10 @@
+// expect-out: 2 | -3 | 9007199254740992 | 42
+// G4 round 34 (OK case): in-range numbers still convert.
+use std::json::{parse, get, to_int}
+fn main() {
+    let v = parse("{{\"frac\": 2.9, \"neg\": -3.5, \"big\": 9.007199254740992e15, \"i\": 42}}")
+    println(to_string(to_int(get(v, "frac"))))
+    println(to_string(to_int(get(v, "neg"))))
+    println(to_string(to_int(get(v, "big"))))
+    println(to_string(to_int(get(v, "i"))))
+}

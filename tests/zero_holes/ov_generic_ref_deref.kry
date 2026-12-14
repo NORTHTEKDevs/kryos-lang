@@ -1,0 +1,17 @@
+// expect-check: E0110
+// Ownership round V F2: `*r` on an unannotated closure parameter typed `&str` through
+// a generic `T` freed the caller's string (double free, `s` printed `8`).
+fn app<T>(x: T, f: fn(T) -> i64) -> i64 {
+    return f(x)
+}
+fn main() {
+    let s = "alive-" + to_string(77)
+    let n = app(&s, |r| {
+        let v = *r
+        return len(v)
+    })
+    let junk = "JUNKJUNK" + to_string(4)
+    println(n)
+    println(s)
+    println(junk)
+}

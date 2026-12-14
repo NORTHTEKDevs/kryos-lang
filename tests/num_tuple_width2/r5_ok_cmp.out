@@ -1,0 +1,8 @@
+a lt max
+a gt min
+u lt max
+u gt 0
+b gt -1
+b lt 300
+b ne 300
+b ne2 300

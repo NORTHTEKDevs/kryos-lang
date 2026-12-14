@@ -1,0 +1,19 @@
+// Ownership round I (MS-2): a trait default method ending in a let returns nothing.
+// expect-check: E0110
+trait T {
+    fn name(self) -> str {
+        let z = 1
+    }
+}
+
+struct P {
+    n: i64,
+}
+
+impl T for P {
+}
+
+fn main() {
+    let p = P { n: 1 }
+    println(p.name())
+}

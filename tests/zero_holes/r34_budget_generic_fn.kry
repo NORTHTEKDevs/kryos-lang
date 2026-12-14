@@ -1,0 +1,12 @@
+// expect-out: false | 1
+// G4 round 34: `@budget` on a generic function was dropped (a $5 charge under a $1 limit passed,
+// remaining -1 = no frame).
+use std::llm::{budget_charge_usd, budget_remaining_usd}
+@budget(usd = 1.0)
+fn work<T>(x: T) {
+    println(to_string(budget_charge_usd(5.0)))
+    println(to_string(budget_remaining_usd()))
+}
+fn main() {
+    work(1)
+}

@@ -1,0 +1,6 @@
+// expect: E0111
+fn main() {
+    let a: u8 = 3
+    let x: u8 = a << 300
+    println("{x}")
+}

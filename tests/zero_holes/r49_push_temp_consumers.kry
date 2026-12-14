@@ -1,0 +1,35 @@
+// expect-out: ["arg", "a2"] | ["fld", "f2"] | [["psh", "p2"]] | {"k": ["map", "m2"]} | ["clo", "c2"]
+// G4 round 49: the same through an argument, a struct field, `push`, a map store and a closure `let` (R48-1).
+struct B {
+    v: [str],
+}
+
+fn keep(xs: [str]) -> [str] {
+    let b: [str] = ["other-k", "pad-ffffffffffffffffffffffffffffffffff"]
+    return xs
+}
+
+fn main() {
+    let c = true
+    let k = keep(if c { push(["arg"], "a2") } else { ["z"] })
+    let b0: [str] = ["other-0", "pad-ffffffffffffffffffffffffffffffffff"]
+    println(k)
+    let s = B { v: if c { push(["fld"], "f2") } else { ["z"] } }
+    let b1: [str] = ["other-1", "pad-ffffffffffffffffffffffffffffffffff"]
+    println(s.v)
+    let mut xs: [[str]] = []
+    xs = push(xs, if c { push(["psh"], "p2") } else { ["z"] })
+    let b2: [str] = ["other-2", "pad-ffffffffffffffffffffffffffffffffff"]
+    println(xs)
+    let mut m: map<str, [str]> = {}
+    m["k"] = if c { push(["map"], "m2") } else { ["z"] }
+    let b3: [str] = ["other-3", "pad-ffffffffffffffffffffffffffffffffff"]
+    println(m)
+    let f = || -> [str] {
+        let r = if c { push(["clo"], "c2") } else { ["z"] }
+        return r
+    }
+    let cr = f()
+    let b4: [str] = ["other-4", "pad-ffffffffffffffffffffffffffffffffff"]
+    println(cr)
+}

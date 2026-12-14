@@ -1,0 +1,6 @@
+struct S { v: u8 }
+fn main() {
+ let a: u8 = 1
+ let s = S { v: if a > 0 { if a < 5 { 300 } else { 2 } } else { 1 } }
+ println("{s.v}")
+}

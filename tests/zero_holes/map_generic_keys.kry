@@ -1,0 +1,9 @@
+// expect-check: E0100
+// G4 round 2: map_keys on a generic parameter instantiated with i64 (rc 139).
+fn g<T>(x: T) -> i64 {
+    let ks = map_keys(x)
+    return len(ks)
+}
+fn main() {
+    println(g(4096))
+}

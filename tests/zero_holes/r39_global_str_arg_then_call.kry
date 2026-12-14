@@ -1,0 +1,17 @@
+// expect-out: ax
+// G4 round 39: a global read early in an expression was a borrow of the slot's value; a call
+// later in the same statement reassigned the global and freed it before the read was used.
+// `show(g, swap(g))` with `[str]`.
+let mut g: [str] = ["a" + "x"]
+fn swap(xs: [str]) -> i64 {
+    g = ["q" + "q"]
+    let junk = ["r" + "r"]
+    return 0
+}
+fn show(xs: [str], n: i64) {
+    let junk = ["z" + "z"]
+    println(xs[0])
+}
+fn main() {
+    show(g, swap(g))
+}

@@ -1,0 +1,17 @@
+@capabilities(process)
+fn main() {
+    let h = json_parse(env_get("PIN_JSON"))
+    let t = json_type(h)
+    if t != "string" {
+        println("type {t}")
+        return
+    }
+    let s = json_to_str(h)
+    let mut bytes = ""
+    let mut i = 0
+    while i < len(s) {
+        bytes = bytes + " " + to_string(byte_at(s, i))
+        i = i + 1
+    }
+    println("string len {len(s)} units{bytes}")
+}

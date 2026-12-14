@@ -1,0 +1,6 @@
+// expect: E0111
+// (1 << 63) is i64::MIN; i64::MIN % 10 is -8, not a u8
+fn main() {
+    let a: u8 = (1 << 63) % 10
+    println("{a}")
+}

@@ -1,0 +1,13 @@
+// expect-check: E0100
+// G4 round 22: the same through `ap<T>(g, A {..})` with `g(a: dyn Mk)`.
+trait Mk { fn id(self: Self) -> i64 }
+struct A { v: [i64] }
+struct B { n: i64 }
+impl Mk for A { fn id(self: Self) -> i64 { return 100 + len(self.v) } }
+impl Mk for B { fn id(self: Self) -> i64 { return self.n } }
+fn ap<T>(f: fn(T) -> i64, x: T) -> i64 { return f(x) }
+fn g(a: dyn Mk) -> i64 { return a.id() }
+@capabilities(all)
+fn m(d: dyn Mk, c: bool) -> i64 { return ap(g, A { v: [1, 2] }) }
+@capabilities(all)
+fn main() { println(m(B { n: 5 }, true)) }

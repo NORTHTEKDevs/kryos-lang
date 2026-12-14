@@ -1,0 +1,5 @@
+// expect: E0115
+fn main() {
+    let x: i64 = 5 % 0
+    println("{x}")
+}

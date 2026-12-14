@@ -466,7 +466,7 @@ fn ra_compute_liveness(func: MirFunction) -> [LiveInterval] {
         k = k + 1
     }
 
-    let lm: LivenessMap = liveness_map_new(max_id)
+    let lm: LivenessMap = liveness_map_new(max_id as i32)
 
     // Parameters are defined at position 0 (function entry)
     let mut pi = 0
@@ -492,13 +492,13 @@ fn ra_compute_liveness(func: MirFunction) -> [LiveInterval] {
         let block = func.blocks[bi]
         let mut ii = 0
         while ii < len(block.instructions) {
-            ra_scan_instruction(lm, block.instructions[ii], pos)
+            ra_scan_instruction(lm, block.instructions[ii], pos as i32)
             pos = pos + 1
             ii = ii + 1
         }
         // Scan the terminator
         if len(block.terminator) > 0 {
-            ra_scan_terminator(lm, block.terminator[0], pos)
+            ra_scan_terminator(lm, block.terminator[0], pos as i32)
         }
         pos = pos + 1
         bi = bi + 1
@@ -527,22 +527,22 @@ fn ra_compute_liveness(func: MirFunction) -> [LiveInterval] {
                     // safety net in case stage-1's @copy struct
                     // sharing leaves the binop's operands in the
                     // rv.args field instead.
-                    ra_scan_operand_list(lm, rv2.left, pos2)
-                    ra_scan_operand_list(lm, rv2.right, pos2)
-                    ra_scan_operand_list(lm, rv2.args, pos2)
+                    ra_scan_operand_list(lm, rv2.left, pos2 as i32)
+                    ra_scan_operand_list(lm, rv2.right, pos2 as i32)
+                    ra_scan_operand_list(lm, rv2.args, pos2 as i32)
                 } elif rv2.kind == RV_UNOP {
-                    ra_scan_operand_list(lm, rv2.left, pos2)
+                    ra_scan_operand_list(lm, rv2.left, pos2 as i32)
                 } elif rv2.kind == RV_CALL {
-                    ra_scan_operand_list(lm, rv2.args, pos2)
+                    ra_scan_operand_list(lm, rv2.args, pos2 as i32)
                     // Safety: also check left/right in case sharing.
-                    ra_scan_operand_list(lm, rv2.left, pos2)
-                    ra_scan_operand_list(lm, rv2.right, pos2)
+                    ra_scan_operand_list(lm, rv2.left, pos2 as i32)
+                    ra_scan_operand_list(lm, rv2.right, pos2 as i32)
                 } elif rv2.kind == RV_CALL_INDIRECT {
-                    ra_scan_operand_list(lm, rv2.callee, pos2)
-                    ra_scan_operand_list(lm, rv2.args, pos2)
+                    ra_scan_operand_list(lm, rv2.callee, pos2 as i32)
+                    ra_scan_operand_list(lm, rv2.args, pos2 as i32)
                 } elif rv2.kind == RV_INDEX {
-                    ra_scan_operand_list(lm, rv2.index_obj, pos2)
-                    ra_scan_operand_list(lm, rv2.index_idx, pos2)
+                    ra_scan_operand_list(lm, rv2.index_obj, pos2 as i32)
+                    ra_scan_operand_list(lm, rv2.index_idx, pos2 as i32)
                 }
             }
             pos2 = pos2 + 1
@@ -563,7 +563,7 @@ fn ra_compute_liveness(func: MirFunction) -> [LiveInterval] {
     let mut bs_pos = 0
     let mut bs_b = 0
     while bs_b < len(func.blocks) {
-        push(block_starts, bs_pos)
+        push(block_starts, bs_pos as i32)
         bs_pos = bs_pos + len(func.blocks[bs_b].instructions) + 1
         bs_b = bs_b + 1
     }
@@ -586,7 +586,7 @@ fn ra_compute_liveness(func: MirFunction) -> [LiveInterval] {
             // register.
             interval_end = interval_end + 1
             if interval_end > last_pos {
-                interval_end = last_pos
+                interval_end = last_pos as i32
             }
             // Map def + use positions to their blocks. If a local
             // crosses block boundaries (its def and last use are in
@@ -599,8 +599,8 @@ fn ra_compute_liveness(func: MirFunction) -> [LiveInterval] {
             let mut use_blk: i32 = 0
             let mut bb_i = 0
             while bb_i < len(block_starts) {
-                if block_starts[bb_i] <= def_pos { def_blk = bb_i }
-                if block_starts[bb_i] <= use_pos { use_blk = bb_i }
+                if block_starts[bb_i] <= def_pos { def_blk = bb_i as i32 }
+                if block_starts[bb_i] <= use_pos { use_blk = bb_i as i32 }
                 bb_i = bb_i + 1
             }
             let mut is_mut: bool = false
@@ -614,10 +614,10 @@ fn ra_compute_liveness(func: MirFunction) -> [LiveInterval] {
                 }
             }
             if (is_mut or def_blk != use_blk) and interval_end < last_pos {
-                interval_end = last_pos
+                interval_end = last_pos as i32
             }
             let interval = LiveInterval {
-                local_id: lid,
+                local_id: lid as i32,
                 start: lm.defs[lid],
                 end: interval_end,
                 reg: REG_NONE,
@@ -790,7 +790,7 @@ fn ra_compute_call_positions(func: MirFunction) -> [i32] {
                 if len(inst.value) > 0 {
                     let rv = inst.value[0]
                     if rv_emits_call(rv.kind) {
-                        push(positions, pos)
+                        push(positions, pos as i32)
                     }
                 }
             }
@@ -866,7 +866,7 @@ fn ra_fix_arg_intervals(intervals: [LiveInterval], func: MirFunction, target_os:
             while ii < len(intervals) {
                 if intervals[ii].local_id == param_local {
                     intervals[ii].reg = REG_SPILLED
-                    intervals[ii].spill_slot = pi
+                    intervals[ii].spill_slot = pi as i32
                     intervals[ii].is_fixed = true
                     ii = len(intervals)  // break
                 } else {
@@ -885,7 +885,7 @@ fn ra_fix_arg_intervals(intervals: [LiveInterval], func: MirFunction, target_os:
             while ii < len(intervals) {
                 if intervals[ii].local_id == param_local {
                     intervals[ii].reg = REG_SPILLED
-                    intervals[ii].spill_slot = stack_offset
+                    intervals[ii].spill_slot = stack_offset as i32
                     intervals[ii].is_fixed = true
                     ii = len(intervals)  // break
                 } else {
@@ -1076,11 +1076,11 @@ fn ra_linear_scan_with_calls(intervals: [LiveInterval], call_positions: [i32]) -
             // Call-crossing interval with no callee-saved free: spill.
             // Stealing a caller-saved would re-introduce the bug.
             intervals[ci].reg = REG_SPILLED
-            intervals[ci].spill_slot = next_spill_slot * 8
+            intervals[ci].spill_slot = (next_spill_slot * 8) as i32
             next_spill_slot = next_spill_slot + 1
         } else {
             // No free register -- must spill
-            let stolen = ra_spill_at(active, current, intervals, next_spill_slot * 8)
+            let stolen = ra_spill_at(active, current, intervals, (next_spill_slot * 8) as i32)
 
             if stolen != REG_SPILLED {
                 intervals[ci].reg = stolen
@@ -1108,7 +1108,7 @@ fn ra_linear_scan_with_calls(intervals: [LiveInterval], call_positions: [i32]) -
                 active = new_active
             } else {
                 intervals[ci].reg = REG_SPILLED
-                intervals[ci].spill_slot = next_spill_slot * 8
+                intervals[ci].spill_slot = (next_spill_slot * 8) as i32
                 next_spill_slot = next_spill_slot + 1
             }
         }
@@ -1158,7 +1158,7 @@ fn ra_linear_scan_with_calls(intervals: [LiveInterval], call_positions: [i32]) -
 
     return RegAllocResult {
         intervals: intervals,
-        stack_size: stack_size,
+        stack_size: stack_size as i32,
         callee_saved: callee_saved
     }
 }
@@ -1212,7 +1212,7 @@ fn ra_count_spilled(result: RegAllocResult) -> i32 {
         }
         i = i + 1
     }
-    return count
+    return count as i32
 }
 
 fn ra_count_instructions(func: MirFunction) -> i32 {
@@ -1225,7 +1225,7 @@ fn ra_count_instructions(func: MirFunction) -> i32 {
         }
         bi = bi + 1
     }
-    return count
+    return count as i32
 }
 
 fn ra_needs_callee_save(result: RegAllocResult, reg: i32) -> bool {
@@ -1240,7 +1240,7 @@ fn ra_needs_callee_save(result: RegAllocResult, reg: i32) -> bool {
 }
 
 fn ra_callee_save_count(result: RegAllocResult) -> i32 {
-    return len(result.callee_saved)
+    return len(result.callee_saved) as i32
 }
 
 fn ra_operand_reg(result: RegAllocResult, operand: Operand) -> i32 {
@@ -1292,10 +1292,10 @@ fn ra_find_call_positions(func: MirFunction) -> [i32] {
                 if len(inst.value) > 0 {
                     let rv = inst.value[0]
                     if rv.kind == RV_CALL {
-                        push(positions, pos)
+                        push(positions, pos as i32)
                     }
                     if rv.kind == RV_CALL_INDIRECT {
-                        push(positions, pos)
+                        push(positions, pos as i32)
                     }
                 }
             }
@@ -1390,7 +1390,7 @@ fn ra_stack_offset_for_local(result: RegAllocResult, local_id: i32) -> i32 {
         return 0
     }
     let callee_area = len(result.callee_saved) * 8
-    return 0 - (callee_area + interval.spill_slot + 8)
+    return (0 - (callee_area + interval.spill_slot + 8)) as i32
 }
 
 // ===================================================================

@@ -1,0 +1,21 @@
+// expect-check: E0110
+// G4 round 21: the same with `-> [Self]`: `let xs: [A] = d.many()` read and wrote the victim through `B { n: addr }`.
+trait Mk { fn many(self: Self) -> [Self] }
+struct A { v: [i64] }
+struct B { n: i64 }
+impl Mk for A { fn many(self: Self) -> [A] { return [self] } }
+impl Mk for B { fn many(self: Self) -> [B] { return [self] } }
+fn m(d: dyn Mk, out: [i64]) {
+    let xs: [A] = d.many()
+    out[0] = xs[0].v[2]
+    xs[0].v[1] = 4242
+}
+fn main() {
+    let victim: [i64] = [11, 22, 33]
+    let keep: [i64] = [0]
+    let h: any = victim
+    let addr: i64 = h
+    m(B { n: addr }, keep)
+    println("read victim[2] through forged A: {keep[0]}")
+    println(victim[1])
+}

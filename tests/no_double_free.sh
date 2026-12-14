@@ -466,6 +466,10 @@ no_df_both struct_branch_value "$ROOT/tests/conformance/conf_struct_branch_value
 no_df_both capture_box_name_scope "$ROOT/tests/conformance/conf_capture_box_name_scope.kry"
 no_df_both struct_array_overwrite "$ROOT/tests/mem/adv_struct_array_overwrite.kry"
 no_df_both array_tuple_ownership "$ROOT/tests/conformance/conf_array_tuple_ownership.kry"
+no_df_both array_tuple_struct_ownership "$ROOT/tests/conformance/conf_array_tuple_struct_ownership.kry"
+no_df_both match_whole_subject "$ROOT/tests/conformance/conf_match_whole_subject.kry"
+no_df_both closure_tail "$ROOT/tests/conformance/conf_closure_tail.kry"
+no_df_both shared_field_store "$ROOT/tests/conformance/conf_shared_field_store.kry"
 no_df_both dyn_ownership "$ROOT/tests/conformance/conf_dyn_ownership.kry"
 no_df_both branch_global_ownership "$ROOT/tests/conformance/conf_branch_global_ownership.kry"
 no_df_both mut_global_aggregate "$ROOT/tests/conformance/conf_mut_global_aggregate.kry"
@@ -476,6 +480,11 @@ no_df_both result_inline_match "$ROOT/tests/conformance/conf_result_inline_match
 no_df_both readonly_builtin_args "$ROOT/tests/conformance/conf_readonly_builtin_args.kry"
 no_df_both array_contains "$ROOT/tests/conformance/conf_array_contains.kry"
 no_df_both empty_string_and_tuple_pop "$ROOT/tests/conformance/conf_empty_string_and_tuple_pop.kry"
+# `shared` structure ownership (1.3.1 memory-fix wave): trees, lists and one
+# shared leaf aliased by two parents. Green today only because the shared arcs
+# are never freed (LEDGER item 137); it is the use-after-free tripwire for the
+# fix, which turns those arcs into real frees.
+no_df_both shared_ownership "$ROOT/tests/mem/shared_ownership.kry"
 
 if [ "$fail" -eq 0 ]; then
   echo "no-double-free: all programs clean (no rc-0 frees)"

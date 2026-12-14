@@ -1,0 +1,22 @@
+// expect-out: 800001 0
+// G4 round 33 (OK case): a closure growing its captured array (`xs = push(xs, v)`) and shared by
+// 4 spawned threads is serialized under its lock: no push is lost (the closure owns
+// its moved capture: the outer `xs` stays empty).
+fn main() {
+    let mut xs: [i64] = []
+    let add = |v: i64| { xs = push(xs, v)
+        return len(xs) }
+    let ch = chan()
+    for t in range(0, 4) {
+        spawn {
+            for k in range(0, 200000) {
+                add(7)
+            }
+            send(ch, 1)
+        }
+    }
+    for t in range(0, 4) {
+        recv(ch)
+    }
+    println(to_string(add(7)) + " " + to_string(len(xs)))
+}

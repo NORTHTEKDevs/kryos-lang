@@ -1,0 +1,5 @@
+fn lst<T>(xs: [T]) -> T { return xs[0] }
+fn main() {
+ let r: u8 = lst([300, 1])
+ println("{r}")
+}

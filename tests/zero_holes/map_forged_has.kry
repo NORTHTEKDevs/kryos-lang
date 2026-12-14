@@ -1,0 +1,6 @@
+// expect-check: E0100
+// G4-V2: map_has took any value as the map; `map_has(4096, 1)` segfaulted.
+fn main() {
+    let x = map_has(4096, 1)
+    println(x)
+}

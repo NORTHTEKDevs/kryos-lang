@@ -67,10 +67,7 @@ pub extern "C" fn kryos_tcp_connect(host_ptr: *const u8, host_len: usize, port: 
         return -1;
     }
     let host = unsafe { std::slice::from_raw_parts(host_ptr, host_len) };
-    let host = match std::str::from_utf8(host) {
-        Ok(s) => s,
-        Err(_) => return -1,
-    };
+    let host = kryos_rt::string::utf8_or_panic(host);
 
     let addr = format!("{host}:{port}");
     // On a coop task, connect off the baton so sibling async tasks run while
@@ -90,10 +87,7 @@ pub extern "C" fn kryos_tcp_bind(host_ptr: *const u8, host_len: usize, port: u16
         return -1;
     }
     let host = unsafe { std::slice::from_raw_parts(host_ptr, host_len) };
-    let host = match std::str::from_utf8(host) {
-        Ok(s) => s,
-        Err(_) => return -1,
-    };
+    let host = kryos_rt::string::utf8_or_panic(host);
 
     let addr = format!("{host}:{port}");
     match TcpListener::bind(&addr) {
@@ -377,9 +371,9 @@ pub extern "C" fn kryos_tcp_try_accept(listener_fd: i64) -> i64 {
 
 /// Non-blocking recv. Returns:
 ///   > 0  : bytes actually read (data is in the returned string)
-///     0  : EOF (peer closed) OR no data ready (would-block)
-///   -1   : error
-/// Use tcp_recv_status() to disambiguate 0.
+/// > 0  : EOF (peer closed) OR no data ready (would-block)
+/// > -1   : error
+/// > Use tcp_recv_status() to disambiguate 0.
 ///
 /// For now we encode would-block as an empty string + a thread-local flag;
 /// callers can simply retry on empty until they want to time out.
@@ -447,10 +441,7 @@ pub extern "C" fn kryos_poll_readable(fds_arr: *const i64, n_fds: i64, timeout_m
                         let _ = clone.set_nonblocking(true);
                         let mut peek = [0u8; 1];
                         // peek without consuming
-                        match clone.peek(&mut peek) {
-                            Ok(n) if n > 0 => true,
-                            _ => false,
-                        }
+                        matches!(clone.peek(&mut peek), Ok(n) if n > 0)
                     } else { false }
                 }
                 Some(SocketEntry::Listener(_)) => true, // listeners reported as ready; caller uses try_accept

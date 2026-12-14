@@ -1,0 +1,27 @@
+// expect-out: 23 | 33 | 63 | 73 | 93 | 83 | 163 | 13
+// G4 round 49: closures pushed in a loop see every assignment form of the outer scalar (R48-3).
+fn main() {
+    let mut x: i64 = 1
+    let mut fs: [fn() -> i64] = []
+    let mut i = 0
+    while i < 3 {
+        fs = push(fs, || -> i64 { return x * 10 + i })
+        i = i + 1
+    }
+    x = 2
+    println(fs[0]())
+    x += 1
+    println(fs[1]())
+    x *= 2
+    println(fs[2]())
+    x = if x > 0 { 7 } else { 8 }
+    println(fs[0]())
+    x = match x { 7 => 9, _ => 0 }
+    println(fs[1]())
+    x -= 1
+    println(fs[2]())
+    x = x * 2
+    println(fs[0]())
+    x %= 5
+    println(fs[0]())
+}

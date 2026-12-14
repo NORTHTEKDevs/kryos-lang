@@ -1,0 +1,8 @@
+// expect-check: E0100
+// G4 round 3: `unwrap` of a `Result<i64, str>` (declared `-> any`) bound to an array.
+use std::result::{Result, Ok, unwrap}
+fn main() {
+    let r: Result<i64, str> = Ok(4096)
+    let a: [i64] = unwrap(r)
+    println(a[0])
+}

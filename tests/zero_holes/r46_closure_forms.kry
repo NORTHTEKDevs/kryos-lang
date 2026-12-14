@@ -1,0 +1,19 @@
+// expect-out: 1 2 3 4
+// G4 round 46: block / `if` tails of closures over captures and parameters are copies like `|| a`.
+@capabilities(all)
+fn main() {
+    let a: [i64] = [1, 2, 3, 4]
+    let k1 = || { return if true { a } else { [0] } }
+    let k2 = || { { a } }
+    let k3 = || if true { a } else { [0] }
+    let k4 = |q: [i64]| { if true { q } else { [0] } }
+    let mut c1 = k1()
+    c1[0] = 91
+    let mut c2 = k2()
+    c2[1] = 92
+    let mut c3 = k3()
+    c3[2] = 93
+    let mut c4 = k4(a)
+    c4[3] = 94
+    println(to_string(a[0]) + " " + to_string(a[1]) + " " + to_string(a[2]) + " " + to_string(a[3]))
+}

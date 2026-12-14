@@ -1,0 +1,12 @@
+// expect-out: 2 | x2
+// G4 round 43: a map literal stored a NAMED str / array / map value (a local, a
+// parameter) as a bit copy; the map's free released what the owner still read.
+fn main() {
+    let xs = ["x" + to_string(2), "y"]
+    if true {
+        let m: map<str, [str]> = { "k": xs, "k": xs }
+    }
+    let junk = ["JJJJJJJJJJJJJJJJJJJJ" + to_string(1), "KKKKKKKKKKKKKKKKKKKKKKK"]
+    println(to_string(len(xs)))
+    println(xs[0])
+}

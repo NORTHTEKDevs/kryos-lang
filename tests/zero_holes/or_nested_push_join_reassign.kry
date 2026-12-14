@@ -1,0 +1,37 @@
+// expect-out: 3 | o5 | q | 3 | m7 | r | 4 | t1 | u | 3 | k2 | v
+// Ownership round R (MS-1): a nested push as an if / match / block value whose
+// outer element reassigns the inner receiver (`push(push(ws, "a"), { ws = .. "b" })`)
+// released the array before the join slot took its reference: the slot held
+// freed memory (empty array / index panic, DOUBLE-FREE under KRYOS_FREE_DIAG).
+fn via_match(k: i64) -> [str] {
+    let mut ws = ["m" + to_string(k)]
+    let r = match k {
+        7 => push(push(ws, "a"), { ws = ["r"]  "b" }),
+        _ => ["z"],
+    }
+    println(len(r))
+    println(r[0])
+    return ws
+}
+
+fn main() {
+    let mut ws = ["o" + to_string(5)]
+    let r = if len(ws) > 0 { push(push(ws, "a"), { ws = ["q"]  "b" }) } else { ["z"] }
+    println(len(r))
+    println(r[0])
+    println(join(ws, ","))
+    let w2 = via_match(7)
+    println(w2[0])
+    let mut xs = ["t" + to_string(1)]
+    let r3 = if true { push(push(push(xs, "a"), "b"), { xs = ["u"]  "c" }) } else { xs }
+    println(len(r3))
+    println(r3[0])
+    println(xs[0])
+    let mut ys = ["k" + to_string(2)]
+    ys = if true { push(push(ys, "a"), { ys = ["v"]  "b" }) } else { ys }
+    println(len(ys))
+    println(ys[0])
+    let mut zs = ["v"]
+    let r5 = { { push(push(zs, "a"), { zs = ["w"]  "b" }) } }
+    println(r5[0])
+}

@@ -1,0 +1,7 @@
+// expect-rc: 101
+// expect-err: from_timestamp
+// G4 round 33: a year past i32 wrapped through `as i32` (printed -1126091476-...).
+use std::datetime::{format_timestamp}
+fn main() {
+    println(format_timestamp(100000000000000000))
+}

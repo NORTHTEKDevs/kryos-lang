@@ -1,0 +1,10 @@
+// expect-out: D=2.5 x=5
+// G4 round 37: an `f64` global initialized by a call read garbage on AOT.
+fn half() -> f64 {
+    return 2.5
+}
+let D = half()
+fn main() {
+    let x = D * 2.0
+    println("D={D} x={x}")
+}

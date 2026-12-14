@@ -1,0 +1,17 @@
+// Measured 2026-12-12 on closeout/zero-holes 145b8360 (JIT = kryos run, CL = kryos build, LL = kryos build --release): arrays and strings live grow 200 per 200 calls on JIT, CL and LL; 202 MB live at 2,000,000 calls.
+// EXPECTED: flat RSS over 2,000,000 iterations.
+// ACTUAL (LEDGER 14591, round T verifier leak "map_delete key / value"): the deleted entry's key and value are not released. Leak only.
+fn run(i: i64) -> i64 {
+    let mut m: map<str, [i64]> = {"a": [i], "b": [i, i]}
+    m = map_delete(m, "a")
+    return len(m)
+}
+fn main() {
+    let mut i = 0
+    let mut tot = 0
+    while i < 2000000 {
+        tot = tot + run(i)
+        i = i + 1
+    }
+    println(tot)
+}

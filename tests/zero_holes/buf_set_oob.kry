@@ -1,0 +1,8 @@
+// expect-rc: 98
+// expect-err: buffer index out of bounds: index 10 but length is 0
+// buf_set_byte skipped an out-of-range write silently.
+fn main() {
+    let b = buf_new(4)
+    buf_set_byte(b, 10, 7)
+    println("not reached")
+}

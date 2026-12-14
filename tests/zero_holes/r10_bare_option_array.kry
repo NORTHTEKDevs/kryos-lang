@@ -1,0 +1,15 @@
+// expect-check: E0110
+// G4 round 10: `[Option]` into `[Option<[i64]>]`.
+use std::option::{Option, Some, None}
+
+fn mk() -> [Option] {
+    return [Option.Some(305419896)]
+}
+
+fn main() {
+    let xs: [Option<[i64]>] = mk()
+    match xs[0] {
+        Some(a) => println(len(a)),
+        None => println("none"),
+    }
+}

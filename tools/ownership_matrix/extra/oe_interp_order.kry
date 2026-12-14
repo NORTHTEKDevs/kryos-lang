@@ -1,0 +1,37 @@
+// Ownership round E (OE-1): an interpolated string reads a plain-local part before a later
+// part that reassigns the local runs (left to right, like `+`).
+fn body(n: i64) -> i64 {
+    let mut s = "old" + to_string(n)
+    let b = "{s}{ if true { s = "new" + to_string(n)  "-x" } else { "" } }"
+    let mut k = n
+    let c = "{k}/{ if true { k = 7  "z" } else { "" } }"
+    let mut r = 0
+    if b == "old" + to_string(n) + "-x" {
+        r = r + 1
+    }
+    if c == to_string(n) + "/z" {
+        r = r + 10
+    }
+    if s == "new" + to_string(n) {
+        r = r + 100
+    }
+    if k == 7 {
+        r = r + 1000
+    }
+    return r
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    println(total)
+}

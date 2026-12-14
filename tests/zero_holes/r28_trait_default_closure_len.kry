@@ -1,0 +1,15 @@
+// expect-check: E0100
+// G4 round 28: `|a| len(a)` on an integer inside a trait default method (segfault).
+trait T1 {
+    fn v(self: Self) -> i64
+    fn w(self: Self) -> i64 {
+        let f = |a| len(a)
+        return f(self.v())
+    }
+}
+struct S { k: i64 }
+impl T1 for S { fn v(self: S) -> i64 { return self.k } }
+fn main() {
+    let s = S { k: 5 }
+    println(s.w())
+}

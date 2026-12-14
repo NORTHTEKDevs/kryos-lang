@@ -1,0 +1,13 @@
+// expect-check: E0100
+// G4 round 23: an impl taking `dyn Q` where the trait declares `dyn Sh` dispatched through the wrong vtable.
+trait Sh { fn area(self: Self) -> i64 }
+struct A { v: i64, s: str }
+impl Sh for A { fn area(self: A) -> i64 { return self.v + len(self.s) } }
+struct B { w: i64 }
+impl Sh for B { fn area(self: B) -> i64 { return self.w * 10 } }
+fn mka() -> A { return A { v: 7, s: "xy" } }
+trait Q { fn q(self: Self) -> i64 }
+impl Q for B { fn q(self: B) -> i64 { return 5 } }
+trait T2 { fn put(self: Self, d: dyn Sh) -> i64 }
+impl T2 for B { fn put(self: B, d: dyn Q) -> i64 { return d.q() } }
+fn main() { let x: dyn T2 = B { w: 1 }  let d: dyn Sh = mka()  println(x.put(d)) }

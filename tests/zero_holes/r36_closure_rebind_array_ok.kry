@@ -1,0 +1,16 @@
+// expect-out: 5 | 0
+// G4 round 36: a closure that rebinds an array of scalars owns a real copy of it, so it may run
+// on another thread.
+fn main() {
+    let mut xs: [i64] = [0, 0]
+    let f = |v: i64| {
+        xs[0] = v
+        return xs[0]
+    }
+    let ch = chan()
+    spawn {
+        send(ch, f(5))
+    }
+    println(to_string(recv(ch)))
+    println(to_string(xs[0]))
+}

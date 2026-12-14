@@ -1,0 +1,23 @@
+// expect-check: E0110
+// G4 round 35: the closure handed to a spawning function inside a struct literal: segfault.
+struct H { f: fn(i64) -> i64 }
+fn run(h: H, ch: i64) {
+    spawn {
+        for k in range(0, 200000) {
+            h.f(k)
+        }
+        send(ch, 1)
+    }
+}
+fn main() {
+    let mut m: map<i64, i64> = {0: 0}
+    let a = |v: i64| { m[v * 2 + 1] = v
+        return 0 }
+    let ch = chan()
+    run(H { f: a }, ch)
+    for k in range(0, 200000) {
+        m[k * 2] = k
+    }
+    recv(ch)
+    println(to_string(len(m)))
+}

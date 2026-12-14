@@ -1,0 +1,8 @@
+// expect-check: E0100
+// An `any` has no runtime tag: `contains` took the str path and read each
+// array element as a string handle (segfault, A7).
+fn has(a: any, v: str) -> bool { return contains(a, v) }
+fn main() {
+    let xs: [i64] = [1234567890123]
+    println("{has(xs, "x")}")
+}

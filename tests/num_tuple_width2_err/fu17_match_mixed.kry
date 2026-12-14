@@ -1,0 +1,10 @@
+// expect: E0100
+// expect-msg: different integer types .* annotate
+// expect-count: 1
+// Follow-up 17: match arms of two different integer types, any order, ask for an annotation.
+fn main() {
+    let b: u8 = 2
+    let c: i32 = 9
+    let m = match b { 0 => 1, 1 => c, _ => b }
+    println("{m}")
+}

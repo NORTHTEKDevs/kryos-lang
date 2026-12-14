@@ -1,0 +1,24 @@
+// expect-check: E0110
+// G4 round 35: a map-writing closure sent to an actor handler ran on the actor's thread while main wrote the map: segfault.
+actor W {
+    n: i64
+    fn go(self, f: fn(i64) -> i64, reply: i64) {
+        for k in range(0, 200000) {
+            f(k)
+        }
+        send(reply, 1)
+    }
+}
+fn main() {
+    let mut m: map<i64, i64> = {0: 0}
+    let a = |v: i64| { m[v * 2 + 1] = v
+        return 0 }
+    let w = W()
+    let ch = chan()
+    w.go(a, ch)
+    for k in range(0, 200000) {
+        m[k * 2] = k
+    }
+    recv(ch)
+    println(to_string(len(m)))
+}

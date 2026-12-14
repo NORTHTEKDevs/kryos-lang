@@ -1,0 +1,9 @@
+// expect-check: E0110
+// Ownership round V (own probe): `to_string(r)` of a reference gave its address.
+fn show(r: &i64) -> str {
+    return to_string(r)
+}
+fn main() {
+    let x = 5
+    println(show(&x))
+}

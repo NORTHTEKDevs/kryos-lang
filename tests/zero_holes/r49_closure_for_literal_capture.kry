@@ -1,0 +1,14 @@
+// expect-out: [1, 2, 3]
+// G4 round 49: the same through `for v in [xs] { return v }` (R48-2).
+fn main() {
+    let xs: [i64] = [1, 2, 3]
+    let f = || -> [i64] {
+        for v in [xs] {
+            return v
+        }
+        return []
+    }
+    let mut a = f()
+    a[0] = 100
+    println(xs)
+}

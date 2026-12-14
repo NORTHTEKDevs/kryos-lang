@@ -10,5 +10,5 @@ fn main() -> i32 {
         }
         i = i + 1
     }
-    return result
+    return result as i32
 }

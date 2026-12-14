@@ -1,0 +1,9 @@
+// expect-out: 4
+// G4 round 17: tuple destructuring of the added parameter was an internal codegen error.
+struct P<A, B> { a: A, b: B }
+impl<A> P<A> { fn get_b_len(self) -> i64 { let (x, y) = self.b
+    return len(y) } }
+fn main() {
+    let p = P { a: 1.5, b: (1, "four") }
+    println(to_string(p.get_b_len()))
+}

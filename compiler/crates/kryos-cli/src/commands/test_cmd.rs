@@ -16,8 +16,10 @@ use kryos_test_runner::{
 
 /// Report format selector for `kryos test`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default)]
 pub enum OutputFormat {
     /// Human-readable colored output (the historical default).
+    #[default]
     Pretty,
     /// One JSON object per line, suitable for CI pipelines and IDE integration.
     Json,
@@ -58,11 +60,6 @@ impl Default for TestOptions {
     }
 }
 
-impl Default for OutputFormat {
-    fn default() -> Self {
-        OutputFormat::Pretty
-    }
-}
 
 /// Execute the test command with the given options.
 pub fn execute(opts: TestOptions) -> Result<(), String> {

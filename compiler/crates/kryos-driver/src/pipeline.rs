@@ -13,7 +13,7 @@ use kryos_lexer::Lexer;
 use kryos_mir::MirModule;
 use kryos_ownership::analyze_ownership;
 use kryos_parser::{parse, parse_with_diagnostics};
-use kryos_types::type_check;
+use kryos_types::type_check_elaborated;
 
 use crate::build_cache::{self, CacheContext, CacheKey};
 use crate::config::{BuildConfig, BuildMode, OutputType};
@@ -44,6 +44,27 @@ fn raw_memory_diags(module: &kryos_ast::Module, path: &Path) -> Vec<Diagnostic> 
             ));
             moved.code = d.code;
             moved.notes = d.notes;
+            diags.push(moved);
+        }
+    }
+    diags
+}
+
+/// Gates on the USER's own source, run on the parsed root module and every
+/// non-stdlib module it imports before declarations are merged: direct raw
+/// memory use (`raw_memory_diags`) and declarations that take a reserved
+/// compiler/runtime name (`kryos_types::reserved_name_diagnostics`, E0509).
+fn user_module_diags(module: &kryos_ast::Module, path: &Path) -> Vec<Diagnostic> {
+    let mut diags = raw_memory_diags(module, path);
+    diags.extend(kryos_types::reserved_name_diagnostics(module));
+    for (module_path, imported) in resolve::user_modules_in_import_graph(module, path) {
+        for d in kryos_types::reserved_name_diagnostics(&imported) {
+            let mut moved = Diagnostic::error(format!(
+                "{} -- in imported module `{}`",
+                d.message,
+                module_path.display()
+            ));
+            moved.code = d.code;
             diags.push(moved);
         }
     }
@@ -384,7 +405,7 @@ impl CompileResult {
 /// also invoke the backend. Otherwise, compilation stops after MIR.
 ///
 /// When called without a backend (the common case during early development),
-/// the pipeline still validates the source and produces MIR — it just cannot
+/// the pipeline still validates the source and produces MIR - it just cannot
 /// emit object code or LLVM IR.
 pub fn compile_file(path: &Path, config: &BuildConfig) -> CompileResult {
     compile_file_with_backend(path, config, None)
@@ -479,7 +500,7 @@ fn compile_file_impl(
         }
     };
 
-    // 5. Module import resolution — resolve `use` declarations and merge
+    // 5. Module import resolution - resolve `use` declarations and merge
     //    imported declarations into the main module's AST.
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut visited = HashSet::new();
@@ -490,7 +511,7 @@ fn compile_file_impl(
     // are merged, so the stdlib stays the trusted computing base. See
     // raw_memory_diags and check_raw_memory_direct for why the requirement
     // must not propagate.
-    let raw_mem_diags = raw_memory_diags(&module, path);
+    let raw_mem_diags = user_module_diags(&module, path);
     let has_raw_mem_errors = !raw_mem_diags.is_empty();
     diagnostics.extend(raw_mem_diags);
     if has_raw_mem_errors {
@@ -550,6 +571,8 @@ fn compile_file_impl(
         };
     }
 
+    resolve::isolate_builtin_shadows(&mut module, &mut imported_decls);
+
     // Prepend imported declarations so they are visible during type checking.
     // We insert them before the main module's declarations.
     let mut merged_decls = imported_decls;
@@ -608,8 +631,10 @@ fn compile_module_impl(
 
     // 5. Type check (also collect resolved types for un-annotated lambda params
     //    so MIR can type closure params instead of defaulting them to i64).
-    let (type_diags, lambda_param_types, let_types) =
-        kryos_types::type_check_with_lambda_params(&module);
+    //    The elaborating entry point also rewrites the builtin method calls it
+    //    accepted (`xs.len()` as `len(xs)`) into the ordinary calls they mean, so
+    //    ownership, capabilities and MIR below see exactly the global spelling.
+    let (type_diags, lambda_param_types, let_types) = type_check_elaborated(&mut module);
     let has_type_errors = type_diags.iter().any(|d| d.is_error());
     diagnostics.extend(type_diags);
 
@@ -721,6 +746,15 @@ fn compile_module_impl(
             };
         }
     };
+
+    // 9-pre. One ownership rule for `shared` handles (LEDGER item 137): replace
+    // lowering's per-shape retains / drops of handle locals with exactly the
+    // references each slot owns.
+    kryos_mir::shared_own::own_shared_refs_module(&mut mir);
+
+    // 9-pre-b. An `@copy` struct local that owns its value (copy_own) frees it
+    // at scope exit; free the value an overwrite (`p = P { .. }`) replaces too.
+    kryos_mir::copy_own::drop_overwritten_copies(&mut mir);
 
     // 9a. Populate source_file / source_line on each MIR function from AST spans.
     //     This is what drives accurate panic traces ("file.kry:42" instead of
@@ -844,6 +878,7 @@ fn compile_module_impl(
         // handles it. Run TCO alone here (the other, compile-speed-sensitive
         // passes stay release-only). The Cranelift backend handles the resulting
         // `Goto(bb0)` loop header via a separate setup block (see translate_function).
+        kryos_mir::optimize::dce::remove_unreachable(&mut mir);
         kryos_mir::optimize::tco::optimize_tail_calls(&mut mir);
     }
 
@@ -902,7 +937,7 @@ fn compile_source_impl(
     config: &BuildConfig,
     backend: Option<&dyn Backend>,
 ) -> CompileResult {
-    let diagnostics: Vec<Diagnostic> = Vec::new();
+    let mut diagnostics: Vec<Diagnostic> = Vec::new();
 
     // 2. Source map registration
     let mut source_map = SourceMap::default();
@@ -915,12 +950,15 @@ fn compile_source_impl(
         eprintln!("[kryos] lexer: {} tokens from '{file_name}'", tokens.len());
     }
 
-    // 4. Parse
-    let module = match parse(tokens) {
-        Ok(module) => module,
-        Err(parse_errors) => {
+    // 4. Parse. Keep parser WARNINGS (W0001) as well as errors, as the
+    // file-based pipeline does; `parse` drops them on success.
+    let (parsed_module, parse_diags) = parse_with_diagnostics(tokens);
+    diagnostics.extend(parse_diags);
+    let module = match parsed_module {
+        Some(module) => module,
+        None => {
             return CompileResult {
-                diagnostics: parse_errors,
+                diagnostics,
                 source_map,
                 success: false,
                 output_path: None,
@@ -949,6 +987,13 @@ fn compile_source_impl(
             object_bytes: None,
             llvm_ir: None,
         };
+    }
+    // A program function named like a builtin is renamed here too (no
+    // imports on this path), as the file-based pipeline does.
+    let mut module = module;
+    {
+        resolve::reset_import_origins();
+        resolve::isolate_builtin_shadows(&mut module, &mut []);
     }
 
     // Note: compile_source does not support `use` imports (no file path context).
@@ -1387,7 +1432,7 @@ pub fn check_file(path: &Path) -> (Vec<Diagnostic>, SourceMap) {
     // are merged, so the stdlib stays the trusted computing base. See
     // raw_memory_diags and check_raw_memory_direct for why the requirement
     // must not propagate.
-    let raw_mem_diags = raw_memory_diags(&module, path);
+    let raw_mem_diags = user_module_diags(&module, path);
     diagnostics.extend(raw_mem_diags);
 
     let mut imported_decls = Vec::new();
@@ -1404,6 +1449,8 @@ pub fn check_file(path: &Path) -> (Vec<Diagnostic>, SourceMap) {
         return (diagnostics, source_map);
     }
 
+    resolve::isolate_builtin_shadows(&mut module, &mut imported_decls);
+
     // Merge imported declarations before the main module's declarations.
     let mut merged_decls = imported_decls;
     merged_decls.append(&mut module.declarations);
@@ -1416,8 +1463,8 @@ pub fn check_file(path: &Path) -> (Vec<Diagnostic>, SourceMap) {
     // host in debug mode by default - no BuildConfig is available here).
     kryos_ast::strip_cfg(&mut module, &kryos_ast::CfgContext::for_host(false));
 
-    // Type check
-    diagnostics.extend(type_check(&module));
+    // Type check (and elaborate builtin method calls: see compile_module_impl)
+    diagnostics.extend(type_check_elaborated(&mut module).0);
 
     // Ownership
     let ownership = analyze_ownership(&module);
@@ -1488,7 +1535,7 @@ pub fn check_file_with_options_full(
     // are merged, so the stdlib stays the trusted computing base. See
     // raw_memory_diags and check_raw_memory_direct for why the requirement
     // must not propagate.
-    let raw_mem_diags = raw_memory_diags(&module, path);
+    let raw_mem_diags = user_module_diags(&module, path);
     diagnostics.extend(raw_mem_diags);
 
     let mut imported_decls = Vec::new();
@@ -1505,6 +1552,8 @@ pub fn check_file_with_options_full(
         return (diagnostics, source_map);
     }
 
+    resolve::isolate_builtin_shadows(&mut module, &mut imported_decls);
+
     // Merge imported declarations before the main module's declarations.
     let mut merged_decls = imported_decls;
     merged_decls.append(&mut module.declarations);
@@ -1516,8 +1565,8 @@ pub fn check_file_with_options_full(
     // Strip @cfg(...)-gated decls for the host (debug mode).
     kryos_ast::strip_cfg(&mut module, &kryos_ast::CfgContext::for_host(false));
 
-    // Type check
-    diagnostics.extend(type_check(&module));
+    // Type check (and elaborate builtin method calls: see compile_module_impl)
+    diagnostics.extend(type_check_elaborated(&mut module).0);
 
     // Ownership (skip for self-host bootstrap)
     if !skip_ownership {
@@ -1545,9 +1594,11 @@ pub fn check_source(source: &str, file_name: &str) -> (Vec<Diagnostic>, SourceMa
     let tokens = Lexer::new(source, file_id).tokenize();
 
     // Parse
-    let mut module = match parse(tokens) {
-        Ok(module) => module,
-        Err(parse_errors) => return (parse_errors, source_map),
+    let (parsed_module, parse_diags) = parse_with_diagnostics(tokens);
+    diagnostics.extend(parse_diags);
+    let mut module = match parsed_module {
+        Some(module) => module,
+        None => return (diagnostics, source_map),
     };
 
     // Expand @derive(...) annotations.
@@ -1556,8 +1607,8 @@ pub fn check_source(source: &str, file_name: &str) -> (Vec<Diagnostic>, SourceMa
     // Strip @cfg(...)-gated decls for the host (debug mode).
     kryos_ast::strip_cfg(&mut module, &kryos_ast::CfgContext::for_host(false));
 
-    // Type check
-    diagnostics.extend(type_check(&module));
+    // Type check (and elaborate builtin method calls: see compile_module_impl)
+    diagnostics.extend(type_check_elaborated(&mut module).0);
 
     // Ownership
     let ownership = analyze_ownership(&module);

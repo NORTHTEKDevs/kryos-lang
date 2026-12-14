@@ -1,0 +1,5 @@
+fn pass<T>(x: T) -> T { return x }
+fn main() {
+ let q: u8 = pass([300])[0]
+ println("{q}")
+}

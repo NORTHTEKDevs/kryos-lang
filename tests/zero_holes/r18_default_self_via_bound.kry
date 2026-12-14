@@ -1,0 +1,23 @@
+// expect-check: E0100
+// G4 round 18: the same with the default reached through a bound (`run<S: Sz>(x) { x.go() }`).
+trait Sz {
+    fn sz(self: Self) -> i64
+    fn go(self: Self) -> i64 {
+        let s = self
+        return s.sz()
+    }
+}
+struct Box<T> {
+    v: T,
+}
+impl<T> Sz for Box<T> {
+    fn sz(self: Self) -> i64 {
+        return len(self.v)
+    }
+}
+fn run<S: Sz>(x: S) -> i64 {
+    return x.go()
+}
+fn main() {
+    println(run(Box { v: 77 }))
+}

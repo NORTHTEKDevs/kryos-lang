@@ -1,0 +1,8 @@
+// expect-rc: 98
+// expect-err: call through a null function value
+// G4 round 9: calling a function value read from a missing map key jumped through null (segfault).
+fn main() {
+    let m: map<str, fn(i64) -> i64> = {}
+    let f = m["nope"]
+    println(f(1))
+}

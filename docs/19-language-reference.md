@@ -145,8 +145,25 @@ async fn(str) -> Result<str>  // async function
 
 ### 2.4 References
 
-`&T` is a shared reference; `&mut T` is exclusive. Reference lifetimes
-are inferred - there is no explicit lifetime syntax (today).
+`&T` is a shared reference; `&mut T` is exclusive. There is no lifetime
+syntax; instead a reference is held to the frame that made it. A reference
+may be held only by a plain `let` initialized with `&name` (or with another
+reference binding) and by a parameter declared `&T` / `&mut T`. A reference
+in a return type, struct field, enum payload, module-level value, container,
+tuple, `Option`, closure type (a closure's return type included) or generic
+argument, produced by a block / `if` / `match`, or assigned to an existing
+reference variable is `E0110`. A closure, `spawn` or `parallel for` body that
+names a reference from outside it is `E0110`, and so is `&G` of a
+module-level value (bind it to a local first). While a `let` reference to
+`x` is in scope, or a call argument is `&x`, assigning `x` is `E0110`.
+`*r` gives an independent copy of the value. A generic type parameter cannot
+be a reference: a generic call whose `T` binds to a reference, or to a type
+holding one, is `E0110` at the call (pass the value; parameters are borrows
+already). `&mut` borrows only a variable by name: `&mut xs[0]`, `&mut p.f`
+and `&mut m["k"]` are `E0110` (`&` of a place stays legal and reads a
+snapshot). A reference cannot be printed or compared directly (`println(r)`,
+`to_string(r)`, `assert_eq(r, s)`, `a == b` on references are `E0110`); use
+the value, `*r`.
 
 ### 2.5 Generics
 
@@ -205,7 +222,16 @@ a struct with an array field, `map<str, [i64]>`). The ordering operators
 ### 3.1 Casts
 
 `expr as T` for primitive numeric and pointer conversions. There are no
-implicit conversions. The cast set is:
+implicit conversions between other types, but the checker does accept an integer of one width
+where another integer width is expected (`let w: i64 = u` with `u: u8`, an argument, a return, a field, a tuple element), and
+converts the value at that point (one coercion step, whatever the position: `let`, assignment, argument including the
+`min` / `max` builtins, `return`, closure result, struct / enum / `Option` / `Result` payload, array and map element, nested
+tuple, a tuple that also holds floats, bools or strings): a narrower target truncates, a wider target extends by the SOURCE's
+signedness (`u8` 200 is 200 as an `i64`, `i8` -1 is -1), on both backends. An integer LITERAL that does not fit the narrower
+type it flows into is a compile error, `E0111`, in every one of those positions (`let t: (i32, i32) = (5000000000, 1)`,
+`P { b: 70000 }` for a `u16` field, `return 300` from a `u8` function, `[1, 2, 256]` as `[u8]`, `E.A(300)` for a `u8`
+payload, and a negative literal into an unsigned type); write `300 as u8` when
+truncation is intended. An integer literal that is an operand of a comparison next to a narrow integer operand and does NOT fit that operand's type WIDENS the operation instead of truncating (decision D1): the narrow operand widens to 64 bits with it. In arithmetic (`+ - * / %`) such a literal is `E0111` (v1.4 G1b replaced D1 widening there): `a + 300` with `a: u8` is rejected whatever slot it lands in (`let c: i64 = a + 300`, `let d = a + 300`, `let c: u8 = a + 300`); write `(a as i64) + 300`. A comparison (`a == 300`, `b < 1000`) is evaluated at 64 bits, compares the mathematical values, and never errors (`a == 300` is `false` for any `u8` `a`). The one exception to "a comparison never errors": a comparison of a 64-bit operand against an integer literal that no value of that type can equal (an `i64` operand against a literal above `i64::MAX` or below `i64::MIN`; a `u64` operand against a negative literal or one above `u64::MAX`) is `E0111`, because a 64-bit comparison converts nothing and the answer would be a wrong constant; compare as the other 64-bit type (`x as i64`) or drop the comparison. A literal that FITS the operand's type keeps the operand's width as before (`b + 100` with `b: u8` is a `u8` add, which traps at run time if the sum leaves `u8`, section 8). Bitwise operators, shifts and compound assignment (`a += 300`) have no wider context and stay `E0111`, and so does a literal above `i64::MAX` next to a narrow operand (there is no wider type to widen into). The builtins `min` / `max` follow the same rule: `min(300, a)` and `max(a, 300)` both widen the call (they compare at 64 bits), and the result then flows into its slot with the normal checks (`let x: u8 = min(300, a)` is `E0111`, `let x: i64 = min(300, a)` is `7`). One range rule decides all of this: every integer expression carries the interval of values its literals give it (nested `if` / `match` / blocks of any depth and any `else if` chain length, chained arithmetic such as `a + 1 + 300` or `(a * 2) + 300`, a generic call through a container such as `lst([300, 1])`), and the slot check compares that interval to the slot type; an expression too deep to range-check is rejected, never passed. A literal reaching a slot through a block tail, an `if` / `match` arm or a generic call that returns its argument's type (`let x: u8 = if c { 300 } else { 1 }`, `{ 300 }`, `g(300)` with `fn g<T>(x: T) -> T`) is checked against that slot like any other. A literal above `i64::MAX` into an `i64` slot is `E0111` too (`-9223372036854775808` is `i64::MIN` and still compiles); nothing wraps silently. CONSTANT FOLDING (F1): when EVERY operand of an operation is a known constant (an integer literal, a negated literal, a nested constant operation, `abs` / `min` / `max` of constants, free or method form), the compiler computes the exact value with the language's runtime semantics instead of an interval: `+ - *`, `/` (truncates toward zero), `%` (the remainder takes the sign of the dividend: `-7 % 3` is `-1`, `7 % -3` is `1`), unary minus, `<<`, `>>` (arithmetic), `& | ^`, `abs`, `min`, `max`. Each operation is folded in the type the generated code computes it in, with checked arithmetic in that type, so the folded value is exactly what runs. In a u64 context - the value lands in a `u64` slot (`let`, parameter, return, struct field, array element), or the other operand of the operation or comparison it feeds is a varying `u64` - and with no negated constant in it, it is a u64 operation: checked u64 arithmetic (`/` and `%` unsigned, `>>` logical), and the compiler replaces the operation by its value, so every backend computes exactly that value (`let x: u64 = 18446744073709551615 / 2` is `9223372036854775807`, `18446744073709551615 % 10` is `5`, `18446744073709551615 >> 60` is `15`, `9223372036854775808 + 1` is `9223372036854775809`, and `x + 18446744073709551615 / 2` with `x: u64` adds `9223372036854775807`). Anywhere else it is an i64 operation, checked i64 arithmetic: an `i64` slot, a narrower slot (narrow integers compute constants in 64-bit slots, D1), an unannotated `let`, a `println` argument, and any constant expression with a negated constant in it (`let x: u64 = -(5) + 10` is the i64 value `5`). Every step is checked, so folding cannot panic or grow with the length of the expression. Only an operand that can actually vary is a range, and `%` by it is bounded by the dividend's own range when that is smaller (`x % 300` with `x: u8` is `0..=255`). So `let x: u8 = 1000 % 300` is `100`, `(1000 % 300) + 100` is `200`, `min(200, 300)` and `abs(-100)` into a `u8` compile, and `min(250, 100) + 100` is `200`. The exact value is judged where it lands, as above. Constants are never wrapped silently. `E0115` ("this arithmetic operation will overflow", "divides by zero", "shift amount out of range") is any step with no value in the operation's type: i64 overflow (`9223372036854775807 + 1`, `(9223372036854775807 + 9223372036854775807) / 2`, `let x: u8 = (9223372036854775807 + 1) % 10`, `4611686018427387904 * 2`, `-9223372036854775808 - 1`, `-9223372036854775808 / -1`, `-9223372036854775808 % -1`, `-(-9223372036854775807 - 1)`, `abs(-9223372036854775808)`), u64 overflow and underflow (`18446744073709551615 + 1`, `9223372036854775808 * 2`, `let x: u64 = 0 - 1`, `let x: u64 = 5 - 6 + 10`), a division or remainder by the constant zero (`5 / 0`, `100 / (3 - 3)`), a shift amount outside `0..=63` (`1 << 64`, `8 >> 64`) and a shift that pushes set bits out of the 64-bit word (`5 << 62`). `E0111` is an operand that is not a value of the operation's type (a literal above `i64::MAX` in an i64 operation: `let x: i64 = (18446744073709551615 - 1) / 2`, `let x: u8 = 9223372036854775808 % 10`, `let x = 18446744073709551615 / 2`) and a result that has a value but does not fit its slot (`let x: u8 = 1 << 8`, which is `256`; `let x: u8 = (1 << 63) % 10`, which is `-8`). Shifts check their amount as in Rust, and in addition no set bit may leave the 64-bit word; the result is the 64-bit pattern read in the operation's type, so Narrow constants follow the same rule in their own type (follow-up 10): `(255 as u8) + 1`, `(0 as u8) - 1`, `(16 as u8) * 16` and a top-level `let B: u8 = 200` then `B + 100` are E0115, in-range results keep their value, a left shift fails only when it drops a set bit (`(1 as i8) << 7` is `-128`, `(3 as i8) << 7` is E0115) and a chain such as `(1 as u8) << 4 << 4` folds step by step. `1 << 63` is `i64::MIN` as an i64 operation (`(1 << 63) >> 60` is `-8`, `((1 << 63) >> 60) + 9223372036854775800` is `9223372036854775792`, `let x: i32 = (1 << 63) / 4294967296` is `-2147483648`) and `9223372036854775808` as a u64 operation (`let x: u64 = (1 << 63) >> 60` is `8`), and `3 << 62` is a valid `i64` (`-4611686018427387904`); a shift amount literal outside the shifted operand's range (`a << 300` with `a: u8`) is `E0111` like any other literal operand. MATCH GUARDS, TOP-LEVEL CONSTANTS, GENERIC CALLS AND SHIFT AMOUNTS (finish item A5, follow-up 8). A match guard is an expression like any other: it is type-checked with the pattern's bindings in scope with their types, it must be `bool` (`n if n + 1 =>` is `E0100`), an undefined name in it is `E0102`, and these range and folding rules apply inside it (`n if n < 18446744073709551615 / 2` with `n: u64` folds as u64; `n if n < 9223372036854775807 + 1` with `n: i64` is `E0115`; `n if n < 18446744073709551615` with `n: i64` is `E0111`). A top-level constant keeps its declared type wherever it is used: with `let K: u64 = 18446744073709551615`, `K / 2` is `9223372036854775807`, `K % 10` is `5`, `K >> 60` is `15` and `K > 5` is `true`, exactly as for a local; arithmetic on such a constant is folded and checked exactly in its declared type (`K + 1` with `K = 18446744073709551615`, `I + 1` with `I = 9223372036854775807` and `Z - 1` with `let Z: u64 = 0` are `E0115`, `K - 1` and `K / 2` keep their values), negating a constant `u64` (`-K`, `-(5 as u64)`) is `E0115`, shifting a constant `u8` / `u16` / `u32` left so a set bit leaves its width (`(1 as u8) << 8`) is `E0115`, the `u64` slot reaches a constant through nested generic calls at any depth, and a narrow integer compared with a constant outside its range (`x < 300` with `x: u8`) is a compile-time warning that the result is always true or false; a `u8` / `i32` constant computes in its own width (`B + u` with `B: u8 = 200` and `u: u8 = 100` wraps to `44`), and its initializer is folded in the declared type (`let K: u64 = 9223372036854775808 + 7`). A constant argument of a generic parameter `T` is a u64 value when `T` is decided as u64 - by another argument (`pick(v, 18446744073709551615 / 2)` or `first(18446744073709551615 / 2, v)` with `v: u64`) or by the slot the call's result lands in (`let a: u64 = id(1 << 63)` is `9223372036854775808`; also through a `Bx<T>` or `Option<T>` result and an array literal of constants for a `[T]` parameter): it is folded as u64 and the call is instantiated at u64, so the body computes in u64 (`let h: u64 = half(18446744073709551615)` with `fn half<T>(x: T) -> T { x / 2 }` is `9223372036854775807`). When nothing decides `T` (an unannotated `let`, the inner call of `half(half(..))`) the constant is an i64 operation and is judged as one: `let z = id(9223372036854775809)` is `E0111`, never a wrapped value. A constant shift amount next to a `u64` value is folded as u64 (`x >> (18446744073709551615 % 64)` is `x >> 63`), and every constant shift amount - a literal or a folded one, beside a varying value of any width - must be within `0..=63`: `x >> 64`, `y << -1` and `a << 100` with `a: u8` are `E0115` (a VARIABLE amount of 64 or more is still hardware-dependent). An `as` cast does not change the type its constant operand is computed in: `(9223372036854775807 + 1) as u64` and `(9223372036854775807 * 2) as u64` are i64 operations and `E0115` (write `let x: u64 = 9223372036854775807 + 1`). A u64 subtraction that underflows at ANY intermediate step is `E0115` even when the final value fits (`let w: u64 = 3 - 5 + 10`; write `3 + 10 - 5`), and `abs` of a constant is an i64 operation (`let a: u64 = abs(9223372036854775808 + 0)` is `E0111`); Rust behaves the same. The `E0115` message names the exact step that failed and its type (`` `9223372036854775807 * 2` overflows `i64` ``) and the ways out: reorder the operations so no step leaves the type, compute in u64 (a `u64` slot) when no step is negative, or wrap on purpose with the i64 builtins `wrapping_add` / `wrapping_sub` / `wrapping_mul` or an `as` cast on a non-constant value. A constant that lives in a variable is not folded (`let d = 0; 5 / d` is a runtime panic), and a constant expression with no slot of a known width is an i64 operation like any other untyped integer (`let x = 9223372036854775807 + 1` is `E0115`). A closure's literal result carries its range through a generic call into the slot (`let x: u8 = ap(fn() -> i64 { 300 })` and `ap(fn() { 300 })` are `E0111`; `ap(fn() { 200 })` is `200`). Code that wants wrap-around on constants says so with `as` (`(14695981039346656037 as u64)`) or arithmetic on a variable; the rule is never weakened to accept it. A non-literal value (a variable, a call result) is converted silently, as above. The cast set is: LITERAL TYPE (follow-up 11): an integer literal is typed from its own value. Above `i64::MAX` it is a `u64` wherever it appears, so a generic `T`, a comparison with a `u64` and arithmetic beside a narrow operand all see `u64` (`id(id(18446744073709551615))`, `Option.Some(id(18446744073709551615))` into `Option<u64>` and `k < id(18446744073709551615)` with `k: u64` work); above `u64::MAX` it is a compile error; and putting it where an `i64` or a narrower type is expected is a type mismatch (`E0111`: the literal is above `i64::MAX`, so it is a `u64`; use a `u64` slot), never a silent conversion. A literal that fits `i64` still follows the wider of the operand type and the context. A cast of a negative literal to a narrow type (`-127 as i8`, which parses as `-(127 as i8)`) is a narrow constant like `let N: i8 = -127`, so `(-127 as i8) - 2`, `(-1 as i8) * -128` and `(-2 as i8) << 7` are `E0115` and `(-100 as i8) + 50` is `-50`; negating the MIN of a narrow type or of `i64` (`-N` with `N: i8 = -128`, `-(-128 as i8)`) is `E0115`. Constant casts still truncate by design (`(-129 as i8)` is `127`, `(300 as u8)` is `44`) and the truncated value is the constant.
 
 - Integer ↔ integer (sign- or zero-extend / truncate).
 - Integer → float (nearest representable value).
@@ -217,10 +243,71 @@ implicit conversions. The cast set is:
 
 ### 3.2 Method calls
 
-`receiver.method(args)` resolves to either:
+`receiver.method(args)` resolves to one of:
 
 1. A method defined on the inherent `impl` of the receiver's type.
 2. A trait method, if the trait is in scope (`use mod { TraitName }`).
+3. For a receiver of a builtin type, a global builtin written as a method
+   (3.2.1).
+
+A method of the receiver's own type (1 or 2) always wins. For a user struct or
+enum that is the method called. A method declared on a builtin type itself
+(`impl i64 { fn abs(self) -> i64 { .. } }`, `impl Meas for str { fn len(self)
+-> i64 { .. } }`) cannot be called with method syntax yet (E0107, as for every
+method name), and the builtin spelling never takes its place: `s.len()` stays
+E0107 instead of silently calling the builtin `len`.
+
+#### 3.2.1 Builtins as methods
+
+The global builtins `len`, `push`, `pop`, `contains`, `starts_with`,
+`ends_with`, `trim`, `to_upper`, `to_lower`, `replace`, `split`, `join`,
+`substr`, `sort`, `reverse`, `abs` and `to_string` can also be written as
+methods of a builtin receiver (`str`, `[T]`, `map<K, V>`, a number, `bool`)
+that the builtin accepts as its first argument. `xs.len()` is `len(xs)`,
+`xs.push(v)` is `push(xs, v)`, and `s.trim().to_upper()` is
+`to_upper(trim(s))`:
+
+```kryos
+fn main() {
+    let s: str = "  Hello, Kryos  "
+    let words = s.trim().split(", ")
+    println(words.len())
+    let mut xs: [i64] = [3, 1, 2]
+    xs.push(0)
+    xs.sort()
+    println(xs.to_string())
+    println(xs.contains(2))
+}
+```
+
+This is spelling only. After type checking, the compiler rewrites the call to
+the global form, so type checking, ownership analysis, capability inference
+and both backends see the same call either way: no capability, ownership or
+`@pure` rule differs between `x.f(a)` and `f(x, a)`, and none of these
+builtins requires a capability. `xs.push(v)` appends in place exactly as the
+statement `push(xs, v)` does, with the same aliasing caveat.
+
+The spelling stays an error (E0107, with a note that says why) when:
+
+- the receiver is a type the builtin does not take: `5.len()` and
+  `s.push(1)`, as `len(5)` and `push(s, 1)` are errors too;
+- the receiver is a user struct or enum with no method of that name. A user
+  type never gets the builtin spelling; define the method on the type;
+- the receiver's type is not known where the call is made (`fn f(s) { s.len() }`
+  needs `s: str`);
+- the program declares a method of that name for the receiver's own builtin type
+  (`impl Meas for str { fn len(self) -> i64 { .. } }`, `impl i64 { fn abs(self)
+  -> i64 { .. } }`, also through `string`, `map` or a `type` alias such as
+  `type Nums = [i64]`). That method is the type's own, method syntax cannot
+  call a method declared on a builtin type yet, and the builtin is never used
+  silently in its place. The note names the impl. Write the global form
+  (`len(s)` is still the builtin) or rename the method. The check is per
+  receiver type: `impl .. for i64` does not stop `x.abs()` on an `f64`;
+- the builtin's name is shadowed: a variable (`let len = 3`) or a function
+  declared or imported in the program with that name would capture the
+  rewritten call, so rename it, or write the call in the global form. An enum
+  variant named like the builtin (`enum Tok { len, other }`) captures a bare
+  `len(..)` in the global form too, so rename the variant.
 
 ### 3.3 Closures (lambdas)
 
@@ -304,9 +391,12 @@ value via `return`.
 **Parameter mutability is asymmetric, and the asymmetry is real (not a
 documentation gap to be "fixed" -- this is current, intended behavior):** a
 parameter is never declared `mut`, yet **mutating a field OF a struct/array/
-map parameter works with no annotation** (`fn f(p: Point) { p.x = 99 }`
-compiles and, per SS7's aliasing rules, the mutation is visible to the
-caller). **Reassigning the WHOLE parameter binding** (`p = Point { .. }`)
+map parameter compiles with no annotation** (`fn f(p: Point) { p.x = 99 }`).
+Whether the caller sees the write follows the value rules in SS7.2: a write
+to a struct or tuple parameter's own fields (`p.x = 99`, `t.0 = 5`, a nested
+struct field) changes the callee's copy only, and the caller's value is
+untouched on both backends; an in-place `push(a, v)` / `a[i] = v` on an
+array, and a write to a map, ARE visible to the caller. **Reassigning the WHOLE parameter binding** (`p = Point { .. }`)
 is rejected (`E0302: assignment to immutable variable`, "consider declaring
 with `let mut`") -- a parameter name itself is always immutable. To reassign
 the whole value, shadow it with a local first: `let mut p2 = p` then
@@ -434,7 +524,8 @@ it.
 2.  Passing a value to a function or assigning to another binding
     **shares** it for ARC-backed types (a refcount bump) or duplicates it
     for `Copy` types. Neither is a destructive move - the source binding
-    stays valid and can be reused.
+    stays valid and can be reused. Structs and tuples are VALUES, though:
+    when a copy is written through, it is an independent deep copy (SS7.2).
 3.  The compiler runs an advisory ownership/borrow analyzer after type
     checking. It may surface `E0300: use of moved value` as a
     diagnostic when a value is passed and then read again, but this is
@@ -462,6 +553,40 @@ underlying data. `let b = a` deep-copies heap fields (see `CLAUDE.md`
 gotcha #23), so `a` and `b` end up as independent values; there is no
 `.clone()` method because assignment already does this. Neither passing
 nor assigning invalidates the source binding.
+
+**Struct and tuple values (finish item A20).** A struct or tuple read out of
+a named place and bound to a new holder (`let b = a`, `x = y`, `let (p, q) =
+t`, a `for` or `match` binding, `push(xs, s)`, `s.f = q`, a literal
+component) behaves as an independent copy whenever the new holder, or the
+place it was read from, is written through in that function. A binding that
+nobody writes, taken from a source nobody writes, may share storage, which
+cannot be observed. Precisely, on both backends:
+
+- A callee's write to a struct or tuple PARAMETER is not visible to the
+  caller: `fn f(p: Point) { p.x = 99 }`, a method's `self.x = v`, `t.0 = 5`
+  on a tuple parameter, and `q.p.x = 5` through a nested struct all change
+  the callee's copy only. Return the value to hand the change back
+  (`fn f(p: Point) -> Point { p.x = 99; return p }`).
+- An ARRAY is not copied when passed: `push(a, v)` and `a[i] = v` on an
+  array parameter are visible to the caller, and so are `push(p.items, v)` /
+  `p.items[i] = v` through an array FIELD of a struct parameter. (A tuple
+  parameter is copied whole, array elements included.) A `map` argument is
+  shared the same way.
+- A copy taken with `let b = a` is independent through nested structs,
+  tuples and arrays, and a copy taken before a write never sees it:
+  `let c = h` then `push(h.t.1, 2)` leaves `c.t.1` unchanged.
+- An enum or `Option` payload is its own value: after `let e = E.A(t)`,
+  `Some(s)` or `o = Option.Some(t)`, a later write to `t` / `s` does not
+  show through the payload (all constructor spellings: `Some(x)`,
+  `E.A(x)`, `Option.Some(x)`, `E::A(x)`).
+- Known gap (post-1.4, value-semantics aliasing): a PARAMETER the callee
+  stores into a struct, array or enum literal it returns
+  (`fn mk(t: (i64, [i64])) -> W { return W { t: t } }`, `[t]`, `E.A(t)`)
+  still shares the caller's arrays, so a later caller write to `t.1[0]`
+  shows through the returned value. Copy it in the caller
+  (`mk(t)` after `let u = t`) if both sides are written.
+- `str` is immutable and shared. Map values are not covered by the copy
+  rule.
 
 ### 7.3 Drop order
 
@@ -492,8 +617,10 @@ conformance-tested part of the language (regression: `conf_ownership
 mutate_pair`) — `let p = Point{x: 1, y: 2}` then `p.x = 9` compiles and runs,
 mutating `p` in place, with no `mut` on `p`. The same holds for a
 struct-typed function PARAMETER's `self.field = v` inside a method or free
-function - parameters are never `mut`-annotated in Kryos, and mutating their
-fields is the normal way methods mutate `self`. (An earlier draft of this
+function - parameters are never `mut`-annotated in Kryos. The write changes
+the callee's own copy of a struct or tuple parameter and is NOT visible to
+the caller (SS7.2): a method that must hand a change back returns the value.
+(An earlier draft of this
 page claimed the opposite; it was aspirational and contradicted the
 language's own tests. Do not extend `E0302` to compound targets - this is a
 documentation correction, not a request to change the checker.)
@@ -502,25 +629,27 @@ documentation correction, not a request to change the checker.)
 
 ## 8. Integer overflow
 
-Default arithmetic (`+`, `-`, `*`) on integer types **wraps modulo 2^N**
-where N is the type width (64 for `i64`). This matches Rust's release
-mode and C's unsigned semantics. There is no compile-time overflow check.
+Since 1.4, integer `+`, `-`, `*`, `**`, unary `-` and `abs` **trap** at run
+time when the result does not fit the type the operation computes in (its
+operands' type, `u8 + u8` is checked as `u8`), and `<<` / `>>` trap on a
+shift amount of the operand's width or more. The trap is a panic (exit code
+98, `integer overflow: ...`) on every backend. Arithmetic on constants only
+is computed exactly at compile time and an overflow there is `E0115`. Casts
+never trap. 1.3 and earlier wrapped modulo 2^N silently.
 
-For explicit overflow handling, use the runtime builtins:
+For explicit overflow handling (every integer width, both operands one type):
 
-| Builtin               | Behavior                                |
-| --------------------- | --------------------------------------- |
-| `wrapping_add(a, b)`  | Wrap mod 2^64 (same as `+`).            |
-| `wrapping_sub(a, b)`  | Wrap mod 2^64.                          |
-| `wrapping_mul(a, b)`  | Wrap mod 2^64.                          |
-| `checked_add(a, b)`   | **Panic** on overflow (`E0400`).        |
-| `checked_sub(a, b)`   | Panic on overflow.                      |
-| `checked_mul(a, b)`   | Panic on overflow.                      |
-| `saturating_add(a, b)` | Clamp to `i64::MIN`..`i64::MAX`.        |
-| `saturating_sub(a, b)` | Clamp.                                 |
-| `saturating_mul(a, b)` | Clamp.                                 |
+| Operation                          | Behavior on overflow                 |
+| ---------------------------------- | ------------------------------------ |
+| `wrapping_add/sub/mul(a, b)`       | Wrap modulo 2^N.                     |
+| `saturating_add/sub/mul(a, b)`     | Clamp to the type's range.           |
+| `add/sub/mul_overflows(a, b)`      | `true` when the plain op would trap. |
+| `std::num::checked_add/sub/mul`    | `None()`; else `Some(result)`.       |
 
-Division by zero panics (`E0401`) regardless of which form is used.
+`checked_*` must be imported from `std::num` and return `Option<T>` (in 1.3
+they were global builtins that panicked).
+
+Division by zero panics regardless of which form is used.
 See [docs/16-integer-overflow.md](16-integer-overflow.md) for rationale.
 
 ---
@@ -706,7 +835,7 @@ What "implemented" means in v1.0.0:
 | Cross-compile (LLVM)        | Implemented         |
 | `--explain` for errors      | 32 codes documented |
 | Bounded channels            | Not yet             |
-| Explicit lifetimes          | Not yet (inferred)  |
+| Explicit lifetimes          | No (frame-local refs) |
 | Closures with explicit capture | Not yet          |
 | Const generics              | Not yet             |
 | Procedural macros           | Not yet             |

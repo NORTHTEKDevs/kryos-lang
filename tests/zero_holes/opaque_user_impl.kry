@@ -1,0 +1,10 @@
+// expect-check: E0505
+// A user impl on a stdlib handle struct is user code: it does not get the stdlib's access.
+use std::sync::{AtomicInt, atomic_int}
+impl AtomicInt {
+    fn steal(self) -> i64 { return self.cell }
+}
+fn main() {
+    let a = atomic_int(7)
+    println("{a.steal()}")
+}

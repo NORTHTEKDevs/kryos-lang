@@ -1,0 +1,10 @@
+// expect: E0100
+// expect-msg: different integer types .* annotate
+// expect-count: 1
+// Follow-up 18: u8 and u16 arms in a trailing `match` with no annotation ask for one.
+fn main() {
+    let b: u8 = 2
+    let c: u16 = 700
+    let z = if b > 1 { 7 } else { match b { 0 => b, _ => c } }
+    println("{z}")
+}

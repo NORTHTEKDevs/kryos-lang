@@ -22,6 +22,12 @@ use kryos_errors::Diagnostic;
 use kryos_lexer::Lexer;
 use kryos_parser::parse;
 
+/// Diagnostics helper (`kryos doctor`): where the stdlib would resolve for a
+/// file in the current working directory. Same order as real imports.
+pub fn resolve_stdlib_dir_for_diagnostics() -> Option<PathBuf> {
+    find_stdlib_dir(Path::new("."))
+}
+
 /// Locate the Kryos stdlib directory.
 ///
 /// Search order:
@@ -29,12 +35,6 @@ use kryos_parser::parse;
 /// 2. `<exe_dir>/stdlib` or `<exe_dir>/../stdlib` (distribution layouts).
 /// 3. Walk up from `CARGO_MANIFEST_DIR` (compile-time) to find `stdlib/`.
 /// 4. Walk up from `importing_file` to find `stdlib/`.
-/// Diagnostics helper (`kryos doctor`): where the stdlib would resolve for a
-/// file in the current working directory. Same order as real imports.
-pub fn resolve_stdlib_dir_for_diagnostics() -> Option<PathBuf> {
-    find_stdlib_dir(Path::new("."))
-}
-
 fn find_stdlib_dir(importing_file: &Path) -> Option<PathBuf> {
     find_stdlib_dir_impl(importing_file, true)
 }
@@ -388,7 +388,7 @@ thread_local! {
     /// edit to an imported module (or a different stdlib directory) can never be
     /// answered with an artifact built from the old text (B8).
     static READ_SOURCES: RefCell<std::collections::BTreeMap<String, u64>> =
-        RefCell::new(std::collections::BTreeMap::new());
+        const { RefCell::new(std::collections::BTreeMap::new()) };
 }
 
 /// Forget the module files recorded so far. Call at the start of a compile.
@@ -431,6 +431,24 @@ pub fn stdlib_dir_fingerprint(importing_file: &Path) -> String {
         .unwrap_or_else(|| "none".to_string())
 }
 
+thread_local! {
+    static MODULE_FILE_IDS: RefCell<std::collections::HashMap<PathBuf, u32>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+/// File ids of imported modules start here, clear of the ids a compilation's own `SourceMap`
+/// hands out (0 for the file being compiled) and of the checker's export tags (the top bits).
+pub const MODULE_FILE_ID_BASE: u32 = 1 << 20;
+
+fn module_file_id(path: &Path) -> u32 {
+    let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    MODULE_FILE_IDS.with(|m| {
+        let mut m = m.borrow_mut();
+        let next = MODULE_FILE_ID_BASE + m.len() as u32;
+        *m.entry(key).or_insert(next)
+    })
+}
+
 /// Parse a module file and return its AST.
 fn parse_module_file(path: &Path) -> Result<(Module, kryos_errors::SourceMap), ResolveError> {
     let source = crate::read_source(path).map_err(|e| ResolveError::ReadError {
@@ -440,7 +458,11 @@ fn parse_module_file(path: &Path) -> Result<(Module, kryos_errors::SourceMap), R
     record_read_source(path, &source);
 
     let mut source_map = kryos_errors::SourceMap::default();
-    let file_id = source_map.add_file(path.to_string_lossy().to_string(), source.clone());
+    source_map.add_file(path.to_string_lossy().to_string(), source.clone());
+    // Every module gets its own file id in its source positions: the checker exports types to the
+    // MIR keyed by span, and two modules lexed with one id shared spans (a user `let` took the type
+    // of a stdlib `let` at the same offsets). The id is stable per path within a process.
+    let file_id = module_file_id(path);
     let tokens = Lexer::new(&source, file_id).tokenize();
 
     let module = parse(tokens).map_err(|diags| ResolveError::ParseError {
@@ -469,9 +491,50 @@ thread_local! {
         RefCell::new(std::collections::HashMap::new());
 }
 
+/// What one imported module file contributed to the merged declaration list,
+/// kept so `isolate_builtin_shadows` can tell which declarations belong to
+/// which module once the module boundaries are flattened.
+struct ModuleRecord {
+    tag: String,
+    from_stdlib: bool,
+    /// `[start, end)` in the resolved declaration list: this module's own
+    /// declarations (its nested imports were pushed before `start`).
+    start: usize,
+    end: usize,
+    /// Every top-level name the module declares itself.
+    own_names: HashSet<String>,
+    /// Its `use` lines: (canonical path of the imported file, selected items;
+    /// empty = a bare `use`, every name).
+    imports: Vec<(PathBuf, Vec<String>)>,
+}
+
+thread_local! {
+    static MODULE_RECORDS: RefCell<Vec<ModuleRecord>> = const { RefCell::new(Vec::new()) };
+    /// canonical module path -> every top-level name that module declares.
+    static MODULE_DEFS: RefCell<HashMap<PathBuf, HashSet<String>>> = RefCell::new(HashMap::new());
+    /// The root module's `use` lines, in `ModuleRecord::imports` form.
+    static ROOT_IMPORTS: RefCell<Vec<(PathBuf, Vec<String>)>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Reset the per-compile import-origin table. Call before a fresh resolve.
 pub fn reset_import_origins() {
     IMPORT_ORIGINS.with(|o| o.borrow_mut().clear());
+    MODULE_RECORDS.with(|r| r.borrow_mut().clear());
+    MODULE_DEFS.with(|d| d.borrow_mut().clear());
+    ROOT_IMPORTS.with(|r| r.borrow_mut().clear());
+    kryos_types::reset_stdlib_fns();
+}
+
+/// Tell the type checker which merged functions are the stdlib's own.
+fn mark_stdlib_decl(decl: &Decl, from_stdlib: bool) {
+    if from_stdlib {
+        // The file a stdlib declaration came from: code in it (functions AND
+        // impl blocks) may touch the fields of the stdlib's `@opaque` handles.
+        kryos_types::mark_stdlib_file(decl.span().file_id);
+    }
+    if let (true, Decl::Function { name, .. }) = (from_stdlib, decl) {
+        kryos_types::mark_stdlib_fn(name);
+    }
 }
 
 fn record_origin(fn_name: &str, module_last: &str) {
@@ -511,7 +574,72 @@ fn collect_local_type_names(decls: &[Decl], out: &mut HashSet<String>) {
 /// traits/actors from imported modules) so a qualifier naming an IMPORTED
 /// type is also recognized as a static-call receiver, not just a root-module
 /// one.
+/// Validate the root module against its imports before the merge erases module
+/// boundaries: module-qualified calls (below) and, G4 round 37, module-level
+/// `let`s. A root `let TAU` and the `TAU` of a module imported whole were
+/// silently merged into one global (the module computed with the program's
+/// value); a module's unselected globals are renamed private to it, so what
+/// remains is a real collision.
 pub fn validate_qualified_calls(module: &Module, imported_decls: &[Decl]) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    let imported_globals: HashMap<&str, &Decl> = imported_decls
+        .iter()
+        .filter_map(|d| match d {
+            Decl::Const { name, .. } => Some((name.as_str(), d)),
+            _ => None,
+        })
+        .collect();
+    for d in &module.declarations {
+        if let Decl::Const { name, span, .. } = d {
+            if imported_globals.get(name.as_str()).is_some_and(|other| !same_literal_const(d, other)) {
+                out.push(
+                    Diagnostic::error(format!(
+                        "module-level `{name}` is also declared by an imported module"
+                    ))
+                    .with_code(kryos_errors::codes::E0205)
+                    .with_label(*span, "declared here")
+                    .with_note(
+                        "two module-level values cannot share a name: rename this one, or import the module's \
+                         names selectively (`use m::{f}`) so its own globals stay private to it"
+                            .to_string(),
+                    ),
+                );
+            }
+        }
+    }
+    out.extend(validate_qualified_calls_inner(module, imported_decls));
+    out
+}
+
+/// Two immutable module-level `let`s that are the same literal constant
+/// (`let REG_RAX = 0` in two modules): one inlined value, so merging them
+/// changes nothing.
+fn same_literal_const(a: &Decl, b: &Decl) -> bool {
+    let (
+        Decl::Const { ty: ta, value: va, mutable: false, .. },
+        Decl::Const { ty: tb, value: vb, mutable: false, .. },
+    ) = (a, b)
+    else {
+        return false;
+    };
+    let same_ty = match (ta, tb) {
+        (None, None) => true,
+        (Some(kryos_ast::TypeExpr::Simple { name: x, .. }), Some(kryos_ast::TypeExpr::Simple { name: y, .. })) => x == y,
+        _ => false,
+    };
+    let lit = |e: &Expr| -> Option<String> {
+        match e {
+            Expr::IntLiteral { value, .. } => Some(format!("i{value}")),
+            Expr::FloatLiteral { value, .. } => Some(format!("f{}", value.to_bits())),
+            Expr::BoolLiteral { value, .. } => Some(format!("b{value}")),
+            Expr::StringLiteral { value, .. } => Some(format!("s{value}")),
+            _ => None,
+        }
+    };
+    same_ty && lit(va).is_some() && lit(va) == lit(vb)
+}
+
+fn validate_qualified_calls_inner(module: &Module, imported_decls: &[Decl]) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     let (origins, mut modules): (std::collections::HashMap<String, String>, std::collections::HashSet<String>) =
         IMPORT_ORIGINS.with(|o| {
@@ -789,6 +917,23 @@ pub fn resolve_imports(
     resolved_decls: &mut Vec<Decl>,
     verbose: bool,
 ) -> Result<(), Vec<Diagnostic>> {
+    // A stdlib module compiled or checked directly is the stdlib's own code.
+    let root_from_stdlib = find_trusted_stdlib_dir(importing_file).is_some_and(|d| {
+        fs::canonicalize(importing_file)
+            .is_ok_and(|c| c.starts_with(fs::canonicalize(&d).unwrap_or(d)))
+    });
+    for decl in &module.declarations {
+        mark_stdlib_decl(decl, root_from_stdlib);
+    }
+    let root_imports: Vec<(PathBuf, Vec<String>)> = extract_imports(module)
+        .into_iter()
+        .filter_map(|(ip, _)| {
+            let p = resolve_module_path(&ip.segments, importing_file).ok()?;
+            let c = fs::canonicalize(&p).unwrap_or(p);
+            Some((c, ip.items.clone()))
+        })
+        .collect();
+    ROOT_IMPORTS.with(|r| *r.borrow_mut() = root_imports);
     // Pre-scan the whole import graph for per-module selection unions before
     // any module is resolved (see SelectionUnions).
     let mut unions: SelectionUnions = HashMap::new();
@@ -801,6 +946,7 @@ pub fn resolve_imports(
         resolved_decls,
         verbose,
         &unions,
+        Some(module),
     )
 }
 
@@ -811,6 +957,7 @@ fn resolve_imports_inner(
     resolved_decls: &mut Vec<Decl>,
     verbose: bool,
     unions: &SelectionUnions,
+    root: Option<&Module>,
 ) -> Result<(), Vec<Diagnostic>> {
     let imports = extract_imports(module);
 
@@ -847,6 +994,10 @@ fn resolve_imports_inner(
             );
         }
 
+        let from_stdlib = find_trusted_stdlib_dir(importing_file).is_some_and(|d| {
+            canonical.starts_with(fs::canonicalize(&d).unwrap_or(d))
+        });
+
         // Parse the imported module.
         let (imported_module, _source_map) = match parse_module_file(&module_path) {
             Ok(m) => m,
@@ -878,7 +1029,27 @@ fn resolve_imports_inner(
             resolved_decls,
             verbose,
             unions,
+            None,
         )?;
+
+        let record_own_names: HashSet<String> = imported_module
+            .declarations
+            .iter()
+            .filter_map(decl_name_of)
+            .collect();
+        let record_imports: Vec<(PathBuf, Vec<String>)> = extract_imports(&imported_module)
+            .into_iter()
+            .filter_map(|(ip, _)| {
+                let p = resolve_module_path(&ip.segments, &module_path).ok()?;
+                let c = fs::canonicalize(&p).unwrap_or(p);
+                Some((c, ip.items.clone()))
+            })
+            .collect();
+        MODULE_DEFS.with(|d| {
+            d.borrow_mut()
+                .insert(canonical.clone(), record_own_names.clone());
+        });
+        let record_start = resolved_decls.len();
 
         // Collect non-import declarations from the imported module.
         // When selective import is used (`use foo::{a, b}`), include:
@@ -1011,6 +1182,7 @@ fn resolve_imports_inner(
                     }
                 }
                 if !matches!(decl, Decl::Import { .. }) {
+                    mark_stdlib_decl(&decl, from_stdlib);
                     resolved_decls.push(decl);
                 }
             }
@@ -1079,13 +1251,24 @@ fn resolve_imports_inner(
                 .last()
                 .cloned()
                 .unwrap_or_default();
-            let rename_map: HashMap<String, String> = fn_by_name
+            let mut rename_map: HashMap<String, String> = fn_by_name
                 .keys()
                 .filter(|n| {
                     needed.contains(*n) && !selected_names.contains(*n) && *n != "main"
                 })
                 .map(|n| (n.clone(), format!("__kry_pm_{module_tag}_{n}")))
                 .collect();
+            // G4 round 37: a module-level `let` the importer did not select is
+            // module-private too. Kept bare, it merged with the importer's own
+            // global of that name (a program's `let TAU = 1.0` replaced
+            // `std::math`'s, so `sin` computed with the wrong constant).
+            for d in imported_module.declarations.iter() {
+                if let Decl::Const { name, .. } = d {
+                    if !selected_names.contains(name) {
+                        rename_map.insert(name.clone(), format!("__kry_pm_{module_tag}_{name}"));
+                    }
+                }
+            }
 
             for mut decl in imported_module.declarations {
                 let fn_name: Option<String> = match &decl {
@@ -1110,6 +1293,7 @@ fn resolve_imports_inner(
                             record_origin(&name, last);
                         }
                     }
+                    mark_stdlib_decl(&decl, from_stdlib);
                     resolved_decls.push(decl);
                 } else {
                     if !rename_map.is_empty() {
@@ -1119,6 +1303,24 @@ fn resolve_imports_inner(
                 }
             }
         }
+        MODULE_RECORDS.with(|r| {
+            r.borrow_mut().push(ModuleRecord {
+                tag: import_path.segments.last().cloned().unwrap_or_default(),
+                from_stdlib,
+                start: record_start,
+                end: resolved_decls.len(),
+                own_names: record_own_names,
+                imports: record_imports,
+            })
+        });
+    }
+
+    // Selective imports always drag in a module's types; two modules that
+    // each declare an UNREFERENCED `struct Item` must not collide. Only the
+    // root level sees every consumer, so only it prunes; nested levels leave
+    // type duplicates for the root's final check.
+    if let Some(root_module) = root {
+        prune_dead_duplicate_types(root_module, resolved_decls);
     }
 
     // Check for duplicate declarations across imported modules.
@@ -1129,12 +1331,18 @@ fn resolve_imports_inner(
     for (idx, decl) in resolved_decls.iter().enumerate() {
         if let Some(name) = decl_name_of(decl) {
             if let Some(&prev_idx) = seen.get(&name) {
+                if root.is_none() && is_type_decl(decl) && is_type_decl(&resolved_decls[prev_idx]) {
+                    continue;
+                }
                 // Skip duplicate Decl::Const - constants from the same module
                 // can appear multiple times when re-exported through different
                 // selective imports. Only flag non-const duplicates, or const
                 // duplicates that are truly conflicting (different values).
+                // G4 round 37: only the SAME declaration pulled in twice; two
+                // different module-level `let`s of one name were silently merged
+                // (one module's value replaced the other's).
                 if matches!(decl, Decl::Const { .. })
-                    && matches!(&resolved_decls[prev_idx], Decl::Const { .. })
+                    && (*decl == resolved_decls[prev_idx] || same_literal_const(decl, &resolved_decls[prev_idx]))
                 {
                     continue;
                 }
@@ -1159,6 +1367,93 @@ fn resolve_imports_inner(
     }
 
     Ok(())
+}
+
+fn is_type_decl(decl: &Decl) -> bool {
+    matches!(
+        decl,
+        Decl::Struct { .. }
+            | Decl::Enum { .. }
+            | Decl::Trait { .. }
+            | Decl::Actor { .. }
+            | Decl::TypeAlias { .. }
+    )
+}
+
+/// Drop type declarations that would be reported as duplicates (E0205) when
+/// NOTHING in the program mentions the name. Selective import (`use m::{f}`)
+/// includes every type of `m` so selected functions' signatures resolve; two
+/// modules that each declare an `Item` nobody uses then collided although
+/// neither `Item` was imported or referenced. A name is dead only when no
+/// declaration outside its own group (the same-named types plus impls
+/// targeting the name) mentions it, in the root module or any import; a
+/// mention anywhere keeps the duplicate error, since which `Item` is meant
+/// cannot be told. Only programs that would otherwise be rejected change.
+fn prune_dead_duplicate_types(root: &Module, resolved: &mut Vec<Decl>) {
+    let mut count: HashMap<String, usize> = HashMap::new();
+    for d in resolved.iter() {
+        if is_type_decl(d) {
+            if let Some(n) = decl_name_of(d) {
+                *count.entry(n).or_insert(0) += 1;
+            }
+        }
+    }
+    let dup_names: Vec<String> = count
+        .into_iter()
+        .filter(|(_, c)| *c > 1)
+        .map(|(n, _)| n)
+        .collect();
+    if dup_names.is_empty() {
+        return;
+    }
+    let in_group = |d: &Decl, name: &str| -> bool {
+        (is_type_decl(d) && decl_name_of(d).as_deref() == Some(name))
+            || matches!(d, Decl::Impl { target, .. } if target == name)
+    };
+    let root_dbg: Vec<String> = root.declarations.iter().map(|d| format!("{d:?}")).collect();
+    let mut dbg: Vec<Option<String>> = vec![None; resolved.len()];
+    let mut remove: HashSet<usize> = HashSet::new();
+    for name in &dup_names {
+        let quoted = format!("\"{name}\"");
+        let qualified = format!("::{name}\"");
+        let mentions = |s: &str| s.contains(&quoted) || s.contains(&qualified);
+        let mut used = root_dbg.iter().any(|s| mentions(s));
+        if !used {
+            for (i, d) in resolved.iter().enumerate() {
+                if in_group(d, name) {
+                    continue;
+                }
+                let s = dbg[i].get_or_insert_with(|| format!("{d:?}"));
+                if mentions(s) {
+                    used = true;
+                    break;
+                }
+            }
+        }
+        if !used {
+            for (i, d) in resolved.iter().enumerate() {
+                if in_group(d, name) {
+                    remove.insert(i);
+                }
+            }
+        }
+    }
+    if remove.is_empty() {
+        return;
+    }
+    let shift = |pos: usize| pos - remove.iter().filter(|&&r| r < pos).count();
+    MODULE_RECORDS.with(|r| {
+        for rec in r.borrow_mut().iter_mut() {
+            rec.start = shift(rec.start);
+            rec.end = shift(rec.end);
+        }
+    });
+    let mut i = 0;
+    resolved.retain(|_| {
+        let keep = !remove.contains(&i);
+        i += 1;
+        keep
+    });
 }
 
 /// Return a human-readable kind name for a declaration (for error messages).
@@ -1190,6 +1485,151 @@ fn decl_name_of(decl: &Decl) -> Option<String> {
         _ => None,
     }
 }
+
+// ─── Builtin-shadow isolation ──────────────────────────────────────────────
+
+/// Imported modules share ONE flat namespace once merged, so a function named
+/// like a builtin (`use std::trie::{contains}`, or a user `fn contains`)
+/// silently captured every OTHER module's call to that builtin: `use
+/// std::os::{name}` then type-failed on std::os's own `contains(ostype,
+/// "linux")`, reported at an offset of the wrong file. A module that calls a
+/// name it neither declares nor imports means the builtin; so the shadowing
+/// function is renamed (with every reference that does mean it) and those
+/// modules keep reaching the builtin. Run after `resolve_imports` and
+/// `validate_qualified_calls`, before the declarations are merged.
+///
+/// G4 round 7: a function named like a builtin is ALWAYS renamed, together
+/// with every reference in the modules that see it (declare or import it),
+/// even when no module means the builtin. The checker already binds such a
+/// call to the program's function, but MIR lowering and both backends
+/// special-case builtin names (`for x in range(..)` as a counter loop, the map
+/// `keys`, Cranelift's `int`/`min`/`println`, ...) and ran the builtin with
+/// the program function's types: an integer became a handle. Under its new
+/// name no stage can mistake it for the builtin.
+pub fn isolate_builtin_shadows(root: &mut Module, imported: &mut [Decl]) {
+    kryos_types::reset_shadowed_builtins();
+    let recs: Vec<ModuleRecord> = MODULE_RECORDS.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    let root_imports: Vec<(PathBuf, Vec<String>)> =
+        ROOT_IMPORTS.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    let visible_names = |own: &HashSet<String>, imports: &[(PathBuf, Vec<String>)]| -> HashSet<String> {
+        let mut visible = own.clone();
+        MODULE_DEFS.with(|defs| {
+            let defs = defs.borrow();
+            for (path, items) in imports {
+                if items.is_empty() {
+                    if let Some(names) = defs.get(path) {
+                        visible.extend(names.iter().cloned());
+                    }
+                } else {
+                    visible.extend(items.iter().cloned());
+                }
+            }
+        });
+        visible
+    };
+    let root_own: HashSet<String> = root.declarations.iter().filter_map(decl_name_of).collect();
+    let root_visible = visible_names(&root_own, &root_imports);
+    let rec_visible: Vec<HashSet<String>> =
+        recs.iter().map(|r| visible_names(&r.own_names, &r.imports)).collect();
+    let mut builtins: HashSet<String> = kryos_types::builtin_function_names().into_iter().collect();
+    builtins.extend(BACKEND_SPECIAL_NAMES.iter().map(|s| s.to_string()));
+    // name -> (definitions, index in `imported` when imported).
+    let mut fn_defs: HashMap<String, (usize, Option<usize>)> = HashMap::new();
+    for (i, d) in imported.iter().enumerate() {
+        if let Decl::Function { name, .. } = d {
+            let e = fn_defs.entry(name.clone()).or_insert((0, Some(i)));
+            e.0 += 1;
+        }
+    }
+    for d in &root.declarations {
+        if let Decl::Function { name, .. } = d {
+            let e = fn_defs.entry(name.clone()).or_insert((0, None));
+            e.0 += 1;
+        }
+    }
+    // name -> indexes of the modules that mean the BUILTIN of that name.
+    let mut builtin_users: HashMap<String, Vec<usize>> = HashMap::new();
+    for (ri, rec) in recs.iter().enumerate() {
+        let visible = &rec_visible[ri];
+        let range = &imported[rec.start.min(imported.len())..rec.end.min(imported.len())];
+        let mut idents: HashSet<String> = HashSet::new();
+        for d in range {
+            collect_idents_in_decl(d, &mut idents);
+        }
+        for (name, (count, _)) in &fn_defs {
+            if *count != 1 || visible.contains(name) || !idents.contains(name) {
+                continue;
+            }
+            // An unshadowed reference (a local of that name is not one)?
+            let probe: HashMap<String, String> =
+                HashMap::from([(name.clone(), "__kry_probe".to_string())]);
+            let hit = range.iter().any(|d| {
+                let mut c = d.clone();
+                rename_idents_in_decl(&mut c, &probe);
+                c != *d
+            });
+            if hit {
+                builtin_users.entry(name.clone()).or_default().push(ri);
+            }
+        }
+    }
+    let mut names: Vec<String> = builtin_users.keys().cloned().collect();
+    for (name, (count, _)) in &fn_defs {
+        if *count == 1 && builtins.contains(name) && !builtin_users.contains_key(name) {
+            names.push(name.clone());
+        }
+    }
+    names.sort();
+    names.dedup();
+    let no_users: Vec<usize> = Vec::new();
+    for name in names {
+        let users = builtin_users.get(&name).unwrap_or(&no_users);
+        let is_builtin = builtins.contains(&name);
+        let new = format!("{}{name}", kryos_errors::SHADOW_PREFIX);
+        let mut map: HashMap<String, String> = HashMap::from([(name.clone(), new.clone())]);
+        if let Some((_, Some(di))) = fn_defs.get(&name) {
+            if let Some(owner) = recs.iter().find(|r| (r.start..r.end).contains(di)) {
+                map.insert(format!("{}::{}", owner.tag, name), new.clone());
+                if owner.from_stdlib {
+                    kryos_types::mark_stdlib_fn(&new);
+                }
+            }
+        }
+        if kryos_types::is_stdlib_fn(&name) {
+            kryos_types::mark_stdlib_fn(&new);
+        }
+        for (i, d) in imported.iter_mut().enumerate() {
+            let owner = recs.iter().position(|r| (r.start..r.end).contains(&i));
+            let skip = match owner {
+                // A builtin's name means the program's function only where
+                // that function is visible; elsewhere it is the builtin.
+                Some(ri) if is_builtin => !rec_visible[ri].contains(&name),
+                Some(ri) => users.contains(&ri),
+                None => is_builtin,
+            };
+            if !skip {
+                rename_idents_in_decl(d, &map);
+            }
+        }
+        if !is_builtin || root_visible.contains(&name) {
+            if is_builtin {
+                kryos_types::mark_shadowed_builtin(&name);
+            }
+            for d in root.declarations.iter_mut() {
+                rename_idents_in_decl(d, &map);
+            }
+        }
+    }
+}
+
+/// Names MIR lowering or a backend special-cases beyond the type checker's
+/// builtin table (the checker table is the main source; these are kept here
+/// so a program function of such a name is renamed too).
+const BACKEND_SPECIAL_NAMES: &[&str] = &[
+    "range", "int", "float", "type_of", "typeof", "min", "max", "sleep", "sleep_ms", "println", "print",
+    "eprintln", "coop_spawn", "coop_yield", "coop_run", "coop_reset", "coop_record", "coop_order",
+    "len", "to_string", "keys", "map_keys", "map_has", "map_delete", "contains", "replace", "char_from",
+];
 
 // ─── Identifier collection (selective-import transitive closure) ───────────
 
@@ -1556,13 +1996,12 @@ fn rename_stmt_scoped(s: &mut Stmt, map: &HashMap<String, String>, shadowed: &Ha
 
 fn rename_expr_scoped(e: &mut Expr, map: &HashMap<String, String>, shadowed: &HashSet<String>) {
     match e {
-        Expr::Identifier { name, .. } => {
-            if !shadowed.contains(name.as_str()) {
+        Expr::Identifier { name, .. }
+            if !shadowed.contains(name.as_str()) => {
                 if let Some(new) = map.get(name) {
                     *name = new.clone();
                 }
             }
-        }
         Expr::FieldAccess { object, .. } => rename_expr_scoped(object, map, shadowed),
         Expr::IndexAccess { object, index, .. } => {
             rename_expr_scoped(object, map, shadowed);
@@ -1585,7 +2024,18 @@ fn rename_expr_scoped(e: &mut Expr, map: &HashMap<String, String>, shadowed: &Ha
                 rename_expr_scoped(a, map, shadowed);
             }
         }
-        Expr::StaticMethodCall { args, .. } => {
+        Expr::StaticMethodCall {
+            type_name,
+            method,
+            args,
+            ..
+        } => {
+            // A module-qualified call (`trie::contains(..)`) names the module
+            // function through the key `module::name`; plain helper maps never
+            // carry one, so only `isolate_builtin_shadows` triggers this.
+            if let Some(new) = map.get(&format!("{type_name}::{method}")) {
+                *method = new.clone();
+            }
             for a in args {
                 rename_expr_scoped(a, map, shadowed);
             }
@@ -1695,7 +2145,17 @@ fn rename_idents_in_decl(d: &mut Decl, map: &HashMap<String, String>) {
                 }
             }
         }
-        Decl::Const { value, .. } => rename_expr_scoped(value, map, &HashSet::new()),
+        Decl::Const { name, value, .. } => {
+            if let Some(new) = map.get(name) {
+                *name = new.clone();
+            }
+            rename_expr_scoped(value, map, &HashSet::new())
+        }
+        Decl::Actor { handlers, .. } => {
+            for h in handlers {
+                rename_in_fn_body(&h.params, &mut h.body, map);
+            }
+        }
         _ => {}
     }
 }

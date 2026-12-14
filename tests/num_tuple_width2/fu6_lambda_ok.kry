@@ -1,0 +1,6 @@
+fn ap<T>(f: fn() -> T) -> T { return f() }
+fn main() {
+    let x: u8 = ap(fn() { 200 })
+    let y: i64 = ap(fn() -> i64 { 300 })
+    println("{x} {y}")
+}

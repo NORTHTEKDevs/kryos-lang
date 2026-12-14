@@ -1,0 +1,15 @@
+// A blanket impl of a DIFFERENT method name does not touch the builtin spelling.
+trait Meas {
+    fn weigh(self) -> i64
+}
+
+impl<T> Meas for T {
+    fn weigh(self) -> i64 {
+        return 99
+    }
+}
+
+fn main() {
+    let s: str = "abc"
+    println(s.len())
+}

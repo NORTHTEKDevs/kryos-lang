@@ -1,0 +1,12 @@
+// expect-out: 4 | 6 | 8
+// G4 round 47 (G4-R46-7): the same for a captured tuple (`t = (t.0 + 1, ..)`).
+fn main() {
+    let mut t = (1, "x")
+    let h = || {
+        t = (t.0 + 1, t.1 + "y")
+        return t.0 + len(t.1)
+    }
+    println(h())
+    println(h())
+    println(h())
+}

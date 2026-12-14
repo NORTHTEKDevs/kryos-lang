@@ -52,6 +52,7 @@ fn test_secret_shaped_value_is_redacted() {
 }
 
 @test
+@capabilities(fs:write, io)
 fn test_cap_tag_from_sidecar_serializes() {
     let sidecar = "t_log.caps.json"
     file_write(sidecar, "{{\"version\":1,\"declared\":[\"compute\",\"io\"]}}")
@@ -63,6 +64,7 @@ fn test_cap_tag_from_sidecar_serializes() {
 }
 
 @test
+@capabilities(io)
 fn test_missing_sidecar_yields_empty_tag() {
     let tag = cap_tag_from_sidecar("t_does_not_exist.caps.json")
     assert(tag == "", "missing sidecar -> empty tag")

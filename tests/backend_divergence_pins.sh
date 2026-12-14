@@ -23,12 +23,15 @@ K="compiler/target/release/kryos.exe"; [ -x "$K" ] || K="compiler/target/release
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 fail=0
 
-# LEDGER item 15 / CLAUDE.md gotcha #23 (last bullet): `let a = arr[i]` on an
-# array-of-structs returns a SHARED HANDLE on Cranelift/JIT (every alias of
-# the same read sees a later mutation through any one of them) but an
+# LEDGER item 15 / CLAUDE.md gotcha #23: `let a = arr[i]` on an
+# array-of-structs returned a SHARED HANDLE on Cranelift/JIT (every alias of
+# the same read saw a later mutation through any one of them) but an
 # INDEPENDENT COPY on LLVM/AOT (only the alias mutated through sees it).
+# FIXED (finish item A20, round 6, case (b) above): a binding written through
+# is a value copy on both backends, so the JIT now pins the AOT's answer; the
+# pin stays, asserting the two backends keep agreeing.
 f="tests/security/attack_container_element_alias_refcount.kry"
-jit_expected="last=x19999!|x19999!|x19999!|x19999!|5"
+jit_expected="last=x19999!|x19999|x19999|x19999|5"
 aot_expected="last=x19999!|x19999|x19999|x19999|5"
 
 jit_out="$("$K" run "$f" 2>&1)"; jit_rc=$?

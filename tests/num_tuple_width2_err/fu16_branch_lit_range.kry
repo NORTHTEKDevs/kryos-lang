@@ -1,0 +1,6 @@
+// Follow-up 16: a literal-only branch element takes the typed element's type, so its literals must fit.
+fn main() {
+    let b: u8 = 2
+    let a = [b, if b > 1 { 300 } else { 4 }]
+    println("{a[0]}")
+}

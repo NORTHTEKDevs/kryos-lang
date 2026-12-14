@@ -1,0 +1,25 @@
+// expect-out: [1, 2] | [1, 2] | [5, 6] | [[7, 8]]
+// G4 round 44: an `if` / `match` / block whose value names an array or struct
+// place was stored bare (push, index / field store, literal component); the
+// holder's writes changed the source. The stored value is now its own copy.
+fn main() {
+    let a = [1, 2]
+    let mut xs: [[i64]] = [[0], [0], [0]]
+    xs[0] = (a)
+    xs[0][0] = 10
+    println(a)
+    xs[1] = {
+        let z = 1
+        a
+    }
+    xs[1][0] = 11
+    println(a)
+    let t = ([5, 6], 1)
+    xs[2] = if true { t.0 } else { a }
+    xs[2][0] = 12
+    println(t.0)
+    let nested = [[7, 8]]
+    xs[2] = if true { nested[0] } else { a }
+    xs[2][0] = 13
+    println(nested)
+}

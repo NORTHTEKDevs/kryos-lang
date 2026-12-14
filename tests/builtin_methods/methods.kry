@@ -1,0 +1,42 @@
+// Builtin method spelling (LEDGER 2026-11-28, Language decisions): every
+// builtin below is written as a method of a builtin receiver. The twin
+// globals.kry spells the same program as global calls; the gate requires the
+// same output from both on both backends.
+
+fn main() {
+    let s: str = "  Hello, World  "
+    let t = s.trim()
+    println(t)
+    println(t.len())
+    println(t.to_upper())
+    println(t.to_lower())
+    println(t.starts_with("Hello"))
+    println(t.ends_with("World"))
+    println(t.contains("lo, W"))
+    println(t.replace("World", "Kryos"))
+    println(t.substr(0, 5))
+    let parts = t.split(", ")
+    println(parts.len())
+    println(parts.join("+"))
+    let mut xs: [i64] = [3, 1, 2]
+    xs.push(0)
+    println(xs.len())
+    xs.sort()
+    println(xs.to_string())
+    xs.reverse()
+    println(xs.to_string())
+    let last = xs.pop()
+    println(last)
+    println(xs.contains(2))
+    let n: i64 = -7
+    println(n.abs())
+    let f: f64 = -2.5
+    println(f.abs())
+    println(n.to_string() + "!")
+    let mut m: map<str, i64> = {}
+    m["a"] = 1
+    m["b"] = 2
+    println(m.len())
+    println(m.contains("a"))
+    println(m.contains("z"))
+}

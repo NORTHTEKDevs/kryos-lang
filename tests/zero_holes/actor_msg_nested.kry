@@ -1,0 +1,27 @@
+// expect-out: actor sum 400000 expect 400000
+// G4 round 7: an actor message `[[str]]` shared its inner arrays with the sender, which replaced
+// the element the handler was reading (rc 127, wrong sums).
+actor Holder {
+    n: i64,
+
+    fn scan(xs: [[str]]) {
+        let mut s = 0
+        let mut i = 0
+        while i < 100000 {
+            s = s + len(xs[0][0])
+            i = i + 1
+        }
+        println("actor sum {s} expect 400000")
+    }
+}
+
+fn main() {
+    let h = Holder()
+    let xs: [[str]] = [["aaaa"]]
+    h.scan(xs)
+    let mut j = 0
+    while j < 100000 {
+        xs[0][0] = "b" + to_string(j)
+        j = j + 1
+    }
+}

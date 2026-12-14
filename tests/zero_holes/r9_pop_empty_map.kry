@@ -1,0 +1,10 @@
+// expect-rc: 101
+// expect-err: pop: the array is empty
+// G4 round 9: `pop` of an empty `[map]` returned a null map; writes into it were silently lost.
+fn main() {
+    let mut xs: [map<str, i64>] = []
+    let m = pop(xs)
+    println(len(m))
+    m["k"] = 1
+    println(m["k"])
+}

@@ -1,0 +1,5 @@
+// expect-check: E0100
+// G4-V2: map_delete on a non-map segfaulted.
+fn main() {
+    map_delete(4096, 1)
+}

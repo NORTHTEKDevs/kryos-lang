@@ -1,0 +1,4 @@
+fn f(a: u8) -> u8 { if a > 0 { if a < 5 { 300 } else { 2 } } else { 1 } }
+fn main() {
+ println("{f(9)}")
+}

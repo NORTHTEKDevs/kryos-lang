@@ -1,0 +1,39 @@
+// Follow-up 8: a constant argument of a generic parameter `T` whose T is u64 (from the slot the
+// call lands in, or from another argument) is a u64 value: the call is instantiated at u64 and the
+// constant is folded as u64.
+struct Bx<T> {
+    v: T,
+}
+fn id<T>(x: T) -> T {
+    x
+}
+fn pick<T>(a: T, b: T) -> T {
+    b
+}
+fn first<T>(a: T, b: T) -> T {
+    a
+}
+fn half<T>(x: T) -> T {
+    x / 2
+}
+fn gt<T>(x: T, y: T) -> bool {
+    x > y
+}
+fn main() {
+    let a: u64 = id(9223372036854775809)
+    let b: u64 = id(18446744073709551615)
+    println("{a} {b}")
+    let y: u64 = id(9223372036854775808 + 1)
+    println("{y}")
+    let y2: u64 = id(4611686018427387904 * 2)
+    let z: u64 = id(1 << 63)
+    println("{y2} {z}")
+    let v: u64 = 5
+    let p: u64 = pick(v, 18446744073709551615 / 2)
+    let p2: u64 = first(18446744073709551615 / 2, v)
+    println("{p} {p2}")
+    let h: u64 = half(18446744073709551615)
+    println("{h} {gt(18446744073709551615, v)} {gt(v, 18446744073709551615)}")
+    let w: Bx<u64> = Bx { v: 1 << 63 }
+    println("{w.v}")
+}

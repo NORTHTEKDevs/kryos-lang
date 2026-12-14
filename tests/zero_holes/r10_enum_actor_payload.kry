@@ -1,0 +1,12 @@
+// expect-check: E0110
+// G4 round 10: an actor in a user enum payload was copied / freed as a struct pointer (rc 139).
+actor A {
+    n: i64,
+    fn hi(reply: i64) { send(reply, 42) }
+}
+enum Z { Q(A), R(i64) }
+fn main() {
+    eprintln("start")
+    let z = Z.Q(A())
+    eprintln("made")
+}

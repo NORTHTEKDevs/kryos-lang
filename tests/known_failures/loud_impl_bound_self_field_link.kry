@@ -1,0 +1,22 @@
+// Measured 2026-12-12 on closeout/zero-holes 145b8360 (JIT = kryos run, CL = kryos build, LL = kryos build --release): passes `kryos check`; link fails on JIT and CL, LL: undefined value @sh.
+// EXPECTED: prints 3.
+// ACTUAL (LEDGER 13974, R17-5, pre-existing since 1.2.0, deferred): `impl<T: Sh> Sh for Box<T>` calling the bound's method on `self.v` fails to LINK (unresolved `sh`) on both AOT backends.
+trait Sh {
+    fn sh(self) -> i64
+}
+struct A { n: i64 }
+struct Box<T> { v: T }
+impl Sh for A {
+    fn sh(self) -> i64 {
+        return self.n
+    }
+}
+impl<T: Sh> Sh for Box<T> {
+    fn sh(self) -> i64 {
+        return self.v.sh()
+    }
+}
+fn main() {
+    let b = Box { v: A { n: 3 } }
+    println(b.sh())
+}

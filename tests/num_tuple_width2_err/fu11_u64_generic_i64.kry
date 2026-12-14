@@ -1,0 +1,6 @@
+// follow-up 11: the u64 literal binds T to u64; an i64 slot is a mismatch
+fn id<T>(x: T) -> T { x }
+fn main() {
+    let x: i64 = id(18446744073709551615)
+    println("{x}")
+}

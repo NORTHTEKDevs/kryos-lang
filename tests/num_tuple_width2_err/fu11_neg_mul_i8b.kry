@@ -1,0 +1,6 @@
+// expect: E0115
+// follow-up 11: negative cast is a narrow constant
+fn main() {
+    let a = (-1 as i8) * -128
+    println("{a}")
+}

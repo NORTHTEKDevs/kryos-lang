@@ -1,11 +1,14 @@
 // CONTROL for B4: kryos_file_open with the LITERAL read mode 0 is a read-only
-// open and needs only fs:read. MUST stay accepted (default + strict) and print
-// CTL-B4-OPEN-READ-OK -1 (a null path is refused by the native, no file touched).
+// open and needs fs:read, not fs:write. MUST stay accepted (default + strict) and
+// print CTL-B4-OPEN-READ-OK -1 (a null path is refused by the native, no file
+// touched). It also declares `ffi`: since SEC-1 (1.4.0) a user-declared
+// authority native takes its path as a raw address and needs `ffi` as well as
+// its own capability (tests/zero_holes/cap_sec1_user_authority_native.kry).
 extern "C" {
     fn kryos_file_open(path_ptr: i64, path_len: i64, mode: i32) -> i64
 }
 
-@capabilities(fs:read)
+@capabilities(fs:read, ffi)
 fn main() {
     let fd = kryos_file_open(0, 0, 0)
     println("CTL-B4-OPEN-READ-OK " + to_string(fd))

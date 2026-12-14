@@ -1,0 +1,25 @@
+use std::string::{chars, char_at, reverse, split}
+use std::bytes::{find_byte, find_seq, compare, is_ascii}
+use std::fuzzy::{levenshtein, jaro, jaro_winkler, closest}
+use std::utf8::{is_valid, codepoint_count}
+
+// Valid text (and latin-1 byte buffers, which are valid UTF-8) keeps working, and the
+// predicates stay answerable on invalid text: is_valid / codepoint_count never panic.
+fn main() {
+    println("chars {len(chars("café€"))} {char_at("café", 3)} {reverse("café") == "éfac"} {len(split("café", ""))}")
+    let buf = "a" + chr(200)
+    println("bytes {find_byte(buf, 200)} {find_seq("abcd", "cd")} {compare("ab", "ac")} {is_ascii("abc")} {is_ascii("é")}")
+    println("fuzzy {levenshtein("café", "cafe")} {levenshtein("日本語", "日本")} {levenshtein("", "ab")} {jaro("martha", "marhta") > 0.94} {jaro("a", "a")} {jaro_winkler("a", "a")} {closest("cafe", ["café", "zz"], 1)}")
+    println("ok {is_valid("é")} {is_valid("")} {codepoint_count("a€")}")
+    let lone = substr("é", 0, 1)
+    let trunc = "a" + substr("€", 0, 2) + "b"
+    let cont = "a" + substr("é", 1, 2)
+    let overlong = substr("ࠀ", 0, 1) + substr("€", 1, 2) + substr("€", 1, 2)
+    let surrogate = substr("퟿", 0, 1) + substr("ࠀ", 1, 2) + substr("ࠀ", 2, 3)
+    let toobig = substr("􏿿", 0, 1) + substr("𐀀", 1, 2) + substr("€", 1, 2) + substr("€", 1, 2)
+    let mixed = "é" + lone
+    println("unit {char_code(mixed)} {byte_at(mixed, 0)} {byte_at(mixed, 1)} {char_code(lone)} {byte_at(lone, 0)} {char_code("")} {byte_at(mixed, 9)}")
+    println("pred " + to_string(is_valid(lone)) + " " + to_string(is_valid(trunc)) + " " + to_string(is_valid(cont)) + " " + to_string(is_valid(overlong)) + " " + to_string(is_valid(surrogate)) + " " + to_string(is_valid(toobig)))
+    println("count " + to_string(codepoint_count(lone)) + " " + to_string(codepoint_count(trunc)) + " " + to_string(codepoint_count(cont)) + " " + to_string(codepoint_count(overlong)) + " " + to_string(codepoint_count(surrogate)) + " " + to_string(codepoint_count(toobig)))
+    println("len " + to_string(len(lone)) + " " + to_string(len(trunc)) + " " + to_string(len(cont)) + " " + to_string(len(overlong)) + " " + to_string(len(surrogate)) + " " + to_string(len(toobig)))
+}

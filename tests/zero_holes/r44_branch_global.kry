@@ -1,0 +1,12 @@
+// expect-out: [10, 20, 30]
+// G4 round 44: an `if` / `match` / block whose value names an array or struct
+// place was stored bare (push, index / field store, literal component); the
+// holder's writes changed the source. The stored value is now its own copy.
+let LIMITS: [i64] = [10, 20, 30]
+
+fn main() {
+    let mut xs: [[i64]] = [[0]]
+    xs[0] = if true { LIMITS } else { [0] }
+    xs[0][0] = 999999
+    println(LIMITS)
+}

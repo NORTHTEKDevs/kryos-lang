@@ -1,0 +1,20 @@
+// expect-check: E0100
+// G4 round 13: `len(x)` on a payload bound by `match self` in an `impl<T>` of an enum (bare `self`).
+enum W<T> {
+    One(T),
+    Zero
+}
+
+impl<T> W<T> {
+    fn size(self) -> i64 {
+        match self {
+            W.One(x) => return len(x),
+            W.Zero => return 0,
+        }
+    }
+}
+
+fn main() {
+    let w: W<i64> = W.One(4096)
+    println(to_string(w.size()))
+}

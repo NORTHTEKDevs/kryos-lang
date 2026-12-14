@@ -1,0 +1,6 @@
+// expect-out: true
+// G4 round 9: a module-level closure named `contains` was skipped for the builtin.
+let contains = |a: [i64], b: i64| true
+fn main() {
+    println(contains([1, 2], 9))
+}

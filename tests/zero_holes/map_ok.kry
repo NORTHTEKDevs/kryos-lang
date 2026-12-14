@@ -1,0 +1,11 @@
+// expect-out: true | false | 1 | 2
+// G4-V2 control: map builtins on real maps, both key types.
+fn main() {
+    let mut m = {"a": 1, "b": 2}
+    println(map_has(m, "a"))
+    m = map_delete(m, "a")
+    println(map_has(m, "a"))
+    println(len(map_keys(m)))
+    let mut n = {1: 10, 2: 20}
+    println(len(keys(n)))
+}

@@ -1,0 +1,7 @@
+// expect-check: E0100
+struct P { x: i64 }
+fn main() {
+    let mut m: map<P, i64> = {}
+    m[P { x: 1 }] = 2
+    println("{m[P { x: 1 }]}")
+}

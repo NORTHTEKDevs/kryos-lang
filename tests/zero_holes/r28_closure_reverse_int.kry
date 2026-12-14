@@ -1,0 +1,7 @@
+// expect-check: E0100
+// G4 round 28: `|a| reverse(a)` called with an integer (segfault).
+fn main() {
+    let f = |a| { reverse(a) }
+    f(7)
+    println("after")
+}

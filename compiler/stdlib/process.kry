@@ -114,7 +114,7 @@ fn args() -> Args {
         items = push(items, argv(i))
         i = i + 1
     }
-    return Args { items: items, count: count }
+    return Args { items: items, count: count as i32 }
 }
 
 struct Args {
@@ -204,7 +204,7 @@ fn parse_args(arg_string: str) -> Args {
         items = push(items, current)
     }
 
-    return Args { items: items, count: len(items) }
+    return Args { items: items, count: len(items) as i32 }
 }
 
 // --- Command builder (subprocess execution) ---------------------------------
@@ -223,7 +223,11 @@ struct Command {
 impl Command {
     // Add an argument to the command.
     fn arg(self: Command, argument: str) -> Command {
-        let new_args = push(self.arguments, argument)
+        // A copy: `push` grows the shared buffer in place, so two commands
+        // built from one base (`base.arg(a)`, `base.arg(b)`) got each other's
+        // arguments (G4 round 7).
+        let mut new_args = self.arguments
+        new_args = push(new_args, argument)
         return Command {
             program: self.program,
             arguments: new_args,
@@ -246,7 +250,8 @@ impl Command {
 
     // Set an environment variable for the subprocess.
     fn env(self: Command, key: str, value: str) -> Command {
-        let new_env = push(self.env_vars, key + "=" + value)
+        let mut new_env = self.env_vars
+        new_env = push(new_env, key + "=" + value)
         return Command {
             program: self.program,
             arguments: self.arguments,
@@ -292,6 +297,19 @@ impl Command {
     // Execute the command and capture stdout/stderr.
     @capabilities(process)
     fn run(self: Command) -> CommandResult {
+        // The native exec takes only the program and its arguments. A working
+        // directory, environment or stdin set on the builder was silently
+        // dropped (the command ran in the caller's directory with the caller's
+        // environment, G4 round 8): refuse instead of running something else.
+        if len(self.working_dir) > 0 {
+            throw "process error: Command.cwd is not supported yet: " + self.program
+        }
+        if len(self.env_vars) > 0 {
+            throw "process error: Command.env is not supported yet: " + self.program
+        }
+        if len(self.stdin_data) > 0 {
+            throw "process error: Command.stdin is not supported yet: " + self.program
+        }
         // self.arguments is a [str]; the native exec wants (args_ptr,
         // args_count) where args_ptr is the ELEMENT buffer of i64
         // KryosString handles. Casting the array to i64 yields the
@@ -312,7 +330,7 @@ impl Command {
         let stderr_handle = ptr_read_i64(result_ptr, 2)
         let ok = exit_code == 0
         return CommandResult {
-            exit_code: exit_code,
+            exit_code: exit_code as i32,
             stdout: handle_to_str(stdout_handle),
             stderr: handle_to_str(stderr_handle),
             success: ok

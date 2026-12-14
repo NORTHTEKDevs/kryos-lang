@@ -1,0 +1,8 @@
+// expect-rc: 98
+// expect-err: integer overflow
+// A multiply by a power of two traps like any multiply (release builds once rewrote it to a shift).
+fn main() {
+    let a: u8 = 200
+    let b = a * 2
+    println("{b}")
+}

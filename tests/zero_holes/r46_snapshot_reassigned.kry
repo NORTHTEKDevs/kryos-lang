@@ -1,0 +1,15 @@
+// expect-out: 1 99
+// G4 round 46: a closure re-assigned (`g = |q| setz(q)`).
+fn setz(a: [i64]) {
+    a[0] = 99
+}
+
+@capabilities(all)
+fn main() {
+    let xs: [i64] = [1, 2, 3]
+    let ys: [i64] = xs
+    let mut g = |q: [i64]| println(len(q))
+    g = |q: [i64]| setz(q)
+    g(xs)
+    println(to_string(ys[0]) + " " + to_string(xs[0]))
+}

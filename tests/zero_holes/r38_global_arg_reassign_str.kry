@@ -1,0 +1,12 @@
+// expect-out: ax
+// G4 round 38: the same with a `str` global.
+let mut g: str = "a" + "x"
+fn swap() { g = "q" + "q" }
+fn show(s: str) {
+    swap()
+    let junk = "r" + "r"
+    println(s)
+}
+fn main() {
+    show(g)
+}

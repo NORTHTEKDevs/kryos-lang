@@ -1,0 +1,48 @@
+// Unsigned integer arrays order unsigned (244 after 4); signed arrays keep ordering signed.
+// The builtin in-place `sort(xs)`; usort_iter.kry covers iter::sort / min / max / *_by_key.
+fn mk(n: i64) -> u8 { return (n * 61) as u8 }
+fn main() {
+    let mut a: [u8] = [244, 4, 200, 7]
+    sort(a)
+    println("u8 {a[0]} {a[1]} {a[2]} {a[3]}")
+    let mut b: [u16] = [60000, 4, 40000, 7]
+    sort(b)
+    println("u16 {b[0]} {b[1]} {b[2]} {b[3]}")
+    let mut c: [u32] = [4000000000, 4, 3000000000, 7]
+    sort(c)
+    println("u32 {c[0]} {c[1]} {c[2]} {c[3]}")
+    let mut d: [u64] = [18446744073709551615, 4, 9223372036854775808, 7]
+    sort(d)
+    println("u64 {d[0]} {d[1]} {d[2]} {d[3]}")
+    let mut e: [i8] = [-1, 4, -100, 7]
+    sort(e)
+    println("i8 {e[0]} {e[1]} {e[2]} {e[3]}")
+    let mut f: [i64] = [-9, 4, 100, -7]
+    sort(f)
+    println("i64 {f[0]} {f[1]} {f[2]} {f[3]}")
+    let x: u8 = 244
+    let y: u8 = 4
+    let mut pv: [u8] = []
+    push(pv, x)
+    push(pv, y)
+    push(pv, mk(4))
+    sort(pv)
+    println("push u8 {pv[0]} {pv[1]} {pv[2]}")
+    let mut pc: [u8] = []
+    let mut i = 0
+    while i < 5 {
+        push(pc, mk(i + 3))
+        i = i + 1
+    }
+    sort(pc)
+    println("loop u8 {pc[0]} {pc[1]} {pc[2]} {pc[3]} {pc[4]}")
+    let mut pd: [u32] = []
+    let z: u32 = 4000000000
+    push(pd, z)
+    push(pd, 4)
+    sort(pd)
+    println("push u32 {pd[0]} {pd[1]}")
+    let mut pe: [u8] = [x, y]
+    sort(pe)
+    println("lit u8 {pe[0]} {pe[1]}")
+}

@@ -1,0 +1,10 @@
+// expect-check: E0100
+// G4 round 30: a `|v: [i64]|` select handler received an integer (segfault).
+use std::chan::{new_channel, send_val, on, select_cases}
+@capabilities(all)
+fn main() {
+    let ch = new_channel()
+    send_val(ch, 4096)
+    let r = select_cases([on(ch, |v: [i64]| len(v))])
+    println(to_string(r))
+}

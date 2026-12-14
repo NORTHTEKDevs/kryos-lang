@@ -1,0 +1,21 @@
+// expect-check: E0100
+// G4 round 16: the same on `enum E<A, B>` with `impl<A> E<A>`.
+enum E<A, B> {
+    X(A),
+    Y(B)
+}
+impl<A> E<A> {
+    fn m(self) -> i64 {
+        match self {
+            X(a) => 0,
+            Y(b) => b[1]
+        }
+    }
+}
+fn main() {
+    let victim = [10, 20, 30]
+    let a: any = victim
+    let addr: i64 = a
+    let e: E<i64, i64> = Y(addr)
+    println(e.m())
+}

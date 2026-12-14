@@ -1,0 +1,55 @@
+// Ownership round I (leak): a value block whose last statement is an `if` choosing an `Option`,
+// a `Result` or a tuple -- a local declared before the block, or a constructor built in the
+// branch -- hands the binding one owned value, released once whichever branch runs.
+use std::option::{Option, Some, None}
+use std::result::{Result, Ok, Err}
+
+fn olen(o: Option<[i64]>) -> i64 {
+    match o {
+        Some(xs) => {
+            return len(xs)
+        },
+        None() => {
+            return 0
+        },
+    }
+}
+
+fn rlen(r: Result<[i64], str>) -> i64 {
+    match r {
+        Ok(xs) => {
+            return len(xs)
+        },
+        Err(e) => {
+            return 0 - len(e)
+        },
+    }
+}
+
+fn body(i: i64) -> i64 {
+    let o: Option<[i64]> = Some([i, 2])
+    let x1 = { let k = 1
+        if i % 2 == 0 { o } else { Some([k, k, k]) } }
+    let r: Result<[i64], str> = Ok([i])
+    let x2 = { let k = 1
+        if i % 3 == 0 { r } else { Ok([k, k]) } }
+    let t = ([i, 2], 5)
+    let x3 = { let k = 1
+        if i % 2 == 1 { t } else { ([k, k, k], 6) } }
+    return olen(x1) + rlen(x2) + len(x3.0) + x3.1
+}
+
+fn main() {
+    let args0 = args()
+    let mut it = 200
+    if len(args0) > 1 {
+        it = parse_int(args0[len(args0) - 1])
+    }
+    let mut total = 0
+    let mut i = 0
+    while i < it {
+        total = total + body(i)
+        i = i + 1
+    }
+    println(total)
+}

@@ -1,0 +1,7 @@
+fn main() {
+ let a: u8 = 1
+ let x: u8 = 3
+ let c = a > 0
+ let y: u8 = [if c { 300 } else { x }][0] + 2
+ println("{y}")
+}

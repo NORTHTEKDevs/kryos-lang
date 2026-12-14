@@ -1,4 +1,4 @@
-//! Type inference engine — Hindley-Milner style unification.
+//! Type inference engine - Hindley-Milner style unification.
 //!
 //! Manages type variables, substitution maps, and the core unification
 //! algorithm. Supports numeric literal defaulting (int → i32, float → f64).
@@ -48,7 +48,7 @@ fn is_int_widening(from: &Type, to: &Type) -> bool {
     // Unsigned ↔ i64: i64 is the default type produced by int literals, so
     // without this arm `let x: u8 = 200` can never unify (neither rank table
     // spans the signed/unsigned divide). unify() tests both directions, so
-    // this also lets unsigned values flow into i64 contexts — mirroring the
+    // this also lets unsigned values flow into i64 contexts - mirroring the
     // existing loose signed behavior (i8 ↔ i64 already unifies both ways).
     if matches!(to, Type::I64)
         && matches!(
@@ -67,6 +67,37 @@ fn is_int_widening(from: &Type, to: &Type) -> bool {
         return from_r < to_r;
     }
     false
+}
+
+
+/// How many added edges `CycleState` keeps before it gives up and lets the next
+/// reader recompute the strongly connected components from scratch.
+const CYCLE_PENDING_LIMIT: usize = 512;
+
+/// The vars on a cycle of the capability substitution graph, see
+/// `InferenceEngine::cycle_members`.
+#[derive(Debug, Default)]
+struct CycleState {
+    /// Every var on a cycle as of the last refresh.
+    members: std::collections::HashSet<CapVarId>,
+    /// Edges `bind_cap_var` added since then, as (bound var, var its row names).
+    pending: Vec<(CapVarId, CapVarId)>,
+    /// Too many edges were added to track one by one.
+    stale: bool,
+}
+
+impl CycleState {
+    fn note_edges(&mut self, from: CapVarId, targets: Vec<CapVarId>) {
+        if self.stale {
+            return;
+        }
+        if self.pending.len() + targets.len() > CYCLE_PENDING_LIMIT {
+            self.pending.clear();
+            self.stale = true;
+            return;
+        }
+        self.pending.extend(targets.into_iter().map(|w| (from, w)));
+    }
 }
 
 /// The inference engine: tracks type variables and their resolved types.
@@ -88,7 +119,7 @@ pub struct InferenceEngine {
     /// method symbol) or at runtime (backlog #89).
     var_bounds: HashMap<u32, Vec<String>>,
     /// Next fresh capability-row variable id. A SEPARATE numbering space
-    /// from `next_var` (ordinary type vars) — a `CapVarId` is never an
+    /// from `next_var` (ordinary type vars) - a `CapVarId` is never an
     /// index into `substitutions`, only into `cap_substitutions`, so the
     /// two spaces are allowed to collide numerically without ambiguity
     /// (each is only ever looked up in its own map). Kept separate (rather
@@ -97,7 +128,7 @@ pub struct InferenceEngine {
     /// or diagnostic hardcodes a `?T<n>` id.
     next_cap_var: CapVarId,
     /// Substitution map for capability-row variables: `CapVarId` → resolved
-    /// `CapRow` (which may itself still contain other, still-open vars —
+    /// `CapRow` (which may itself still contain other, still-open vars - 
     /// chased transitively by `resolve_cap_row`, mirroring `resolve`'s
     /// handling of `substitutions`). See
     /// `docs/capability-effects-spec.md` §2.3.
@@ -120,10 +151,9 @@ pub struct InferenceEngine {
     /// to it. Truncation-free results depend only on `cap_substitutions`,
     /// which is exactly what the cache is invalidated on.
     cap_resolve_cache: std::cell::RefCell<HashMap<CapVarId, CapRow>>,
-    /// Cycle-participant set for the current substitution-map epoch; see
-    /// `cap_cycle_nodes`. `Rc` so a resolution can hold it without cloning
-    /// the set or keeping the `RefCell` borrowed across the walk.
-    cap_cycle_cache: std::cell::RefCell<Option<std::rc::Rc<std::collections::HashSet<CapVarId>>>>,
+    /// The vars that lie on a cycle of the substitution graph, kept up to date
+    /// as binds add edges; see `CycleState` and `cycle_members`.
+    cap_cycles: std::cell::RefCell<CycleState>,
     /// Capability-row variables that stand for a STORAGE LOCATION (a "slot"):
     /// a struct field, an enum payload field, a `let`-annotated binding, the
     /// element row of an array / map literal, a generic type variable's
@@ -180,6 +210,16 @@ pub struct InferenceEngine {
     /// parameter, the opposite way to the function value itself. `unify_rows`
     /// is told which way a flow goes by swapping its arguments.
     contravariant: bool,
+    /// G4 round 22: true where lowering never boxes a struct into a `dyn`
+    /// (inside a function type, an `if` / `match` join, a closure's tail, a
+    /// struct pattern): a struct there is not coerced, so `dyn` and struct do
+    /// not unify. Set by the checker around those `unify` calls.
+    pub no_dyn_coerce: bool,
+    /// Ownership round L (MS-1): how deep inside another type the current `unify` runs. The
+    /// never type stands for "this expression does not produce a value", which only makes sense
+    /// for a whole value: inside a function type, container or payload an expected `!` must be
+    /// met by a `!` (a function that returns cannot become one declared never to return).
+    pub unify_depth: u32,
     /// The row vars that stand for the STORAGE of a container the declaration
     /// being checked was HANDED: the element row of an array / map / set
     /// parameter, a generic argument of a struct parameter, the target of a
@@ -222,10 +262,60 @@ pub struct InferenceEngine {
     /// Bumped every time `bind_cap_var` changes the substitution: `settle_denies`
     /// runs the completion of the references to a fixed point with it.
     cap_epoch: u64,
+    /// Every reference one declaration body made to another declaration, as
+    /// (the owner's own-row var, the callee's own-row var), recorded whether or
+    /// not the callee has polymorphic vars. See `callee_first_order`.
+    ref_edges: Vec<(CapVarId, CapVarId)>,
+    /// The index (in the module's declaration list) of the declaration being
+    /// checked, and the declaration each own-row var belongs to.
+    current_decl: Option<usize>,
+    owner_decl: HashMap<CapVarId, usize>,
+    /// True while `unify` is inside a CONTAINER position: an array / set / map
+    /// element, a generic argument of a struct or enum, the target of a `&mut`.
+    /// A function row met there is the STORAGE of that container (the element row
+    /// of the array), not the authority of a closure, and a flow between two such
+    /// rows is two names for one container, see `alias_src`. Parameters and the
+    /// return type of a function type start a new, non-container context.
+    in_container: bool,
+    /// Container aliasing: `v -> sources`, the storage vars of the containers
+    /// that flowed into the container whose storage var is `v` (an argument into a
+    /// parameter, a local array into a struct field, a call's result into a
+    /// local). The containers are one value, so a closure STORED into `v` is stored
+    /// into every one of them: `store_row` carries a store along these edges. A
+    /// flow of a closure value into a slot is not an edge, so a closure copied out
+    /// of one array and stored into another does not tie the two.
+    alias_src: HashMap<CapVarId, Vec<CapVarId>>,
+    /// Every row stored into a storage var that carries (or may later carry)
+    /// aliasing edges, `(var, row)`, kept so that an edge added AFTER the store
+    /// (the store is replayed when the callee's reference is typed, before its
+    /// arguments are unified) still carries it. `store_seen` is the same set for
+    /// lookup, and what ends the walk of a cycle of aliases.
+    store_log: HashMap<CapVarId, Vec<CapRow>>,
+    store_seen: std::collections::HashSet<(CapVarId, CapRow)>,
+    /// The call-site copies of the row vars that stand for the storage of a
+    /// container in a signature (the element row of a container parameter, of a
+    /// container the function returns, of a container parameter of a function
+    /// it returns). Binding such a copy to the callee's row ties it to the
+    /// container the callee read it from.
+    storage_copy_vars: std::collections::HashSet<CapVarId>,
+    /// The polymorphic row vars of every declaration whose body was checked (its
+    /// signature vars, `EffectScope::poly`). A call freshens them, so they are
+    /// never bound: binding one from another declaration's body would hand every
+    /// caller of the declaration a row that is not its own. See `is_foreign_sig_var`.
+    sig_poly_vars: std::collections::HashSet<CapVarId>,
+}
+
+/// One strongly connected component of the declaration reference graph, see
+/// `InferenceEngine::callee_first_order`.
+#[derive(Debug)]
+pub struct CalleeGroup {
+    pub members: Vec<usize>,
+    pub owners: Vec<CapVarId>,
+    pub cyclic: bool,
 }
 
 /// See `InferenceEngine::effect_scope`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct EffectScope {
     poly: std::collections::HashSet<CapVarId>,
     touched: Vec<CapVarId>,
@@ -313,7 +403,7 @@ impl InferenceEngine {
             next_cap_var: 0,
             cap_substitutions: HashMap::new(),
             cap_resolve_cache: std::cell::RefCell::new(HashMap::new()),
-            cap_cycle_cache: std::cell::RefCell::new(None),
+            cap_cycles: std::cell::RefCell::new(CycleState::default()),
             slot_cap_vars: std::collections::HashSet::new(),
             global_slot_cap_vars: std::collections::HashSet::new(),
             effect_scope: None,
@@ -321,6 +411,8 @@ impl InferenceEngine {
             frozen_cap_vars: HashMap::new(),
             lambda_param_cap_vars: std::collections::HashSet::new(),
             contravariant: false,
+            no_dyn_coerce: false,
+            unify_depth: 0,
             input_storage_cap_vars: std::collections::HashSet::new(),
             deferred_input_stores: HashMap::new(),
             lambda_input_cap_vars: std::collections::HashSet::new(),
@@ -329,7 +421,16 @@ impl InferenceEngine {
             instantiations: Vec::new(),
             owner_poly: HashMap::new(),
             dispatch_owners: std::collections::HashSet::new(),
+            ref_edges: Vec::new(),
+            current_decl: None,
+            owner_decl: HashMap::new(),
             cap_epoch: 0,
+            in_container: false,
+            alias_src: HashMap::new(),
+            store_log: HashMap::new(),
+            store_seen: std::collections::HashSet::new(),
+            storage_copy_vars: std::collections::HashSet::new(),
+            sig_poly_vars: std::collections::HashSet::new(),
         }
     }
 
@@ -372,7 +473,7 @@ impl InferenceEngine {
             }
             other => other,
         };
-        let merged = match self.cap_substitutions.get(&id) {
+        let (merged, new_targets) = match self.cap_substitutions.get(&id) {
             Some(existing) => {
                 let merged = existing.union(&row);
                 if merged == *existing {
@@ -381,12 +482,24 @@ impl InferenceEngine {
                     // common case: every store into a slot calls here.
                     return;
                 }
-                merged
+                let old: std::collections::HashSet<CapVarId> =
+                    existing.var_ids().iter().copied().collect();
+                let fresh: Vec<CapVarId> = merged
+                    .var_ids()
+                    .iter()
+                    .copied()
+                    .filter(|v| !old.contains(v))
+                    .collect();
+                (merged, fresh)
             }
-            None => row,
+            None => {
+                let fresh = row.var_ids().to_vec();
+                (row, fresh)
+            }
         };
         self.cap_substitutions.insert(id, merged);
         self.cap_epoch += 1;
+        self.cap_cycles.borrow_mut().note_edges(id, new_targets);
         // The memo is a pure function of `cap_substitutions`; this is the
         // ONLY site that mutates that map, so clearing here is the whole of
         // cache invalidation. Binds are rare relative to resolutions (a bind
@@ -394,7 +507,6 @@ impl InferenceEngine {
         // of every fn-typed value), so the memo still pays for itself many
         // times over between binds.
         self.cap_resolve_cache.borrow_mut().clear();
-        *self.cap_cycle_cache.borrow_mut() = None;
         if !self.deferred_input_stores.is_empty() {
             if let Some(rows) = self.deferred_input_stores.remove(&id) {
                 for row in rows {
@@ -443,7 +555,7 @@ impl InferenceEngine {
     /// - BITS. The recursive form unioned the concrete bits of every node it
     ///   expanded. A node cut short by the cycle guard had already
     ///   contributed its bits at the ancestor occurrence that cut it. So the
-    ///   total is the union over every node REACHABLE from `v` — which is
+    ///   total is the union over every node REACHABLE from `v` - which is
     ///   what the worklist below computes directly.
     /// - OPEN VARS. The recursive form left a var open in exactly two cases:
     ///   it was unbound (nothing to chase), or it was already on the ancestor
@@ -451,7 +563,7 @@ impl InferenceEngine {
     ///   on a cycle", because the recursion explored every path, so any node
     ///   on a reachable cycle was eventually re-entered as its own ancestor.
     ///   So open = (unbound reachable) ∪ (cycle-participating reachable),
-    ///   which is what `cap_cycle_nodes` supplies.
+    ///   which is what `cycle_members` supplies.
     /// - UNKNOWN. `CapRow::union` makes `Unknown` poison its whole row, and
     ///   `with_vars_replaced` returns `Unknown` for an `Unknown` input, so a
     ///   single reachable `Unknown` made the entire recursive result
@@ -459,7 +571,7 @@ impl InferenceEngine {
     ///
     /// Sibling vars of one row never truncated each other (the guard was
     /// un-inserted on the way back out), so resolving each independently and
-    /// unioning — what `resolve_cap_row` does — is also unchanged behavior.
+    /// unioning - what `resolve_cap_row` does - is also unchanged behavior.
     fn resolve_cap_var(&self, v: CapVarId) -> CapRow {
         if let Some(hit) = self.cap_resolve_cache.borrow().get(&v) {
             return hit.clone();
@@ -490,12 +602,7 @@ impl InferenceEngine {
         let result = if unknown {
             CapRow::unknown()
         } else {
-            let cycles = self.cap_cycle_nodes();
-            for &c in cycles.iter() {
-                if visited.contains(&c) {
-                    open.push(c);
-                }
-            }
+            open.extend(self.cycle_members(&visited));
             open.sort_unstable();
             open.dedup();
             CapRow::Resolved {
@@ -510,17 +617,13 @@ impl InferenceEngine {
     }
 
     /// Every capability-row var that lies on a cycle in the substitution
-    /// graph (an SCC of size > 1, or a self-edge). Computed once per
-    /// substitution-map epoch and invalidated by `bind_cap_var` alongside
-    /// the resolution memo.
+    /// graph (an SCC of size > 1, or a self-edge), computed from scratch. The
+    /// incremental maintenance in `CycleState` falls back to this.
     ///
-    /// Iterative Tarjan — the graph is built from inferred rows and can be
+    /// Iterative Tarjan - the graph is built from inferred rows and can be
     /// deep, so a recursive formulation would risk the stack on exactly the
     /// large inputs this whole change exists to make tractable.
-    fn cap_cycle_nodes(&self) -> std::rc::Rc<std::collections::HashSet<CapVarId>> {
-        if let Some(hit) = self.cap_cycle_cache.borrow().as_ref() {
-            return hit.clone();
-        }
+    fn cycle_nodes_full(&self) -> std::collections::HashSet<CapVarId> {
         let mut index: HashMap<CapVarId, u32> = HashMap::new();
         let mut low: HashMap<CapVarId, u32> = HashMap::new();
         let mut on_stack: std::collections::HashSet<CapVarId> = Default::default();
@@ -550,6 +653,7 @@ impl InferenceEngine {
                 if ci < ns.len() {
                     let w = ns[ci];
                     frames.push((n, ci + 1));
+                    #[allow(clippy::map_entry)] // the else branch reads `index`
                     if !index.contains_key(&w) {
                         index.insert(w, next_index);
                         low.insert(w, next_index);
@@ -588,9 +692,86 @@ impl InferenceEngine {
                 }
             }
         }
-        let rc = std::rc::Rc::new(out);
-        *self.cap_cycle_cache.borrow_mut() = Some(rc.clone());
-        rc
+        out
+    }
+
+    /// The members of `visited` that lie on a cycle of the substitution graph.
+    ///
+    /// The set of cycle vars is maintained as binds add edges (`CycleState`).
+    /// The substitution only ever gains edges, so a var that is on a cycle stays
+    /// on one, and a cycle that appears must use an edge that was added since
+    /// the last refresh: `refresh_cycles` finds the vars on a cycle through each
+    /// such edge from that edge's target alone. Recomputing the whole graph's
+    /// strongly connected components after every bind cost time proportional to
+    /// the number of bound vars each time, which made a long recursion that
+    /// rotates many function-typed parameters take minutes.
+    fn cycle_members(&self, visited: &std::collections::HashSet<CapVarId>) -> Vec<CapVarId> {
+        self.refresh_cycles();
+        let st = self.cap_cycles.borrow();
+        visited.iter().copied().filter(|v| st.members.contains(v)).collect()
+    }
+
+    fn refresh_cycles(&self) {
+        let mut st = self.cap_cycles.borrow_mut();
+        if st.pending.is_empty() && !st.stale {
+            return;
+        }
+        if st.stale {
+            st.members = self.cycle_nodes_full();
+            st.pending.clear();
+            st.stale = false;
+            return;
+        }
+        let pending = std::mem::take(&mut st.pending);
+        // Never more work than the from-scratch computation would do.
+        let mut budget = self.cap_substitutions.len() + 64;
+        for (u, w) in pending {
+            let mut reach: std::collections::HashSet<CapVarId> = Default::default();
+            let mut stack = vec![w];
+            while let Some(x) = stack.pop() {
+                if !reach.insert(x) {
+                    continue;
+                }
+                if budget == 0 {
+                    st.members = self.cycle_nodes_full();
+                    return;
+                }
+                budget -= 1;
+                if let Some(CapRow::Resolved { vars, .. }) = self.cap_substitutions.get(&x) {
+                    for &y in vars {
+                        if !reach.contains(&y) {
+                            stack.push(y);
+                        }
+                    }
+                }
+            }
+            if !reach.contains(&u) {
+                continue;
+            }
+            // `u -> w` closes a cycle: every var reachable from `w` that reaches
+            // `u` again is on one (and so is `u`).
+            let mut rev: HashMap<CapVarId, Vec<CapVarId>> = HashMap::new();
+            for &x in &reach {
+                if let Some(CapRow::Resolved { vars, .. }) = self.cap_substitutions.get(&x) {
+                    for &y in vars {
+                        if reach.contains(&y) {
+                            rev.entry(y).or_default().push(x);
+                        }
+                    }
+                }
+            }
+            let mut back = vec![u];
+            let mut on_cycle: std::collections::HashSet<CapVarId> = Default::default();
+            while let Some(x) = back.pop() {
+                if !on_cycle.insert(x) {
+                    continue;
+                }
+                if let Some(srcs) = rev.get(&x) {
+                    back.extend(srcs.iter().copied());
+                }
+            }
+            st.members.extend(on_cycle);
+        }
     }
 
     /// Remap `row` through `cap_var_map`, then freshen ONLY whatever is
@@ -684,9 +865,8 @@ impl InferenceEngine {
                 }
             }
         }
-        let cycles = self.cap_cycle_nodes();
-        for &c in cycles.iter() {
-            if visited.contains(&c) && !self.global_slot_cap_vars.contains(&c) {
+        for c in self.cycle_members(&visited) {
+            if !self.global_slot_cap_vars.contains(&c) {
                 open.push(c);
             }
         }
@@ -709,6 +889,7 @@ impl InferenceEngine {
     /// `end_store_effects` keeps what the body stored; `replay_store_effects`
     /// re-applies it at each call with that call's copy of the vars.
     pub fn begin_store_effects(&mut self, poly: &[CapVarId]) {
+        self.sig_poly_vars.extend(poly.iter().copied());
         self.effect_scope = Some(EffectScope {
             poly: poly.iter().copied().collect(),
             touched: Vec::new(),
@@ -723,10 +904,204 @@ impl InferenceEngine {
     pub fn set_effect_owner(&mut self, own: CapVarId) {
         if let Some(scope) = self.effect_scope.as_mut() {
             scope.owner = Some(own);
+            if let Some(d) = self.current_decl {
+                self.owner_decl.insert(own, d);
+            }
             let mut poly: Vec<CapVarId> = scope.poly.iter().copied().collect();
             poly.sort_unstable();
             self.owner_poly.insert(own, poly);
         }
+    }
+
+    /// Name the declaration (its index in the module's list) the checker is
+    /// about to check, so `callee_first_order` can group own-row vars by it.
+    pub fn set_current_decl(&mut self, d: Option<usize>) {
+        self.current_decl = d;
+    }
+
+    /// The order in which the declarations of a module must be checked so that
+    /// every reference follows the declaration it names (callee before caller),
+    /// computed from the references the last textual pass recorded. `None` when
+    /// no declaration references one declared at or after itself, i.e. the
+    /// textual order already is that order. A reference that precedes its
+    /// declaration reads the callee's row before the body is checked, and the
+    /// row it reads cannot be instantiated for the caller's own parameters
+    /// (LEDGER items 124 and 125): the verdict then depended on declaration order.
+    ///
+    /// Strongly connected components (mutual recursion, a recursion, or methods
+    /// of one impl that call each other) come out as one `CalleeGroup` each,
+    /// members in callee-first order and flagged cyclic. The caller re-checks a
+    /// cyclic group until `convergence_stamp` stops changing (no fixed repeat
+    /// count), so a forward chain of any length inside one component settles too.
+    pub fn callee_first_order(&mut self, n: usize) -> Option<Vec<CalleeGroup>> {
+        let edges = std::mem::take(&mut self.ref_edges);
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut forward = false;
+        for (o, c) in edges {
+            let (Some(&a), Some(&b)) = (self.owner_decl.get(&o), self.owner_decl.get(&c)) else {
+                continue;
+            };
+            if a >= n || b >= n {
+                continue;
+            }
+            if a == b {
+                // Two methods of one declaration: forward when the caller's
+                // own-row var is lower than the callee's (allocated in order).
+                // A declaration that references ITSELF (a recursion) reads its
+                // own stores before its body is finished, so it is forward too:
+                // the first pass replayed nothing for it (a recursion that swaps
+                // two parameters then hid the stored closure from the caller).
+                if o <= c {
+                    forward = true;
+                    adj[a].push(b);
+                }
+                continue;
+            }
+            if b > a {
+                forward = true;
+            }
+            adj[a].push(b);
+        }
+        if !forward {
+            return None;
+        }
+        for list in adj.iter_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+        // Tarjan, iterative, over successors in index order: components come out
+        // callee first.
+        let mut index = vec![usize::MAX; n];
+        let mut low = vec![0usize; n];
+        let mut on = vec![false; n];
+        let mut stack: Vec<usize> = Vec::new();
+        let mut next = 0usize;
+        let mut comps: Vec<Vec<usize>> = Vec::new();
+        for root in 0..n {
+            if index[root] != usize::MAX {
+                continue;
+            }
+            let mut work: Vec<(usize, usize)> = vec![(root, 0)];
+            while let Some(&(v, i)) = work.last() {
+                if i == 0 && index[v] == usize::MAX {
+                    index[v] = next;
+                    low[v] = next;
+                    next += 1;
+                    stack.push(v);
+                    on[v] = true;
+                }
+                if i < adj[v].len() {
+                    work.last_mut().unwrap().1 += 1;
+                    let w = adj[v][i];
+                    if index[w] == usize::MAX {
+                        work.push((w, 0));
+                    } else if on[w] {
+                        low[v] = low[v].min(index[w]);
+                    }
+                } else {
+                    work.pop();
+                    if let Some(&(p, _)) = work.last() {
+                        low[p] = low[p].min(low[v]);
+                    }
+                    if low[v] == index[v] {
+                        let mut comp = Vec::new();
+                        while let Some(w) = stack.pop() {
+                            on[w] = false;
+                            comp.push(w);
+                            if w == v {
+                                break;
+                            }
+                        }
+                        comps.push(comp);
+                    }
+                }
+            }
+        }
+        let mut owners_of: Vec<Vec<CapVarId>> = vec![Vec::new(); n];
+        for (o, d) in &self.owner_decl {
+            if *d < n {
+                owners_of[*d].push(*o);
+            }
+        }
+        let mut groups = Vec::new();
+        for comp in comps {
+            let cyclic = comp.len() > 1 || adj[comp[0]].contains(&comp[0]);
+            let mut owners: Vec<CapVarId> = Vec::new();
+            for &d in &comp {
+                owners.extend(owners_of[d].iter().copied());
+            }
+            owners.sort_unstable();
+            groups.push(CalleeGroup { members: comp, owners, cyclic });
+        }
+        Some(groups)
+    }
+
+    /// The next cap var id to be allocated: every var below it exists now. The
+    /// extra checking pass allocates fresh copies at each reference; those are
+    /// excluded from `convergence_stamp` so a re-check can reach a fixed point.
+    pub fn cap_var_watermark(&self) -> CapVarId {
+        self.next_cap_var
+    }
+
+    /// What a re-check of a cyclic group can still change: the resolved row of
+    /// each own-row var of the group and of every row var of its signatures, what
+    /// each stored, and the resolved row of every global slot, with vars
+    /// allocated at or after `watermark` (copies made by the extra pass itself)
+    /// left out. Equal before and after a round means the round settled nothing
+    /// new. Rows only widen over a finite set of vars, so it converges.
+    pub fn convergence_stamp(
+        &self,
+        owners: &[CapVarId],
+        watermark: CapVarId,
+    ) -> Vec<(CapVarId, crate::ty::CapBits, Vec<CapVarId>)> {
+        let mut ids: Vec<CapVarId> = owners.to_vec();
+        for o in owners {
+            if let Some(poly) = self.owner_poly.get(o) {
+                ids.extend(poly.iter().copied());
+            }
+        }
+        ids.extend(self.global_slot_cap_vars.iter().copied());
+        ids.sort_unstable();
+        ids.dedup();
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(b) = self.cap_substitutions.get(&id) {
+                let flat = self.resolve_cap_row_keeping_slots(b);
+                let mut vars: Vec<CapVarId> =
+                    flat.var_ids().iter().copied().filter(|v| *v < watermark).collect();
+                vars.sort_unstable();
+                out.push((id, flat.concrete_bits(), vars));
+            }
+        }
+        for o in owners {
+            if let Some(list) = self.store_effects.get(o) {
+                for (slot, row) in list {
+                    let mut vars: Vec<CapVarId> =
+                        row.var_ids().iter().copied().filter(|v| *v < watermark).collect();
+                    vars.sort_unstable();
+                    out.push((*slot, row.concrete_bits(), vars));
+                }
+            }
+        }
+        // C03: stores still waiting for their storage var to bind, and the
+        // stores a lambda body made into its container parameters, are also
+        // state a round can change. Leaving them out let a round that only
+        // changed them read as settled. Adding them can only add rounds.
+        for (tag, map) in [(CapVarId::MAX, &self.deferred_input_stores), (CapVarId::MAX - 1, &self.lambda_input_stores)] {
+            let mut part = Vec::new();
+            for (key, rows) in map {
+                for row in rows {
+                    let mut vars: Vec<CapVarId> =
+                        row.var_ids().iter().copied().filter(|v| *v < watermark).collect();
+                    vars.sort_unstable();
+                    part.push((*key, row.concrete_bits(), vars));
+                }
+            }
+            part.sort_unstable();
+            out.push((tag, Default::default(), Vec::new()));
+            out.extend(part);
+        }
+        out
     }
 
     /// Mark the declaration `own` as a method of a trait impl: it can be reached
@@ -836,7 +1211,32 @@ impl InferenceEngine {
                     }
                 }
             } else {
-                self.bind_cap_var(slot, inst);
+                // The body bound the slot to rows of its own container parameters
+                // (a struct field filled from a parameter): that is the callers'
+                // container flowing into the slot, so the slot is one name for this
+                // reference's copy of it (`add_alias`), whatever is stored through
+                // the slot later reaches that container. What else the row holds is
+                // a closure stored into the slot.
+                let mut stored = CapRow::closed(inst.concrete_bits());
+                let mut flowed: Vec<CapVarId> = Vec::new();
+                for &w in inst.var_ids() {
+                    if self.storage_copy_vars.contains(&w) {
+                        flowed.push(w);
+                    } else {
+                        stored = stored.union(&CapRow::var(w));
+                    }
+                }
+                if flowed.is_empty() {
+                    self.store_row(slot, &inst);
+                } else {
+                    for w in flowed {
+                        self.bind_cap_var(slot, CapRow::var(w));
+                        self.add_alias(slot, w);
+                    }
+                    if !(stored.is_closed() && stored.concrete_bits().is_empty()) {
+                        self.store_row(slot, &stored);
+                    }
+                }
             }
         }
     }
@@ -863,6 +1263,9 @@ impl InferenceEngine {
         span: Span,
     ) -> (CapRow, CapRow) {
         self.replay_store_effects(own, cap_var_map);
+        if let Some(o) = self.effect_scope.as_ref().and_then(|s| s.owner) {
+            self.ref_edges.push((o, own));
+        }
         let own_row = self.resolve_own_cap_row(own);
         let mut ref_caps = self.instantiate_row(&own_row, cap_var_map);
         let owner = self.effect_scope.as_ref().and_then(|s| s.owner);
@@ -889,6 +1292,115 @@ impl InferenceEngine {
             });
         }
         (own_row, ref_caps)
+    }
+
+    /// A call through a trait's signature (a generic bound, a `dyn`, `self` inside
+    /// a default body) reaches ONE of the methods named `imp` and names none of
+    /// them. Reference `imp` for this call as every other call does, with the cap
+    /// vars of its parameter and return types paired position by position with the
+    /// call's instantiated trait signature (`call_params` has `self` at index 0
+    /// when the trait method takes one): the method's stores are replayed with
+    /// the call's arguments, its `deny!` obligations are judged on them, and what
+    /// it returns carries the rows of what it returns. Returns the row this
+    /// reference charges the caller.
+    ///
+    /// A poly var of the method no position pairs (the shapes differ) is bound to
+    /// `Unknown`: a copy nobody binds would read as "no authority".
+    pub fn reference_candidate(
+        &mut self,
+        imp: &crate::env::FunctionSig,
+        call_params: &[Type],
+        call_ret: &Type,
+        span: Span,
+    ) -> CapRow {
+        let mut map: HashMap<CapVarId, CapVarId> = HashMap::new();
+        let skip = usize::from(imp.params.first().map(|(n, _)| n.as_str()) == Some("self"));
+        for (i, (_, it)) in imp.params.iter().enumerate().skip(skip) {
+            if let Some(ct) = call_params.get(i) {
+                let it = self.resolve(it);
+                let ct = self.resolve(ct);
+                Self::pair_cap_vars(&it, &ct, &mut map);
+            }
+        }
+        let it = self.resolve(&imp.ret);
+        let ct = self.resolve(call_ret);
+        Self::pair_cap_vars(&it, &ct, &mut map);
+        let mut unpaired: Vec<CapVarId> = imp.generic_cap_var_ids.clone();
+        unpaired.sort_unstable();
+        for v in unpaired {
+            if let std::collections::hash_map::Entry::Vacant(e) = map.entry(v) {
+                let u = self.fresh_cap_var();
+                self.bind_cap_var(u, CapRow::unknown());
+                e.insert(u);
+            }
+        }
+        let (_own_row, ref_caps) = self.reference_row(imp.own_cap_var, &map, span);
+        // Bind the copy of each var of the method that is already bound NOW (the
+        // method's body was checked first), as `complete_references` does at the end
+        // for a method checked later. A row read out of this call's result and
+        // instantiated by an outer reference (a helper that returns what the method
+        // returns) is expressed in the helper's own vars only if the copy is bound
+        // before that reference instantiates it.
+        let mut pairs: Vec<(CapVarId, CapVarId)> = map.iter().map(|(k, v)| (*k, *v)).collect();
+        pairs.sort_unstable();
+        for (var, copy) in pairs {
+            if self.cap_substitutions.contains_key(&var) {
+                let row = self.instantiate_row(&CapRow::var(var), &map);
+                self.alias_storage_copy(copy, &row);
+                self.bind_cap_var(copy, row);
+            }
+        }
+        ref_caps
+    }
+
+    /// Pair the cap vars of two types of the same shape, position by position
+    /// (`imp` is the method's, `call` the call's instantiated trait signature).
+    fn pair_cap_vars(imp: &Type, call: &Type, map: &mut HashMap<CapVarId, CapVarId>) {
+        match (imp, call) {
+            (
+                Type::Function { params: p1, ret: r1, caps: a },
+                Type::Function { params: p2, ret: r2, caps: b },
+            ) => {
+                if let Some(&bv) = b.var_ids().first() {
+                    for &av in a.var_ids() {
+                        map.entry(av).or_insert(bv);
+                    }
+                }
+                for (x, y) in p1.iter().zip(p2.iter()) {
+                    Self::pair_cap_vars(x, y, map);
+                }
+                Self::pair_cap_vars(r1, r2, map);
+            }
+            (Type::Array { element: a, .. }, Type::Array { element: b, .. })
+            | (Type::Set { element: a }, Type::Set { element: b }) => Self::pair_cap_vars(a, b, map),
+            (Type::Map { key: k1, value: v1 }, Type::Map { key: k2, value: v2 }) => {
+                Self::pair_cap_vars(k1, k2, map);
+                Self::pair_cap_vars(v1, v2, map);
+            }
+            (Type::Struct { generics: a, .. }, Type::Struct { generics: b, .. })
+            | (Type::Enum { generics: a, .. }, Type::Enum { generics: b, .. }) => {
+                for (x, y) in a.iter().zip(b.iter()) {
+                    Self::pair_cap_vars(x, y, map);
+                }
+            }
+            (Type::Tuple { elements: a }, Type::Tuple { elements: b }) => {
+                for (x, y) in a.iter().zip(b.iter()) {
+                    Self::pair_cap_vars(x, y, map);
+                }
+            }
+            (Type::Result { ok: o1, err: e1 }, Type::Result { ok: o2, err: e2 }) => {
+                Self::pair_cap_vars(o1, o2, map);
+                Self::pair_cap_vars(e1, e2, map);
+            }
+            (Type::Option { inner: a }, Type::Option { inner: b })
+            | (Type::Shared { inner: a }, Type::Shared { inner: b })
+            | (Type::Weak { inner: a }, Type::Weak { inner: b })
+            | (Type::Reference { inner: a, .. }, Type::Reference { inner: b, .. })
+            | (Type::Pointer { inner: a, .. }, Type::Pointer { inner: b, .. }) => {
+                Self::pair_cap_vars(a, b, map)
+            }
+            _ => {}
+        }
     }
 
     /// File a `deny!` block whose row can still change after the block was
@@ -931,7 +1443,12 @@ impl InferenceEngine {
     /// the pass runs to a fixed point. It runs only when the module has a `deny!`
     /// block: nothing else reads the result.
     fn complete_references(&mut self, refs: &[Instantiation]) {
-        for _ in 0..16 {
+        // To a fixed point, not a fixed number of rounds: a chain of references
+        // longer than the round count used to leave the far end unbound, and an
+        // unbound row is read as "no authority". Every round that goes on has
+        // widened some binding, bindings only widen over the finite set of vars
+        // that exist (nothing in here mints one), so the loop ends by itself.
+        loop {
             let before = self.cap_epoch;
             for r in refs {
                 let map: HashMap<CapVarId, CapVarId> = r.map.iter().copied().collect();
@@ -939,6 +1456,7 @@ impl InferenceEngine {
                 for &(var, copy) in &r.map {
                     if self.cap_substitutions.contains_key(&var) {
                         let row = self.instantiate_row(&CapRow::var(var), &map);
+                        self.alias_storage_copy(copy, &row);
                         self.bind_cap_var(copy, row);
                     }
                 }
@@ -994,7 +1512,9 @@ impl InferenceEngine {
             // still depends on one of them is judged on whatever a caller might
             // pass, which is `all`.
             if let Some(owner) = ob.owner {
-                if self.dispatch_owners.contains(&owner) {
+                if self.dispatch_owners.contains(&owner)
+                    && (ob.via.is_none() || !refs.contains_key(&owner))
+                {
                     if let Some(poly) = self.owner_poly.get(&owner) {
                         let open_param = resolved.var_ids().iter().any(|v| {
                             !self.cap_substitutions.contains_key(v) && poly.contains(v)
@@ -1117,6 +1637,7 @@ impl InferenceEngine {
             } else {
                 self.bind_cap_var(s, row.clone());
             }
+            self.spread_store(s, &row);
         }
     }
 
@@ -1135,13 +1656,75 @@ impl InferenceEngine {
         }
     }
 
-    fn storage_rows_in(ty: &Type, in_container: bool, out: &mut Vec<CapVarId>) {
+    /// The function values a declaration RETURNS have container parameters of
+    /// their own (`fn mk(g: fn() -> str) -> fn([fn() -> str])`, a factory), and the
+    /// declaration's body stores into them through the value it hands out: the
+    /// body of a lambda it returns, or the declaration it names. Every reference
+    /// to the declaration freshens the signature vars of its return type, so the
+    /// function value a caller holds has a parameter var nothing was ever filed
+    /// against. Mark those vars as the storage of containers the declaration was
+    /// HANDED, exactly like its own parameters (`mark_input_storage`): a store
+    /// that reaches one is recorded as the declaration's effect and replayed at
+    /// every reference with that reference's arguments.
+    pub fn mark_returned_fn_storage(&mut self, ret: &Type) {
+        let mut vars: Vec<CapVarId> = Vec::new();
+        Self::returned_fn_storage_rows(ret, &mut vars);
+        for v in vars {
+            self.slot_cap_vars.insert(v);
+            self.input_storage_cap_vars.insert(v);
+        }
+    }
+
+    /// The storage rows of the parameters of every function type inside `ty`.
+    fn returned_fn_storage_rows(ty: &Type, out: &mut Vec<CapVarId>) {
         match ty {
-            Type::Function { caps, .. } => {
-                if in_container {
-                    out.extend_from_slice(caps.var_ids());
+            Type::Function { params, ret, .. } => {
+                for p in params {
+                    Self::storage_rows_in(p, false, out);
+                }
+                Self::returned_fn_storage_rows(ret, out);
+            }
+            Type::Array { element, .. } | Type::Set { element } => {
+                Self::returned_fn_storage_rows(element, out)
+            }
+            Type::Tuple { elements } => {
+                for e in elements {
+                    Self::returned_fn_storage_rows(e, out);
                 }
             }
+            Type::Map { key, value } => {
+                Self::returned_fn_storage_rows(key, out);
+                Self::returned_fn_storage_rows(value, out);
+            }
+            Type::Option { inner }
+            | Type::Reference { inner, .. }
+            | Type::Shared { inner }
+            | Type::Weak { inner }
+            | Type::Pointer { inner, .. } => Self::returned_fn_storage_rows(inner, out),
+            Type::Result { ok, err } => {
+                Self::returned_fn_storage_rows(ok, out);
+                Self::returned_fn_storage_rows(err, out);
+            }
+            Type::Struct { generics, .. } | Type::Enum { generics, .. } => {
+                for g in generics {
+                    Self::returned_fn_storage_rows(g, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The storage rows a value of type `ty` carries (C01: does a lambda
+    /// parameter hold functions in a container?).
+    pub fn has_storage_rows(&self, ty: &Type) -> bool {
+        let mut v = Vec::new();
+        Self::storage_rows_in(&self.resolve(ty), false, &mut v);
+        !v.is_empty()
+    }
+
+    fn storage_rows_in(ty: &Type, in_container: bool, out: &mut Vec<CapVarId>) {
+        match ty {
+            Type::Function { caps, .. } if in_container => out.extend_from_slice(caps.var_ids()),
             Type::Array { element, .. } | Type::Set { element } => {
                 Self::storage_rows_in(element, true, out)
             }
@@ -1149,10 +1732,26 @@ impl InferenceEngine {
                 Self::storage_rows_in(key, true, out);
                 Self::storage_rows_in(value, true, out);
             }
-            Type::Struct { generics, .. } => {
+            Type::Struct { generics, .. } | Type::Enum { generics, .. } => {
                 for g in generics {
                     Self::storage_rows_in(g, true, out);
                 }
+            }
+            // A tuple, an Option or a Result is not storage itself, it holds
+            // values: a container inside one is still the caller's container, so
+            // a store through `p.0[i] = g` is a store into it (LEDGER item 119).
+            // Skipping them left such a parameter's rows unmarked, the body's
+            // store was bound to the parameter's own var instead of recorded, and
+            // no call replayed it into the array the caller built.
+            Type::Tuple { elements } => {
+                for e in elements {
+                    Self::storage_rows_in(e, in_container, out);
+                }
+            }
+            Type::Option { inner } => Self::storage_rows_in(inner, in_container, out),
+            Type::Result { ok, err } => {
+                Self::storage_rows_in(ok, in_container, out);
+                Self::storage_rows_in(err, in_container, out);
             }
             Type::Reference { inner, mutable } | Type::Pointer { inner, mutable } => {
                 Self::storage_rows_in(inner, in_container || *mutable, out)
@@ -1258,6 +1857,15 @@ impl InferenceEngine {
     /// reference) gets a fresh slot bound to it, so widening the slot never
     /// touches the vars the row mentions.
     pub fn generalize_rows(&mut self, ty: &Type, keep_slot_refs: bool) -> Type {
+        self.generalize_rows_in(ty, keep_slot_refs, false)
+    }
+
+    /// `generalize_rows`, told whether `ty` sits inside a container (see
+    /// `in_container`). The fresh slot that replaces the row of a function type
+    /// inside a container is the same storage as the row it replaces, so it is
+    /// tied to it (`add_alias`): a store through the new name reaches the old.
+    /// The fresh slot of a closure VALUE is a copy and is not tied.
+    fn generalize_rows_in(&mut self, ty: &Type, keep_slot_refs: bool, in_container: bool) -> Type {
         if !Self::type_has_fn(ty) {
             return ty.clone();
         }
@@ -1270,8 +1878,8 @@ impl InferenceEngine {
                 // into the parameter type. Replacing it with a fresh slot cuts
                 // that link and the argument's authority never reaches the
                 // body's charge.
-                let ret = Box::new(self.generalize_rows(ret, keep_slot_refs));
-                let caps = self.slot_row_for(caps, keep_slot_refs);
+                let ret = Box::new(self.generalize_rows_in(ret, keep_slot_refs, false));
+                let caps = self.slot_row_for(caps, keep_slot_refs, in_container);
                 Type::Function {
                     params: params.clone(),
                     ret,
@@ -1279,62 +1887,62 @@ impl InferenceEngine {
                 }
             }
             Type::Array { element, size } => Type::Array {
-                element: Box::new(self.generalize_rows(element, keep_slot_refs)),
+                element: Box::new(self.generalize_rows_in(element, keep_slot_refs, true)),
                 size: *size,
             },
             Type::Set { element } => Type::Set {
-                element: Box::new(self.generalize_rows(element, keep_slot_refs)),
+                element: Box::new(self.generalize_rows_in(element, keep_slot_refs, true)),
             },
             Type::Tuple { elements } => Type::Tuple {
                 elements: elements
                     .iter()
-                    .map(|e| self.generalize_rows(e, keep_slot_refs))
+                    .map(|e| self.generalize_rows_in(e, keep_slot_refs, in_container))
                     .collect(),
             },
             Type::Map { key, value } => Type::Map {
-                key: Box::new(self.generalize_rows(key, keep_slot_refs)),
-                value: Box::new(self.generalize_rows(value, keep_slot_refs)),
+                key: Box::new(self.generalize_rows_in(key, keep_slot_refs, true)),
+                value: Box::new(self.generalize_rows_in(value, keep_slot_refs, true)),
             },
             Type::Option { inner } => Type::Option {
-                inner: Box::new(self.generalize_rows(inner, keep_slot_refs)),
+                inner: Box::new(self.generalize_rows_in(inner, keep_slot_refs, in_container)),
             },
             Type::Result { ok, err } => Type::Result {
-                ok: Box::new(self.generalize_rows(ok, keep_slot_refs)),
-                err: Box::new(self.generalize_rows(err, keep_slot_refs)),
+                ok: Box::new(self.generalize_rows_in(ok, keep_slot_refs, in_container)),
+                err: Box::new(self.generalize_rows_in(err, keep_slot_refs, in_container)),
             },
             Type::Struct { name, generics } => Type::Struct {
                 name: name.clone(),
                 generics: generics
                     .iter()
-                    .map(|g| self.generalize_rows(g, keep_slot_refs))
+                    .map(|g| self.generalize_rows_in(g, keep_slot_refs, true))
                     .collect(),
             },
             Type::Enum { name, generics } => Type::Enum {
                 name: name.clone(),
                 generics: generics
                     .iter()
-                    .map(|g| self.generalize_rows(g, keep_slot_refs))
+                    .map(|g| self.generalize_rows_in(g, keep_slot_refs, true))
                     .collect(),
             },
             Type::Reference { inner, mutable } => Type::Reference {
-                inner: Box::new(self.generalize_rows(inner, keep_slot_refs)),
+                inner: Box::new(self.generalize_rows_in(inner, keep_slot_refs, in_container || *mutable)),
                 mutable: *mutable,
             },
             Type::Shared { inner } => Type::Shared {
-                inner: Box::new(self.generalize_rows(inner, keep_slot_refs)),
+                inner: Box::new(self.generalize_rows_in(inner, keep_slot_refs, in_container)),
             },
             Type::Weak { inner } => Type::Weak {
-                inner: Box::new(self.generalize_rows(inner, keep_slot_refs)),
+                inner: Box::new(self.generalize_rows_in(inner, keep_slot_refs, in_container)),
             },
             Type::Pointer { inner, mutable } => Type::Pointer {
-                inner: Box::new(self.generalize_rows(inner, keep_slot_refs)),
+                inner: Box::new(self.generalize_rows_in(inner, keep_slot_refs, in_container || *mutable)),
                 mutable: *mutable,
             },
             other => other.clone(),
         }
     }
 
-    fn slot_row_for(&mut self, row: &CapRow, keep_slot_refs: bool) -> CapRow {
+    fn slot_row_for(&mut self, row: &CapRow, keep_slot_refs: bool, in_container: bool) -> CapRow {
         match row {
             // Terminal: an unresolvable row stays unresolvable.
             CapRow::Unknown => CapRow::Unknown,
@@ -1348,6 +1956,13 @@ impl InferenceEngine {
                 }
                 let slot = self.fresh_slot_cap_var();
                 self.bind_cap_var(slot, row.clone());
+                if in_container {
+                    // The storage of a container, renamed: the same array under a
+                    // new row var, not a copy of what it holds.
+                    for &w in vars {
+                        self.add_alias(slot, w);
+                    }
+                }
                 CapRow::var(slot)
             }
         }
@@ -1397,7 +2012,20 @@ impl InferenceEngine {
         // destination) with `invoke`'s own parameter row (an unbound var of
         // the source), and that var must take the element's row.
         let before = self.resolve_cap_row(c1);
+        let container = self.in_container;
         for &v in c1.var_ids() {
+            if !container {
+                // A closure VALUE flows into the slot `v`: a store. It is a store
+                // into every container `v` is one name for as well (`store_row`).
+                self.store_row(v, c2);
+                continue;
+            }
+            // Two containers meet: they are one value, so a closure stored into
+            // the destination later (or before: `add_alias` replays the log) is
+            // stored into the source as well. The rows below flow as before.
+            for &w in c2.var_ids() {
+                self.add_alias(v, w);
+            }
             if self.input_storage_cap_vars.contains(&v) && self.is_frozen(v) {
                 // A store into a container this body was handed (LEDGER root
                 // R2, item 112): never bind the parameter's storage var.
@@ -1418,6 +2046,109 @@ impl InferenceEngine {
                 if (open || self.lambda_param_cap_vars.contains(&v)) && !self.is_frozen(v) {
                     self.bind_cap_var(v, before.clone());
                 }
+            }
+        }
+    }
+
+    /// A closure VALUE with row `row` is stored into the element storage `v` of a
+    /// container: widen `v`, and every container `v` is one name for (`alias_src`),
+    /// so a store through one name is seen through the others. A call's copy of a
+    /// parameter's storage (`let a = get(h); a[0] = g`), a struct field that holds
+    /// a container the caller built, a local that was bound from either: each is
+    /// the same array as the one it came from, and the row layer used to widen
+    /// only the var the store named.
+    fn store_row(&mut self, v: CapVarId, row: &CapRow) {
+        self.widen_slot(v, row);
+        self.spread_store(v, row);
+    }
+
+    /// Widen one storage var by a stored row. A parameter's storage var of the body
+    /// being checked is recorded instead of bound (the store is the declaration's
+    /// effect, replayed at each call); a var that is bound and is neither a slot nor
+    /// a container name is the declaration's own fact and is left alone.
+    fn widen_slot(&mut self, v: CapVarId, row: &CapRow) {
+        if self.input_storage_cap_vars.contains(&v) && self.is_frozen(v) {
+            if self.lambda_input_cap_vars.contains(&v) {
+                self.record_lambda_store(v, row.clone());
+            } else {
+                self.record_param_store(v, row.clone());
+            }
+            return;
+        }
+        if !self.cap_substitutions.contains_key(&v)
+            || self.slot_cap_vars.contains(&v)
+            || self.alias_src.contains_key(&v)
+        {
+            self.bind_cap_var(v, row.clone());
+        }
+    }
+
+    /// Log the store of `row` into `v` and carry it to the storage `v` aliases,
+    /// each (var, row) once, so a cycle of aliases ends.
+    fn spread_store(&mut self, v: CapVarId, row: &CapRow) {
+        if !self.note_store(v, row) {
+            return;
+        }
+        let mut work: Vec<CapVarId> = self.alias_src.get(&v).cloned().unwrap_or_default();
+        while let Some(x) = work.pop() {
+            if self.is_foreign_sig_var(x) || !self.note_store(x, row) {
+                continue;
+            }
+            self.widen_slot(x, row);
+            if let Some(srcs) = self.alias_src.get(&x) {
+                work.extend(srcs.iter().copied());
+            }
+        }
+    }
+
+    /// A signature var of a declaration other than the one being checked. An alias
+    /// edge made inside a body may name that body's own parameter storage (a struct
+    /// field the body filled from its parameter), and the edge outlives the body: a
+    /// store made later in ANOTHER declaration must not be bound to the parameter's
+    /// var, which every call freshens. The store reaches that parameter's callers
+    /// through the body's summary instead: the flow is replayed at each reference
+    /// as an edge to that reference's copy (`replay_store_effects`).
+    fn is_foreign_sig_var(&self, x: CapVarId) -> bool {
+        self.sig_poly_vars.contains(&x) && !self.is_frozen(x)
+    }
+
+    fn note_store(&mut self, v: CapVarId, row: &CapRow) -> bool {
+        if !self.store_seen.insert((v, row.clone())) {
+            return false;
+        }
+        self.store_log.entry(v).or_default().push(row.clone());
+        true
+    }
+
+    /// The container whose storage var is `v` is the container whose storage var
+    /// is `w`. What was stored into `v` before this edge existed reaches `w` now:
+    /// a store is replayed when the callee's reference is typed, which is before
+    /// the arguments of that call are unified.
+    fn add_alias(&mut self, v: CapVarId, w: CapVarId) {
+        if v == w {
+            return;
+        }
+        let edges = self.alias_src.entry(v).or_default();
+        if edges.contains(&w) {
+            return;
+        }
+        edges.push(w);
+        if self.is_foreign_sig_var(w) {
+            return;
+        }
+        if let Some(rows) = self.store_log.get(&v).cloned() {
+            for r in rows {
+                self.store_row(w, &r);
+            }
+        }
+    }
+
+    /// A call-site copy of a container's storage var is bound to the row the
+    /// callee gave the var: the container it hands out is the one it read.
+    fn alias_storage_copy(&mut self, copy: CapVarId, row: &CapRow) {
+        if self.storage_copy_vars.contains(&copy) {
+            for &w in row.var_ids() {
+                self.add_alias(copy, w);
             }
         }
     }
@@ -1735,12 +2466,96 @@ impl InferenceEngine {
         })
     }
 
+    /// `unify` with the container flag set to `container` for the duration of the
+    /// call (see `in_container`).
+    /// G4 round 24: unify a container's element / argument types. A container
+    /// element is never rewrapped, so a struct there does not become `dyn`
+    /// (`w = Wrap { v: B {..} }` into a `Wrap<dyn Sh>`).
+    fn unify_in_nd(&mut self, container: bool, a: &Type, b: &Type, span: Span) -> Result<(), Diagnostic> {
+        let saved = self.no_dyn_coerce;
+        self.no_dyn_coerce = true;
+        let r = self.unify_in(container, a, b, span);
+        self.no_dyn_coerce = saved;
+        r
+    }
+
+    fn unify_nd(&mut self, a: &Type, b: &Type, span: Span) -> Result<(), Diagnostic> {
+        let saved = self.no_dyn_coerce;
+        self.no_dyn_coerce = true;
+        let r = self.unify_nested(a, b, span);
+        self.no_dyn_coerce = saved;
+        r
+    }
+
+    /// `unify` of a component type (see `unify_depth`).
+    fn unify_nested(&mut self, a: &Type, b: &Type, span: Span) -> Result<(), Diagnostic> {
+        self.unify_depth += 1;
+        let r = self.unify(a, b, span);
+        self.unify_depth -= 1;
+        r
+    }
+
+    /// Ownership round L (MS-1): the type variable at the end of `t`'s binding chain when that
+    /// chain ends in the never type. Such a variable was settled only by an expression that does
+    /// not produce a value, so a real type met later replaces the binding instead of being
+    /// accepted as `!` (`fn pick<T>(a: fn() -> T, x: T)` with `a` a `-> !` function and `x` an
+    /// `i64` makes `T` an `i64`, not a `!` the caller may read as anything).
+    fn never_bound_var(&self, t: &Type) -> Option<u32> {
+        let mut cur = t.clone();
+        let mut last = None;
+        for _ in 0..64 {
+            match cur {
+                Type::Var(id) => {
+                    let next = self.substitutions.get(&id)?;
+                    last = Some(id);
+                    cur = next.clone();
+                }
+                Type::Never => return last,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn unify_in(
+        &mut self,
+        container: bool,
+        a: &Type,
+        b: &Type,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let saved = self.in_container;
+        self.in_container = container;
+        let r = self.unify_nested(a, b, span);
+        self.in_container = saved;
+        r
+    }
+
     /// Unify two types, making them equal. Returns Ok(()) on success,
     /// or an error diagnostic on type mismatch.
     ///
     /// When a type variable is unified with a concrete type, the binding
     /// is recorded in the substitution map.
     pub fn unify(&mut self, a: &Type, b: &Type, span: Span) -> Result<(), Diagnostic> {
+        // A `dyn` reached through a type variable (a generic `T` bound to
+        // `dyn Mk` by another argument) is not a boxing site either.
+        let a_via_var = matches!(a, Type::Var(_));
+        if let Some(id) = self.never_bound_var(a) {
+            let rb = self.resolve(b);
+            if !matches!(rb, Type::Never | Type::Var(_)) && !self.occurs_in(id, &rb) {
+                self.check_var_bounds(id, &rb, span)?;
+                self.substitutions.insert(id, rb);
+                return Ok(());
+            }
+        }
+        if let Some(id) = self.never_bound_var(b) {
+            let ra = self.resolve(a);
+            if !matches!(ra, Type::Never | Type::Var(_)) && !self.occurs_in(id, &ra) {
+                self.check_var_bounds(id, &ra, span)?;
+                self.substitutions.insert(id, ra);
+                return Ok(());
+            }
+        }
         let a = self.resolve(a);
         let b = self.resolve(b);
 
@@ -1793,10 +2608,10 @@ impl InferenceEngine {
                     size: _,
                 },
             ) => {
-                // Unify element types. Size mismatches are allowed — different
+                // Unify element types. Size mismatches are allowed - different
                 // fixed sizes unify successfully, treating the result as a
                 // dynamic array [T]. No error on [T; N] vs [T; M].
-                self.unify(e1, e2, span)
+                self.unify_in_nd(true, e1, e2, span)
             }
 
             // Tuple: same length, pairwise unification.
@@ -1810,27 +2625,29 @@ impl InferenceEngine {
                     .with_label(span, "different tuple lengths"));
                 }
                 for (t1, t2) in e1.iter().zip(e2.iter()) {
-                    self.unify(t1, t2, span)?;
+                    self.unify_nd(t1, t2, span)?;
                 }
                 Ok(())
             }
 
             // Map: key and value types must match.
             (Type::Map { key: k1, value: v1 }, Type::Map { key: k2, value: v2 }) => {
-                self.unify(k1, k2, span)?;
-                self.unify(v1, v2, span)
+                self.unify_in_nd(true, k1, k2, span)?;
+                self.unify_in_nd(true, v1, v2, span)
             }
 
             // Set: element types must match.
-            (Type::Set { element: e1 }, Type::Set { element: e2 }) => self.unify(e1, e2, span),
+            (Type::Set { element: e1 }, Type::Set { element: e2 }) => {
+                self.unify_in_nd(true, e1, e2, span)
+            }
 
             // Option: inner types must match.
-            (Type::Option { inner: i1 }, Type::Option { inner: i2 }) => self.unify(i1, i2, span),
+            (Type::Option { inner: i1 }, Type::Option { inner: i2 }) => self.unify_nd(i1, i2, span),
 
             // Result: ok and err types must match.
             (Type::Result { ok: o1, err: e1 }, Type::Result { ok: o2, err: e2 }) => {
-                self.unify(o1, o2, span)?;
-                self.unify(e1, e2, span)
+                self.unify_nd(o1, o2, span)?;
+                self.unify_nd(e1, e2, span)
             }
 
             // Bridge the builtin generic `Result<T, E>` (used by annotations) and
@@ -1839,15 +2656,15 @@ impl InferenceEngine {
             // bearing generics ([ok, err]); check them against the annotation
             // so `-> Result<i64, str> { return Err(42) }` is rejected instead
             // of segfaulting at use (backlog #13/#19). A bare/erased enum (no
-            // generics — e.g. a stdlib fn declared `-> Result`) stays
+            // generics - e.g. a stdlib fn declared `-> Result`) stays
             // interchangeable, matching the documented erasure semantics.
             (Type::Result { ok, err }, Type::Enum { name, generics })
             | (Type::Enum { name, generics }, Type::Result { ok, err })
                 if name == "Result" =>
             {
                 if generics.len() == 2 {
-                    self.unify(ok, &generics[0], span)?;
-                    self.unify(err, &generics[1], span)?;
+                    self.unify_nd(ok, &generics[0], span)?;
+                    self.unify_nd(err, &generics[1], span)?;
                 }
                 Ok(())
             }
@@ -1857,14 +2674,14 @@ impl InferenceEngine {
                 if name == "Option" =>
             {
                 if generics.len() == 1 {
-                    self.unify(inner, &generics[0], span)?;
+                    self.unify_nd(inner, &generics[0], span)?;
                 }
                 Ok(())
             }
 
             // Erased-compat: a bare stdlib `Result`/`Option` enum (no
             // generics) unifies with any payload-bearing instantiation of
-            // the same enum — bare annotations erase payloads to i64 slots
+            // the same enum - bare annotations erase payloads to i64 slots
             // (CLAUDE.md gotcha #13) and stdlib helpers are typed that way.
             (
                 Type::Enum {
@@ -1895,7 +2712,7 @@ impl InferenceEngine {
                 },
             ) if n1 == n2 && g1.len() == g2.len() => {
                 for (t1, t2) in g1.iter().zip(g2.iter()) {
-                    self.unify(t1, t2, span)?;
+                    self.unify_in_nd(true, t1, t2, span)?;
                 }
                 Ok(())
             }
@@ -1912,7 +2729,7 @@ impl InferenceEngine {
                 },
             ) if n1 == n2 && g1.len() == g2.len() => {
                 for (t1, t2) in g1.iter().zip(g2.iter()) {
-                    self.unify(t1, t2, span)?;
+                    self.unify_in_nd(true, t1, t2, span)?;
                 }
                 Ok(())
             }
@@ -1937,10 +2754,10 @@ impl InferenceEngine {
                     caps: c2,
                 },
             ) => {
-                let is_opaque = |params: &Vec<Type>, ret: &Box<Type>| -> bool {
+                let is_opaque = |params: &Vec<Type>, ret: &Type| -> bool {
                     params.len() == 1
                         && matches!(&params[0], Type::Error)
-                        && matches!(ret.as_ref(), Type::Error)
+                        && matches!(ret, Type::Error)
                 };
                 if is_opaque(p1, r1) || is_opaque(p2, r2) {
                     // Opaque `fn` unifies with anything, capability row
@@ -1954,23 +2771,33 @@ impl InferenceEngine {
                         p1.len(),
                         p2.len()
                     ))
-                    .with_label(span, "different parameter counts"));
+                    .with_label(span, "different parameter counts")
+                    .with_code(kryos_errors::codes::E0100));
                 }
                 // A parameter position is contravariant (LEDGER root R2): what
                 // the EXPECTED function hands its parameter flows into the
                 // FOUND function's parameter. Rows met below here are told so.
                 let outer_contravariant = self.contravariant;
                 self.contravariant = !outer_contravariant;
+                // G4 round 22: a function value is not rewrapped, so a `dyn`
+                // parameter or return must match exactly (`fn(A)` from a
+                // `fn(dyn Mk)` handed the raw struct to code expecting a box).
+                let outer_no_dyn = self.no_dyn_coerce;
+                self.no_dyn_coerce = true;
                 let mut param_result: Result<(), Diagnostic> = Ok(());
                 for (t1, t2) in p1.iter().zip(p2.iter()) {
-                    if let Err(e) = self.unify(t1, t2, span) {
+                    if let Err(e) = self.unify_in(false, t1, t2, span) {
                         param_result = Err(e);
                         break;
                     }
                 }
                 self.contravariant = outer_contravariant;
-                param_result?;
-                self.unify(r1, r2, span)?;
+                let ret_result = match param_result {
+                    Ok(()) => self.unify_in(false, r1, r2, span),
+                    Err(e) => Err(e),
+                };
+                self.no_dyn_coerce = outer_no_dyn;
+                ret_result?;
                 // Capability-row unification (spec §2.3): never a hard
                 // error -- accept/reject for a function TYPE is decided
                 // entirely by params/ret above (Stage 1 adds no new
@@ -1997,13 +2824,13 @@ impl InferenceEngine {
                     inner: i2,
                     mutable: m2,
                 },
-            ) if m1 == m2 => self.unify(i1, i2, span),
+            ) if m1 == m2 => self.unify_in(self.in_container || *m1, i1, i2, span),
 
             // Shared: inner types must match.
-            (Type::Shared { inner: i1 }, Type::Shared { inner: i2 }) => self.unify(i1, i2, span),
+            (Type::Shared { inner: i1 }, Type::Shared { inner: i2 }) => self.unify_nested(i1, i2, span),
 
             // Weak: inner types must match.
-            (Type::Weak { inner: i1 }, Type::Weak { inner: i2 }) => self.unify(i1, i2, span),
+            (Type::Weak { inner: i1 }, Type::Weak { inner: i2 }) => self.unify_nested(i1, i2, span),
 
             // Pointer: mutability and inner type must match.
             (
@@ -2015,12 +2842,41 @@ impl InferenceEngine {
                     inner: i2,
                     mutable: m2,
                 },
-            ) if m1 == m2 => self.unify(i1, i2, span),
+            ) if m1 == m2 => self.unify_in(self.in_container || *m1, i1, i2, span),
 
             // Dynamic trait objects: a concrete struct type can be assigned
-            // to `dyn Trait` ONLY when an `impl Trait for Struct` exists —
+            // to `dyn Trait` ONLY when an `impl Trait for Struct` exists - 
             // an unimplemented coercion type-checked clean and segfaulted at
             // the first vtable dispatch (backlog #18/#34).
+            // G4 round 21: one way only. `unify(expected, found)`: a struct
+            // FOUND where a `dyn` is EXPECTED is a coercion; a `dyn` found
+            // where a struct is expected handed the dyn box (another impl's
+            // value) to code reading the struct (`fn g(x: A)` given `dyn Mk`
+            // holding a `B`). A parameter position flips the direction.
+            (Type::Struct { name: sname, .. }, Type::DynTrait { trait_name })
+            | (Type::DynTrait { trait_name }, Type::Struct { name: sname, .. })
+                if matches!(&a, Type::Struct { .. }) != self.contravariant =>
+            {
+                Err(Diagnostic::error(format!(
+                    "a `dyn {trait_name}` value cannot be used as `{sname}`"
+                ))
+                .with_label(span, format!("expected `{sname}`, found `dyn {trait_name}`"))
+                .with_note("a `dyn` value may hold any implementing type; call trait methods on it instead")
+                .with_code(kryos_errors::codes::E0100))
+            }
+            (Type::DynTrait { trait_name }, Type::Struct { name: sname, .. })
+            | (Type::Struct { name: sname, .. }, Type::DynTrait { trait_name })
+                if self.no_dyn_coerce || (a_via_var && matches!(&a, Type::DynTrait { .. })) =>
+            {
+                Err(Diagnostic::error(format!(
+                    "`{sname}` is not converted to `dyn {trait_name}` here"
+                ))
+                .with_label(span, format!("expected `dyn {trait_name}`, found `{sname}`"))
+                .with_note(format!(
+                    "a struct becomes `dyn {trait_name}` only when stored into a `dyn` slot (a `let` / parameter / field / `return` declared `dyn {trait_name}`); bind it there first"
+                ))
+                .with_code(kryos_errors::codes::E0100))
+            }
             (Type::Struct { name: sname, .. }, Type::DynTrait { trait_name })
             | (Type::DynTrait { trait_name }, Type::Struct { name: sname, .. }) => {
                 if self.implements_trait(sname, trait_name) {
@@ -2043,8 +2899,12 @@ impl InferenceEngine {
                 Ok(())
             }
 
-            // Never unifies with anything (diverging expressions).
-            (Type::Never, _) | (_, Type::Never) => Ok(()),
+            // Never unifies with anything (diverging expressions): a found `!` fits any slot.
+            // Ownership round L (MS-1): an expected `!` inside another type (a function type's
+            // return, an element, a payload) takes only a `!` -- `unify(expected, found)` -- so
+            // a returning function never becomes a `-> !` one (`let mut f = g` then `f = h`).
+            (_, Type::Never) => Ok(()),
+            (Type::Never, _) if self.unify_depth == 0 => Ok(()),
 
             // Integer widening: smaller signed → larger signed, smaller unsigned → larger unsigned.
             // This allows integer literals (default i32) to be used where i64 is expected.
@@ -2137,7 +2997,7 @@ impl InferenceEngine {
     /// so that unification at one call doesn't pollute another.
     ///
     /// Capability-row variables nested inside `ty` are left UNCHANGED by
-    /// this entry point (empty `cap_var_map`) — every existing caller of
+    /// this entry point (empty `cap_var_map`) - every existing caller of
     /// `instantiate` predates capability-row polymorphism and instantiates
     /// ordinary struct/enum generics where no row-variable freshening is
     /// needed. `instantiate_sig` (the one place row-variable freshening
@@ -2269,7 +3129,7 @@ impl InferenceEngine {
         sig: &crate::env::FunctionSig,
     ) -> (Vec<Type>, Type, HashMap<u32, u32>, HashMap<CapVarId, CapVarId>) {
         if sig.generic_var_ids.is_empty() && sig.generic_cap_var_ids.is_empty() {
-            // Non-generic function — no instantiation needed.
+            // Non-generic function - no instantiation needed.
             let params = sig.params.iter().map(|(_, t)| t.clone()).collect();
             return (params, sig.ret.clone(), HashMap::new(), HashMap::new());
         }
@@ -2288,6 +3148,20 @@ impl InferenceEngine {
         let mut cap_var_map: HashMap<CapVarId, CapVarId> = HashMap::new();
         for &old_id in &sig.generic_cap_var_ids {
             cap_var_map.insert(old_id, self.fresh_cap_var());
+        }
+        // The copies of the vars that are the storage of a container in the
+        // signature: a container parameter's element row, the row of a container
+        // the function returns, the container parameters of a function it returns.
+        let mut storage: Vec<CapVarId> = Vec::new();
+        for (_, t) in &sig.params {
+            Self::storage_rows_in(t, false, &mut storage);
+        }
+        Self::storage_rows_in(&sig.ret, false, &mut storage);
+        Self::returned_fn_storage_rows(&sig.ret, &mut storage);
+        for old_id in storage {
+            if let Some(&new_id) = cap_var_map.get(&old_id) {
+                self.storage_copy_vars.insert(new_id);
+            }
         }
 
         let params = sig

@@ -1,0 +1,26 @@
+// expect-out: D=2.5 d2=5 U=200 u2=300 N=-5 B=true | C(2.0)=5 O=Some(2.5) T=(2.5, 200)
+// G4 round 37: stored globals of type f64 / u8 / i8 / bool / closure / Option / tuple.
+use std::option::{Option, Some, None}
+fn half() -> f64 {
+    return 2.5
+}
+fn small() -> u8 {
+    return 200 as u8
+}
+fn neg() -> i8 {
+    return -5 as i8
+}
+let D = half()
+let U = small()
+let N = neg()
+let B = 3.0 > half()
+let C = |x: f64| x * D
+let O = Some(half())
+let T = (half(), small())
+@capabilities(all)
+fn main() {
+    let d2 = D * 2.0
+    let u2 = U as i64 + 100
+    println("D={D} d2={d2} U={U} u2={u2} N={N} B={B}")
+    println("C(2.0)={C(2.0)} O={O} T={T}")
+}

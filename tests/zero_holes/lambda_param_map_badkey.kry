@@ -1,0 +1,6 @@
+// expect-check: E0100
+// G4-N1: `xs[0]` on a parameter the call binds to map<str, i64> (segfault).
+fn main() {
+    let g = |xs| { return xs[0] }
+    println(g({"k": 5}))
+}

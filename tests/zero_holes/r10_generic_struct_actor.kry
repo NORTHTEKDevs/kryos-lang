@@ -1,0 +1,12 @@
+// expect-check: E0110
+// G4 round 10: an actor in a generic struct field (`Bx { v: A() }`) was copied / freed as a struct (rc 139).
+actor A {
+    n: i64,
+    fn hi(reply: i64) { send(reply, 42) }
+}
+struct Bx<T> { v: T }
+fn main() {
+    eprintln("start")
+    let b = Bx { v: A() }
+    eprintln("made")
+}

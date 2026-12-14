@@ -1,0 +1,11 @@
+// expect-out: 2 | 5
+// G3-N4: unary minus on a type parameter is checked per instantiation.
+fn myabs<T>(x: T) -> T {
+    if x < 0 { return -x }
+    return x
+}
+fn main() {
+    println(myabs(-2))
+    let b: i32 = -5
+    println(myabs(b))
+}

@@ -41,6 +41,7 @@ fn parse_transcript_totals() {
 }
 
 @test
+@capabilities(ffi)
 fn faithful_replay_zero_delta() {
     let t = sample()
     let r = replay(t)
@@ -52,6 +53,7 @@ fn faithful_replay_zero_delta() {
 }
 
 @test
+@capabilities(ffi)
 fn divergent_extra_call_refused_before_call() {
     let t = sample()
     // A run that issues a 3rd model call under the recorded 2-call envelope.
@@ -77,6 +79,7 @@ fn divergent_extra_call_refused_before_call() {
 }
 
 @test
+@capabilities(ffi)
 fn token_divergence_trips_ceiling() {
     // Recorded: 1 call / 50 tokens. A run that makes 1 call but spends 80 tokens
     // exceeds the TOKEN envelope (call count is fine).
@@ -100,6 +103,7 @@ fn token_divergence_trips_ceiling() {
 }
 
 @test
+@capabilities(ffi)
 fn cheaper_run_negative_delta() {
     let t = sample()
     let cheaper: [Turn] = [mk_turn("assistant", "", "1012.", "", 20, 5)]
@@ -111,6 +115,7 @@ fn cheaper_run_negative_delta() {
 }
 
 @test
+@capabilities(ffi)
 fn replay_is_deterministic() {
     let t = sample()
     let a = replay(t)
@@ -141,6 +146,7 @@ fn _attr_loop(n: i64) -> str {
 }
 
 @test
+@capabilities(ffi)
 fn budget_attr_refuses_extra_call() {
     // calls=2 ceiling: a 3-iteration loop is refused on the 3rd, having made 2.
     let r = _attr_loop(3)

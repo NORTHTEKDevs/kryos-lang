@@ -1,0 +1,17 @@
+// expect-check: E0110
+// G4 round 31: a method that pushes into a field of its receiver, called on an outer struct in a parallel for.
+struct Acc {
+    items: [i64]
+}
+impl Acc {
+    fn add(self, v: i64) {
+        push(self.items, v)
+    }
+}
+fn main() {
+    let a: Acc = Acc { items: [] }
+    parallel for i in range(0, 100) {
+        a.add(i)
+    }
+    println(to_string(len(a.items)))
+}

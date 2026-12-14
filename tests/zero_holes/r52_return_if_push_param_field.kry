@@ -1,0 +1,14 @@
+// expect-out: 1 99
+// G4 round 52: `return if c { push(p.items, 3) } else { p.items }` (R51-1).
+struct P {
+    items: [i64]
+}
+fn g(p: P, c: bool) -> [i64] {
+    return if c { push(p.items, 3) } else { p.items }
+}
+fn main() {
+    let p = P { items: [1, 2] }
+    let mut r = g(p, true)
+    r[0] = 99
+    println("{p.items[0]} {r[0]}")
+}

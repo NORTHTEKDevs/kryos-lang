@@ -1,0 +1,17 @@
+// expect-out: direct 20 push 20 field 20 alias 20 lit 20
+// G4 round 49: a closure pushed, stored in a field, aliased or put in a literal read a stale `let mut` scalar (R48-3).
+struct H {
+    f: fn() -> i64,
+}
+
+fn main() {
+    let mut x: i64 = 1
+    let f = || -> i64 { return x * 10 }
+    let mut fs: [fn() -> i64] = []
+    fs = push(fs, f)
+    let h = H { f: f }
+    let g = f
+    let lit = [f]
+    x = 2
+    println("direct {f()} push {fs[0]()} field {h.f()} alias {g()} lit {lit[0]()}")
+}

@@ -1,0 +1,6 @@
+// expect: E0115
+// u64 overflow
+fn main() {
+    let a: u64 = 9223372036854775808 * 2
+    println("{a}")
+}

@@ -1,0 +1,11 @@
+// expect-check: E0110
+// G4 round 11: an actor wrapped in `[T]` by a generic function (call result holds one).
+actor A {
+    n: i64,
+    fn get(reply: i64) { send(reply, self.n) }
+}
+fn wrap<T>(x: T) -> [T] { return [x] }
+fn main() {
+    let xs = wrap(A())
+    println("len {len(xs)}")
+}

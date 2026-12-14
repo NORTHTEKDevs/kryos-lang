@@ -1,0 +1,16 @@
+// expect-rc: 101
+// expect-err: is declared `-> !` but returned
+// Ownership round K (MS-1): a value tail in a `-> !` body is dropped and the body returns; the
+// caller read an uninitialized array handle (`len` 0). `g` now panics at its end.
+fn g(n: i64) -> ! {
+    n
+}
+fn pick(c: bool) -> [i64] {
+    if c { return [1, 2] }
+    return g(4096)
+}
+fn main() {
+    let s: [i64] = g(4096)
+    println(len(s))
+    println(len(pick(false)))
+}

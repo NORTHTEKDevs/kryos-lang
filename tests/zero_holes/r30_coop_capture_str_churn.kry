@@ -1,0 +1,24 @@
+// expect-out: alpha1 beta1
+// G4 round 30: freed `[str]` / `str` captures of a `coop_spawn` task after heap churn (JIT panic).
+fn helper() {
+    let mut xs: [str] = []
+    xs = push(xs, "alpha" + to_string(len(args())))
+    let s: str = "beta" + to_string(len(args()))
+    coop_spawn({
+        await 0
+        println(xs[0] + " " + s)
+    })
+}
+fn churn() {
+    let mut i = 0
+    while i < 1000 {
+        let mut t: [str] = []
+        t = push(t, "zzzzzzzzzzzzzzz" + to_string(i))
+        i = i + 1
+    }
+}
+fn main() {
+    helper()
+    churn()
+    coop_run()
+}

@@ -1,0 +1,10 @@
+// Ownership round G (MS-1): indexing the void result of a closure.
+// expect-check: E0110
+fn main() {
+    let mut xs: [i64] = [3, 1, 2]
+    let f = || {
+        sort(xs)
+    }
+    let r = f()[0]
+    println(r)
+}

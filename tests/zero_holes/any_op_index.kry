@@ -1,0 +1,9 @@
+// expect-check: E0110
+// G4 round 4: indexing an `any` read an arbitrary address.
+fn launder(a: any) -> any {
+    return a
+}
+fn main() {
+    let a: any = launder(4096)
+    println(a[0])
+}

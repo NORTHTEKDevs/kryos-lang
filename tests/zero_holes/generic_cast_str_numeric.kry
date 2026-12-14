@@ -1,0 +1,9 @@
+// expect-check: E0100
+// G4 round 5: `n as T` with `T` instantiated with `str` forged a string handle from an integer.
+fn f<T>(n: i64) -> T {
+    return n as T
+}
+fn main() {
+    let s: str = f(4096)
+    println(s)
+}

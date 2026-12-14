@@ -1,0 +1,87 @@
+// Pin (A20 family): every other way a struct / tuple / array value reaches a second holder.
+use std::option::{Option, Some, None}
+struct Pt { x: i64, tag: str }
+struct Box2 { p: Pt, n: i64 }
+let mut GP = Pt { x: 1, tag: "g" }
+fn ident(p: Pt) -> Pt {
+    return p
+}
+fn first(ps: [Pt]) -> Pt {
+    return ps[0]
+}
+fn firstof(t: (Pt, i64)) -> Pt {
+    let (q, n) = t
+    return q
+}
+fn tailid(p: Pt) -> Pt {
+    p
+}
+fn mutg() {
+    GP.x = 77
+}
+fn main() {
+    let q = Pt { x: 1, tag: "q" }
+    let mut r = ident(q)
+    r.x = 5
+    println("C1 q={q.x} r={r.x}")
+    let ps = [Pt { x: 1, tag: "a" }]
+    let mut f = first(ps)
+    f.x = 6
+    println("C2 ps={ps[0].x} f={f.x}")
+    let h = GP
+    mutg()
+    println("C3 h={h.x} GP={GP.x}")
+    let mut arr: [Pt] = []
+    let s = Pt { x: 1, tag: "s" }
+    arr = push(arr, s)
+    arr[0].x = 9
+    println("C4 s={s.x} arr={arr[0].x}")
+    let mut bx = Box2 { p: Pt { x: 0, tag: "b" }, n: 0 }
+    let pq = Pt { x: 1, tag: "pq" }
+    bx.p = pq
+    bx.p.x = 8
+    println("C5 pq={pq.x} bx={bx.p.x}")
+    let mut ms = {"k": Pt { x: 1, tag: "m" }}
+    let held = ms["k"]
+    ms["k"].x = 3
+    println("C6 held={held.x} ms={ms["k"].x}")
+    let src = [Pt { x: 1, tag: "f" }, Pt { x: 2, tag: "g" }]
+    for e in src {
+        e.x = 50
+    }
+    println("C7 src={src[0].x} {src[1].x}")
+    let o = Some(Pt { x: 1, tag: "o" })
+    match o {
+        Some(mut v) => {
+            v.x = 4
+        },
+        None() => {},
+    }
+    match o {
+        Some(v) => println("C8 o={v.x}"),
+        None() => println("C8 none"),
+    }
+    let bb = Box2 { p: Pt { x: 1, tag: "bb" }, n: 1 }
+    let mut inner = bb.p
+    inner.x = 12
+    println("C9 bb={bb.p.x} inner={inner.x}")
+    let mut t = (Pt { x: 1, tag: "t" }, 2)
+    let w = t
+    t.0.x = 30
+    println("C10 w={w.0.x} t={t.0.x}")
+    let t2 = (Pt { x: 1, tag: "t2" }, 2)
+    let mut r2 = firstof(t2)
+    r2.x = 6
+    println("C11 t2={t2.0.x} r2={r2.x}")
+    let q3 = Pt { x: 1, tag: "q3" }
+    let mut r3 = tailid(q3)
+    r3.x = 7
+    println("C12 q3={q3.x} r3={r3.x}")
+    let s4 = Pt { x: 1, tag: "s4" }
+    let o4 = Some(s4)
+    s4.x = 5
+    match o4 {
+        Some(v) => println("C13 o4={v.x} s4={s4.x}"),
+        None() => println("C13 none"),
+    }
+}

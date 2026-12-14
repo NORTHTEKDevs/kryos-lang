@@ -1,0 +1,5 @@
+fn main() {
+    let h = json_parse("\"café\"")
+    let s = json_to_str(h)
+    println("len {len(s)} unit3 {byte_at(s, 3)}")
+}

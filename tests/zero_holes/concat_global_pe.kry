@@ -1,0 +1,9 @@
+// expect-out: 3 3 2 9
+// `G += ys` on a global array added the two handles as integers (segfault).
+let mut G: [i64] = [1]
+let mut H: [[i64]] = [[1]]
+fn main() {
+    G += [2, 3]
+    H += [[9]]
+    println("{len(G)} {G[2]} {len(H)} {H[1][0]}")
+}

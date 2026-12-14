@@ -1,0 +1,9 @@
+// expect-out: D=2.5 x=5 E=2.5 y=5
+// G4 round 37: a `let mut D: f64` global read 0 on AOT.
+let mut D: f64 = 2.5
+let E = 2.5
+fn main() {
+    let x = D * 2.0
+    let y = E * 2.0
+    println("D={D} x={x} E={E} y={y}")
+}

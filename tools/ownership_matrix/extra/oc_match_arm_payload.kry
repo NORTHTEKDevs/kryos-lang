@@ -1,0 +1,48 @@
+// Ownership round C (OC-1): a payload bound in a match expression arm stays alive while a later
+// argument of the arm's call reassigns the matched variable (`Some(v) => f(v, { o = None  0 })`).
+use std::option::{Option, Some, None}
+
+enum E {
+    A([i64]),
+    B,
+}
+
+fn sum2(a: [i64], u: i64) -> i64 {
+    let j: [i64] = [777, 778]
+    return a[0] + a[1] + u + len(j)
+}
+
+fn body(n: i64) -> i64 {
+    let mut o: Option<[i64]> = Some([n, 60])
+    let r = match o {
+        Some(v) => sum2(v, {
+            o = None
+            0
+        }),
+        None => 0,
+    }
+    let mut e = E.A([n, 7])
+    let r2 = match e {
+        E.A(v) => sum2(v, {
+            e = E.B
+            1
+        }),
+        E.B => 0,
+    }
+    return r + r2
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    println(total)
+}

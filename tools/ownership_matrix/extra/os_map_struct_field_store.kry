@@ -1,0 +1,36 @@
+// Ownership round S (leak L3): a field store into a struct reached through a
+// map (`ms["k"].s = ms["k"].s + "x"`, `ms["k"].s += "y"`, `mi[k].s = "x" +
+// to_string(k)`): the old-value read went through the has / default branches
+// of a map read, which stopped the statement's temp pass: one str per store.
+// (Each read below is a statement of its own: a statement reading a map-of-
+// struct entry twice is the deferred round S leak class.)
+struct H { s: str, v: [str] }
+
+fn f1(k: i64) -> i64 {
+    let mut ms = {"k": H { s: "m" + to_string(k), v: ["v"] }}
+    ms["k"].s = ms["k"].s + "x"
+    ms["k"].s += "y"
+    ms["k"].s = "z" + to_string(k)
+    let mut mi: map<i64, H> = {}
+    mi[k] = H { s: "i", v: [] }
+    mi[k].s = "x" + to_string(k)
+    mi[k].s = mi[k].s + "w"
+    let a = len(ms["k"].s)
+    let b = len(mi[k].s)
+    return a + b
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut t = 0
+    let mut n = 0
+    while n < it {
+        t = t + f1(n)
+        n = n + 1
+    }
+    println(t)
+}

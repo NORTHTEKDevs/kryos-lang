@@ -1,0 +1,6 @@
+// expect: E0115
+// follow-up 11: truncated cast value is the constant
+fn main() {
+    let a = (300 as u8) + 250
+    println("{a}")
+}

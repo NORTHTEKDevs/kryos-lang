@@ -1,0 +1,10 @@
+// expect-check: E0110
+// G4 round 30: `push` on an outer array inside `parallel for` was silently lost.
+fn main() {
+    let mut xs: [i64] = []
+    parallel for i in range(0, 4000) {
+        xs = push(xs, i)
+    }
+    sleep(500)
+    println(to_string(len(xs)))
+}

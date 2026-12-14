@@ -1,0 +1,10 @@
+// expect-out: before
+// expect-rc: 98
+// expect-err: shift
+fn id(x: u8) -> u8 { return x }
+fn main() {
+    let a = id(1)
+    println("before")
+    let b = a >> id(8)
+    println(b)
+}

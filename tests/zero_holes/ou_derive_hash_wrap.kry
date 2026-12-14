@@ -1,0 +1,12 @@
+// Ownership round U close-out: @derive(Hash) folds with wrapping_mul / wrapping_add (FNV wraps;
+// a checked fold did not compile, and with large fields would trap at run time).
+// expect-out: true | false
+@derive(Hash)
+struct P { a: i64, b: u64, c: bool }
+fn main() {
+    let p = P { a: 9223372036854775807, b: 18446744073709551615, c: true }
+    let q = P { a: 9223372036854775807, b: 18446744073709551615, c: true }
+    let r = P { a: 1, b: 2, c: false }
+    println(to_string(p.hash() == q.hash()))
+    println(to_string(p.hash() == r.hash()))
+}

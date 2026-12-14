@@ -1,0 +1,6 @@
+// expect-check: E0100
+// G4 round 24: an impl parameter `k: T` where the trait declares `k: i64` (stack overflow / segfault).
+struct Bx<T> { x: T }
+trait T1 { fn f(self: Self, k: i64) -> i64 }
+impl<T> T1 for Bx<T> { fn f(self: Bx<T>, k: T) -> i64 { let b: Bx<T> = Bx { x: k }  return 0 } }
+fn main() { let d: dyn T1 = Bx { x: "s" }  println(d.f(3)) }

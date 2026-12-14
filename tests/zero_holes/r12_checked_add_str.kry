@@ -1,0 +1,11 @@
+// expect-check: E0100
+// G4 round 12: `std::num::checked_add` on two `str` (an int-arith builtin reached through a stdlib generic).
+use std::num::{checked_add}
+use std::option::{Option, Some, None}
+fn main() {
+    let r = checked_add("ab", "cd")
+    match r {
+        Some(v) => println(v),
+        None() => println("none"),
+    }
+}

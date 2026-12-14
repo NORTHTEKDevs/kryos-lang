@@ -35,14 +35,29 @@ fn cost_add(a: ComputeCost, b: ComputeCost) -> ComputeCost {
     }
 }
 
+// G4 round 35: `(x * 1e6) as i64` saturated an amount past i64 micro-dollars (or a time past
+// i64 ms) to 9223372036854775807; such a value prints as the float itself.
+fn _cost_micros_text(x: f64) -> str {
+    let s = x * 1000000.0
+    if s > -9000000000000000000.0 and s < 9000000000000000000.0 {
+        return to_string(s as i64) + "e-6"
+    }
+    return to_string(x) + "e0"
+}
+
+fn _cost_int_text(x: f64) -> str {
+    if x > -9000000000000000000.0 and x < 9000000000000000000.0 {
+        return to_string(x as i64)
+    }
+    return to_string(x)
+}
+
 impl ComputeCost {
     fn to_string(self: ComputeCost) -> str {
         // Cast f64 fields to i64 before to_string: Cranelift JIT only supports
         // to_string(i64). wall_time_ms is truncated to whole ms; money_usd is
         // scaled to micro-USD (6 decimal places) to preserve precision.
-        let wall_int: i64 = self.wall_time_ms as i64
-        let money_int: i64 = (self.money_usd * 1000000.0) as i64
-        return "Cost(time=" + to_string(wall_int) + "ms, tokens=" + to_string(self.tokens_used) + ", cost=$" + to_string(money_int) + "e-6, api_calls=" + to_string(self.api_calls) + ")"
+        return "Cost(time=" + _cost_int_text(self.wall_time_ms) + "ms, tokens=" + to_string(self.tokens_used) + ", cost=$" + _cost_micros_text(self.money_usd) + ", api_calls=" + to_string(self.api_calls) + ")"
     }
 }
 
@@ -97,27 +112,24 @@ impl Budget {
         // Reject a negative charge: a cost is spend, never a refund. A negative
         // token/call count would drive `spent` below zero and PERMANENTLY
         // disable the cap (every later charge stays under max).
-        if cost.tokens_used < 0 or cost.api_calls < 0 or cost.money_usd < 0.0 {
-            throw "cost error: negative charge is not allowed"
+        if cost.tokens_used < 0 or cost.api_calls < 0 or not (cost.money_usd >= 0.0) {
+            throw "cost error: a negative or NaN charge is not allowed"
+        }
+        // Overflow guard: a total past i64::MAX means the budget is definitively
+        // exceeded (checked before the add, which would otherwise trap).
+        if add_overflows(self.spent_tokens, cost.tokens_used) {
+            throw "BudgetExceeded: token limit (" + to_string(self.max_tokens) + ") exceeded"
+        }
+        if add_overflows(self.spent_api_calls, cost.api_calls) {
+            throw "BudgetExceeded: API call limit (" + to_string(self.max_api_calls) + ") exceeded"
         }
         let new_usd = self.spent_usd + cost.money_usd
         let new_tokens = self.spent_tokens + cost.tokens_used
         let new_calls = self.spent_api_calls + cost.api_calls
 
-        // Overflow guard: adding a non-negative charge that DECREASES the total
-        // means it wrapped past i64::MAX -- the budget is definitively exceeded.
-        // Without this, the wrapped-negative sum slipped under the `> max` check
-        // and the cap was silently defeated.
-        if cost.tokens_used >= 0 and new_tokens < self.spent_tokens {
-            throw "BudgetExceeded: token limit (" + to_string(self.max_tokens) + ") exceeded"
-        }
-        if cost.api_calls >= 0 and new_calls < self.spent_api_calls {
-            throw "BudgetExceeded: API call limit (" + to_string(self.max_api_calls) + ") exceeded"
-        }
-
-        if new_usd > self.max_usd {
-            let max_usd_int: i64 = (self.max_usd * 1000000.0) as i64
-            throw "BudgetExceeded: USD limit ($" + to_string(max_usd_int) + "e-6) exceeded"
+        // G4 round 33: written so a NaN total (or limit) counts as exceeded.
+        if not (new_usd <= self.max_usd) {
+            throw "BudgetExceeded: USD limit ($" + _cost_micros_text(self.max_usd) + ") exceeded"
         }
         if new_tokens > self.max_tokens {
             throw "BudgetExceeded: token limit (" + to_string(self.max_tokens) + ") exceeded"
@@ -140,9 +152,7 @@ impl Budget {
     // NOTE: to_string(f64) is unsupported in the Cranelift JIT. Cast f64 USD
     // fields to micro-USD (i64) before stringifying.
     fn status(self: Budget) -> str {
-        let spent_int: i64 = (self.spent_usd * 1000000.0) as i64
-        let max_int: i64 = (self.max_usd * 1000000.0) as i64
-        return "Budget: $" + to_string(spent_int) + "e-6 / $" + to_string(max_int) + "e-6\n" +
+        return "Budget: $" + _cost_micros_text(self.spent_usd) + " / $" + _cost_micros_text(self.max_usd) + "\n" +
                "Tokens: " + to_string(self.spent_tokens) + " / " + to_string(self.max_tokens) + "\n" +
                "API calls: " + to_string(self.spent_api_calls) + " / " + to_string(self.max_api_calls)
     }
@@ -168,10 +178,13 @@ fn cost_tracker_new(budget: Budget) -> CostTracker {
 impl CostTracker {
     // Record a cost entry.
     fn record(self: CostTracker, cost: ComputeCost) -> CostTracker {
+        // A copy: `push` grows a shared buffer in place (G4 round 7).
+        let mut entries = self.entries
+        entries = push(entries, cost)
         return CostTracker {
             total: cost_add(self.total, cost),
             budget: self.budget.charge(cost),
-            entries: push(self.entries, cost)
+            entries: entries
         }
     }
 

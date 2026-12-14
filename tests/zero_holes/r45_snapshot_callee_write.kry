@@ -1,0 +1,18 @@
+// expect-out: 99 1 | 99 1
+// G4 round 45: `let ys = xs` skipped the snapshot when `xs` was written
+// only through a callee (a function, method or closure writing its array
+// parameter in place).
+fn setz(a: [i64]) {
+    a[0] = 99
+}
+
+fn main() {
+    let mut xs: [i64] = [1, 2, 3]
+    let ys: [i64] = xs
+    setz(xs)
+    println(to_string(xs[0]) + " " + to_string(ys[0]))
+    let mut us: [i64] = [1, 2, 3]
+    let vs: [i64] = us
+    us[0] = 99
+    println(to_string(us[0]) + " " + to_string(vs[0]))
+}

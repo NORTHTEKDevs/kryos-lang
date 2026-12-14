@@ -1,0 +1,72 @@
+// Ownership round E (leak): an enum constructor whose later operand assigns a variable
+// snapshots the earlier operands; the snapshot must be released once (plain and generic enums,
+// `.` and `::` spellings).
+enum E {
+    Two(str, str)
+    One(str)
+}
+
+enum W<T> {
+    Two(T, T)
+    Nil
+}
+
+fn show(e: E) -> i64 {
+    match e {
+        E.Two(a, b) => { return len(a) + len(b) },
+        E.One(a) => { return len(a) },
+    }
+}
+
+fn wl(w: W<str>) -> i64 {
+    match w {
+        W.Two(a, b) => { return len(a) + len(b) },
+        W.Nil => { return 0 },
+    }
+}
+
+fn body(n: i64) -> i64 {
+    let mut k = 0
+    let s = "payload-" + to_string(n)
+    let e = E.Two(s, {
+        k = n
+        "x"
+    })
+    let e2 = E::Two(s, {
+        k = k + 1
+        "yy"
+    })
+    let w = W.Two(s, {
+        k = k + 1
+        "zzz"
+    })
+    let mut r = 0
+    if show(e) == len(s) + 1 {
+        r = r + 1
+    }
+    if show(e2) == len(s) + 2 {
+        r = r + 10
+    }
+    if wl(w) == len(s) + 3 {
+        r = r + 100
+    }
+    if k == n + 2 {
+        r = r + 1000
+    }
+    return r
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    println(total)
+}

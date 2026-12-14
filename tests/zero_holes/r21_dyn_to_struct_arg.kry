@@ -1,0 +1,10 @@
+// expect-check: E0100
+// G4 round 21: the same as a plain argument (`len(x.v)` of a `B { n: 5 }`).
+trait Mk { fn id(self: Self) -> i64 }
+struct A { v: [i64] }
+struct B { n: i64 }
+impl Mk for A { fn id(self: Self) -> i64 { return 1 } }
+impl Mk for B { fn id(self: Self) -> i64 { return 2 } }
+fn g(x: A) -> i64 { return len(x.v) }
+fn m(a: dyn Mk) -> i64 { return g(a) }
+fn main() { println(m(B { n: 5 })) }

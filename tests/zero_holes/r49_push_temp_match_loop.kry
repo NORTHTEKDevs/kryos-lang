@@ -1,0 +1,30 @@
+// expect-out: [1, 2] | [1, 2] | [5, 6] | ["s", "t"] | [7, 8] | 39999800000 | [111, 222, 333] | [444, 555, 666] | ["other", "pad"] | [777, 888, 999]
+// G4 round 49: `push` on a temporary or a named array as a literal-switch `match` arm and in a 200k loop (R48-1).
+fn main() {
+    let a: [i64] = [1]
+    let k = 1
+    let m = match k { 1 => push(a, 2), _ => a }
+    let b: [i64] = [111, 222, 333]
+    println(m)
+    println(a)
+    let t = match 2 { 2 => push([5], 6), _ => [0] }
+    let b2: [i64] = [444, 555, 666]
+    println(t)
+    let s = match "x" { "x" => push(["s"], "t"), _ => ["z"] }
+    let b3: [str] = ["other", "pad"]
+    println(s)
+    let blk = { push([7], 8) }
+    let b4: [i64] = [777, 888, 999]
+    println(blk)
+    let mut tot = 0
+    for i in range(0, 200000) {
+        let r = if i % 2 == 0 { push([i], 1) } else { [i, 2] }
+        let q = match i % 3 { 0 => push([i], 3), _ => [i] }
+        tot = tot + r[0] + q[0]
+    }
+    println(tot)
+    println(b)
+    println(b2)
+    println(b3)
+    println(b4)
+}

@@ -1,0 +1,13 @@
+// expect-out: 3 | 3 3
+// G4 round 38: the same through an `elif` chain.
+let g: [i64] = [1, 2, 3]
+fn pick() -> i64 {
+    let n = len(args())
+    let r = if n > 100 { [0] } elif n > 50 { [1] } else { g }
+    return len(r)
+}
+fn main() {
+    println(to_string(pick()))
+    let junk = [7, 7, 7, 7, 7, 7, 7, 7]
+    println(to_string(len(g)) + " " + to_string(g[2]))
+}

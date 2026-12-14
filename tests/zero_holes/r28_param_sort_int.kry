@@ -1,0 +1,9 @@
+// expect-check: E0100
+// G4 round 28: `sort(a)` on an unannotated parameter bound to `i64` (segfault).
+fn h(a) {
+    sort(a)
+}
+fn main() {
+    h(7)
+    println("after")
+}

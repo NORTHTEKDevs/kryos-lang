@@ -1,0 +1,9 @@
+// expect-check: E0100
+// G4 round 27: `|a| len(a)` on a generic `T` skipped the `len` requirement (`g(4096)` segfaulted).
+fn g<T>(x: T) -> i64 {
+    let f = |a| len(a)
+    return f(x)
+}
+fn main() {
+    println(g(4096))
+}

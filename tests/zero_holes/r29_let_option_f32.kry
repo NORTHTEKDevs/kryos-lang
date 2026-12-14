@@ -1,0 +1,11 @@
+// expect-check: E0110
+// G4 round 29: an unannotated `Option<f32>` crashed the LLVM backend.
+use std::option::{Option, Some, None}
+fn main() {
+    let x: f32 = 1.5
+    let o = Some(x)
+    match o {
+        Some(v) => println(v),
+        None() => println(0),
+    }
+}

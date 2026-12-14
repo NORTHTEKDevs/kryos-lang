@@ -408,8 +408,14 @@ fn render_diagnostic_impl(diag: &Diagnostic, source_map: &SourceMap, color: bool
         }
     }
 
-    out
+    // A program function named like a builtin is renamed `__kry_shadow_<name>`
+    // before checking (kryos-driver `isolate_builtin_shadows`); the program
+    // calls it by its own name, so that is the name a diagnostic shows.
+    out.replace(SHADOW_PREFIX, "")
 }
+
+/// Prefix of a program function renamed because it is named like a builtin.
+pub const SHADOW_PREFIX: &str = "__kry_shadow_";
 
 /// Collects diagnostics during compilation.
 #[derive(Debug, Default)]

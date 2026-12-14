@@ -1,0 +1,10 @@
+// expect-check: E0110
+// G4 round 37: `?` in a module-level initializer read from `main` (the Cranelift verifier rejected the program).
+use std::result::{Result, Ok, Err}
+fn mk() -> Result<[i64], str> {
+    return Err("bad")
+}
+let A: [i64] = mk()?
+fn main() {
+    println("A={A}")
+}

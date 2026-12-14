@@ -1,0 +1,20 @@
+// expect-check: E0110
+// G4 round 8 (pin): the struct-cycle check still reports a cycle behind an acyclic chain.
+struct Z0 {
+    a: Z1,
+}
+struct Z1 {
+    a: A,
+}
+struct A {
+    b: B,
+}
+struct B {
+    c: C,
+}
+struct C {
+    a: A,
+}
+fn main() {
+    println(1)
+}

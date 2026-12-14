@@ -1,0 +1,12 @@
+// expect-rc: 101
+// expect-err: NaN charge
+// G4 round 33: a NaN money charge passed `money_usd < 0.0`, made the spent total NaN, and every
+// later charge (even $90000 against a $1 budget) was approved.
+use std::cost::{budget_new, cost_tracker_new}
+fn main() {
+    let z: f64 = 0.0
+    let t0 = cost_tracker_new(budget_new(1.0, 1000000, 1000))
+    let t1 = t0.record_api_call(z / z, 1)
+    let t2 = t1.record_api_call(90000.0, 1)
+    println(to_string(t2.budget.is_exhausted()))
+}

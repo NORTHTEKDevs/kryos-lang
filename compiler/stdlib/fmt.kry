@@ -282,24 +282,37 @@ fn float_fixed(n: f64, decimals: i64) -> str {
         val = -val
     }
 
-    // Shift by decimals, round, then split
+    // Shift by decimals, round, then split. G4 round 32: the shifted value is
+    // kept below 2^52, where an f64 holds every integer exactly (`int` used to
+    // saturate at 2^63 and print 9223372036854775807 for 1e20); digits past an
+    // f64's precision are zeros, and a value at or past 2^52 is integral.
+    let two52 = 4503599627370496.0
     let mut multiplier = 1.0
-    let mut d = 0
-    while d < decimals {
+    let mut eff = 0
+    while eff < decimals and val * multiplier * 10.0 < two52 {
         multiplier = multiplier * 10.0
-        d = d + 1
+        eff = eff + 1
     }
 
-    let shifted = _floor_f64(val * multiplier + 0.5)
-    let int_part = _floor_f64(shifted / multiplier)
-    let frac_part = shifted - int_part * multiplier
-
-    let int_str = to_string(int(int_part))
-    let mut frac_str = to_string(int(frac_part))
-
-    // Zero-pad the fractional part
+    let mut int_str = ""
+    let mut frac_str = ""
+    if val >= two52 {
+        int_str = to_string(val)
+    } else {
+        let shifted = _floor_f64(val * multiplier + 0.5)
+        let int_part = _floor_f64(shifted / multiplier)
+        let frac_part = shifted - int_part * multiplier
+        int_str = to_string(int(int_part))
+        if eff > 0 {
+            frac_str = to_string(int(frac_part))
+        }
+        // Zero-pad the fractional part
+        while len(frac_str) < eff {
+            frac_str = "0" + frac_str
+        }
+    }
     while len(frac_str) < decimals {
-        frac_str = "0" + frac_str
+        frac_str = frac_str + "0"
     }
 
     // With 0 decimals there is no fractional part -- the old code still appended

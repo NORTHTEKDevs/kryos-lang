@@ -1,0 +1,21 @@
+fn main() {
+    let a: u8 = 250
+    let mut m: u8 = 0
+    m = max(m, a)
+    println("assign {m}")
+    let mut n: i32 = -100
+    let b: i32 = 5
+    n = max(n, b)
+    println("assign i32 {n}")
+    let mut k: i32 = -100
+    let mut i = 0
+    while i < 2 { k = max(k, 5) i = i + 1 }
+    println("loop const {k}")
+    let mut j: i64 = -100
+    j = max(j, 5)
+    println("i64 {j}")
+    let mut q: u8 = 0
+    let c: u8 = 250
+    let r = max(q, c)
+    println("let {r}")
+}

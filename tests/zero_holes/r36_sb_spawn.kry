@@ -1,0 +1,18 @@
+// expect-out: 3200000
+// G4 round 36: the same through `std::string`'s `StringBuilder` (rc 127).
+use std::string::{string_builder, StringBuilder}
+fn main() {
+    let sb = string_builder()
+    let ch = chan()
+    spawn {
+        for k in range(0, 200000) {
+            sb.append("abcdefgh")
+        }
+        send(ch, 1)
+    }
+    for k in range(0, 200000) {
+        sb.append("ABCDEFGH")
+    }
+    recv(ch)
+    println(to_string(sb.len()))
+}

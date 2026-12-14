@@ -1,0 +1,13 @@
+// Measured 2026-12-12 on closeout/zero-holes 145b8360 (JIT = kryos run, CL = kryos build, LL = kryos build --release): prints 9 on JIT, CL and LL.
+// EXPECTED: prints 1 (w holds its own copy of the tuple).
+// ACTUAL: a parameter stored into a struct literal that a named function returns shares the caller's arrays.
+struct W { t: (i64, [i64]) }
+fn mk(t: (i64, [i64])) -> W {
+    return W { t: t }
+}
+fn main() {
+    let mut t = (1, [1, 2])
+    let w = mk(t)
+    t.1[0] = 9
+    println(w.t.1[0])
+}

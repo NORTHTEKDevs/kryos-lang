@@ -1,0 +1,13 @@
+// expect-check: E0110
+let mut G: i64 = 1
+struct S { v: i64 }
+impl S {
+    @pure
+    fn rd(self) -> i64 { return G + self.v }
+}
+fn main() {
+    let s = S { v: 0 }
+    let a = s.rd()
+    G = 5
+    println("{a} {s.rd()}")
+}

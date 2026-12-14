@@ -1,0 +1,8 @@
+// expect-out: 9223372036854775807 | 5 | 200
+fn id(x: i64) -> i64 { return x }
+fn main() {
+    println("{abs(id(-9223372036854775807))}")
+    println("{abs(id(-5))}")
+    let u: u8 = 200
+    println("{abs(u)}")
+}

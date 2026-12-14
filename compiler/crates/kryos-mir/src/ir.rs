@@ -64,6 +64,16 @@ pub struct TraitMethodSig {
 /// retain of each heap leaf of the inline aggregate, WASM to nothing.
 pub const STRUCT_SHARE_FN: &str = "kryos_struct_share";
 
+/// A synthesized value-copy helper (`__kryos_vcopy_<T>` / `__kryos_pcopy_<T>`,
+/// finish item A20). Its body only builds structs / tuples / arrays from
+/// copies of its argument: nothing in it can throw. The call is an ordinary
+/// user-function call everywhere else, but the post-call exception check (and
+/// the early return that drops every named local) is dead code for it, and one
+/// per copy made a function with K copy sites cost O(K^2) blocks.
+pub fn is_nothrow_copy_helper(name: &str) -> bool {
+    name.starts_with("__kryos_vcopy_") || name.starts_with("__kryos_pcopy_")
+}
+
 /// `kryos_array_dup` element kind for an array of tuples. A tuple element is a
 /// refcounted KryosArray on Cranelift (the dup retains it like any array
 /// header, kind 1) but a `kryos_calloc` box on LLVM (an owner-count retain,
@@ -72,7 +82,7 @@ pub const STRUCT_SHARE_FN: &str = "kryos_struct_share";
 pub const TUPLE_ELEM_DUP_KIND: i64 = 6;
 
 /// A tuple whose array-element release is sound on both backends: every
-/// element a scalar, `str`, array, map or such a tuple (what a tuple local's
+/// element a scalar, `str`, array, map, an owned struct or such a tuple (what a tuple local's
 /// Drop releases without any ownership context). An array of such tuples owns
 /// each element once: the literal / `push` stores one reference, a copy
 /// retains it (`TUPLE_ELEM_DUP_KIND`), the array's last drop releases it.
@@ -96,8 +106,102 @@ pub fn tuple_array_elem_releasable(elem: &MirType) -> bool {
             | MirType::Array(_, _)
             | MirType::Map { .. } => true,
             MirType::Tuple(_) => tuple_array_elem_releasable(e),
+            MirType::Struct(n) => owned_struct_registered(n),
             _ => false,
         })
+}
+
+/// Names of struct/enum types that can reach themselves through owning fields
+/// (directly, through another type, or through an array/tuple/map element).
+/// Their drop helpers are split into a body plus a `kryos_drop_call` wrapper so
+/// a 1M-deep chain is dropped from a worklist, not by one native frame per node.
+pub fn recursive_drop_types(
+    struct_defs: &HashMap<String, Vec<(String, MirType)>>,
+    enum_defs: &HashMap<String, Vec<EnumVariantDef>>,
+) -> HashSet<String> {
+    fn refs(t: &MirType, out: &mut Vec<String>) {
+        match t {
+            MirType::Struct(n) | MirType::Enum(n) => out.push(n.clone()),
+            MirType::Array(e, _) => refs(e, out),
+            MirType::Tuple(es) => es.iter().for_each(|e| refs(e, out)),
+            MirType::Map { key, value } => {
+                refs(key, out);
+                refs(value, out);
+            }
+            _ => {}
+        }
+    }
+    let mut edges: HashMap<&str, Vec<String>> = HashMap::new();
+    for (n, fields) in struct_defs {
+        let mut v = Vec::new();
+        fields.iter().for_each(|(_, t)| refs(t, &mut v));
+        edges.insert(n.as_str(), v);
+    }
+    for (n, variants) in enum_defs {
+        let mut v = Vec::new();
+        variants.iter().for_each(|var| var.fields.iter().for_each(|t| refs(t, &mut v)));
+        edges.entry(n.as_str()).or_default().extend(v);
+    }
+    let mut out = HashSet::new();
+    for &start in edges.keys() {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut stack: Vec<&str> = edges[start].iter().map(|s| s.as_str()).collect();
+        while let Some(n) = stack.pop() {
+            if n == start {
+                out.insert(start.to_string());
+                break;
+            }
+            if seen.insert(n) {
+                if let Some(next) = edges.get(n) {
+                    stack.extend(next.iter().map(|s| s.as_str()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Names of the structs whose values are owner-counted boxes any holder may
+/// share (non-`@copy`, `struct_is_shareable`): the struct elements a tuple
+/// owns, and so an array of such tuples releases (LEDGER item A18). Lowering
+/// fills it from its own struct table (`register_owned_structs`) before any
+/// backend asks, so MIR and both backends agree on one predicate.
+static OWNED_STRUCTS: std::sync::RwLock<Option<std::collections::HashSet<String>>> =
+    std::sync::RwLock::new(None);
+
+pub fn register_owned_structs(owned: &[String], not_owned: &[String]) {
+    if let Ok(mut g) = OWNED_STRUCTS.write() {
+        let set = g.get_or_insert_with(std::collections::HashSet::new);
+        for n in not_owned {
+            set.remove(n);
+        }
+        for n in owned {
+            set.insert(n.clone());
+        }
+    }
+}
+
+fn owned_struct_registered(name: &str) -> bool {
+    OWNED_STRUCTS
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.contains(name)))
+        .unwrap_or(false)
+}
+
+/// An array whose overwrite releases its elements through the backends'
+/// type-directed array drop (`Instruction::DropIfNe` on the array local): an
+/// array of releasable tuples, or of structs / enums, whose elements are
+/// counted boxes the array owns once (`push` shares the stored value, a copy
+/// of the array retains every element). The untyped `kryos_array_release_if_ne`
+/// frees only the header and buffer, so `xs = []` over `[Struct]` leaked every
+/// element box (LEDGER item A10).
+pub fn array_overwrite_elem_releasable(elem: &MirType) -> bool {
+    match elem {
+        MirType::Struct(_) | MirType::Enum(_) => true,
+        MirType::Array(inner, _) => array_overwrite_elem_releasable(inner),
+        _ => tuple_array_elem_releasable(elem),
+    }
 }
 
 /// MIR-level type representation.
@@ -306,6 +410,14 @@ pub struct MirAttributes {
     /// pre-Return `StoreDeref`), so this vec only ever holds Struct-typed
     /// capture indices.
     pub mutated_capture_ptr_slots: Vec<u32>,
+    /// G4 round 46: capture indices of a `str` / array / map capture the
+    /// closure rebinds. The env thunk passes the ADDRESS of the env slot
+    /// (`&env[i + 1]`) instead of its value; the body loads it at entry and
+    /// stores the current handle back before every return (the scalar
+    /// `StoreDeref` write-back), so the env keeps owning whatever value the
+    /// closure last bound. Passed by value, the body released the env's
+    /// handle on a rebind and the next call read the freed buffer.
+    pub heap_capture_addr_slots: Vec<u32>,
     /// Set (in lower.rs's Lambda arm) whenever this lambda has ANY mutated
     /// capture (scalar or struct -- same condition that populates
     /// `mutating_closures`/`mutated_capture_ptr_slots`). LEDGER item 7b: a
@@ -826,5 +938,13 @@ impl BasicBlock {
                 succs
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod reserved_symbol_tests {
+    #[test]
+    fn struct_share_is_a_compiler_only_symbol() {
+        assert!(kryos_types::check::COMPILER_ONLY_SYMBOLS.contains(&super::STRUCT_SHARE_FN));
     }
 }

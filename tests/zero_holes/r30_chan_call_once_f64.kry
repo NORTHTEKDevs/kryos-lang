@@ -1,0 +1,11 @@
+// expect-check: E0100
+// G4 round 30: `call_once(o, || 2.5)` returned the bits of 2.5.
+use std::chan::{new_once, call_once}
+fn main() {
+    let o = new_once()
+    let r: i64 = call_once(o, || 2.5)
+    println(to_string(r))
+    let o2 = new_once()
+    let b: i64 = call_once(o2, || 1 > 0)
+    println(to_string(b))
+}

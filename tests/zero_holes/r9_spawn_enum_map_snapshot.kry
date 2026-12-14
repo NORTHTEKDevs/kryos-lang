@@ -1,0 +1,32 @@
+// expect-out: parent 20001
+// G4 round 9: a spawn capture of an enum holding a map was shared: both threads wrote one map (race).
+enum E { B(map<str, i64>) }
+fn main() {
+    let f = E.B({"x": 1})
+    let ch = chan()
+    spawn {
+        match f {
+            E.B(m) => {
+                let mut i = 0
+                while i < 20000 {
+                    m["c{i}"] = i
+                    i = i + 1
+                }
+            },
+        }
+        send(ch, 1)
+    }
+    match f {
+        E.B(m) => {
+            let mut i = 0
+            while i < 20000 {
+                m["p{i}"] = i
+                i = i + 1
+            }
+        },
+    }
+    recv(ch)
+    match f {
+        E.B(m) => println("parent {len(m)}"),
+    }
+}

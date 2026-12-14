@@ -2,9 +2,9 @@
 fn main() {
     let buf = alloc(16)
     ptr_write_i64(buf, 0, 0x1122334455667788)
-    ptr_write_i64(buf, 8, 42)
+    ptr_write_i64(buf, 1, 42)  // slot 1 = bytes 8..16 (the index is an 8-byte slot, not a byte offset)
     let a = ptr_read_i64(buf, 0)
-    let b = ptr_read_i64(buf, 8)
+    let b = ptr_read_i64(buf, 1)
     if a == 0x1122334455667788 {
         println("i64_a_ok")
     } else {

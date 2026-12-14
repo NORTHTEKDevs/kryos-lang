@@ -15,7 +15,7 @@ use std::process::{command, exit}
 
 // Resolve the kryos binary path.
 @capabilities(process)
-fn kryos_bin() -> str {
+fn locate_kryos() -> str {
     let v = env_get("KRYOS")
     if len(v) > 0 {
         return v
@@ -26,7 +26,7 @@ fn kryos_bin() -> str {
 // Run the cookbook runner on a markdown file.  Returns the CommandResult.
 @capabilities(process)
 fn run_cookbook(md_path: str) -> str {
-    let bin = kryos_bin()
+    let bin = locate_kryos()
     let result = command(bin)
         .arg("run")
         .arg("ecosystem/kryos-cookbook-runner/src/runner.kry")
@@ -38,7 +38,7 @@ fn run_cookbook(md_path: str) -> str {
 // Run cookbook runner, capturing exit_code and combined output.
 @capabilities(process)
 fn run_cookbook_full(md_path: str) -> i64 {
-    let bin = kryos_bin()
+    let bin = locate_kryos()
     let result = command(bin)
         .arg("run")
         .arg("ecosystem/kryos-cookbook-runner/src/runner.kry")
@@ -89,7 +89,7 @@ fn test_io_block_gets_io_badge() {
 @test
 @capabilities(process)
 fn test_exit_nonzero_on_failure() {
-    let bin = kryos_bin()
+    let bin = locate_kryos()
     let result = command(bin)
         .arg("run")
         .arg("ecosystem/kryos-cookbook-runner/src/runner.kry")
@@ -102,7 +102,7 @@ fn test_exit_nonzero_on_failure() {
 @capabilities(process, io)
 fn test_no_blocks_exits_zero() {
     // Write a temp markdown with no kryos blocks, run on it.
-    let bin = kryos_bin()
+    let bin = locate_kryos()
     let t = env_get("TEMP")
     let mut tmp = "/tmp"
     if len(t) > 0 {

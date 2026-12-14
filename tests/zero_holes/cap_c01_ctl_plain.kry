@@ -1,0 +1,9 @@
+// expect-out: 2 | 7
+// C01 control: unannotated lambda parameters over containers of plain
+// values are unaffected.
+fn main() {
+    let count = |xs| { return len(xs) }
+    println(count([1, 2]))
+    let first = |xs| { return xs[0] }
+    println(first([7, 8]))
+}

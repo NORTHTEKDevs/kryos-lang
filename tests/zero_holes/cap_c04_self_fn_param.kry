@@ -1,0 +1,21 @@
+// expect-check: E0110
+// G4 round 2: a nested fn parameter named `self` read another actor's state (rc 139).
+actor Holder {
+    n: i64
+    fn set(self, v: i64) {
+        self.n = v
+    }
+    fn show(self, other: Holder) {
+        fn inner(self: Holder) -> i64 { return self.n }
+        println("inner fn reads other.n = {inner(other)}")
+    }
+}
+fn main() {
+    let a = Holder()
+    let b = Holder()
+    a.set(5)
+    b.set(9)
+    sleep(50)
+    a.show(b)
+    sleep(50)
+}

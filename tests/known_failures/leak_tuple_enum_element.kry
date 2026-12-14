@@ -1,0 +1,18 @@
+// Measured 2026-12-12 on closeout/zero-holes 145b8360 (JIT = kryos run, CL = kryos build, LL = kryos build --release): arrays and strings live grow per call on JIT, CL and LL.
+// EXPECTED: flat RSS over 2,000,000 iterations.
+// ACTUAL (LEDGER 14257, 14258, 14308, round 43 / 46 "Final: minor (deferred)"; PRE-MODEL, status after the model unverified): a local tuple holding an enum or closure element
+// is never released (about 220-270 bytes per execution); on LLVM a map whose values are such tuples does not release them either. matrix row oa_tuple_branch_arg is the same family.
+use std::option::{Option, Some, None}
+fn run(i: i64) -> i64 {
+    let t = (Some(i), "s" + to_string(i), [i])
+    return len(t.1) + len(t.2)
+}
+fn main() {
+    let mut i = 0
+    let mut tot = 0
+    while i < 2000000 {
+        tot = tot + run(i)
+        i = i + 1
+    }
+    println(tot)
+}

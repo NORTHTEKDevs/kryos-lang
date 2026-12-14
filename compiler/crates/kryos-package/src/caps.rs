@@ -62,12 +62,10 @@ impl CapsBadge {
             .collect();
 
         // Integer percentage, clamped to 100. total_fns == 0 -> 0 (nothing proven).
-        let pct: u8 = if total_fns == 0 {
-            0
-        } else {
-            let raw = (annotated_fns.saturating_mul(100)) / total_fns;
-            raw.min(100) as u8
-        };
+        let pct: u8 = annotated_fns
+            .saturating_mul(100)
+            .checked_div(total_fns)
+            .map_or(0, |raw| raw.min(100) as u8);
 
         inferred_uncovered.sort();
         inferred_uncovered.dedup();

@@ -1,0 +1,7 @@
+// expect-check: E0505
+// G4-N2 / THREAT-MODEL N3: the self-host memory intrinsics need ffi in user code.
+fn main() {
+    let p = str_data_ptr("abc")
+    let b = mem_read_byte(p)
+    println(b)
+}

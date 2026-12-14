@@ -1,0 +1,50 @@
+struct W<T> { v: T }
+enum Bx<T> { Has(T), Empty }
+struct Pair<T> { a: T, b: T }
+
+fn mk() -> (i32, i32) { return (-7, 8) }
+fn mkw() -> W<(i32, i32)> { return W { v: mk() } }
+fn mku() -> W<(u8, u32)> {
+    let a: u8 = 200
+    let b: u32 = 4000000000
+    return W { v: (a, b) }
+}
+fn mkbx() -> Bx<(i32, i32)> { return Bx.Has(mk()) }
+fn mkarr() -> W<[(i32, i32)]> { return W { v: [mk(), mk()] } }
+fn mkn() -> W<((i32, i32), u8)> {
+    let c: u8 = 250
+    return W { v: (mk(), c) }
+}
+fn mkp() -> Pair<(i16, i8)> {
+    let a: i16 = -300
+    let b: i8 = -5
+    let c: i16 = 300
+    let d: i8 = 5
+    return Pair { a: (a, b), b: (c, d) }
+}
+fn take(w: W<(i64, i64)>) -> i64 { return w.v.0 + w.v.1 }
+fn id_w(w: W<(i64, i64)>) -> W<(i64, i64)> { return w }
+
+fn main() {
+    let x: W<(i64, i64)> = mkw()
+    println("{x.v.0} {x.v.1}")
+    let w = W { v: mk() }
+    let ww: W<(i64, i64)> = w
+    println("{ww.v.0} {ww.v.1}")
+    println("{take(mkw())}")
+    let y: W<(i64, i64)> = id_w(mkw())
+    println("{y.v.0} {y.v.1}")
+    let u: W<(i64, i64)> = mku()
+    println("{u.v.0} {u.v.1}")
+    let bx: Bx<(i64, i64)> = mkbx()
+    match bx {
+        Bx.Has(t) => println("{t.0} {t.1}"),
+        Bx.Empty => println("empty"),
+    }
+    let ar: W<[(i64, i64)]> = mkarr()
+    println("{ar.v[0].0} {ar.v[1].1}")
+    let n: W<((i64, i64), i64)> = mkn()
+    println("{n.v.0.0} {n.v.0.1} {n.v.1}")
+    let p: Pair<(i64, i64)> = mkp()
+    println("{p.a.0} {p.a.1} {p.b.0} {p.b.1}")
+}

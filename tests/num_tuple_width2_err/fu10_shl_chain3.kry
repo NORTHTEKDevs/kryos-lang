@@ -1,0 +1,7 @@
+// expect: E0115
+// follow-up 10: top-level u8 constant, chained shift
+let S: u8 = 16
+fn main() {
+    let a = (S << 2) << 2
+    println("{a}")
+}

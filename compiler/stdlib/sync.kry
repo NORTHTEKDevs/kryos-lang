@@ -20,6 +20,7 @@ extern {
 
 // --- Mutex ------------------------------------------------------------------
 
+@opaque
 struct Mutex {
     handle: ptr,
     locked: bool,
@@ -116,6 +117,7 @@ fn mutex_new() -> Mutex {
 // A raw pointer is a scalar: every copy/capture/deep-clone carries the SAME
 // address, so all owners genuinely share one cell under every semantics the
 // language has. (True cross-thread atomicity still comes from the Mutex.)
+@opaque
 struct AtomicInt {
     cell: i64,
     mu: Mutex
@@ -186,9 +188,12 @@ impl AtomicInt {
         return false
     }
 
-    // Drop the cell and the underlying mutex.
+    // Drop the underlying mutex. The 8-byte cell is deliberately kept: every
+    // operation takes the mutex first, so after a drop it panics on the dead
+    // mutex before touching the cell, and a second drop panics instead of
+    // freeing the cell twice (G4 round 5). Freeing it would also race a thread
+    // still inside an operation.
     fn drop(self: AtomicInt) -> AtomicInt {
-        free_bytes(self.cell, 8)
         return AtomicInt { cell: 0, mu: self.mu.drop() }
     }
 }
@@ -200,6 +205,7 @@ fn atomic_int(initial: i64) -> AtomicInt {
     return AtomicInt { cell: c, mu: mutex_new() }
 }
 
+@opaque
 struct AtomicBool {
     cell: i64,
     mu: Mutex
@@ -228,8 +234,8 @@ impl AtomicBool {
         return old != 0
     }
 
+    // See `AtomicInt.drop`: the cell is kept, the mutex guards it.
     fn drop(self: AtomicBool) -> AtomicBool {
-        free_bytes(self.cell, 8)
         return AtomicBool { cell: 0, mu: self.mu.drop() }
     }
 }

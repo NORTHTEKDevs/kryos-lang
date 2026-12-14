@@ -1,0 +1,10 @@
+// expect-out: done
+// G4 round 32: a nested parallel for hung at exit (the join held the spawn registry lock).
+fn main() {
+    parallel for i in range(0, 2) {
+        parallel for j in range(0, 2) {
+            let k = i + j
+        }
+    }
+    println("done")
+}

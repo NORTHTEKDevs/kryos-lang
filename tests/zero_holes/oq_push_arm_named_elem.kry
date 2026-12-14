@@ -1,0 +1,71 @@
+// expect-out: hello-5 | 2 | 6 | k3 | ["y", "w2"] | 3 | {"a": 1} | 2 | 2
+// Ownership round Q (MS-1): `push(arr, <named str / map>)` as a match arm or
+// block value must give the element its own reference; the array and the
+// element's owner each release one (it was a double free and a wrong value).
+use std::option::{Option, Some, None}
+enum E {
+    A(str),
+    B(i64),
+}
+fn keep(s: str) -> i64 {
+    let mut ys = ["y"]
+    let r = match 1 { 1 => push(ys, s), _ => ys }
+    return len(r)
+}
+fn mko(i: i64) -> Option<str> {
+    if i >= 0 {
+        return Some("v" + to_string(i))
+    }
+    return None()
+}
+fn guarded(s: str, n: i64) -> [str] {
+    let mut ys = ["y"]
+    return match n {
+        k if k > 1 => ys.push(s),
+        _ => ys,
+    }
+}
+fn main() {
+    let s = "hello-" + to_string(5)
+    let n = keep(s)
+    let mut junk: [str] = []
+    for k in 0..50 {
+        junk = push(junk, "XXXXXXXX-" + to_string(k))
+    }
+    println(s)
+    println(n)
+    let mut total = 0
+    let mut i = 0
+    while i < 3 {
+        let mut ys: [str] = []
+        let r = match mko(i) { Some(w) => push(ys, w), None() => ys }
+        total = total + len(r[0])
+        i = i + 1
+    }
+    println(total)
+    let e = E.A("k" + to_string(3))
+    let mut zs: [str] = []
+    let got = match e { E.A(w) => { push(zs, w) }, E.B(_) => zs }
+    println(got[0])
+    let w2 = "w" + to_string(2)
+    let g2 = guarded(w2, 2)
+    println(g2)
+    let mut m: map<str, i64> = {}
+    m["a"] = 1
+    let mut ms: [map<str, i64>] = []
+    let mr = match 2 { 2 => push(ms, m), _ => ms }
+    let mut j = 0
+    while j < 3 {
+        j = j + 1
+    }
+    println(j)
+    println(mr[0])
+    println(len(m) + 1)
+    println(len(e_name(e)))
+}
+fn e_name(e: E) -> str {
+    return match e {
+        E.A(w) => w,
+        E.B(_) => "b",
+    }
+}

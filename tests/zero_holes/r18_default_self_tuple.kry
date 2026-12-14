@@ -1,0 +1,21 @@
+// expect-check: E0100
+// G4 round 18: tuple destructuring of an `i64` through the same path was an internal codegen error.
+trait Fst {
+    fn fst(self: Self) -> i64
+    fn go(self: Self) -> i64 {
+        let s = self
+        return s.fst()
+    }
+}
+struct Box<T> {
+    v: T,
+}
+impl<T> Fst for Box<T> {
+    fn fst(self: Self) -> i64 {
+        let (a, b) = self.v
+        return a
+    }
+}
+fn main() {
+    println(Box { v: 99 }.go())
+}

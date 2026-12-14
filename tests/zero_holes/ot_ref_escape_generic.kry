@@ -1,0 +1,26 @@
+// expect-check: E0110
+// Ownership round T (MS-3 variants): a reference may be held only by a plain
+// `let` initialized with `&name` / another reference, or a `&T` parameter.
+// Here: `&local` stored in a generic struct and a generic array.
+struct W<T> { v: T }
+
+fn mk(k: i64) -> W<i64> {
+    let s = "x" + to_string(k)
+    let w = W { v: &s }
+    return W { v: 1 }
+}
+
+fn wrap<T>(x: T) -> [T] {
+    return [x]
+}
+
+fn mk2(k: i64) -> [str] {
+    let s = "heap-" + to_string(k)
+    let a = wrap(&s)
+    return [*a[0]]
+}
+
+fn main() {
+    println(mk(3).v)
+    println(mk2(4)[0])
+}

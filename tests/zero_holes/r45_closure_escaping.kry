@@ -1,0 +1,17 @@
+// expect-out: 1 | 1
+// G4 round 45: a value returned from a closure (a capture or a closure
+// parameter) skipped the A20 copy a named function makes; the caller wrote
+// the capture itself (an immutable outer `let`, a moved capture).
+fn mk(a: [i64]) -> fn() -> [i64] {
+    return || a
+}
+
+fn main() {
+    let a: [i64] = [1, 2, 3]
+    let f = mk(a)
+    let mut b: [i64] = f()
+    b[0] = 99
+    println(to_string(a[0]))
+    let c: [i64] = f()
+    println(to_string(c[0]))
+}

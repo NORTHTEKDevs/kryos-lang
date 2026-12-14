@@ -1,0 +1,10 @@
+// expect-check: E0110
+// G4 round 30: `xs[i] = ..` on an outer array inside `parallel for` was silently lost (worker snapshot).
+fn main() {
+    let xs: [i64] = [0, 0, 0, 0, 0, 0, 0, 0]
+    parallel for i in range(0, 8) {
+        xs[i] = i * 10
+    }
+    sleep(300)
+    println(to_string(xs))
+}

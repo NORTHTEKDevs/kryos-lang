@@ -1,0 +1,25 @@
+// expect-check: E0110
+// G4 round 36: the same through a struct field holding the `dyn`.
+trait Run {
+    fn run(self, k: i64) -> i64
+}
+struct S { m: map<i64, i64> }
+impl Run for S {
+    fn run(self, k: i64) -> i64 {
+        self.m[k] = k
+        return 0
+    }
+}
+struct W { d: dyn Run }
+fn main() {
+    let m: map<i64, i64> = {0: 0}
+    let w = W { d: S { m: m } }
+    let ch = chan()
+    spawn {
+        w.d.run(5)
+        w.d.run(6)
+        send(ch, 1)
+    }
+    recv(ch)
+    println(to_string(len(m)))
+}

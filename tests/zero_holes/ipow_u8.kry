@@ -1,0 +1,7 @@
+// expect-check: E0100
+// G4 round 5: `u8 ** u8` passed the checker and the JIT failed to compile it.
+fn main() {
+    let a: u8 = 3
+    let b: u8 = 2
+    println(a ** b)
+}

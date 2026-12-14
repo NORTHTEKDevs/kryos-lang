@@ -1,0 +1,7 @@
+// expect-out: 2 4 3 - 2 c
+// `ys + ys` stored each tuple twice with one reference: freed twice (Z28).
+fn main() {
+    let ys: [(i64, i64)] = [(4, 3)]
+    let zs = ys + ys
+    println("{len(zs)} {zs[1].0} {ys[0].1} - {len(zs)} {[("c", 1)][0].0}")
+}

@@ -1,0 +1,68 @@
+// Ownership round A (OA-5, OA-8): struct / enum values as branch values. Every join slot of an
+// owned value type is owned on each path (fresh, or an outer name shared into it); a read consumer
+// (a call argument, the value copy of a written-through binding) releases it, a `match` arm naming an
+// outer enum shares it like an `if` block tail does.
+struct S { items: [i64] }
+
+enum E {
+    A([i64]),
+    C(str),
+}
+
+fn ck(e: E) -> i64 {
+    match e {
+        A(xs) => {
+            return xs[0] + len(xs)
+        }
+        C(t) => {
+            return len(t)
+        }
+    }
+}
+
+fn use_s(s: S) -> i64 {
+    return len(s.items) + s.items[0]
+}
+
+fn body(n: i64) -> i64 {
+    let mut acc = 0
+    // consumer: let (enum, match arms naming an outer enum)
+    let el = A([n])
+    let e2 = match n % 2 { 0 => el, _ => el }
+    acc = acc + ck(e2) + ck(el)
+    // consumer: let (enum, if)
+    let e3 = if n % 2 == 0 { el } else { A([1]) }
+    acc = acc + ck(e3)
+    // consumer: let (enum, mixed match)
+    let e4 = match n % 3 { 0 => el, 1 => C("ab"), _ => A([n, n]) }
+    acc = acc + ck(e4)
+    // consumer: fn_arg (struct / enum branch values)
+    let sl = S { items: [n] }
+    acc = acc + use_s(if n % 2 == 0 { sl } else { sl })
+    acc = acc + use_s(if n % 2 == 0 { S { items: [n] } } else { S { items: [1] } })
+    acc = acc + ck(if n % 2 == 0 { el } else { el })
+    acc = acc + use_s(match n % 3 { 0 => sl, _ => S { items: [2] } })
+    // consumer: value copy (a written-through binding of a branch value)
+    let s = if n % 2 == 0 { sl } else { sl }
+    s.items[0] = 5
+    acc = acc + s.items[0] + sl.items[0]
+    let s2 = match n % 2 { 0 => sl, _ => S { items: [2] } }
+    s2.items[0] = 6
+    acc = acc + s2.items[0] + sl.items[0]
+    return acc
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    println(total)
+}

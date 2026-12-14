@@ -1,0 +1,22 @@
+// expect-out: main xs[0] = 200000
+// G4 round 37: control: a captured `[i64]` is copied by the move, so the thread works on its own array.
+@capabilities(all)
+fn main() {
+    let mut xs: [i64] = [0, 0]
+    let f = |n: i64| {
+        xs[1] = n
+        for i in range(0, n) {
+            xs[0] = xs[0] + 1
+        }
+    }
+    let ch = chan()
+    spawn {
+        f(200000)
+        send(ch, 1)
+    }
+    for i in range(0, 200000) {
+        xs[0] = xs[0] + 1
+    }
+    let d = recv(ch)
+    println("main xs[0] = {xs[0]}")
+}

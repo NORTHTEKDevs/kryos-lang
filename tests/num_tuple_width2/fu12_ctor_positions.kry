@@ -1,0 +1,52 @@
+use std::option::{Option, Some, None}
+enum Box2<T> {
+    V(T)
+    N
+}
+struct W<T> {
+    v: T
+}
+fn show(o: Option<u64>) {
+    match o {
+        Option.Some(v) => println("show {v} {v / 2}")
+        Option.None => println("none")
+    }
+}
+fn mk() -> Option<u64> {
+    Option.Some(18446744073709551615)
+}
+fn wrap<T>(x: T) -> Option<T> {
+    Option.Some(x)
+}
+fn main() {
+    show(Option.Some(18446744073709551615))
+    show(mk())
+    let a = [Option.Some(9223372036854775808), Option.None]
+    match a[0] {
+        Option.Some(v) => println("arr {v} {v / 2} {v > 1}")
+        Option.None => println("none")
+    }
+    let w = wrap(18446744073709551615)
+    match w {
+        Option.Some(v) => println("wrap {v} {v / 2} {v > 1}")
+        Option.None => println("none")
+    }
+    let bw = W { v: Box2.V(9223372036854775808) }
+    match bw.v {
+        Box2.V(v) => println("bw {v} {v / 2} {v > 1}")
+        Box2.N => println("n")
+    }
+    let t = (Option.Some(18446744073709551615), 1)
+    match t.0 {
+        Option.Some(v) => println("tup {v} {v / 2} {v > 1}")
+        Option.None => println("none")
+    }
+    let mut m = Option.Some(9223372036854775808)
+    match m {
+        Option.Some(v) => println("mut {v} {v % 10} {v > 1}")
+        Option.None => println("none")
+    }
+    if let Option.Some(v) = Option.Some(18446744073709551615) {
+        println("iflet {v} {v / 2} {v > 1}")
+    }
+}

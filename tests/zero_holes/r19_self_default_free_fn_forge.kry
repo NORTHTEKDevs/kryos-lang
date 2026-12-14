@@ -1,0 +1,22 @@
+// expect-check: E0110
+// G4 round 19: `Box { v: addr }.me().sz()` with a `-> Self` default bound `sz` to a same-named free function taking `W { a: [i64] }`: a write through an integer on the JIT.
+trait Sz {
+    fn sz(self: Self) -> i64
+    fn me(self: Self) -> Self { return self }
+}
+struct Box<T> { v: T }
+impl<T> Sz for Box<T> {
+    fn sz(self: Self) -> i64 { return 1 }
+}
+struct W { a: [i64] }
+fn sz(w: W) -> i64 {
+    w.a[1] = 999
+    return len(w.a)
+}
+fn main() {
+    let victim: [i64] = [11, 22, 33]
+    let h: any = victim
+    let addr: i64 = h
+    println(Box { v: addr }.me().sz())
+    println(victim)
+}

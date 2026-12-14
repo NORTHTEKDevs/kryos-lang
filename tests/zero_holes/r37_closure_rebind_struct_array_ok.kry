@@ -1,0 +1,25 @@
+// expect-out: main xs[0].s = m9
+// G4 round 37: control: the same closure called on the main thread only.
+struct Q {
+    s: str
+}
+@capabilities(all)
+fn main() {
+    let mut xs: [Q] = [Q { s: "a" }, Q { s: "b" }]
+    let f = |n: i64| {
+        xs[1] = Q { s: "t" }
+        for i in range(0, n) {
+            xs[0].s = "t" + to_string(i % 10)
+        }
+    }
+    let ch = chan()
+    if true {
+        f(300000)
+        send(ch, 1)
+    }
+    for i in range(0, 300000) {
+        xs[0].s = "m" + to_string(i % 10)
+    }
+    let d = recv(ch)
+    println("main xs[0].s = " + xs[0].s)
+}

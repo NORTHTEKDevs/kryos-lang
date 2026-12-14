@@ -1,0 +1,16 @@
+// expect-out: ["x", "y"] | [1, 2] | [[1], [2, 3]] | (1, "a") | {"k": 5} | [] | [1.5]
+// G3-N9: println of an array, tuple or map printed its address.
+fn main() {
+    let s = ["x", "y"]
+    println(s)
+    let n = [1, 2]
+    println(n)
+    println([[1], [2, 3]])
+    let t = (1, "a")
+    println(t)
+    let m = {"k": 5}
+    println(m)
+    let e: [i64] = []
+    println(e)
+    println([1.5])
+}

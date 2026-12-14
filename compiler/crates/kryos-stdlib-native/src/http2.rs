@@ -23,11 +23,29 @@ fn get_client() -> &'static Client {
     })
 }
 
+/// Wire text is decided by the one runtime decoder (`string::utf8_or_panic`), the same one the plain-TCP
+/// `http_request` uses: invalid UTF-8 panics, it is never replaced with U+FFFD (`.text()`) or "" (`to_str()`).
+/// A transport failure while reading the body still reads as the documented empty string.
+#[cfg(feature = "http2")]
+fn body_text(resp: reqwest::blocking::Response) -> String {
+    match resp.bytes() {
+        Ok(b) => kryos_rt::string::utf8_or_panic(&b).to_owned(),
+        Err(_) => String::new(),
+    }
+}
+
+/// A header value is decided from its raw bytes (`to_str()` rejects every non-visible-ASCII byte, which would
+/// collapse a valid UTF-8 value to ""): valid UTF-8 is kept exactly, anything else panics.
+#[cfg(feature = "http2")]
+fn header_text(value: &reqwest::header::HeaderValue) -> &str {
+    kryos_rt::string::utf8_or_panic(value.as_bytes())
+}
+
 /// Perform an HTTP GET and return the response body. Returns empty string on error.
 #[cfg(feature = "http2")]
 pub fn http2_get(url: &str) -> String {
     match get_client().get(url).send() {
-        Ok(resp) => resp.text().unwrap_or_default(),
+        Ok(resp) => body_text(resp),
         Err(_) => String::new(),
     }
 }
@@ -41,7 +59,7 @@ pub fn http2_post(url: &str, body: &str) -> String {
         .body(body.to_string())
         .send()
     {
-        Ok(resp) => resp.text().unwrap_or_default(),
+        Ok(resp) => body_text(resp),
         Err(_) => String::new(),
     }
 }
@@ -92,11 +110,11 @@ pub fn http2_request(method: &str, url: &str, headers: &str, body: &str) -> Stri
     for (name, value) in resp.headers() {
         resp_headers.push_str(name.as_str());
         resp_headers.push_str(": ");
-        resp_headers.push_str(value.to_str().unwrap_or(""));
+        resp_headers.push_str(header_text(value));
         resp_headers.push('\n');
     }
 
-    let resp_body = resp.text().unwrap_or_default();
+    let resp_body = body_text(resp);
 
     format!("{status}\n{resp_headers}\n{resp_body}")
 }
@@ -148,7 +166,7 @@ pub fn https_request_wire(
     for (name, value) in resp.headers() {
         head.push_str(name.as_str());
         head.push_str(": ");
-        head.push_str(value.to_str().unwrap_or(""));
+        head.push_str(header_text(value));
         head.push_str("\r\n");
     }
     head.push_str("\r\n");

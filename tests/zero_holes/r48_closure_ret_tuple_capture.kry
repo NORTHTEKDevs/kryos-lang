@@ -1,0 +1,13 @@
+// expect-out: [1, 2, 3] | [1, 2, 3]
+// G4 round 48: a closure returning `[xs]` / `(0, xs)` over a read-only capture shared it (R47-2).
+fn main() {
+    let xs: [i64] = [1, 2, 3]
+    let f = || -> [[i64]] { return [xs] }
+    let mut d = f()
+    d[0][1] = 100
+    println(xs)
+    let g = || -> (i64, [i64]) { return (0, xs) }
+    let (z, mut ys) = g()
+    ys[2] = 77
+    println(xs)
+}

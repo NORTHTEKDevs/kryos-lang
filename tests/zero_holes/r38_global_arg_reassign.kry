@@ -1,0 +1,12 @@
+// expect-out: ax
+// G4 round 38: a global passed as an argument was a borrow nobody owned: the callee reassigning the global (through `swap()`) freed the parameter's array (printed `rr`).
+let mut g: [str] = ["a" + "x"]
+fn swap() { g = ["q" + "q"] }
+fn show(xs: [str]) {
+    swap()
+    let junk = ["r" + "r"]
+    println(xs[0])
+}
+fn main() {
+    show(g)
+}

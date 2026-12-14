@@ -1,0 +1,9 @@
+// expect: E0115
+// an overflowing constant step inside nested generic calls is E0115
+fn id<T>(x: T) -> T {
+    x
+}
+fn main() {
+    let a: u64 = id(id(id(18446744073709551615 + 1)))
+    println("{a}")
+}

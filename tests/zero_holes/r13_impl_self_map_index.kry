@@ -1,0 +1,17 @@
+// expect-check: E0100
+// G4 round 13: `self.v["k"]` in an `impl<T>` method with `Box<i64>`.
+struct Box<T> {
+    v: T
+}
+
+impl<T> Box<T> {
+    fn go(self) {
+        println(to_string(self.v["k"]))
+    }
+}
+
+fn main() {
+    let b: Box<i64> = Box { v: 4096 }
+    b.go()
+    println("survived")
+}

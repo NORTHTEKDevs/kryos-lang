@@ -1,0 +1,13 @@
+// expect-out: A[0] = 100 (expected 100), LIMIT = 50
+// G4 round 37: an initializer read a `let mut` declared later before it was set (printed 0).
+let A: [i64] = mk()
+
+fn mk() -> [i64] {
+    return [LIMIT * 2]
+}
+
+let mut LIMIT: i64 = 50
+
+fn main() {
+    println("A[0] = {A[0]} (expected 100), LIMIT = {LIMIT}")
+}

@@ -1,0 +1,11 @@
+// expect-check: E0110
+// G4 round 31: an outer closure that calls a closure writing a capture.
+fn main() {
+    let mut xs: [i64] = []
+    let add = |v: i64| { push(xs, v) }
+    let go = |v: i64| { add(v) }
+    parallel for i in range(0, 10) {
+        go(i)
+    }
+    println(to_string(len(xs)))
+}

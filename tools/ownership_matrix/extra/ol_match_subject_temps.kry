@@ -1,0 +1,51 @@
+// Ownership round L (leak): a match subject that builds a value -- an array literal, an `if`
+// join of arrays, tuples, a plain enum or `Ok` / `Err` -- is bound by a hidden `let` and
+// released when the match ends, whichever arm ran.
+use std::result::{Result, Ok, Err}
+
+enum E {
+    A([i64]),
+    B(str),
+}
+
+fn body(i: i64) -> i64 {
+    let xs = [i, i]
+    let s = "s" + to_string(i)
+    let a = match [i, i, i] {
+        v => len(v),
+    }
+    let b = match (if i % 2 == 0 { [i, i] } else { [i] }) {
+        v => len(v),
+    }
+    let c = match (if i % 2 == 0 { ([i, i], 1) } else { ([i], 2) }) {
+        (v, k) => len(v) + k,
+    }
+    let d = match (if i % 3 == 0 { E.A(xs) } else { E.B(s) }) {
+        E.A(v) => len(v),
+        E.B(e) => 0 - len(e),
+    }
+    let e = match (if i % 2 == 1 { Ok([i, i, i, i]) } else { Err("x" + to_string(i)) }) {
+        Ok(v) => len(v),
+        Err(m) => 0 - len(m),
+    }
+    let f = match "q" + to_string(i) {
+        "q0" => 100,
+        t => len(t),
+    }
+    return a + b + c + d + e + f + len(xs)
+}
+
+fn main() {
+    let args0 = args()
+    let mut it = 200
+    if len(args0) > 1 {
+        it = parse_int(args0[len(args0) - 1])
+    }
+    let mut total = 0
+    let mut i = 0
+    while i < it {
+        total = total + body(i)
+        i = i + 1
+    }
+    println(total)
+}

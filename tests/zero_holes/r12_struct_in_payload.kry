@@ -1,0 +1,42 @@
+// expect-out: x 5 6 | lit99 7 | big 500 8 | z hey0 2 0 4 9 | y 0 | iflet 11 12 | w 42 1 | w none 2 | x 5 6 | lit99 7 | big 500 8 | z hey1 2 1 4 9 | y 1 | iflet 11 12 | w 42 1 | w none 2 | x 5 6 | lit99 7 | big 500 8 | z hey2 2 2 4 9 | y 2 | iflet 11 12 | w 42 1 | w none 2
+// G4 round 12: a struct pattern in an enum / Option payload bound nothing (fields 0, literal fields
+// never refuted); a bare variant in a struct field (`W { o: None, k }`) was a binding.
+use std::option::{Option, Some, None}
+struct P { a: i64, b: i64 }
+struct H { s: str, xs: [i64], n: i64 }
+struct W { o: Option<i64>, k: i64 }
+enum E { X(P), Y(i64), Z(H, i64) }
+fn pick(e: E) -> str {
+    return match e {
+        E.X(P { a: 99, b }) => "lit99 {b}",
+        E.X(P { a, b }) if a > 100 => "big {a} {b}",
+        E.X(P { a, b }) => "x {a} {b}",
+        E.Z(H { s, xs, n }, k) => "z {s} {len(xs)} {xs[0]} {n} {k}",
+        E.Y(k) => "y {k}",
+    }
+}
+fn main() {
+    let mut i = 0
+    while i < 3 {
+        println(pick(E.X(P { a: 5, b: 6 })))
+        println(pick(E.X(P { a: 99, b: 7 })))
+        println(pick(E.X(P { a: 500, b: 8 })))
+        println(pick(E.Z(H { s: "hey" + to_string(i), xs: [i, 2], n: 4 }, 9)))
+        println(pick(E.Y(i)))
+        let o: Option<P> = Some(P { a: 11, b: 12 })
+        if let Some(P { a, b }) = o {
+            println("iflet {a} {b}")
+        }
+        let w = W { o: Some(42), k: 1 }
+        match w {
+            W { o: Some(v), k } => println("w {v} {k}"),
+            W { o: None, k } => println("w none {k}"),
+        }
+        let w2 = W { o: None, k: 2 }
+        match w2 {
+            W { o: Some(v), k } => println("w {v} {k}"),
+            W { o: None, k } => println("w none {k}"),
+        }
+        i = i + 1
+    }
+}

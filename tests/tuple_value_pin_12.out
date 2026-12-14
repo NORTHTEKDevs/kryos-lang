@@ -1,0 +1,13 @@
+B1 t=2 u=3
+B2 t2=2 u2=3
+B3 t3=3 u3=1
+B4 t4=3 u4=2 p=2
+B5 t5=1 u5=9
+B6 t6=1/2 u6=50/3
+Q q=11,6 q2=1,2
+M held=2/n m=99/n!
+I h0=2 ar=7 calls=1
+A4 c=3 cc=40 2
+A3 nest=1 s2=9 2 3
+A5 c=2/3 pa=3 pc=41
+A1 c=2 a1=3

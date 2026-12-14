@@ -1,0 +1,10 @@
+// expect-check: E0100
+fn pick<T>(c: bool, a: T, b: T) -> T {
+    if c { return a }
+    return b
+}
+fn main() {
+    let x: i64 = 260
+    let b: u8 = 4
+    println("{pick(false, b, x)}")
+}

@@ -1,0 +1,22 @@
+// expect-check: E0110
+// G4 round 18: `self` passed to `fn helper<S: Sz>(x: S)` from a default (the helper's call escaped the per-impl judgement).
+trait Sz {
+    fn sz(self: Self) -> i64
+    fn go(self: Self) -> i64 {
+        return helper(self)
+    }
+}
+fn helper<S: Sz>(x: S) -> i64 {
+    return x.sz()
+}
+struct Box<T> {
+    v: T,
+}
+impl<T> Sz for Box<T> {
+    fn sz(self: Self) -> i64 {
+        return len(self.v)
+    }
+}
+fn main() {
+    println(Box { v: 77 }.go())
+}

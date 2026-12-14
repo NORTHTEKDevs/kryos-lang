@@ -1,0 +1,10 @@
+// expect-check: E0100
+// G4 round 27: an annotated `let m: map<K, i64>` in a generic body at a struct `K`.
+struct P { a: i64 }
+fn has<K>(a: K, b: K) -> bool {
+    let mut m: map<K, i64> = {}
+    return contains(m, b)
+}
+fn main() {
+    println(has(P { a: 1 }, P { a: 1 }))
+}

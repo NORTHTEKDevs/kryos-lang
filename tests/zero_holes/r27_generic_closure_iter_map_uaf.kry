@@ -1,0 +1,12 @@
+// expect-out: ["a1", "b2"] | XXXXXX3
+// G4 round 27: `map(xs, |x| x)` inside a generic `copy<T>` freed its elements.
+use std::iter::{map}
+fn copy<T>(xs: [T]) -> [T] {
+    return map(xs, |x| x)
+}
+fn main() {
+    let ys = copy(["a" + to_string(1), "b" + to_string(2)])
+    let t = "XXXXXX" + to_string(3)
+    println(ys)
+    println(t)
+}

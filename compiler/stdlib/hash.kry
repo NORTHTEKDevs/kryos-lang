@@ -15,7 +15,7 @@ fn fnv1a64(s: str) -> i64 {
         let c = char_code(substr(s, i, i + 1))
         h = h ^ c
         // Multiply by FNV prime 0x100000001b3 = 1099511628211
-        h = h * 1099511628211
+        h = wrapping_mul(h, 1099511628211)
         i = i + 1
     }
     return h
@@ -28,7 +28,8 @@ fn djb2(s: str) -> i64 {
     let mut i: i64 = 0
     while i < n {
         let c = char_code(substr(s, i, i + 1))
-        h = h * 33 + c
+        // DJB2 wraps modulo 2^64 by definition (1.4 traps a plain `*` / `+`).
+        h = wrapping_add(wrapping_mul(h, 33), c)
         i = i + 1
     }
     return h

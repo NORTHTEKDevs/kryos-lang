@@ -1,0 +1,37 @@
+// expect-out: 3 | ab | 2 | 7 | in | x5 | 9 | 2
+// Ownership round Q: a top-level struct pattern in a `for` loop
+// (`for P { q, s, n, i } in ps`) bound nothing, so every field read 0 / "" /
+// an empty array on all three backends. The bindings carry the field values.
+struct In { t: str }
+struct P { q: [i64], s: str, n: i64, i: In }
+
+fn first_s(ps: [P]) -> str {
+    for P { q, s, n, i } in ps {
+        if n == 5 {
+            return s
+        }
+    }
+    return "none"
+}
+
+fn main() {
+    let ps: [P] = [P { q: [5, 7], s: "ab", n: 3, i: In { t: "in" } }]
+    for P { q, s, n, i } in ps {
+        println(n)
+        println(s)
+        println(len(q))
+        println(q[1])
+        println(i.t)
+    }
+    let qs: [P] = [P { q: [1], s: "w", n: 4, i: In { t: "a" } }, P { q: [9, 9], s: "x5", n: 5, i: In { t: "b" } }]
+    println(first_s(qs))
+    let mut tot = 0
+    for P { q, s, n, i } in qs {
+        if n == 4 {
+            continue
+        }
+        tot = tot + q[0]
+    }
+    println(tot)
+    println(len(qs[1].q))
+}

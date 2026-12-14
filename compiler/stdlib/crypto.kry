@@ -18,7 +18,7 @@ extern {
 
 // --- Internal hex encoding --------------------------------------------------
 
-fn _byte_to_hex(byte: i32) -> str {
+fn _byte_to_hex(byte: i64) -> str {
     let hex_chars = "0123456789abcdef"
     let high = byte / 16
     let low = byte % 16
@@ -120,7 +120,9 @@ fn random_int(min: i64, max: i64) -> i64 {
         return min
     }
 
-    let range = max - min + 1
+    // Width of the range minus one, as an unsigned 64-bit count: any
+    // min <= max fits (the i64 difference can exceed i64::MAX).
+    let span: u64 = wrapping_sub(max, min) as u64
 
     // Generate 8 random bytes to form a 64-bit unsigned integer
     let buf = alloc(8)
@@ -129,21 +131,21 @@ fn random_int(min: i64, max: i64) -> i64 {
         throw "crypto error: random_int byte generation failed"
     }
 
-    // Combine the 8 bytes into a positive integer
-    let mut value = 0
+    // Combine the 8 bytes into an unsigned value. The wrap-around is the
+    // intended base-256 accumulation (1.4 traps a plain `*` / `+` overflow).
+    let mut value: u64 = 0
     let mut i = 0
     while i < 8 {
-        let byte = ptr_byte_at(buf, i)
-        value = value * 256 + byte
+        let byte = ptr_byte_at(buf, i) as u64
+        value = wrapping_add(wrapping_mul(value, 256), byte)
         i = i + 1
     }
 
-    // Make it positive
-    if value < 0 {
-        value = value * -1
+    let mut offset: u64 = value
+    if span != 18446744073709551615 {
+        offset = value % (span + 1)
     }
-
-    return min + (value % range)
+    return wrapping_add(min, offset as i64)
 }
 
 // Generate a random boolean.

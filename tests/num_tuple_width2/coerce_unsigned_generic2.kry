@@ -1,0 +1,28 @@
+struct G<T> { v: T }
+struct K<T> { v: T, w: T }
+impl<T> G<T> { fn put(self: G<T>, x: T) -> T { return x } }
+fn mkg(x: u8) -> G<i64> { return G { v: x } }
+fn takeg(g: G<i64>) -> i64 { return g.v }
+fn main() {
+    let u8v: u8 = 200
+    let u32v: u32 = 4000000000
+    let mut g: G<i64> = G { v: 0 }
+    g.v = u8v
+    println("store {g.v}")
+    let g2 = mkg(u8v)
+    println("ret {g2.v}")
+    println("arg {takeg(G { v: u8v })}")
+    let mut arr: [G<i64>] = []
+    push(arr, G { v: u8v })
+    println("push {arr[0].v}")
+    let k: K<i64> = K { v: u8v, w: u32v }
+    println("K {k.v} {k.w}")
+    let k2: K<u64> = K { v: u8v, w: u32v }
+    println("K64 {k2.v} {k2.w}")
+    let g3: G<i64> = G { v: u32v }
+    println("G u32 {g3.v}")
+    let g4: G<u32> = G { v: u8v }
+    println("G<u32> from u8 {g4.v}")
+    let g5: G<i64> = G { v: 5 }
+    println("put {g5.put(u8v)}")
+}

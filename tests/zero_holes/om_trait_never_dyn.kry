@@ -1,0 +1,18 @@
+// expect-check: E0100
+// Ownership round M (M-2): the same through a `dyn` value (a silent wrong length).
+trait D {
+    fn go(self) -> !
+}
+struct A {
+    v: i64,
+}
+impl D for A {
+    fn go(self) -> i64 {
+        return 4242
+    }
+}
+fn main() {
+    let d: dyn D = A { v: 1 }
+    let s: str = d.go()
+    println(len(s))
+}

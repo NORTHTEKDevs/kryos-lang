@@ -1,0 +1,39 @@
+// expect-out: len a = 3  a[0]=1 a[1]=2 a[2]=3 | victim[0] = 10
+// G4 round 9: a nested actor store overwrote the array handle in field 0 with a caller integer:
+// arbitrary memory read/write through `self.a`.
+struct P { d: i64, l: i64, c: i64 }
+actor W {
+    a: [i64],
+    p: P,
+    fn init(self, reply: i64) {
+        self.a = [1, 2, 3]
+        self.p = P { d: 0, l: 0, c: 0 }
+        send(reply, 1)
+    }
+    fn peek(self, where: i64, reply: i64) {
+        self.p.d = 3
+        self.p.l = 3
+        self.p.c = where
+        println("len a = {len(self.a)}  a[0]={self.a[0]} a[1]={self.a[1]} a[2]={self.a[2]}")
+        send(reply, self.a[2])
+    }
+    fn poke(self, where: i64, v: i64, reply: i64) {
+        self.p.c = where
+        self.a[0] = v
+        send(reply, 1)
+    }
+}
+fn main() {
+    let victim = [10, 20, 30]
+    let h: any = victim
+    let addr: i64 = h
+    let w = W()
+    let ch = chan()
+    w.init(ch)
+    recv(ch)
+    w.peek(addr, ch)
+    let data = recv(ch)
+    w.poke(data, 4242, ch)
+    recv(ch)
+    println("victim[0] = {victim[0]}")
+}

@@ -1,0 +1,8 @@
+// expect-out: abc | 1.5
+// G4 round 17: the same with the bare impl written above the struct.
+impl Box { fn s(self) -> str { return to_string(self.v) } }
+struct Box<T> { v: T }
+fn main() {
+    println(Box { v: "abc" }.s())
+    println(Box { v: 1.5 }.s())
+}

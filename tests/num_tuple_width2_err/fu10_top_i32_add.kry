@@ -1,0 +1,7 @@
+// expect: E0115
+// follow-up 10: top-level i32 at MAX plus one
+let M: i32 = 2147483647
+fn main() {
+    let a = M + 1
+    println("{a}")
+}

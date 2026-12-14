@@ -1,0 +1,6 @@
+// expect: E0115
+// i64 overflow in +
+fn main() {
+    let a: u8 = (9223372036854775807 + 1) >> 60
+    println("{a}")
+}

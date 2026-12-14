@@ -1,0 +1,10 @@
+// expect-check: E0100
+// G4 round 23: the same for a closure literal passed to `app` (stack overflow).
+trait Sh { fn area(self: Self) -> i64 }
+struct A { v: i64, s: str }
+impl Sh for A { fn area(self: A) -> i64 { return self.v + len(self.s) } }
+struct B { w: i64 }
+impl Sh for B { fn area(self: B) -> i64 { return self.w * 10 } }
+fn mka() -> A { return A { v: 7, s: "xy" } }
+fn app(f: fn() -> dyn Sh) -> i64 { return f().area() }
+fn main() { println(app(|| { return B { w: 3 } })) }

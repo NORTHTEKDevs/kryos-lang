@@ -1,0 +1,11 @@
+// expect-check: E0100
+// G4 round 21: the same into a generic struct: a `Box<i64>` came out of `dyn Sz` as `Box<[i64]>`.
+trait Sz { fn sz(self: Self) -> i64 }
+struct Box<T> { v: T }
+impl<T> Sz for Box<T> { fn sz(self: Self) -> i64 { return 0 } }
+fn rev(b: Box<[i64]>) -> i64 { reverse(b.v)
+    return len(b.v) }
+fn m(d: dyn Sz) -> i64 { return rev(d) }
+fn main() {
+    println(m(Box { v: 5 }))
+}

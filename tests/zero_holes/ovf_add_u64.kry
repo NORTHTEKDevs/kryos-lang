@@ -1,0 +1,10 @@
+// expect-out: before
+// expect-rc: 98
+// expect-err: integer overflow
+fn id(x: u64) -> u64 { return x }
+fn main() {
+    let a = id(18446744073709551615)
+    println("before")
+    let b = a + id(1)
+    println(b)
+}

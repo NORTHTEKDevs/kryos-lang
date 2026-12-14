@@ -1,0 +1,18 @@
+// Measured 2026-12-12 on closeout/zero-holes 145b8360 (JIT = kryos run, CL = kryos build, LL = kryos build --release): JIT and CL print `1 2`, LL prints `1 1`; expected `1 1`.
+// EXPECTED: prints `1 1` (the map entry and the struct `keep` returned were taken before the reassignment).
+// ACTUAL (documented, CLAUDE.md #23 last bullet): a whole reassignment `p = P { .. }` of a captured struct inside a closure is applied in place on the
+// Cranelift backends, so a value it was shared into earlier (here the struct `keep` kept) sees the new value; LLVM keeps the old one.
+struct P { n: i64 }
+struct H { p: P }
+fn keep(p: P) -> H { return H { p: p } }
+fn main() {
+    let mut p = P { n: 1 }
+    let f = || {
+        let mut m: map<str, P> = {}
+        m["k"] = p
+        let h = keep(p)
+        p = P { n: 2 }
+        return to_string(m["k"].n) + " " + to_string(h.p.n)
+    }
+    println(f())
+}

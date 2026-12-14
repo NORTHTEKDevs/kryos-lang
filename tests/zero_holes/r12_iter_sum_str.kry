@@ -1,0 +1,8 @@
+// expect-check: E0100
+// G4 round 12: `std::iter::sum` of a `[str]` returned an address.
+use std::iter::{sum}
+fn main() {
+    let a: [str] = ["ab", "cd"]
+    let s: f64 = sum(a)
+    println(to_string(s))
+}

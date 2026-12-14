@@ -63,8 +63,8 @@ fn main() {
     expect(f.v == 15, "single-u8-field: self-ref assign, no overflow")
 
     let mut g = SingleU8 { v: 250 }
-    g.v = g.v + 10
-    expect(g.v == 4, "single-u8-field: self-ref assign wraps on overflow (250+10 -> 4)")
+    g.v = wrapping_add(g.v, 10)
+    expect(g.v == 4, "single-u8-field: self-ref assign of an explicit wrap (250 wrapping_add 10 -> 4)")
 
     // Two adjacent narrow fields with NO wider field to force alignment
     // padding after either one -- both must be independently mutable.

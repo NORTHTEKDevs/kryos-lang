@@ -1,0 +1,14 @@
+fn main() {
+    let big: u64 = 18446744073709551615
+    let sm: u64 = 5
+    println("u64 max2 {max(big, sm)} min2 {min(big, sm)}")
+    let u8a: u8 = 250
+    let u8b: u8 = 5
+    println("u8 max2 {max(u8a, u8b)} min2 {min(u8a, u8b)}")
+    let u16a: u16 = 60000
+    println("u16 max2 {max(u16a, 5)} min2 {min(u16a, 5)}")
+    let i: i64 = 5
+    println("u8 vs i64 {max(u8a, i)} {min(u8a, i)}")
+    let u32a: u32 = 4000000000
+    println("u32 max2 {max(u32a, 5)} min2 {min(u32a, 5)}")
+}

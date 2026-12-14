@@ -1,0 +1,16 @@
+// expect-out: 1 99
+// G4 round 52: a method's `return push(self.items, 3)` (R51-1).
+struct P {
+    items: [i64]
+}
+impl P {
+    fn grow(self) -> [i64] {
+        return push(self.items, 3)
+    }
+}
+fn main() {
+    let p = P { items: [1, 2] }
+    let mut r = p.grow()
+    r[0] = 99
+    println("{p.items[0]} {r[0]}")
+}

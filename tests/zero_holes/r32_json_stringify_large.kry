@@ -1,0 +1,10 @@
+// expect-out: 9223372036854776000 | 100000000000000000000 | 9223372036854775807 | 42 | 1.5
+// G4 round 32: std::json stringify printed 2^63 as 2^63 - 1 (the round trip changed the number).
+use std::json::{parse, stringify}
+fn main() {
+    println(stringify(parse("9223372036854775808")))
+    println(stringify(parse("100000000000000000000")))
+    println(stringify(parse("9223372036854775807")))
+    println(stringify(parse("42")))
+    println(stringify(parse("1.5")))
+}

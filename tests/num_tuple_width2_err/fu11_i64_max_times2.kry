@@ -1,0 +1,6 @@
+// expect: E0115
+// follow-up 11: (i64::MAX * 2) is an i64 expression
+fn main() {
+    let x = (9223372036854775807 * 2) as u64
+    println("{x}")
+}

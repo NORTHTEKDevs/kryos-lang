@@ -120,8 +120,8 @@ fn cg_intern_string(ctx: CodegenCtx, s: str) -> i32 {
     }
     buf_write_byte(ctx.rodata_buf, 0)  // null terminator
     push(ctx.string_offsets, s)
-    push(ctx.string_positions, offset)
-    return offset
+    push(ctx.string_positions, offset as i32)
+    return offset as i32
 }
 
 // ===================================================================
@@ -175,7 +175,7 @@ fn cg_stack_offset_ra(ra: RegAllocResult, spill_slot: i32) -> i32 {
     // So bytes [rbp-8 .. rbp - 8 * cs_count] hold the saved callee-
     // saved regs, and the local frame begins at rbp - 8 * cs_count - 8.
     let cs_count = len(ra.callee_saved)
-    let base: i32 = -8 * cs_count
+    let base: i32 = (-8 * cs_count) as i32
     return base - 8 * (spill_slot + 1)
 }
 
@@ -188,7 +188,7 @@ fn cg_fallback_slot_offset(ra: RegAllocResult, local_id: i32) -> i32 {
     // Reserved by FALLBACK_SLOT_BASE = 128 * 8 = 1024 bytes of fudge
     // space below the normal frame.
     let cs_count = len(ra.callee_saved)
-    let base: i32 = -8 * cs_count
+    let base: i32 = (-8 * cs_count) as i32
     // Fallback slots must sit BELOW every regalloc spill slot. Spill slot s
     // lives at base - 8*(s+1), with s in 0..stack_size-1, so the spill region
     // ends at base - 8*stack_size. The previous formula used stack_size/8,
@@ -235,7 +235,7 @@ fn cg_emit_prologue(ctx: CodegenCtx, ra: RegAllocResult) {
         frame = frame + 8
     }
     if frame > 0 {
-        x86_sub_reg_imm32(buf, REG_RSP, frame)
+        x86_sub_reg_imm32(buf, REG_RSP, frame as i32)
     }
     // Spill register-passed parameters to their fixed stack slots.
     // ra_fix_arg_intervals marked params with reg=REG_SPILLED and
@@ -287,7 +287,7 @@ fn cg_emit_epilogue(ctx: CodegenCtx, ra: RegAllocResult) {
         frame = frame + 8
     }
     if frame > 0 {
-        x86_add_reg_imm32(buf, REG_RSP, frame)
+        x86_add_reg_imm32(buf, REG_RSP, frame as i32)
     }
     // Restore callee-saved registers (reverse order)
     let mut i = len(ra.callee_saved) - 1
@@ -434,7 +434,7 @@ fn cg_load_operand(ctx: CodegenCtx, ra: RegAllocResult, op: Operand, target_reg:
 
         // 1. LEA arg0_reg, [rip + rodata + str_off]
         push(ctx.relocations, LinkerReloc {
-            offset: buf_len(buf) + 3,
+            offset: (buf_len(buf) + 3) as i32,
             symbol_name: "__rodata_base",
             rel_type: LREL_PC32,
             addend: str_off - 4
@@ -446,7 +446,7 @@ fn cg_load_operand(ctx: CodegenCtx, ra: RegAllocResult, op: Operand, target_reg:
         buf_write_i32_le(buf, 0)
 
         // 2. MOV arg1_reg, str_len  (32-bit immediate, zero-extended)
-        x86_mov_reg_imm32(buf, arg1_reg, str_len)
+        x86_mov_reg_imm32(buf, arg1_reg, str_len as i32)
 
         // 3. SUB rsp, 32 on Win64 (shadow space)
         let is_win = ctx.target_os == "windows"
@@ -457,7 +457,7 @@ fn cg_load_operand(ctx: CodegenCtx, ra: RegAllocResult, op: Operand, target_reg:
 
         // 4. CALL kryos_string_new with external relocation
         push(ctx.relocations, LinkerReloc {
-            offset: buf_len(buf) + 1,
+            offset: (buf_len(buf) + 1) as i32,
             symbol_name: "kryos_string_new",
             rel_type: LREL_PC32,
             addend: -4
@@ -550,7 +550,7 @@ fn cg_emit_rvalue(ctx: CodegenCtx, ra: RegAllocResult, rv: RValue, dest_reg: i32
 
         // 1. LEA arg0_reg, [__rodata_base + str_off]
         push(ctx.relocations, LinkerReloc {
-            offset: buf_len(buf) + 3,
+            offset: (buf_len(buf) + 3) as i32,
             symbol_name: "__rodata_base",
             rel_type: LREL_PC32,
             addend: str_off - 4
@@ -562,7 +562,7 @@ fn cg_emit_rvalue(ctx: CodegenCtx, ra: RegAllocResult, rv: RValue, dest_reg: i32
         buf_write_i32_le(buf, 0)
 
         // 2. MOV arg1_reg, str_len
-        x86_mov_reg_imm32(buf, arg1_reg, str_len)
+        x86_mov_reg_imm32(buf, arg1_reg, str_len as i32)
 
         // 3. SUB rsp, 32 on Win64 (shadow space)
         let is_win = ctx.target_os == "windows"
@@ -573,7 +573,7 @@ fn cg_emit_rvalue(ctx: CodegenCtx, ra: RegAllocResult, rv: RValue, dest_reg: i32
 
         // 4. CALL kryos_string_new
         push(ctx.relocations, LinkerReloc {
-            offset: buf_len(buf) + 1,
+            offset: (buf_len(buf) + 1) as i32,
             symbol_name: "kryos_string_new",
             rel_type: LREL_PC32,
             addend: -4
@@ -650,7 +650,7 @@ fn cg_emit_rvalue(ctx: CodegenCtx, ra: RegAllocResult, rv: RValue, dest_reg: i32
         if len(rv.enum_operand) > 0 {
             let obj_reg = cg_load_operand(ctx, ra, rv.enum_operand[0], REG_R10)
             let payload_off = (rv.field_idx + 1) * 8
-            x86_mov_reg_mem(buf, dest_reg, obj_reg, payload_off)
+            x86_mov_reg_mem(buf, dest_reg, obj_reg, payload_off as i32)
         }
 
     } elif rv.kind == RV_ENUM_VARIANT {
@@ -683,16 +683,16 @@ fn cg_emit_binop(ctx: CodegenCtx, ra: RegAllocResult, rv: RValue, dest_reg: i32)
     // the end keeps the operands independent.
     let left_reg = REG_R10
     if len(rv.left) > 0 {
-        let lr = cg_load_operand(ctx, ra, rv.left[0], left_reg)
+        let lr = cg_load_operand(ctx, ra, rv.left[0], left_reg as i32)
         if lr != left_reg {
-            x86_mov_reg_reg(buf, left_reg, lr)
+            x86_mov_reg_reg(buf, left_reg as i32, lr)
         }
     }
     let right_reg = REG_R11
     if len(rv.right) > 0 {
-        let rr = cg_load_operand(ctx, ra, rv.right[0], right_reg)
+        let rr = cg_load_operand(ctx, ra, rv.right[0], right_reg as i32)
         if rr != right_reg {
-            x86_mov_reg_reg(buf, right_reg, rr)
+            x86_mov_reg_reg(buf, right_reg as i32, rr)
         }
     }
 
@@ -703,73 +703,73 @@ fn cg_emit_binop(ctx: CodegenCtx, ra: RegAllocResult, rv: RValue, dest_reg: i32)
     // there. DIV/MOD already MOV explicitly.
     let mut needs_result_mov: bool = false
     if op == MIR_ADD {
-        x86_add_reg_reg(buf, left_reg, right_reg)
+        x86_add_reg_reg(buf, left_reg as i32, right_reg as i32)
         needs_result_mov = true
     } elif op == MIR_SUB {
-        x86_sub_reg_reg(buf, left_reg, right_reg)
+        x86_sub_reg_reg(buf, left_reg as i32, right_reg as i32)
         needs_result_mov = true
     } elif op == MIR_MUL {
-        x86_imul_reg_reg(buf, left_reg, right_reg)
+        x86_imul_reg_reg(buf, left_reg as i32, right_reg as i32)
         needs_result_mov = true
     } elif op == MIR_DIV {
         // IDIV: RAX / src -> RAX (quotient), RDX (remainder)
         if left_reg != REG_RAX {
-            x86_mov_reg_reg(buf, REG_RAX, left_reg)
+            x86_mov_reg_reg(buf, REG_RAX, left_reg as i32)
         }
         x86_cqo(buf)
-        x86_idiv_reg(buf, right_reg)
+        x86_idiv_reg(buf, right_reg as i32)
         if dest_reg != REG_RAX {
             x86_mov_reg_reg(buf, dest_reg, REG_RAX)
         }
     } elif op == MIR_MOD {
         if left_reg != REG_RAX {
-            x86_mov_reg_reg(buf, REG_RAX, left_reg)
+            x86_mov_reg_reg(buf, REG_RAX, left_reg as i32)
         }
         x86_cqo(buf)
-        x86_idiv_reg(buf, right_reg)
+        x86_idiv_reg(buf, right_reg as i32)
         // Remainder is in RDX
         if dest_reg != REG_RDX {
             x86_mov_reg_reg(buf, dest_reg, REG_RDX)
         }
     } elif op == MIR_BIT_AND {
-        x86_and_reg_reg(buf, left_reg, right_reg)
+        x86_and_reg_reg(buf, left_reg as i32, right_reg as i32)
         needs_result_mov = true
     } elif op == MIR_BIT_OR {
-        x86_or_reg_reg(buf, left_reg, right_reg)
+        x86_or_reg_reg(buf, left_reg as i32, right_reg as i32)
         needs_result_mov = true
     } elif op == MIR_BIT_XOR {
-        x86_xor_reg_reg(buf, left_reg, right_reg)
+        x86_xor_reg_reg(buf, left_reg as i32, right_reg as i32)
         needs_result_mov = true
     } elif op == MIR_SHL {
         // SHL needs shift count in CL
         if right_reg != REG_RCX {
-            x86_mov_reg_reg(buf, REG_RCX, right_reg)
+            x86_mov_reg_reg(buf, REG_RCX, right_reg as i32)
         }
-        x86_shl_reg_cl(buf, left_reg)
+        x86_shl_reg_cl(buf, left_reg as i32)
         needs_result_mov = true
     } elif op == MIR_SHR {
         if right_reg != REG_RCX {
-            x86_mov_reg_reg(buf, REG_RCX, right_reg)
+            x86_mov_reg_reg(buf, REG_RCX, right_reg as i32)
         }
-        x86_sar_reg_cl(buf, left_reg)
+        x86_sar_reg_cl(buf, left_reg as i32)
         needs_result_mov = true
     } elif op == MIR_AND {
         // Logical AND: both nonzero -> 1
-        x86_test_reg_reg(buf, left_reg, left_reg)
-        x86_setcc(buf, CC_NE, left_reg)
-        x86_test_reg_reg(buf, right_reg, right_reg)
-        x86_setcc(buf, CC_NE, right_reg)
-        x86_and_reg_reg(buf, left_reg, right_reg)
-        x86_movzx_r64_r8(buf, dest_reg, left_reg)
+        x86_test_reg_reg(buf, left_reg as i32, left_reg as i32)
+        x86_setcc(buf, CC_NE, left_reg as i32)
+        x86_test_reg_reg(buf, right_reg as i32, right_reg as i32)
+        x86_setcc(buf, CC_NE, right_reg as i32)
+        x86_and_reg_reg(buf, left_reg as i32, right_reg as i32)
+        x86_movzx_r64_r8(buf, dest_reg, left_reg as i32)
     } elif op == MIR_OR {
         // Logical OR
-        x86_or_reg_reg(buf, left_reg, right_reg)
-        x86_test_reg_reg(buf, left_reg, left_reg)
+        x86_or_reg_reg(buf, left_reg as i32, right_reg as i32)
+        x86_test_reg_reg(buf, left_reg as i32, left_reg as i32)
         x86_setcc(buf, CC_NE, dest_reg)
         x86_movzx_r64_r8(buf, dest_reg, dest_reg)
     } elif is_comparison_op(op) {
         // CMP left, right  then SETcc dest
-        x86_cmp_reg_reg(buf, left_reg, right_reg)
+        x86_cmp_reg_reg(buf, left_reg as i32, right_reg as i32)
         let cc = mir_binop_to_cc(op)
         x86_setcc(buf, cc, dest_reg)
         x86_movzx_r64_r8(buf, dest_reg, dest_reg)
@@ -777,7 +777,7 @@ fn cg_emit_binop(ctx: CodegenCtx, ra: RegAllocResult, rv: RValue, dest_reg: i32)
 
     if needs_result_mov {
         if dest_reg != left_reg {
-            x86_mov_reg_reg(buf, dest_reg, left_reg)
+            x86_mov_reg_reg(buf, dest_reg, left_reg as i32)
         }
     }
 }
@@ -878,7 +878,7 @@ fn cg_emit_string_eq(ctx: CodegenCtx, ra: RegAllocResult, rv: RValue, dest_reg: 
 
     // CALL kryos_string_new ... wait, kryos_string_eq.
     push(ctx.relocations, LinkerReloc {
-        offset: buf_len(buf) + 1,
+        offset: (buf_len(buf) + 1) as i32,
         symbol_name: "kryos_string_eq",
         rel_type: LREL_PC32,
         addend: -4
@@ -1107,7 +1107,7 @@ fn cg_emit_call(ctx: CodegenCtx, ra: RegAllocResult, rv: RValue, dest_reg: i32) 
     // 16 at the CALL, violating the ABI. Callee prologues assume aligned
     // entry, so the skew propagates and ntdll's aligned SSE (movaps in
     // CreateFileW's path) faults. Pad with 8 bytes when the count is odd.
-    let n_stack: i32 = if n_args > reg_cutoff { n_args - reg_cutoff } else { 0 }
+    let n_stack: i32 = (if n_args > reg_cutoff { n_args - reg_cutoff } else { 0 }) as i32
     let align_pad: i32 = if (n_stack % 2) != 0 { 8 } else { 0 }
     if align_pad > 0 {
         x86_sub_reg_imm32(buf, REG_RSP, align_pad)
@@ -1138,7 +1138,7 @@ fn cg_emit_call(ctx: CodegenCtx, ra: RegAllocResult, rv: RValue, dest_reg: i32) 
     if reg_count > reg_cutoff { reg_count = reg_cutoff }
     let mut i = reg_count - 1
     while i >= 0 {
-        let target = cg_arg_reg_for(ctx.target_os, i)
+        let target = cg_arg_reg_for(ctx.target_os, i as i32)
         let r = cg_load_operand(ctx, ra, rv.args[i], target)
         if r != target {
             x86_mov_reg_reg(buf, target, r)
@@ -1153,11 +1153,11 @@ fn cg_emit_call(ctx: CodegenCtx, ra: RegAllocResult, rv: RValue, dest_reg: i32) 
         // Internal function — relative call
         let call_site = buf_len(buf)
         let rel = func_off - (call_site + 5)
-        x86_call_rel32(buf, rel)
+        x86_call_rel32(buf, rel as i32)
     } else {
         // External function — emit relocation
         push(ctx.relocations, LinkerReloc {
-            offset: buf_len(buf) + 1,  // after E8 opcode
+            offset: (buf_len(buf) + 1) as i32,  // after E8 opcode
             symbol_name: func_name,
             rel_type: LREL_PC32,
             addend: -4
@@ -1168,7 +1168,7 @@ fn cg_emit_call(ctx: CodegenCtx, ra: RegAllocResult, rv: RValue, dest_reg: i32) 
     // Reclaim shadow space + stack args + alignment padding together.
     let total_stack = shadow_bytes + stack_args * 8 + align_pad
     if total_stack > 0 {
-        x86_add_reg_imm32(buf, REG_RSP, total_stack)
+        x86_add_reg_imm32(buf, REG_RSP, total_stack as i32)
     }
 
     // Mask RAX to AL for known bool-returning runtime functions.
@@ -1206,7 +1206,7 @@ fn cg_emit_call_indirect(ctx: CodegenCtx, ra: RegAllocResult, rv: RValue, dest_r
     if reg_count > 6 { let reg_count = 6 }
     let mut i = reg_count - 1
     while i >= 0 {
-        let target = cg_arg_reg(i)
+        let target = cg_arg_reg(i as i32)
         let r = cg_load_operand(ctx, ra, rv.args[i], target)
         if r != target {
             x86_mov_reg_reg(buf, target, r)
@@ -1297,13 +1297,13 @@ fn cg_emit_struct_lit(ctx: CodegenCtx, ra: RegAllocResult, rv: RValue, dest_reg:
     // Layout::from_size_align rejects a garbage/zero alignment and returns
     // null, after which the field stores write through a null pointer.
     // Struct fields are 8-byte slots, so align = 8.
-    x86_mov_reg_imm32(buf, r_arg0, size)
+    x86_mov_reg_imm32(buf, r_arg0, size as i32)
     x86_mov_reg_imm32(buf, r_arg1, 8)
     if shadow > 0 {
         x86_sub_reg_imm32(buf, REG_RSP, shadow)
     }
     push(ctx.relocations, LinkerReloc {
-        offset: buf_len(buf) + 1,
+        offset: (buf_len(buf) + 1) as i32,
         symbol_name: "kryos_alloc",
         rel_type: LREL_PC32,
         addend: -4
@@ -1340,7 +1340,7 @@ fn cg_emit_struct_lit(ctx: CodegenCtx, ra: RegAllocResult, rv: RValue, dest_reg:
         // RAX could hold a field operand and got overwritten by the reload,
         // which then stored the struct pointer itself into that field slot.
         x86_mov_reg_mem(buf, REG_R11, REG_RSP, 0)
-        x86_mov_mem_reg(buf, REG_R11, i * 8, REG_R10)
+        x86_mov_mem_reg(buf, REG_R11, (i * 8) as i32, REG_R10)
         i = i + 1
     }
     // Restore the struct pointer into dest_reg.
@@ -1360,13 +1360,13 @@ fn cg_emit_enum_variant(ctx: CodegenCtx, ra: RegAllocResult, rv: RValue, dest_re
     let r_arg0: i32 = if is_win { REG_RCX } else { REG_RDI }
     let r_arg1: i32 = if is_win { REG_RDX } else { REG_RSI }
     let shadow: i32 = if is_win { 32 } else { 0 }
-    x86_mov_reg_imm32(buf, r_arg0, size)
+    x86_mov_reg_imm32(buf, r_arg0, size as i32)
     x86_mov_reg_imm32(buf, r_arg1, 8)
     if shadow > 0 {
         x86_sub_reg_imm32(buf, REG_RSP, shadow)
     }
     push(ctx.relocations, LinkerReloc {
-        offset: buf_len(buf) + 1,
+        offset: (buf_len(buf) + 1) as i32,
         symbol_name: "kryos_alloc",
         rel_type: LREL_PC32,
         addend: -4
@@ -1396,7 +1396,7 @@ fn cg_emit_enum_variant(ctx: CodegenCtx, ra: RegAllocResult, rv: RValue, dest_re
             x86_add_reg_imm32(buf, REG_RSP, 8)
         }
         x86_mov_reg_mem(buf, REG_R11, REG_RSP, 0)
-        x86_mov_mem_reg(buf, REG_R11, (i + 1) * 8, REG_R10)
+        x86_mov_mem_reg(buf, REG_R11, ((i + 1) * 8) as i32, REG_R10)
         i = i + 1
     }
     x86_pop_reg(buf, dest_reg)
@@ -1416,13 +1416,13 @@ fn cg_emit_array_lit(ctx: CodegenCtx, ra: RegAllocResult, rv: RValue, dest_reg: 
 
     // Call kryos_array_new(elem_size=8, cap=n_elems_or_4).
     x86_mov_reg_imm32(buf, r_arg0, 8)
-    let init_cap: i32 = if n_elems > 0 { n_elems } else { 4 }
+    let init_cap: i32 = (if n_elems > 0 { n_elems } else { 4 }) as i32
     x86_mov_reg_imm32(buf, r_arg1, init_cap)
     if shadow > 0 {
         x86_sub_reg_imm32(buf, REG_RSP, shadow)
     }
     push(ctx.relocations, LinkerReloc {
-        offset: buf_len(buf) + 1,
+        offset: (buf_len(buf) + 1) as i32,
         symbol_name: "kryos_array_new",
         rel_type: LREL_PC32,
         addend: -4
@@ -1452,7 +1452,7 @@ fn cg_emit_array_lit(ctx: CodegenCtx, ra: RegAllocResult, rv: RValue, dest_reg: 
         let saved_off: i32 = if is_win { shadow + 8 } else { 0 }
         x86_mov_reg_mem(buf, r_arg0, REG_RSP, saved_off)
         push(ctx.relocations, LinkerReloc {
-            offset: buf_len(buf) + 1,
+            offset: (buf_len(buf) + 1) as i32,
             symbol_name: "kryos_builtin_push",
             rel_type: LREL_PC32,
             addend: -4
@@ -1548,7 +1548,7 @@ fn cg_emit_string_concat(ctx: CodegenCtx, ra: RegAllocResult, rv: RValue, dest_r
             x86_sub_reg_imm32(buf, REG_RSP, shadow)
         }
         push(ctx.relocations, LinkerReloc {
-            offset: buf_len(buf) + 1,
+            offset: (buf_len(buf) + 1) as i32,
             // HANDLE-based concat: args are KryosString* handles (RCX/RDX),
             // result is a KryosString* in RAX. The old target kryos_str_concat
             // (stdlib-native) is the C-STRING ABI: it does CStr::from_ptr on its
@@ -1638,7 +1638,7 @@ fn cg_emit_terminator(ctx: CodegenCtx, ra: RegAllocResult, term: Terminator) {
         // Jump to target block
         let target = term.goto_block
         push(ctx.branch_patches, BranchPatch {
-            patch_offset: buf_len(buf) + 1,  // after E9 opcode
+            patch_offset: (buf_len(buf) + 1) as i32,  // after E9 opcode
             target_block: target
         })
         x86_jmp_rel32(buf, 0)  // placeholder
@@ -1651,13 +1651,13 @@ fn cg_emit_terminator(ctx: CodegenCtx, ra: RegAllocResult, term: Terminator) {
         }
         // JE else_block (jump if zero = false)
         push(ctx.branch_patches, BranchPatch {
-            patch_offset: buf_len(buf) + 2,  // after 0F 84
+            patch_offset: (buf_len(buf) + 2) as i32,  // after 0F 84
             target_block: term.else_block
         })
         x86_jcc_rel32(buf, CC_E, 0)
         // JMP then_block
         push(ctx.branch_patches, BranchPatch {
-            patch_offset: buf_len(buf) + 1,
+            patch_offset: (buf_len(buf) + 1) as i32,
             target_block: term.then_block
         })
         x86_jmp_rel32(buf, 0)
@@ -1671,7 +1671,7 @@ fn cg_emit_terminator(ctx: CodegenCtx, ra: RegAllocResult, term: Terminator) {
             while i < len(term.switch_targets) {
                 x86_cmp_reg_imm32(buf, val_reg, term.switch_targets[i])
                 push(ctx.branch_patches, BranchPatch {
-                    patch_offset: buf_len(buf) + 2,
+                    patch_offset: (buf_len(buf) + 2) as i32,
                     target_block: term.switch_blocks[i]
                 })
                 x86_jcc_rel32(buf, CC_E, 0)
@@ -1680,7 +1680,7 @@ fn cg_emit_terminator(ctx: CodegenCtx, ra: RegAllocResult, term: Terminator) {
         }
         // Default: jump to default block
         push(ctx.branch_patches, BranchPatch {
-            patch_offset: buf_len(buf) + 1,
+            patch_offset: (buf_len(buf) + 1) as i32,
             target_block: term.default_block
         })
         x86_jmp_rel32(buf, 0)
@@ -1701,12 +1701,12 @@ fn cg_emit_function(ctx: CodegenCtx, func: MirFunction, ra: RegAllocResult) {
     let func_start = buf_len(buf)
 
     // Register function location
-    cg_register_func(ctx, func.name, func_start)
+    cg_register_func(ctx, func.name, func_start as i32)
 
     // Add to symbol table
     push(ctx.symbols, LinkerSymbol {
         name: func.name,
-        offset: func_start,
+        offset: func_start as i32,
         section: LSEC_TEXT,
         is_global: true,
         is_func: true,
@@ -1737,7 +1737,7 @@ fn cg_emit_function(ctx: CodegenCtx, func: MirFunction, ra: RegAllocResult) {
         let block = func.blocks[i]
         // Record block offset
         if block.id < len(ctx.block_offsets) {
-            ctx.block_offsets[block.id] = buf_len(buf)
+            ctx.block_offsets[block.id] = buf_len(buf) as i32
         }
         // Emit instructions
         let mut j = 0
@@ -1771,7 +1771,7 @@ fn cg_emit_function(ctx: CodegenCtx, func: MirFunction, ra: RegAllocResult) {
 
     // Update symbol size
     let func_size = buf_len(buf) - func_start
-    ctx.symbols[sym_idx].size = func_size
+    ctx.symbols[sym_idx].size = func_size as i32
 }
 
 // ===================================================================
@@ -1788,7 +1788,7 @@ fn cg_emit_start_shim_linux(ctx: CodegenCtx) {
 
     push(ctx.symbols, LinkerSymbol {
         name: "_start",
-        offset: start_off,
+        offset: start_off as i32,
         section: LSEC_TEXT,
         is_global: true,
         is_func: true,
@@ -1798,7 +1798,7 @@ fn cg_emit_start_shim_linux(ctx: CodegenCtx) {
 
     // call main  (rel32, resolved by linker)
     push(ctx.relocations, LinkerReloc {
-        offset: buf_len(buf) + 1,
+        offset: (buf_len(buf) + 1) as i32,
         symbol_name: "main",
         rel_type: LREL_PC32,
         addend: -4
@@ -1812,7 +1812,7 @@ fn cg_emit_start_shim_linux(ctx: CodegenCtx) {
     // syscall
     x86_syscall(buf)
 
-    ctx.symbols[sym_idx].size = buf_len(buf) - start_off
+    ctx.symbols[sym_idx].size = (buf_len(buf) - start_off) as i32
 }
 
 fn cg_emit_module(ctx: CodegenCtx, module: MirModule) {

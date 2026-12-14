@@ -1,0 +1,12 @@
+// expect-out: 3 | 2.5
+// G4 round 5 control: a numeric cast of a type parameter still works for numeric instantiations.
+fn f<T>(x: T) -> f64 {
+    return x as f64
+}
+fn g<T>(x: T) -> i64 {
+    return x as i64
+}
+fn main() {
+    println(g(3))
+    println(f(2.5))
+}

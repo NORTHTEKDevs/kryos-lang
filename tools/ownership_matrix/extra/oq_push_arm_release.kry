@@ -1,0 +1,82 @@
+// Ownership round Q: push as a match / block value (named, payload, struct-field
+// and temporary elements), nested push, `+=` on a str and struct-pattern
+// bindings each release what they take (leak leg: ITERS=200 vs 400).
+use std::option::{Option, Some, None}
+enum E {
+    A(str),
+    B(i64),
+}
+struct P {
+    s: str,
+    n: i64,
+}
+fn a1(i: i64) -> i64 {
+    let e = E.A("e" + to_string(i))
+    let mut ys = ["y"]
+    let r = match e { E.A(w) => push(ys, w), E.B(_) => ys }
+    return len(r[1])
+}
+fn a2(i: i64) -> i64 {
+    let p = P { s: "p" + to_string(i), n: 1 }
+    let mut ys = ["y"]
+    let r = match p { P { s, n } => push(ys, s) }
+    return len(r[1])
+}
+fn a3(i: i64) -> i64 {
+    let s = "s" + to_string(i)
+    let mut ys = ["y"]
+    let r = match s { w => push(ys, w) }
+    return len(r[1])
+}
+fn a4(i: i64) -> i64 {
+    let o: Option<str> = Some("o" + to_string(i))
+    let mut ys = ["y"]
+    let r = match o { Some(w) => { push(ys, w) }, None() => ys }
+    return len(r[1])
+}
+fn a5(i: i64) -> i64 {
+    let mut ys = ["y"]
+    let r = match i { n if n >= 0 => push(ys, "m" + to_string(i)), _ => ys }
+    return len(r) + len(r[1])
+}
+fn a6(i: i64) -> i64 {
+    let mut ys = ["y"]
+    let r = match 1 { 0 => ys, _ => { push(ys, "q" + to_string(i)) } }
+    return len(r) + len(r[1])
+}
+fn a7(i: i64) -> i64 {
+    let s = "s" + to_string(i)
+    let mut ys = ["y"]
+    ys = push(push(ys, s), "b" + to_string(i))
+    let r = if i >= 0 { push(push(ys, "a"), "b") } else { ys }
+    return len(ys[2]) + len(r)
+}
+fn a8(i: i64) -> i64 {
+    let mut ys = ["y"]
+    let r = match i { 0 => ys, _ => push(push(ys, "a"), "b") }
+    return len(r)
+}
+fn a9(i: i64) -> i64 {
+    let mut v = "s" + to_string(i)
+    v += "x"
+    v += to_string(i)
+    return len(v)
+}
+fn a10(i: i64) -> i64 {
+    let p = P { s: "p" + to_string(i), n: i }
+    return match p { P { s, n } if n > 99999 => 0, P { s, n } => len(s) }
+}
+fn main() {
+    let args0 = args()
+    let mut it = 200
+    if len(args0) > 1 {
+        it = parse_int(args0[len(args0) - 1])
+    }
+    let mut total = 0
+    let mut i = 0
+    while i < it {
+        total = total + a1(i) + a2(i) + a3(i) + a4(i) + a5(i) + a6(i) + a7(i) + a8(i) + a9(i) + a10(i)
+        i = i + 1
+    }
+    println(total)
+}

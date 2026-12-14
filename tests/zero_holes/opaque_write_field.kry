@@ -1,0 +1,7 @@
+// expect-check: E0505
+use std::sync::{atomic_int}
+fn main() {
+    let mut a = atomic_int(7)
+    a.cell = 4096
+    println("{a.load()}")
+}

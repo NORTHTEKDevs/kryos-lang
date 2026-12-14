@@ -1,0 +1,9 @@
+// expect-check: E0100
+// Z03: an i64 value into a u8 parameter.
+fn g(b: u8) -> u8 {
+    return b
+}
+fn main() {
+    let x: i64 = 300
+    println("{g(x)}")
+}

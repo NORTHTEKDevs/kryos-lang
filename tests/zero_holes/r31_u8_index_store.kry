@@ -1,0 +1,14 @@
+// expect-out: 7 | 7
+// G4 round 31: a u8 index on an array store was sign-extended.
+fn main() {
+    let b: u8 = 200
+    let mut xs: [i64] = []
+    let mut i: i64 = 0
+    while i < 300 {
+        xs = push(xs, i)
+        i = i + 1
+    }
+    xs[b] = 7
+    println(to_string(xs[200]))
+    println(to_string(xs[b]))
+}

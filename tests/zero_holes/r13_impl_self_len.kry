@@ -1,0 +1,16 @@
+// expect-check: E0100
+// G4 round 13: `len(self.v)` in an `impl<T>` method was never judged per instantiation (rc 139).
+struct Box<T> {
+    v: T
+}
+
+impl<T> Box<T> {
+    fn size(self) -> i64 {
+        return len(self.v)
+    }
+}
+
+fn main() {
+    let b: Box<i64> = Box { v: 4096 }
+    println(to_string(b.size()))
+}

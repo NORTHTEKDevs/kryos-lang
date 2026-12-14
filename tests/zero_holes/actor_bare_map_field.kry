@@ -1,0 +1,43 @@
+// expect-out: 5 | 6 | 0 | 7 | 2 | 1 | 4096
+// G4 round 8: a map-typed actor field used by its bare name (`store[k]`, `store[k] = v`, the
+// syntax the docs use for actor state) was indexed as an ARRAY: an out-of-bounds panic with the
+// key as index, a str key's address used as an index, a write into the map's internal memory.
+actor W {
+    store: map<i64, i64>,
+    seen: map<str, i64>,
+
+    fn init(reply: i64) {
+        store = {100: 5, 200: 6}
+        send(reply, 1)
+    }
+
+    fn put(k: i64, v: i64, reply: i64) {
+        store[k] = v
+        seen["w" + to_string(k)] = 1
+        send(reply, 1)
+    }
+
+    fn dump(reply: i64) {
+        println(store[100])
+        println(store[200])
+        println(store[0])
+        println(store[300])
+        println(len(seen))
+        println(seen["w300"])
+        println(store[4096])
+        send(reply, 1)
+    }
+}
+
+fn main() {
+    let w = W()
+    let ch = chan()
+    w.init(ch)
+    recv(ch)
+    w.put(300, 7, ch)
+    recv(ch)
+    w.put(4096, 4096, ch)
+    recv(ch)
+    w.dump(ch)
+    recv(ch)
+}

@@ -1,0 +1,15 @@
+// expect-check: E0100
+// G4 round 14: a `Box<i64>` coerced to `dyn L` at a `return`.
+trait L { fn n(self) -> i64 }
+struct Box<T> { v: T }
+impl<T> L for Box<T> {
+    fn n(self) -> i64 { return len(self.v) }
+}
+fn mk() -> dyn L {
+    let b: Box<i64> = Box { v: 4096 }
+    return b
+}
+fn main() {
+    let d = mk()
+    println(to_string(d.n()))
+}

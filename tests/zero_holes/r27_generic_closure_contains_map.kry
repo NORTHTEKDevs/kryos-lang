@@ -1,0 +1,11 @@
+// expect-out: true | false
+// G4 round 27: `contains` on a generic `map<K, i64>` through a closure missed a present key.
+fn has<K>(m: map<K, i64>, b: K) -> bool {
+    let f = |mm, k| contains(mm, k)
+    return f(m, b)
+}
+fn main() {
+    let m = {"x": 1, "y": 2}
+    println(has(m, "x"))
+    println(has(m, "zz"))
+}

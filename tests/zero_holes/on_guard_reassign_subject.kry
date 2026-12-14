@@ -1,0 +1,82 @@
+// expect-out: subject-abc7 | lit-old7 | second:old1 s=new1 | second:1 | payload7 | body:old7 s=x
+// Ownership round N (N-1, N-2): a guard that reassigned a NAMED subject released the value the
+// later arms still tested (they compared freed bytes: `other` instead of `subject-abc7`), and a
+// whole-bind arm read the new value (`second:new1`). With a guard in the match the subject is
+// bound to its own reference first, so every arm tests and binds the value that was matched.
+use std::option::{Option, Some, None}
+fn lit(i: i64) -> str {
+    let mut s = "abc" + to_string(i)
+    let mut keep = ""
+    return match s {
+        _ if {
+            s = "n"
+            keep = "xyz" + to_string(i)
+            false
+        } => "first",
+        "abc7" => "subject-abc7",
+        "xyz7" => "subject-xyz7",
+        _ => "other",
+    }
+}
+fn lit2(i: i64) -> str {
+    let mut s = "old" + to_string(i)
+    return match s {
+        _ if {
+            s = "new" + to_string(i)
+            false
+        } => "first",
+        "old7" => "lit-old7",
+        _ => "other",
+    }
+}
+fn f(i: i64) -> str {
+    let mut s = "old{i}"
+    let r = match s {
+        u if {
+            s = "new{i}"
+            false
+        } => "first:" + u,
+        t => "second:" + t,
+    }
+    return r + " s=" + s
+}
+fn num() -> str {
+    let mut n = 1
+    return match n {
+        u if {
+            n = 2
+            false
+        } => "first:{u}",
+        t => "second:{t}",
+    }
+}
+fn opt(i: i64) -> str {
+    let mut o = Some("payload" + to_string(i))
+    return match o {
+        _ if {
+            o = Some("zz" + to_string(i))
+            false
+        } => "guard",
+        Some(v) => v,
+        None() => "none",
+    }
+}
+fn body(i: i64) -> str {
+    let mut s = "old" + to_string(i)
+    let r = match s {
+        "zz" => "lit",
+        t => {
+            s = "x"
+            "body:" + t
+        },
+    }
+    return r + " s=" + s
+}
+fn main() {
+    println(lit(7))
+    println(lit2(7))
+    println(f(1))
+    println(num())
+    println(opt(7))
+    println(body(7))
+}

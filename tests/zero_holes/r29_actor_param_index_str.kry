@@ -1,0 +1,14 @@
+// expect-out: e
+// G4 round 29: indexing an unannotated actor handler `str` parameter (segfault).
+actor A {
+    n: i64,
+
+    fn show(self, v) {
+        println(v[1])
+    }
+}
+fn main() {
+    let m = A()
+    m.show("hello")
+    sleep(300)
+}

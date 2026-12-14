@@ -1,0 +1,84 @@
+fn main() {
+    let lo: u64 = 18446744073709551612
+    let hi: u64 = 18446744073709551615
+    let mut n = 0
+    let mut seen = 0
+    for i in lo..=hi {
+        n = n + 1
+        if n > 8 {
+            break
+        }
+        if i == hi {
+            continue
+        }
+        seen = seen + 1
+    }
+    println("cont-last {n} {seen}")
+    let mut n2 = 0
+    let mut seen2 = 0
+    for i in lo..=hi {
+        n2 = n2 + 1
+        if n2 > 8 {
+            break
+        }
+        if i == 18446744073709551613 {
+            continue
+        }
+        seen2 = seen2 + 1
+    }
+    println("cont-mid {n2} {seen2}")
+    let mut n3 = 0
+    let mut last: u64 = 0
+    for i in lo..=hi {
+        n3 = n3 + 1
+        last = i
+        if i == hi {
+            break
+        }
+        if n3 > 8 {
+            break
+        }
+    }
+    println("break-last {n3} {last}")
+    let mut n4 = 0
+    for i in 9223372036854775805..=9223372036854775807 {
+        n4 = n4 + 1
+        if n4 > 8 {
+            break
+        }
+        if i == 9223372036854775807 {
+            continue
+        }
+    }
+    println("i64 cont-last {n4}")
+    let mut n5 = 0
+    for i in 0..=5 {
+        n5 = n5 + 1
+        if i == 5 {
+            continue
+        }
+        if i == 2 {
+            continue
+        }
+    }
+    println("small cont {n5}")
+    let mut n6 = 0
+    for i in 0..=5 {
+        n6 = n6 + 1
+        if i == 3 {
+            break
+        }
+    }
+    println("small break {n6}")
+    let mut n7 = 0
+    for i in 9223372036854775805..=9223372036854775807 {
+        n7 = n7 + 1
+        if n7 > 8 {
+            break
+        }
+        if i == 9223372036854775807 {
+            break
+        }
+    }
+    println("i64 break-last {n7}")
+}

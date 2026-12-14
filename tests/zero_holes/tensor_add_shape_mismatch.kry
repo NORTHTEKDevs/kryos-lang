@@ -1,0 +1,9 @@
+// expect-rc: 98
+// expect-err: do not match
+// G4 round 2: a [2,3] + [3,2] paired unrelated elements and [3] + [2] truncated, silently.
+use std::tensor::{tensor_from_data, tensor_add, tensor_numel}
+fn main() {
+    let a = tensor_from_data([1.0, 2.0, 3.0], [3])
+    let b = tensor_from_data([1.0, 2.0], [2])
+    println(tensor_numel(tensor_add(a, b)))
+}

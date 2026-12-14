@@ -1,0 +1,39 @@
+// Pin (finish item A20, round 6, verifier residuals of round 5): a struct that leaves a tuple is a
+// copy, whichever way it leaves: a method that changes `self`, a by-value argument the callee
+// writes, an immutable binding written through, a guarded match arm. `t` keeps 1 on every line.
+struct S { x: i64, name: str }
+impl S {
+    fn inc(self: S) {
+        self.x = self.x + 1
+    }
+}
+fn setx(s: S, v: i64) {
+    s.x = v
+}
+fn main() {
+    let t = (S { x: 1, name: "a" }, [1, 2])
+    let mut u = t
+    u.0.inc()
+    println("V1 t={t.0.x}")
+    let t2 = (S { x: 1, name: "b" }, 2)
+    let mut u2 = t2
+    setx(u2.0, 40)
+    println("V2 t2={t2.0.x}")
+    let t3 = (S { x: 1, name: "c" }, 2)
+    let mut u3 = t3
+    let r = u3.0
+    r.x = 5
+    println("V3 t3={t3.0.x} u3={u3.0.x} r={r.x}")
+    let t4 = (S { x: 1, name: "d" }, 2)
+    match t4 {
+        (mut s, n) if n > 0 => {
+            s.x = 9
+        },
+        _ => {},
+    }
+    println("V4 t4={t4.0.x}")
+    let t5 = (S { x: 1, name: "e" }, 2)
+    t5.0.inc()
+    setx(t5.0, 7)
+    println("V5 t5={t5.0.x}")
+}

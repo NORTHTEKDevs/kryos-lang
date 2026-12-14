@@ -1,0 +1,30 @@
+// expect-rc: 98
+// expect-err: read during its own initialization
+// G4 round 37: an initializer cycle through a `dyn` method (invisible to the check) recursed until
+// the stack overflowed; reading a global during its own initialization now panics.
+trait T {
+    fn m(self) -> [i64]
+}
+struct S {
+    k: i64
+}
+impl T for S {
+    fn m(self) -> [i64] {
+        return [len(B) + 1]
+    }
+}
+fn run(d: dyn T) -> [i64] {
+    return d.m()
+}
+fn mka() -> [i64] {
+    let s = S { k: 1 }
+    return run(s)
+}
+let A: [i64] = mka()
+let B: [i64] = fb()
+fn fb() -> [i64] {
+    return [len(A) + 1, 0]
+}
+fn main() {
+    println("A={A} B={B}")
+}

@@ -1,0 +1,10 @@
+into i64 301
+eq false false true
+ord true false true true false
+infer 301
+u16 301
+arg 301
+fits 44
+fits-cmp false
+sub -100 mul 200000 chain 302
+arith-cmp true

@@ -1,0 +1,9 @@
+// expect-rc: 98
+// expect-err: tensor_mse_loss
+// G4 round 2: mse over different lengths compared a prefix, silently.
+use std::tensor::{tensor_from_data, tensor_mse_loss}
+fn main() {
+    let a = tensor_from_data([1.0, 2.0, 3.0], [3])
+    let b = tensor_from_data([1.0], [1])
+    println(tensor_mse_loss(a, b))
+}

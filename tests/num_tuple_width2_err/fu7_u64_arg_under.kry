@@ -1,0 +1,8 @@
+// expect: E0115
+// a u64 parameter is a u64 context: 0 - 1 underflows
+fn id(v: u64) -> u64 {
+    return v
+}
+fn main() {
+    println(id(0 - 1))
+}

@@ -1,0 +1,43 @@
+// expect-out: scan 24 len 3 name h h | scan 24 len 3 name h h | scan 24 len 3 name h h
+// G4 round 7: `for v in self.items` in an actor handler released the actor's own array after the
+// loop (the next scan saw it empty).
+fn total(xs: [i64]) -> i64 {
+    let mut s = 0
+    for v in xs {
+        s = s + v
+    }
+    return s
+}
+
+actor Holder {
+    items: [i64],
+    name: str,
+
+    fn take(xs: [i64]) {
+        self.items = xs
+        self.name = "h"
+    }
+
+    fn scan() {
+        let mut s = 0
+        for v in self.items {
+            s = s + v
+        }
+        for v in self.items {
+            s = s + v
+        }
+        let ys = self.items
+        s = s + total(ys)
+        s = s + total(self.items)
+        let n = self.name
+        println("scan {s} len {len(self.items)} name {n} {self.name}")
+    }
+}
+
+fn main() {
+    let h = Holder()
+    h.take([1, 2, 3])
+    h.scan()
+    h.scan()
+    h.scan()
+}

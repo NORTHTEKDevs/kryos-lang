@@ -1,0 +1,6 @@
+// expect-rc: 98
+// expect-err: integer overflow: `**`
+// G4 round 5: the constant `3 ** 41` wrapped to a negative number.
+fn main() {
+    println(3 ** 41)
+}

@@ -1,0 +1,33 @@
+// expect-out: 200001 (expected 200001)
+// G4 round 47 (G4-R46-7): a function-value capture rebound by a closure shared by two threads.
+use std::option::{Option, Some, None}
+
+@capabilities(all)
+fn main() {
+    let mut f = |x: i64| x
+    let g = || {
+        let k = f(1)
+        f = |x: i64| x + k
+        return f(0)
+    }
+    let ch = chan()
+    spawn {
+        let mut i = 0
+        while i < 100000 {
+            let r = g()
+            i = i + 1
+        }
+        send(ch, 1)
+    }
+    spawn {
+        let mut i = 0
+        while i < 100000 {
+            let r = g()
+            i = i + 1
+        }
+        send(ch, 1)
+    }
+    let a = recv(ch)
+    let b = recv(ch)
+    println(to_string(g()) + " (expected 200001)")
+}

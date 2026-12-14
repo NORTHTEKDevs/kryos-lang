@@ -1,0 +1,8 @@
+// expect-rc: 101
+// expect-err: variance_x1000
+// G4 round 33: variance_x1000 saturated to i64::MAX through `as i64`.
+use std::stat::{variance_x1000}
+fn main() {
+    let xs: [i64] = [0, 4000000000]
+    println(to_string(variance_x1000(xs)))
+}

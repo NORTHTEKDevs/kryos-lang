@@ -1,0 +1,10 @@
+// expect-out: two | 2.5
+// G4 round 17: `impl<A> P<A>` for `P<A, B>`: the parameter added by R16 reached lowering as `i64`, so `to_string(self.b)` printed a heap address / raw float bits.
+struct P<A, B> { a: A, b: B }
+impl<A> P<A> { fn s(self) -> str { return to_string(self.b) } }
+fn main() {
+    let p = P { a: 1, b: "two" }
+    println(p.s())
+    let q = P { a: 1, b: 2.5 }
+    println(q.s())
+}

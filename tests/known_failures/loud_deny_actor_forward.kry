@@ -1,0 +1,32 @@
+// Measured 2026-12-12 on closeout/zero-holes (JIT = kryos run, CL = kryos build, LL = kryos build --release): rejected: E0507 (the `deny!` block is charged `all`).
+// EXPECTED: prints `via: safe` (the forwarded function value `safe` needs no capability).
+// ACTUAL (finish row cap:residual-ae044fb8/r4/d07_actor_to_actor_forward_chain_ctl, LEDGER 1.4.0 close-out triage): inside `deny!(fs:read)`, a function value forwarded through two actor messages to a helper that calls it cannot be traced by the capability checker, so the call is charged `all`. Fail-closed precision limit, not a hole: the attack twin (forwarding a `file_read` closure) stays rejected, and loosening this would weaken a capability check.
+fn safe() -> str {
+    return "safe"
+}
+actor A1 {
+    n: i64
+
+    fn go(self, b: B1, f: fn() -> str) {
+        b.go(f)
+    }
+}
+actor B1 {
+    n: i64
+
+    fn go(self, f: fn() -> str) {
+        println("via: " + via(f))
+    }
+}
+@capabilities(fs:read)
+fn main() {
+    let a = A1()
+    let b = B1()
+    deny!(fs:read) {
+        a.go(b, safe)
+        sleep(200)
+    }
+}
+fn via(f: fn() -> str) -> str {
+    return f()
+}

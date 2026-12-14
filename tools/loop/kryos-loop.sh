@@ -187,6 +187,12 @@ cmd_gates() {
     run "backend_divergence_pins" bash tests/backend_divergence_pins.sh
     run "diagnostics"         bash tests/diagnostics_gate.sh
     run "assert_shadow"       bash tests/assert_shadow_gate.sh
+    run "buf_get_byte_oob"    bash tests/buf_get_byte_oob_gate.sh
+    run "ffi_bounds"          bash tests/ffi_bounds_gate.sh
+    run "dap_jit_owner"       bash tests/dap_jit_owner_gate.sh
+    run "lsp_repl_w0001"      bash tests/lsp_repl_w0001_gate.sh
+    run "abort_builtin"       bash tests/abort_builtin_gate.sh
+    run "publish_vscode_trigger" bash tests/publish_vscode_trigger_gate.sh
     run "parser_nesting"      bash tests/parser_nesting_gate.sh
     run "fixtures_tracked"   bash tests/fixtures_tracked_gate.sh
     run "stdlib_compile"      bash tests/stdlib_compile_gate.sh
@@ -196,6 +202,7 @@ cmd_gates() {
     run "authority_surface"   bash tests/authority_surface_gate.sh
     run "security"            bash tests/security_gate.sh
     run "bypass"              bash tests/bypass_gate.sh
+    run "decl_order"          bash tests/decl_order_gate.sh
     run "repl_capability"     bash tests/repl_capability_gate.sh
     run "jit_symbols"         bash tests/jit_symbols_gate.sh
     run "selfhost_regressions" bash compiler/self-host/test_regressions.sh
@@ -210,6 +217,9 @@ cmd_gates() {
     run "strict_caps"         bash tests/strict_caps_examples.sh
     run "examples_e2e"        bash tests/run_examples_e2e.sh
     run "ir_signatures"       bash tests/ir_signature_gate.sh
+    # Arc/box balance counts (KRYOS_ALLOC_STATS) pinned exactly per row:
+    # fails on a regression AND when a fix lands without the table edit.
+    run "mem_balance" bash tests/mem_balance_gate.sh
     # Whole-program check of the self-host compiler under a time ceiling.
     # Tier 2 rather than tier 1: it costs ~50s, and it is a behaviour gate
     # (does the front end still SCALE), not a fast correctness one. See the

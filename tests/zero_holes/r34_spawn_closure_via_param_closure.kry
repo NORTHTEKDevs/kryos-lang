@@ -1,0 +1,21 @@
+// expect-check: E0110
+// G4 round 34 (residual closed): the parameter reached the thread inside another closure.
+fn spawn_it(f: fn(i64) -> i64) {
+    let g = |k: i64| { return f(k) }
+    spawn {
+        for k in range(0, 200000) {
+            g(k)
+        }
+    }
+}
+@capabilities(all)
+fn main() {
+    let mut m: map<i64, i64> = {0: 0}
+    let a = |v: i64| { m[v * 2 + 1] = v
+        return 0 }
+    spawn_it(a)
+    for k in range(0, 200000) {
+        m[k * 2] = k
+    }
+    println(to_string(len(m)))
+}

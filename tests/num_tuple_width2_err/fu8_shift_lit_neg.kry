@@ -1,0 +1,6 @@
+// expect: E0115
+// a negative constant shift amount beside a varying i64
+fn main() {
+    let y: i64 = 5
+    println("{y << -1}")
+}

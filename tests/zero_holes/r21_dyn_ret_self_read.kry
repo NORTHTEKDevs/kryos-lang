@@ -1,0 +1,17 @@
+// expect-check: E0110
+// G4 round 21: the same read back as another impl (printed a heap address).
+trait Mk { fn mk(self: Self) -> Self }
+struct A { s: str }
+struct B { n: i64 }
+impl Mk for A { fn mk(self: Self) -> A { return self } }
+impl Mk for B { fn mk(self: Self) -> B { return self } }
+fn m(a: dyn Mk) -> B {
+    let x: B = a.mk()
+    return x
+}
+fn main() {
+    let b: B = m(A { s: "hello" })
+    println(b.n)
+    let c: B = m(B { n: 7 })
+    println(c.n)
+}

@@ -1,0 +1,20 @@
+// expect-out: in_range=2000 | single=7
+// PR #47 CI (macOS darwin-port smoke, test_crypto): std::crypto::random_int built
+// its 64-bit value with `value * 256 + byte`, which overflows (1.4 decision 2 trap,
+// exit 98) whenever the first random byte is >= 0x80 -- about half the calls -- and
+// negated with `value * -1`, which cannot negate i64::MIN (1.3 returned < min).
+use std::crypto::{random_int}
+@capabilities(crypto)
+fn main() {
+    let mut ok = 0
+    let mut i = 0
+    while i < 2000 {
+        let n = random_int(1, 100)
+        if n >= 1 and n <= 100 { ok = ok + 1 }
+        let w = random_int(-9223372036854775807, 9223372036854775806)
+        if w < -9223372036854775807 { ok = ok - 100000 }
+        i = i + 1
+    }
+    println("in_range=" + to_string(ok))
+    println("single=" + to_string(random_int(7, 7)))
+}

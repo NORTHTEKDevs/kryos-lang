@@ -1,0 +1,8 @@
+// expect-out: four!
+// G4 round 17: `-> Self` in `impl<T> B<T>` was a false reject (`B` vs `B<?T>`).
+struct B<T> { v: T }
+impl<T> B<T> { fn cp(self) -> Self { return B { v: self.v } } }
+fn main() {
+    let p = B { v: "four" }
+    println(p.cp().v + "!")
+}

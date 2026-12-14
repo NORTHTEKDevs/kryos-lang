@@ -1,0 +1,14 @@
+// expect-out: false | 1 | true | 0.5
+// G4 round 33: budget_charge_usd(NaN) became a 0-micro charge and reported success.
+use std::llm::{budget_charge_usd, budget_remaining_usd}
+@budget(usd = 1.0)
+fn work() {
+    let z: f64 = 0.0
+    println(to_string(budget_charge_usd(z / z)))
+    println(to_string(budget_remaining_usd()))
+    println(to_string(budget_charge_usd(0.5)))
+    println(to_string(budget_remaining_usd()))
+}
+fn main() {
+    work()
+}

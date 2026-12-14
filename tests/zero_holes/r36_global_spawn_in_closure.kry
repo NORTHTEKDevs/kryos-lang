@@ -1,0 +1,21 @@
+// expect-check: E0110
+// G4 round 36: a `spawn` inside a closure called twice was judged to run once (rc 127).
+let mut g: map<i64, i64> = {0: 0}
+@capabilities(all)
+fn main() {
+    let ch = chan()
+    let st = |b: i64| {
+        spawn {
+            for k in range(0, 200000) {
+                g[k * 2 + b] = k
+            }
+            send(ch, 1)
+        }
+        return 0
+    }
+    st(0)
+    st(1)
+    recv(ch)
+    recv(ch)
+    println("done")
+}

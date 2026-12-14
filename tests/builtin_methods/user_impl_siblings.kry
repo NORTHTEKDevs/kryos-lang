@@ -1,0 +1,35 @@
+// A program may declare methods on builtin types. Those methods are never
+// called by the builtin spelling (see neg_user_impl.kry), and they do not
+// disturb it for any other receiver type: the check is per receiver type. The
+// refused spelling's global form is untouched and still means the builtin.
+
+trait Meas {
+    fn len(self) -> i64
+}
+
+impl Meas for str {
+    fn len(self) -> i64 {
+        return 99
+    }
+}
+
+impl i64 {
+    fn abs(self) -> i64 {
+        return 1234
+    }
+}
+
+fn main() {
+    let s: str = "abc"
+    let n: i64 = -5
+    let f: f64 = -2.5
+    let xs: [i64] = [3, 1, 2]
+    println(len(s))
+    println(abs(n))
+    println(xs.len())
+    println(f.abs())
+    println("  x ".trim())
+    println(xs.to_string())
+    println(n.to_string())
+    println("a,b".split(",").len())
+}

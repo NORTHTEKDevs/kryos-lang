@@ -104,6 +104,14 @@ pub struct Parser {
     /// Set once the nesting limit fired. Suppresses the cascade of follow-on
     /// syntax errors from the abandoned parse so the user sees ONE E0010.
     nesting_poisoned: bool,
+    /// `line_indent` of the first token of the innermost statement being
+    /// parsed (`u32::MAX` outside any statement). A newline-led `+`/`*`/`|`
+    /// at or left of this indent is a fresh statement, not a continuation.
+    stmt_indent: u32,
+    /// Ownership round L (MS-1): the never type (`!`, `never`, `Never`) is written only as the
+    /// whole return type of a named function. Set just before that one `parse_type` call and
+    /// cleared on entry to every `parse_type`, so a nested type never sees it.
+    never_ok: bool,
 }
 
 /// Maximum live AST-path depth (nesting levels + chained-operation spine).
@@ -127,6 +135,8 @@ impl Parser {
             nest_depth: 0,
             rec_depth: 0,
             nesting_poisoned: false,
+            stmt_indent: u32::MAX,
+            never_ok: false,
         }
     }
 
@@ -201,6 +211,105 @@ impl Parser {
         self.tokens[idx].kind
     }
 
+    /// At the first token inside `{`: does an expression start here and end
+    /// at a `:` at bracket depth 0 before any statement boundary? A block
+    /// statement never has a bare top-level `:` (type annotations live behind
+    /// `let`/`fn` keywords, struct-literal / call / pattern colons sit inside
+    /// their own brackets, a closure's `|x: T|` starts with `|`), so any
+    /// expression-shaped first key (`-a`, `(a) - 1`, `a + 1`, `f(a)`, `*p`,
+    /// an interpolated string, an `if` expression, a key continued on the next
+    /// line by a binary operator) is a map. There is no first-token whitelist:
+    /// the scan itself rejects what cannot be a key, and it is linear, with no
+    /// speculative parse (which would be exponential on nested blocks).
+    fn first_key_then_colon(&self) -> bool {
+        let mut depth = 0usize;
+        let mut i = self.pos;
+        while i < self.tokens.len() {
+            let k = self.tokens[i].kind;
+            match k {
+                TokenKind::LParen
+                | TokenKind::LBracket
+                | TokenKind::LBrace
+                | TokenKind::InterpStart => depth += 1,
+                TokenKind::RParen
+                | TokenKind::RBracket
+                | TokenKind::RBrace
+                | TokenKind::InterpEnd => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                TokenKind::Eof => return false,
+                _ if depth > 0 => {}
+                TokenKind::Colon => return true,
+                TokenKind::Semicolon
+                | TokenKind::Comma
+                | TokenKind::Eq
+                | TokenKind::PlusEq
+                | TokenKind::MinusEq
+                | TokenKind::StarEq
+                | TokenKind::SlashEq
+                | TokenKind::PercentEq
+                | TokenKind::Arrow
+                | TokenKind::FatArrow => return false,
+                // `|` / `||` are binary operators inside a key (`{a | b: 1}`,
+                // `{a < b || b > 1: 9}`) but open a closure when they are in
+                // prefix position (`{|x: T| ..}`, `{move |x: T| ..}`): the
+                // token before them decides, exactly as the expression parser
+                // does.
+                TokenKind::Pipe | TokenKind::PipePipe => {
+                    let after_operand = i > self.pos
+                        && matches!(
+                            self.tokens[i - 1].kind,
+                            TokenKind::Ident
+                                | TokenKind::TypeIdent
+                                | TokenKind::Integer
+                                | TokenKind::Float
+                                | TokenKind::String
+                                | TokenKind::StringPart
+                                | TokenKind::Char
+                                | TokenKind::True
+                                | TokenKind::False
+                                | TokenKind::None
+                                | TokenKind::RParen
+                                | TokenKind::RBracket
+                                | TokenKind::RBrace
+                                | TokenKind::InterpEnd
+                                | TokenKind::Question
+                        );
+                    if !after_operand {
+                        return false;
+                    }
+                }
+                _ if k.is_keyword()
+                    && !matches!(
+                        k,
+                        TokenKind::If
+                            | TokenKind::Else
+                            | TokenKind::Match
+                            | TokenKind::As
+                            | TokenKind::And
+                            | TokenKind::Or
+                            | TokenKind::Not
+                            | TokenKind::True
+                            | TokenKind::False
+                            | TokenKind::None
+                            | TokenKind::Await
+                            | TokenKind::Move
+                            | TokenKind::Shared
+                            | TokenKind::Weak
+                    ) =>
+                {
+                    return false
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        false
+    }
+
     /// At a `(`: is its balanced group followed by `=>` or `if`? That shape
     /// can only be a match-arm pattern (a call is never followed by either).
     fn paren_group_starts_arm(&self) -> bool {
@@ -224,6 +333,60 @@ impl Parser {
             i += 1;
         }
         false
+    }
+
+    /// At a `<`: is its balanced `<...>` group made only of type-shaped
+    /// tokens and followed directly by `{`? That is `Name<Targs>{ ... }`, a
+    /// struct literal with explicit generic arguments, never a comparison.
+    /// Returns the index of the closing `>` (or `>>`).
+    fn generic_args_before_brace(&self) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut brackets = 0usize;
+        let mut i = self.pos;
+        while i < self.tokens.len() {
+            match self.tokens[i].kind {
+                TokenKind::LBracket => brackets += 1,
+                TokenKind::RBracket => brackets = brackets.saturating_sub(1),
+                TokenKind::Lt => depth += 1,
+                TokenKind::Gt | TokenKind::Shr => {
+                    let n = if self.tokens[i].kind == TokenKind::Shr { 2 } else { 1 };
+                    if depth < n {
+                        return None;
+                    }
+                    depth -= n;
+                    if depth == 0 {
+                        return matches!(
+                            self.tokens.get(i + 1).map(|t| t.kind),
+                            Some(TokenKind::LBrace)
+                        )
+                        .then_some(i);
+                    }
+                }
+                TokenKind::Ident
+                | TokenKind::TypeIdent
+                | TokenKind::Comma
+                | TokenKind::ColonColon
+                | TokenKind::LParen
+                | TokenKind::RParen
+                | TokenKind::Amp
+                | TokenKind::Mut
+                | TokenKind::Star
+                | TokenKind::Question
+                | TokenKind::Bang
+                | TokenKind::Arrow
+                | TokenKind::Fn
+                | TokenKind::Dyn
+                | TokenKind::Shared
+                | TokenKind::Weak
+                | TokenKind::Chan
+                | TokenKind::Integer => {}
+                // `[T; 3]`: a `;` is type-shaped only inside brackets.
+                TokenKind::Semicolon if brackets > 0 => {}
+                _ => return None,
+            }
+            i += 1;
+        }
+        None
     }
 
     fn at_end(&self) -> bool {
@@ -315,12 +478,11 @@ impl Parser {
     /// like `std::chan` importable even though `chan` is a keyword elsewhere.
     fn expect_path_segment(&mut self) -> (String, Span) {
         let tok = self.peek().clone();
-        if matches!(tok.kind, TokenKind::Ident | TokenKind::TypeIdent) || tok.kind.is_keyword() {
-            if !tok.text.is_empty() {
+        if (matches!(tok.kind, TokenKind::Ident | TokenKind::TypeIdent) || tok.kind.is_keyword())
+            && !tok.text.is_empty() {
                 self.advance();
                 return (tok.text.clone(), tok.span);
             }
-        }
         self.expect_ident()
     }
 
@@ -681,7 +843,7 @@ impl Parser {
         self.expect(TokenKind::RParen);
 
         let ret_ty = if self.eat(TokenKind::Arrow) {
-            Some(self.parse_type())
+            Some(self.parse_fn_return_type())
         } else {
             None
         };
@@ -716,7 +878,7 @@ impl Parser {
     /// Parse `where T: Bound1 + Bound2, U: Other` and merge into the matching
     /// `GenericParam.bounds`. `where` is a soft keyword - recognised only when
     /// the next identifier is literally "where" *and* a generics list exists.
-    fn parse_where_clause_into(&mut self, generics: &mut Vec<GenericParam>) {
+    fn parse_where_clause_into(&mut self, generics: &mut [GenericParam]) {
         if generics.is_empty() {
             return;
         }
@@ -785,8 +947,19 @@ impl Parser {
                 } else {
                     None
                 };
+                // C04(4): a default value parsed but was never applied at a
+                // call, and the capability layer read a missing argument as
+                // the default. Defaults are not part of the language.
+                let eq_span = self.peek().span;
                 let default = if self.eat(TokenKind::Eq) {
-                    Some(Box::new(self.parse_expr()))
+                    let _ = self.parse_expr();
+                    self.error(
+                        format!(
+                            "parameter `{name}` has a default value; default parameter values are not supported (pass the value at every call)"
+                        ),
+                        eq_span,
+                    );
+                    None
                 } else {
                     None
                 };
@@ -959,16 +1132,37 @@ impl Parser {
     /// target (e.g. `impl Wrap<i64>` or `impl Trait for Wrap<i64>`). The args
     /// are discarded: the impl is associated with the base type name and its
     /// methods are resolved per concrete struct instantiation at the call site.
-    fn skip_impl_target_type_args(&mut self) {
+    fn parse_impl_type_args(&mut self) -> Vec<TypeExpr> {
+        let mut args = Vec::new();
         if self.check(TokenKind::Lt) {
             self.advance(); // `<`
             while !self.check(TokenKind::Gt) && !self.at_end() {
-                self.parse_type();
+                args.push(self.parse_type());
                 if !self.eat(TokenKind::Comma) {
                     break;
                 }
             }
             self.expect(TokenKind::Gt);
+        }
+        args
+    }
+
+    /// G4 round 15: the type arguments of an impl TARGET must be the impl's own type
+    /// parameters, in declaration order (`impl<T> Box<T>`). They are not kept past the
+    /// parser, so `impl Box<[i64]>` was checked as an impl of EVERY `Box<_>` and its
+    /// body ran on a `Box<i64>`'s integer as an array (arbitrary read/write).
+    fn check_impl_target_args(&mut self, generics: &[GenericParam], args: &[TypeExpr]) {
+        for (i, a) in args.iter().enumerate() {
+            let ok = matches!(a, TypeExpr::Simple { name, .. }
+                if generics.get(i).is_some_and(|g| &g.name == name));
+            if !ok {
+                self.error_with_code(
+                    "an impl for one instantiation of a generic type is not supported: the type arguments of an impl target must be the impl's own type parameters, in order (`impl<T> Box<T>`); for one instantiation, write a free function taking it (`fn n(b: Box<[i64]>) -> i64`)".to_string(),
+                    a.span(),
+                    kryos_errors::codes::E0110,
+                );
+                return;
+            }
         }
     }
 
@@ -978,14 +1172,16 @@ impl Parser {
 
         let generics = self.parse_generics();
         let (first_name, _) = self.expect_name();
-        self.skip_impl_target_type_args();
+        let first_args = self.parse_impl_type_args();
 
         // Check for `impl Trait for Target`
         let (target, trait_name) = if self.eat(TokenKind::For) {
             let (tgt, _) = self.expect_name();
-            self.skip_impl_target_type_args();
+            let target_args = self.parse_impl_type_args();
+            self.check_impl_target_args(&generics, &target_args);
             (tgt, Some(first_name))
         } else {
+            self.check_impl_target_args(&generics, &first_args);
             (first_name, None)
         };
 
@@ -1386,6 +1582,14 @@ impl Parser {
     }
 
     fn parse_statement(&mut self) -> Option<Stmt> {
+        let outer_indent = self.stmt_indent;
+        self.stmt_indent = self.peek().line_indent;
+        let stmt = self.parse_statement_inner();
+        self.stmt_indent = outer_indent;
+        stmt
+    }
+
+    fn parse_statement_inner(&mut self) -> Option<Stmt> {
         match self.peek_kind() {
             TokenKind::Let => Some(self.parse_let()),
             TokenKind::Return => Some(self.parse_return()),
@@ -2057,7 +2261,7 @@ impl Parser {
         self.expect(TokenKind::RParen);
 
         let ret_ty = if self.eat(TokenKind::Arrow) {
-            Some(self.parse_type())
+            Some(self.parse_fn_return_type())
         } else {
             None
         };
@@ -2210,6 +2414,13 @@ impl Parser {
         let mut seen_minus_chain = false;
         let mut seen_lbracket_chain = false;
         let mut seen_lparen_chain = false;
+        // `+`, `*` and single `|` are only ambiguous when the line is NOT
+        // indented past the statement it would continue (a multi-line string
+        // concat or bit-packing chain is always indented), so the warning is
+        // gated on indentation and never fires on those.
+        let mut seen_plus_chain = false;
+        let mut seen_star_chain = false;
+        let mut seen_pipe_chain = false;
 
         loop {
             if self.at_end() {
@@ -2616,6 +2827,22 @@ impl Parser {
                     seen_minus_chain = true;
                 }
 
+                if self.peek().newline_before
+                    && self.stmt_indent != u32::MAX
+                    && self.peek().line_indent <= self.stmt_indent
+                {
+                    let (seen, desc, as_desc, instead) = match kind {
+                        TokenKind::Plus => (&mut seen_plus_chain, "+", "addition", "an expression statement of its own"),
+                        TokenKind::Star => (&mut seen_star_chain, "*", "multiplication", "a dereference"),
+                        TokenKind::Pipe => (&mut seen_pipe_chain, "|", "a bitwise-or", "a closure literal"),
+                        _ => (&mut seen_pipe_chain, "", "", ""),
+                    };
+                    if !desc.is_empty() && !*seen {
+                        *seen = true;
+                        self.warn_asi_trap(self.peek().span, desc, as_desc, instead);
+                    }
+                }
+
                 self.advance();
                 let rhs = self.parse_expr_bp(r_bp);
                 let op = token_to_binop(kind);
@@ -2856,6 +3083,25 @@ impl Parser {
                 // second grammar production competing for `Name { ... }`.
                 if self.check(TokenKind::LBrace) && !self.no_struct_literal {
                     return self.parse_struct_literal(name, start);
+                }
+
+                // `Name<Targs>{ ... }`: explicit generic arguments on a struct
+                // literal. There is no AST slot for them, and without this the
+                // `<`/`>` parse as comparisons and the type names surface as
+                // three misleading "undefined variable" errors. Name the form
+                // once, then parse the literal so nothing cascades.
+                if self.check(TokenKind::Lt) && !self.no_struct_literal {
+                    if let Some(close) = self.generic_args_before_brace() {
+                        let span = self.peek().span.merge(self.tokens[close].span);
+                        self.error(
+                            format!(
+                                "explicit generic arguments (turbofish) on a struct literal are not supported: `{name}<...>{{ ... }}`"
+                            ),
+                            span,
+                        );
+                        self.pos = close + 1;
+                        return self.parse_struct_literal(name, start);
+                    }
                 }
 
                 // Check for static method call: `Type::method(args)`
@@ -3525,11 +3771,12 @@ impl Parser {
 
         // Peek ahead to distinguish map `{key: value}` from block `{ stmts }`
         // If we see `ident :` or `literal :`, it's a map.
-        if (self.check(TokenKind::Ident)
+        if ((self.check(TokenKind::Ident)
             || self.check(TokenKind::TypeIdent)
             || self.check(TokenKind::String)
             || self.check(TokenKind::Integer))
-            && self.peek_nth(1) == TokenKind::Colon
+            && self.peek_nth(1) == TokenKind::Colon)
+            || self.first_key_then_colon()
         {
             return self.parse_map_literal_body(start);
         }
@@ -3887,6 +4134,7 @@ impl Parser {
     }
 
     pub fn parse_type(&mut self) -> TypeExpr {
+        let never_ok = std::mem::replace(&mut self.never_ok, false);
         // Nesting guard: `B<B<B<...>>>`, `**...*T`, `[[[...]]]` recurse here.
         if self.nesting_exhausted() {
             self.nesting_overflow();
@@ -3904,7 +4152,25 @@ impl Parser {
         let ty = self.parse_type_inner();
         self.rec_depth -= 1;
         self.nest_depth -= 1;
+        if !never_ok {
+            if let TypeExpr::Simple { name, span } = &ty {
+                if name == "never" || name == "Never" {
+                    let span = *span;
+                    self.error_with_code(
+                        "the never type `!` is only allowed as the whole return type of a named function (`fn f() -> !`); a value, parameter, field, alias or function type cannot be declared `!`".to_string(),
+                        span,
+                        kryos_errors::codes::E0110,
+                    );
+                }
+            }
+        }
         ty
+    }
+
+    /// A named function's return type: the one place the never type may be written.
+    fn parse_fn_return_type(&mut self) -> TypeExpr {
+        self.never_ok = true;
+        self.parse_type()
     }
 
     fn parse_type_inner(&mut self) -> TypeExpr {
@@ -4231,7 +4497,7 @@ fn parse_int_literal_checked(text: &str) -> Result<i64, &'static str> {
         Err(_) => match u64::from_str_radix(body, radix) {
             Ok(v) => Ok(v as i64),
             Err(_) => Err(match label {
-                "decimal" => "integer literal overflows i64",
+                "decimal" => "integer literal overflows u64 (the largest integer literal is 18446744073709551615; one above i64::MAX is a u64)",
                 "hex" => "hex literal overflows 64 bits",
                 "binary" => "binary literal overflows 64 bits",
                 "octal" => "octal literal overflows 64 bits",

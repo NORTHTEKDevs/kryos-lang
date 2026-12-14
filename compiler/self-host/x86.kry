@@ -104,7 +104,7 @@ fn x86_rex(w: i32, r: i32, x: i32, b: i32) -> i32 {
     if b == 1 {
         rex = rex | 1
     }
-    return rex
+    return rex as i32
 }
 
 // ===================================================================
@@ -619,7 +619,7 @@ fn x86_pop_callee_saved(buf: i64) {
 // ===================================================================
 
 fn x86_current_offset(buf: i64) -> i32 {
-    return buf_len(buf)
+    return buf_len(buf) as i32
 }
 
 // ===================================================================
@@ -631,7 +631,7 @@ fn x86_emit_jmp_placeholder(buf: i64) -> i32 {
     buf_write_byte(buf, 0xE9)
     let offset = buf_len(buf)
     buf_write_i32_le(buf, 0)
-    return offset
+    return offset as i32
 }
 
 fn x86_emit_jcc_placeholder(buf: i64, cc: i32) -> i32 {
@@ -639,14 +639,14 @@ fn x86_emit_jcc_placeholder(buf: i64, cc: i32) -> i32 {
     buf_write_byte(buf, 0x80 + (cc & 0x0F))
     let offset = buf_len(buf)
     buf_write_i32_le(buf, 0)
-    return offset
+    return offset as i32
 }
 
 fn x86_emit_call_placeholder(buf: i64) -> i32 {
     buf_write_byte(buf, 0xE8)
     let offset = buf_len(buf)
     buf_write_i32_le(buf, 0)
-    return offset
+    return offset as i32
 }
 
 // ===================================================================

@@ -12,6 +12,7 @@ use value
 use yaml
 
 @test
+@capabilities(compute)
 fn test_flat_mapping_scalar_types() {
     let doc = "name: kryos-fmt\n" +
         "count: 7\n" +
@@ -31,6 +32,7 @@ fn test_flat_mapping_scalar_types() {
 }
 
 @test
+@capabilities(compute)
 fn test_nested_mapping() {
     let doc = "db:\n" +
         "  host: localhost\n" +
@@ -42,6 +44,7 @@ fn test_nested_mapping() {
 }
 
 @test
+@capabilities(compute)
 fn test_sequence_of_scalars() {
     let doc = "caps:\n" +
         "  - compute\n" +
@@ -54,6 +57,7 @@ fn test_sequence_of_scalars() {
 }
 
 @test
+@capabilities(compute)
 fn test_sequence_of_mappings() {
     let doc = "servers:\n" +
         "  - name: a\n" +
@@ -70,6 +74,7 @@ fn test_sequence_of_mappings() {
 }
 
 @test
+@capabilities(compute)
 fn test_inline_and_line_comments() {
     let doc = "# leading comment\n" +
         "x: 1  # the x value\n" +
@@ -80,6 +85,7 @@ fn test_inline_and_line_comments() {
 }
 
 @test
+@capabilities(compute)
 fn test_bridge_to_json() {
     let doc = "pkg:\n" +
         "  name: kryos-fmt\n"
@@ -88,6 +94,7 @@ fn test_bridge_to_json() {
 }
 
 @test
+@capabilities(compute)
 fn test_reject_anchor() {
     let mut threw = false
     try {
@@ -99,6 +106,7 @@ fn test_reject_anchor() {
 }
 
 @test
+@capabilities(compute)
 fn test_reject_tab_indent() {
     let mut threw = false
     try {

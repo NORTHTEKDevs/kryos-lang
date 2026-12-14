@@ -1,0 +1,14 @@
+// expect-check: E0100
+// G4 round 28: the same through a generic bound (segfault).
+trait Tr { fn m(self: Self, a: i64) -> str }
+struct S { k: i64 }
+impl Tr for S {
+    fn m(self: S, a) -> str {
+        return a + "x"
+    }
+}
+fn run<X: Tr>(d: X) -> str { return d.m(4096) }
+fn main() {
+    let s = S { k: 1 }
+    println(run(s))
+}

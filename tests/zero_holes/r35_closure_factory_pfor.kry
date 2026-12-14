@@ -1,0 +1,24 @@
+// expect-check: E0110
+// G4 round 35: the factory closure called from `parallel for` workers while main wrote the map: segfault.
+fn mk(m: map<i64, i64>) -> fn(i64) -> i64 {
+    return |v: i64| { m[v * 2 + 1] = v
+        return 0 }
+}
+fn main() {
+    let mut m: map<i64, i64> = {0: 0}
+    let a = mk(m)
+    let ch = chan()
+    parallel for i in range(0, 4) {
+        for k in range(0, 50000) {
+            a(i * 50000 + k)
+        }
+        send(ch, 1)
+    }
+    for k in range(0, 200000) {
+        m[k * 2] = k
+    }
+    for i in range(0, 4) {
+        recv(ch)
+    }
+    println(to_string(len(m)))
+}

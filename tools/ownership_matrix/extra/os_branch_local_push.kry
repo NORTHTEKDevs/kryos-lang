@@ -1,0 +1,28 @@
+// Ownership round S (leak L1): an if / match branch block whose tail pushes
+// onto a local it declared (`if c { let t = xs  push(t, v) } else { xs }`):
+// the local was moved into the join slot (its drop suppressed) and the slot
+// retained the push result as well: one array (and its strs) per call.
+fn f1(k: i64) -> i64 {
+    let xs = ["a" + to_string(k)]
+    let r2 = if k >= 0 { let t = xs  push(t, "d" + to_string(k)) } else { xs }
+    let r3 = match k % 2 {
+        0 => { let u = ["e" + to_string(k)]  push(u, "f") },
+        _ => { let w = xs  w },
+    }
+    return len(r2) + len(xs) + len(r3) + len(r3[0])
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut t = 0
+    let mut n = 0
+    while n < it {
+        t = t + f1(n)
+        n = n + 1
+    }
+    println(t)
+}

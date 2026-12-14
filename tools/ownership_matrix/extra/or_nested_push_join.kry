@@ -1,0 +1,40 @@
+// Ownership round R (MS-1): nested push as an if / match / block value whose
+// outer element reassigns the inner receiver. The join slot takes its reference
+// before the inner temporary is released; no double free, no leak per call.
+fn f1(k: i64) -> i64 {
+    let mut ws = ["o" + to_string(k)]
+    let r = if k >= 0 { push(push(ws, "a"), { ws = ["q" + to_string(k)]  "b" }) } else { ["z"] }
+    return len(r) + len(r[0]) + len(ws[0])
+}
+
+fn f2(k: i64) -> i64 {
+    let mut ws = ["m" + to_string(k)]
+    let r = match k % 2 {
+        0 => push(push(ws, "a"), { ws = ["r"]  "b" }),
+        _ => push(ws, "c"),
+    }
+    return len(r) + len(ws)
+}
+
+fn f3(k: i64) -> i64 {
+    let mut ys = ["k" + to_string(k)]
+    ys = if k >= 0 { push(push(ys, "a"), { ys = ["v"]  "b" }) } else { ys }
+    let mut zs = ["t" + to_string(k)]
+    let r = { { push(push(push(zs, "a"), "b"), { zs = ["w"]  "c" }) } }
+    return len(ys) + len(r) + len(zs)
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut t = 0
+    let mut n = 0
+    while n < it {
+        t = t + f1(n) + f2(n) + f3(n)
+        n = n + 1
+    }
+    println(t)
+}

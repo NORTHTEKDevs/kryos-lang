@@ -1,0 +1,9 @@
+// expect-rc: 101
+// expect-out: []
+// expect-err: repeat: the result would be longer
+// G4 round 5: `repeat` with a huge count looped until the timeout.
+use std::string::{repeat}
+fn main() {
+    println("[" + repeat("ab", -3) + "]")
+    println(repeat("ab", 4611686018427387904))
+}

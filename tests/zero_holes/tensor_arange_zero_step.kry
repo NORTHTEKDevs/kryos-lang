@@ -1,0 +1,7 @@
+// expect-rc: 98
+// expect-err: step must not be 0
+// G4 round 2: a zero step became 1, silently.
+use std::tensor::{tensor_arange, tensor_numel}
+fn main() {
+    println(tensor_numel(tensor_arange(0, 5, 0)))
+}

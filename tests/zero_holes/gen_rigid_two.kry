@@ -1,0 +1,6 @@
+// expect-check: E0100
+fn swap_ty<T, U>(x: T, y: U) -> U { return x }
+fn main() {
+    let a: str = swap_ty(5, "s")
+    println("{a}")
+}

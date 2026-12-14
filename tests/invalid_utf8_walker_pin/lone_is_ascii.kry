@@ -1,0 +1,8 @@
+use std::bytes::{is_ascii}
+
+fn main() {
+    let bad = substr("é", 0, 1)
+    println("BEFORE")
+    let r = is_ascii(bad)
+    println("AFTER {r}")
+}

@@ -1,0 +1,17 @@
+// expect-check: E0110
+// Ownership round T (MS-3 variants): a reference may be held only by a plain
+// `let` initialized with `&name` / another reference, or a `&T` parameter.
+// Here: a module-level array filled with `&local` (inferred `[&str]`).
+let mut G = []
+
+fn put(k: i64) {
+    let s = "heap-" + to_string(k)
+    G = push(G, &s)
+}
+
+fn main() {
+    put(5)
+    let r = G[0]
+    let t = *r
+    println(t)
+}

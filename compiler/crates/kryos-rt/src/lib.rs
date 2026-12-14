@@ -238,6 +238,12 @@ pub struct HeaderPool {
     list: std::sync::Mutex<Vec<usize>>,
 }
 
+impl Default for HeaderPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HeaderPool {
     pub const fn new() -> Self {
         Self { list: std::sync::Mutex::new(Vec::new()) }
@@ -256,6 +262,7 @@ impl HeaderPool {
 
 pub mod actor;
 pub mod alloc;
+pub mod allocstats;
 pub mod arc;
 pub mod array;
 pub mod builtins;
@@ -270,6 +277,7 @@ pub mod future;
 pub mod globals;
 pub mod memstats;
 pub mod fault;
+pub mod live_handles;
 pub mod map;
 pub mod panic;
 pub mod spawn;

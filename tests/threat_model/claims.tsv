@@ -49,8 +49,8 @@ G10-import-declared	check	tests/threat_model/g10_std_fs_declared.kry	0	-	G10: th
 N3-args-time-sleep	check	tests/threat_model/n3_ambient_args_time_sleep.kry	0	-	N3: args(), time_now(), sleep() are ambient
 N3-read-line	check	tests/threat_model/n3_ambient_read_line.kry	0	-	N3: read_line() is ambient
 N3-file-exists-gated	check	tests/threat_model/n3_file_exists_needs_fs_read.kry	nz	E0505	N3: file_exists is not ambient
-N3-latent-intrinsics-default	check	tests/threat_model/n3_latent_memory_intrinsics.kry	0	-	N3/4.4: str_data_ptr/mem_read_byte/mem_write_byte are accepted with no capability
-N3-latent-intrinsics-strict	check --strict-capabilities	tests/threat_model/n3_latent_memory_intrinsics.kry	0	-	N3/4.4: the same in strict mode
+N3-latent-intrinsics-default	check	tests/threat_model/n3_latent_memory_intrinsics.kry	nz	E0505	N3/4.4: str_data_ptr/mem_read_byte/mem_write_byte need ffi in user code (G4-N2)
+N3-latent-intrinsics-strict	check --strict-capabilities	tests/threat_model/n3_latent_memory_intrinsics.kry	nz	E0505	N3/4.4: the same in strict mode (G4-N2)
 N3-latent-intrinsics-run	run	tests/threat_model/n3_latent_memory_intrinsics.kry	nz	str_data_ptr	N3/4.4: they do not link on the Rust toolchain, so run fails (latent)
 N9-env-get-default	check	tests/threat_model/n9_env_get_unannotated.kry	nz	E0505	N9: env_get needs process
 N9-env-get-strict	check --strict-capabilities	tests/threat_model/n9_env_get_unannotated.kry	nz	E0505	N9: env_get needs process (strict)
@@ -60,9 +60,9 @@ N11-infinite-loop	check	tests/threat_model/n11_infinite_loop.kry	0	-	N11: an inf
 S42-container-param-default	check	tests/threat_model/s42_container_fn_param.kry	nz	call through a function value requires capabilities [all]	4.2: calling a closure taken from a container parameter needs all
 S43-repo-auditor-default	check	examples/showcase/repo_auditor.kry	0	-	4.3: the deny!(net:http) registry example is accepted (default)
 S43-repo-auditor-strict	check --strict-capabilities	examples/showcase/repo_auditor.kry	0	-	4.3: the same in strict mode
-B5-test-default	check	tests/threat_model/b5_test_fn_leak.kry	0	-	G1 exception B5: an unannotated @test fn is not a boundary in the default mode
+B5-test-default	check	tests/threat_model/b5_test_fn_leak.kry	nz	E0505	G1: an unannotated @test fn is a boundary in the default mode (B5 closed for @test, v1.4)
 B5-test-strict	check --strict-capabilities	tests/threat_model/b5_test_fn_leak.kry	nz	E0505	B5: strict rejects it
-B5-test-runs	test	tests/threat_model/b5_test_fn_leak.kry	0	B5-TEST-MARKER	B5: kryos test runs the unannotated @test fn
+B5-test-runs	test	tests/threat_model/b5_test_fn_leak.kry	nz	requires `process` capability	kryos test refuses the unannotated @test fn that needs a capability
 B1-closed-default	check	tests/bypass/b1_env_get_shadowed_by_method.kry	nz	E0505	B1 closed by PR #40: rejected in default and strict (also pinned by tests/bypass_gate.sh)
 B1-closed-strict	check --strict-capabilities	tests/bypass/b1_env_get_shadowed_by_method.kry	nz	E0505	B1 closed by PR #40: rejected in default and strict (also pinned by tests/bypass_gate.sh)
 B2-closed-default	check	tests/bypass/b2_env_get_shadowed_by_trait_decl.kry	nz	E0505	B2 closed by PR #40: rejected in default and strict (also pinned by tests/bypass_gate.sh)
@@ -71,9 +71,15 @@ B3-closed-default	check	tests/bypass/b3_std_ffi_zero_cap.kry	nz	E0505	B3 closed 
 B3-closed-strict	check --strict-capabilities	tests/bypass/b3_std_ffi_zero_cap.kry	nz	E0505	B3 closed by PR #40: rejected in default and strict (also pinned by tests/bypass_gate.sh)
 B4-closed-default	check	tests/bypass/b4_extern_ffi_cstr.kry	nz	E0506	B4 closed by PR #40: rejected in default and strict (also pinned by tests/bypass_gate.sh)
 B4-closed-strict	check --strict-capabilities	tests/bypass/b4_extern_ffi_cstr.kry	nz	E0506	B4 closed by PR #40: rejected in default and strict (also pinned by tests/bypass_gate.sh)
-S41-121-fine-grained-deny-default	check	tests/threat_model/s41_121_fine_grained_deny.kry	nz	E0110	4.1 item 121 workaround: the precise capability in deny! is rejected
-S44-trait-default-body-unchecked-default	check	tests/threat_model/s44_trait_default_body_unchecked.kry	0	-	4.4 item 122: a type error in a trait default method body is accepted
-S44-trait-default-body-unchecked-strict	check --strict-capabilities	tests/threat_model/s44_trait_default_body_unchecked.kry	0	-	4.4 item 122: the same in strict mode
+S41-121-fine-grained-deny-default	check	tests/threat_model/s41_121_fine_grained_deny.kry	nz	E0110	4.1 item 121: the precise capability in deny! is rejected
+S41-121-coarse-fs-deny-default	check	tests/security/attack_deny_coarse_family_row_blind.kry	nz	E0110	4.1 item 121 closed: deny!(fs) rejects a block whose closure reads a file
+S41-121-coarse-fs-deny-strict	check --strict-capabilities	tests/security/attack_deny_coarse_family_row_blind.kry	nz	E0110	4.1 item 121 closed: deny!(fs) rejects a block whose closure reads a file
+S41-121-coarse-io-deny-default	check	tests/threat_model/s41_121_coarse_io.kry	nz	E0110	4.1 item 121 closed: deny!(io) rejects a block whose closure reads a file
+S41-121-coarse-io-deny-strict	check --strict-capabilities	tests/threat_model/s41_121_coarse_io.kry	nz	E0110	4.1 item 121 closed: deny!(io) rejects a block whose closure reads a file
+S41-121-coarse-all-deny-default	check	tests/threat_model/s41_121_coarse_all.kry	nz	E0110	4.1 item 121 closed: deny!(all) rejects a block whose closure reads a file
+S41-121-coarse-all-deny-strict	check --strict-capabilities	tests/threat_model/s41_121_coarse_all.kry	nz	E0110	4.1 item 121 closed: deny!(all) rejects a block whose closure reads a file
+S44-trait-default-body-checked-default	check	tests/threat_model/s44_trait_default_body_unchecked.kry	nz	E0100	4.4 item 122 closed: a type error in a trait default method body is rejected
+S44-trait-default-body-checked-strict	check --strict-capabilities	tests/threat_model/s44_trait_default_body_unchecked.kry	nz	E0100	4.4 item 122 closed: the same in strict mode
 G7-kryos_env_get-default	check	tests/threat_model/g7_extern_kryos_env_get.kry	nz	E0506	G7: a classified kryos_* extern is charged what the native does (default)
 G7-kryos_env_get-strict	check --strict-capabilities	tests/threat_model/g7_extern_kryos_env_get.kry	nz	E0506	G7: a classified kryos_* extern is charged what the native does (strict)
 G7-kryos_process_exec-default	check	tests/threat_model/g7_extern_kryos_process_exec.kry	nz	E0506	G7: a classified kryos_* extern is charged what the native does (default)

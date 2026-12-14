@@ -1,0 +1,2 @@
+fn f(a: u8) -> u8 { return a + 300 }
+fn main() { println("{f(1)}") }

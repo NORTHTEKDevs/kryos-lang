@@ -1,0 +1,6 @@
+// expect-check: E0110
+// Ownership round V (own probe): `println(&s)` printed the address of `s`.
+fn main() {
+    let s = "ab"
+    println(&s)
+}

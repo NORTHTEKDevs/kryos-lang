@@ -1,0 +1,19 @@
+// expect-check: E0110
+// G4 round 15: `impl L for Bx<str>` reached through a bound with `Bx<i64>` (rc 139).
+trait L {
+    fn m(self) -> i64
+}
+struct Bx<T> {
+    v: T
+}
+impl L for Bx<str> {
+    fn m(self) -> i64 {
+        return len(self.v)
+    }
+}
+fn g<S: L>(s: S) -> i64 {
+    return s.m()
+}
+fn main() {
+    println(g(Bx { v: 4096 }))
+}

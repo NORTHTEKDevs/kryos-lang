@@ -53,10 +53,7 @@ fn handle_connection(mut stream: TcpStream, root: &Path) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
     let mut buf = [0u8; 8192];
-    let n = match stream.read(&mut buf) {
-        Ok(n) => n,
-        Err(_) => 0,
-    };
+    let n = stream.read(&mut buf).unwrap_or_default();
     let req = String::from_utf8_lossy(&buf[..n]);
     let path = parse_request_path(&req).unwrap_or("/".to_string());
     let normalized = if path == "/" { "index.html".to_string() } else {

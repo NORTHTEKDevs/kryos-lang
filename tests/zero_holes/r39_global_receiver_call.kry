@@ -1,0 +1,20 @@
+// expect-out: 3
+// G4 round 39: a global read early in an expression was a borrow of the slot's value; a call
+// later in the same statement reassigned the global and freed it before the read was used.
+// `g.show(swap())` on a struct global (segfault on the JIT).
+struct S { v: [i64] }
+let mut g: S = S { v: [1, 2, 3] }
+let mut keep: S = S { v: [0] }
+impl S {
+    fn show(self, n: i64) {
+        println(to_string(self.v[2]))
+    }
+}
+fn swap() -> i64 {
+    g = S { v: [9] }
+    keep = S { v: [7, 7, 7] }
+    return 0
+}
+fn main() {
+    g.show(swap())
+}

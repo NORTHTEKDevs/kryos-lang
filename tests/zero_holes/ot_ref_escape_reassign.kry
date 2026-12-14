@@ -1,0 +1,14 @@
+// expect-check: E0110
+// Ownership round T (MS-3 variants): a reference may be held only by a plain
+// `let` initialized with `&name` / another reference, or a `&T` parameter.
+// Here: a reference variable reassigned to a variable of an inner block.
+fn main() {
+    let mut r = &"init"
+    if true {
+        let s = "inner-" + to_string(3)
+        r = &s
+    }
+    let junk = "JUNKJUNKJUNK" + to_string(4)
+    let t = *r
+    println(t)
+}

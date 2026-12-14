@@ -1,0 +1,39 @@
+// expect-out: 2 5 3 | 2 11 2 | 3 15 4 | 3 21 3
+// G4 round 47 (G4-R46-7): rebinding a captured enum / tuple to another captured value and returning it.
+use std::option::{Option, Some, None}
+
+fn olen(o: Option<str>) -> i64 {
+    return match o {
+        Some(s) => len(s),
+        None() => 0,
+    }
+}
+
+fn main() {
+    let mut e: Option<str> = Some("a")
+    let mut alt: Option<str> = Some("zz")
+    let g = || {
+        let prev = e
+        e = alt
+        alt = Some(match prev {
+            Some(s) => s + "q",
+            None() => "",
+        })
+        return e
+    }
+    let mut tp = (1, "x")
+    let mut other = (5, "ooo")
+    let h = || {
+        let prev = tp
+        tp = other
+        other = (prev.0 + 10, prev.1 + "w")
+        return tp
+    }
+    let mut i = 0
+    while i < 4 {
+        let r = g()
+        let t = h()
+        println(to_string(olen(r)) + " " + to_string(t.0) + " " + to_string(len(t.1)))
+        i = i + 1
+    }
+}

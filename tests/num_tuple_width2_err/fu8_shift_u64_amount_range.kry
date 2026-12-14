@@ -1,0 +1,6 @@
+// expect: E0115
+// a u64-folded shift amount must still be within 0..=63
+fn main() {
+    let x: u64 = 18446744073709551615
+    println("{x >> (18446744073709551615 % 128)}")
+}

@@ -1,0 +1,7 @@
+// expect: E0115
+// follow-up 11: negating MIN of a named i64 constant
+let N: i64 = -9223372036854775808
+fn main() {
+    let a = -N
+    println("{a}")
+}

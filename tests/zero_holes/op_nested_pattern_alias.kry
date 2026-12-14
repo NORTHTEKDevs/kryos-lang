@@ -1,0 +1,95 @@
+// expect-out: x5 | ["y5", "z"] | 7 | k9 | w3 | 2 | x0x1x2 | s4 | ["q", "r"]
+// Ownership round P (L3): a nested enum / struct pattern (`Out.W(In.X(s))`) reads
+// its bindings out of the subject's own payload; a binding that escapes (returned,
+// pushed, kept after the subject is reassigned or dropped in a loop) stays valid.
+enum In {
+    X(str),
+    Y([str]),
+}
+enum Out {
+    W(In),
+    Z(i64),
+}
+struct P {
+    n: i64,
+    s: str,
+}
+enum Box {
+    B(P),
+    E(i64),
+}
+fn get(v: Out) -> str {
+    return match v {
+        Out.W(In.X(s)) => s,
+        Out.W(In.Y(ys)) => ys[0],
+        Out.Z(n) => to_string(n),
+    }
+}
+fn arr(i: i64) -> [str] {
+    let v = Out.W(In.Y(["y" + to_string(i), "z"]))
+    match v {
+        Out.W(In.Y(ys)) => {
+            return ys
+        },
+        _ => {
+            return []
+        },
+    }
+}
+fn name(b: Box) -> str {
+    match b {
+        Box.B(P { n: 4, s: s }) => {
+            return s
+        },
+        Box.B(p) => {
+            return p.s
+        },
+        Box.E(k) => {
+            return "e"
+        },
+    }
+}
+fn main() {
+    println(get(Out.W(In.X("x" + to_string(5)))))
+    println(arr(5))
+    println(get(Out.Z(7)))
+    let mut kept = ""
+    let mut v = Out.W(In.X("k" + to_string(9)))
+    match v {
+        Out.W(In.X(s)) => {
+            kept = s
+        },
+        _ => {},
+    }
+    v = Out.Z(1)
+    println(kept)
+    let mut out: [str] = []
+    let mut i = 0
+    while i < 3 {
+        let w = Out.W(In.X("w" + to_string(i + 1)))
+        match w {
+            Out.W(In.X(s)) => {
+                out = push(out, s)
+            },
+            _ => {},
+        }
+        i = i + 1
+    }
+    println(out[2])
+    println(len(out) - 1)
+    let mut acc = ""
+    let mut j = 0
+    while j < 3 {
+        let u = Out.W(In.X("x" + to_string(j)))
+        acc = acc + get(u)
+        j = j + 1
+    }
+    println(acc)
+    println(name(Box.B(P { n: 4, s: "s" + to_string(4) })))
+    let q = Out.W(In.Y(["q", "r"]))
+    let got = match q {
+        Out.W(In.Y(ys)) => ys,
+        _ => [],
+    }
+    println(got)
+}

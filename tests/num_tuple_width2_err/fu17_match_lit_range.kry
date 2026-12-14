@@ -1,0 +1,6 @@
+// Follow-up 17: a literal-only match arm after the typed arm must fit its type too.
+fn main() {
+    let s: i8 = 2
+    let m = match s { 1 => s, _ => -200 }
+    println("{m}")
+}

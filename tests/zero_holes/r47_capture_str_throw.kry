@@ -1,0 +1,32 @@
+// expect-out: 2253000 | 3002
+// G4 round 47 (G4-R46-7): on the JIT a `str` capture rebound before a callee's `throw` was released by the exception exit after its write-back.
+fn boom(n: i64) -> i64 {
+    if n > 0 {
+        throw "x"
+    }
+    return n
+}
+
+fn main() {
+    let mut s = "a"
+    let g = || {
+        s = s + "b"
+        let k = boom(len(s) % 2)
+        return len(s) + k
+    }
+    let mut i = 0
+    let mut t = 0
+    while i < 3000 {
+        try {
+            t = t + g()
+        } catch e {
+            t = t + 1
+        }
+        if len(s) > 50 {
+            i = i + 0
+        }
+        i = i + 1
+    }
+    println(t)
+    println(g())
+}

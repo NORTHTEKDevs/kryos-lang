@@ -1,0 +1,15 @@
+// expect-out: [1, 2] | [1, 2]
+// G4 round 48: the same through a callee writing its parameter (R47-1).
+fn wr(a: [i64]) { a[0] = 500 }
+
+fn main() {
+    let c = true
+    let xs: [i64] = [1, 2]
+    let ys = if c { xs } else { [0] }
+    wr(xs)
+    println(ys)
+    let as2: [i64] = [1, 2]
+    let bs = match c { true => as2, false => [0] }
+    wr(bs)
+    println(as2)
+}

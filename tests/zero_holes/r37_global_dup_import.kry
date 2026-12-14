@@ -1,0 +1,8 @@
+// expect-check: E0205
+// G4 round 37: a program global with the name of a global of a module imported whole was silently
+// merged with it; it is now a duplicate-declaration error.
+use std::math
+let TAU: f64 = 1.0
+fn main() {
+    println("{sin(3.0)}")
+}

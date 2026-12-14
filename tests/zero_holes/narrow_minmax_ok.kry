@@ -1,0 +1,9 @@
+// expect-out: 250 5 | 18446744073709551615
+// min / max take any integers (their parameters are "any integer", not a store).
+fn main() {
+    let u8a: u8 = 250
+    let i: i64 = 5
+    println("{max(u8a, i)} {min(u8a, i)}")
+    let b64: u64 = 18446744073709551615
+    println("{max(5, b64)}")
+}

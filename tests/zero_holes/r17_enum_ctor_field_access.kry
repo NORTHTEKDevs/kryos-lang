@@ -1,0 +1,8 @@
+// expect-out: abc!
+// G4 round 17: `.v` on the inline generic call result was an internal codegen error.
+struct Box<T> { v: T }
+enum W<T> { One(T) }
+fn uw<T>(w: W<T>) -> T { match w { W.One(b) => return b } }
+fn main() {
+    println(uw(W.One(Box { v: "abc" })).v + "!")
+}

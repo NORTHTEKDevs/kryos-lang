@@ -1,0 +1,21 @@
+// expect-out: 2 | 2 | [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+// G4 round 48: a closure returning a local bound to `if c { a } else { .. }` over its rebound capture handed out the capture's buffer (R47-1).
+fn main() {
+    let mut a: [i64] = [0]
+    let c = true
+    let f = || -> [i64] {
+        a = push(a, 1)
+        let r = if c { a } else { [5] }
+        return r
+    }
+    let mut b: [i64] = f()
+    println(len(b))
+    let mut i = 0
+    while i < 10 {
+        let t: [i64] = f()
+        i = i + 1
+    }
+    println(len(b))
+    b[0] = 42
+    println(f())
+}

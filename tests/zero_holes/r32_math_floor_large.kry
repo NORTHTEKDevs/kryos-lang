@@ -1,0 +1,15 @@
+// expect-out: 100000000000000000000 | -100000000000000000000 | 100000000000000000000 | true | true | 4503599627370497 | 3 | -4
+// G4 round 32: std::math floor / ceil / round saturated through `int` at 2^63 (and NaN read as 0).
+use std::math::{floor, ceil, round}
+fn main() {
+    println(to_string(floor(1e20)))
+    println(to_string(ceil(-1e20)))
+    println(to_string(round(1e20)))
+    let z: f64 = 0.0
+    let n = floor(z / z)
+    println(to_string(n != n))
+    println(to_string(floor(1.0 / z) == 1.0 / z))
+    println(to_string(round(4503599627370497.0)))
+    println(to_string(round(2.5)))
+    println(to_string(floor(-3.5)))
+}

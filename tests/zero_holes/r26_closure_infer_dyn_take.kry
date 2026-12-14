@@ -1,0 +1,18 @@
+// expect-out: 9
+// G4 round 26: the same passed on to a `dyn` parameter (segfault).
+trait Sh { fn area(self: Self) -> i64 }
+struct A { v: i64, s: str }
+impl Sh for A { fn area(self: A) -> i64 { return self.v + len(self.s) } }
+struct B { w: i64 }
+impl Sh for B { fn area(self: B) -> i64 { return self.w * 10 } }
+fn wrap<T>(x: T) -> [T] { return [x] }
+fn bx(n: i64) -> dyn Sh { return A { v: n, s: "hello" + to_string(n) } }
+fn take(d: dyn Sh) -> i64 { return d.area() }
+fn idd(f: fn(dyn Sh) -> dyn Sh) -> dyn Sh { return f(bx(3)) }
+fn main() {
+let k = idd(|x| x)
+let mut i = 0
+let mut acc: [B] = []
+while i < 50 { acc = push(acc, B { w: 1000 + i })  i = i + 1 }
+println(take(k))
+}

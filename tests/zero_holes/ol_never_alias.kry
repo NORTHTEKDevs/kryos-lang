@@ -1,0 +1,12 @@
+// expect-check: E0110
+// Ownership round L (MS-2): `type Nv = !` hid the never type from the round K fall-off panic, so
+// `g` returned into a struct the caller read uninitialized. An alias cannot name `!`.
+struct P { a: i64, s: str }
+type Nv = !
+fn g() -> Nv {
+    println("g returned")
+}
+fn main() {
+    let p: P = g()
+    println(p.s)
+}

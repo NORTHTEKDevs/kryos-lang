@@ -1,0 +1,17 @@
+// expect-out: ["tmp", "t2"] | ["mtmp", "m2"] | ["atmp", "a2"]
+// G4 round 49: the same as a `match` arm and an assignment (R48-1).
+fn mk(c: bool) -> [str] {
+    return if c { push(["tmp"], "t2") } else { ["z"] }
+}
+fn main() {
+    let r = mk(true)
+    let b: [str] = ["other-" + to_string(1), "pad-ffffffffffffffffffffffffffffffffff"]
+    println(r)
+    let m = match 1 { 1 => push(["mtmp"], "m2"), _ => ["q"] }
+    let b2: [str] = ["other-" + to_string(2), "pad-ffffffffffffffffffffffffffffffffff"]
+    println(m)
+    let mut v: [str] = []
+    v = if true { push(["atmp"], "a2") } else { ["q"] }
+    let b3: [str] = ["other-" + to_string(3), "pad-ffffffffffffffffffffffffffffffffff"]
+    println(v)
+}

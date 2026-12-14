@@ -1,0 +1,10 @@
+// expect-rc: 98
+// expect-err: vector lengths differ
+// B9: a 1-d x 1-d matmul read the shorter vector past its end.
+use std::tensor::{tensor_from_data, tensor_matmul}
+
+fn main() {
+    let a = tensor_from_data([1.0, 2.0, 3.0, 4.0], [4])
+    let b = tensor_from_data([1.0], [1])
+    println(tensor_matmul(a, b))
+}

@@ -1,0 +1,18 @@
+// expect-out: 2 | tup7
+// G4 round 43: a tuple with an enum / closure element has no share; an enum payload,
+// struct field, map value or closure capture of a named one took a bit copy whose
+// release freed what the local still read. Each holder now gets its own copy.
+enum E {
+    A((bool, str, [i64], E)),
+    B,
+}
+
+fn main() {
+    let t = (true, "tup" + to_string(7), [5, 6], E.B)
+    if true {
+        let o = E.A(t)
+    }
+    let a = [111, 222, 333]
+    println(to_string(len(t.2)))
+    println(t.1)
+}

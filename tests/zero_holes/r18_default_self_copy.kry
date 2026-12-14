@@ -1,0 +1,20 @@
+// expect-check: E0100
+// G4 round 18: a trait default calling `s.sz()` on `let s = self` skipped the impl's requirement on `T` (`len` of an `i64`): segfault on every backend.
+trait Sz {
+    fn sz(self: Self) -> i64
+    fn twice(self: Self) -> i64 {
+        let s = self
+        return s.sz() * 2
+    }
+}
+struct Box<T> {
+    v: T,
+}
+impl<T> Sz for Box<T> {
+    fn sz(self: Self) -> i64 {
+        return len(self.v)
+    }
+}
+fn main() {
+    println(Box { v: 77 }.twice())
+}

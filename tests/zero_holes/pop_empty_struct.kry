@@ -1,0 +1,13 @@
+// expect-rc: 101
+// expect-err: pop: the array is empty
+// G4 round 8: `pop` of an empty `[P]` returned a null handle; the field read segfaulted.
+struct P {
+    x: i64,
+    name: str,
+}
+
+fn main() {
+    let a: [P] = []
+    let p: P = pop(a)
+    println(p.x)
+}

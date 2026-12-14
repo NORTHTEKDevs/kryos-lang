@@ -1,0 +1,6 @@
+// expect-check: E0100
+// G4 round 23: an impl taking `fn(str)` where the trait declares `fn(i64)`: a string address plus one printed.
+trait G { fn put(self: Self, f: fn(i64) -> i64) -> i64 }
+struct B { w: i64 }
+impl G for B { fn put(self: B, f: fn(str) -> i64) -> i64 { return f("hello") } }
+fn main() { let x: dyn G = B { w: 1 }  println(x.put(|n: i64| n + 1)) }

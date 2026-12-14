@@ -1,0 +1,9 @@
+// expect-rc: 98
+// expect-err: targets for a batch
+// G4 round 2: extra targets were ignored, silently.
+use std::tensor::{tensor_from_data, tensor_cross_entropy}
+fn main() {
+    let l = tensor_from_data([0.1, 0.9], [1, 2])
+    let tg = tensor_from_data([1.0, 0.0, 1.0], [3])
+    println(tensor_cross_entropy(l, tg))
+}

@@ -1,0 +1,14 @@
+// expect-out: 1 | NaN | 1 | NaN | 0 | -0
+// G4 round 7: the JIT skipped the bodies of an imported `std::math::min`/`max` (builtin by name).
+use std::math::{min, max}
+
+fn main() {
+    let z: [f64] = [0.0, 1.0, -0.0]
+    let nan = z[0] / z[0]
+    println(min(nan, z[1]))
+    println(min(z[1], nan))
+    println(max(nan, z[1]))
+    println(max(z[1], nan))
+    println(min(z[0], z[2]))
+    println(max(z[2], z[0]))
+}

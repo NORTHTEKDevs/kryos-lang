@@ -1,0 +1,7 @@
+// expect-out: 3 ab
+// G4 round 26: an un-annotated closure returning a tuple keeps its real return type.
+fn main() {
+    let f = |x: i64| (x, "ab")
+    let t = f(3)
+    println("{t.0} {t.1}")
+}

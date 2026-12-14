@@ -1,0 +1,38 @@
+// Ownership round S (leak L2): a store into a nested field (`o.h.a = "x"`,
+// `o.h.n = len(o.h.a)`, `o.h.a = q`, `o.m.h.a = ..`): reading the old value
+// through `o.h` marked `o` partially moved, so `o` was never dropped (its
+// whole contents leaked per store).
+struct H { a: str, b: str, v: [str], n: i64 }
+struct O { h: H, z: str }
+struct M { m: O, w: str }
+
+fn f1(k: i64) -> i64 {
+    let mut o = O { h: H { a: "a" + to_string(k), b: "b", v: ["v"], n: 0 }, z: "z" + to_string(k) }
+    o.h.a = "x" + to_string(k)
+    o.h.n = len(o.h.a)
+    let q = "q" + to_string(k)
+    o.h.a = q
+    return o.h.n + len(o.h.a) + len(q)
+}
+
+fn f2(k: i64) -> i64 {
+    let mut m = M { m: O { h: H { a: "a", b: "b" + to_string(k), v: ["v" + to_string(k)], n: 1 }, z: "z" }, w: "w" + to_string(k) }
+    m.m.h.b = "c" + to_string(k)
+    m.m.h.v = push(m.m.h.v, "u")
+    return len(m.m.h.b) + len(m.m.h.v)
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut t = 0
+    let mut n = 0
+    while n < it {
+        t = t + f1(n) + f2(n)
+        n = n + 1
+    }
+    println(t)
+}

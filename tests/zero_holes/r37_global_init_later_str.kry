@@ -1,0 +1,15 @@
+// expect-out: n=5 u=KRYOS c=kryos!
+// G4 round 37: the same with a `str` (read a null handle).
+let A: str = mk()
+
+fn mk() -> str {
+    let n = len(NAME)
+    let u = NAME.to_upper()
+    return "n={n} u={u} c=" + NAME + "!"
+}
+
+let mut NAME: str = "kryos"
+
+fn main() {
+    println(A)
+}

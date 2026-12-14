@@ -116,13 +116,14 @@ fn array_dup_kind(elem: &MirType) -> i64 {
 }
 
 /// `kryos_tuple_release`'s element kinds for a tuple type (4 bits per element:
-/// 1 str, 2 array, 3 map, 0 anything the release leaves alone).
+/// 1 str, 2 array, 3 map, 4 shared arc, 0 anything the release leaves alone).
 fn tuple_release_kinds(tes: &[MirType]) -> i64 {
     tes.iter().take(16).enumerate().fold(0i64, |acc, (k, t)| {
         let kind = match t {
             MirType::Str => 1,
             MirType::Array(_, _) => 2,
             MirType::Map { .. } => 3,
+            MirType::Shared(_) => 4,
             _ => 0,
         };
         acc | (kind << (k * 4))
@@ -138,6 +139,12 @@ fn remap_tuple_dup_kind(func: &str, args: &[Operand]) -> Option<Vec<Operand>> {
         && matches!(&args[1], Operand::Constant(Constant::Int(k)) if *k == kryos_mir::ir::TUPLE_ELEM_DUP_KIND)
     {
         return Some(vec![args[0].clone(), Operand::Constant(Constant::Int(1))]);
+    }
+    if func == "kryos_array_concat_owned"
+        && args.len() == 3
+        && matches!(&args[2], Operand::Constant(Constant::Int(k)) if *k == kryos_mir::ir::TUPLE_ELEM_DUP_KIND)
+    {
+        return Some(vec![args[0].clone(), args[1].clone(), Operand::Constant(Constant::Int(1))]);
     }
     None
 }
@@ -160,6 +167,16 @@ fn is_string_operand(operand: &Operand, locals: &[kryos_mir::ir::MirLocal]) -> b
 }
 
 /// Element type of an array-typed MIR operand, when statically known.
+fn mir_operand_type<'a>(
+    operand: &Operand,
+    locals: &'a [kryos_mir::ir::MirLocal],
+) -> Option<&'a kryos_mir::ir::MirType> {
+    match operand {
+        Operand::Local(id) => locals.iter().find(|l| l.id == *id).map(|l| &l.ty),
+        _ => None,
+    }
+}
+
 fn array_elem_type<'a>(
     operand: &Operand,
     locals: &'a [kryos_mir::ir::MirLocal],
@@ -494,6 +511,7 @@ pub fn compile_module_with_options(
     // the underlying-function call with `kryos_mutex_lock`/`unlock` on a
     // lock word stored in one extra env slot (see the env-alloc site in
     // `RValue::Closure` codegen).
+    #[allow(clippy::type_complexity)]
     let mut closure_info: BTreeMap<String, (usize, usize, Vec<Option<MirType>>, Option<u32>, bool)> =
         BTreeMap::new();
     for mir_func in &module.functions {
@@ -605,6 +623,12 @@ pub fn compile_module_with_options(
     // These break compile-time recursion when array elements are structs/enums
     // that themselves contain heap fields (e.g. strings inside structs inside arrays).
     let mut type_drop_ids: HashMap<String, FuncId> = HashMap::new();
+    // (wrapper, body) pairs for types that can reach themselves: the wrapper is
+    // the `__kryos_drop_<T>` every caller uses and runs the body through the
+    // runtime's worklist (`kryos_drop_call`), so no chain drops recursively.
+    let mut drop_wrappers: Vec<(FuncId, FuncId)> = Vec::new();
+    let rec_drop_types = kryos_mir::ir::recursive_drop_types(&module.struct_defs, &module.enum_defs);
+    let mut arc_drop_ids: Vec<(String, FuncId)> = Vec::new();
     {
         let call_conv = object_module.isa().default_call_conv();
         let has_heap_fields = |fields: &[(String, MirType)]| -> bool {
@@ -627,9 +651,21 @@ pub fn compile_module_with_options(
                 let drop_name = format!("__kryos_drop_{name}");
                 let mut sig = Signature::new(call_conv);
                 sig.params.push(AbiParam::new(types::I64)); // struct ptr
-                let id = object_module.declare_function(&drop_name, Linkage::Local, &sig)?;
-                type_drop_ids.insert(name.clone(), id);
-                func_ids.insert(drop_name, id);
+                if rec_drop_types.contains(name) {
+                    let bid = object_module.declare_function(
+                        &format!("__kryos_dropb_{name}"),
+                        Linkage::Local,
+                        &sig,
+                    )?;
+                    let wid = object_module.declare_function(&drop_name, Linkage::Local, &sig)?;
+                    type_drop_ids.insert(name.clone(), bid);
+                    drop_wrappers.push((wid, bid));
+                    func_ids.insert(drop_name, wid);
+                } else {
+                    let id = object_module.declare_function(&drop_name, Linkage::Local, &sig)?;
+                    type_drop_ids.insert(name.clone(), id);
+                    func_ids.insert(drop_name, id);
+                }
             }
         }
         for (name, variants) in &module.enum_defs {
@@ -643,6 +679,7 @@ pub fn compile_module_with_options(
                             | MirType::Function { .. }
                             | MirType::Enum(_)
                             | MirType::Shared(_)
+                            | MirType::Tuple(_)
                     )
                 })
             });
@@ -650,10 +687,43 @@ pub fn compile_module_with_options(
                 let drop_name = format!("__kryos_drop_{name}");
                 let mut sig = Signature::new(call_conv);
                 sig.params.push(AbiParam::new(types::I64)); // enum ptr
-                let id = object_module.declare_function(&drop_name, Linkage::Local, &sig)?;
-                type_drop_ids.insert(name.clone(), id);
-                func_ids.insert(drop_name, id);
+                if rec_drop_types.contains(name) {
+                    let bid = object_module.declare_function(
+                        &format!("__kryos_dropb_{name}"),
+                        Linkage::Local,
+                        &sig,
+                    )?;
+                    let wid = object_module.declare_function(&drop_name, Linkage::Local, &sig)?;
+                    type_drop_ids.insert(name.clone(), bid);
+                    drop_wrappers.push((wid, bid));
+                    func_ids.insert(drop_name, wid);
+                } else {
+                    let id = object_module.declare_function(&drop_name, Linkage::Local, &sig)?;
+                    type_drop_ids.insert(name.clone(), id);
+                    func_ids.insert(drop_name, id);
+                }
             }
+        }
+        // `shared T` over a struct/enum: the arc block holds ONE pointer to
+        // the box of T. Its drop function (set at the `arc_alloc`, run when the
+        // last reference is released) releases that box through the drop
+        // helper of T -- without it a released arc never freed its contents
+        // and every value linked through `shared` leaked (LEDGER item 137).
+        // @copy structs are never boxed this way and keep no drop function.
+        let mut names: Vec<&String> = module
+            .struct_defs
+            .keys()
+            .filter(|n| n.as_str() != "Map" && !module.copy_structs.contains(n.as_str()))
+            .chain(module.enum_defs.keys())
+            .collect();
+        names.sort();
+        for name in names {
+            let thunk_name = format!("__kryos_arc_drop_{name}");
+            let mut sig = Signature::new(call_conv);
+            sig.params.push(AbiParam::new(types::I64)); // arc user ptr
+            let id = object_module.declare_function(&thunk_name, Linkage::Local, &sig)?;
+            arc_drop_ids.push((name.clone(), id));
+            func_ids.insert(thunk_name, id);
         }
     }
 
@@ -1481,6 +1551,7 @@ pub fn compile_module_with_options(
             builder.finalize();
         }
 
+        check_value_limit(&cl_func.dfg, &mir_func.name)?;
         let mut ctx = Context::for_function(cl_func);
         if std::env::var("KRYOS_DUMP_IR").is_ok() {
             eprintln!("[kryos-aot] IR for '{}':\n{}", mir_func.name, ctx.func.display());
@@ -1878,11 +1949,19 @@ pub fn compile_module_with_options(
 
             // Load captures from env at offsets 8, 16, ...
             let mut call_args: Vec<cranelift_codegen::ir::Value> = Vec::new();
+            // G4 round 46: a rebound str / array / map capture is passed as
+            // the ADDRESS of its env slot (`heap_capture_addr_slots`).
+            let addr_slots: Vec<u32> = mir_func_map
+                .get(func_name.as_str())
+                .map(|f| f.attributes.heap_capture_addr_slots.clone())
+                .unwrap_or_default();
             for i in 0..*num_captures {
                 let offset = ((i + 1) * 8) as i32;
-                let cap = builder
-                    .ins()
-                    .load(types::I64, MemFlags::new(), env_val, offset);
+                let cap = if addr_slots.contains(&(i as u32)) {
+                    builder.ins().iadd_imm(env_val, offset as i64)
+                } else {
+                    builder.ins().load(types::I64, MemFlags::new(), env_val, offset)
+                };
                 call_args.push(cap);
             }
 
@@ -2062,6 +2141,14 @@ pub fn compile_module_with_options(
             )?;
             func_ids.insert("kryos_array_free_elems".to_string(), id);
         }
+        // Recursive types' drop wrappers run their body through this worklist.
+        if !func_ids.contains_key("kryos_drop_call") {
+            let mut sig = Signature::new(call_conv);
+            sig.params.push(AbiParam::new(types::I64));
+            sig.params.push(AbiParam::new(types::I64));
+            let id = object_module.declare_function("kryos_drop_call", Linkage::Import, &sig)?;
+            func_ids.insert("kryos_drop_call".to_string(), id);
+        }
     }
     for (func_name, (_, _, cap_types, _, _)) in &closure_info {
         if let Some(&dropper_id) = dropper_ids.get(func_name.as_str()) {
@@ -2080,9 +2167,50 @@ pub fn compile_module_with_options(
 
                 let env_ptr = builder.block_params(entry)[0];
 
+                // The same type-directed release a local's scope-end drop uses,
+                // for the captures whose type holds a tuple at any depth (the
+                // one-level helpers below stop at the first tuple).
+                let dropper_fn = MirFunction {
+                    name: format!("{func_name}_drop"),
+                    params: Vec::new(),
+                    ret_ty: MirType::Void,
+                    blocks: Vec::new(),
+                    locals: Vec::new(),
+                    attributes: Default::default(),
+                    source_file: None,
+                    source_line: 0,
+                };
+                let mut dropper_tr = FuncTranslator {
+                    mir_func: &dropper_fn,
+                    variables: HashMap::new(),
+                    blocks: HashMap::new(),
+                    func_refs: HashMap::new(),
+                    func_ids: &func_ids,
+                    string_counter: &mut global_str_counter,
+                    string_constants: &mut global_string_constants,
+                    struct_defs: &module.struct_defs,
+                    enum_defs: &module.enum_defs,
+                    borrow_slots: HashMap::new(),
+                    mir_module_trait_methods: &module.trait_vtables,
+                    next_is_mir_exc_check: false,
+                    copy_structs: &module.copy_structs,
+                    user_func_names: &user_func_names,
+                    closure_needs_lock: &closure_needs_lock_set,
+                    owned_copy_locals: HashSet::new(),
+                    exc_exit_block: None,
+                    exc_slots: HashMap::new(),
+                };
+
                 // Free each heap-typed capture at offset (i+1)*8.
                 for (i, cap_ty) in cap_types.iter().enumerate() {
                     let offset = ((i + 1) * 8) as i32;
+                    if let Some(ct) = cap_ty {
+                        if ty_holds_tuple(ct) {
+                            let val = builder.ins().load(types::I64, MemFlags::new(), env_ptr, offset);
+                            emit_drop_for_value(val, ct, &mut builder, &mut dropper_tr, &mut object_module)?;
+                            continue;
+                        }
+                    }
                     // A tuple capture is the fresh copy MIR made for the env:
                     // release its str/array/map elements and the tuple.
                     if let Some(MirType::Tuple(tes)) = cap_ty {
@@ -2198,7 +2326,32 @@ pub fn compile_module_with_options(
             let entry = builder.create_block();
             builder.append_block_params_for_function_params(entry);
             builder.switch_to_block(entry);
-            let ptr = builder.block_params(entry)[0];
+            let ptr0 = builder.block_params(entry)[0];
+
+            // A self-recursive enum (`Cons(i64, L)`) is dropped by a loop, not
+            // by recursion: the last self-typed field of the active variant is
+            // carried to the next iteration as a block param, so a 1M-node
+            // list drops in constant stack instead of overflowing it (A9).
+            let self_rec = !module.struct_defs.contains_key(type_name)
+                && module.enum_defs.get(type_name).is_some_and(|vs| {
+                    vs.iter().any(|v| {
+                        v.fields
+                            .iter()
+                            .any(|f| matches!(f, MirType::Enum(n) if n == type_name))
+                    })
+                });
+            let mut loop_blk = None;
+            let mut next_param = None;
+            let ptr = if self_rec {
+                let lb = builder.create_block();
+                builder.append_block_param(lb, types::I64);
+                builder.ins().jump(lb, &[ptr0]);
+                builder.switch_to_block(lb);
+                loop_blk = Some(lb);
+                builder.block_params(lb)[0]
+            } else {
+                ptr0
+            };
 
             // Shared-ownership bail-out. A struct box can be referenced by more
             // than one owner (an array-of-structs dup shares its elements), and
@@ -2233,6 +2386,33 @@ pub fn compile_module_with_options(
                             .find(|(n, _, _)| n == field_name)
                             .map(|(_, off, _)| *off as i32);
                         if let Some(offset) = field_offset {
+                            if field_needs_typed_drop(field_ty) {
+                                let field_val =
+                                    builder.ins().load(types::I64, MemFlags::new(), ptr, offset);
+                                let helper_fn = dummy_helper_fn(type_name);
+                                let mut tr = FuncTranslator {
+                                    mir_func: &helper_fn,
+                                    variables: HashMap::new(),
+                                    blocks: HashMap::new(),
+                                    func_refs: HashMap::new(),
+                                    func_ids: &func_ids,
+                                    string_counter: &mut global_str_counter,
+                                    string_constants: &mut global_string_constants,
+                                    struct_defs: &module.struct_defs,
+                                    enum_defs: &module.enum_defs,
+                                    borrow_slots: HashMap::new(),
+                                    mir_module_trait_methods: &module.trait_vtables,
+                                    next_is_mir_exc_check: false,
+                                    copy_structs: &module.copy_structs,
+                                    user_func_names: &user_func_names,
+                                    closure_needs_lock: &closure_needs_lock_set,
+                                    owned_copy_locals: HashSet::new(),
+                                    exc_exit_block: None,
+                                    exc_slots: HashMap::new(),
+                                };
+                                emit_drop_for_value(field_val, field_ty, &mut builder, &mut tr, &mut object_module)?;
+                                continue;
+                            }
                             if let MirType::Tuple(tes) = field_ty {
                                 let kinds = tes.iter().take(16).enumerate().fold(0i64, |acc, (i, t)| {
                                     let k = match t {
@@ -2315,6 +2495,10 @@ pub fn compile_module_with_options(
                 // Enum drop: load tag, dispatch per-variant, free fields.
                 let tag = builder.ins().load(types::I64, MemFlags::new(), ptr, 0);
                 let merge_block = builder.create_block();
+                let no_next = builder.ins().iconst(types::I64, 0);
+                if self_rec {
+                    builder.append_block_param(merge_block, types::I64);
+                }
 
                 for (idx, variant) in variants.iter().enumerate() {
                     let droppable_fields: Vec<(usize, &MirType)> = variant
@@ -2330,6 +2514,7 @@ pub fn compile_module_with_options(
                                     | MirType::Function { .. }
                                     | MirType::Enum(_)
                                     | MirType::Shared(_)
+                                    | MirType::Tuple(_)
                             )
                         })
                         .collect();
@@ -2350,10 +2535,58 @@ pub fn compile_module_with_options(
                     builder.seal_block(variant_block);
 
                     builder.switch_to_block(variant_block);
+                    let defer_fi = if self_rec {
+                        droppable_fields
+                            .iter()
+                            .rev()
+                            .find(|(_, t)| matches!(t, MirType::Enum(n) if n == type_name))
+                            .map(|(i, _)| *i)
+                    } else {
+                        None
+                    };
+                    let mut deferred = no_next;
                     for (field_idx, field_ty) in &droppable_fields {
                         let offset = ((*field_idx + 1) * 8) as i32;
                         let field_val =
                             builder.ins().load(types::I64, MemFlags::new(), ptr, offset);
+                        if defer_fi == Some(*field_idx) {
+                            deferred = field_val;
+                            continue;
+                        }
+                        if field_needs_typed_drop(field_ty) {
+                            let helper_fn = dummy_helper_fn(type_name);
+                            let mut tr = FuncTranslator {
+                                mir_func: &helper_fn,
+                                variables: HashMap::new(),
+                                blocks: HashMap::new(),
+                                func_refs: HashMap::new(),
+                                func_ids: &func_ids,
+                                string_counter: &mut global_str_counter,
+                                string_constants: &mut global_string_constants,
+                                struct_defs: &module.struct_defs,
+                                enum_defs: &module.enum_defs,
+                                borrow_slots: HashMap::new(),
+                                mir_module_trait_methods: &module.trait_vtables,
+                                next_is_mir_exc_check: false,
+                                copy_structs: &module.copy_structs,
+                                user_func_names: &user_func_names,
+                                closure_needs_lock: &closure_needs_lock_set,
+                                owned_copy_locals: HashSet::new(),
+                                exc_exit_block: None,
+                                exc_slots: HashMap::new(),
+                            };
+                            emit_drop_for_value(field_val, field_ty, &mut builder, &mut tr, &mut object_module)?;
+                            continue;
+                        }
+                        if let MirType::Tuple(tes) = *field_ty {
+                            // A tuple payload is a refcounted handle the variant
+                            // owns one reference to.
+                            let kv = builder.ins().iconst(types::I64, tuple_release_kinds(tes));
+                            let fid = func_ids["kryos_tuple_release"];
+                            let fref = object_module.declare_func_in_func(fid, builder.func);
+                            builder.ins().call(fref, &[field_val, kv]);
+                            continue;
+                        }
                         if let MirType::Array(elem, _) = *field_ty {
                             emit_helper_array_field_free(
                                 &mut builder,
@@ -2385,14 +2618,25 @@ pub fn compile_module_with_options(
                         let fref = object_module.declare_func_in_func(fid, builder.func);
                         builder.ins().call(fref, &[field_val]);
                     }
-                    builder.ins().jump(merge_block, &[]);
+                    if self_rec {
+                        builder.ins().jump(merge_block, &[deferred]);
+                    } else {
+                        builder.ins().jump(merge_block, &[]);
+                    }
 
                     builder.switch_to_block(skip_block);
                     builder.seal_block(skip_block);
                 }
-                builder.ins().jump(merge_block, &[]);
+                if self_rec {
+                    builder.ins().jump(merge_block, &[no_next]);
+                } else {
+                    builder.ins().jump(merge_block, &[]);
+                }
                 builder.seal_block(merge_block);
                 builder.switch_to_block(merge_block);
+                if self_rec {
+                    next_param = Some(builder.block_params(merge_block)[0]);
+                }
             }
 
             // Free the struct/enum allocation itself. Header-aware: bails out if
@@ -2401,6 +2645,11 @@ pub fn compile_module_with_options(
             let free_ref = object_module.declare_func_in_func(free_id, builder.func);
             builder.ins().call(free_ref, &[ptr]);
 
+            if let (Some(lb), Some(nx)) = (loop_blk, next_param) {
+                let done_blk = builder.create_block();
+                builder.ins().brif(nx, lb, &[nx], done_blk, &[]);
+                builder.switch_to_block(done_blk);
+            }
             builder.ins().return_(&[]);
             builder.seal_all_blocks();
             builder.finalize();
@@ -2409,6 +2658,70 @@ pub fn compile_module_with_options(
         let mut ctx = Context::for_function(cl_func);
         object_module
             .define_function(drop_id, &mut ctx)
+            .map_err(CodegenError::Module)?;
+    }
+
+    // Drop wrappers of self-reaching types: `__kryos_drop_<T>(p)` is
+    // `kryos_drop_call(p, &__kryos_dropb_<T>)`, which runs the body and any
+    // child drops it triggers from a worklist instead of the native stack.
+    for (wrapper_id, body_id) in drop_wrappers {
+        let call_conv = object_module.isa().default_call_conv();
+        let mut sig = Signature::new(call_conv);
+        sig.params.push(AbiParam::new(types::I64));
+        let mut cl_func =
+            Function::with_name_signature(UserFuncName::user(0, wrapper_id.as_u32()), sig);
+        {
+            let mut builder = FunctionBuilder::new(&mut cl_func, &mut fb_ctx);
+            let entry = builder.create_block();
+            builder.append_block_params_for_function_params(entry);
+            builder.switch_to_block(entry);
+            let p = builder.block_params(entry)[0];
+            let body_ref = object_module.declare_func_in_func(body_id, builder.func);
+            let body_addr = builder.ins().func_addr(types::I64, body_ref);
+            let call_ref =
+                object_module.declare_func_in_func(func_ids["kryos_drop_call"], builder.func);
+            builder.ins().call(call_ref, &[p, body_addr]);
+            builder.ins().return_(&[]);
+            builder.seal_all_blocks();
+            builder.finalize();
+        }
+        let mut ctx = Context::for_function(cl_func);
+        object_module
+            .define_function(wrapper_id, &mut ctx)
+            .map_err(CodegenError::Module)?;
+    }
+
+    // Arc drop thunks: load the box pointer the arc block holds and release
+    // it through the type's drop helper (a plain free when the type has no
+    // heap fields).
+    for (type_name, thunk_id) in &arc_drop_ids {
+        let call_conv = object_module.isa().default_call_conv();
+        let mut sig = Signature::new(call_conv);
+        sig.params.push(AbiParam::new(types::I64));
+        let mut cl_func =
+            Function::with_name_signature(UserFuncName::user(0, thunk_id.as_u32()), sig);
+        {
+            let mut builder = FunctionBuilder::new(&mut cl_func, &mut fb_ctx);
+            let entry = builder.create_block();
+            builder.append_block_params_for_function_params(entry);
+            builder.switch_to_block(entry);
+            let slot = builder.block_params(entry)[0];
+            let boxed = builder.ins().load(types::I64, MemFlags::new(), slot, 0);
+            let helper = format!("__kryos_drop_{type_name}");
+            let target = if func_ids.contains_key(&helper) {
+                func_ids[&helper]
+            } else {
+                func_ids["kryos_free"]
+            };
+            let target_ref = object_module.declare_func_in_func(target, builder.func);
+            builder.ins().call(target_ref, &[boxed]);
+            builder.ins().return_(&[]);
+            builder.seal_all_blocks();
+            builder.finalize();
+        }
+        let mut ctx = Context::for_function(cl_func);
+        object_module
+            .define_function(*thunk_id, &mut ctx)
             .map_err(CodegenError::Module)?;
     }
 
@@ -2709,8 +3022,6 @@ struct FuncTranslator<'a> {
     /// keep the net, so a pending exception propagates immediately rather
     /// than being misattributed to a later unrelated try/catch.
     next_is_mir_exc_check: bool,
-    /// Emit overflow checks for integer arithmetic.
-    checked_arithmetic: bool,
     /// Structs annotated with `@copy` - assignment deep-copies the struct.
     copy_structs: &'a HashSet<String>,
     /// Names of functions defined by the user (or imported user modules).
@@ -2724,6 +3035,19 @@ struct FuncTranslator<'a> {
     /// alloc) below; the thunk-body loop that acquires/releases the lock
     /// lives in the module-level compile function, not here.
     closure_needs_lock: &'a HashSet<String>,
+    /// `@copy` struct locals that solely own their value (see
+    /// `kryos_mir::copy_own`): their scope-exit `Drop` really frees it.
+    owned_copy_locals: HashSet<u32>,
+    /// The function's one exception early-return block (Z15), created by the
+    /// first pending-exception check and filled once by `translate_function`.
+    /// Its body is the same at every check site, so emitting it per site grew
+    /// a function quadratically (sites x droppable locals) until a ~1600-line
+    /// `main` overflowed Cranelift's value numbering.
+    exc_exit_block: Option<cranelift_codegen::ir::Block>,
+    /// Z15: the stack slot mirroring each local the exception early-return
+    /// block drops. The block loads them, so it takes no SSA block parameter
+    /// per local (sites x locals jump arguments was still quadratic).
+    exc_slots: HashMap<u32, cranelift_codegen::ir::StackSlot>,
 }
 
 /// Deep-copy an `@copy` struct value `val` into a freshly calloc'd block,
@@ -3137,7 +3461,9 @@ pub fn translate_function<M: Module>(
     string_counter: &mut u32,
     string_constants: &mut HashMap<String, DataId>,
     trait_vtables: &HashMap<(String, String), Vec<String>>,
-    checked_arithmetic: bool,
+    // v1.4: integer `+ - *`, negation and shifts always trap on overflow
+    // (`emit_checked_int_op`), so this option no longer changes the code.
+    _checked_arithmetic: bool,
     copy_structs: &HashSet<String>,
     user_func_names: &HashSet<String>,
     closure_needs_lock: &HashSet<String>,
@@ -3156,10 +3482,12 @@ pub fn translate_function<M: Module>(
         borrow_slots: HashMap::new(),
         mir_module_trait_methods: trait_vtables,
         next_is_mir_exc_check: false,
-        checked_arithmetic,
         copy_structs,
         user_func_names,
         closure_needs_lock,
+        owned_copy_locals: kryos_mir::copy_own::owned_copy_locals(mir_func, copy_structs, struct_defs),
+        exc_exit_block: None,
+        exc_slots: HashMap::new(),
     };
 
     // Create Cranelift blocks for each MIR basic block.
@@ -3282,6 +3610,50 @@ pub fn translate_function<M: Module>(
             builder.def_var(var, zero);
         }
     }
+    let has_exc_checks = mir_func.blocks.iter().any(|bb| {
+        bb.instructions.iter().any(|i| matches!(i, Instruction::Assign { value, .. } if call_needs_exc_check(value)))
+    });
+    if has_exc_checks {
+        for (id, _) in exception_cleanup_locals(&translator) {
+            let slot = builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+                cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+                8,
+                3,
+            ));
+            let zero = builder.ins().iconst(types::I64, 0);
+            builder.ins().stack_store(zero, slot, 0);
+            translator.exc_slots.insert(id, slot);
+        }
+    }
+
+    // Ownership round U: every address-taken local gets its borrow slot up
+    // front, holding the local's entry value, so each definition of it in any
+    // block (in whatever order blocks are translated) keeps the slot current.
+    for bb in &mir_func.blocks {
+        for instr in &bb.instructions {
+            if let Instruction::Assign { value: RValue::AddrOf { local, .. }, .. } = instr {
+                if translator.borrow_slots.contains_key(&local.0) {
+                    continue;
+                }
+                let Some(&var) = translator.variables.get(&local.0) else { continue };
+                let cl_ty = mir_func
+                    .locals
+                    .iter()
+                    .find(|l| l.id == *local)
+                    .and_then(|l| mir_type_to_cl(&l.ty).ok().flatten())
+                    .unwrap_or(types::I64);
+                let slot_size = if cl_ty == types::I128 { 16 } else { 8 };
+                let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    slot_size,
+                    0,
+                ));
+                let cur = builder.use_var(var);
+                builder.ins().stack_store(cur, slot, 0);
+                translator.borrow_slots.insert(local.0, slot);
+            }
+        }
+    }
 
     // Emit trace_enter at the start of the function for stack trace support.
     emit_trace_enter(mir_func, builder, &mut translator, module)?;
@@ -3303,6 +3675,10 @@ pub fn translate_function<M: Module>(
         let cl_block = translator.blocks[&bb.id.0];
         builder.switch_to_block(cl_block);
         translate_block_body(bb, builder, &mut translator, module)?;
+        check_value_limit(&builder.func.dfg, &mir_func.name)?;
+    }
+    if let Some(b) = translator.exc_exit_block {
+        emit_exception_exit_block(b, builder, &mut translator, module)?;
     }
 
     Ok(())
@@ -3420,6 +3796,7 @@ fn translate_instruction<M: Module>(
                     val
                 };
                 builder.def_var(var, coerced);
+                mirror_exc_slot(builder, translator, dest.0, coerced);
             }
 
             // After a function call, reload all borrowed locals from their
@@ -3437,6 +3814,7 @@ fn translate_instruction<M: Module>(
                             .unwrap_or(types::I64);
                         let reloaded = builder.ins().stack_load(cl_ty, slot, 0);
                         builder.def_var(var, reloaded);
+                        mirror_exc_slot(builder, translator, local_id, reloaded);
                     }
                 }
             }
@@ -3456,36 +3834,7 @@ fn translate_instruction<M: Module>(
                 // call that can throw and return normally, so it must still
                 // get the post-call check. See the matching comment on
                 // `is_unwind_source` in kryos-mir/src/lower.rs.
-                let should_check = match value {
-                    RValue::Call { func, args } => {
-                        let true_assert_eq_intrinsic = func == "assert_eq" && args.len() == 2;
-                        !func.starts_with("kryos_")
-                            && !true_assert_eq_intrinsic
-                            && !matches!(
-                                func.as_str(),
-                                "println"
-                                    | "print"
-                                    | "eprintln"
-                                    | "sleep"
-                                    | "sleep_ms"
-                                    | "sqrt"
-                                    | "floor"
-                                    | "ceil"
-                                    | "round"
-                                    | "abs"
-                                    | "min"
-                                    | "max"
-                                    | "assert"
-                                    | "panic"
-                                    | "len"
-                                    | "range"
-                                    | "to_string"
-                                    | "exit"
-                            )
-                    }
-                    RValue::CallIndirect { .. } | RValue::VtableCall { .. } => true,
-                    _ => false,
-                };
+                let should_check = call_needs_exc_check(value);
                 if should_check {
                     let check_ref = ensure_func_ref_with_args(
                         "kryos_exception_check",
@@ -3500,62 +3849,19 @@ fn translate_instruction<M: Module>(
                     let zero = builder.ins().iconst(types::I64, 0);
                     let is_pending = builder.ins().icmp(IntCC::NotEqual, has_exc, zero);
 
-                    let exc_return_block = builder.create_block();
+                    let exc_return_block = match translator.exc_exit_block {
+                        Some(b) => b,
+                        None => {
+                            let b = builder.create_block();
+                            translator.exc_exit_block = Some(b);
+                            b
+                        }
+                    };
                     let continue_block = builder.create_block();
 
                     builder
                         .ins()
                         .brif(is_pending, exc_return_block, &[], continue_block, &[]);
-
-                    // Early-return block: drop live locals, emit trace_exit,
-                    // and return a default value to propagate the exception
-                    // up the call stack. In `main` there is nowhere left to
-                    // unwind to - report the uncaught exception instead.
-                    builder.switch_to_block(exc_return_block);
-                    builder.seal_block(exc_return_block);
-                    // LEDGER item 21: this early-return path is synthesized
-                    // here in codegen, never as a MIR `Terminator::Return`
-                    // block, so the normal-return epilogue in
-                    // kryos-mir/src/lower.rs never gets a chance to insert
-                    // its mutated-scalar-capture `StoreDeref` write-backs
-                    // into it. Replay them here so a capture mutated before
-                    // a `throw` mid-body persists into the closure's box
-                    // instead of silently reverting on the closure's next
-                    // call.
-                    let scalar_writeback_pairs = translator
-                        .mir_func
-                        .attributes
-                        .mutated_scalar_writeback_pairs
-                        .clone();
-                    for (ptr_id, value_id) in scalar_writeback_pairs {
-                        let ptr_val = translate_operand(
-                            &Operand::Local(LocalId(ptr_id)),
-                            builder,
-                            translator,
-                            module,
-                        )?;
-                        let val = translate_operand(
-                            &Operand::Local(LocalId(value_id)),
-                            builder,
-                            translator,
-                            module,
-                        )?;
-                        builder.ins().store(MemFlags::new(), val, ptr_val, 0);
-                    }
-                    emit_report_uncaught_if_main(builder, translator, module)?;
-                    emit_exception_cleanup_drops(builder, translator, module)?;
-                    emit_trace_exit(builder, translator, module)?;
-                    if builder.func.signature.returns.is_empty() {
-                        builder.ins().return_(&[]);
-                    } else {
-                        let ret_ty = builder.func.signature.returns[0].value_type;
-                        let default_ret = if is_float_type(ret_ty) {
-                            builder.ins().f64const(0.0)
-                        } else {
-                            builder.ins().iconst(ret_ty, 0)
-                        };
-                        builder.ins().return_(&[default_ret]);
-                    }
 
                     // Continue normal execution.
                     builder.switch_to_block(continue_block);
@@ -3629,6 +3935,14 @@ fn translate_instruction<M: Module>(
                             // churn is absorbed by the type-stable pools.
                             if !translator.copy_structs.contains(sname) {
                                 emit_drop_for_value(val, ty, builder, translator, module)?;
+                            } else if translator.owned_copy_locals.contains(&local.0) {
+                                // The sole owner of its value (copy_own): a
+                                // copy is a deep copy, so nothing else points
+                                // at this box or its str fields.
+                                emit_drop_for_value(val, ty, builder, translator, module)?;
+                                let zero = builder.ins().iconst(types::I64, 0);
+                                builder.def_var(var, zero);
+                                mirror_exc_slot(builder, translator, local.0, zero);
                             }
                         }
                         kryos_mir::ir::MirType::Enum(_) => {
@@ -3655,6 +3969,16 @@ fn translate_instruction<M: Module>(
                         }
                         _ => {}
                     }
+                    // G3-N8: the local is dead and its value released; the
+                    // exception exit block must not release it again. Its
+                    // cleanup slot (only present in a function with exception
+                    // checks) still held the freed pointer, so a block-scoped
+                    // local dropped at its scope end was freed twice by a
+                    // later throw. Normal-path SSA values are untouched.
+                    if translator.exc_slots.contains_key(&local.0) {
+                        let zero = builder.ins().iconst(types::I64, 0);
+                        mirror_exc_slot(builder, translator, local.0, zero);
+                    }
                 }
             }
         }
@@ -3666,9 +3990,11 @@ fn translate_instruction<M: Module>(
             // are a defensive no-op (never emitted by lower.rs today).
             // Also a replaced TUPLE array element, and a replaced array of
             // tuples (type-directed like the rest; both are plain handles).
-            if matches!(ty, MirType::Struct(_) | MirType::Enum(_))
+            // A replaced map too (lower.rs `type_array_releases`): its typed
+            // drop releases the keys and values the untyped release left.
+            if matches!(ty, MirType::Struct(_) | MirType::Enum(_) | MirType::Map { .. })
                 || kryos_mir::ir::tuple_array_elem_releasable(ty)
-                || matches!(ty, MirType::Array(e, _) if kryos_mir::ir::tuple_array_elem_releasable(e))
+                || matches!(ty, MirType::Array(e, _) if kryos_mir::ir::array_overwrite_elem_releasable(e))
             {
                 if let Some(&old_var) = translator.variables.get(&old.0) {
                     let old_val = builder.use_var(old_var);
@@ -3871,60 +4197,24 @@ fn translate_instruction<M: Module>(
             // `__coopspawn_`) route to the cooperative executor so that
             // `await` / `coop_yield` inside them interleave with other tasks,
             // instead of `kryos_spawn`'s truly-parallel OS thread.
-            if func.starts_with("__coopspawn_") {
-                // Pack ALL captures into a stack slot and pass (fn_ptr,
-                // args_ptr, count) - the coop executor copies them into an
-                // owned Vec and unpacks by arity, same as kryos_spawn. The
-                // old path threaded only args[0], so a task capturing 2+
-                // variables got garbage for the rest (backlog #114).
-                let coop_ref =
-                    ensure_func_ref_with_args("kryos_coop_spawn", builder, translator, module, 3)?;
-                if args.is_empty() {
-                    let null_ptr = builder.ins().iconst(types::I64, 0);
-                    let zero = builder.ins().iconst(types::I64, 0);
-                    builder.ins().call(coop_ref, &[fn_ptr, null_ptr, zero]);
-                    return Ok(());
-                }
-                let slot_size = (args.len() * 8) as u32;
-                let slot = builder.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    slot_size,
-                    0,
-                ));
-                let args_ptr = builder.ins().stack_addr(types::I64, slot, 0);
-                for (i, arg_op) in args.iter().enumerate() {
-                    let val = translate_operand(arg_op, builder, translator, module)?;
-                    // The task runs later, inside coop_run(), after this frame
-                    // has dropped its locals: a struct box handed over raw was
-                    // freed before the task read it (`coop_spawn(work(s))`
-                    // printed another struct's fields). Give the task its own
-                    // owner now. (The OS-thread path below deep-copies.)
-                    let is_struct = matches!(arg_op, Operand::Local(id) if translator
-                        .mir_func
-                        .locals
-                        .iter()
-                        .any(|l| l.id == *id && matches!(l.ty, MirType::Struct(_) | MirType::Enum(_))));
-                    if is_struct {
-                        let r = ensure_func_ref_with_args(
-                            "kryos_struct_retain", builder, translator, module, 1,
-                        )?;
-                        builder.ins().call(r, &[val]);
-                    }
-                    builder
-                        .ins()
-                        .store(MemFlags::new(), val, args_ptr, (i * 8) as i32);
-                }
-                let count = builder.ins().iconst(types::I64, args.len() as i64);
-                builder.ins().call(coop_ref, &[fn_ptr, args_ptr, count]);
-                return Ok(());
-            }
+            // G4 round 30: a cooperative task (`coop_spawn`, `__coopspawn_`)
+            // takes its captures exactly like an OS-thread spawn (the LLVM
+            // backend already did): it runs inside `coop_run`, after the
+            // spawning function may have returned and freed its locals, so a
+            // str / array / map handed over raw was read (and written) after
+            // free on this backend only.
+            let spawn_target = if func.starts_with("__coopspawn_") {
+                "kryos_coop_spawn"
+            } else {
+                "kryos_spawn"
+            };
 
             if args.is_empty() {
                 // Zero args: kryos_spawn(fn_ptr, null, 0)
                 let null_ptr = builder.ins().iconst(types::I64, 0);
                 let zero = builder.ins().iconst(types::I64, 0);
                 let spawn_ref =
-                    ensure_func_ref_with_args("kryos_spawn", builder, translator, module, 3)?;
+                    ensure_func_ref_with_args(spawn_target, builder, translator, module, 3)?;
                 builder.ins().call(spawn_ref, &[fn_ptr, null_ptr, zero]);
             } else {
                 // Pack args into a stack slot: [arg0, arg1, ...]
@@ -3965,20 +4255,11 @@ fn translate_instruction<M: Module>(
                             // header clone: the parent's elem-typed release of
                             // its own array could otherwise free element
                             // strings/arrays the spawned OS thread still reads.
-                            let elem_kind: i64 = match elem.as_ref() {
-                                MirType::Str => 1,
-                                MirType::Array(_, _) => 2,
-                                MirType::Map { .. } => 3,
-                                // A dup of an array of STRUCTS is a header clone that
-                                // shares the element boxes, so the copy must add an
-                                // owner or the source's element-free releases boxes the
-                                // copy still points at.
-                                MirType::Struct(_) => 4,
-                                // A tuple element (a refcounted array): the copy
-                                // retains it, the parent releases its own.
-                                t @ MirType::Tuple(_) => array_dup_kind(t),
-                                _ => 0,
-                            };
+                            // `kryos_array_dup`'s own encoding (1 = str/array/map
+                            // header, 4 = struct box). G4 round 7: this used 2 for an
+                            // array element (an ARC-box retain on an array header)
+                            // and 3 for a map element (no retain at all).
+                            let elem_kind: i64 = array_dup_kind(elem.as_ref());
                             let f = ensure_func_ref_with_args(
                                 "kryos_array_dup",
                                 builder,
@@ -4008,7 +4289,7 @@ fn translate_instruction<M: Module>(
                                     // owner or the source's element-free releases boxes the
                                     // copy still points at.
                                     MirType::Struct(_) => 4,
-                                    MirType::Function { .. } => 5,
+                                    MirType::Function { .. } | MirType::Shared(_) => 5,
                                     _ => 0,
                                 }
                             };
@@ -4102,7 +4383,7 @@ fn translate_instruction<M: Module>(
 
                 let count = builder.ins().iconst(types::I64, args.len() as i64);
                 let spawn_ref =
-                    ensure_func_ref_with_args("kryos_spawn", builder, translator, module, 3)?;
+                    ensure_func_ref_with_args(spawn_target, builder, translator, module, 3)?;
                 builder.ins().call(spawn_ref, &[fn_ptr, args_ptr, count]);
             }
         }
@@ -4194,6 +4475,7 @@ fn translate_instruction<M: Module>(
             let result = builder.inst_results(call)[0];
             let var = translator.variables[&dest.0];
             builder.def_var(var, result);
+            mirror_exc_slot(builder, translator, dest.0, result);
         }
         Instruction::ActorSpawn {
             dest,
@@ -4211,6 +4493,7 @@ fn translate_instruction<M: Module>(
             let result = builder.inst_results(call)[0];
             let var = translator.variables[&dest.0];
             builder.def_var(var, result);
+            mirror_exc_slot(builder, translator, dest.0, result);
         }
         Instruction::ActorSend {
             actor,
@@ -4340,6 +4623,7 @@ fn translate_instruction<M: Module>(
                 .load(load_ty, MemFlags::new(), ptr_val, offset_bytes);
             let var = translator.variables[&dest.0];
             builder.def_var(var, loaded);
+            mirror_exc_slot(builder, translator, dest.0, loaded);
         }
         Instruction::ActorStateStore {
             state_ptr,
@@ -4529,6 +4813,8 @@ fn translate_rvalue<M: Module>(
         RValue::BinOp { op, left, right } => {
             let mut lhs = translate_operand(left, builder, translator, module)?;
             let mut rhs = translate_operand(right, builder, translator, module)?;
+            let lhs_bits0 = builder.func.dfg.value_type(lhs).bits();
+            let rhs_bits0 = builder.func.dfg.value_type(rhs).bits();
             let lhs_ty = type_of_operand_hint(left, &translator.mir_func.locals);
             let rhs_ty = type_of_operand_hint(right, &translator.mir_func.locals);
             let is_float = is_float_type(lhs_ty);
@@ -4742,15 +5028,37 @@ fn translate_rvalue<M: Module>(
                 }
             }
 
-            let val = translate_binop(
-                *op,
-                lhs,
-                rhs,
-                is_float,
-                is_unsigned,
-                builder,
-                translator.checked_arithmetic,
-            )?;
+            if !is_float
+                && !is_string
+                && matches!(op, MirBinOp::Add | MirBinOp::Sub | MirBinOp::Mul | MirBinOp::Shl | MirBinOp::Shr)
+            {
+                // v1.4 decision 2: integer `+ - *` trap on overflow and a shift by
+                // the width or more traps, at the type the result is held in.
+                let lhs_unsigned_k = is_unsigned_operand(left, &translator.mir_func.locals);
+                let rhs_unsigned_k = is_unsigned_operand(right, &translator.mir_func.locals);
+                let op_unsigned = if lhs_bits0 > rhs_bits0 {
+                    lhs_unsigned_k
+                } else if rhs_bits0 > lhs_bits0 {
+                    rhs_unsigned_k
+                } else {
+                    lhs_unsigned_k || rhs_unsigned_k
+                };
+                let dest_shape = dest
+                    .and_then(|d| translator.mir_func.locals.iter().find(|l| l.id == d))
+                    .and_then(|l| mir_int_shape_cl(&l.ty));
+                // Two constants carry no signedness of their own: the slot's decides
+                // (`9223372036854775808 + 7` into a u64).
+                let op_unsigned = match dest_shape {
+                    Some((_, du)) if matches!(left, Operand::Constant(_)) && matches!(right, Operand::Constant(_)) => du,
+                    _ => op_unsigned,
+                };
+                let val = emit_checked_int_op(
+                    *op, lhs, rhs, lhs_bits0, op_unsigned, dest_shape, builder, translator, module,
+                )?;
+                return Ok(Some(val));
+            }
+
+            let val = translate_binop(*op, lhs, rhs, is_float, is_unsigned, builder, false)?;
             Ok(Some(val))
         }
 
@@ -4759,6 +5067,20 @@ fn translate_rvalue<M: Module>(
             let val_ty = type_of_operand_hint(operand, &translator.mir_func.locals);
             let is_float = is_float_type(val_ty);
 
+            if *op == MirUnOp::Neg && !is_float && builder.func.dfg.value_type(val).is_int() {
+                // v1.4 decision 2: negating MIN of a signed type, or any nonzero
+                // unsigned value, traps.
+                let vt = builder.func.dfg.value_type(val);
+                let unsigned = is_unsigned_operand(operand, &translator.mir_func.locals);
+                let bits = vt.bits();
+                let bad = if unsigned {
+                    builder.ins().icmp_imm(IntCC::NotEqual, val, 0)
+                } else {
+                    let min = if bits >= 64 { i64::MIN } else { -(1i64 << (bits - 1)) };
+                    builder.ins().icmp_imm(IntCC::Equal, val, min)
+                };
+                emit_overflow_trap_if(bad, 3, i64::from(bits), unsigned, builder, translator, module)?;
+            }
             let result = translate_unop(*op, val, is_float, val_ty, builder)?;
             Ok(Some(result))
         }
@@ -4993,7 +5315,17 @@ fn translate_rvalue<M: Module>(
                     };
                     return Ok(Some(result));
                 } else if func == "abs" {
-                    // Integer abs: if val < 0 then -val else val.
+                    // Integer abs: if val < 0 then -val else val. An unsigned value is its
+                    // own magnitude; the minimum of a signed type traps (v1.4 decision 2).
+                    if is_unsigned_operand(&args[0], &translator.mir_func.locals) {
+                        // zero-extended to the i64 result (a sign extension made u8 200 -56)
+                        let v = if val_ty.bits() < 64 { builder.ins().uextend(types::I64, val) } else { val };
+                        return Ok(Some(v));
+                    }
+                    let bits = val_ty.bits();
+                    let min = if bits >= 64 { i64::MIN } else { -(1i64 << (bits - 1)) };
+                    let bad = builder.ins().icmp_imm(IntCC::Equal, val, min);
+                    emit_overflow_trap_if(bad, 6, i64::from(bits), false, builder, translator, module)?;
                     let zero = builder.ins().iconst(val_ty, 0);
                     let neg = builder.ins().ineg(val);
                     let is_neg = builder.ins().icmp(IntCC::SignedLessThan, val, zero);
@@ -5031,10 +5363,16 @@ fn translate_rvalue<M: Module>(
                     let result = builder.ins().select(a_nan, b, r1);
                     return Ok(Some(result));
                 } else {
-                    let cmp = if func == "min" {
-                        IntCC::SignedLessThan
-                    } else {
-                        IntCC::SignedGreaterThan
+                    // `u64` operands compare unsigned (the 64-bit slot is the same
+                    // register as an `i64`'s, so only the MIR type tells them apart).
+                    let unsigned = args.iter().any(|x| {
+                        matches!(mir_operand_type(x, &translator.mir_func.locals), Some(kryos_mir::ir::MirType::U64))
+                    });
+                    let cmp = match (func == "min", unsigned) {
+                        (true, false) => IntCC::SignedLessThan,
+                        (false, false) => IntCC::SignedGreaterThan,
+                        (true, true) => IntCC::UnsignedLessThan,
+                        (false, true) => IntCC::UnsignedGreaterThan,
                     };
                     let cond = builder.ins().icmp(cmp, a, b);
                     let result = builder.ins().select(cond, a, b);
@@ -5415,6 +5753,7 @@ fn translate_rvalue<M: Module>(
                 "buf_write_to_file" => ("kryos_buf_write_to_file", 2),
                 "buf_free" => ("kryos_buf_free", 1),
                 "exit" => ("kryos_builtin_exit", 1),
+                "abort" => ("kryos_builtin_abort", 0),
                 "args" => ("kryos_builtin_args", 0),
                 "map_has" => ("kryos_map_has", 2),
                 "map_has_str" => ("kryos_map_has_str", 2),
@@ -5437,6 +5776,7 @@ fn translate_rvalue<M: Module>(
                         Some(kryos_mir::ir::MirType::Str) => ("kryos_builtin_sort_str", 1),
                         Some(kryos_mir::ir::MirType::F64)
                         | Some(kryos_mir::ir::MirType::F32) => ("kryos_builtin_sort_f64", 1),
+                        Some(kryos_mir::ir::MirType::U64) => ("kryos_builtin_sort_u64", 1),
                         _ => ("kryos_builtin_sort", 1),
                     }
                 }
@@ -5557,15 +5897,6 @@ fn translate_rvalue<M: Module>(
                 "canvas_clear" => ("kryos_canvas_clear_ks", 1),
                 "fetch_text" => ("kryos_fetch_text_ks", 1),
                 // Overflow-aware integer arithmetic.
-                "wrapping_add" => ("kryos_wrapping_add_i64", 2),
-                "wrapping_sub" => ("kryos_wrapping_sub_i64", 2),
-                "wrapping_mul" => ("kryos_wrapping_mul_i64", 2),
-                "checked_add" => ("kryos_checked_add_i64", 2),
-                "checked_sub" => ("kryos_checked_sub_i64", 2),
-                "checked_mul" => ("kryos_checked_mul_i64", 2),
-                "saturating_add" => ("kryos_saturating_add_i64", 2),
-                "saturating_sub" => ("kryos_saturating_sub_i64", 2),
-                "saturating_mul" => ("kryos_saturating_mul_i64", 2),
                 _ => (func.as_str(), args.len()),
             } };
 
@@ -5728,6 +6059,23 @@ fn translate_rvalue<M: Module>(
             // Load the thunk function pointer from env[0], then call
             // thunk(env, user_arg0, user_arg1, ...).
             let env_ptr = translate_operand(callee, builder, translator, module)?;
+            // A function value read from a missing map key or an empty
+            // `[fn]` pop is 0: panic cleanly instead of jumping through null
+            // (G4 round 9).
+            {
+                let is_null = builder.ins().icmp_imm(IntCC::Equal, env_ptr, 0);
+                let trap_block = builder.create_block();
+                let ok_block = builder.create_block();
+                builder.set_cold_block(trap_block);
+                builder.ins().brif(is_null, trap_block, &[], ok_block, &[]);
+                builder.switch_to_block(trap_block);
+                builder.seal_block(trap_block);
+                let panic_ref = ensure_func_ref_with_args("kryos_null_fn_panic", builder, translator, module, 0)?;
+                builder.ins().call(panic_ref, &[]);
+                builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(2));
+                builder.switch_to_block(ok_block);
+                builder.seal_block(ok_block);
+            }
             let fn_ptr = builder.ins().load(types::I64, MemFlags::new(), env_ptr, 0);
 
             // Build argument values: [env_ptr, user_args...]
@@ -6235,12 +6583,12 @@ fn translate_rvalue<M: Module>(
             // gates exercise every field-access shape), so failing loudly here
             // converts a latent data-corruption landmine into a clear codegen
             // error that names the gap instead of masking it.
-            return Err(CodegenError::Internal(format!(
+            Err(CodegenError::Internal(format!(
                 "cannot resolve the struct type for field access `.{field}`: the \
                  object's static type did not propagate to a unique struct \
                  definition. This is a compiler bug (type/struct-propagation gap) \
                  -- please report it with a minimal reproducer."
-            )));
+            )))
         }
 
         RValue::Index { object, index } => {
@@ -6322,7 +6670,10 @@ fn translate_rvalue<M: Module>(
                                 builder.ins().call(retain_ref, &[raw_result]);
                                 raw_result
                             }
-                            MirType::Function { .. } | MirType::Shared(_) => {
+                            // A `shared` element read is an ALIAS (the LLVM backend never
+                            // retained it): the shared-handle ownership pass retains it
+                            // where the reader keeps it.
+                            MirType::Function { .. } => {
                                 let retain_ref = ensure_func_ref_with_args(
                                     "kryos_arc_retain",
                                     builder,
@@ -6386,6 +6737,33 @@ fn translate_rvalue<M: Module>(
             let ptr = builder.inst_results(call_inst)[0];
             // 3. Store the inner value at the allocated pointer.
             builder.ins().store(MemFlags::new(), val, ptr, 0);
+            // A struct/enum payload is a box the arc owns: register the drop
+            // thunk that releases it with the last reference.
+            let inner_ty = match inner {
+                Operand::Local(id) => translator
+                    .mir_func
+                    .locals
+                    .iter()
+                    .find(|l| l.id == *id)
+                    .map(|l| l.ty.clone()),
+                _ => None,
+            };
+            if let Some(MirType::Struct(n) | MirType::Enum(n)) = inner_ty {
+                let thunk = format!("__kryos_arc_drop_{n}");
+                if translator.func_ids.contains_key(&thunk) {
+                    let set_drop_ref = ensure_func_ref_with_args(
+                        "kryos_arc_set_drop",
+                        builder,
+                        translator,
+                        module,
+                        2,
+                    )?;
+                    let thunk_ref =
+                        ensure_func_ref_with_args(&thunk, builder, translator, module, 1)?;
+                    let thunk_addr = builder.ins().func_addr(types::I64, thunk_ref);
+                    builder.ins().call(set_drop_ref, &[ptr, thunk_addr]);
+                }
+            }
             Ok(Some(ptr))
         }
 
@@ -6564,8 +6942,11 @@ fn translate_rvalue<M: Module>(
                 .and_then(|variants| variants.get(*variant_idx as usize))
                 .and_then(|variant| variant.fields.get(*field_idx as usize))
                 .cloned();
+            #[allow(clippy::single_match)]
             match payload_mir_ty {
-                Some(MirType::Function { .. }) | Some(MirType::Shared(_)) => {
+                // A `shared` payload read is an ALIAS (as on the LLVM backend): the
+                // shared-handle ownership pass retains it where the bind keeps it.
+                Some(MirType::Function { .. }) => {
                     let retain_ref = ensure_func_ref_with_args(
                         "kryos_arc_retain",
                         builder,
@@ -6835,8 +7216,20 @@ fn translate_rvalue<M: Module>(
                 let insert_ref =
                     ensure_func_ref_with_args(insert_fn, builder, translator, module, 3)?;
                 for (k, v) in entries {
-                    let key_val = translate_operand(k, builder, translator, module)?;
-                    let val_val = translate_operand(v, builder, translator, module)?;
+                    let mut key_val = translate_operand(k, builder, translator, module)?;
+                    let mut val_val = translate_operand(v, builder, translator, module)?;
+                    // The insert runtime takes i64 key/value slots: widen a
+                    // char (i32) / small int and bit-cast a float, exactly as
+                    // the `m[k] = v` call path does. Without this a char or
+                    // float key (`{'a': 7}`, `{-1.5: 7}`) failed the verifier.
+                    for slot in [&mut key_val, &mut val_val] {
+                        let ty = builder.func.dfg.value_type(*slot);
+                        if is_float_type(ty) {
+                            *slot = builder.ins().bitcast(types::I64, MemFlags::new(), *slot);
+                        } else if ty.is_int() && ty.bits() < 64 {
+                            *slot = builder.ins().sextend(types::I64, *slot);
+                        }
+                    }
                     builder
                         .ins()
                         .call(insert_ref, &[map_handle, key_val, val_val]);
@@ -7275,6 +7668,137 @@ fn translate_operand<M: Module>(
 // ---------------------------------------------------------------------------
 // Binary operations
 // ---------------------------------------------------------------------------
+
+/// Width and signedness of a MIR integer type (None for anything else).
+fn mir_int_shape_cl(t: &MirType) -> Option<(u32, bool)> {
+    Some(match t {
+        MirType::I8 => (8, false),
+        MirType::I16 => (16, false),
+        MirType::I32 => (32, false),
+        MirType::I64 => (64, false),
+        MirType::U8 => (8, true),
+        MirType::U16 => (16, true),
+        MirType::U32 => (32, true),
+        MirType::U64 => (64, true),
+        _ => return None,
+    })
+}
+
+/// Branch to a cold block that reports the overflow and stops when `cond` is set.
+fn emit_overflow_trap_if<M: Module>(
+    cond: cranelift_codegen::ir::Value,
+    op_code: i64,
+    bits: i64,
+    unsigned: bool,
+    builder: &mut FunctionBuilder,
+    translator: &mut FuncTranslator,
+    module: &mut M,
+) -> Result<(), CodegenError> {
+    let trap_block = builder.create_block();
+    let ok_block = builder.create_block();
+    builder.set_cold_block(trap_block);
+    builder.ins().brif(cond, trap_block, &[], ok_block, &[]);
+    builder.switch_to_block(trap_block);
+    builder.seal_block(trap_block);
+    let panic_ref = ensure_func_ref_with_args("kryos_overflow_panic", builder, translator, module, 3)?;
+    let a = builder.ins().iconst(types::I64, op_code);
+    let b = builder.ins().iconst(types::I64, bits);
+    let c = builder.ins().iconst(types::I64, i64::from(unsigned));
+    builder.ins().call(panic_ref, &[a, b, c]);
+    builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(2));
+    builder.switch_to_block(ok_block);
+    builder.seal_block(ok_block);
+    Ok(())
+}
+
+fn emit_overflow_op(
+    op: MirBinOp,
+    unsigned: bool,
+    lhs: cranelift_codegen::ir::Value,
+    rhs: cranelift_codegen::ir::Value,
+    builder: &mut FunctionBuilder,
+) -> (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value) {
+    match (op, unsigned) {
+        (MirBinOp::Add, false) => builder.ins().sadd_overflow(lhs, rhs),
+        (MirBinOp::Add, true) => builder.ins().uadd_overflow(lhs, rhs),
+        (MirBinOp::Sub, false) => builder.ins().ssub_overflow(lhs, rhs),
+        (MirBinOp::Sub, true) => builder.ins().usub_overflow(lhs, rhs),
+        (_, false) => builder.ins().smul_overflow(lhs, rhs),
+        (_, true) => builder.ins().umul_overflow(lhs, rhs),
+    }
+}
+
+/// `lhs op rhs` for `+ - * << >>` on integers, trapping on overflow (v1.4
+/// decision 2). The operands are already unified to one Cranelift type. The
+/// operation's type is the result slot's integer type when there is one (a
+/// narrower slot range-checks the wider result), otherwise the operands'.
+#[allow(clippy::too_many_arguments)]
+fn emit_checked_int_op<M: Module>(
+    op: MirBinOp,
+    lhs: cranelift_codegen::ir::Value,
+    rhs: cranelift_codegen::ir::Value,
+    lhs_bits0: u32,
+    op_unsigned: bool,
+    dest_shape: Option<(u32, bool)>,
+    builder: &mut FunctionBuilder,
+    translator: &mut FuncTranslator,
+    module: &mut M,
+) -> Result<cranelift_codegen::ir::Value, CodegenError> {
+    let op_bits = builder.func.dfg.value_type(lhs).bits();
+    let (chk_bits, chk_unsigned) = match dest_shape {
+        Some((db, du)) if db <= op_bits => (db, du),
+        _ => (op_bits, op_unsigned),
+    };
+    let code = match op {
+        MirBinOp::Add => 0,
+        MirBinOp::Sub => 1,
+        MirBinOp::Mul => 2,
+        MirBinOp::Shl => 4,
+        _ => 5,
+    };
+    if matches!(op, MirBinOp::Shl | MirBinOp::Shr) {
+        // The shifted value's own width bounds the amount; a constant shifted into a narrower
+        // slot (`let k: i8 = (1 << 63) >> 60`) is an i64 operation judged by its value.
+        let limit = lhs_bits0.min(op_bits);
+        let bad = builder.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, rhs, i64::from(limit));
+        emit_overflow_trap_if(bad, code, i64::from(limit), chk_unsigned, builder, translator, module)?;
+        let v = if op == MirBinOp::Shl {
+            builder.ins().ishl(lhs, rhs)
+        } else if op_unsigned {
+            builder.ins().ushr(lhs, rhs)
+        } else {
+            builder.ins().sshr(lhs, rhs)
+        };
+        return Ok(v);
+    }
+    if chk_bits == op_bits {
+        let (v, of) = emit_overflow_op(op, op_unsigned, lhs, rhs, builder);
+        // A slot of the same width but the other signedness (`let j: u64 = -(5) + 10`): the
+        // operation computes in its operands' signedness and the result must fit the slot.
+        let bad = if chk_unsigned == op_unsigned {
+            of
+        } else {
+            let neg = builder.ins().icmp_imm(IntCC::SignedLessThan, v, 0);
+            builder.ins().bor(of, neg)
+        };
+        emit_overflow_trap_if(bad, code, i64::from(chk_bits), chk_unsigned, builder, translator, module)?;
+        return Ok(v);
+    }
+    // The result is held in a narrower slot: compute at the operands' width
+    // (checked there too), then require the value to fit the slot type.
+    let (v, of) = emit_overflow_op(op, op_unsigned, lhs, rhs, builder);
+    let (lo, hi): (i64, i64) = if chk_unsigned {
+        (0, ((1u64 << chk_bits) - 1) as i64)
+    } else {
+        (-(1i64 << (chk_bits - 1)), (1i64 << (chk_bits - 1)) - 1)
+    };
+    let below = builder.ins().icmp_imm(IntCC::SignedLessThan, v, lo);
+    let above = builder.ins().icmp_imm(IntCC::SignedGreaterThan, v, hi);
+    let out = builder.ins().bor(below, above);
+    let bad = builder.ins().bor(out, of);
+    emit_overflow_trap_if(bad, code, i64::from(chk_bits), chk_unsigned, builder, translator, module)?;
+    Ok(v)
+}
 
 fn translate_binop(
     op: MirBinOp,
@@ -7750,6 +8274,34 @@ fn ensure_func_ref_with_args<M: Module>(
         module.declare_function(name, Linkage::Import, &sig)?
     };
 
+    let func_ref = module.declare_func_in_func(func_id, builder.func);
+    translator.func_refs.insert(name.to_string(), func_ref);
+    Ok(func_ref)
+}
+
+/// Ensure a FuncRef for a runtime function that takes `arg_count` i64
+/// arguments and returns nothing (declared void, matching the runtime's
+/// `extern "C" fn(..)`; `ensure_func_ref_with_args` would declare an i64
+/// return and clash with the void declaration of the same symbol).
+fn ensure_void_func_ref<M: Module>(
+    name: &str,
+    builder: &mut FunctionBuilder,
+    translator: &mut FuncTranslator,
+    module: &mut M,
+    arg_count: usize,
+) -> Result<cranelift_codegen::ir::FuncRef, CodegenError> {
+    if let Some(func_ref) = translator.func_refs.get(name) {
+        return Ok(*func_ref);
+    }
+    let func_id = if let Some(id) = translator.func_ids.get(name) {
+        *id
+    } else {
+        let mut sig = Signature::new(module.isa().default_call_conv());
+        for _ in 0..arg_count {
+            sig.params.push(AbiParam::new(types::I64));
+        }
+        module.declare_function(name, Linkage::Import, &sig)?
+    };
     let func_ref = module.declare_func_in_func(func_id, builder.func);
     translator.func_refs.insert(name.to_string(), func_ref);
     Ok(func_ref)
@@ -8362,7 +8914,7 @@ fn emit_drop_for_value<M: Module>(
                     // owner or the source's element-free releases boxes the
                     // copy still points at.
                     MirType::Struct(_) => 4,
-                    MirType::Function { .. } => 5,
+                    MirType::Function { .. } | MirType::Shared(_) => 5,
                     _ => 0,
                 }
             };
@@ -8651,7 +9203,9 @@ fn emit_drop_for_value<M: Module>(
                     .load(types::I64, MemFlags::new(), elem_addr, 0);
                 // An array of arrays releases each row element-wise too: a
                 // bare kryos_array_free on `[[str]]`'s rows leaked every string.
-                if matches!(elem_ty.as_ref(), MirType::Array(_, _) | MirType::Tuple(_)) {
+                // A map element too: the bare kryos_map_free left every str key
+                // of a `[map<str, T>]` behind.
+                if matches!(elem_ty.as_ref(), MirType::Array(_, _) | MirType::Tuple(_) | MirType::Map { .. }) {
                     let ety = elem_ty.as_ref().clone();
                     emit_drop_for_value(elem, &ety, builder, translator, module)?;
                 } else {
@@ -8779,6 +9333,7 @@ fn emit_drop_for_value<M: Module>(
                                 | MirType::Function { .. }
                                 | MirType::Enum(_)
                                 | MirType::Shared(_)
+                                | MirType::Tuple(_)
                                 | MirType::Map { .. }
                         )
                     })
@@ -8805,6 +9360,7 @@ fn emit_drop_for_value<M: Module>(
                                         | MirType::Function { .. }
                                         | MirType::Enum(_)
                                         | MirType::Shared(_)
+                                        | MirType::Tuple(_)
                                         | MirType::Map { .. }
                                 )
                             })
@@ -8853,6 +9409,16 @@ fn emit_drop_for_value<M: Module>(
                             // for the identical reason) -- a genuine Cranelift
                             // function CALL, safely recursive at runtime (bounded by
                             // the real data depth) instead of at Rust compile time.
+                            // A tuple payload is a refcounted handle the variant owns
+                            // one reference to (same release as the drop helper).
+                            if let MirType::Tuple(tes) = *field_ty {
+                                let kv = builder.ins().iconst(types::I64, tuple_release_kinds(tes));
+                                let rel = ensure_void_func_ref(
+                                    "kryos_tuple_release", builder, translator, module, 2,
+                                )?;
+                                builder.ins().call(rel, &[field_val, kv]);
+                                continue;
+                            }
                             let nested_helper = match field_ty {
                                 MirType::Struct(n) | MirType::Enum(n) => {
                                     Some(format!("__kryos_drop_{n}"))
@@ -8898,19 +9464,121 @@ fn emit_drop_for_value<M: Module>(
     Ok(())
 }
 
-/// Emit cleanup drops for all live locals in the exception early-return path.
-///
-/// Iterates locals in reverse order, skipping function parameters.  For each
-/// local of a droppable type (Str, Function, Struct, Array), loads the
-/// variable, null-checks it, and conditionally calls the appropriate free
-/// function.  This is safe because all non-parameter locals are
-/// zero-initialized, so an uninitialized local will have value 0 and the
-/// null-check will skip the free.
-fn emit_exception_cleanup_drops<M: Module>(
+/// Cranelift packs value numbers into 24-bit fields (`ValueDataPacked`), and a
+/// release build does not check them: a function with 2^24 or more SSA values
+/// would be encoded with corrupted aliases (a verifier error, an index panic, or
+/// silently wrong code). Refuse such a function with a clear error (Z15).
+pub(crate) fn check_value_limit(dfg: &cranelift_codegen::ir::DataFlowGraph, name: &str) -> Result<(), CodegenError> {
+    const LIMIT: usize = (1 << 24) - 1;
+    if dfg.num_values() >= LIMIT {
+        return Err(CodegenError::Codegen(format!(
+            "function `{name}` is too large for the Cranelift backend ({} SSA values; the limit is {LIMIT}): split it into smaller functions, or build with `--release` (LLVM)",
+            dfg.num_values()
+        )));
+    }
+    Ok(())
+}
+
+/// A call after which codegen checks for a pending exception (and, when one
+/// is pending, branches to the function's exception early-return block).
+fn call_needs_exc_check(value: &RValue) -> bool {
+    match value {
+        RValue::Call { func, args } => {
+            let true_assert_eq_intrinsic = func == "assert_eq" && args.len() == 2;
+            !func.starts_with("kryos_")
+                && !true_assert_eq_intrinsic
+                && !kryos_mir::ir::is_nothrow_copy_helper(func)
+                && !matches!(
+                    func.as_str(),
+                    "println"
+                        | "print"
+                        | "eprintln"
+                        | "sleep"
+                        | "sleep_ms"
+                        | "sqrt"
+                        | "floor"
+                        | "ceil"
+                        | "round"
+                        | "abs"
+                        | "min"
+                        | "max"
+                        | "assert"
+                        | "panic"
+                        | "len"
+                        | "range"
+                        | "to_string"
+                        | "exit"
+                        | "abort"
+                )
+        }
+        RValue::CallIndirect { .. } | RValue::VtableCall { .. } => true,
+        _ => false,
+    }
+}
+
+/// Fill the function's shared exception early-return block (Z15): drop the
+/// live locals, emit trace_exit, and return a default value to propagate the
+/// exception up the call stack. Every pending-exception check branches here.
+fn emit_exception_exit_block<M: Module>(
+    exc_return_block: cranelift_codegen::ir::Block,
     builder: &mut FunctionBuilder,
     translator: &mut FuncTranslator,
     module: &mut M,
 ) -> Result<(), CodegenError> {
+    builder.switch_to_block(exc_return_block);
+    // Early-return block: drop live locals, emit trace_exit,
+    // and return a default value to propagate the exception
+    // up the call stack. In `main` there is nowhere left to
+    // unwind to - report the uncaught exception instead.
+    // LEDGER item 21: this early-return path is synthesized
+    // here in codegen, never as a MIR `Terminator::Return`
+    // block, so the normal-return epilogue in
+    // kryos-mir/src/lower.rs never gets a chance to insert
+    // its mutated-scalar-capture `StoreDeref` write-backs
+    // into it. Replay them here so a capture mutated before
+    // a `throw` mid-body persists into the closure's box
+    // instead of silently reverting on the closure's next
+    // call.
+    let scalar_writeback_pairs = translator
+        .mir_func
+        .attributes
+        .mutated_scalar_writeback_pairs
+        .clone();
+    for (ptr_id, value_id) in scalar_writeback_pairs {
+        let ptr_val = translate_operand(
+            &Operand::Local(LocalId(ptr_id)),
+            builder,
+            translator,
+            module,
+        )?;
+        let val = translate_operand(
+            &Operand::Local(LocalId(value_id)),
+            builder,
+            translator,
+            module,
+        )?;
+        builder.ins().store(MemFlags::new(), val, ptr_val, 0);
+    }
+    emit_report_uncaught_if_main(builder, translator, module)?;
+    emit_exception_cleanup_drops(builder, translator, module)?;
+    emit_trace_exit(builder, translator, module)?;
+    if builder.func.signature.returns.is_empty() {
+        builder.ins().return_(&[]);
+    } else {
+        let ret_ty = builder.func.signature.returns[0].value_type;
+        let default_ret = if is_float_type(ret_ty) {
+            builder.ins().f64const(0.0)
+        } else {
+            builder.ins().iconst(ret_ty, 0)
+        };
+        builder.ins().return_(&[default_ret]);
+    }
+    Ok(())
+}
+
+/// The locals the exception early-return path drops: named, non-parameter,
+/// owned locals of a droppable type (see `emit_exception_cleanup_drops`).
+fn exception_cleanup_locals(translator: &FuncTranslator) -> Vec<(u32, MirType)> {
     let param_ids: std::collections::HashSet<u32> = translator
         .mir_func
         .params
@@ -8927,18 +9595,21 @@ fn emit_exception_cleanup_drops<M: Module>(
     // in a loop got freed here on a throw mid-`eval(f, ..)`, and again
     // (correctly) when the real owner (`forms`) was later dropped by the
     // enclosing try/catch -- a double-free once per unwound stack frame.
+    // G4 round 47: a capture the exit block just wrote back into the closure
+    // env belongs to the env now; dropping it here freed what the env holds.
     let non_owned_ids: std::collections::HashSet<u32> = translator
         .mir_func
         .attributes
         .non_owned_locals
         .iter()
         .copied()
+        .chain(translator.mir_func.attributes.mutated_scalar_writeback_pairs.iter().map(|p| p.1))
         .collect();
 
     // Collect the locals we need to drop: non-parameter, droppable types.
     // @copy structs are excluded: they share field pointers with their source
     // and must not free those fields -- the original owner handles cleanup.
-    let locals_to_drop: Vec<(u32, MirType)> = translator
+    translator
         .mir_func
         .locals
         .iter()
@@ -8970,12 +9641,46 @@ fn emit_exception_cleanup_drops<M: Module>(
             _ => true,
         })
         .map(|l| (l.id.0, l.ty.clone()))
-        .collect();
+        .collect()
+}
+
+/// Z15: keep a local's exception-cleanup stack slot in step with its SSA value.
+fn mirror_exc_slot(builder: &mut FunctionBuilder, translator: &FuncTranslator, id: u32, val: cranelift_codegen::ir::Value) {
+    if let Some(&slot) = translator.exc_slots.get(&id) {
+        builder.ins().stack_store(val, slot, 0);
+    }
+    // Ownership round U: an address-taken local's borrow slot follows every
+    // new value. Calls reload borrowed locals from their slot (a callee may
+    // write through `&mut`), so a slot left at the value from the `&x` turned a
+    // later `x = v` back into the old value after the next call (a stale read,
+    // and `v`'s old-value release freed the restored value: a double free).
+    if let Some(&slot) = translator.borrow_slots.get(&id) {
+        builder.ins().stack_store(val, slot, 0);
+    }
+}
+
+/// Emit cleanup drops for all live locals in the exception early-return path.
+///
+/// Iterates locals in reverse order, skipping function parameters.  For each
+/// local of a droppable type (Str, Function, Struct, Array), loads the
+/// variable, null-checks it, and conditionally calls the appropriate free
+/// function.  This is safe because all non-parameter locals are
+/// zero-initialized, so an uninitialized local will have value 0 and the
+/// null-check will skip the free.
+fn emit_exception_cleanup_drops<M: Module>(
+    builder: &mut FunctionBuilder,
+    translator: &mut FuncTranslator,
+    module: &mut M,
+) -> Result<(), CodegenError> {
+    let locals_to_drop = exception_cleanup_locals(translator);
 
     // Emit drops in reverse order (last-declared first).
     for (local_id, ty) in locals_to_drop.iter().rev() {
         if let Some(&var) = translator.variables.get(local_id) {
-            let val = builder.use_var(var);
+            let val = match translator.exc_slots.get(local_id) {
+                Some(&slot) => builder.ins().stack_load(types::I64, slot, 0),
+                None => builder.use_var(var),
+            };
             let zero = builder.ins().iconst(types::I64, 0);
             let is_nonnull = builder.ins().icmp(IntCC::NotEqual, val, zero);
 
@@ -9002,6 +9707,63 @@ fn emit_exception_cleanup_drops<M: Module>(
 /// Free a `[T]` field from inside a generated drop helper: the elements go
 /// through their own drop (`__kryos_drop_<T>` for a struct/enum, the runtime
 /// free for a str/array/map), released by the array's last reference.
+/// A struct / enum field the one-level drop-helper calls cannot release: a tuple
+/// holding anything but scalars / str / map, or an array nest that ends in a
+/// tuple the array-of-tuples release does not cover. Released by the same
+/// type-directed drop a local's scope end uses.
+fn field_needs_typed_drop(t: &MirType) -> bool {
+    match t {
+        MirType::Tuple(es) => es.iter().any(|e| {
+            !matches!(e, MirType::Str | MirType::Map { .. }) && mir_type_holds_heap(e)
+        }),
+        MirType::Array(e, _) => {
+            ty_holds_tuple(e) && !kryos_mir::ir::tuple_array_elem_releasable(e)
+                || matches!(e.as_ref(), MirType::Array(i, _) if ty_holds_tuple(i))
+        }
+        _ => false,
+    }
+}
+
+fn mir_type_holds_heap(t: &MirType) -> bool {
+    matches!(
+        t,
+        MirType::Str
+            | MirType::Array(_, _)
+            | MirType::Map { .. }
+            | MirType::Struct(_)
+            | MirType::Enum(_)
+            | MirType::Tuple(_)
+            | MirType::Function { .. }
+            | MirType::Shared(_)
+            | MirType::DynTrait(_)
+    )
+}
+
+/// An empty stand-in function for the translator a generated drop helper or
+/// closure dropper needs in order to call `emit_drop_for_value`.
+fn dummy_helper_fn(name: &str) -> MirFunction {
+    MirFunction {
+        name: format!("__drop_helper_{name}"),
+        params: Vec::new(),
+        ret_ty: MirType::Void,
+        blocks: Vec::new(),
+        locals: Vec::new(),
+        attributes: Default::default(),
+        source_file: None,
+        source_line: 0,
+    }
+}
+
+/// True when a captured value's type is a tuple, or an array nest ending in
+/// one: the shapes the one-level closure-dropper helpers cannot release.
+fn ty_holds_tuple(t: &MirType) -> bool {
+    match t {
+        MirType::Tuple(_) => true,
+        MirType::Array(e, _) => ty_holds_tuple(e),
+        _ => false,
+    }
+}
+
 /// `kryos_array_free_chain`'s packed element chain (4 bits a level) and leaf
 /// drop function for an array whose element is itself an array, or None when
 /// the element is not one or ends in something the chain cannot release (a

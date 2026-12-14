@@ -1,0 +1,12 @@
+// expect-rc: 98
+// expect-err: not a live mutex handle
+// G4-V4: a dropped AtomicInt copy wrote into the next atomic at the reused cell.
+use std::sync::{AtomicInt, atomic_int}
+fn main() {
+    let a = atomic_int(5)
+    let b = a
+    a.drop()
+    let c = atomic_int(7)
+    b.store(99)
+    println(c.load())
+}

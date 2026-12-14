@@ -17,6 +17,7 @@
 
 pub mod async_lower;
 pub mod consteval;
+pub mod copy_own;
 pub mod debug_lines;
 pub mod display;
 pub mod dyn_own;
@@ -24,6 +25,7 @@ pub mod ir;
 pub mod liveness;
 pub mod lower;
 pub mod optimize;
+pub mod shared_own;
 
 // Re-export key types for convenience.
 pub use debug_lines::{set_debug_line_resolver, DebugLineResolver};

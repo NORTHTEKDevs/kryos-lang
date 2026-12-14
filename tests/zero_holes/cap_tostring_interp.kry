@@ -1,0 +1,12 @@
+// expect-check: E0507
+// G4 round 5: a `to_string` method ran implicitly by string interpolation and read the environment with no `process` capability.
+struct S { x: i64 }
+impl S {
+    fn to_string(self) -> str {
+        return env_get("USERNAME")
+    }
+}
+fn main() {
+    let s = S { x: 1 }
+    println("s={s}")
+}

@@ -1,0 +1,9 @@
+// expect-out: Cost(time=1000000000000000000000000000000ms, tokens=1, cost=$20000000000000e0, api_calls=1) | Budget: $0e-6 / $50000000000000e0
+// G4 round 35: std::cost printed amounts past i64 micro-dollars as 9223372036854775807e-6.
+use std::cost::{ComputeCost, Budget, budget_new}
+fn main() {
+    let c = ComputeCost { wall_time_ms: 1.0e30, tokens_used: 1, api_calls: 1, money_usd: 2.0e13, energy_kwh: 0.0 }
+    println(c.to_string())
+    let b = budget_new(5.0e13, 10, 10)
+    println(substr(b.status(), 0, 33))
+}

@@ -1,0 +1,9 @@
+// expect-rc: 98
+// expect-err: out of range
+// G4 round 2: an out-of-range set was skipped, silently.
+use std::tensor::{tensor_from_data, tensor_set, tensor_get}
+fn main() {
+    let a = tensor_from_data([1.0, 2.0], [2])
+    tensor_set(a, 9, 3.0)
+    println(tensor_get(a, 0))
+}

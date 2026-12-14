@@ -1,0 +1,20 @@
+// Ownership round I (MS-1): a user fn named `unreachable` is not a diverging builtin.
+// expect-check: E0110
+struct P {
+    n: i64,
+    s: str,
+}
+
+fn unreachable() {
+    println("u")
+}
+
+fn mk() -> P {
+    unreachable()
+}
+
+fn main() {
+    let q = mk()
+    println(to_string(q.n))
+    println(q.s)
+}

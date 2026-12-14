@@ -1,0 +1,19 @@
+// expect-out: 1 2 99 77 0
+// G4 round 52: `return p` / `return p.items` after a write through the struct parameter `p` (its entry copy shares the caller's arrays) handed back the caller's arrays (R51-1).
+struct P { items: [i64], n: i64 }
+fn g(p: P) -> P {
+    p.n = 5
+    return p
+}
+fn h(p: P) -> [i64] {
+    p.n = 5
+    return p.items
+}
+fn main() {
+    let p = P { items: [1, 2], n: 0 }
+    let mut r = g(p)
+    r.items[0] = 99
+    let mut s = h(p)
+    s[1] = 77
+    println("{p.items[0]} {p.items[1]} {r.items[0]} {s[1]} {p.n}")
+}

@@ -1,0 +1,10 @@
+// expect-check: E0505
+// G4-V1: an integer cast to `*mut i64` and written through is an arbitrary
+// write; needs ffi.
+fn helper(addr: i64) {
+    let q = addr as *mut i64
+    unsafe { *q = 3 }
+}
+fn main() {
+    helper(4096)
+}

@@ -1,0 +1,15 @@
+// expect-check: E0100
+// Negative twin of generic_bound_self_param.kry: `Self` in a bound call is the
+// RECEIVER type, so passing a different bound parameter `U` where `Self` is
+// expected is still rejected (T and U are distinct; a body must hold for every pair).
+trait C {
+    fn lt(self, o: Self) -> bool
+}
+struct S { v: i64 }
+impl C for S {
+    fn lt(self, o: Self) -> bool { return self.v < o.v }
+}
+fn mixed<T: C, U: C>(a: T, b: U) -> bool { return a.lt(b) }
+fn main() {
+    println(to_string(mixed(S { v: 1 }, S { v: 2 })))
+}

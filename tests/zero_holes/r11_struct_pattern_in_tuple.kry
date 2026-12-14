@@ -1,0 +1,22 @@
+// expect-out: a 1 10 | bb 2 20 | seven z 3 | w0 0 0 | a 1 10 | bb 2 20 | seven z 3 | w1 1 2 | a 1 10 | bb 2 20 | seven z 3 | w2 2 4
+// G4 round 11: a struct pattern nested in a tuple pattern bound nothing
+// (`let`, `for` and `match`), so its fields read 0.
+struct H { s: str, n: i64 }
+fn main() {
+    let xs = [(H { s: "a", n: 1 }, 10), (H { s: "bb", n: 2 }, 20)]
+    let mut i = 0
+    while i < 3 {
+        for (H { s, n }, x) in xs {
+            println("{s} {n} {x}")
+        }
+        let t = (H { s: "z", n: 7 }, 3)
+        match t {
+            (H { s: "q", n }, x) => println("q {n} {x}"),
+            (H { s, n: 7 }, x) => println("seven {s} {x}"),
+            _ => println("other"),
+        }
+        let (H { s, n }, y) = (H { s: "w" + to_string(i), n: i }, i * 2)
+        println("{s} {n} {y}")
+        i = i + 1
+    }
+}

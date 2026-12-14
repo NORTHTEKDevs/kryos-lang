@@ -1,0 +1,69 @@
+// Ownership round J (leak): `let b: Result<..> = if c { Ok(xs) } else { Err(..) }` -- an `if`
+// whose branches build `Result` constructors around a local, a fresh literal, a nested payload or
+// a fresh string -- hands the binding one owned value, released once whichever branch ran.
+use std::option::{Option, Some, None}
+use std::result::{Result, Ok, Err}
+
+fn rlen(r: Result<[i64], str>) -> i64 {
+    match r {
+        Ok(xs) => {
+            return len(xs)
+        },
+        Err(e) => {
+            return 0 - len(e)
+        },
+    }
+}
+
+fn rolen(r: Result<Option<[i64]>, str>) -> i64 {
+    match r {
+        Ok(o) => {
+            match o {
+                Some(xs) => {
+                    return len(xs)
+                },
+                None() => {
+                    return 0
+                },
+            }
+        },
+        Err(e) => {
+            return 0 - len(e)
+        },
+    }
+}
+
+fn body(i: i64) -> i64 {
+    let xs = [i, 1]
+    let b1: Result<[i64], str> = if i % 2 == 0 {
+        Ok(xs)
+    } else {
+        Err("e")
+    }
+    let b2: Result<[i64], str> = if i % 3 == 0 {
+        Ok([i, i, i])
+    } else {
+        Ok(xs)
+    }
+    let b3: Result<Option<[i64]>, str> = if i % 2 == 0 {
+        Ok(Some(xs))
+    } else {
+        Err("x" + to_string(i))
+    }
+    return rlen(b1) + rlen(b2) + rolen(b3)
+}
+
+fn main() {
+    let args0 = args()
+    let mut it = 200
+    if len(args0) > 1 {
+        it = parse_int(args0[len(args0) - 1])
+    }
+    let mut total = 0
+    let mut i = 0
+    while i < it {
+        total = total + body(i)
+        i = i + 1
+    }
+    println(total)
+}

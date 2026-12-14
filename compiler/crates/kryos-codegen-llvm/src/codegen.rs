@@ -28,6 +28,21 @@ pub(crate) enum DebugInfoFormat {
 }
 
 /// LLVM IR text emitter.
+/// Width and signedness of a MIR integer type (None for anything else).
+fn ll_int_shape(t: &MirType) -> Option<(u32, bool)> {
+    Some(match t {
+        MirType::I8 => (8, false),
+        MirType::I16 => (16, false),
+        MirType::I32 => (32, false),
+        MirType::I64 => (64, false),
+        MirType::U8 => (8, true),
+        MirType::U16 => (16, true),
+        MirType::U32 => (32, true),
+        MirType::U64 => (64, true),
+        _ => return None,
+    })
+}
+
 pub struct LlvmCodegen {
     /// Accumulated LLVM IR output.
     output: String,
@@ -43,6 +58,14 @@ pub struct LlvmCodegen {
     string_constants: HashMap<String, String>,
     /// Counter for generating unique temporaries (`%t0`, `%t1`, ...).
     temp_counter: u32,
+    /// v1.4 decision 2: the trapping context of the integer `+ - * << >>`
+    /// about to be emitted -- (result slot's (bits, unsigned), the operation's
+    /// signedness by its wider operand, the left operand's own width). Set by
+    /// the BinOp dispatch, taken by `emit_binop_to`.
+    #[allow(clippy::type_complexity)]
+    pending_arith: Option<(Option<(u32, bool)>, bool, u32)>,
+    /// Signedness of the operand of the integer negation about to be emitted.
+    pending_neg_unsigned: Option<bool>,
     /// Counter for generating unique string global names.
     string_counter: u32,
     /// Emission options (target triple, opt level, etc.).
@@ -106,6 +129,9 @@ pub struct LlvmCodegen {
     /// to the persistent env block instead of a private byval copy discarded
     /// at return -- see `emit_closure_thunks` and `emit_function`.
     closure_struct_ptr_slot: HashMap<String, Vec<u32>>,
+    /// func_name -> capture indices passed as the ADDRESS of their env slot
+    /// (`MirAttributes::heap_capture_addr_slots`, G4 round 46).
+    closure_heap_addr_slots: HashMap<String, Vec<u32>>,
     /// Closures whose underlying-function call must be serialized under a
     /// lock (LEDGER item 7b), copied from `MirFunction::attributes.
     /// needs_capture_lock` (see kryos-mir/src/lower.rs). The lock word lives
@@ -136,6 +162,9 @@ pub struct LlvmCodegen {
     /// no store-into-aggregate, no AddrOf, etc.).  Cleared and recomputed per
     /// function by `compute_stackable_locals`.
     stackable_locals: HashSet<u32>,
+    /// `@copy` struct locals that solely own their value (kryos_mir::copy_own):
+    /// their scope-exit Drop frees the cloned heap fields.
+    owned_copy_locals: HashSet<u32>,
     /// Struct locals loaded from a GLOBAL's heap box -> that box pointer, so a
     /// field store (`CUR.inner = ..`) writes the global, not a local copy.
     global_struct_ptrs: HashMap<u32, String>,
@@ -152,6 +181,8 @@ impl LlvmCodegen {
             cur_emit_fn: String::new(),
             string_constants: HashMap::new(),
             temp_counter: 0,
+            pending_arith: None,
+            pending_neg_unsigned: None,
             string_counter: 0,
             options,
             needs_arc_runtime: false,
@@ -169,6 +200,7 @@ impl LlvmCodegen {
             closure_user_sig: HashMap::new(),
             closure_mutated_slot: HashMap::new(),
             closure_struct_ptr_slot: HashMap::new(),
+            closure_heap_addr_slots: HashMap::new(),
             closure_needs_lock: HashSet::new(),
             trait_vtables: HashMap::new(),
             func_sig_aggs: HashMap::new(),
@@ -177,6 +209,7 @@ impl LlvmCodegen {
             current_fn_dbg_md: None,
             current_fn_loc_md: None,
             stackable_locals: HashSet::new(),
+            owned_copy_locals: HashSet::new(),
             global_struct_ptrs: HashMap::new(),
         }
     }
@@ -260,6 +293,7 @@ impl LlvmCodegen {
         self.closure_user_sig.clear();
         self.closure_mutated_slot.clear();
         self.closure_struct_ptr_slot.clear();
+        self.closure_heap_addr_slots.clear();
         self.closure_needs_lock.clear();
         self.module_can_throw = module_has_throw(&module.functions);
         for func in &module.functions {
@@ -325,6 +359,12 @@ impl LlvmCodegen {
                                     self.closure_struct_ptr_slot.insert(
                                         func_name.clone(),
                                         mf.attributes.mutated_capture_ptr_slots.clone(),
+                                    );
+                                }
+                                if !mf.attributes.heap_capture_addr_slots.is_empty() {
+                                    self.closure_heap_addr_slots.insert(
+                                        func_name.clone(),
+                                        mf.attributes.heap_capture_addr_slots.clone(),
                                     );
                                 }
                                 if mf.attributes.needs_capture_lock {
@@ -443,6 +483,7 @@ impl LlvmCodegen {
         self.closure_user_sig.clear();
         self.closure_mutated_slot.clear();
         self.closure_struct_ptr_slot.clear();
+        self.closure_heap_addr_slots.clear();
         self.closure_needs_lock.clear();
         self.module_can_throw = module_has_throw(functions);
 
@@ -522,6 +563,12 @@ impl LlvmCodegen {
                                     self.closure_struct_ptr_slot.insert(
                                         func_name.clone(),
                                         mf.attributes.mutated_capture_ptr_slots.clone(),
+                                    );
+                                }
+                                if !mf.attributes.heap_capture_addr_slots.is_empty() {
+                                    self.closure_heap_addr_slots.insert(
+                                        func_name.clone(),
+                                        mf.attributes.heap_capture_addr_slots.clone(),
                                     );
                                 }
                                 if mf.attributes.needs_capture_lock {
@@ -830,6 +877,13 @@ impl LlvmCodegen {
         // toolchain happened to tolerate the omission; macOS did not.
         self.emit_line("declare double @llvm.minnum.f64(double, double)");
         self.emit_line("declare double @llvm.maxnum.f64(double, double)");
+        for sg in ["s", "u"] {
+            for nm in ["add", "sub", "mul"] {
+                for w in ["i8", "i16", "i32", "i64"] {
+                    self.emit_line(&format!("declare {{{w}, i1}} @llvm.{sg}{nm}.with.overflow.{w}({w}, {w})"));
+                }
+            }
+        }
         self.emit_blank();
     }
 
@@ -880,6 +934,7 @@ impl LlvmCodegen {
         self.emit_line("declare i64 @kryos_array_len(ptr)");
         self.emit_line("declare void @kryos_array_free(ptr)");
         self.emit_line("declare ptr @kryos_array_concat(ptr, ptr)");
+        self.emit_line("declare ptr @kryos_array_concat_owned(ptr, ptr, i64)");
         self.emit_line("; Map runtime");
         self.emit_line("declare i64 @kryos_map_new()");
         self.emit_line("declare void @kryos_map_insert(i64, i64, i64)");
@@ -913,6 +968,7 @@ impl LlvmCodegen {
         self.emit_line("declare void @kryos_builtin_sort(i64)");
         self.emit_line("declare void @kryos_builtin_sort_str(i64)");
         self.emit_line("declare void @kryos_builtin_sort_f64(i64)");
+        self.emit_line("declare void @kryos_builtin_sort_u64(i64)");
         self.emit_line("declare void @kryos_builtin_reverse(i64)");
         self.emit_line("declare i64 @kryos_builtin_file_read(i64)");
         self.emit_line("declare void @kryos_builtin_file_write(i64, i64)");
@@ -920,6 +976,7 @@ impl LlvmCodegen {
         self.emit_line("declare i64 @kryos_builtin_file_exists(i64)");
         self.emit_line("declare i64 @kryos_builtin_env_get(i64)");
         self.emit_line("declare void @kryos_builtin_exit(i64)");
+        self.emit_line("declare void @kryos_builtin_abort()");
         self.emit_line("declare i64 @kryos_builtin_args()");
         self.emit_line("declare i64 @kryos_builtin_read_line()");
         self.emit_line("declare i64 @kryos_builtin_http_get(i64)");
@@ -1168,6 +1225,8 @@ impl LlvmCodegen {
         self.emit_line("declare i64 @kryos_budget_remaining_tokens()");
         self.emit_line("declare i64 @kryos_budget_remaining_calls()");
         self.emit_line("declare i64 @kryos_budget_push_usd(i64, i64, i64)");
+        self.emit_line("declare i64 @kryos_budget_frame_push(i64, i64, i64)");
+        self.emit_line("declare void @kryos_budget_frame_pop(i64)");
         self.emit_line("declare i64 @kryos_budget_charge_usd_micros(i64)");
         self.emit_line("declare i64 @kryos_budget_remaining_usd_micros()");
         self.emit_line("declare i64 @kryos_string_compare(ptr, ptr)");
@@ -1200,6 +1259,7 @@ impl LlvmCodegen {
         self.emit_line("declare void @kryos_dyn_drop(ptr)");
         self.emit_line("declare ptr @kryos_array_retain(ptr)");
         self.emit_line("declare i64 @kryos_struct_release_shared(ptr)");
+        self.emit_line("declare void @kryos_drop_call(ptr, ptr)");
         // Read-only zero image an unboxed aggregate loads from when its box
         // pointer is null (a map read of a missing key returns 0).
         self.emit_line("@__kryos_zero_box = internal constant [2048 x i64] zeroinitializer");
@@ -1275,6 +1335,9 @@ impl LlvmCodegen {
         self.emit_line("declare void @kryos_check_div_zero_f64(double)");
         self.emit_line("declare void @kryos_check_div_zero_i64(i64)");
         self.emit_line("declare void @kryos_check_sdiv_i64(i64, i64, i64)");
+        self.emit_line("declare i64 @kryos_int_arith(i64, i64, i64, i64, i64)");
+        self.emit_line("declare void @kryos_overflow_panic(i64, i64, i64) noreturn cold");
+        self.emit_line("declare void @kryos_null_fn_panic() noreturn cold");
         self.emit_line("declare i64 @kryos_checked_add_i64(i64, i64)");
         self.emit_line("declare i64 @kryos_checked_mul_i64(i64, i64)");
         self.emit_line("declare i64 @kryos_checked_sub_i64(i64, i64)");
@@ -1347,6 +1410,8 @@ impl LlvmCodegen {
         self.emit_line("declare i64 @kryos_fs_exists(ptr, i64)");
         self.emit_line("declare i64 @kryos_global_get(i64)");
         self.emit_line("declare i64 @kryos_global_has(i64)");
+        self.emit_line("declare i64 @kryos_global_once_begin(i64)");
+        self.emit_line("declare i64 @kryos_global_once_end(i64)");
         self.emit_line("declare i64 @kryos_global_set(i64, i64)");
         self.emit_line("declare i64 @kryos_http2_get_ks(i64)");
         self.emit_line("declare i64 @kryos_http2_post_ks(i64, i64)");
@@ -1417,6 +1482,9 @@ impl LlvmCodegen {
         self.emit_line("declare i64 @kryos_regex_capture_count(i64)");
         self.emit_line("declare i32 @kryos_regex_capture(i64, i64, i64, i64, i64, i64)");
         self.emit_line("declare i32 @kryos_regex_capture_at(i64, i64, i64, i64, i64, i64, i64)");
+        self.emit_line("declare i32 @kryos_regex_capture_at_valid(i64, i64, i64, i64, i64, i64, i64, i64)");
+        self.emit_line("declare i32 @kryos_regex_find_at_valid(i64, i64, i64, i64, i64, i64, i64)");
+        self.emit_line("declare i64 @kryos_regex_check_text(i64, i64)");
         self.emit_line("declare i32 @kryos_regex_is_match(ptr, ptr, i64)");
         self.emit_line("declare ptr @kryos_regex_new(ptr, i64)");
         self.emit_line("declare void @kryos_rt_init()");
@@ -1855,6 +1923,33 @@ impl LlvmCodegen {
                     .get(i)
                     .cloned()
                     .unwrap_or_else(|| "i64".to_string());
+                // G4 round 46: a rebound str / array / map capture is passed
+                // as the ADDRESS of its env slot (`heap_capture_addr_slots`).
+                if self
+                    .closure_heap_addr_slots
+                    .get(func_name.as_str())
+                    .is_some_and(|slots| slots.contains(&(i as u32)))
+                {
+                    // Round 47: an enum or tuple capture's slot holds a pointer
+                    // to its boxed aggregate (the RValue::Closure box arm): that
+                    // box is the storage the body loads from and writes back to.
+                    let cap_ptr = if matches!(cap_ty, Some(MirType::Enum(_)) | Some(MirType::Tuple(_))) {
+                        let b = self.next_temp();
+                        self.emit_line(&format!("  {b} = load ptr, ptr {cap_ptr}"));
+                        b
+                    } else {
+                        cap_ptr
+                    };
+                    if expected_ty == "ptr" {
+                        call_args.push(format!("ptr {cap_ptr}"));
+                    } else {
+                        let a = self.next_temp();
+                        self.emit_line(&format!("  {a} = ptrtoint ptr {cap_ptr} to i64"));
+                        let coerced = self.coerce_value(&a, "i64", &expected_ty);
+                        call_args.push(format!("{expected_ty} {coerced}"));
+                    }
+                    continue;
+                }
                 // Load using the storage type matching the capture kind.
                 let raw = self.next_temp();
                 match cap_ty {
@@ -1985,7 +2080,22 @@ impl LlvmCodegen {
                     // crashed the AOT binary (the Cranelift JIT tolerated it).
                     let p = self.next_temp();
                     self.emit_line(&format!("  {p} = inttoptr i64 {raw} to ptr"));
-                    call_args.push(format!("ptr byval({expected_ty}) {p}"));
+                    // A Struct / Tuple param is byval-pointer; an ENUM param is the inline
+                    // aggregate `{ i64, .. }` BY VALUE (`func_sig_aggs` is None for it), so
+                    // load it out of the caller's box. Passing `ptr byval` to a by-value
+                    // callee read the box address as the tag: every `|o: Option<T>|` closure
+                    // called through its thunk matched the wrong arm.
+                    let by_value_enum = self
+                        .func_sig_aggs
+                        .get(func_name.as_str())
+                        .is_some_and(|(_, aggs)| aggs.get(idx).is_some_and(|a| a.is_none()));
+                    if by_value_enum && expected_ty.starts_with('{') {
+                        let v = self.next_temp();
+                        self.emit_line(&format!("  {v} = load {expected_ty}, ptr {p}"));
+                        call_args.push(format!("{expected_ty} {v}"));
+                    } else {
+                        call_args.push(format!("ptr byval({expected_ty}) {p}"));
+                    }
                 } else {
                     let coerced = self.coerce_value(&raw, "i64", &expected_ty);
                     call_args.push(format!("{expected_ty} {coerced}"));
@@ -2150,6 +2260,7 @@ impl LlvmCodegen {
     ///   2. coerces each i64 user-arg to the underlying parameter's LLVM type,
     ///   3. calls the real method (forwarding aggregate self by `byval`),
     ///   4. widens the return value back to i64.
+    ///
     /// This gives every method a uniform i64-only ABI suitable for indirect
     /// dispatch via the fat pointer, regardless of byval/sret usage.
     fn emit_vtable_thunks(&mut self) {
@@ -2263,6 +2374,19 @@ impl LlvmCodegen {
     // Type drop helpers
     // -----------------------------------------------------------------------
 
+    /// `__kryos_drop_<T>` for a self-reaching type: runs `__kryos_dropb_<T>`
+    /// through the runtime worklist (`kryos_drop_call`).
+    fn emit_drop_wrapper(&mut self, name: &str) {
+        self.emit_line(&format!("define internal void @__kryos_drop_{name}(ptr %p) {{"));
+        self.emit_line("entry:");
+        self.emit_line(&format!(
+            "  call void @kryos_drop_call(ptr %p, ptr @__kryos_dropb_{name})"
+        ));
+        self.emit_line("  ret void");
+        self.emit_line("}");
+        self.emit_blank();
+    }
+
     /// Emit named drop helper functions for struct/enum types with heap fields.
     /// `__kryos_drop_MyStruct(ptr)` recursively frees nested heap fields then
     /// frees the struct/enum allocation. Used by array element drop loops.
@@ -2294,6 +2418,10 @@ impl LlvmCodegen {
                 )
             })
         };
+        // Types that can reach themselves: their `__kryos_drop_<T>` is a thin
+        // wrapper over `kryos_drop_call` (a runtime worklist) and the real body
+        // is `__kryos_dropb_<T>`, so a 1M-deep chain never recurses natively.
+        let rec_types = kryos_mir::ir::recursive_drop_types(&self.struct_defs, &self.enum_defs);
 
         // Struct drop helpers.
         for (name, fields) in &struct_defs {
@@ -2352,6 +2480,8 @@ impl LlvmCodegen {
                 continue;
             }
             self.emit_line(&format!("; Type drop helper for struct {name}"));
+            let wrap = rec_types.contains(name);
+            let drop_name = if wrap { format!("__kryos_dropb_{name}") } else { drop_name };
             self.emit_line(&format!("define internal void @{drop_name}(ptr %ptr) {{"));
             self.emit_line("entry:");
             // Null guard: unlike the enum-drop helpers below (which already
@@ -2422,6 +2552,9 @@ impl LlvmCodegen {
             self.emit_line("  ret void");
             self.emit_line("}");
             self.emit_blank();
+            if wrap {
+                self.emit_drop_wrapper(name);
+            }
         }
 
         // Enum drop helpers.
@@ -2444,8 +2577,22 @@ impl LlvmCodegen {
             // need recursive cleanup. Array-of-enum drop loops call this
             // unconditionally; a missing symbol would break linking.
             let drop_name = format!("__kryos_drop_{name}");
+            // A self-recursive enum (`Cons(i64, L)`) is dropped by a loop, not
+            // by recursion: the last self-typed field of the active variant is
+            // carried to the next iteration through a slot, so a 1M-node list
+            // drops in constant stack instead of overflowing it (A9).
+            let self_rec = has_droppable
+                && variants
+                    .iter()
+                    .any(|v| v.fields.iter().any(|f| matches!(f, MirType::Enum(n) if n == name)));
+            let wrap = has_droppable && rec_types.contains(name);
+            let drop_name = if wrap { format!("__kryos_dropb_{name}") } else { drop_name };
             self.emit_line(&format!("; Type drop helper for enum {name}"));
-            self.emit_line(&format!("define internal void @{drop_name}(ptr %ptr) {{"));
+            if self_rec {
+                self.emit_line(&format!("define internal void @{drop_name}(ptr %ptr_in) {{"));
+            } else {
+                self.emit_line(&format!("define internal void @{drop_name}(ptr %ptr) {{"));
+            }
             self.emit_line("entry:");
 
             if !has_droppable {
@@ -2469,6 +2616,14 @@ impl LlvmCodegen {
 
             let uid = self.temp_counter;
             self.temp_counter += 1;
+            if self_rec {
+                self.emit_line(&format!("  %edrop_slot_{uid} = alloca ptr"));
+                self.emit_line(&format!("  br label %edrop_loop_{uid}"));
+                self.emit_line(&format!("edrop_loop_{uid}:"));
+                self.emit_line(&format!(
+                    "  %ptr = phi ptr [ %ptr_in, %entry ], [ %edrop_nx_{uid}, %edrop_merge_{uid} ]"
+                ));
+            }
             // Shared-ownership bail-out, same as the struct helper. An
             // array-of-enums dup (`T.N([T.Nm(..)])` copies its array payload
             // with kryos_array_dup, kind 4) retains each element BOX, so two
@@ -2492,6 +2647,9 @@ impl LlvmCodegen {
                 self.emit_line(&format!("edrop_ret_{uid}:"));
                 self.emit_line("  ret void");
                 self.emit_line(&format!("edrop_body_{uid}:"));
+            }
+            if self_rec {
+                self.emit_line(&format!("  store ptr null, ptr %edrop_slot_{uid}"));
             }
             let tag_tmp = self.next_temp();
             self.emit_line(&format!("  {tag_tmp} = load i64, ptr %ptr"));
@@ -2537,6 +2695,15 @@ impl LlvmCodegen {
                 ));
 
                 self.emit_line(&format!("{var_label}:"));
+                let defer_fi = if self_rec {
+                    droppable
+                        .iter()
+                        .rev()
+                        .find(|(_, t)| matches!(t, MirType::Enum(n) if n == name))
+                        .map(|(i, _)| *i)
+                } else {
+                    None
+                };
                 for (fi, fty) in &droppable {
                     let offset = fi + 1;
                     let fgep = self.next_temp();
@@ -2575,7 +2742,11 @@ impl LlvmCodegen {
                             self.emit_line(&format!("  {fval} = load ptr, ptr {fgep}"));
                             self.emit_line(&format!("  call void @kryos_arc_release(ptr {fval})"));
                         }
-                        MirType::Struct(ref n) | MirType::Enum(ref n) => {
+                        MirType::Enum(_) if defer_fi == Some(*fi) => {
+                            self.emit_line(&format!("  {fval} = load ptr, ptr {fgep}"));
+                            self.emit_line(&format!("  store ptr {fval}, ptr %edrop_slot_{uid}"));
+                        }
+                        MirType::Struct(ref n) | MirType::Enum(ref n)
                             // Skip a nested field whose type is an UNRESOLVED
                             // generic placeholder (e.g. `Result<U, E>`
                             // monomorphized with U unbound because a closure --
@@ -2583,14 +2754,13 @@ impl LlvmCodegen {
                             // `__kryos_drop_U` is never defined, so the call was
                             // an undefined symbol (AOT build fail). The field is
                             // carried as an opaque i64 slot with no drop helper.
-                            if self.struct_defs.contains_key(n)
-                                || self.enum_defs.contains_key(n)
-                            {
+                            if (self.struct_defs.contains_key(n)
+                                || self.enum_defs.contains_key(n))
+                            => {
                                 let nested = format!("__kryos_drop_{n}");
                                 self.emit_line(&format!("  {fval} = load ptr, ptr {fgep}"));
                                 self.emit_line(&format!("  call void @{nested}(ptr {fval})"));
                             }
-                        }
                         _ => {}
                     }
                 }
@@ -2603,9 +2773,20 @@ impl LlvmCodegen {
             self.emit_line(&format!("  br label %{merge_label}"));
             self.emit_line(&format!("{merge_label}:"));
             self.emit_line("  call void @kryos_free(ptr %ptr)");
+            if self_rec {
+                self.emit_line(&format!("  %edrop_nx_{uid} = load ptr, ptr %edrop_slot_{uid}"));
+                self.emit_line(&format!("  %edrop_more_{uid} = icmp ne ptr %edrop_nx_{uid}, null"));
+                self.emit_line(&format!(
+                    "  br i1 %edrop_more_{uid}, label %edrop_loop_{uid}, label %edrop_end_{uid}"
+                ));
+                self.emit_line(&format!("edrop_end_{uid}:"));
+            }
             self.emit_line("  ret void");
             self.emit_line("}");
             self.emit_blank();
+            if wrap {
+                self.emit_drop_wrapper(name);
+            }
         }
     }
 
@@ -2801,6 +2982,16 @@ impl LlvmCodegen {
         // releases one (payload, then the box).
         let enum_names: Vec<String> = self.enum_defs.keys().cloned().collect();
         for name in enum_names {
+            // `shared <enum>`: the arc block holds the inline `{ tag, words.. }`.
+            // Its drop function releases the active variant's payload (a
+            // `shared` child, a string, ...) and leaves the block itself to
+            // the arc free, as the struct helper above does.
+            self.emit_line(&format!("define internal void @__kryos_arc_drop_{name}(ptr %ptr) {{"));
+            self.emit_line("entry:");
+            self.emit_enum_drop_payload("%ptr", &name, &dummy);
+            self.emit_line("  ret void");
+            self.emit_line("}");
+            self.emit_blank();
             self.emit_line(&format!("define internal void @__kryos_mapval_drop_{name}(ptr %ptr) {{"));
             self.emit_line("entry:");
             self.emit_line("  %isnull = icmp eq ptr %ptr, null");
@@ -3399,6 +3590,8 @@ impl LlvmCodegen {
         // Compute stack-promotable locals before any emission so we can gate
         // on `self.stackable_locals` inside emit_aggregate_array, Drop, etc.
         self.stackable_locals = Self::compute_stackable_locals(func);
+        self.owned_copy_locals =
+            kryos_mir::copy_own::owned_copy_locals(func, &self.copy_structs, &self.struct_defs);
 
         let fn_text_start = self.output.len();
         // Build the local type map for this function.
@@ -3612,8 +3805,16 @@ impl LlvmCodegen {
         // as a single LLVM module so internal linkage doesn't break cross-fn
         // references.
         let linkage = if name == "main" { "" } else { "internal " };
+        // A user function that shares a name with a C library function
+        // (`sin`, `cos`, `pow`, `abs`, ...) with the same signature is
+        // recognised by LLVM as that libfunc and its calls are constant
+        // folded / simplified to the REAL libm result (`fn sin(x) { return
+        // 42.0 }` then `sin(1.0)` printed 0.8414... on AOT, 42 on JIT).
+        // `nobuiltin` on the definition stops LLVM treating it as a library
+        // builtin; it is a no-op for every name that is not a libfunc.
+        let no_builtin = if name == "main" { "" } else { " nobuiltin" };
         self.emit_line(&format!(
-            "define {linkage}{ret} @{name}({params}){dbg_suffix_for_define} {{"
+            "define {linkage}{ret} @{name}({params}){no_builtin}{dbg_suffix_for_define} {{"
         ));
 
         // Detect TCO loops: if any other block branches back to bb0, we must
@@ -3719,6 +3920,10 @@ impl LlvmCodegen {
                     // pointer, 0 for i64, and all-zero for an aggregate enum/
                     // struct slot (`{ i64, i64 }`), where `store ... null`
                     // would be invalid IR.
+                    // An `i64` slot too: a `json_*` node handle lives in a plain
+                    // `i64` local, and the ownership pass releases it at the
+                    // function's end whether or not a branch ever assigned it
+                    // (0 releases nothing).
                     match &local.ty {
                         MirType::Str
                         | MirType::Array(..)
@@ -3727,6 +3932,7 @@ impl LlvmCodegen {
                         | MirType::Struct(_)
                         | MirType::Ptr(_)
                         | MirType::Shared(_)
+                        | MirType::I64
                         | MirType::Function { .. } => {
                             self.emit_line(&format!(
                                 "  store {ty} zeroinitializer, ptr %_{}.addr",
@@ -4185,7 +4391,31 @@ impl LlvmCodegen {
                     Some(MirType::Struct(name)) => {
                         // @copy structs are passed by value and share field pointers;
                         // do not free them here -- the original owner will free.
-                        if !self.copy_structs.contains(name) {
+                        if self.copy_structs.contains(name) {
+                            // An @copy struct that solely owns its value
+                            // (copy_own): free the str fields it cloned. Only
+                            // an in-register aggregate carries them here.
+                            let local_llvm = self.local_type(*local);
+                            if self.owned_copy_locals.contains(&local.0)
+                                && local_llvm.starts_with('%')
+                            {
+                                let agg = local_llvm;
+                                let buf = self.next_temp();
+                                self.emit_line(&format!("  {buf} = alloca {agg}"));
+                                self.emit_line(&format!("  store {agg} {val}, ptr {buf}"));
+                                let name = name.clone();
+                                self.emit_struct_drop(&buf, &name, func);
+                                // A drop on a path where the local is stale
+                                // (declared in one arm, dropped at the join or
+                                // at the end of a loop body) must free nothing.
+                                if self.mutable_locals.contains(&local.0) {
+                                    self.emit_line(&format!(
+                                        "  store {agg} zeroinitializer, ptr %_{}.addr",
+                                        local.0
+                                    ));
+                                }
+                            }
+                        } else {
                             let local_llvm = self.local_type(*local);
                             if local_llvm.starts_with('%') {
                                 // SSA aggregate struct value - spill to alloca to
@@ -4272,9 +4502,11 @@ impl LlvmCodegen {
                 // against `new` (the handle now occupying the slot).
                 // Also a replaced TUPLE array element (a counted box) and a
                 // replaced array of tuples (a `ptr` local, not an i64 handle).
-                if matches!(ty, MirType::Struct(_) | MirType::Enum(_))
+                // A replaced map too (lower.rs `type_array_releases`): its typed
+                // drop releases the keys and values the untyped release left.
+                if matches!(ty, MirType::Struct(_) | MirType::Enum(_) | MirType::Map { .. })
                     || kryos_mir::ir::tuple_array_elem_releasable(ty)
-                    || matches!(ty, MirType::Array(e, _) if kryos_mir::ir::tuple_array_elem_releasable(e))
+                    || matches!(ty, MirType::Array(e, _) if kryos_mir::ir::array_overwrite_elem_releasable(e))
                 {
                     let old_raw = self.operand_to_llvm(&Operand::Local(*old), func);
                     let old_raw_ty = self.operand_type(&Operand::Local(*old), func);
@@ -4306,8 +4538,8 @@ impl LlvmCodegen {
                     ));
                     self.emit_line(&format!("{nn_label}:"));
                     match ty {
-                        MirType::Struct(name) => {
-                            if !self.copy_structs.contains(name) {
+                        MirType::Struct(name)
+                            if !self.copy_structs.contains(name) => {
                                 if !*via_map {
                                     // A kryos_calloc box can have other owners
                                     // (`let mut b = a` of an array of structs
@@ -4342,7 +4574,6 @@ impl LlvmCodegen {
                                     ));
                                 }
                             }
-                        }
                         MirType::Enum(name) => {
                             if *via_map {
                                 self.emit_enum_drop_payload(&old_ptr, name, func);
@@ -4352,6 +4583,26 @@ impl LlvmCodegen {
                             } else {
                                 self.emit_enum_drop(&old_ptr, name, func);
                             }
+                        }
+                        // A replaced tuple MAP value: an arc box holding the
+                        // inline tuple (the `release_tuple_box` layout, for
+                        // the shapes its flat kinds cannot describe). The last
+                        // owner releases the elements, then the box.
+                        MirType::Tuple(tes) if *via_map => {
+                            let tty = self.sig_ty_to_llvm(ty);
+                            let tes = tes.clone();
+                            let rc = self.next_temp();
+                            self.emit_line(&format!("  {rc} = call i64 @kryos_arc_ref_count(ptr {old_ptr})"));
+                            let last = self.next_temp();
+                            self.emit_line(&format!("  {last} = icmp sle i64 {rc}, 1"));
+                            let tdrop = format!("dropifne_mtuple_{uid}");
+                            let trel = format!("dropifne_mtuple_rel_{uid}");
+                            self.emit_line(&format!("  br i1 {last}, label %{tdrop}, label %{trel}"));
+                            self.emit_line(&format!("{tdrop}:"));
+                            self.emit_tuple_drop(&old_ptr, &tty, &tes, func);
+                            self.emit_line(&format!("  br label %{trel}"));
+                            self.emit_line(&format!("{trel}:"));
+                            self.emit_line(&format!("  call void @kryos_arc_release(ptr {old_ptr})"));
                         }
                         // The replaced tuple element: a counted box, so only
                         // its last owner releases the elements and the box.
@@ -4377,6 +4628,11 @@ impl LlvmCodegen {
                         MirType::Array(elem, _) => {
                             let elem = elem.as_ref().clone();
                             self.emit_array_drop(&old_ptr, &elem, func);
+                        }
+                        // A replaced map: the typed free (a map handle is an i64).
+                        MirType::Map { key, value } => {
+                            let (key, value) = (key.as_ref().clone(), value.as_ref().clone());
+                            self.emit_map_free(&old_val, &key, &value);
                         }
                         _ => {}
                     }
@@ -4478,20 +4734,10 @@ impl LlvmCodegen {
                                 // bare header clone: the parent's elem-typed
                                 // release could otherwise free element strings/
                                 // arrays the spawned OS thread still reads.
-                                let elem_kind: i64 = match elem.as_ref() {
-                                    MirType::Str => 1,
-                                    MirType::Array(_, _) => 2,
-                                    MirType::Map { .. } => 3,
-                                    // A dup of an array of STRUCTS is a header clone that
-                                    // shares the element boxes, so the copy must add an
-                                    // owner or the source's element-free releases boxes the
-                                    // copy still points at.
-                                    MirType::Struct(_) => 4,
-                                    // A tuple element (a counted box): the copy
-                                    // retains it, the parent releases its own.
-                                    t @ MirType::Tuple(_) => array_dup_kind(t),
-                                    _ => 0,
-                                };
+                                // `kryos_array_dup`'s own encoding. G4 round 7: this
+                                // used 2 for an array element (an ARC-box retain on an
+                                // array header) and 3 for a map element (no retain).
+                                let elem_kind: i64 = array_dup_kind(elem.as_ref());
                                 let cl = self.next_temp();
                                 self.emit_line(&format!(
                                     "  {cl} = call ptr @kryos_array_dup(ptr {val}, i64 {elem_kind})"
@@ -4517,7 +4763,7 @@ impl LlvmCodegen {
                                         // owner or the source's element-free releases boxes the
                                         // copy still points at.
                                         MirType::Struct(_) => 4,
-                                        MirType::Function { .. } => 5,
+                                        MirType::Function { .. } | MirType::Shared(_) => 5,
                                         _ => 0,
                                     }
                                 };
@@ -5218,6 +5464,7 @@ impl LlvmCodegen {
             .map(|fs| fs.iter().map(|(_, t)| self.sig_ty_to_llvm(t)).collect())
             .unwrap_or_default();
         let field_count = a_field_llvm_tys.len();
+        #[allow(clippy::needless_range_loop)] // i also indexes the expected-type fields
         for i in 0..field_count {
             let a_fty = a_field_llvm_tys[i].clone();
             let e_fty = e_field_llvm_tys
@@ -5420,6 +5667,14 @@ impl LlvmCodegen {
             // reached this path. Naming a void call (`%t = call void @f(..)`) is
             // invalid IR. Emit the void call unnamed; the dest is unused.
             self.emit_line(&format!("  call void @{fname}({arg_list})"));
+            // Ownership round K: a `-> !` callee bound to a value (`let n: i64 = g()`) is void
+            // too, and its dest IS read after the call (never at run time: the callee panics
+            // before returning). Define it, or the IR names an undefined value.
+            if is_mutable {
+                self.emit_line(&format!("  store {dest_ty} zeroinitializer, ptr %_{}.addr", dest.0));
+            } else {
+                self.emit_line(&format!("  %_{} = freeze {dest_ty} zeroinitializer", dest.0));
+            }
         } else if let Some(callee_ret_ty) = self.needs_return_unbox(fname, dest_ty) {
             // The callee's actual `define` returns a narrow erased scalar
             // (`callee_ret_ty`), but the call site's resolved `dest_ty` is a
@@ -5671,6 +5926,27 @@ impl LlvmCodegen {
                     let is_float = self.operand_is_float(left, func);
                     let mut operand_ty = self.operand_type(left, func);
                     let mut right_ty = self.operand_type(right, func);
+                    {
+                        let bits_of = |t: &str| -> u32 {
+                            match t {
+                                "i8" => 8,
+                                "i16" => 16,
+                                "i32" => 32,
+                                "i1" => 1,
+                                _ => 64,
+                            }
+                        };
+                        let (lb, rb) = (bits_of(&operand_ty), bits_of(&right_ty));
+                        let (lu, ru) = (Self::operand_is_unsigned(left, func), Self::operand_is_unsigned(right, func));
+                        let op_unsigned = if lb > rb { lu } else if rb > lb { ru } else { lu || ru };
+                        let dest_shape = func.locals.iter().find(|l| l.id == dest).and_then(|l| ll_int_shape(&l.ty));
+                        // Two constants carry no signedness of their own: the slot's decides.
+                        let op_unsigned = match dest_shape {
+                            Some((_, du)) if matches!(left, Operand::Constant(_)) && matches!(right, Operand::Constant(_)) => du,
+                            _ => op_unsigned,
+                        };
+                        self.pending_arith = Some((dest_shape, op_unsigned, lb));
+                    }
                     // Mixed integer widths widen to the WIDEST side (never
                     // truncate): coercing an i64 mask constant down to the
                     // i8 of a u8 operand made `x & 255` a no-op and defined
@@ -5785,6 +6061,7 @@ impl LlvmCodegen {
                 let val = self.operand_to_llvm(operand, func);
                 let operand_ty = self.operand_type(operand, func);
                 let is_float = self.operand_is_float(operand, func);
+                self.pending_neg_unsigned = Some(Self::operand_is_unsigned(operand, func));
 
                 if is_mutable {
                     let tmp = self.next_temp();
@@ -5850,6 +6127,33 @@ impl LlvmCodegen {
                     self.emit_line(&format!("  store i64 0, ptr %_{}.addr", dest.0));
                 } else {
                     self.emit_line(&format!("  %_{} = add i64 0, 0", dest.0));
+                }
+            }
+
+            // ----- Float global read (G4 round 37): the slot holds the
+            // value's bits, as kryos_global_set's store below put them (a
+            // numeric conversion read `let mut D: f64 = 2.5` back as 0). -----
+            RValue::Call { func: fname, args }
+                if fname == "kryos_global_get" && args.len() == 1 && (dest_ty == "double" || dest_ty == "float") =>
+            {
+                let name_val = self.operand_to_llvm(&args[0], func);
+                let name_ty = self.operand_type(&args[0], func);
+                let name_i64 = self.coerce_value(&name_val, &name_ty, "i64");
+                let raw = self.next_temp();
+                self.emit_line(&format!("  {raw} = call i64 @kryos_global_get(i64 {name_i64})"));
+                let d = self.next_temp();
+                self.emit_line(&format!("  {d} = bitcast i64 {raw} to double"));
+                let v = if dest_ty == "float" {
+                    let f = self.next_temp();
+                    self.emit_line(&format!("  {f} = fptrunc double {d} to float"));
+                    f
+                } else {
+                    d
+                };
+                if is_mutable {
+                    self.emit_line(&format!("  store {dest_ty} {v}, ptr %_{}.addr", dest.0));
+                } else {
+                    self.emit_line(&format!("  %_{} = fadd {dest_ty} {v}, -0.0", dest.0));
                 }
             }
 
@@ -6149,7 +6453,22 @@ impl LlvmCodegen {
                         let global_boxed = fname == "kryos_global_set"
                             && i == 1
                             && (actual_ty.starts_with('%') || actual_ty.starts_with('{'));
-                        let coerced = if ((fname == "kryos_array_set" && i == 2)
+                        let global_float = fname == "kryos_global_set"
+                            && i == 1
+                            && (actual_ty == "double" || actual_ty == "float");
+                        let coerced = if global_float {
+                            // G4 round 37: a float global's slot holds its bits.
+                            let d = if actual_ty == "float" {
+                                let f = self.next_temp();
+                                self.emit_line(&format!("  {f} = fpext float {val} to double"));
+                                f
+                            } else {
+                                val.clone()
+                            };
+                            let t = self.next_temp();
+                            self.emit_line(&format!("  {t} = bitcast double {d} to i64"));
+                            t
+                        } else if ((fname == "kryos_array_set" && i == 2)
                             || global_boxed)
                             && (actual_ty.starts_with('{')
                                 || actual_ty.starts_with('[')
@@ -6209,7 +6528,7 @@ impl LlvmCodegen {
                             self.coerce_value(&val, &actual_ty, &expected_ty)
                         };
                         // A boxed struct global is passed as the box's i64 handle.
-                        let expected_ty = if global_boxed {
+                        let expected_ty = if global_boxed || global_float {
                             "i64".to_string()
                         } else {
                             expected_ty
@@ -6562,7 +6881,7 @@ impl LlvmCodegen {
                                     .iter()
                                     .find(|l| l.id == dest)
                                     .map(|l| l.ty.clone());
-                                if let Some(tt @ MirType::Tuple(_)) = dest_mir {
+                                if let Some(tt @ MirType::Tuple(_)) = dest_mir.clone() {
                                     if kryos_mir::ir::tuple_array_elem_releasable(&tt) {
                                         let MirType::Tuple(tes) = &tt else { unreachable!() };
                                         let tes = tes.clone();
@@ -6585,6 +6904,46 @@ impl LlvmCodegen {
                                         self.emit_line(&format!("  call void @kryos_free(ptr {p})"));
                                         self.emit_line(&format!("  br label %{tjoin}"));
                                         self.emit_line(&format!("{tjoin}:"));
+                                    }
+                                } else if let Some(MirType::Struct(sn)) = &dest_mir {
+                                    // A struct element is a counted box too (an
+                                    // array dup retains it, kind 4). The pop moved
+                                    // the array's share of it out: the destination
+                                    // holds the struct BY VALUE, so give it its own
+                                    // reference to every heap leaf, then release
+                                    // the array's share through the type's drop
+                                    // helper (shared box: just the count; last
+                                    // owner: drop the fields, free the box). Without
+                                    // it every popped box leaked (A11), and a shared
+                                    // box's fields were freed under the other array.
+                                    if self.struct_defs.contains_key(sn)
+                                        && !self.copy_structs.contains(sn)
+                                    {
+                                        let sn = sn.clone();
+                                        self.emit_struct_share(&p, &sn);
+                                        self.emit_line(&format!(
+                                            "  call void @__kryos_drop_{sn}(ptr {p})"
+                                        ));
+                                    }
+                                }
+                                // A shareable ENUM element is the same counted box
+                                // (the enum drop helper bails on a shared box via
+                                // kryos_struct_release_shared, then drops the active
+                                // variant's payload and frees the box). The pop moved
+                                // the array's share out: the destination holds the
+                                // enum by value, so it takes its own reference on
+                                // every heap payload word, then the array's share of
+                                // the box is released through the helper. Without it
+                                // the box was orphaned (leak) and, once the discarded
+                                // result became an owned temp, its drop freed a
+                                // payload a dup'd array still held (use-after-free).
+                                if let Some(MirType::Enum(en) | MirType::Struct(en)) = &dest_mir {
+                                    if self.enum_defs.contains_key(en) && self.enum_shareable(en) {
+                                        let en = en.clone();
+                                        self.emit_enum_share_payload(&p, &en);
+                                        self.emit_line(&format!(
+                                            "  call void @__kryos_drop_{en}(ptr {p})"
+                                        ));
                                     }
                                 }
                             } else if dest_ty == "double" || dest_ty == "ptr" {
@@ -6993,20 +7352,65 @@ impl LlvmCodegen {
                                 }
                             } else {
                                 let v = self.coerce_value(&arg_val, &arg_ty, "i64");
+                                // v1.4 decision 2: abs(i64::MIN) has no i64 magnitude: trap. An
+                                // unsigned value is its own magnitude (no sign bit to read).
+                                let unsigned_arg = Self::operand_is_unsigned(&args[0], func);
+                                // An unsigned narrow value widens with zero extension (u8 200 is 200).
+                                let v = if unsigned_arg && matches!(arg_ty.as_str(), "i8" | "i16" | "i32") {
+                                    let z = self.next_temp();
+                                    self.emit_line(&format!("  {z} = zext {arg_ty} {arg_val} to i64"));
+                                    z
+                                } else {
+                                    v
+                                };
+                                // The minimum of the argument's own width (i8 -128 widened to
+                                // i64 is no i64 minimum; it trapped on JIT/CL only).
+                                let bits: u32 = match arg_ty.as_str() {
+                                    "i8" => 8,
+                                    "i16" => 16,
+                                    "i32" => 32,
+                                    _ => 64,
+                                };
+                                let min = if bits == 64 { i64::MIN } else { -(1i64 << (bits - 1)) };
+                                let ismin = self.next_temp();
+                                if unsigned_arg {
+                                    self.emit_line(&format!("  {ismin} = icmp eq i64 0, 1"));
+                                } else {
+                                    self.emit_line(&format!("  {ismin} = icmp eq i64 {v}, {min}"));
+                                }
+                                let n = self.temp_counter;
+                                self.temp_counter += 1;
+                                self.emit_line(&format!("  br i1 {ismin}, label %ovf_{n}, label %ovfok_{n}"));
+                                self.emit_line(&format!("ovf_{n}:"));
+                                self.emit_line(&format!("  call void @kryos_overflow_panic(i64 6, i64 {bits}, i64 0)"));
+                                self.emit_line("  unreachable");
+                                self.emit_line(&format!("ovfok_{n}:"));
                                 // Branchless: (v ^ (v >> 63)) - (v >> 63)
                                 let sm = self.next_temp();
-                                self.emit_line(&format!("  {sm} = ashr i64 {v}, 63"));
+                                if unsigned_arg {
+                                    // sign mask 0: the result below is `v` itself
+                                    self.emit_line(&format!("  {sm} = add i64 0, 0"));
+                                } else {
+                                    self.emit_line(&format!("  {sm} = ashr i64 {v}, 63"));
+                                }
                                 let xr = self.next_temp();
                                 self.emit_line(&format!("  {xr} = xor i64 {v}, {sm}"));
-                                if is_mutable {
-                                    let tmp = self.next_temp();
-                                    self.emit_line(&format!("  {tmp} = sub i64 {xr}, {sm}"));
-                                    self.emit_line(&format!("  store i64 {tmp}, ptr %_{}.addr", dest.0));
+                                // A narrow destination (`let x: u8 = abs(-5)`) takes the i64 result
+                                // truncated to ITS width (a fresh `%_N` of the wrong type failed
+                                // clang's type check), as `min` / `max` do.
+                                let tmp = self.next_temp();
+                                self.emit_line(&format!("  {tmp} = sub i64 {xr}, {sm}"));
+                                let (picked, pty) = if matches!(dest_ty.as_str(), "i8" | "i16" | "i32") {
+                                    let t2 = self.next_temp();
+                                    self.emit_line(&format!("  {t2} = trunc i64 {tmp} to {dest_ty}"));
+                                    (t2, dest_ty.clone())
                                 } else {
-                                    self.emit_line(&format!(
-                                        "  %_{} = sub i64 {xr}, {sm}",
-                                        dest.0
-                                    ));
+                                    (tmp, "i64".to_string())
+                                };
+                                if is_mutable {
+                                    self.emit_line(&format!("  store {pty} {picked}, ptr %_{}.addr", dest.0));
+                                } else {
+                                    self.emit_line(&format!("  %_{} = add {pty} {picked}, 0", dest.0));
                                 }
                             }
                         }
@@ -7150,18 +7554,41 @@ impl LlvmCodegen {
                             } else {
                                 let a = self.coerce_value(&a_val, &a_ty, "i64");
                                 let b = self.coerce_value(&b_val, &b_ty, "i64");
-                                let cmp_op = if is_min { "slt" } else { "sgt" };
+                                // `u64` operands compare unsigned (an `i64` and a `u64` share the
+                                // LLVM type; only the MIR type tells them apart).
+                                let unsigned = args.iter().any(|x| match x {
+                                    Operand::Local(id) => func
+                                        .locals
+                                        .iter()
+                                        .find(|l| l.id == *id)
+                                        .is_some_and(|l| l.ty == MirType::U64),
+                                    _ => false,
+                                });
+                                let cmp_op = match (is_min, unsigned) {
+                                    (true, false) => "slt",
+                                    (false, false) => "sgt",
+                                    (true, true) => "ult",
+                                    (false, true) => "ugt",
+                                };
                                 let cmp = self.next_temp();
                                 self.emit_line(&format!("  {cmp} = icmp {cmp_op} i64 {a}, {b}"));
-                                if is_mutable {
-                                    let tmp = self.next_temp();
-                                    self.emit_line(&format!("  {tmp} = select i1 {cmp}, i64 {a}, i64 {b}"));
-                                    self.emit_line(&format!("  store i64 {tmp}, ptr %_{}.addr", dest.0));
+                                // The pick is an i64; a narrow destination (`m = max(m, a)` on a
+                                // `u8`) takes it truncated to ITS width. Storing the i64 into the
+                                // i8 slot overran it, and a fresh `%_N` of the wrong type failed
+                                // clang's type check.
+                                let tmp = self.next_temp();
+                                self.emit_line(&format!("  {tmp} = select i1 {cmp}, i64 {a}, i64 {b}"));
+                                let (picked, pty) = if matches!(dest_ty.as_str(), "i8" | "i16" | "i32") {
+                                    let t2 = self.next_temp();
+                                    self.emit_line(&format!("  {t2} = trunc i64 {tmp} to {dest_ty}"));
+                                    (t2, dest_ty.clone())
                                 } else {
-                                    self.emit_line(&format!(
-                                        "  %_{} = select i1 {cmp}, i64 {a}, i64 {b}",
-                                        dest.0
-                                    ));
+                                    (tmp, "i64".to_string())
+                                };
+                                if is_mutable {
+                                    self.emit_line(&format!("  store {pty} {picked}, ptr %_{}.addr", dest.0));
+                                } else {
+                                    self.emit_line(&format!("  %_{} = add {pty} {picked}, 0", dest.0));
                                 }
                             }
                         }
@@ -7238,6 +7665,7 @@ impl LlvmCodegen {
                                         Some(MirType::F64) | Some(MirType::F32) => {
                                             "kryos_builtin_sort_f64"
                                         }
+                                        Some(MirType::U64) => "kryos_builtin_sort_u64",
                                         _ => "kryos_builtin_sort",
                                     }
                                 }
@@ -7266,6 +7694,7 @@ impl LlvmCodegen {
                                 "canvas_fill_rect" => "kryos_canvas_fill_rect_ks",
                                 "env_get" => "kryos_builtin_env_get",
                                 "args" => "kryos_builtin_args",
+                                "abort" => "kryos_builtin_abort",
                                 "read_line" => "kryos_builtin_read_line",
                                 "http_get" => "kryos_builtin_http_get",
                                 "http_request" => "kryos_http_request_ks",
@@ -7456,15 +7885,6 @@ impl LlvmCodegen {
                                 // at link time (the runtime declares are already
                                 // present above; the call site names alone were
                                 // wrong). Only the call-site name was missing here.
-                                "wrapping_add" => "kryos_wrapping_add_i64",
-                                "wrapping_sub" => "kryos_wrapping_sub_i64",
-                                "wrapping_mul" => "kryos_wrapping_mul_i64",
-                                "checked_add" => "kryos_checked_add_i64",
-                                "checked_sub" => "kryos_checked_sub_i64",
-                                "checked_mul" => "kryos_checked_mul_i64",
-                                "saturating_add" => "kryos_saturating_add_i64",
-                                "saturating_sub" => "kryos_saturating_sub_i64",
-                                "saturating_mul" => "kryos_saturating_mul_i64",
                                 other => other,
                             };
                             // User-defined shadow wins over builtin mapping.
@@ -7538,6 +7958,23 @@ impl LlvmCodegen {
                                 self.emit_line(&format!(
                                     "  call void @{runtime_fname}({arg_list})"
                                 ));
+                                // Ownership round K: a `-> !` callee bound to a value
+                                // (`let n: i64 = g()`) returns void, and its dest IS read
+                                // after the call (never at run time: the callee panics
+                                // first). Define it, or the IR names an undefined value.
+                                if dest_ty != "void" {
+                                    if is_mutable {
+                                        self.emit_line(&format!(
+                                            "  store {dest_ty} zeroinitializer, ptr %_{}.addr",
+                                            dest.0
+                                        ));
+                                    } else {
+                                        self.emit_line(&format!(
+                                            "  %_{} = freeze {dest_ty} zeroinitializer",
+                                            dest.0
+                                        ));
+                                    }
+                                }
                             } else if actual_ret_ty == dest_ty {
                                 if is_mutable {
                                     let tmp = self.next_temp();
@@ -7643,6 +8080,20 @@ impl LlvmCodegen {
                     tmp
                 };
 
+                // A function value read from a missing map key or an empty
+                // `[fn]` pop is null: panic cleanly instead of jumping
+                // through it (G4 round 9).
+                {
+                    let n = self.temp_counter;
+                    self.temp_counter += 1;
+                    let isnull = self.next_temp();
+                    self.emit_line(&format!("  {isnull} = icmp eq ptr {env_ptr}, null"));
+                    self.emit_line(&format!("  br i1 {isnull}, label %nullfn_{n}, label %nullfnok_{n}"));
+                    self.emit_line(&format!("nullfn_{n}:"));
+                    self.emit_line("  call void @kryos_null_fn_panic()");
+                    self.emit_line("  unreachable");
+                    self.emit_line(&format!("nullfnok_{n}:"));
+                }
                 // Load thunk pointer from env[0].
                 let thunk_i64 = self.next_temp();
                 self.emit_line(&format!(
@@ -8269,6 +8720,18 @@ impl LlvmCodegen {
                             self.emit_line(&format!(
                                 "  call void @kryos_arc_set_drop(ptr {target_name}, ptr @__kryos_arc_drop_{sname})"
                             ));
+                        }
+                    } else if let Operand::Local(inner_id) = inner {
+                        // An enum is an unnamed `{ tag, words.. }` aggregate: its
+                        // name comes from the MIR type of the operand.
+                        if let Some(MirType::Enum(ename)) =
+                            func.locals.iter().find(|l| l.id == *inner_id).map(|l| &l.ty)
+                        {
+                            if self.enum_defs.contains_key(ename) {
+                                self.emit_line(&format!(
+                                    "  call void @kryos_arc_set_drop(ptr {target_name}, ptr @__kryos_arc_drop_{ename})"
+                                ));
+                            }
                         }
                     }
                 } else {
@@ -9610,6 +10073,7 @@ impl LlvmCodegen {
         0 // Fallback - should not be reached in well-typed programs.
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_binop(
         &mut self,
         dest: LocalId,
@@ -9625,6 +10089,7 @@ impl LlvmCodegen {
     }
 
     /// Emit a binary op to a named target (used for both direct SSA and mutable temp names).
+    #[allow(clippy::too_many_arguments)]
     fn emit_binop_to(
         &mut self,
         target: &str,
@@ -9704,8 +10169,14 @@ impl LlvmCodegen {
         // POISON for a shift >= bit width, so `1024 >> 66` produced garbage on
         // AOT while the JIT gave 256 - a silent AOT/JIT divergence (backlog
         // #100/#108/#120).
+        let pending = self.pending_arith.take();
+        if !is_float
+            && matches!(ty, "i8" | "i16" | "i32" | "i64")
+            && matches!(op, MirBinOp::Add | MirBinOp::Sub | MirBinOp::Mul | MirBinOp::Shl | MirBinOp::Shr)
+        {
+            return self.emit_checked_int_op(target, op, left, right, ty, is_unsigned, pending);
+        }
         let right_owned2;
-        let mut right = right;
         if matches!(op, MirBinOp::Shl | MirBinOp::Shr) {
             let mask: i64 = match ty {
                 "i8" => 7,
@@ -9789,6 +10260,111 @@ impl LlvmCodegen {
     // Unary operations
     // -----------------------------------------------------------------------
 
+    /// v1.4 decision 2: integer `+ - *` trap on overflow and a shift by the
+    /// width or more traps, at the type the result is held in (the same rule
+    /// as the Cranelift `emit_checked_int_op`). The cold path calls
+    /// `kryos_overflow_panic`, which does not return.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::type_complexity)]
+    fn emit_checked_int_op(
+        &mut self,
+        target: &str,
+        op: MirBinOp,
+        left: &str,
+        right: &str,
+        ty: &str,
+        is_unsigned: bool,
+        pending: Option<(Option<(u32, bool)>, bool, u32)>,
+    ) -> Result<(), CodegenError> {
+        let op_bits: u32 = match ty {
+            "i8" => 8,
+            "i16" => 16,
+            "i32" => 32,
+            _ => 64,
+        };
+        let (dest_shape, op_unsigned, lhs_bits0) = pending.unwrap_or((None, is_unsigned, op_bits));
+        let (chk_bits, chk_unsigned) = match dest_shape {
+            Some((db, du)) if db <= op_bits => (db, du),
+            _ => (op_bits, op_unsigned),
+        };
+        let code = match op {
+            MirBinOp::Add => 0,
+            MirBinOp::Sub => 1,
+            MirBinOp::Mul => 2,
+            MirBinOp::Shl => 4,
+            _ => 5,
+        };
+        let n = self.temp_counter;
+        self.temp_counter += 1;
+        let (ovf, ok) = (format!("ovf_{n}"), format!("ovfok_{n}"));
+        let emit_trap = |this: &mut Self, cond: &str, bits: u32, uns: bool| {
+            this.emit_line(&format!("  br i1 {cond}, label %{ovf}, label %{ok}"));
+            this.emit_line(&format!("{ovf}:"));
+            this.emit_line(&format!(
+                "  call void @kryos_overflow_panic(i64 {code}, i64 {bits}, i64 {})",
+                i64::from(uns)
+            ));
+            this.emit_line("  unreachable");
+            this.emit_line(&format!("{ok}:"));
+        };
+        if matches!(op, MirBinOp::Shl | MirBinOp::Shr) {
+            // The shifted value's own width bounds the amount (as in the Cranelift backend).
+            let limit = lhs_bits0.min(op_bits);
+            let bad = self.next_temp();
+            self.emit_line(&format!("  {bad} = icmp uge {ty} {right}, {limit}"));
+            emit_trap(self, &bad, limit, chk_unsigned);
+            let inst = if op == MirBinOp::Shl {
+                "shl"
+            } else if op_unsigned {
+                "lshr"
+            } else {
+                "ashr"
+            };
+            self.emit_line(&format!("  {target} = {inst} {ty} {left}, {right}"));
+            return Ok(());
+        }
+        let name = match op {
+            MirBinOp::Add => "add",
+            MirBinOp::Sub => "sub",
+            _ => "mul",
+        };
+        let wide_signed = !op_unsigned;
+        let intr = format!("llvm.{}{name}.with.overflow.{ty}", if wide_signed { "s" } else { "u" });
+        let pair = self.next_temp();
+        self.emit_line(&format!("  {pair} = call {{{ty}, i1}} @{intr}({ty} {left}, {ty} {right})"));
+        self.emit_line(&format!("  {target} = extractvalue {{{ty}, i1}} {pair}, 0"));
+        let of = self.next_temp();
+        self.emit_line(&format!("  {of} = extractvalue {{{ty}, i1}} {pair}, 1"));
+        if chk_bits == op_bits {
+            if chk_unsigned == op_unsigned {
+                emit_trap(self, &of, chk_bits, chk_unsigned);
+            } else {
+                // Same width, other signedness: the result must also fit the slot's type.
+                let neg = self.next_temp();
+                self.emit_line(&format!("  {neg} = icmp slt {ty} {target}, 0"));
+                let bad = self.next_temp();
+                self.emit_line(&format!("  {bad} = or i1 {of}, {neg}"));
+                emit_trap(self, &bad, chk_bits, chk_unsigned);
+            }
+            return Ok(());
+        }
+        let (lo, hi): (i64, i64) = if chk_unsigned {
+            (0, ((1u64 << chk_bits) - 1) as i64)
+        } else {
+            (-(1i64 << (chk_bits - 1)), (1i64 << (chk_bits - 1)) - 1)
+        };
+        let below = self.next_temp();
+        self.emit_line(&format!("  {below} = icmp slt {ty} {target}, {lo}"));
+        let above = self.next_temp();
+        self.emit_line(&format!("  {above} = icmp sgt {ty} {target}, {hi}"));
+        let out = self.next_temp();
+        self.emit_line(&format!("  {out} = or i1 {below}, {above}"));
+        let bad = self.next_temp();
+        self.emit_line(&format!("  {bad} = or i1 {out}, {of}"));
+        emit_trap(self, &bad, chk_bits, chk_unsigned);
+        Ok(())
+    }
+
     fn emit_unop(
         &mut self,
         dest: LocalId,
@@ -9809,6 +10385,29 @@ impl LlvmCodegen {
         ty: &str,
         is_float: bool,
     ) -> Result<(), CodegenError> {
+        if op == MirUnOp::Neg && !is_float && matches!(ty, "i8" | "i16" | "i32" | "i64") {
+            let unsigned = self.pending_neg_unsigned.take().unwrap_or(false);
+            let bits: u32 = match ty {
+                "i8" => 8,
+                "i16" => 16,
+                "i32" => 32,
+                _ => 64,
+            };
+            let bad = self.next_temp();
+            if unsigned {
+                self.emit_line(&format!("  {bad} = icmp ne {ty} {val}, 0"));
+            } else {
+                let min = if bits >= 64 { i64::MIN } else { -(1i64 << (bits - 1)) };
+                self.emit_line(&format!("  {bad} = icmp eq {ty} {val}, {min}"));
+            }
+            let n = self.temp_counter;
+            self.temp_counter += 1;
+            self.emit_line(&format!("  br i1 {bad}, label %ovf_{n}, label %ovfok_{n}"));
+            self.emit_line(&format!("ovf_{n}:"));
+            self.emit_line(&format!("  call void @kryos_overflow_panic(i64 3, i64 {bits}, i64 {})", i64::from(unsigned)));
+            self.emit_line("  unreachable");
+            self.emit_line(&format!("ovfok_{n}:"));
+        }
         let line = match op {
             MirUnOp::Neg if is_float => format!("  {target} = fneg {ty} {val}"),
             MirUnOp::Neg => format!("  {target} = sub {ty} 0, {val}"),
@@ -10662,6 +11261,12 @@ impl LlvmCodegen {
                         "  {tag} = extractvalue {ty} {val}, 0"
                     ));
                     ("i64".to_string(), tag)
+                } else if ty != "i64" && Self::operand_is_unsigned(value, func) && matches!(ty.as_str(), "i8" | "i16" | "i32") {
+                    // Follow-up 18: an unsigned subject widens with zext, so a u8 200 meets the case
+                    // constant 200 (coerce_value sign-extends: 200 became -56 and took `_`).
+                    let wide = self.next_temp();
+                    self.emit_line(&format!("  {wide} = zext {ty} {val} to i64"));
+                    ("i64".to_string(), wide)
                 } else if ty != "i64" {
                     let coerced = self.coerce_value(&val, &ty, "i64");
                     ("i64".to_string(), coerced)
@@ -10821,6 +11426,7 @@ impl LlvmCodegen {
     ///     placeholders, e.g. one match-fallback local copied into another).
     ///   - `ConstNone`: always stores a null `ptr` (`None()`/unit sentinel),
     ///     unconditionally, with no dest-type check at all.
+    ///
     /// Every other `RValue` arm either has a genuine non-void dest type
     /// already, or explicitly skips the store when `dest_ty == "void"` (the
     /// safe pattern) -- so no override is needed there, and this function
@@ -11131,7 +11737,7 @@ impl LlvmCodegen {
                     // top-level comma. Conservative: treat any comma as multi.
                     Some(if from.contains(',') { 2 } else { 1 })
                 };
-                if nfields.map_or(false, |n| n > 1) {
+                if nfields.is_some_and(|n| n > 1) {
                     let size_ptr = self.next_temp();
                     self.emit_line(&format!(
                         "  {size_ptr} = getelementptr {from}, ptr null, i64 1"
@@ -11205,7 +11811,7 @@ impl LlvmCodegen {
                 } else {
                     Some(if from.contains(',') { 2 } else { 1 })
                 };
-                if nfields.map_or(false, |n| n > 1) {
+                if nfields.is_some_and(|n| n > 1) {
                     let size_ptr = self.next_temp();
                     self.emit_line(&format!(
                         "  {size_ptr} = getelementptr {from}, ptr null, i64 1"
@@ -11245,7 +11851,7 @@ impl LlvmCodegen {
                 } else {
                     Some(if to.contains(',') { 2 } else { 1 })
                 };
-                if nfields.map_or(true, |n| n > 1) {
+                if nfields.is_none_or(|n| n > 1) {
                     // A null box (`m["missing"]` of a struct/enum-valued map)
                     // reads as the all-zero value instead of segfaulting.
                     let p = self.next_temp();
@@ -11306,7 +11912,7 @@ impl LlvmCodegen {
     /// Emit an identity copy that works for any LLVM type (not just integer types).
     /// For `ptr` types, uses `getelementptr i8, ptr {val}, i64 0` instead of
     /// the illegal `add ptr {val}, 0`.
-    /// For `double` types, uses `fadd double {val}, 0.0`.
+    /// For `double` types, uses `fadd double {val}, -0.0` (x + -0.0 == x for every x incl. -0.0; +0.0 would flip -0.0 to +0.0).
     /// For integer types, uses `add {ty} {val}, 0`.
     fn emit_identity_copy(&mut self, target: &str, ty: &str, val: &str) {
         if ty == "ptr" {
@@ -11319,7 +11925,7 @@ impl LlvmCodegen {
             self.emit_line(&format!("  {target} = getelementptr i8, ptr {val}, i64 0"));
             self.track_type(target, "ptr");
         } else if is_float_type(ty) {
-            self.emit_line(&format!("  {target} = fadd {ty} {val}, 0.0"));
+            self.emit_line(&format!("  {target} = fadd {ty} {val}, -0.0"));
             self.track_type(target, ty);
         } else if ty.starts_with('%') || ty.starts_with('{') {
             // Named struct types and inline aggregate types do not support
@@ -11643,13 +12249,13 @@ impl LlvmCodegen {
                     let fp = self.coerce_value(&fv, &fty_ll, "ptr");
                     self.emit_line(&format!("  call void @kryos_arc_retain(ptr {fp})"));
                 }
-                MirType::Struct(inner_name) => {
+                MirType::Struct(inner_name)
                     // Inline-embedded nested struct (see emit_struct_drop's
                     // layout comment): only recurse when it transitively
                     // owns heap fields worth cloning; a scalar-only or
                     // already-`@copy`-shared inner struct is left as a plain
                     // by-value share (matching Cranelift H21 for that case).
-                    if self.struct_has_heap_fields(inner_name) {
+                    if self.struct_has_heap_fields(inner_name) => {
                         let fv = self.next_temp();
                         self.emit_line(&format!(
                             "  {fv} = extractvalue {dest_ty} {cur}, {idx}"
@@ -11662,7 +12268,6 @@ impl LlvmCodegen {
                         ));
                         cur = nv;
                     }
-                }
                 _ => {}
             }
         }
@@ -12255,7 +12860,14 @@ impl LlvmCodegen {
                 // was an undefined `@__kryos_drop_U` symbol on AOT.
                 _ => ("i64".to_string(), String::new()),
             };
-            if !free_call.is_empty() {
+            if let MirType::Map { key, value } = elem_ty {
+                // The typed free: a bare kryos_map_free left every str key of
+                // a `[map<str, T>]` behind.
+                let (key, value) = (key.as_ref().clone(), value.as_ref().clone());
+                let fv = self.next_temp();
+                self.emit_line(&format!("  {fv} = load i64, ptr {elem_gep}"));
+                self.emit_map_free(&fv, &key, &value);
+            } else if !free_call.is_empty() {
                 let fv = self.next_temp();
                 self.emit_line(&format!("  {fv} = load {load_ty}, ptr {elem_gep}"));
                 self.emit_line(&format!("  {}", free_call.replace("{fv}", &fv)));
@@ -12302,7 +12914,7 @@ impl LlvmCodegen {
                 // owner or the source's element-free releases boxes the
                 // copy still points at.
                 MirType::Struct(_) => 4,
-                MirType::Function { .. } => 5,
+                MirType::Function { .. } | MirType::Shared(_) => 5,
                 _ => 0,
             }
         };
@@ -12414,6 +13026,11 @@ impl LlvmCodegen {
                     let (mk, mv) = (key.as_ref().clone(), value.as_ref().clone());
                     self.emit_map_free(&v, &mk, &mv);
                 }
+                MirType::Shared(_) if slot == "ptr" => {
+                    let v = self.next_temp();
+                    self.emit_line(&format!("  {v} = load ptr, ptr {gep}"));
+                    self.emit_line(&format!("  call void @kryos_arc_release(ptr {v})"));
+                }
                 MirType::Struct(n) if slot == format!("%{n}") && !self.copy_structs.contains(n) => {
                     let n = n.clone();
                     self.emit_struct_drop(&gep, &n, func);
@@ -12453,6 +13070,11 @@ impl LlvmCodegen {
                     self.emit_line(&format!("  {v} = load i64, ptr {gep}"));
                     let t = self.next_temp();
                     self.emit_line(&format!("  {t} = call i64 @kryos_map_retain_opt(i64 {v})"));
+                }
+                MirType::Shared(_) if slot == "ptr" => {
+                    let v = self.next_temp();
+                    self.emit_line(&format!("  {v} = load ptr, ptr {gep}"));
+                    self.emit_line(&format!("  call void @kryos_arc_retain(ptr {v})"));
                 }
                 MirType::Struct(n) if slot == format!("%{n}") && !self.copy_structs.contains(n) => {
                     let n = n.clone();
@@ -12501,6 +13123,7 @@ impl LlvmCodegen {
                             | MirType::Shared(_)
                             | MirType::Struct(_)
                             | MirType::Enum(_)
+                            | MirType::Tuple(_)
                     )
                 })
                 .collect();
@@ -12528,7 +13151,7 @@ impl LlvmCodegen {
                         let line = match other {
                             MirType::Str => format!("  call i64 @kryos_string_retain_opt(ptr {p})"),
                             MirType::Array(_, _) => format!("  call i64 @kryos_array_retain_opt(ptr {p})"),
-                            MirType::Struct(_) | MirType::Enum(_) => {
+                            MirType::Struct(_) | MirType::Enum(_) | MirType::Tuple(_) => {
                                 format!("  call ptr @kryos_struct_retain(ptr {p})")
                             }
                             _ => format!("  call void @kryos_arc_retain(ptr {p})"),
@@ -12604,6 +13227,7 @@ impl LlvmCodegen {
                         | MirType::Function { .. }
                         | MirType::Enum(_)
                         | MirType::Shared(_)
+                        | MirType::Tuple(_)
                         | MirType::Map { .. }
                 )
             })
@@ -12631,6 +13255,7 @@ impl LlvmCodegen {
                                 | MirType::Function { .. }
                                 | MirType::Enum(_)
                                 | MirType::Shared(_)
+                                | MirType::Tuple(_)
                                 | MirType::Map { .. }
                         )
                     })
@@ -12710,6 +13335,33 @@ impl LlvmCodegen {
                         MirType::Shared(_) => {
                             self.emit_line(&format!("  {fv} = load ptr, ptr {gep}"));
                             self.emit_line(&format!("  call void @kryos_arc_release(ptr {fv})"));
+                        }
+                        MirType::Tuple(tes) => {
+                            // A tuple payload is a kryos_calloc box holding the
+                            // inline tuple; the variant owns one box owner. The
+                            // last owner releases the tuple's heap leaves and
+                            // frees the box (same shape as a struct payload).
+                            let tty = self.sig_ty_to_llvm(field_ty);
+                            if tty.starts_with('{') {
+                                let tes = tes.clone();
+                                self.emit_line(&format!("  {fv} = load ptr, ptr {gep}"));
+                                let sh = self.next_temp();
+                                let is_sh = self.next_temp();
+                                let uid = self.temp_counter;
+                                self.temp_counter += 1;
+                                let own = format!("tup_pl_own_{uid}");
+                                let end = format!("tup_pl_end_{uid}");
+                                self.emit_line(&format!(
+                                    "  {sh} = call i64 @kryos_struct_release_shared(ptr {fv})"
+                                ));
+                                self.emit_line(&format!("  {is_sh} = icmp ne i64 {sh}, 0"));
+                                self.emit_line(&format!("  br i1 {is_sh}, label %{end}, label %{own}"));
+                                self.emit_line(&format!("{own}:"));
+                                self.emit_tuple_drop(&fv, &tty, &tes, func);
+                                self.emit_line(&format!("  call void @kryos_free(ptr {fv})"));
+                                self.emit_line(&format!("  br label %{end}"));
+                                self.emit_line(&format!("{end}:"));
+                            }
                         }
                         _ => {}
                     }
@@ -12861,6 +13513,12 @@ fn remap_tuple_dup_kind(func: &str, args: &[Operand]) -> Option<Vec<Operand>> {
     {
         return Some(vec![args[0].clone(), Operand::Constant(Constant::Int(4))]);
     }
+    if func == "kryos_array_concat_owned"
+        && args.len() == 3
+        && matches!(&args[2], Operand::Constant(Constant::Int(k)) if *k == kryos_mir::ir::TUPLE_ELEM_DUP_KIND)
+    {
+        return Some(vec![args[0].clone(), args[1].clone(), Operand::Constant(Constant::Int(4))]);
+    }
     None
 }
 
@@ -13000,6 +13658,7 @@ fn post_call_exception_check_applies(value: &RValue) -> bool {
             let true_assert_eq_intrinsic = func == "assert_eq" && args.len() == 2;
             !func.starts_with("kryos_")
                 && !true_assert_eq_intrinsic
+                && !kryos_mir::ir::is_nothrow_copy_helper(func)
                 && !matches!(
                     func.as_str(),
                     "println"
@@ -13020,6 +13679,7 @@ fn post_call_exception_check_applies(value: &RValue) -> bool {
                         | "range"
                         | "to_string"
                         | "exit"
+                        | "abort"
                 )
         }
         RValue::CallIndirect { .. } | RValue::VtableCall { .. } => true,

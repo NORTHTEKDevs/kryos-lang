@@ -1,0 +1,15 @@
+// expect-out: 260 | 4 | 7 | 9
+// Literals adapt to the typed argument; equal types are fine.
+fn pick<T>(c: bool, a: T, b: T) -> T {
+    if c { return a }
+    return b
+}
+fn main() {
+    let x: i64 = 260
+    let y: i64 = 4
+    println("{pick(true, x, y)}")
+    let b: u8 = 4
+    println("{pick(true, b, 7)}")
+    println("{pick(false, b, 7)}")
+    println("{pick(false, 7, 9)}")
+}

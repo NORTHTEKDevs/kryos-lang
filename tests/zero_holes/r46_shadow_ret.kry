@@ -1,0 +1,12 @@
+// expect-out: 2
+// G4 round 46: a function named like a builtin (renamed `__kry_shadow_max`) skipped the return copy.
+fn max(a: [i64], b: i64) -> [i64] {
+    return a
+}
+
+fn main() {
+    let a: [i64] = [1, 2, 3]
+    let mut d = max(a, 0)
+    d[1] = 92
+    println(to_string(a[1]))
+}

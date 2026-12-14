@@ -82,7 +82,8 @@ fn compute_checksum(payload: str) -> i64 {
     let n: i64 = len(payload)
     while i < n {
         let code: i64 = char_code(char_at(payload, i))
-        h = h * 131 + code
+        // A rolling hash wraps modulo 2^64 on purpose (1.4 traps a plain `*` / `+`).
+        h = wrapping_add(wrapping_mul(h, 131), code)
         i = i + 1
     }
     let m: i64 = h % CHECKSUM_MOD

@@ -1,0 +1,9 @@
+// expect-check: E0100
+struct Box<T> { v: T }
+impl<T> Box<T> {
+    fn bad(self, b: u8) -> T { return b }
+}
+fn main() {
+    let x = Box { v: "s" }
+    println("{x.bad(3)}")
+}

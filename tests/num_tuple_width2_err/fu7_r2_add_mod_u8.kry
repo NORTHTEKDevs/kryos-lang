@@ -1,0 +1,6 @@
+// expect: E0115
+// i64 overflow in + (a u8 slot computes in i64)
+fn main() {
+    let a: u8 = (9223372036854775807 + 1) % 10
+    println("{a}")
+}

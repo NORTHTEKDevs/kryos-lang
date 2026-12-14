@@ -1,0 +1,11 @@
+// expect-check: E0100
+// G4 round 5: indexing a bare type parameter instantiated with `any` read an arbitrary address.
+fn launder(a: any) -> any {
+    return a
+}
+fn f<T>(x: T) -> i64 {
+    return x[0]
+}
+fn main() {
+    println(f(launder(4096)))
+}

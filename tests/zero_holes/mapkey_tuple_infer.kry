@@ -1,0 +1,7 @@
+// expect-check: E0100
+fn main() {
+    let mut n = {}
+    n[(7, 8)] = 9
+    let k = (7, 8)
+    println("{n[k]}")
+}

@@ -1,0 +1,12 @@
+// expect-rc: 101
+// expect-err: Command.cwd is not supported yet
+// G4 round 8: `Command.cwd` / `.env` / `.stdin` were silently dropped by `run()` (the command ran
+// in the caller's directory with the caller's environment). They are refused now.
+use std::process::{command, Command}
+
+@capabilities(process)
+fn main() {
+    let c = command("cmd").arg("/c").arg("cd").cwd("C:/Windows")
+    let r = c.run()
+    println(r.stdout)
+}

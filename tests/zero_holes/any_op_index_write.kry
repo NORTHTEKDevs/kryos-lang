@@ -1,0 +1,13 @@
+// expect-check: E0110
+// G4 round 4: assigning through an indexed `any` wrote another array (leaked address rebuilt as a handle).
+fn launder(a: any) -> any {
+    return a
+}
+fn main() {
+    let arr: [i64] = [1, 2]
+    let h: any = launder(arr)
+    let n: i64 = h
+    let mut w: any = launder(n)
+    w[1] = 999
+    println(arr[1])
+}

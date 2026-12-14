@@ -1,0 +1,120 @@
+// Pin for LEDGER item A17: a field read off an if / match temporary. The
+// object is a fresh struct handed to a hidden result slot; the operand copy of
+// that slot is an owned temporary, released like a call result wherever the
+// read sits. Mode comes from LEAK_MODE, iterations from LEAK_ITERS.
+// ctl_named / c_k / c_p / c_fa_k are the call-result and named-local controls.
+struct P { name: str, n: i64 }
+enum E { A(str), B(i64) }
+struct R { k: E, t: (str, i64), xs: [str], m: map<str, i64>, f: fn() -> str, p: P, name: str }
+struct H { k: E, t: (str, i64), s: str, p: P }
+let mut G: str = "g"
+let mut arrs: [str] = []
+fn mkp(i: i64) -> P { return P { name: "p{i}", n: i } }
+fn mkm(i: i64) -> map<str, i64> { let mut m: map<str, i64> = {}  m["a{i}"] = i  return m }
+fn mkf(i: i64) -> fn() -> str { let s = "f{i}"  return || s }
+fn mkr(i: i64) -> R {
+    return R { k: E.A("k{i}"), t: ("t{i}", i), xs: ["x{i}", "y{i}"], m: mkm(i), f: mkf(i), p: mkp(i), name: "name{i}" }
+}
+fn takes(s: str, k: i64) -> i64 { return len(s) + k }
+fn okr(i: i64) -> bool { return i >= 0 && len(match i % 2 { 0 => mkr(i), _ => mkr(i + 1) }.name) > 1 }
+@capabilities(process)
+fn main() {
+    let mode = env_get("LEAK_MODE")
+    let iters = parse_int(env_get("LEAK_ITERS"))
+    let mut sink = 0
+    let mut i = 0
+    while i < iters {
+        if mode == "plain" {
+            sink = sink + len(match i % 2 { 0 => mkr(i), _ => mkr(i + 1) }.name)
+        } elif mode == "plain_if" {
+            sink = sink + len(if i % 2 == 0 { mkr(i) } else { mkr(i + 1) }.name)
+        } elif mode == "sc_and" {
+            if i >= 0 && len(match i % 2 { 0 => mkr(i), _ => mkr(i + 1) }.name) > 1 { sink = sink + 1 }
+        } elif mode == "sc_or" {
+            if i < 0 || len(if i % 2 == 0 { mkr(i) } else { mkr(i + 1) }.name) > 1 { sink = sink + 1 }
+        } elif mode == "while_sc" {
+            let mut k = 0
+            while k < 1 && len(match i % 2 { 0 => mkr(i), _ => mkr(i + 1) }.name) > 1 { k = k + 1 }
+        } elif mode == "elif_sc" {
+            if i < 0 { sink = sink + 2 } elif i >= 0 && len(match i % 2 { 0 => mkr(i), _ => mkr(i + 1) }.name) > 1 { sink = sink + 1 }
+        } elif mode == "ret_and" {
+            if okr(i) { sink = sink + 1 }
+        } elif mode == "let_ifcond" {
+            let v = if len(match i % 2 { 0 => mkr(i), _ => mkr(i + 1) }.name) > 1 { 3 } else { 4 }
+            sink = sink + v
+        } elif mode == "match_subj" {
+            match len(if i % 2 == 0 { mkr(i) } else { mkr(i + 1) }.name) { 1 => { sink = sink + 1 } _ => { sink = sink + 2 } }
+        } elif mode == "two" {
+            sink = sink + len(match i % 2 { 0 => mkr(i), _ => mkr(i + 1) }.name) + len(if i % 2 == 0 { mkr(i) } else { mkr(i + 1) }.name)
+        } elif mode == "let_q" {
+            let q = match i % 2 { 0 => mkr(i), _ => mkr(i + 1) }.p
+            sink = sink + 1
+        } elif mode == "let_str" {
+            let q = match i % 2 { 0 => mkr(i), _ => mkr(i + 1) }.name
+            sink = sink + len(q)
+        } elif mode == "fa_enum" {
+            let mut h = H { k: E.B(0), t: ("a", 0), s: "x", p: mkp(0) }
+            h.k = match i % 2 { 0 => mkr(i), _ => mkr(i + 1) }.k
+            sink = sink + 1
+        } elif mode == "fa_tuple" {
+            let mut h = H { k: E.B(0), t: ("a", 0), s: "x", p: mkp(0) }
+            h.t = if i % 2 == 0 { mkr(i) } else { mkr(i + 1) }.t
+            sink = sink + 1
+        } elif mode == "fa_str" {
+            let mut h = H { k: E.B(0), t: ("a", 0), s: "x", p: mkp(0) }
+            h.s = match i % 2 { 0 => mkr(i), _ => mkr(i + 1) }.name
+            sink = sink + 1
+        } elif mode == "fa_struct" {
+            let mut h = H { k: E.B(0), t: ("a", 0), s: "x", p: mkp(0) }
+            h.p = match i % 2 { 0 => mkr(i), _ => mkr(i + 1) }.p
+            sink = sink + 1
+        } elif mode == "arr_lit" {
+            let a = [match i % 2 { 0 => mkr(i), _ => mkr(i + 1) }.k, if i % 2 == 0 { mkr(i) } else { mkr(i + 1) }.k]
+            sink = sink + len(a)
+        } elif mode == "tuple_idx" {
+            sink = sink + len(match i % 2 { 0 => mkr(i), _ => mkr(i + 1) }.t.0)
+        } elif mode == "arr_field" {
+            sink = sink + len(match i % 2 { 0 => mkr(i), _ => mkr(i + 1) }.xs)
+        } elif mode == "map_field" {
+            sink = sink + len(match i % 2 { 0 => mkr(i), _ => mkr(i + 1) }.m)
+        } elif mode == "fn_field" {
+            let g = match i % 2 { 0 => mkr(i), _ => mkr(i + 1) }.f
+            sink = sink + 1
+        } elif mode == "nested_arm" {
+            let z = match i % 3 { 0 => len(match i % 2 { 0 => mkr(i), _ => mkr(i + 1) }.name), _ => 1 }
+            sink = sink + z
+        } elif mode == "global_store" {
+            G = match i % 2 { 0 => mkr(i), _ => mkr(i + 1) }.name
+            sink = sink + 1
+        } elif mode == "push" {
+            push(arrs, match i % 2 { 0 => mkr(i), _ => mkr(i + 1) }.name)
+            sink = sink + 1
+        } elif mode == "arg" {
+            sink = sink + takes(match i % 2 { 0 => mkr(i), _ => mkr(i + 1) }.name, 1)
+        } elif mode == "interp" {
+            let s = "v{match i % 2 { 0 => mkr(i), _ => mkr(i + 1) }.name}"
+            sink = sink + len(s)
+        } elif mode == "c_k" {
+            let q = mkr(i).k
+            sink = sink + 1
+        } elif mode == "c_p" {
+            let q = mkr(i).p
+            sink = sink + 1
+        } elif mode == "c_fa_k" {
+            let mut h = H { k: E.B(0), t: ("a", 0), s: "x", p: mkp(0) }
+            h.k = mkr(i).k
+            sink = sink + 1
+        } elif mode == "blk_arm" {
+            sink = sink + len(match i % 2 { 0 => { let t = mkp(i)  t }, _ => mkp(i + 1) }.name)
+        } elif mode == "blk_mut" {
+            sink = sink + len(if i % 2 == 0 { let mut t = mkp(i)  t.n = 3  t } else { mkp(i + 1) }.name)
+        } elif mode == "ctl_named" {
+            let e = mkr(i)
+            sink = sink + len(e.name)
+        }
+        if i % 1000 == 0 { arrs = [] }
+        i = i + 1
+    }
+    println(sink)
+}
+

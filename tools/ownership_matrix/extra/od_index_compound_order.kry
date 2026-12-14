@@ -1,0 +1,41 @@
+// Ownership round D (OD-3, OD-4): the base of `xs[i]` / `m[k]` and the left side of `s += e` are
+// read before an index or right-hand side that reassigns them (left to right).
+fn body(n: i64) -> i64 {
+    let mut xs: [i64] = [10 + n, 20]
+    let v = xs[{ xs = [7, 8, 9]  0 }]
+    let mut m: map<str, i64> = {"a": 1}
+    let w = m[{ m = {"a": 2}  "a" }]
+    let mut s = "old" + to_string(n)
+    s += { s = "new" + to_string(n)  "x" }
+    let mut c = 5
+    c += { c = 100  1 }
+    let mut r = 0
+    if v == 10 + n {
+        r = r + 1
+    }
+    if s == "old" + to_string(n) + "x" {
+        r = r + 2
+    }
+    if c == 6 {
+        r = r + 4
+    }
+    if w == 1 {
+        r = r + 8
+    }
+    return r + len(xs)
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    println(total)
+}

@@ -1,0 +1,22 @@
+// In-range arithmetic at every width keeps its value; u64 above i64::MAX does not trap
+// expect-out: 9223372036854775817 | 255 | 0 | -128 | 127 | 4294967295 | -2147483648 | 18446744073709551614 | 6 | -9223372036854775808 | 128 | 0
+fn u64id(x: u64) -> u64 { return x }
+fn u8id(x: u8) -> u8 { return x }
+fn i8id(x: i8) -> i8 { return x }
+fn u32id(x: u32) -> u32 { return x }
+fn i32id(x: i32) -> i32 { return x }
+fn id(x: i64) -> i64 { return x }
+fn main() {
+    println(u64id(9223372036854775807) + u64id(10))
+    println(u8id(200) + u8id(55))
+    println(u8id(5) - u8id(5))
+    println(i8id(-100) - i8id(28))
+    println(i8id(100) + i8id(27))
+    println(u32id(65535) * u32id(65537))
+    println(i32id(-65536) * i32id(32768))
+    println(u64id(9223372036854775807) * u64id(2))
+    println(id(-2) * id(-3))
+    println(id(-9223372036854775807) - id(1))
+    println(u8id(1) << u8id(7))
+    println((id(-1) >> id(63)) + id(1))
+}

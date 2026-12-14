@@ -1,0 +1,13 @@
+// expect-out: arg | 4.5
+// G4 round 29: the arguments of a spawned call are evaluated before the thread starts.
+fn mk() -> f64 {
+    println("arg")
+    return 4.5
+}
+fn w(a: f64) {
+    println(a)
+}
+fn main() {
+    spawn w(mk())
+    sleep(300)
+}

@@ -89,7 +89,7 @@ println(scores[0])  // 90 -- unaffected
 println(backup[0])  // 100
 ```
 
-`.clone()` is not currently a method in Kryos -- you don't need it. Assignment already gives you an independent copy of heap fields; see gotcha #23 in `CLAUDE.md` for the exact copy/mutation semantics and the residual per-backend caveats around mutating a struct-typed *function parameter* in place (the portable pattern there is the same: copy into a `let mut` local before mutating, or return the modified value).
+`.clone()` is not currently a method in Kryos -- you don't need it. Assignment already gives you an independent copy of heap fields; see gotcha #23 in `CLAUDE.md` and `docs/19-language-reference.md` SS7.2 for the exact copy/mutation semantics. A write to a struct- or tuple-typed *function parameter* changes the callee's copy only (the same on both backends); return the modified value to hand it back. Arrays and maps passed to a function stay shared.
 
 ## Mutability: `let` vs `let mut`
 

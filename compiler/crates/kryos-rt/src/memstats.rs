@@ -27,14 +27,40 @@ pub static GROW_B: AtomicU64 = AtomicU64::new(0);
 static PROBED: AtomicU8 = AtomicU8::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
+extern "C" {
+    fn atexit(cb: extern "C" fn()) -> i32;
+}
+
+extern "C" fn atexit_dump() {
+    dump();
+}
+
 #[inline]
 pub fn on() -> bool {
-    if PROBED.load(Ordering::Relaxed) == 0 {
-        let v = std::env::var_os("KRYOS_MEMSTATS").is_some();
-        ENABLED.store(v, Ordering::Relaxed);
-        PROBED.store(1, Ordering::Relaxed);
+    if PROBED.load(Ordering::Acquire) != 2 {
+        probe();
     }
     ENABLED.load(Ordering::Relaxed)
+}
+
+/// First call decides; only the caller that moves PROBED off 0 registers the
+/// exit-time dump (the ownership matrix gate compares live counts at exit).
+#[cold]
+fn probe() {
+    if PROBED.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        let v = std::env::var_os("KRYOS_MEMSTATS").is_some();
+        ENABLED.store(v, Ordering::Relaxed);
+        if v {
+            unsafe {
+                atexit(atexit_dump);
+            }
+        }
+        PROBED.store(2, Ordering::Release);
+    } else {
+        while PROBED.load(Ordering::Acquire) != 2 {
+            std::hint::spin_loop();
+        }
+    }
 }
 
 #[inline]
@@ -58,7 +84,7 @@ pub fn note_arr_new(bytes: i64) {
     let c = ARR_NEW.fetch_add(1, Ordering::Relaxed) + 1;
     ARR_B.fetch_add(bytes as u64, Ordering::Relaxed);
     add_bytes(bytes);
-    if c % 500_000 == 0 {
+    if c.is_multiple_of(500_000) {
         dump();
     }
 }
@@ -107,7 +133,7 @@ pub fn note_str_new(bytes: i64) {
     STR_B.fetch_add(bytes as u64, Ordering::Relaxed);
     add_bytes(bytes);
     // Periodic dump on string-heavy workloads (arrays already had one).
-    if c % 500_000 == 0 {
+    if c.is_multiple_of(500_000) {
         dump();
     }
 }

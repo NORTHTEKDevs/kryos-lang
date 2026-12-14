@@ -1,0 +1,13 @@
+// expect-check: E0100
+// G4 round 14: a requirement reached through a sibling call `self.m0()` inside `impl<T>`.
+struct B<T> { v: T }
+impl<T> B<T> {
+    fn m0(self) -> T { return wrapping_add(self.v, self.v) }
+    fn m1(self) -> T { return self.m0() }
+}
+fn main() {
+    let b: B<f64> = B { v: 1.5 }
+    println(to_string(b.m1()))
+    let c: B<str> = B { v: "ab" }
+    println(to_string(len(c.m1())))
+}

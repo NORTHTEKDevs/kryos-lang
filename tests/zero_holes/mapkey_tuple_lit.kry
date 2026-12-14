@@ -1,0 +1,6 @@
+// expect-check: E0100
+// A tuple key was hashed by its box address: equal tuples missed (read 0).
+fn main() {
+    let m = {(1, 2): 3, (5, 6): 4}
+    println("{m[(1, 2)]}")
+}

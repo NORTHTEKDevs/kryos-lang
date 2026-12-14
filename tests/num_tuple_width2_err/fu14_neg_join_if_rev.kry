@@ -1,0 +1,5 @@
+// expect: E0111
+fn main() {
+    let y = if false { 18446744073709551615 } else { -5 }
+    println("{y}")
+}

@@ -1,0 +1,12 @@
+// expect-check: E0110
+// G4 round 31: a helper that pushes into its array parameter, passed an outer array in a parallel for.
+fn addto(xs: [i64], v: i64) {
+    push(xs, v)
+}
+fn main() {
+    let xs: [i64] = []
+    parallel for i in range(0, 100) {
+        addto(xs, i)
+    }
+    println(to_string(len(xs)))
+}

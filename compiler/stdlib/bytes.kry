@@ -8,7 +8,7 @@
 // (the UTF-8 BYTE count) overcounts a buffer that contains any such value --
 // it is NOT the number of logical bytes. Every function in this module is
 // therefore CODEPOINT-indexed (matching byte_at's documented contract:
-// "CODEPOINT of the i-th CHARACTER"), walking with std::utf8::step_at
+// "CODEPOINT of the i-th CHARACTER"), walking with std::utf8::step_at_text
 // rather than iterating raw UTF-8 byte offsets 0..len(s). The previous
 // implementation walked `0..len(s)` one UTF-8 byte at a time and read
 // `char_code(substr(s, i, i + 1))` -- for any value >= 0x80 that reads only
@@ -24,7 +24,7 @@
 // these are also useful.
 // ============================================================
 
-use std::utf8::{step_at}
+use std::utf8::{step_at_text}
 
 /// Index (codepoint / logical-byte position, matching byte_at) of the first
 /// occurrence of `needle_byte` in string, or -1.
@@ -33,7 +33,7 @@ fn find_byte(s: str, needle_byte: i64) -> i64 {
     let mut bytepos = 0
     let mut idx = 0
     while bytepos < slen {
-        let step = step_at(s, bytepos)
+        let step = step_at_text(s, bytepos)
         let cp = char_code(substr(s, bytepos, bytepos + step))
         if cp == needle_byte {
             return idx
@@ -56,7 +56,7 @@ fn find_seq(haystack: str, needle: str) -> i64 {
     let mut nj = 0
     let nlen = len(needle)
     while nj < nlen {
-        let step = step_at(needle, nj)
+        let step = step_at_text(needle, nj)
         needle_cps = push(needle_cps, char_code(substr(needle, nj, nj + step)))
         nj = nj + step
     }
@@ -64,7 +64,7 @@ fn find_seq(haystack: str, needle: str) -> i64 {
     let mut hi = 0
     let hlen = len(haystack)
     while hi < hlen {
-        let step = step_at(haystack, hi)
+        let step = step_at_text(haystack, hi)
         h_cps = push(h_cps, char_code(substr(haystack, hi, hi + step)))
         hi = hi + step
     }
@@ -99,8 +99,8 @@ fn compare(a: str, b: str) -> i64 {
     let mut apos = 0
     let mut bpos = 0
     while apos < alen && bpos < blen {
-        let astep = step_at(a, apos)
-        let bstep = step_at(b, bpos)
+        let astep = step_at_text(a, apos)
+        let bstep = step_at_text(b, bpos)
         let ca = char_code(substr(a, apos, apos + astep))
         let cb = char_code(substr(b, bpos, bpos + bstep))
         if ca < cb {
@@ -126,7 +126,7 @@ fn is_ascii(s: str) -> bool {
     let slen = len(s)
     let mut bytepos = 0
     while bytepos < slen {
-        let step = step_at(s, bytepos)
+        let step = step_at_text(s, bytepos)
         if char_code(substr(s, bytepos, bytepos + step)) >= 128 {
             return false
         }

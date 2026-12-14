@@ -1,0 +1,26 @@
+// expect-out: 8 9 10 8 8 | 1 2 2 | 2 4 2 3
+// G4 round 52: an `if` value with a `match` branch naming an outer array (`if c { match n { _ => a } } else { [n, 1] }`) was judged not fresh, so the `let` / `return` retained it again and leaked every evaluation (R51-2); every branch path keeps its value and ownership.
+fn sel(a: [i64], k: i64) -> [i64] {
+    return if k < 0 { match k { _ => a } } else { push([k], 1) }
+}
+fn sel2(a: [i64], k: i64) -> [i64] {
+    return match k % 2 { 0 => if k % 3 == 0 { match k { _ => a } } else { push([k], 1) }, _ => a }
+}
+fn main() {
+    let a: [i64] = [1, 2]
+    let mut out: [i64] = []
+    let mut n = -2
+    while n < 3 {
+        let r = if n < 0 { match n { _ => a } } else { [n, 1, 5] }
+        let s = sel(a, n)
+        let t = if n > 0 { [9] } else { match n + 2 { 0 => a, _ => [7, 7, 7] } }
+        out = push(out, len(r) + len(s) * 2 + len(t))
+        n = n + 1
+    }
+    let u = sel2(a, 3)
+    let w = sel2(a, 4)
+    let v = sel2(a, 6)
+    println("{out[0]} {out[1]} {out[2]} {out[3]} {out[4]}")
+    println("{a[0]} {a[1]} {len(a)}")
+    println("{len(u)} {w[0]} {len(v)} {len(w) + 1}")
+}

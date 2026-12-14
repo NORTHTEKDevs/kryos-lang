@@ -1,0 +1,13 @@
+// expect-check: E0110
+// G4 round 3: a leaked address laundered back into an array wrote another array.
+fn launder(a: any) -> any {
+    return a
+}
+fn main() {
+    let victim: [i64] = [1, 2]
+    let p: any = launder(victim)
+    let addr: i64 = p
+    let w: [i64] = launder(addr)
+    w[0] = 999
+    println(victim[0])
+}

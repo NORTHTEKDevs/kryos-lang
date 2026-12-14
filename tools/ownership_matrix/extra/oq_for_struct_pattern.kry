@@ -1,0 +1,39 @@
+// Ownership round Q: struct patterns in `for` (top level and inside a tuple)
+// bind their fields and release the str / array bindings each iteration
+// (leak leg: ITERS=200 vs 400).
+struct P { q: [i64], s: str }
+
+fn f1(n: i64) -> i64 {
+    let ps: [P] = [P { q: [n, 7], s: "a" + to_string(n) }, P { q: [8], s: "b" }]
+    let mut keep: [str] = []
+    let mut acc = 0
+    for P { q, s } in ps {
+        acc = acc + q[0] + len(s)
+        keep = push(keep, s)
+    }
+    return acc + len(keep[0])
+}
+
+fn f2(n: i64) -> i64 {
+    let ps: [(P, i64)] = [(P { q: [n], s: "c" + to_string(n) }, 1)]
+    let mut acc = 0
+    for (P { q, s }, j) in ps {
+        acc = acc + q[0] + len(s) + j
+    }
+    return acc + ps[0].0.q[0]
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut t = 0
+    let mut n = 0
+    while n < it {
+        t = t + f1(n) + f2(n)
+        n = n + 1
+    }
+    println(t)
+}

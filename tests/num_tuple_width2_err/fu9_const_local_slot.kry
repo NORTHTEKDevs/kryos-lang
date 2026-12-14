@@ -1,0 +1,7 @@
+// expect: E0115
+// a constant operation landing in a local slot is checked
+let K: u64 = 18446744073709551615
+fn main() {
+    let x: u64 = K + 1
+    println("{x}")
+}

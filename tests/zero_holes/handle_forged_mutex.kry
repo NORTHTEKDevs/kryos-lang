@@ -1,0 +1,7 @@
+// expect-rc: 98
+// expect-err: not a live mutex handle
+// G4-N2: mutex handles are plain i64; a forged one was dereferenced (segfault).
+fn main() {
+    mutex_lock(4096)
+    println("unreachable")
+}

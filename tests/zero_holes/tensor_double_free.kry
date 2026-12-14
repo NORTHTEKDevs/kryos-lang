@@ -1,0 +1,11 @@
+// expect-rc: 98
+// expect-err: not a live tensor handle
+// B9: freeing a tensor twice used to free the same allocation twice.
+use std::tensor::{tensor_zeros, tensor_free}
+
+fn main() {
+    let t = tensor_zeros([3])
+    tensor_free(t)
+    tensor_free(t)
+    println("unreachable")
+}

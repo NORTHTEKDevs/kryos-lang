@@ -1,0 +1,14 @@
+// expect-out: 1 true
+// G4 round 38: the same with a map global (`1 false`).
+let mut g: map<str, i64> = {}
+fn swap() { g = {} }
+fn show(m: map<str, i64>) {
+    swap()
+    let mut junk: map<str, i64> = {}
+    junk["zz"] = 5
+    println(to_string(len(m)) + " " + to_string(contains(m, "k")))
+}
+fn main() {
+    g["k"] = 41
+    show(g)
+}

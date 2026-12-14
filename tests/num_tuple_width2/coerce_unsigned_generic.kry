@@ -1,0 +1,16 @@
+struct G<T> { v: T }
+struct P { v: i64 }
+fn main() {
+    let u8v: u8 = 200
+    let gg: G<i64> = G { v: u8v }
+    println("G<i64> {gg.v}")
+    let g2 = G { v: u8v }
+    println("G infer {g2.v}")
+    let g3: G<u64> = G { v: u8v }
+    println("G<u64> {g3.v}")
+    let u32v: u32 = 4000000000
+    let g4: G<i64> = G { v: u32v }
+    println("G<i64> u32 {g4.v}")
+    let p = P { v: u8v }
+    println("P {p.v}")
+}

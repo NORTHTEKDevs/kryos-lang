@@ -1,0 +1,8 @@
+// expect-check: E0100
+// G4 round 31: `flatten` of a non-nested Result dereferenced the integer payload as a Result (segfault).
+use std::result::{Result, Ok, Err, flatten, is_ok}
+fn main() {
+    let r: Result<i64, str> = Ok(4096)
+    let f = flatten(r)
+    println(to_string(is_ok(f)))
+}

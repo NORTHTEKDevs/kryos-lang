@@ -15,7 +15,7 @@ pub const E0009: &str = "E0009"; // syntax error (general / uncategorized)
 pub const E0010: &str = "E0010"; // program nesting too deep / expression too complex
 
 // Parse warnings (W00xx)
-pub const W0001: &str = "W0001"; // ambiguous newline-led `||`/`-`/`[`/`(` silently continues the previous statement (single `|` deliberately excluded -- bit-packing false positives)
+pub const W0001: &str = "W0001"; // ambiguous newline-led `||`/`-`/`[`/`(` silently continues the previous statement (`+`/`*`/single `|` only when not indented past the statement start -- indented bit-packing chains stay silent)
 
 // Type errors (E01xx)
 pub const E0100: &str = "E0100"; // type mismatch
@@ -32,6 +32,8 @@ pub const E0110: &str = "E0110"; // type error (general / uncategorized)
 pub const E0111: &str = "E0111"; // integer literal out of range for declared type
 pub const E0112: &str = "E0112"; // non-exhaustive match
 pub const E0113: &str = "E0113"; // generic monomorphization resource limit exceeded
+pub const E0114: &str = "E0114"; // capability-modelled name that is not a callable builtin
+pub const E0115: &str = "E0115"; // constant expression error: division by zero, overflow, shift amount
 
 // Resolution errors (E02xx)
 pub const E0200: &str = "E0200"; // module path / import could not be resolved
@@ -66,3 +68,4 @@ pub const E0505: &str = "E0505"; // builtin capability violation
 pub const E0506: &str = "E0506"; // FFI capability violation
 pub const E0507: &str = "E0507"; // capability propagation violation
 pub const E0508: &str = "E0508"; // unsupported extern declaration shape
+pub const E0509: &str = "E0509"; // declaration uses a reserved compiler/runtime name

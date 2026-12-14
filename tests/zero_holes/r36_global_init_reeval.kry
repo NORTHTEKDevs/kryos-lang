@@ -1,0 +1,12 @@
+// expect-out: init | 1 | 2 | 2
+// G4 round 36: the initializer of a module-level `let` ran at every use (printed `init` three times).
+fn mk() -> [i64] {
+    println("init")
+    return [1, 2]
+}
+let g: [i64] = mk()
+fn main() {
+    println(to_string(g[0]))
+    println(to_string(g[1]))
+    println(to_string(len(g)))
+}

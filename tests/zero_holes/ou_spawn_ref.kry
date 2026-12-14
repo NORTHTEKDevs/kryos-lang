@@ -1,0 +1,27 @@
+// expect-check: E0110
+// Ownership round U (F4): a `spawn` body used a reference parameter; the
+// thread outlived the caller's frame (dangling read, double free).
+fn go(r: &str) {
+    spawn {
+        sleep(300)
+        let c = *r
+        println("[" + c + "] len=" + to_string(len(c)))
+    }
+}
+
+fn starter(k: i64, keep: bool) {
+    let s = "thread-heap-" + to_string(k)
+    go(&s)
+    if keep {
+        sleep(600)
+    }
+}
+
+fn main() {
+    starter(1, true)
+    starter(2, false)
+    let a = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAA" + to_string(2)
+    let b = "BBBBBBBBBBBBBB" + to_string(3)
+    sleep(800)
+    println(len(a) + len(b))
+}

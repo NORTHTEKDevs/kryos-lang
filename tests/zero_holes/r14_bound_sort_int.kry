@@ -1,0 +1,20 @@
+// expect-check: E0100
+// G4 round 14: `sort(self.v)` with `T = i64` through a bound sorted a victim array through an integer.
+trait L { fn go(self) -> i64 }
+struct Box<T> { v: T }
+impl<T> L for Box<T> {
+    fn go(self) -> i64 {
+        sort(self.v)
+        return 1
+    }
+}
+fn run<S: L>(s: S) -> i64 { return s.go() }
+fn main() {
+    let s: [i64] = [5, 4, 3, 2, 1]
+    let a: any = s
+    let addr: i64 = a
+    let c: Box<i64> = Box { v: addr }
+    println(to_string(run(c)))
+    println(to_string(s))
+}
+

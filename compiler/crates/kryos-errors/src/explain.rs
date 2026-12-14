@@ -9,7 +9,7 @@
 //!
 //! When you add or rename an error code in `codes.rs`, add or update its entry
 //! here too. The `explain()` function returns `None` for codes without a
-//! long-form article — those still print the short diagnostic in compiler
+//! long-form article - those still print the short diagnostic in compiler
 //! output, they just lack a `--explain` page.
 
 /// Look up the long-form explanation for an error code. Code lookup is
@@ -34,6 +34,8 @@ pub fn explain(code: &str) -> Option<&'static str> {
         "E0111" => Some(E0111),
         "E0112" => Some(E0112),
         "E0113" => Some(E0113),
+        "E0114" => Some(E0114),
+        "E0115" => Some(E0115),
         "E0100" => Some(E0100),
         "E0101" => Some(E0101),
         "E0102" => Some(E0102),
@@ -60,6 +62,7 @@ pub fn explain(code: &str) -> Option<&'static str> {
         "E0506" => Some(E0506),
         "E0507" => Some(E0507),
         "E0508" => Some(E0508),
+        "E0509" => Some(E0509),
         "W0400" => Some(W0400),
         "W0500" => Some(W0500),
         _ => None,
@@ -87,6 +90,8 @@ pub fn list() -> Vec<(&'static str, &'static str)> {
         ("E0111", "integer literal out of range for declared type"),
         ("E0112", "non-exhaustive match"),
         ("E0113", "generic monomorphization resource limit exceeded"),
+        ("E0114", "capability-modelled name that is not a callable builtin"),
+        ("E0115", "constant expression error"),
         ("E0100", "type mismatch"),
         ("E0101", "unknown type"),
         ("E0102", "undefined variable"),
@@ -113,6 +118,7 @@ pub fn list() -> Vec<(&'static str, &'static str)> {
         ("E0506", "FFI capability violation"),
         ("E0507", "capability propagation violation"),
         ("E0508", "unsupported extern declaration shape"),
+        ("E0509", "declaration uses a reserved compiler/runtime name"),
         ("W0400", "tracked value discarded"),
         ("W0500", "unrecognized capability name in deny!()"),
     ]
@@ -595,6 +601,30 @@ Fixed:
 If the method is provided by a trait, `use` the trait into scope:
 
     use math::vector::{LengthOps}     // brings the `.length()` method into scope
+
+The builtins `len`, `push`, `pop`, `contains`, `starts_with`, `ends_with`, `trim`,
+`to_upper`, `to_lower`, `replace`, `split`, `join`, `substr`, `sort`, `reverse`,
+`abs` and `to_string` can be written as methods of a builtin receiver: `xs.len()`
+is `len(xs)`, `s.trim().to_upper()` is `to_upper(trim(s))`. The call is still
+E0107, with a note that says which case it is, when:
+
+  - the receiver is a type the builtin does not take (`5.len()`, `s.push(1)`):
+    `len(5)` and `push(s, 1)` are errors too;
+  - the receiver is a user struct or enum without a method of that name. A method
+    of the receiver's own type is always used first, and a user type never gets
+    the builtin spelling: define the method on the type;
+  - the receiver's type is not known at the call (`fn f(s) -> i64 { return
+    s.len() }`): annotate it, `s: str`;
+  - the program declares a method of that name for the receiver's own builtin
+    type (`impl Meas for str { fn len(self) -> i64 { .. } }`, `impl i64 { fn
+    abs(self) -> i64 { .. } }`). That method is the type's own, method syntax
+    cannot call a method declared on a builtin type yet, and the builtin is
+    never used silently in its place. Call the builtin as `len(s)`, or rename
+    the method;
+  - the name is shadowed by a variable (`let len = 3`), by a function declared
+    or imported in the program, or by an enum variant of that name: the method
+    spelling is the global call, so the shadowing name would capture it. Rename
+    the variable, the function or the variant.
 "#;
 
 // ----- E0108 ----------------------------------------------------------------
@@ -700,6 +730,75 @@ Fixes:
 
 Exhaustiveness makes adding a new enum variant a compile error at every
 match that must handle it, rather than a silent fall-through at runtime.
+"#;
+
+const E0115: &str = r#"E0115: constant expression error
+
+An arithmetic expression whose operands are all integer constants is evaluated
+by the compiler in the type the program computes it in, step by step, with
+checked arithmetic: u64 when it lands in a u64 context (a `u64` slot, a `u64`
+parameter of a generic call decided as u64, a match guard or comparison next
+to a varying `u64` value, the amount of a shift of a `u64` value) and contains
+no negated constant, i64 everywhere else. It is an error when a step has no
+value in that type. The message names the step and its type:
+
+    let a = 5 / 0                           // division (or remainder) by zero
+    let b: i64 = 9223372036854775807 + 1    // `9223372036854775807 + 1` overflows `i64`
+    let c: i64 = (9223372036854775807 * 2) / 4  // the step `9223372036854775807 * 2` overflows
+    let d: i64 = -9223372036854775808 / -1  // i64::MIN / -1 (also % -1, abs, -)
+    let e: u64 = 18446744073709551615 + 1   // `18446744073709551615 + 1` overflows `u64`
+    let f: u64 = 3 - 5 + 10                 // `3 - 5` underflows u64 (as in Rust)
+    let g = (9223372036854775807 + 1) as u64  // `as` does not change the type inside
+    let h: i64 = 1 << 64                    // shift amount outside 0..=63
+    let i: i64 = 5 << 62                    // set bits are shifted out of 64 bits
+    let x: u64 = 7
+    let j = x >> 64                         // a constant amount beside a value, too
+    let K: u64 = 18446744073709551615       // a top-level constant keeps its type:
+    let k1 = K + 1                          // `18446744073709551615 + 1` overflows `u64` (also K * 2)
+    let Z: u64 = 0
+    let k2 = Z - 1                          // `0 - 1` underflows `u64`
+    let k3 = -K                             // a u64 has no negation (also `-(5 as u64)`)
+    let k4: u8 = (1 as u8) << 8             // a set bit leaves the u8 (also a u8 constant `U << 1`)
+    let k5 = (255 as u8) + 1                // narrow constants are checked in their type (`(0 as u8) - 1`, `(16 as u8) * 16`)
+    let k6 = (1 as u8) << 4 << 4            // a chain folds step by step; `(1 as i8) << 7` is fine (-128), `(3 as i8) << 7` is not
+    let k7 = (-127 as i8) - 2               // `-127 as i8` is a narrow constant (`-(127 as i8)`); also `(-2 as i8) << 7`
+    let k8 = -(-128 as i8)                  // negating the minimum of a type (also `-N` with `let N: i8 = -128`)
+
+An operand that is not a value of the operation's type (a literal above
+i64::MAX in an i64 operation: `let x: i64 = (18446744073709551615 - 1) / 2`)
+and a value that does not fit the slot it lands in (`let x: u8 = 1 << 8`) are
+E0111. `let x: u64 = 18446744073709551615 / 2` is 9223372036854775807.
+A literal is typed from its own value: above i64::MAX it is a u64 wherever it
+appears (`id(18446744073709551615)` binds `T` to u64), above u64::MAX it is an
+error, and in an i64 or narrower slot it is E0111 (a type mismatch).
+Constants are never silently wrapped.
+
+Fixes:
+  - reorder the operations so no intermediate step leaves the type
+    (`3 + 10 - 5` instead of `3 - 5 + 10` in u64);
+  - compute in u64 when no step is negative: land the value in a `u64` slot
+    (`let x: u64 = 9223372036854775807 * 2` is 18446744073709551614);
+  - wrap on purpose: `wrapping_add(a, b)`, `wrapping_sub(a, b)` and
+    `wrapping_mul(a, b)` are the i64 wrapping builtins
+    (`wrapping_mul(9223372036854775807, 2)` is -2), or an `as` cast on a
+    non-constant value.
+"#;
+
+const E0114: &str = r#"E0114: capability-modelled name that is not a callable builtin
+
+`env_set`, `exec` and `spawn_process` appear in the capability model (they
+need the `process` capability), but they are NOT standalone builtin
+functions, so a bare call to one cannot resolve. (`env_get` and `abort` are
+the builtins in this family.)
+
+    fn main() {
+        exec("echo hi")      // E0114
+    }
+
+Run another program with the `Command` struct from `std::process` (build a
+`Command`, then call `.run()`).
+
+`kryos explain E0102` covers the ordinary undefined-name case.
 "#;
 
 const E0113: &str = r#"E0113: generic monomorphization resource limit exceeded
@@ -936,8 +1035,11 @@ cannot distinguish from the real trap:
         | d
 
 This warning is a partial net, not a complete one -- see CLAUDE.md hard
-rule 1. `*` and `&` share the identical grammar collision (unary
-deref/borrow vs. infix multiply/bitwise-and) and are not yet covered.
+rule 1. Newline-led `+`, `*` and single `|` also warn, but ONLY when the
+line is not indented past the first line of the statement it would
+continue (a same-indent `+ 1` after `let a = 5` is almost surely a new
+statement; an indented `+`/`|` chain is a normal continuation and stays
+silent). `&` shares the same collision and is not yet covered.
 
 Fixes:
   - If you meant a NEW statement, restructure it so its first token isn't
@@ -1170,6 +1272,28 @@ symbol actually uses (see `compiler/stdlib/os.kry` for the pattern), not
 with `str`/array/map types directly.
 "#;
 
+
+const E0509: &str = r#"E0509: declaration uses a reserved compiler/runtime name
+
+The `kryos_` and `__` name prefixes belong to the compiler and the runtime:
+runtime natives (`kryos_array_get`), compiler pseudo-calls it matches by name
+(`kryos_struct_share`), and generated helpers (`__kryos_drop_<Type>`). A user
+declaration that defines one of those names (function, struct, enum, trait,
+actor, type alias, or top-level `let`) would be resolved by those name
+matches instead of by your code -- it crashed the JIT, returned a wrong
+result, or produced a duplicate-symbol link error -- so it is rejected.
+
+Erroneous code:
+
+    fn kryos_struct_share(p: P) -> i64 { 42 }   // E0509
+
+Fix: rename it (any name without the `kryos_` / `__` prefix).
+
+Not affected: `extern { fn kryos_...() }` blocks that declare real runtime
+natives (see E0508 and the capability rules for those) and local variables.
+A compiler-only pseudo-call such as `kryos_struct_share` cannot be declared
+in an `extern` block either; it is not a runtime symbol.
+"#;
 
 // ----- W0400 ----------------------------------------------------------------
 const W0400: &str = r#"W0400: tracked value is discarded

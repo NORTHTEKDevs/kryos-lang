@@ -1,0 +1,13 @@
+// expect-out: pn | pn
+// G3-N7: a field of a generic method result printed a pointer.
+struct Box<T> { v: T }
+impl<T> Box<T> {
+    fn get(self) -> T { return self.v }
+}
+struct P { name: str, n: i64 }
+fn main() {
+    let bp = Box { v: P { name: "pn", n: 4 } }
+    println(bp.get().name)
+    let q = bp.get()
+    println(q.name)
+}

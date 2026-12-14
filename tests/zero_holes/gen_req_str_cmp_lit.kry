@@ -1,0 +1,4 @@
+// expect-check: E0100
+// G3-N5: `x > 0` with T = str printed true.
+fn pos<T>(x: T) -> bool { return x > 0 }
+fn main() { println(pos("abc")) }

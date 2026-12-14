@@ -1,0 +1,9 @@
+// expect-out: two
+// G4 round 17: the same through a trait impl and `dyn`.
+trait Sh { fn sh(self) -> str }
+struct P<A, B> { a: A, b: B }
+impl<A> Sh for P<A> { fn sh(self) -> str { return to_string(self.b) } }
+fn main() {
+    let d: dyn Sh = P { a: 1, b: "two" }
+    println(d.sh())
+}

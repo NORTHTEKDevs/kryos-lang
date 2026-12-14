@@ -1,0 +1,10 @@
+// expect: E0100
+// expect-msg: different integer types .* annotate
+// expect-count: 1
+// Follow-up 16: a mixed-integer array reports one E0100 (the annotation message), not a second generic mismatch.
+fn main() {
+    let b: u8 = 7
+    let c: i32 = 9
+    let a = [b, c]
+    println("{a[0]}")
+}

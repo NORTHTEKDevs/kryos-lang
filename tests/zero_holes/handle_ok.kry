@@ -1,0 +1,18 @@
+// expect-out: true | aa | 1 | 7 | 1
+// G4-N2 control: live mutex, channel and regex handles keep working.
+fn main() {
+    let re = regex_new("a+")
+    println(regex_match(re, "caab"))
+    println(regex_find(re, "caab"))
+    println(regex_find_pos(re, "caab", 0))
+    regex_drop(re)
+    let m = mutex_new()
+    mutex_lock(m)
+    mutex_unlock(m)
+    mutex_drop(m)
+    let c = chan()
+    send(c, 7)
+    println(recv(c))
+    close_chan(c)
+    println(chan_is_closed(c))
+}

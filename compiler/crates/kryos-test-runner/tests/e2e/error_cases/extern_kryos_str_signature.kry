@@ -4,11 +4,13 @@
 // the real native symbol expects raw pointer/length pairs (see
 // `compiler/stdlib/os.kry`'s `kryos_env_get(key_ptr: i64, key_len: i64, ..)`),
 // not a Kryos `str` handle. Now rejected at check time.
+// `ffi` is granted so the capability check (a user-declared runtime native
+// needs `ffi`, E0506) passes and the E0508 signature check is what rejects.
 extern {
     fn kryos_env_get(key: str) -> str
 }
 
-@capabilities(process)
+@capabilities(process, ffi)
 fn main() {
     println(kryos_env_get("PATH"))
 }

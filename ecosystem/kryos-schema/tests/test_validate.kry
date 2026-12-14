@@ -43,6 +43,7 @@ fn errs_of(s: Schema, v: JsonValue) -> [str] {
 // --- leaf types --------------------------------------------------------------
 
 @test
+@capabilities(compute)
 fn test_string_ok() {
     let r = validate(str_(), json_string("hello"))
     match r {
@@ -52,6 +53,7 @@ fn test_string_ok() {
 }
 
 @test
+@capabilities(compute)
 fn test_string_type_mismatch() {
     let es = errs_of(str_(), json_number(3.0))
     assert(len(es) == 1, "exactly one error")
@@ -60,6 +62,7 @@ fn test_string_type_mismatch() {
 }
 
 @test
+@capabilities(compute)
 fn test_string_min_max_length() {
     let s = with_max(with_min(str_(), 2), 5)
     let too_short = errs_of(s, json_string("x"))
@@ -71,6 +74,7 @@ fn test_string_min_max_length() {
 }
 
 @test
+@capabilities(compute)
 fn test_string_enum() {
     let s = enum_of(str_(), ["red", "green", "blue"])
     let bad = errs_of(s, json_string("purple"))
@@ -80,6 +84,7 @@ fn test_string_enum() {
 }
 
 @test
+@capabilities(compute)
 fn test_string_pattern() {
     // Pure-compute regex via std::re.
     let s = with_pattern(str_(), "^[a-z]+$")
@@ -90,6 +95,7 @@ fn test_string_pattern() {
 }
 
 @test
+@capabilities(compute)
 fn test_int_ok_and_fractional() {
     let ok = errs_of(int_(), json_number(42.0))
     assert(len(ok) == 0, "whole number passes int schema")
@@ -98,6 +104,7 @@ fn test_int_ok_and_fractional() {
 }
 
 @test
+@capabilities(compute)
 fn test_int_range_and_enum() {
     let s = int_enum_of(with_max(with_min(int_(), 0), 100), [10, 20, 30])
     let lo = errs_of(s, json_number(-5.0))
@@ -111,6 +118,7 @@ fn test_int_range_and_enum() {
 }
 
 @test
+@capabilities(compute)
 fn test_bool() {
     let ok = errs_of(bool_(), json_bool(true))
     assert(len(ok) == 0, "bool passes")
@@ -121,6 +129,7 @@ fn test_bool() {
 // --- arrays ------------------------------------------------------------------
 
 @test
+@capabilities(compute)
 fn test_array_of_ints_collects_per_element() {
     let s = array(int_())
     let items: [JsonValue] = [json_number(1.0), json_string("two"), json_number(3.5)]
@@ -148,6 +157,7 @@ fn user_schema() -> Schema {
 }
 
 @test
+@capabilities(compute)
 fn test_object_collects_all_violations() {
     // name too short, age over max, role not in enum -> THREE errors at once.
     let names: [str] = ["name", "age", "role"]
@@ -160,6 +170,7 @@ fn test_object_collects_all_violations() {
 }
 
 @test
+@capabilities(compute)
 fn test_object_missing_required_field() {
     // Only "name" supplied; age and role are required and missing; tags optional.
     let names: [str] = ["name"]
@@ -171,6 +182,7 @@ fn test_object_missing_required_field() {
 }
 
 @test
+@capabilities(compute)
 fn test_object_optional_absent_ok_and_valid_passes() {
     // Fully valid, tags omitted (optional) -> zero errors.
     let names: [str] = ["name", "age", "role"]
@@ -183,6 +195,7 @@ fn test_object_optional_absent_ok_and_valid_passes() {
 }
 
 @test
+@capabilities(compute)
 fn test_nested_object_path() {
     // object { addr: object { city: string } } with a non-string city.
     let inner = object(["city"], [str_()])
@@ -195,6 +208,7 @@ fn test_nested_object_path() {
 }
 
 @test
+@capabilities(compute)
 fn test_optional_present_is_validated() {
     // tags present but contains a non-string element -> error under tags[0].
     let names: [str] = ["name", "age", "role", "tags"]

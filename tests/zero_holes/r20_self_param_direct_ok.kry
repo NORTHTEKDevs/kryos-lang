@@ -1,0 +1,19 @@
+// expect-out: 2 | 7 | 3
+// G4 round 20: (no-cascade) a trait method taking `Self` still works on a concrete receiver, and a trait method taking `dyn` of a dyn-safe trait still works through `dyn`.
+trait Poke { fn poke(self: Self, o: Self) -> i64 }
+struct A { v: i64 }
+impl Poke for A { fn poke(self: Self, o: Self) -> i64 { return o.v } }
+trait Ar {
+    fn area(self: Self) -> i64
+    fn bigger(self: Self, o: dyn Ar) -> i64 { return o.area() }
+}
+struct Sq { s: i64 }
+impl Ar for Sq { fn area(self: Self) -> i64 { return self.s * self.s } }
+struct Ln { n: i64 }
+impl Ar for Ln { fn area(self: Self) -> i64 { return self.n } }
+fn main() {
+    println(A { v: 1 }.poke(A { v: 2 }))
+    let d: dyn Ar = Sq { s: 2 }
+    println(d.bigger(Ln { n: 7 }))
+    println(Ln { n: 1 }.bigger(Ln { n: 3 }))
+}

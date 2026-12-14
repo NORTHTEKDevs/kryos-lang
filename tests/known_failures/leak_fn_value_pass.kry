@@ -1,0 +1,20 @@
+// Measured 2026-12-12 on closeout/zero-holes 145b8360 (JIT = kryos run, CL = kryos build, LL = kryos build --release): CL and LL: arc live +200 per 200 passes.
+// EXPECTED: flat RSS over 2,000,000 iterations.
+// ACTUAL (LEDGER 14295, round 46, PRE-MODEL, status after the model unverified): passing a named function as a function value (`apply(setz, xs)`) leaks about 45 B per pass.
+fn setz(xs: [i64]) -> i64 {
+    return len(xs)
+}
+fn apply(f: fn([i64]) -> i64, xs: [i64]) -> i64 {
+    return f(xs)
+}
+@capabilities(all)
+fn main() {
+    let xs = [1, 2, 3]
+    let mut i = 0
+    let mut tot = 0
+    while i < 2000000 {
+        tot = tot + apply(setz, xs)
+        i = i + 1
+    }
+    println(tot)
+}

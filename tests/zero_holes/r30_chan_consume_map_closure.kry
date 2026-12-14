@@ -1,0 +1,14 @@
+// expect-check: E0100
+// G4 round 30: a `|m: map<str, i64>|` closure handed to `consume` read an array as a map.
+use std::chan::{new_channel, send_val, consume}
+fn main() {
+    let xs: [i64] = [1, 2, 3]
+    let a: any = xs
+    let n: i64 = a
+    let ch = new_channel()
+    send_val(ch, n)
+    consume(ch, |m: map<str, i64>| {
+        println("len as map: " + to_string(len(m)))
+        exit(0)
+    })
+}

@@ -1,0 +1,24 @@
+// expect-check: E0100
+// G4 round 13: `self.v[i]` / `self.v[i] = x` in an `impl<T>` method with `Box<i64>` read and wrote any address.
+struct Box<T> {
+    v: T
+}
+
+impl<T> Box<T> {
+    fn get(self, i: i64) -> i64 {
+        return self.v[i]
+    }
+    fn put(self, i: i64, x: i64) {
+        self.v[i] = x
+    }
+}
+
+fn main() {
+    let victim: [i64] = [11, 22, 33]
+    let h: any = victim
+    let addr: i64 = h as i64
+    let b: Box<i64> = Box { v: addr }
+    println("read via forged handle: " + to_string(b.get(1)))
+    b.put(1, 999)
+    println("victim[1] after forged write: " + to_string(victim[1]))
+}

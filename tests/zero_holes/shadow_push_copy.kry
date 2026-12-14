@@ -1,0 +1,19 @@
+// expect-out: 1 | 2 | 9
+// G4 round 6 probe: a program function named `push` beside the generated value-copy helper.
+struct P {
+    xs: [i64],
+}
+
+fn push(a: [i64], v: i64) -> [i64] {
+    println("user push")
+    return a
+}
+
+fn main() {
+    let mut ps = [P { xs: [1] }]
+    let mut q = ps[0]
+    q.xs[0] = 9
+    println(ps[0].xs[0])
+    println(len(ps[0].xs) + 1)
+    println(q.xs[0])
+}

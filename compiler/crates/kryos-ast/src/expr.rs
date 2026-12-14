@@ -1,4 +1,4 @@
-use crate::stmt::Block;
+use crate::stmt::{Block, Stmt};
 use crate::types::TypeExpr;
 use kryos_errors::Span;
 
@@ -263,7 +263,7 @@ pub enum Expr {
         body: Block,
         span: Span,
     },
-    /// `unsafe { ... }` — semantically a plain block, but the marker is
+    /// `unsafe { ... }` - semantically a plain block, but the marker is
     /// tracked by the type-checker so raw-pointer operations (`*ptr`) outside
     /// any unsafe block are rejected with E0500.
     UnsafeBlock {
@@ -328,4 +328,131 @@ impl Expr {
             | Self::Await { span, .. } => *span,
         }
     }
+}
+
+/// An integer element that has no type of its own: an integer literal, a negated one, arithmetic
+/// made only of those, or an `if` (with `else`) / `match` / block whose every result is one of
+/// those, at any depth. In an array literal such an element takes the type of the typed integer
+/// elements beside it. The checker and the MIR both decide this here, so they cannot disagree.
+pub fn is_int_literal_like(e: &Expr) -> bool {
+    match e {
+        Expr::IntLiteral { .. } => true,
+        Expr::UnaryOp { op: UnOp::Neg, operand, .. } => is_int_literal_like(operand),
+        Expr::BinaryOp { op, left, right, .. } => {
+            matches!(
+                op,
+                BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::Div
+                    | BinOp::Mod
+                    | BinOp::BitAnd
+                    | BinOp::BitOr
+                    | BinOp::BitXor
+                    | BinOp::Shl
+                    | BinOp::Shr
+            ) && is_int_literal_like(left)
+                && is_int_literal_like(right)
+        }
+        Expr::IfExpr { then_branch, else_branch: Some(else_branch), .. } => {
+            block_is_int_literal_like(then_branch) && block_is_int_literal_like(else_branch)
+        }
+        Expr::MatchExpr { arms, .. } => !arms.is_empty() && arms.iter().all(|a| is_int_literal_like(&a.body)),
+        Expr::Block { block, .. } => block_is_int_literal_like(block),
+        _ => false,
+    }
+}
+
+/// G4 round 36: the immutable module-level `let`s whose value is a scalar constant expression
+/// (literals, unary / binary operators, casts, `char_from` of those, and other such constants)
+/// and may therefore be inlined at every use. Every other module-level `let` is evaluated once
+/// and stored like a `let mut` (inlining re-ran its initializer at every use: a fresh
+/// `atomic_int(0)` per use, a write into a global array lost, a user function's side effects
+/// repeated). The checker and the MIR both decide this here, so they cannot disagree.
+pub fn inline_global_names<'a>(globals: &[(&'a str, &'a Expr)]) -> std::collections::HashSet<String> {
+    fn ok(e: &Expr, set: &std::collections::HashSet<String>) -> bool {
+        match e {
+            Expr::IntLiteral { .. }
+            | Expr::FloatLiteral { .. }
+            | Expr::StringLiteral { .. }
+            | Expr::CharLiteral { .. }
+            | Expr::BoolLiteral { .. } => true,
+            Expr::UnaryOp { operand, .. } => ok(operand, set),
+            Expr::BinaryOp { left, right, .. } => ok(left, set) && ok(right, set),
+            Expr::Cast { expr, .. } => ok(expr, set),
+            Expr::Identifier { name, .. } => set.contains(name),
+            Expr::FnCall { callee, args, .. } => {
+                matches!(callee.as_ref(), Expr::Identifier { name, .. } if name == "char_from")
+                    && args.iter().all(|a| ok(a, set))
+            }
+            _ => false,
+        }
+    }
+    let mut set: std::collections::HashSet<String> = globals.iter().map(|(n, _)| n.to_string()).collect();
+    loop {
+        let before = set.len();
+        let keep: std::collections::HashSet<String> =
+            globals.iter().filter(|(n, e)| set.contains(*n) && ok(e, &set)).map(|(n, _)| n.to_string()).collect();
+        set = keep;
+        if set.len() == before {
+            return set;
+        }
+    }
+}
+
+/// A block whose value (its last statement) is literal-only; an `if` statement with `else`
+/// counts when every branch is.
+pub fn block_is_int_literal_like(b: &Block) -> bool {
+    match b.stmts.last() {
+        Some(Stmt::Expr { expr, .. }) => is_int_literal_like(expr),
+        Some(Stmt::If { then_block, elif_clauses, else_block: Some(else_block), .. }) => {
+            block_is_int_literal_like(then_block)
+                && elif_clauses.iter().all(|(_, b)| block_is_int_literal_like(b))
+                && block_is_int_literal_like(else_block)
+        }
+        _ => false,
+    }
+}
+
+/// One value of a join: an array element, an `if` branch or a `match` arm.
+#[derive(Clone, Copy)]
+pub enum JoinPart<'a> {
+    Expr(&'a Expr),
+    Block(&'a Block),
+}
+
+impl JoinPart<'_> {
+    pub fn is_int_literal_like(&self) -> bool {
+        match self {
+            JoinPart::Expr(e) => is_int_literal_like(e),
+            JoinPart::Block(b) => block_is_int_literal_like(b),
+        }
+    }
+
+    pub fn span(&self) -> Span {
+        match self {
+            JoinPart::Expr(e) => e.span(),
+            JoinPart::Block(b) => b.span,
+        }
+    }
+}
+
+/// The parts of a join that share one integer type (follow-up 17): the elements of an array
+/// literal, both branches of an `if` with `else`, every arm of a `match`. Empty for anything else.
+pub fn join_parts(e: &Expr) -> Vec<JoinPart<'_>> {
+    match e {
+        Expr::ArrayLiteral { elements, .. } => elements.iter().map(JoinPart::Expr).collect(),
+        Expr::IfExpr { then_branch, else_branch: Some(else_branch), .. } => {
+            vec![JoinPart::Block(then_branch), JoinPart::Block(else_branch)]
+        }
+        Expr::MatchExpr { arms, .. } => arms.iter().map(|a| JoinPart::Expr(&a.body)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The part that decides a join's integer type: the first that is not literal-only (the
+/// literal-only parts take its type, in any order). `None` when every part is literal-only, and
+/// then the widest literal decides. The checker and the MIR both ask this, so they agree.
+pub fn typed_join_part(parts: &[JoinPart<'_>]) -> Option<usize> {
+    parts.iter().position(|p| !p.is_int_literal_like())
 }

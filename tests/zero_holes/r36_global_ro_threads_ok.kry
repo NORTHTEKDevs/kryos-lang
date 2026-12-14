@@ -1,0 +1,19 @@
+// expect-out: 2399998
+// G4 round 36: `let mut` globals nobody writes may be read by several threads.
+let mut T: [i64] = [1, 2, 3]
+let mut M: map<str, i64> = {"a": 1}
+fn rd() -> i64 {
+    let mut s = 0
+    let mut i = 0
+    while i < 200000 {
+        s = s + T[i % 3] + len(T) + M["a"]
+        i = i + 1
+    }
+    return s
+}
+fn main() {
+    let ch = chan()
+    spawn { send(ch, rd()) }
+    spawn { send(ch, rd()) }
+    println(recv(ch) + recv(ch))
+}

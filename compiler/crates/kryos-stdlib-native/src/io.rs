@@ -60,10 +60,7 @@ pub extern "C" fn kryos_file_open(path_ptr: *const u8, path_len: usize, mode: u8
         return -1;
     }
     let path = unsafe { std::slice::from_raw_parts(path_ptr, path_len) };
-    let path = match std::str::from_utf8(path) {
-        Ok(s) => s,
-        Err(_) => return -1,
-    };
+    let path = kryos_rt::string::utf8_or_panic(path);
 
     let file = match mode {
         0 => File::open(path),

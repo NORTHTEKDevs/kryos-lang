@@ -1,0 +1,6 @@
+// expect: E0115
+// follow-up 11: negating i64 MIN
+fn main() {
+    let a = -(-9223372036854775808)
+    println("{a}")
+}

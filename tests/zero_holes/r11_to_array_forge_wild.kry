@@ -1,0 +1,7 @@
+// expect-check: E0100
+// G4 round 11: `to_array` of an integer literal into `[[i64]]` (wild handle).
+use std::result::{Result, Ok, Err, to_array}
+fn main() {
+    let a: [[i64]] = to_array(Result.Ok(305419896))
+    println(len(a[0]))
+}

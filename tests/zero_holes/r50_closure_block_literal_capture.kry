@@ -1,0 +1,12 @@
+// expect-out: [1, 2, 3]
+// G4 round 50: a closure returned its capture through a literal bound from a block (`let w = { [xs] }`) (R49-2).
+fn main() {
+    let xs: [i64] = [1, 2, 3]
+    let f = || -> [i64] {
+        let w = { [xs] }
+        return w[0]
+    }
+    let mut a = f()
+    a[0] = 100
+    println(xs)
+}

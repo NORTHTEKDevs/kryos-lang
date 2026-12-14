@@ -1,0 +1,42 @@
+// Ownership round P (SWV-1, SWV-2): the copies a written holder takes of a
+// place held by a literal branch tail or by an element of a literal are
+// released (one per evaluation, nothing grows with the iteration count).
+struct S {
+    n: i64,
+    a: [i64],
+    s: str,
+}
+fn a(i: i64) -> i64 {
+    let ys = [i, 6]
+    let mut q = if i % 2 == 0 { [ys] } else { [[9]] }
+    q[0][0] = 42
+    let ss = ["s" + to_string(i)]
+    let mut t = match i % 3 { 0 => (ss, 1), _ => (["t"], 2) }
+    t.0[0] = "w"
+    return ys[0] + q[0][0] + len(ss[0]) + t.1
+}
+fn b(i: i64) -> i64 {
+    let st = S { n: i, a: [i, i + 1], s: "s" + to_string(i) }
+    let mut s = [st][0]
+    s.n = 99
+    s.a[0] = 98
+    s.s = "x"
+    let x7 = [i, 7]
+    let mut p7 = (if i > 5 { [x7] } else { [[1]] })[0]
+    p7[0] = 42
+    return st.n + st.a[0] + len(st.s) + x7[0] + p7[0]
+}
+fn main() {
+    let args0 = args()
+    let mut it = 200
+    if len(args0) > 1 {
+        it = parse_int(args0[len(args0) - 1])
+    }
+    let mut total = 0
+    let mut i = 0
+    while i < it {
+        total = total + a(i) + b(i)
+        i = i + 1
+    }
+    println(total)
+}

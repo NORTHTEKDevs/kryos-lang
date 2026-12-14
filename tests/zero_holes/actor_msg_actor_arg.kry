@@ -1,0 +1,35 @@
+// expect-out: 5 | 12
+// G4 round 7 regression: the actor-message snapshot deep-copied an ACTOR argument as a struct
+// (JIT codegen failure "cannot resolve the struct type for field access"). An actor is a shared
+// handle: the receiver must reach the same actor.
+actor Worker {
+    total: i64
+
+    fn tick(self, n: i64, reply: i64) {
+        total = total + n
+        send(reply, total)
+    }
+}
+
+actor Dispatcher {
+    worker: Worker
+
+    fn wire(self, w: Worker) {
+        self.worker = w
+    }
+
+    fn relay(self, n: i64, reply: i64) {
+        self.worker.tick(n, reply)
+    }
+}
+
+fn main() {
+    let w = Worker()
+    let d = Dispatcher()
+    d.wire(w)
+    let ch = chan()
+    d.relay(5, ch)
+    println(recv(ch))
+    w.tick(7, ch)
+    println(recv(ch))
+}

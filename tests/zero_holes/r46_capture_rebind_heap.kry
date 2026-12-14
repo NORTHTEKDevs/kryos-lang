@@ -1,0 +1,25 @@
+// expect-out: 2 2 2 | 3 3 3 | 4 4 4 | a
+// G4 round 46: a closure rebinding its captured str / array / map released the env's handle and the next call read freed memory.
+fn main() {
+    let mut s = "a"
+    let g = || {
+        s = s + "b"
+        return len(s)
+    }
+    let mut o: [i64] = [1]
+    let h = || {
+        o = [o[0] + 1, 0]
+        return o[0]
+    }
+    let mut m: map<str, i64> = {"k": 1}
+    let q = || {
+        m = {"k": m["k"] + 1}
+        return m["k"]
+    }
+    let mut i = 0
+    while i < 3 {
+        println(to_string(g()) + " " + to_string(h()) + " " + to_string(q()))
+        i = i + 1
+    }
+    println(s)
+}

@@ -1,0 +1,20 @@
+// expect-check: E0110
+// G4 round 34 / 35 ruling: one closure owning every later use of the shared map was accepted in
+// round 34; round 35 showed the map reached other threads by routes no name check follows, so a
+// closure sharing a captured map by reference may not run on another thread at all.
+fn main() {
+    let mut m: map<i64, i64> = {0: 0}
+    m[-1] = 7
+    let a = |v: i64| { if v >= 0 { m[v + 1] = v }
+        return len(m) }
+    let ch = chan()
+    spawn {
+        for k in range(0, 999) {
+            a(k)
+        }
+        send(ch, 1)
+    }
+    recv(ch)
+    println(to_string(a(-1)))
+    println(to_string(a(-5)))
+}

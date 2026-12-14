@@ -1,0 +1,25 @@
+// expect-check: E0110
+// G4 round 37: the same with an all-integer struct (lost updates).
+struct P {
+    x: i64
+}
+@capabilities(all)
+fn main() {
+    let mut xs: [P] = [P { x: 0 }, P { x: 0 }]
+    let f = |n: i64| {
+        xs[1] = P { x: n }
+        for i in range(0, n) {
+            xs[0].x = xs[0].x + 1
+        }
+    }
+    let ch = chan()
+    spawn {
+        f(200000)
+        send(ch, 1)
+    }
+    for i in range(0, 200000) {
+        xs[0].x = xs[0].x + 1
+    }
+    let d = recv(ch)
+    println("main xs[0].x = {xs[0].x} (main did 200000 increments on its own copy)")
+}

@@ -1,0 +1,9 @@
+// expect-rc: 98
+// expect-err: must be [classes] or [batch, classes]
+// G4-V3: 3-D logits [1, 5, 0] read past the empty data (segfault).
+use std::tensor::{tensor_zeros, tensor_from_data, tensor_cross_entropy}
+fn main() {
+    let logits = tensor_zeros([1, 5, 0])
+    let targets = tensor_from_data([3.0], [1])
+    println(tensor_cross_entropy(logits, targets))
+}

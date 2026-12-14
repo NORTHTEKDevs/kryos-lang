@@ -1,0 +1,6 @@
+// expect: E0115
+// follow-up 10: u8 constant multiply overflow
+fn main() {
+    let a = (16 as u8) * 16
+    println("{a}")
+}

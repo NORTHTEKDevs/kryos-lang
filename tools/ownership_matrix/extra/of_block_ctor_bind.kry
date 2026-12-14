@@ -1,0 +1,43 @@
+// Ownership round F (leaks L1 / L2): a tuple / enum built inside a block or `if` and bound by a
+// destructuring `let`, or built inside nested value blocks, is released exactly once.
+use std::option::{Option, Some, None}
+
+fn body(n: i64) -> i64 {
+    let s = "str-" + to_string(n)
+    let xs = [n, 2, 3]
+    let mut r = 0
+    let (a, b) = { (s, xs) }
+    if a == s && b[0] == n {
+        r = r + 1
+    }
+    let (c, d) = if n > -1 { (s, xs) } else { (s, [1]) }
+    if c == s && d[0] == n {
+        r = r + 10
+    }
+    let w = { { (s, xs) } }
+    if w.0 == s && w.1[0] == n {
+        r = r + 100
+    }
+    let o = { { Some(xs) } }
+    if let Some(v) = o {
+        if v[0] == n {
+            r = r + 1000
+        }
+    }
+    return r
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    println(total)
+}

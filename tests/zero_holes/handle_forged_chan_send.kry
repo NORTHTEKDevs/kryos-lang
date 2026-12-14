@@ -1,0 +1,7 @@
+// expect-rc: 98
+// expect-err: not a live channel handle
+// G4-N2: channel handles are plain i64; a forged one was dereferenced (segfault).
+fn main() {
+    let r = send(4096, 1)
+    println("unreachable")
+}

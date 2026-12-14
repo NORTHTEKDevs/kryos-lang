@@ -1,0 +1,6 @@
+// expect: E0111
+// i64::MIN >> 56 is -128, not a u16
+fn main() {
+    let a: u16 = (1 << 63) >> 56
+    println("{a}")
+}

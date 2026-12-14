@@ -1,0 +1,57 @@
+// Unsigned scalar widening zero-extends by the SOURCE signedness (u8 200 -> i64 200, not -56);
+// signed sources keep sign-extending (i8 -1 -> i64 -1). let, assign, arg, return, array element,
+// struct field, arithmetic mixing, comparisons.
+struct F { w: i64, x: u64 }
+fn id64(x: i64) -> i64 { return x }
+fn idu64(x: u64) -> u64 { return x }
+fn ret8(u: u8) -> i64 { return u }
+fn ret16(u: u16) -> i64 { return u }
+fn ret32(u: u32) -> i64 { return u }
+fn ret8u(u: u8) -> u64 { return u }
+fn ret32u(u: u32) -> u64 { return u }
+fn reti8(i: i8) -> i64 { return i }
+fn main() {
+    let u: u8 = 200
+    let h: u16 = 60000
+    let g: u32 = 4000000000
+    let s: i8 = -1
+    let w: i64 = u
+    let wh: i64 = h
+    let wg: i64 = g
+    let ws: i64 = s
+    println("let {w} {wh} {wg} {ws}")
+    let mut a: i64 = 0
+    a = u
+    let mut b: i64 = 0
+    b = h
+    let mut c: i64 = 0
+    c = g
+    println("assign {a} {b} {c}")
+    println("arg {id64(u)} {id64(h)} {id64(g)} {id64(s)} {idu64(u)} {idu64(g)}")
+    println("ret {ret8(u)} {ret16(h)} {ret32(g)} {ret8u(u)} {ret32u(g)} {reti8(s)}")
+    let x1: u32 = u
+    let x2: u64 = u
+    let x3: u64 = h
+    let x4: u64 = g
+    let x5: u32 = h
+    let x6: u16 = u
+    println("uwide {x1} {x2} {x3} {x4} {x5} {x6}")
+    let arr: [i64] = [u, 1]
+    let arr2: [u64] = [g, 2]
+    println("arr {arr[0]} {arr2[0]}")
+    let mut arr3: [i64] = []
+    arr3 = push(arr3, u)
+    arr3 = push(arr3, h)
+    println("push {arr3[0]} {arr3[1]}")
+    let f = F { w: u, x: g }
+    println("field {f.w} {f.x}")
+    let f2 = F { w: h, x: u }
+    println("field2 {f2.w} {f2.x}")
+    let big: i64 = 1000
+    println("arith {big + u} {u + big} {big - u} {big * h} {g + big}")
+    let cmpw: i64 = 200
+    println("cmp {u == cmpw} {u > 100} {cmpw == u} {g > big} {h > big} {u < big}")
+    let m: i64 = u
+    let n: i64 = u + 1
+    println("sum {m + n}")
+}

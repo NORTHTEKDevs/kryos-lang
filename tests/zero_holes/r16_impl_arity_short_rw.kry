@@ -1,0 +1,27 @@
+// expect-check: E0100
+// G4 round 16: `impl<A> P<A>` for `struct P<A, B>`: the unlisted `B` was never judged; read/wrote the victim through an integer.
+struct P<A, B> {
+    a: A,
+    b: B
+}
+impl<A> P<A> {
+    fn rd(self, i: i64) -> i64 {
+        return self.b[i]
+    }
+    fn wr(self, i: i64, x: i64) {
+        self.b[i] = x
+    }
+    fn n(self) -> i64 {
+        return len(self.b)
+    }
+}
+fn main() {
+    let victim = [10, 20, 30]
+    let a: any = victim
+    let addr: i64 = a
+    let p = P { a: 1, b: addr }
+    println(p.n())
+    println(p.rd(1))
+    p.wr(1, 999)
+    println(victim[1])
+}

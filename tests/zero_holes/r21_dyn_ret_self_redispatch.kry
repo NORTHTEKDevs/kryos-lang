@@ -1,0 +1,17 @@
+// expect-check: E0110
+// G4 round 21: a trait method returning `Self` called through `dyn` gave the raw struct typed `dyn` (segfault on the next dispatch).
+trait Mk { fn mk(self: Self) -> Self
+    fn id(self: Self) -> i64 }
+struct A { v: [i64] }
+struct B { n: i64 }
+impl Mk for A { fn mk(self: Self) -> A { return self }
+    fn id(self: Self) -> i64 { return len(self.v) } }
+impl Mk for B { fn mk(self: Self) -> B { return self }
+    fn id(self: Self) -> i64 { return self.n } }
+fn call(d: dyn Mk) -> i64 { return d.id() }
+fn m(a: dyn Mk) -> i64 { return call(a.mk()) }
+fn main() {
+    println(call(B { n: 7 }))
+    println(m(B { n: 7 }))
+    println(m(A { v: [1, 2, 3] }))
+}

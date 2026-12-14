@@ -1,0 +1,12 @@
+// expect-out: ax
+// G4 round 38: the same through a closure call `f(g)`.
+let mut g: [str] = ["a" + "x"]
+fn swap() { g = ["q" + "q"] }
+fn main() {
+    let f = |xs: [str]| {
+        swap()
+        let junk = ["r" + "r"]
+        println(xs[0])
+    }
+    f(g)
+}

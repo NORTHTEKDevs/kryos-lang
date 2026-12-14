@@ -1,0 +1,8 @@
+// expect-check: E0100
+// G4 round 5: indexing a bare type parameter read `f(7)` as an array (rc 139).
+fn f<T>(x: T) -> i64 {
+    return x[0]
+}
+fn main() {
+    println(f(7))
+}

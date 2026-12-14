@@ -1,0 +1,5 @@
+// expect-warn: always true.*300
+fn main() {
+    let x: u8 = 5
+    println("{x < 300}")
+}

@@ -1,0 +1,20 @@
+// expect-check: E0110
+// G4 round 20: the same through a trait default `fn poke(self, o: Self) { o.get() }`.
+trait Poke {
+    fn get(self: Self) -> i64
+    fn poke(self: Self, o: Self) -> i64 { return o.get() }
+}
+struct W { v: [i64] }
+struct A { inner: W }
+struct B { n: i64 }
+impl Poke for A { fn get(self: Self) -> i64 { return self.inner.v[0] } }
+impl Poke for B { fn get(self: Self) -> i64 { return self.n } }
+fn m(a: dyn Poke, b: dyn Poke) -> i64 { return a.poke(b) }
+
+fn main() {
+    let victim: [i64] = [11, 22, 33]
+    let h: any = victim
+    let addr: i64 = h
+    println(m(A { inner: W { v: [1] } }, B { n: addr }))
+    println(victim)
+}

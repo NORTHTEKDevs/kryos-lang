@@ -1,0 +1,6 @@
+// expect-check: E0505
+// G4-N2: buf_to_str(ptr, len) reads len bytes at an arbitrary address; user code needs ffi.
+fn main() {
+    let s = buf_to_str(4096, 8)
+    println(s)
+}

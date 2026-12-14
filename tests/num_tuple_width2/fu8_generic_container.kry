@@ -1,0 +1,35 @@
+// Follow-up 8: T decided as u64 by the slot also through a generic struct result, an array
+// literal of constants for [T], and an Option<T> result: the constants are u64 values on every backend.
+use std::option::{Option}
+struct Bx<T> {
+    v: T,
+}
+fn wrap<T>(x: T) -> Bx<T> {
+    Bx { v: x }
+}
+fn lst<T>(xs: [T]) -> T {
+    xs[0]
+}
+fn opt<T>(x: T) -> Option<T> {
+    Option.Some(x)
+}
+fn half<T>(x: T) -> T {
+    x / 2
+}
+fn main() {
+    let c: Bx<u64> = wrap(9223372036854775808 + 1)
+    let d: Bx<u64> = wrap(18446744073709551615)
+    println("{c.v} {d.v}")
+    let e: u64 = lst([18446744073709551615, 1])
+    println("{e}")
+    let o: Option<u64> = opt(1 << 63)
+    match o {
+        Option.Some(z) => println("{z}")
+        Option.None => println("none")
+    }
+    let h: u64 = half(18446744073709551615)
+    println("{h}")
+    let x: u64 = 18446744073709551615
+    let y: i64 = 5
+    println("{x >> 63} {y << 1}")
+}

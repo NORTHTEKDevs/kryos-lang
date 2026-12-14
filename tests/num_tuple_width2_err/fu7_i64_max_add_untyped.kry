@@ -1,0 +1,6 @@
+// expect: E0115
+// an unannotated let is an i64 slot: i64 overflow
+fn main() {
+    let a = 9223372036854775807 + 1
+    println("{a}")
+}

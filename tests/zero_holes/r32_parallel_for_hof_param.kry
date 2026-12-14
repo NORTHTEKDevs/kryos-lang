@@ -1,0 +1,15 @@
+// expect-check: E0110
+// G4 round 32: a function that calls its function-typed parameter with an outer array.
+fn w(a: [i64]) {
+    push(a, 7)
+}
+fn apply(f: fn([i64]), a: [i64]) {
+    f(a)
+}
+fn main() {
+    let xs: [i64] = [0]
+    parallel for i in range(0, 4) {
+        apply(w, xs)
+    }
+    println(to_string(len(xs)))
+}

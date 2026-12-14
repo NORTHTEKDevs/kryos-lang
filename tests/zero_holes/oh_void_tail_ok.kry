@@ -1,0 +1,32 @@
+// Ownership round H (MS-1): what stays legal -- a value tail, a panic tail, a void function
+// ending in a call, and an if / else whose branches all return.
+// expect-out: 3 | done | 7
+fn three() -> i64 {
+    3
+}
+
+fn never(n: i64) -> i64 {
+    if n > 0 {
+        return n
+    }
+    panic("negative")
+}
+
+fn say() {
+    println("done")
+}
+
+fn pick(c: bool) -> i64 {
+    if c {
+        return 7
+    } else {
+        return 8
+    }
+}
+
+fn main() {
+    println(to_string(three()))
+    say()
+    let n = never(1)
+    println(to_string(pick(n > 0)))
+}

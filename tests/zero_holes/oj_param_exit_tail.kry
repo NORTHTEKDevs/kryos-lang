@@ -1,0 +1,17 @@
+// expect-check: E0110
+// Ownership round J (MS-1): a local or parameter named like a diverging builtin is a function
+// value that returns; a call through it as the last statement of a value body is a missing return.
+fn get(k: i64, exit: fn(i64)) -> [i64] {
+    if k == 0 {
+        return [1, 2]
+    }
+    exit(1)
+}
+fn main() {
+    let f = |c: i64| {
+        println("not exiting")
+    }
+    let xs = get(3, f)
+    println(len(xs))
+    println(xs[0])
+}

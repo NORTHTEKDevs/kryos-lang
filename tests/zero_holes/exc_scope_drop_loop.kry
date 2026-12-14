@@ -1,0 +1,38 @@
+// expect-out: c:odd 1 | c:odd 1 | c:odd 3 | c:odd 3 | c:odd 5 | c:odd 5
+// free-diag: 1
+// G3-N8: block-scoped locals dropped at their scope end were freed again by
+// the Cranelift exception exit block; the caught message came out empty.
+struct P { name: str }
+fn may(i: i64) -> i64 {
+    if i % 2 == 1 { throw "odd {i}" }
+    return i
+}
+fn step(i: i64, flag: bool) -> str {
+    let mut s = "s{i}"
+    if flag {
+        let only = "only{i}"
+        s = only
+    } else {
+        let p = P { name: "p{i}" }
+        s = p.name
+    }
+    let r1 = may(i)
+    s = "after{r1}"
+    let c = |k: i64| -> str { return "{s}{k}" }
+    let r2 = may(i + 1)
+    return c(r2)
+}
+fn main() {
+    let mut i = 0
+    let mut out = ""
+    while i < 6 {
+        try {
+            let v = step(i, i % 3 == 0)
+            out = v
+        } catch (e) {
+            out = "c:{e}"
+        }
+        println(out)
+        i = i + 1
+    }
+}

@@ -1,0 +1,18 @@
+// expect-out: 1 99
+// G4 round 46: a static method call `S::setz(xs)`.
+struct S {
+    n: i64
+}
+
+impl S {
+    fn setz(a: [i64]) {
+        a[0] = 99
+    }
+}
+
+fn main() {
+    let xs: [i64] = [1, 2, 3]
+    let ys: [i64] = xs
+    S::setz(xs)
+    println(to_string(ys[0]) + " " + to_string(xs[0]))
+}

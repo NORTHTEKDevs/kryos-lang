@@ -113,7 +113,9 @@ fn branch_classify(n: i64, t: Tag) -> str {
 // empty, so the ownership pass couldn't resolve the payload's field types,
 // registered no struct type for `p`, and move-tracked `p.tags` -> a FALSE E0303
 // on `p.tags[0]`. (Qualified `Msg.Data(p)` already worked -- it carries the enum
-// name.) ARC semantics: copying an array handle SHARES it; the source stays live.
+// name.) The source stays live, and since finish item A20 (round 6) a `let mut`
+// copy that is written through is a VALUE copy: `copy[0] = "z"` leaves `p.tags`
+// alone (it used to share the handle and return "z" on both backends).
 struct OwnPayload { tags: [str] }
 enum OwnMsg { Data(OwnPayload) }
 
@@ -163,9 +165,9 @@ fn main() {
     expect(branch_classify(-1, Tag.Y) == "o2", "if-expr else-branch match on same param (no false use-after-move)")
 
     // Bare enum-variant pattern binding a struct payload, heap field copied out
-    // and the original reused: must compile (was a false E0303) and share the
-    // handle (the local copy's mutation aliases the shared array).
-    expect(bare_pattern_field_reuse() == "z", "bare enum pattern struct-payload field reuse (no false E0303)")
+    // and the original reused: must compile (was a false E0303), and the written
+    // local copy is a value copy (finish item A20): the original keeps "a".
+    expect(bare_pattern_field_reuse() == "a", "bare enum pattern struct-payload field reuse (no false E0303, value copy)")
 
     // Heap-field struct reassigned in a loop from a nested-match Result payload:
     // must not crash (F1). A match-arm-local `let` is now dropped at its own

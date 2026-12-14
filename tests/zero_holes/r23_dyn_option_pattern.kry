@@ -1,0 +1,9 @@
+// expect-check: E0100
+// G4 round 23: a `Some` / `None` pattern on a `dyn` value.
+trait Sh { fn area(self: Self) -> i64 }
+struct A { v: i64, s: str }
+impl Sh for A { fn area(self: A) -> i64 { return self.v + len(self.s) } }
+struct B { w: i64 }
+impl Sh for B { fn area(self: B) -> i64 { return self.w * 10 } }
+fn mka() -> A { return A { v: 7, s: "xy" } }
+fn main() { let d: dyn Sh = B { w: 3 }  match d { Some(x) => println(x), None => println("none") } }

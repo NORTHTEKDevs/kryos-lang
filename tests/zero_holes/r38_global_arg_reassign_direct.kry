@@ -1,0 +1,11 @@
+// expect-out: ax
+// G4 round 38: the same with the callee writing the global itself.
+let mut g: [str] = ["a" + "x"]
+fn show(xs: [str]) {
+    g = ["q" + "q"]
+    let junk = ["r" + "r"]
+    println(xs[0])
+}
+fn main() {
+    show(g)
+}

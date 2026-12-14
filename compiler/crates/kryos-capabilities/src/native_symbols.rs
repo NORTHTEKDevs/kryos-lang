@@ -65,6 +65,8 @@ pub const CAPABILITY_NATIVES: &[(&str, Capability)] = &[
     ("arc_ref_count", Capability::Ffi),
     ("arc_release", Capability::Ffi),
     ("arc_release_i64", Capability::Ffi),
+    // drop_call invokes a caller-supplied fn pointer on a caller-supplied address (deep-drop trampoline)
+    ("drop_call", Capability::Ffi),
     ("arc_retain", Capability::Ffi),
     ("arc_retain_i64", Capability::Ffi),
     ("arc_set_drop", Capability::Ffi),
@@ -267,6 +269,20 @@ pub const CAPABILITY_NATIVES: &[(&str, Capability)] = &[
 
 /// Natives with no authority. Explicit by name; adding a native here is a
 /// review decision (see the module comment).
+/// The ambient natives a USER module may declare and call with no capability
+/// (C05). Each takes and returns only scalars and dereferences nothing the
+/// caller passes: the ARC allocators, the `@budget` frame counters that
+/// ecosystem packages hand-declare, the clock and argc. Every other ambient
+/// native takes a runtime handle, and from user code that handle is any
+/// integer, so a user `extern` of one needs `ffi`.
+pub const USER_EXTERN_AMBIENT_NATIVES: &[&str] = &[
+    "arc_alloc", "arc_alloc_i64",
+    "budget_push", "budget_push_usd", "budget_pop_to", "budget_active", "budget_try_call",
+    "budget_charge_tokens", "budget_remaining_tokens", "budget_remaining_calls",
+    "budget_charge_usd_micros", "budget_remaining_usd_micros",
+    "time_now_millis", "process_argc",
+];
+
 pub const AMBIENT_NATIVES: &[&str] = &[
     // in-process concurrency (actors, channels, coop executor, futures, spawn, mutex)
     "actor_lock", "actor_lock_i64", "actor_recv", "actor_recv_i64", "actor_recv_timeout_i64",
@@ -291,8 +307,9 @@ pub const AMBIENT_NATIVES: &[&str] = &[
     "json_null", "json_number", "json_object", "json_parse", "json_string", "json_stringify",
     "json_to_float", "json_to_int", "json_to_str", "json_type", "path_basename", "path_dirname",
     "path_extension", "path_free", "path_join", "rand_bool", "rand_bytes", "rand_f64", "rand_i64",
-    "rand_seed", "regex_capture", "regex_capture_at", "regex_capture_count", "regex_drop",
-    "regex_drop_ks", "regex_find", "regex_find_at", "regex_find_end_ks", "regex_find_ks",
+    "rand_seed", "regex_capture", "regex_capture_at", "regex_capture_at_valid", "regex_capture_count",
+    "regex_check_text", "regex_drop", "regex_drop_ks", "regex_find", "regex_find_at",
+    "regex_find_at_valid", "regex_find_end_ks", "regex_find_ks",
     "regex_find_pos_ks", "regex_is_match", "regex_is_match_ks", "regex_new", "regex_new_ks",
     "regex_replace_all", "regex_replace_all_ks", "tensor_add", "tensor_arange", "tensor_argmax",
     "tensor_argmin", "tensor_cross_entropy", "tensor_div", "tensor_exp", "tensor_eye",
@@ -304,7 +321,7 @@ pub const AMBIENT_NATIVES: &[&str] = &[
     "tensor_sum", "tensor_tanh", "tensor_to_string", "tensor_transpose", "tensor_zeros",
     "uuid_format", "uuid_parse", "uuid_v4_bytes",
     // containers: arrays, tuples, maps (compiler-managed value handles; bounds checked)
-    "array_clone", "array_clone_deep", "array_concat", "array_contains", "array_contains_f64",
+    "array_clone", "array_clone_deep", "array_concat", "array_concat_owned", "array_contains", "array_contains_f64",
     "array_contains_str", "array_dup", "array_free", "array_free_chain", "array_free_elems",
     "array_free_tuples", "array_free_typed", "array_get", "array_len", "array_new",
     "array_null_panic", "array_oob_panic", "array_push", "array_release_if_ne", "array_retain",
@@ -335,10 +352,10 @@ pub const AMBIENT_NATIVES: &[&str] = &[
     "arc_alloc", "arc_alloc_i64",
     // closures, dyn and struct plumbing, globals (compiler ABI)
     "box_or_zero", "dyn_drop", "field_set", "fn_release_if_ne", "fn_retain", "global_get",
-    "global_has", "global_set",
+    "global_has", "global_once_begin", "global_once_end", "global_set",
     // @budget accounting (self-scoped counters)
     "budget_active", "budget_charge_tokens", "budget_charge_usd_micros", "budget_pop_to",
-    "budget_push", "budget_push_usd", "budget_remaining_calls", "budget_remaining_tokens",
+    "budget_frame_pop", "budget_frame_push", "budget_push", "budget_push_usd", "budget_remaining_calls", "budget_remaining_tokens",
     "budget_remaining_usd_micros", "budget_try_call",
     // math, numeric and float helpers
     "builtin_abs", "builtin_abs_f", "builtin_ceil", "builtin_cos", "builtin_float",
@@ -352,8 +369,9 @@ pub const AMBIENT_NATIVES: &[&str] = &[
     "math_min_f64", "math_min_i64", "math_pi", "math_pow", "math_round", "math_sin", "math_sqrt",
     "math_tan", "saturating_add_i64", "saturating_mul_i64", "saturating_sub_i64",
     "wrapping_add_i64", "wrapping_mul_i64", "wrapping_sub_i64",
+    "int_arith", "overflow_panic", "null_fn_panic",
     // process: exit and own argv (args() is ambient)
-    "builtin_args", "builtin_exit", "env_args_count", "env_platform", "process_argc",
+    "builtin_abort", "builtin_args", "builtin_exit", "env_args_count", "env_platform", "process_argc",
     "process_argv", "process_exit",
     // exceptions, panics, tracing, diagnostics, runtime init
     "builtin_assert", "builtin_assert_eq", "builtin_panic", "dbg_line", "diag_site",
@@ -364,7 +382,7 @@ pub const AMBIENT_NATIVES: &[&str] = &[
     "builtin_char_code", "builtin_char_from", "builtin_contains", "builtin_ends_with",
     "builtin_index_of", "builtin_join", "builtin_len", "builtin_parse_float", "builtin_parse_int",
     "builtin_pop", "builtin_push", "builtin_replace", "builtin_reverse", "builtin_sort",
-    "builtin_sort_f64", "builtin_sort_str", "builtin_split", "builtin_starts_with",
+    "builtin_sort_f64", "builtin_sort_str", "builtin_sort_u64", "builtin_split", "builtin_starts_with",
     "builtin_substr", "builtin_to_lower", "builtin_to_string", "builtin_to_upper", "builtin_trim",
     "builtin_trim_end", "builtin_trim_start", "builtin_type_of",
     // stdout / stderr / stdin / file handle close: the process's own streams

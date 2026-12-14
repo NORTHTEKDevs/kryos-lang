@@ -1,0 +1,7 @@
+// expect-check: E0100
+// G4 round 24: the same through a bound, no `dyn` (segfault).
+struct Bx<T> { x: T }
+trait T1 { fn f(self: Self) -> str }
+impl<T> T1 for Bx<T> { fn f(self: Bx<T>) -> T { return self.x } }
+fn g<S: T1>(s: S) -> str { return s.f() }
+fn main() { println(len(g(Bx { x: 4660 }))) }

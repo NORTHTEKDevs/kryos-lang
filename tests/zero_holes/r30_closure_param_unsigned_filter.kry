@@ -1,0 +1,7 @@
+// expect-out: [250]
+// G4 round 30: `filter` over `[u8]` with `|v| v > 200` compared signed.
+use std::iter::{filter}
+fn main() {
+    let xs: [u8] = [250, 10]
+    println(to_string(filter(xs, |v| v > 200)))
+}

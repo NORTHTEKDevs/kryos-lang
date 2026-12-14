@@ -1,0 +1,9 @@
+// expect-out: Ok(hello) | Ok(1.5)
+// G4 round 31: `display` printed a str payload's pointer and an f64 payload's bits as integers.
+use std::result::{Result, Ok, Err, display}
+fn main() {
+    let r: Result<str, str> = Ok("hello")
+    println(display(r))
+    let e: Result<f64, str> = Ok(1.5)
+    println(display(e))
+}

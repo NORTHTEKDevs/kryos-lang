@@ -1,0 +1,6 @@
+// expect: E0115
+// follow-up 11: i64 literals stay i64 (rule b); 3 - 5 + 10 into u64 is an i64 expression
+fn main() {
+    let x: u64 = 3 - 5 + 10
+    println("{x}")
+}

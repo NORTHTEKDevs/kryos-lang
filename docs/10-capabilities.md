@@ -2,12 +2,12 @@
 
 > **Measured status (2026-11-02) - read this before anything else on this page.**
 > `bash tools/loop/escape_status.sh` re-runs every committed capability-escape repro under both
-> enforcement modes and prints the real count: **80 still escape, 180 are rejected (260 repros)**.
-> Each of the 80 is listed in [docs/THREAT-MODEL.md](THREAT-MODEL.md) section 4.1, with what not to
+> enforcement modes and prints the real count: **23 still escape, 237 are rejected (260 repros)**.
+> Each of the 23 is listed in [docs/THREAT-MODEL.md](THREAT-MODEL.md) section 4.1, with what not to
 > rely on and the workaround, and named in [tools/loop/LEDGER.md](../tools/loop/LEDGER.md) with its
 > measured routing in [tools/loop/ESCAPE-ROUTING.md](../tools/loop/ESCAPE-ROUTING.md). In every one
-> the program holds the capability and what fails is the narrowing of a `deny!` block; 56 of them
-> put the block inside a `select` arm, which the row layer does not judge. **A count of 0 would not
+> the program holds the capability and what fails is the narrowing of a `deny!` block; the row layer
+> now judges every `select` arm and spawned lambda body (the 56 select-arm repros are rejected). **A count of 0 would not
 > mean there are no escapes.** The corpus is adversarial shapes found by directed search, so a count
 > is a floor, not a soundness proof. Capabilities are a strong development-time discipline today;
 > they are not yet a boundary to run untrusted code behind. Where this page says a shape is
@@ -113,7 +113,12 @@
 >    boundary currently being checked, and any deferred-charge decision
 >    checks whether a `deny!` has pushed the live scope DEEPER than that
 >    depth since - if so, the deferral is unsound and `Capability::All` is
->    required instead of empty. (A companion field,
+>    required instead of empty. (The one exception is a parameter a function
+>    uses only as the callee of a direct call, with a call inside the
+>    `deny!`: the denial is checked at every call site instead, which must
+>    pass a named function or a closure literal that does not carry the
+>    denied capability, invariant 25 of `docs/capability-soundness.md`.)
+>    (A companion field,
 >    `transparent_lambda_params`/`structural_lambda_eval_depth`, keeps this
 >    scope check from firing on the UNRELATED, purely structural
 >    self-classification `resolve_closure_caps` performs on a fresh lambda
@@ -152,7 +157,7 @@ deny-by-default from day one.**
 | Mode | What it does | When |
 |---|---|---|
 | `permissive` | Only functions carrying a `@capabilities(...)` annotation are checked. An unannotated function is unconstrained. Capabilities are advisory. | Opt-in for scratch/legacy code via `--capabilities-mode=permissive`. |
-| `inferred` | **Deny-by-default at the boundary, with interior inference.** `main` - and any annotated function - must actually hold every capability its code *transitively* uses. Interior helpers need no annotation: the compiler infers each one's capability set as the union of what it and its callees require. So an unannotated `main` that (directly or through helpers) writes a file is rejected: declare `@capabilities(fs:write)` on `main`. **Recommended, and the `kryos new` default.** | New projects; production code. |
+| `inferred` | **Deny-by-default at the boundary, with interior inference.** `main` - and any annotated function, and any `@test` function (including what the initializers of the module-level `let`s it reads need: under `kryos test` they run at the test's first read) - must actually hold every capability its code *transitively* uses. Interior helpers need no annotation: the compiler infers each one's capability set as the union of what it and its callees require. So an unannotated `main` that (directly or through helpers) writes a file is rejected: declare `@capabilities(fs:write)` on `main`. **Recommended, and the `kryos new` default.** | New projects; production code. |
 | `strict` | Every function is checked as if annotated with exactly its declaration (empty unless declared). Every DIRECT gated builtin call from an unannotated function is an error, and so is a call through an fn-typed argument (including one read out of a struct field / array element / map value) that carries authority the caller doesn't hold. This is `--strict-capabilities`. | Maximum scrutiny; security-critical libraries. |
 
 The key property of `inferred` mode: reading `main`'s annotation is *meant*
@@ -476,16 +481,28 @@ reference's argument: `outer(reader)` is rejected at the `deny!` inside `outer` 
 on (a relay, a recursion, a method chain) passes the obligation on. Three costs,
 all deliberate: the verdict does not depend on the order of the declarations (a
 privileged `Plugin { run: .. }` literal below a `deny!` that reads another registry
-of `Plugin`s now counts, exactly as it did when it sat above); a block inside a
+of `Plugin`s now counts, exactly as it did when it sat above); a block directly in a
 method of a trait impl that depends on one of its parameters is judged on `all`,
-because a generic bound or a `dyn` reaches the method through the trait; and a
-function nothing references is not judged on its parameters (it cannot run). Still
-open: the body of a trait default method is never checked (LEDGER item 122), and a
-helper that stores a closure into a container it was handed is not followed through
-a factory result, a generic trait bound or a `dyn` (item 123), or when the container
-sits inside a tuple, an `Option`, a `Result` or an enum (item 119); `deny!(fs)`,
-`deny!(io)` and `deny!(all)` are not matched against a used `fs:read` by this layer
-(item 121). Rejected: the `tests/security/attack_deny_*.kry` programs (E0110).
+because a call through the trait does not name the impl; and a
+function nothing references is not judged on its parameters (it cannot run). The
+body of a trait default method is checked (LEDGER item 122); a call through a trait
+signature (a generic bound, a `dyn`, `self` in a default body) references the default
+body and every impl method with its arguments (item 123, rows 123b and 123c); and the
+verdict does not depend on the order the declarations are written in (items 124 and
+125). A helper that stores a closure into a container it was handed is followed when the
+container sits inside a tuple, an `Option`, a `Result` or an enum (item 119), and
+through a factory result: the container parameters of a function type a declaration
+returns are that declaration's input storage, so a store made through the returned
+lambda or the returned named function is replayed at every reference (item 123a). A
+container is one value however many names it has: a closure stored through a struct field
+that holds a container (a tuple field), through an annotated `let`, through an array held in
+another array or a map, through a parameter whose type is a `type` alias, or through the
+result of a call that returns the container it was handed (a getter, also through a generic
+bound, a default body or a `dyn`) reaches the container it came from, and so does a store made
+by a lambda that another lambda returns or by a returned lambda that hands the container to a
+named helper. Still open: the same store made by a local lambda whose parameters carry no
+annotation (docs/THREAT-MODEL.md, end of 4.1). `deny!(fs)`, `deny!(io)` and
+`deny!(all)` are matched against a used `fs:read` by overlap (item 121). Rejected: the `tests/security/attack_deny_*.kry` programs (E0110).
 Accepted: the `tests/security/ctl_deny_*.kry` controls.
 
 See `tests/security/cap_escape_closure_launder_local_struct_field.kry`,

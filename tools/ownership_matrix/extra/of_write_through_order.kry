@@ -1,0 +1,55 @@
+// Ownership round F (SWV-1): an earlier operand reads a local's value before a later operand
+// writes it IN PLACE (an index or field store), so the earlier operand keeps the old value.
+struct P {
+    x: i64
+    s: str
+}
+
+fn show(a: P, b: i64) -> i64 {
+    return a.x * 100 + len(a.s) * 10 + b
+}
+
+fn body(n: i64) -> i64 {
+    let mut r = 0
+    let mut xs = [n, 2, 3]
+    let t = [xs, {
+        xs[0] = 9
+        let q = [7]
+        q
+    }]
+    if t[0][0] == n && xs[0] == 9 && t[1][0] == 7 {
+        r = r + 1
+    }
+    let mut p = P { x: 1, s: "a" + to_string(n % 10) }
+    let v = show(p, {
+        p.x = 5
+        2
+    })
+    if v == 122 && p.x == 5 {
+        r = r + 10
+    }
+    let mut ys = ["y-" + to_string(n)]
+    let u = (ys, {
+        ys[0] = "z"
+        1
+    })
+    if u.0[0] == "y-" + to_string(n) && ys[0] == "z" && u.1 == 1 {
+        r = r + 100
+    }
+    return r
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    println(total)
+}

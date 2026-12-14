@@ -5,6 +5,14 @@
 
 use regex::Regex;
 
+/// Compiled regexes a program may still use (ledger G4-N2).
+static LIVE_REGEXES: kryos_rt::live_handles::LiveHandles = kryos_rt::live_handles::LiveHandles::new("regex");
+
+/// The regex behind a handle; a forged or freed handle panics.
+pub(crate) fn regex_at(handle: usize) -> kryos_rt::live_handles::Pinned<Regex> {
+    LIVE_REGEXES.pin(handle)
+}
+
 /// Compiles a regex pattern, returning an opaque pointer.
 ///
 /// Returns null if the pattern is invalid UTF-8 or fails to compile.
@@ -14,14 +22,11 @@ pub extern "C" fn kryos_regex_new(pattern_ptr: *const u8, pattern_len: usize) ->
         return std::ptr::null_mut();
     }
     let pattern = unsafe { std::slice::from_raw_parts(pattern_ptr, pattern_len) };
-    let pattern = match std::str::from_utf8(pattern) {
-        Ok(s) => s,
-        Err(_) => return std::ptr::null_mut(),
-    };
+    let pattern = kryos_rt::string::utf8_or_panic(pattern);
     match Regex::new(pattern) {
         Ok(re) => {
-            let boxed = Box::new(re);
-            Box::into_raw(boxed) as *mut u8
+            // G4-V4: a never-reused ID, not the address.
+            LIVE_REGEXES.insert(Box::into_raw(Box::new(re)) as usize) as *mut u8
         }
         Err(_) => std::ptr::null_mut(),
     }
@@ -35,13 +40,12 @@ pub extern "C" fn kryos_regex_is_match(re: *mut u8, text_ptr: *const u8, text_le
     if re.is_null() || text_ptr.is_null() {
         return -1;
     }
-    let re = unsafe { &*(re as *const Regex) };
+    let re = regex_at(re as usize);
     let text = unsafe { std::slice::from_raw_parts(text_ptr, text_len) };
-    // SAFETY: Kryos strings maintain the UTF-8 invariant, so validating the
-    // full text on EVERY call (find_all/replace_all/split invoke find_at /
-    // capture_at once per match) was a redundant O(n) revalidation -> O(n^2)
-    // total. from_utf8_unchecked makes each call O(1) validation.
-    let text = unsafe { std::str::from_utf8_unchecked(text) };
+    // A Kryos string may hold invalid UTF-8 (substr / byte_at can split a
+    // codepoint). Matching on it must not answer for different text, so it
+    // fails loudly like every other text reader (finish item A4).
+    let text = kryos_rt::string::utf8_or_panic(text);
     if re.is_match(text) {
         1
     } else {
@@ -63,13 +67,12 @@ pub extern "C" fn kryos_regex_find(
     if re.is_null() || text_ptr.is_null() || out_start.is_null() || out_len.is_null() {
         return -1;
     }
-    let re = unsafe { &*(re as *const Regex) };
+    let re = regex_at(re as usize);
     let text = unsafe { std::slice::from_raw_parts(text_ptr, text_len) };
-    // SAFETY: Kryos strings maintain the UTF-8 invariant, so validating the
-    // full text on EVERY call (find_all/replace_all/split invoke find_at /
-    // capture_at once per match) was a redundant O(n) revalidation -> O(n^2)
-    // total. from_utf8_unchecked makes each call O(1) validation.
-    let text = unsafe { std::str::from_utf8_unchecked(text) };
+    // A Kryos string may hold invalid UTF-8 (substr / byte_at can split a
+    // codepoint). Matching on it must not answer for different text, so it
+    // fails loudly like every other text reader (finish item A4).
+    let text = kryos_rt::string::utf8_or_panic(text);
     match re.find(text) {
         Some(m) => {
             unsafe {
@@ -98,16 +101,90 @@ pub extern "C" fn kryos_regex_find_at(
     out_start: *mut i64,
     out_len: *mut i64,
 ) -> i32 {
+    find_at_impl(re, text_ptr, text_len, start, out_start, out_len, false)
+}
+
+/// `kryos_regex_find_at` for a text the caller has ALREADY checked with
+/// `kryos_regex_check_text`: `token` is the value that call returned for this
+/// exact (pointer, length). A matching token skips the per-call validation so
+/// an iterating loop (find_all / replace_all / split) stays linear. Any other
+/// token (a wrong guess, 0, a token for a different text) just falls back to
+/// the full check, which panics loudly on invalid UTF-8: the unchecked path is
+/// unreachable without a token only `kryos_regex_check_text` hands out.
+#[no_mangle]
+pub extern "C" fn kryos_regex_find_at_valid(
+    re: *mut u8,
+    text_ptr: *const u8,
+    text_len: usize,
+    token: i64,
+    start: i64,
+    out_start: *mut i64,
+    out_len: *mut i64,
+) -> i32 {
+    let validated = token_matches(text_ptr, text_len, token);
+    find_at_impl(re, text_ptr, text_len, start, out_start, out_len, validated)
+}
+
+/// Validates `text` as UTF-8 once for a caller that will then iterate with the
+/// `_valid` entry points. Panics loudly on invalid UTF-8; otherwise returns the
+/// token (never 0 or -1) that proves THIS (pointer, length) was checked; -1 on
+/// a null pointer.
+#[no_mangle]
+pub extern "C" fn kryos_regex_check_text(text_ptr: *const u8, text_len: usize) -> i64 {
+    if text_ptr.is_null() {
+        return -1;
+    }
+    let text = unsafe { std::slice::from_raw_parts(text_ptr, text_len) };
+    kryos_rt::string::utf8_or_panic(text);
+    text_token(text_ptr, text_len)
+}
+
+/// Keyed hash of (pointer, length) under a per-process random key. A program
+/// cannot COMPUTE a token (the key never leaves this module): the only source is
+/// `kryos_regex_check_text`, so "token matches" means "check_text validated this
+/// (pointer, length)". Known limit, NOT closed here: a program may declare that
+/// `extern` itself (an extern to an ambient native needs no capability today, on
+/// master too), keep a token, free the checked string and reuse its address for
+/// an invalid one of the same length. That is the ambient-extern class (the same
+/// declaration reaches every native, including raw memory ones), tracked as its
+/// own item; the std::re methods themselves never present a stale token.
+fn text_token(text_ptr: *const u8, text_len: usize) -> i64 {
+    use std::hash::BuildHasher;
+    static KEY: std::sync::OnceLock<std::collections::hash_map::RandomState> =
+        std::sync::OnceLock::new();
+    let key = KEY.get_or_init(std::collections::hash_map::RandomState::new);
+    let h = key.hash_one((text_ptr as usize, text_len)) as i64;
+    if h == 0 || h == -1 {
+        1
+    } else {
+        h
+    }
+}
+
+fn token_matches(text_ptr: *const u8, text_len: usize, token: i64) -> bool {
+    !text_ptr.is_null() && token == text_token(text_ptr, text_len)
+}
+
+fn find_at_impl(
+    re: *mut u8,
+    text_ptr: *const u8,
+    text_len: usize,
+    start: i64,
+    out_start: *mut i64,
+    out_len: *mut i64,
+    validated: bool,
+) -> i32 {
     if re.is_null() || text_ptr.is_null() || out_start.is_null() || out_len.is_null() || start < 0 {
         return -1;
     }
-    let re = unsafe { &*(re as *const Regex) };
+    let re = regex_at(re as usize);
     let text = unsafe { std::slice::from_raw_parts(text_ptr, text_len) };
-    // SAFETY: Kryos strings maintain the UTF-8 invariant, so validating the
-    // full text on EVERY call (find_all/replace_all/split invoke find_at /
-    // capture_at once per match) was a redundant O(n) revalidation -> O(n^2)
-    // total. from_utf8_unchecked makes each call O(1) validation.
-    let text = unsafe { std::str::from_utf8_unchecked(text) };
+    let text = if validated {
+        // SAFETY: the caller validated this text with `kryos_regex_check_text`.
+        unsafe { std::str::from_utf8_unchecked(text) }
+    } else {
+        kryos_rt::string::utf8_or_panic(text)
+    };
     let mut s = start as usize;
     if s > text.len() {
         return 0;
@@ -142,6 +219,37 @@ pub extern "C" fn kryos_regex_capture_at(
     out_start: *mut i64,
     out_len: *mut i64,
 ) -> i32 {
+    capture_at_impl(re, text_ptr, text_len, start, group_idx, out_start, out_len, false)
+}
+
+/// `kryos_regex_capture_at` for a text already checked with
+/// `kryos_regex_check_text` (see `kryos_regex_find_at_valid` for `token`).
+#[no_mangle]
+pub extern "C" fn kryos_regex_capture_at_valid(
+    re: *mut u8,
+    text_ptr: *const u8,
+    text_len: usize,
+    token: i64,
+    start: i64,
+    group_idx: i64,
+    out_start: *mut i64,
+    out_len: *mut i64,
+) -> i32 {
+    let validated = token_matches(text_ptr, text_len, token);
+    capture_at_impl(re, text_ptr, text_len, start, group_idx, out_start, out_len, validated)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_at_impl(
+    re: *mut u8,
+    text_ptr: *const u8,
+    text_len: usize,
+    start: i64,
+    group_idx: i64,
+    out_start: *mut i64,
+    out_len: *mut i64,
+    validated: bool,
+) -> i32 {
     if re.is_null()
         || text_ptr.is_null()
         || out_start.is_null()
@@ -151,13 +259,14 @@ pub extern "C" fn kryos_regex_capture_at(
     {
         return -1;
     }
-    let re = unsafe { &*(re as *const Regex) };
+    let re = regex_at(re as usize);
     let text = unsafe { std::slice::from_raw_parts(text_ptr, text_len) };
-    // SAFETY: Kryos strings maintain the UTF-8 invariant, so validating the
-    // full text on EVERY call (find_all/replace_all/split invoke find_at /
-    // capture_at once per match) was a redundant O(n) revalidation -> O(n^2)
-    // total. from_utf8_unchecked makes each call O(1) validation.
-    let text = unsafe { std::str::from_utf8_unchecked(text) };
+    let text = if validated {
+        // SAFETY: the caller validated this text with `kryos_regex_check_text`.
+        unsafe { std::str::from_utf8_unchecked(text) }
+    } else {
+        kryos_rt::string::utf8_or_panic(text)
+    };
     let mut s = start as usize;
     if s > text.len() {
         return 0;
@@ -209,18 +318,14 @@ pub extern "C" fn kryos_regex_replace_all(
     if re.is_null() || text_ptr.is_null() || repl_ptr.is_null() || out.is_null() {
         return -1;
     }
-    let re = unsafe { &*(re as *const Regex) };
+    let re = regex_at(re as usize);
     let text = unsafe { std::slice::from_raw_parts(text_ptr, text_len) };
-    // SAFETY: Kryos strings maintain the UTF-8 invariant, so validating the
-    // full text on EVERY call (find_all/replace_all/split invoke find_at /
-    // capture_at once per match) was a redundant O(n) revalidation -> O(n^2)
-    // total. from_utf8_unchecked makes each call O(1) validation.
-    let text = unsafe { std::str::from_utf8_unchecked(text) };
+    // A Kryos string may hold invalid UTF-8 (substr / byte_at can split a
+    // codepoint). Matching on it must not answer for different text, so it
+    // fails loudly like every other text reader (finish item A4).
+    let text = kryos_rt::string::utf8_or_panic(text);
     let repl = unsafe { std::slice::from_raw_parts(repl_ptr, repl_len) };
-    let repl = match std::str::from_utf8(repl) {
-        Ok(s) => s,
-        Err(_) => return -1,
-    };
+    let repl = kryos_rt::string::utf8_or_panic(repl);
     let result = re.replace_all(text, repl);
     let bytes = result.as_bytes();
     if !needed.is_null() {
@@ -242,7 +347,7 @@ pub extern "C" fn kryos_regex_capture_count(re: *mut u8) -> i64 {
     if re.is_null() {
         return -1;
     }
-    let re = unsafe { &*(re as *const Regex) };
+    let re = regex_at(re as usize);
     (re.captures_len() - 1) as i64
 }
 
@@ -261,13 +366,12 @@ pub extern "C" fn kryos_regex_capture(
     if re.is_null() || text_ptr.is_null() || out_start.is_null() || out_len.is_null() {
         return -1;
     }
-    let re = unsafe { &*(re as *const Regex) };
+    let re = regex_at(re as usize);
     let text = unsafe { std::slice::from_raw_parts(text_ptr, text_len) };
-    // SAFETY: Kryos strings maintain the UTF-8 invariant, so validating the
-    // full text on EVERY call (find_all/replace_all/split invoke find_at /
-    // capture_at once per match) was a redundant O(n) revalidation -> O(n^2)
-    // total. from_utf8_unchecked makes each call O(1) validation.
-    let text = unsafe { std::str::from_utf8_unchecked(text) };
+    // A Kryos string may hold invalid UTF-8 (substr / byte_at can split a
+    // codepoint). Matching on it must not answer for different text, so it
+    // fails loudly like every other text reader (finish item A4).
+    let text = kryos_rt::string::utf8_or_panic(text);
     if group_idx < 0 {
         return -1;
     }
@@ -306,9 +410,9 @@ pub extern "C" fn kryos_regex_drop(re: *mut u8) {
     if re.is_null() {
         return;
     }
-    unsafe {
-        let _ = Box::from_raw(re as *mut Regex);
-    }
+    LIVE_REGEXES.free(re as usize, |addr| unsafe {
+        drop(Box::from_raw(addr as *mut Regex));
+    });
 }
 
 #[cfg(test)]

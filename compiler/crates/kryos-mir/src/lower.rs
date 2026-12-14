@@ -11,6 +11,8 @@ use kryos_types::Type;
 
 use crate::ir::*;
 
+mod own;
+
 // ---------------------------------------------------------------------------
 // Lowering context
 // ---------------------------------------------------------------------------
@@ -42,6 +44,16 @@ pub struct LoweringContext {
     /// scope-end drop block emitted by `lower_block_stmts`), leaking on
     /// every `break`/`continue` out of a block holding a live heap local.
     loop_scope_starts: Vec<usize>,
+    /// The unnamed iterable temps of the enclosing `for x in <call | field |
+    /// element | literal>` loops that own a reference (released after the
+    /// loop). A `return` from inside such a loop leaves through none of the
+    /// loop's own exit blocks, so it releases them itself.
+    loop_iter_drops: Vec<LocalId>,
+    /// The struct / enum params of the function being lowered that the callee
+    /// owns (it took its own owner at entry and drops at scope end). A `throw`
+    /// leaves the function through the codegen's unwind path, which releases
+    /// named locals but never params, so the `throw` statement releases these.
+    owned_param_locals: Vec<LocalId>,
     /// Struct definitions: struct_name -> ordered list of (field_name, MirType).
     struct_defs: HashMap<String, Vec<(String, MirType)>>,
     /// Enum definitions: enum_name -> ordered list of variants.
@@ -89,6 +101,12 @@ pub struct LoweringContext {
     /// mismatched on the strict LLVM AOT backend (Cranelift JIT tolerated it
     /// since it only checks byte-size, not nominal struct type).
     generic_impl_fn_templates: HashMap<(String, String), GenericImplFnTemplate>,
+    /// (base struct, trait) of every `impl<T> Trait for Base<T>`: a `dyn Trait`
+    /// built from a monomorphized instance (`Base___str`) needs its own
+    /// vtable of per-instance method copies (see `ensure_dyn_instance_vtables`).
+    generic_trait_impls: std::collections::HashSet<(String, String)>,
+    /// (monomorphized struct, trait) pairs a `MakeTraitObject` was emitted for.
+    pending_dyn_instances: Vec<(String, String)>,
     /// Generic struct templates: struct_name -> (generic_params, AST struct decl fields).
     generic_struct_templates: HashMap<String, GenericStructTemplate>,
     /// Mangled monomorphized name -> the concrete type args it was built
@@ -96,6 +114,9 @@ pub struct LoweringContext {
     /// a generic param TypeExpr (`Boxed<T>`) against an already-mangled
     /// concrete struct/enum name.
     mono_instance_args: HashMap<String, Vec<MirType>>,
+    /// Mangled monomorphized struct/enum name -> the generic template it
+    /// instantiates (`W____i32__i32_` -> `W`); see `merge_tuple_width_instances`.
+    mono_base: HashMap<String, String>,
     /// (base struct, method) -> (impl generic names, self-param TypeExpr,
     /// return TypeExpr). Lets a generic method's return be resolved to the
     /// receiver's CONCRETE type at an inference site: bind the impl generics
@@ -103,6 +124,7 @@ pub struct LoweringContext {
     /// (`extract_type_bindings`), then substitute the return. Without it,
     /// `to_string(box_of_f64.get())` inferred the erased i64 slot (the method
     /// is lowered once under the base name) and printed raw f64 bits.
+    #[allow(clippy::type_complexity)]
     impl_method_generic_info:
         HashMap<(String, String), (Vec<String>, Option<ast::TypeExpr>, Option<ast::TypeExpr>)>,
     /// Generic enum templates: enum_name -> (generic_params, AST enum variants).
@@ -133,12 +155,44 @@ pub struct LoweringContext {
     /// `__kryos_drop_<Type>` per-type helper the codegen backends already
     /// generate for destructors.
     synthesized_eq_helpers: HashSet<String>,
+    /// Building a spawn / actor-message snapshot: maps are copied too.
+    vcopy_snapshot: bool,
+    /// Names written THROUGH in the function being lowered (see
+    /// `collect_write_roots`), the "can be written" half of the value-copy
+    /// rule (`vcopy_rewrite_stmt`).
+    write_roots: HashSet<String>,
+    /// One-shot: the next statement / match is already value-copy rewritten.
+    vcopy_suppress: bool,
+    vcopy_arms_done: bool,
+    /// Per statement (by span): the names any later statement of the
+    /// function may reference (`vcopy_live_map`), and the statement being
+    /// lowered now. A written-through local read at its last use is moved,
+    /// not copied (see `vcopy_moved_last_use`).
+    vcopy_live: HashMap<kryos_errors::Span, HashSet<String>>,
+    vcopy_captured: HashSet<String>,
+    /// Round G (SWV-2): closure local -> the outer names its body writes in place.
+    closure_capw: HashMap<String, HashSet<String>>,
+    /// Round H (SWV-2): every local a call could go through -> the argument positions it writes (None: unknown, every argument).
+    closure_writes: HashMap<String, Option<Vec<usize>>>,
+    vcopy_cur_stmt: Option<kryos_errors::Span>,
+    /// The variable a plain `x = ..` statement being lowered assigns: an array
+    /// concatenation reading `x` itself need not copy its elements (the old
+    /// value is released right after).
+    concat_assign_target: Option<String>,
+    /// A binding that was NOT copied out of a named place -> that place's root
+    /// (resolved): a `return` of it hands the caller the root's storage.
+    vcopy_alias: HashMap<String, String>,
     /// Counter for anonymous lambda function names.
     lambda_counter: u32,
     /// Resolved types for un-annotated lambda params, from the type checker
     /// (keyed by the lambda's span). Used to type closure params that would
     /// otherwise default to i64 (e.g. a `str` closure passed to a HOF).
     lambda_param_types: HashMap<kryos_errors::Span, Vec<Option<ast::TypeExpr>>>,
+    /// G4 round 34: the `@budget` annotations of every function / method body, keyed by the
+    /// body's span. `lower_function` injects the frame for any body found here, so generic
+    /// functions (lowered per instantiation), impl and trait default methods get it too -- the
+    /// free-function-only injection silently dropped the limit on all of them.
+    budget_bodies: HashMap<kryos_errors::Span, Vec<ast::Annotation>>,
     /// Resolved types for unannotated empty-array `let` bindings (keyed by Let
     /// span), from the type checker. Used so `let x = []; push(x, S{..})` types
     /// x as `[S]` instead of the MIR's default `[i64]`.
@@ -247,6 +301,23 @@ pub struct LoweringContext {
     /// Insertion order of mutable globals so initialization runs in source
     /// order (later globals may reference earlier ones).
     mutable_global_order: Vec<String>,
+    /// G4 round 36 / 37: every STORED module-level `let` (a `let mut`, or an
+    /// immutable one that is not a scalar constant, `kryos_ast::inline_global_names`)
+    /// is evaluated ONCE, by its own function `__kryos_gval_<name>` (its own
+    /// scope: a reader's locals are not visible to it, and `return` copies a
+    /// value read out of another global). Every read first runs it if the slot
+    /// is still unset, under the runtime's per-name once-guard
+    /// (`kryos_global_once_begin` / `_end`: another thread waits, a read during
+    /// its own initialization panics); `main`'s prologue runs them in order.
+    lazy_globals: HashSet<String>,
+    /// The return type `lower_function` gives the next function it lowers
+    /// (a synthesized global initializer has no source type annotation).
+    forced_ret_ty: Option<MirType>,
+    /// G4 round 39: set while lowering `__kryos_gready_<name>`: the function
+    /// whose body is the lazy initialization of global `name`.
+    gready_for: Option<String>,
+    /// The inlinable module-level constants, computed on first use.
+    inline_globals: Option<HashSet<String>>,
     /// Function parameter types: func_name -> ordered list of MirType.
     /// Used for dyn Trait coercion: when a concrete struct is passed to a `dyn Trait`
     /// param, the lowerer wraps it in `MakeTraitObject`.
@@ -267,11 +338,20 @@ pub struct LoweringContext {
     current_ret_ty: MirType,
     /// Structs annotated with `@copy` - forwarded to `MirModule` for codegen.
     copy_structs: HashSet<String>,
+    /// `@opaque` stdlib handle structs: printed as `Name(<opaque>)`, never
+    /// field by field (G4-V7: `println("{r}")` showed a Regex's raw handle).
+    opaque_structs: HashSet<String>,
+    owned_reg_len: usize,
     /// Locals hidden from name resolution after their enclosing scope exits.
     /// Prevents inner-scope variables from shadowing outer ones after the
     /// inner block ends (e.g., `let x = 1; if true { let x = 2 }; println(x)`
     /// must print 1, not 2).
     hidden_locals: HashSet<u32>,
+    /// Locals of EARLIER unguarded arms of the match being lowered: they are
+    /// assigned only on their own arm's path, so a `return` / `break` in a
+    /// later arm must not drop them (G4 round 10: every return in arm k
+    /// dropped the bindings of arms 0..k, O(n^2) MIR on a big match).
+    sibling_arm_locals: HashSet<u32>,
     /// Locals from which at least one non-copy field has been moved out.
     /// These must NOT be dropped by scope cleanup - the moved fields already
     /// own (and will free) their heap data; a full struct drop would double-free.
@@ -302,16 +382,24 @@ pub struct LoweringContext {
     /// closure env owns such a capture (LLVM: the param aliases the env's
     /// storage; Cranelift: the env's box), so the body only borrows it.
     pending_env_owned_captures: HashSet<String>,
+    /// G4 round 47: every capture the lambda body rebinds, set beside
+    /// `pending_env_owned_captures`. A tuple one is owned by the body like
+    /// an enum parameter (entry share, a rebind drops the old value), so the
+    /// write-back can hand the body's reference to the env.
+    pending_env_rebound_captures: HashSet<String>,
+    /// G4 R49-4: the captures of the lambda about to be lowered that arrive
+    /// as a `let mut` scalar's variable box; its frame registers each as that
+    /// box so a closure it builds shares it (`|| { return || x }`).
+    pending_capvar_params: HashSet<String>,
     /// The param locals of those captures in the function being lowered. Also
     /// in `borrowed_locals`; kept apart because the env does own the struct,
     /// so a field store through one still releases the field's old value.
     env_owned_locals: HashSet<u32>,
-    /// Unnamed struct temps that carry a reference nobody else owns (the
-    /// result slot of an if / match whose every branch hands it an owned
-    /// struct, copied into a call argument). `push` moves such a temp into
-    /// the array instead of sharing it, which left the slot's own reference
-    /// orphaned.
-    owned_slot_temps: HashSet<u32>,
+    /// Temps holding the raw OLD tuple read out of an owned struct field right
+    /// before a store overwrites it: their Drop releases the slot's reference and
+    /// must survive strip_escaping_tuple_drops (a Field-read tuple is otherwise
+    /// an unowned alias).
+    owned_tuple_old_reads: HashSet<u32>,
     /// Set by `Stmt::Let` just before lowering a Lambda-valued initializer
     /// (`let name = |...| { ... }` -- also what a nested/local named
     /// `fn name(...) { ... }` desugars to in the parser), immediately before
@@ -341,6 +429,24 @@ pub struct LoweringContext {
     /// Set while lowering `let x = <closure field read>` (`h.f`, `hs[i].f`,
     /// `mk(i).f`): the binding retains the closure right after its Assign.
     pending_let_fn_retain: bool,
+    /// Unnamed temps holding a COPY read out of a `shared` handle (`*h`): each
+    /// took its own reference at the read (`lower_shared_deref_owned`), so the
+    /// statement-end temp drop treats it like a fresh call result.
+    owned_deref_temps: std::collections::HashSet<u32>,
+    /// G4 round 38: unnamed temps holding a str / array / map / closure read
+    /// of a module-level global (`emit_global_load`). Passed to a user
+    /// function, such a temp is a borrow nobody owns: the callee reassigning
+    /// the global freed what its parameter pointed at. `emit` brackets the
+    /// call with a retain / release of each one.
+    global_load_temps: std::collections::HashSet<u32>,
+    /// Ownership facts of the ownership model (`own.rs`).
+    own: own::OwnState,
+    /// G4 round 39: per statement being lowered (innermost last), the holder
+    /// slots of its global reads (`GlobalHold`).
+    global_hold_pools: Vec<Vec<GlobalHold>>,
+    /// `global_hold_pools.len()` at each enclosing loop body's entry: a
+    /// `break` / `continue` releases the holders of the statements it leaves.
+    loop_hold_depths: Vec<usize>,
     /// The resolved annotation of the `let` whose initializer is currently
     /// being lowered. Consumed (take()) by `monomorphize_impl_fn` when a
     /// no-argument generic static constructor leaves type params unbound --
@@ -349,6 +455,11 @@ pub struct LoweringContext {
     /// defaulted to `List___i64` while the chained `.push("a")` wanted
     /// `List___str`: JIT printed raw pointers, AOT failed the build.
     pending_let_expected: Option<MirType>,
+    /// Ownership round J (leak): the annotated type of a `let` whose value is an `if` / `match`,
+    /// keyed by that expression's condition / subject span. The join's slot takes it when its
+    /// branches only name a generic enum's template (`Ok(xs)` / `Err("e")` give bare `Result`),
+    /// so the slot is the owned instance and is released.
+    join_let_hint: Option<(kryos_errors::Span, MirType)>,
     /// Set by `Stmt::Return` immediately before lowering a directly-returned
     /// Lambda literal, when the ENCLOSING function's return type
     /// (`current_ret_ty`) is a concrete `Function` type of matching arity.
@@ -374,6 +485,31 @@ pub struct LoweringContext {
 struct TryCatchTarget {
     result_local: LocalId,
     check_block: BlockId,
+    /// `ctx.locals.len()` at try entry: locals from here on belong to the try body.
+    scope_start: usize,
+    /// `ctx.loop_iter_drops.len()` at try entry: loops from here on sit inside the try body.
+    iter_start: usize,
+    /// `ctx.global_hold_pools.len()` at try entry: statements from here on sit inside the try body.
+    hold_start: usize,
+}
+
+/// G4 round 39: the holder of one read of a stored global in the statement
+/// being lowered. A global's value is borrowed from its slot, and a call
+/// later in the same statement can reassign the global and free it while
+/// the read is still to be used (`g[1] = swap()`, `g + swap()`,
+/// `show(g, swap())`, `g.m(swap())`). In a statement that calls anything,
+/// each read takes its own reference into a holder right after the load; the
+/// statement releases its holders at its end (and on every early exit).
+/// Holders are zeroed when the statement starts, so the release is a no-op on
+/// a path that never reached the read.
+#[derive(Clone)]
+struct GlobalHold {
+    name: String,
+    holder: LocalId,
+    used: bool,
+    /// A struct / enum / tuple value: shared with STRUCT_SHARE_FN instead of
+    /// the str / array / map / closure retain.
+    share: bool,
 }
 
 /// True when this instruction is a call that can carry a cross-function
@@ -407,6 +543,7 @@ fn is_unwind_source(inst: &Instruction) -> bool {
             let true_assert_eq_intrinsic = func == "assert_eq" && args.len() == 2;
             !func.starts_with("kryos_")
                 && !true_assert_eq_intrinsic
+                && !crate::ir::is_nothrow_copy_helper(func)
                 && !matches!(
                     func.as_str(),
                     "println"
@@ -427,6 +564,7 @@ fn is_unwind_source(inst: &Instruction) -> bool {
                         | "range"
                         | "to_string"
                         | "exit"
+                        | "abort"
                         | "malloc"
                         | "calloc"
                         | "free"
@@ -500,6 +638,8 @@ impl LoweringContext {
             loop_headers: Vec::new(),
             loop_exits: Vec::new(),
             loop_scope_starts: Vec::new(),
+            loop_iter_drops: Vec::new(),
+            owned_param_locals: Vec::new(),
             struct_defs: HashMap::new(),
             enum_defs: HashMap::new(),
             func_ret_types: HashMap::new(),
@@ -512,8 +652,11 @@ impl LoweringContext {
             impl_map: HashMap::new(),
             generic_templates: HashMap::new(),
             generic_impl_fn_templates: HashMap::new(),
+            generic_trait_impls: std::collections::HashSet::new(),
+            pending_dyn_instances: Vec::new(),
             generic_struct_templates: HashMap::new(),
             mono_instance_args: HashMap::new(),
+            mono_base: HashMap::new(),
             impl_method_generic_info: HashMap::new(),
             generic_enum_templates: HashMap::new(),
             monomorphized: HashMap::new(),
@@ -521,8 +664,20 @@ impl LoweringContext {
             mono_depth: 0,
             mono_chain: Vec::new(),
             synthesized_eq_helpers: HashSet::new(),
+            vcopy_snapshot: false,
+            write_roots: HashSet::new(),
+            vcopy_suppress: false,
+            vcopy_arms_done: false,
+            vcopy_live: HashMap::new(),
+            vcopy_captured: HashSet::new(),
+            closure_capw: HashMap::new(),
+            closure_writes: HashMap::new(),
+            vcopy_cur_stmt: None,
+            concat_assign_target: None,
+            vcopy_alias: HashMap::new(),
             lambda_counter: 0,
             lambda_param_types: HashMap::new(),
+            budget_bodies: HashMap::new(),
             let_types: HashMap::new(),
             active_generic_bindings: HashMap::new(),
             spawn_counter: 0,
@@ -541,6 +696,10 @@ impl LoweringContext {
             const_defs: HashMap::new(),
             mutable_globals: HashMap::new(),
             mutable_global_order: Vec::new(),
+            lazy_globals: HashSet::new(),
+            forced_ret_ty: None,
+            gready_for: None,
+            inline_globals: None,
             func_param_types: HashMap::new(),
             dropped_locals: HashSet::new(),
             param_locals: HashSet::new(),
@@ -550,18 +709,29 @@ impl LoweringContext {
             current_self_type: None,
             current_impl_generics: Vec::new(),
             copy_structs: HashSet::new(),
+            opaque_structs: HashSet::new(),
+            owned_reg_len: usize::MAX,
             hidden_locals: HashSet::new(),
+            sibling_arm_locals: HashSet::new(),
             partial_moved_locals: HashSet::new(),
             capture_boxes: HashMap::new(),
             pending_box_scalar_captures: false,
             pending_env_owned_captures: HashSet::new(),
+            pending_env_rebound_captures: HashSet::new(),
+            pending_capvar_params: HashSet::new(),
             env_owned_locals: HashSet::new(),
-            owned_slot_temps: HashSet::new(),
+            owned_tuple_old_reads: HashSet::new(),
             pending_self_recursive_name: None,
             keep_closure_locals_once: false,
             pending_let_share: false,
             pending_let_fn_retain: false,
+            owned_deref_temps: std::collections::HashSet::new(),
+            global_load_temps: std::collections::HashSet::new(),
+            own: own::OwnState::default(),
+            global_hold_pools: Vec::new(),
+            loop_hold_depths: Vec::new(),
             pending_let_expected: None,
+            join_let_hint: None,
             pending_lambda_ret_hint: None,
         }
     }
@@ -666,6 +836,9 @@ impl LoweringContext {
             ast::TypeExpr::Shared { inner, .. } => {
                 return MirType::Shared(Box::new(self.resolve_type(inner)));
             }
+            ast::TypeExpr::Reference { inner, mutable, .. } => {
+                return MirType::Ref { inner: Box::new(self.resolve_type(inner)), mutable: *mutable };
+            }
             _ => {}
         }
 
@@ -694,6 +867,9 @@ impl LoweringContext {
     fn alloc_local(&mut self, name: Option<String>, ty: MirType, mutable: bool) -> LocalId {
         let id = LocalId(self.next_local);
         self.next_local += 1;
+        if let Some(n) = &name {
+            own::note_named_local(&mut self.own, n, id, &ty);
+        }
         self.locals.push(MirLocal {
             id,
             name,
@@ -730,10 +906,224 @@ impl LoweringContext {
         } else {
             None
         };
+        // The check splits the statement into blocks, which the statement-end
+        // temp drop does not follow (it bails): a fresh temp this call
+        // BORROWS is released here instead, on both edges of the check.
+        let mut drops = if target.is_some() { self.fresh_borrowed_arg_temps(&inst) } else { Vec::new() };
+        // A global read passed to a user function (or through a function
+        // value / `dyn`) holds its own reference for the call.
+        let held = self.global_arg_temps(&inst);
+        for (t, rf) in &held {
+            let sink = self.alloc_temp(MirType::I64);
+            self.current_instructions.push(Instruction::Assign {
+                dest: sink,
+                value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(*t)] },
+            });
+        }
+        if target.is_some() {
+            drops.extend(held.iter().map(|(t, _)| *t));
+        }
+        // The handler edge leaves the try body for the catch block without
+        // running the body's scope-end drops: release here what the body
+        // owns at this call (the call's own destination was never assigned).
+        let unwind = match target {
+            Some(t) => {
+                let skip = match &inst {
+                    Instruction::Assign { dest, .. } => Some(*dest),
+                    _ => None,
+                };
+                let mut u = self.unwind_drop_list(t.scope_start, t.iter_start, skip);
+                u.extend(self.hold_unwind_list(t.hold_start));
+                u
+            }
+            None => Vec::new(),
+        };
         self.current_instructions.push(inst);
         if let Some(t) = target {
-            emit_exception_check(self, t.result_local, t.check_block);
+            emit_exception_check(self, t.result_local, t.check_block, &drops, &unwind);
+        } else {
+            for (t, _) in held {
+                self.current_instructions.push(Instruction::Drop { local: t });
+            }
         }
+    }
+
+    /// The global-read temps (`global_load_temps`) among the arguments of a
+    /// call to a user function, a function value or a `dyn` method, with the
+    /// retain function of each.
+    fn global_arg_temps(&self, inst: &Instruction) -> Vec<(LocalId, &'static str)> {
+        if self.global_load_temps.is_empty() {
+            return Vec::new();
+        }
+        let Instruction::Assign { value, .. } = inst else { return Vec::new() };
+        let args: &[Operand] = match value {
+            RValue::Call { func, args }
+                if self.user_fn_names.contains(func) && !self.builtin_fn_names.contains(func) =>
+            {
+                args
+            }
+            RValue::CallIndirect { args, .. } | RValue::VtableCall { args, .. } => args,
+            _ => return Vec::new(),
+        };
+        let mut out: Vec<(LocalId, &'static str)> = Vec::new();
+        for a in args {
+            let Operand::Local(l) = a else { continue };
+            if !self.global_load_temps.contains(&l.0) || out.iter().any(|(x, _)| x == l) {
+                continue;
+            }
+            let Some(local) = self.locals.iter().find(|x| x.id == *l && x.name.is_none()) else { continue };
+            if let Some(rf) = retain_for_ty(&local.ty) {
+                out.push((*l, rf));
+            }
+        }
+        out
+    }
+
+    /// The locals an exception leaving the current point toward a catch (or out
+    /// of the function, `scope_start == 0`) must release on THAT path: every
+    /// named, owned local declared from `scope_start` that no closed scope has
+    /// already released, and the iterables of the `for` loops (from
+    /// `iter_start`) the exception jumps out of. Innermost first. The set is
+    /// path-blind (`dropped_locals`), so these drops are never recorded in it:
+    /// the fall-through path still drops the locals itself.
+    /// The global-read holders (`GlobalHold`) in use by the statements from
+    /// pool `from` on: what a path leaving those statements must release.
+    fn hold_unwind_list(&self, from: usize) -> Vec<LocalId> {
+        let mut out: Vec<LocalId> = Vec::new();
+        for pool in self.global_hold_pools[from.min(self.global_hold_pools.len())..].iter().rev() {
+            for h in pool.iter().rev() {
+                if h.used {
+                    out.push(h.holder);
+                }
+            }
+        }
+        out
+    }
+
+    fn unwind_drop_list(&self, scope_start: usize, iter_start: usize, skip: Option<LocalId>) -> Vec<LocalId> {
+        let mut out: Vec<LocalId> = Vec::new();
+        for i in (scope_start.min(self.locals.len())..self.locals.len()).rev() {
+            if self.locals[i].name.is_none() {
+                continue;
+            }
+            let local_id = self.locals[i].id;
+            if Some(local_id) == skip
+                || self.param_locals.contains(&local_id.0)
+                || self.borrowed_locals.contains(&local_id.0)
+                || self.dropped_locals.contains(&local_id.0)
+                || self.partial_moved_locals.contains(&local_id.0)
+                || self.owned_param_locals.contains(&local_id)
+            {
+                continue;
+            }
+            out.push(local_id);
+        }
+        for it in self.loop_iter_drops[iter_start.min(self.loop_iter_drops.len())..].iter().rev() {
+            out.push(*it);
+        }
+        out
+    }
+
+    /// Release a local on an unwind path and clear it. Clearing matters because
+    /// the Cranelift unwind cleanup of a LATER call that throws releases every
+    /// non-null named heap local of the frame: a local released here, whose
+    /// variable still held the stale handle, was released twice.
+    fn emit_unwind_release(&mut self, d: LocalId, tag: &str) {
+        drop_tag(self, tag);
+        self.emit(Instruction::Drop { local: d });
+        let Some(l) = self.locals.iter().find(|l| l.id == d) else { return };
+        if l.name.is_none() {
+            return;
+        }
+        let clear = match &l.ty {
+            MirType::Struct(n) => !self.copy_structs.contains(n.as_str()),
+            MirType::Str
+            | MirType::Array(_, _)
+            | MirType::Map { .. }
+            | MirType::Enum(_)
+            | MirType::Function { .. }
+            | MirType::Shared(_) => true,
+            // The unwind cleanup never touches a tuple, and an assignment to
+            // one makes the tuple-drop pass treat it as escaping.
+            _ => false,
+        };
+        if clear {
+            self.emit(Instruction::Assign {
+                dest: d,
+                value: RValue::Use(Operand::Constant(Constant::Int(0))),
+            });
+        }
+    }
+
+    /// The unnamed temps among the arguments of a call to a USER function (or
+    /// through a function value) that hold a reference the statement owns and
+    /// nothing else will release: a fresh call result, literal or concat that
+    /// the callee only borrows. Used inside a `try`, where every call is
+    /// followed by an exception check that ends the block.
+    fn fresh_borrowed_arg_temps(&self, inst: &Instruction) -> Vec<LocalId> {
+        let Instruction::Assign { value, .. } = inst else { return Vec::new() };
+        let args: &[Operand] = match value {
+            RValue::Call { func, args }
+                if self.user_fn_names.contains(func) && !self.builtin_fn_names.contains(func) =>
+            {
+                args
+            }
+            RValue::CallIndirect { args, .. } => args,
+            _ => return Vec::new(),
+        };
+        let mut out: Vec<LocalId> = Vec::new();
+        for a in args {
+            let Operand::Local(l) = a else { continue };
+            if out.contains(l) {
+                continue;
+            }
+            let Some(local) = self.locals.iter().find(|x| x.id == *l) else { continue };
+            if local.name.is_some() || local.mutable {
+                continue;
+            }
+            let ty = &local.ty;
+            let droppable = matches!(ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. })
+                || is_owned_struct_ty(self, ty)
+                || is_owned_enum_ty(self, ty)
+                || is_owned_tuple_ty(self, ty);
+            if !droppable {
+                continue;
+            }
+            // The definition of the temp: the last assignment to it, in this
+            // block or an earlier one of the function.
+            let def = self
+                .current_instructions
+                .iter()
+                .rev()
+                .chain(self.blocks.iter().rev().flat_map(|b| b.instructions.iter().rev()))
+                .find_map(|i| match i {
+                    Instruction::Assign { dest, value } if dest == l => Some(value),
+                    _ => None,
+                });
+            let Some(def) = def else { continue };
+            let fresh = match def {
+                RValue::StringConcat(_) => true,
+                RValue::Array(_) | RValue::Map(_) => true,
+                RValue::BinOp { op: MirBinOp::Add, .. } => matches!(ty, MirType::Str),
+                RValue::Struct { .. } => matches!(ty, MirType::Struct(_)),
+                RValue::EnumVariant { .. } => matches!(ty, MirType::Enum(_)),
+                RValue::Tuple(_) => matches!(ty, MirType::Tuple(_)),
+                RValue::CallIndirect { .. } | RValue::VtableCall { .. } => true,
+                RValue::Deref { .. } => self.owned_deref_temps.contains(&l.0),
+                RValue::Call { func, .. } => {
+                    func == "to_string"
+                        || func == "kryos_string_concat"
+                        || (self.user_fn_names.contains(func.as_str())
+                            && !self.builtin_fn_names.contains(func.as_str())
+                            && self.func_ret_types.get(func.as_str()).is_some_and(|rt| !is_copy_type(self, rt)))
+                }
+                _ => false,
+            };
+            if fresh {
+                out.push(*l);
+            }
+        }
+        out
     }
 
     /// Finish the current block with the given terminator and start a new open
@@ -771,10 +1161,17 @@ impl LoweringContext {
         self.loop_headers.clear();
         self.loop_exits.clear();
         self.loop_scope_starts.clear();
+        self.loop_iter_drops.clear();
+        self.owned_param_locals.clear();
         self.dropped_locals.clear();
         self.param_locals.clear();
         self.hidden_locals.clear();
+        self.sibling_arm_locals.clear();
         self.partial_moved_locals.clear();
+        self.global_load_temps.clear();
+        self.own = own::OwnState::default();
+        self.global_hold_pools.clear();
+        self.loop_hold_depths.clear();
         // `borrowed_locals` was the one ownership set never reset here, and
         // local IDs restart at 0 for every function -- so an ID marked
         // borrowed while lowering one function silently suppressed the
@@ -787,7 +1184,7 @@ impl LoweringContext {
         // was simply missed.
         self.borrowed_locals.clear();
         self.env_owned_locals.clear();
-        self.owned_slot_temps.clear();
+        self.owned_tuple_old_reads.clear();
         // Variable local id -> box local ids of the function just lowered. Local
         // ids restart at 0, so a stale entry made the NEXT top-level function's
         // plain `name = ...` store through an unrelated local (a verifier error on
@@ -812,7 +1209,10 @@ impl LoweringContext {
             loop_headers: std::mem::take(&mut self.loop_headers),
             loop_exits: std::mem::take(&mut self.loop_exits),
             loop_scope_starts: std::mem::take(&mut self.loop_scope_starts),
+            loop_iter_drops: std::mem::take(&mut self.loop_iter_drops),
+            owned_param_locals: std::mem::take(&mut self.owned_param_locals),
             hidden_locals: std::mem::take(&mut self.hidden_locals),
+            sibling_arm_locals: std::mem::take(&mut self.sibling_arm_locals),
             closure_locals: std::mem::take(&mut self.closure_locals),
             closure_local_ids: std::mem::take(&mut self.closure_local_ids),
             // A helper lowered mid-function (`__kryos_eq_<T>` for `a != b` on
@@ -854,9 +1254,21 @@ impl LoweringContext {
             // tests segfault when those marks are lost).
             borrowed_locals: std::mem::take(&mut self.borrowed_locals),
             env_owned_locals: std::mem::take(&mut self.env_owned_locals),
-            owned_slot_temps: std::mem::take(&mut self.owned_slot_temps),
+            global_load_temps: std::mem::take(&mut self.global_load_temps),
+            own: std::mem::take(&mut self.own),
+            global_hold_pools: std::mem::take(&mut self.global_hold_pools),
+            loop_hold_depths: std::mem::take(&mut self.loop_hold_depths),
+            owned_tuple_old_reads: std::mem::take(&mut self.owned_tuple_old_reads),
             param_locals: std::mem::take(&mut self.param_locals),
             partial_moved_locals: std::mem::take(&mut self.partial_moved_locals),
+            write_roots: std::mem::take(&mut self.write_roots),
+            vcopy_live: std::mem::take(&mut self.vcopy_live),
+            vcopy_captured: std::mem::take(&mut self.vcopy_captured),
+            closure_capw: std::mem::take(&mut self.closure_capw),
+            closure_writes: std::mem::take(&mut self.closure_writes),
+            vcopy_cur_stmt: self.vcopy_cur_stmt.take(),
+            concat_assign_target: self.concat_assign_target.take(),
+            vcopy_alias: std::mem::take(&mut self.vcopy_alias),
         }
     }
 
@@ -871,7 +1283,10 @@ impl LoweringContext {
         self.loop_headers = state.loop_headers;
         self.loop_exits = state.loop_exits;
         self.loop_scope_starts = state.loop_scope_starts;
+        self.loop_iter_drops = state.loop_iter_drops;
+        self.owned_param_locals = state.owned_param_locals;
         self.hidden_locals = state.hidden_locals;
+        self.sibling_arm_locals = state.sibling_arm_locals;
         self.closure_locals = state.closure_locals;
         self.closure_local_ids = state.closure_local_ids;
         self.current_ret_ty = state.current_ret_ty;
@@ -883,15 +1298,35 @@ impl LoweringContext {
         self.partial_moved_locals = state.partial_moved_locals;
         self.borrowed_locals = state.borrowed_locals;
         self.env_owned_locals = state.env_owned_locals;
-        self.owned_slot_temps = state.owned_slot_temps;
+        self.global_load_temps = state.global_load_temps;
+        self.own = state.own;
+        self.global_hold_pools = state.global_hold_pools;
+        self.loop_hold_depths = state.loop_hold_depths;
+        self.owned_tuple_old_reads = state.owned_tuple_old_reads;
+        self.write_roots = state.write_roots;
+        self.vcopy_live = state.vcopy_live;
+        self.vcopy_captured = state.vcopy_captured;
+        self.closure_capw = state.closure_capw;
+        self.closure_writes = state.closure_writes;
+        self.vcopy_cur_stmt = state.vcopy_cur_stmt;
+        self.concat_assign_target = state.concat_assign_target;
+        self.vcopy_alias = state.vcopy_alias;
     }
 }
 
 /// Saved per-function lowering state (used during monomorphization).
 struct FunctionState {
     borrowed_locals: std::collections::HashSet<u32>,
+    global_load_temps: std::collections::HashSet<u32>,
+    own: own::OwnState,
+    global_hold_pools: Vec<Vec<GlobalHold>>,
+    loop_hold_depths: Vec<usize>,
     env_owned_locals: HashSet<u32>,
-    owned_slot_temps: HashSet<u32>,
+    /// Temps holding the raw OLD tuple read out of an owned struct field right
+    /// before a store overwrites it: their Drop releases the slot's reference and
+    /// must survive strip_escaping_tuple_drops (a Field-read tuple is otherwise
+    /// an unowned alias).
+    owned_tuple_old_reads: HashSet<u32>,
     locals: Vec<MirLocal>,
     blocks: Vec<BasicBlock>,
     current_instructions: Vec<Instruction>,
@@ -901,7 +1336,10 @@ struct FunctionState {
     loop_headers: Vec<BlockId>,
     loop_exits: Vec<BlockId>,
     loop_scope_starts: Vec<usize>,
+    loop_iter_drops: Vec<LocalId>,
+    owned_param_locals: Vec<LocalId>,
     hidden_locals: HashSet<u32>,
+    sibling_arm_locals: HashSet<u32>,
     closure_locals: HashMap<String, (String, Vec<Operand>)>,
     closure_local_ids: HashMap<String, u32>,
     current_ret_ty: MirType,
@@ -911,6 +1349,21 @@ struct FunctionState {
     dropped_locals: HashSet<u32>,
     param_locals: HashSet<u32>,
     partial_moved_locals: HashSet<u32>,
+    write_roots: HashSet<String>,
+    vcopy_live: HashMap<kryos_errors::Span, HashSet<String>>,
+    vcopy_captured: HashSet<String>,
+    /// Round G (SWV-2): closure local -> the outer names its body writes in place.
+    closure_capw: HashMap<String, HashSet<String>>,
+    /// Round H (SWV-2): every local a call could go through -> the argument positions it writes (None: unknown, every argument).
+    closure_writes: HashMap<String, Option<Vec<usize>>>,
+    vcopy_cur_stmt: Option<kryos_errors::Span>,
+    /// The variable a plain `x = ..` statement being lowered assigns: an array
+    /// concatenation reading `x` itself need not copy its elements (the old
+    /// value is released right after).
+    concat_assign_target: Option<String>,
+    /// A binding that was NOT copied out of a named place -> that place's root
+    /// (resolved): a `return` of it hands the caller the root's storage.
+    vcopy_alias: HashMap<String, String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -970,7 +1423,7 @@ fn inject_budget_frames(func: &mut MirFunction, annotations: &[ast::Annotation])
         Instruction::Assign {
             dest: depth,
             value: RValue::Call {
-                func: "kryos_budget_push_usd".into(),
+                func: "kryos_budget_frame_push".into(),
                 args: vec![
                     Operand::Constant(Constant::Int(tokens)),
                     Operand::Constant(Constant::Int(calls)),
@@ -984,10 +1437,26 @@ fn inject_budget_frames(func: &mut MirFunction, annotations: &[ast::Annotation])
             block.instructions.push(Instruction::Assign {
                 dest: scratch,
                 value: RValue::Call {
-                    func: "kryos_budget_pop_to".into(),
+                    func: "kryos_budget_frame_pop".into(),
                     args: vec![Operand::Local(depth)],
                 },
             });
+        }
+    }
+}
+
+/// G4 round 34: record each `@budget` function / method body (see `budget_bodies`).
+fn collect_budget_bodies(decls: &[ast::Decl], out: &mut HashMap<kryos_errors::Span, Vec<ast::Annotation>>) {
+    for d in decls {
+        match d {
+            ast::Decl::Function { annotations, body: Some(body), .. }
+                if annotations.iter().any(|a| a.name == "budget") => {
+                    out.insert(body.span, annotations.clone());
+                }
+            ast::Decl::Impl { methods, .. } | ast::Decl::Trait { methods, .. } => {
+                collect_budget_bodies(methods, out);
+            }
+            _ => {}
         }
     }
 }
@@ -1029,6 +1498,9 @@ pub fn lower_module_with_lambda_params(
     let mut ctx = LoweringContext::new();
     ctx.lambda_param_types = lambda_param_types.clone();
     ctx.let_types = let_types.clone();
+    collect_budget_bodies(&module.declarations, &mut ctx.budget_bodies);
+    let param_writes = compute_param_writes(&module.declarations);
+    PARAM_WRITES.with(|p| *p.borrow_mut() = param_writes);
 
     // Register built-in prelude enums (Option, Result) so they're available
     // to all programs without explicit import.
@@ -1144,13 +1616,14 @@ pub fn lower_module_with_lambda_params(
         ("log10", MirType::F64),
         ("parse_int", MirType::I64),
         ("parse_float", MirType::F64),
-        // Overflow-aware integer arithmetic (operate on i64).
+        // Integer-arithmetic builtins: typed by int_arith_join_type at the
+        // call; this i64 entry only marks the names as builtins.
         ("wrapping_add", MirType::I64),
         ("wrapping_sub", MirType::I64),
         ("wrapping_mul", MirType::I64),
-        ("checked_add", MirType::I64),
-        ("checked_sub", MirType::I64),
-        ("checked_mul", MirType::I64),
+        ("add_overflows", MirType::Bool),
+        ("sub_overflows", MirType::Bool),
+        ("mul_overflows", MirType::Bool),
         ("saturating_add", MirType::I64),
         ("saturating_sub", MirType::I64),
         ("saturating_mul", MirType::I64),
@@ -1218,6 +1691,7 @@ pub fn lower_module_with_lambda_params(
         ("buf_write_to_file", MirType::I64),
         ("buf_free", MirType::Void),
         ("exit", MirType::Void),
+        ("abort", MirType::Void),
         ("args", MirType::Array(Box::new(MirType::Str), None)),
         ("trim_start", MirType::Str),
         ("trim_end", MirType::Str),
@@ -1357,6 +1831,63 @@ pub fn lower_module_with_lambda_params(
         ctx.func_ret_types.insert(name.to_string(), ret_ty);
     }
 
+    // Register every non-generic enum's name before any signature resolves.
+    // `resolve_type` tags a named type Enum only when it is already in
+    // `enum_defs`; a function declared ABOVE its enum (`fn mk() -> E` ...
+    // `enum E`) registered its return type as Struct("E"), so the caller's
+    // `let d = mk()` was a struct local and the LLVM backend dropped the
+    // inline enum value through the struct path (ICE: `{ i64, i64 }` used as
+    // ptr). Variant payloads are lowered context-free, so they can be
+    // registered here, ahead of declaration order.
+    //
+    // Generic enums/structs register their TEMPLATE (and the type-erased stub)
+    // here too: `resolve_type` monomorphizes `Opt<str>` only once the template
+    // is known, so `fn mk() -> Opt<str>` declared above `enum Opt<T>` kept a
+    // bare Struct("Opt") return type and the call result read back as a
+    // garbage pointer. The main pre-pass below re-inserts the same entries.
+    for decl in &module.declarations {
+        match decl {
+            ast::Decl::Enum { name, generics, variants, .. } => {
+                if generics.is_empty() {
+                    let variant_defs: Vec<EnumVariantDef> = variants
+                        .iter()
+                        .map(|v| EnumVariantDef {
+                            name: v.name.clone(),
+                            fields: v.fields.iter().map(lower_type_expr).collect(),
+                        })
+                        .collect();
+                    ctx.enum_defs.insert(name.clone(), variant_defs);
+                } else {
+                    ctx.generic_enum_templates.insert(
+                        name.clone(),
+                        GenericEnumTemplate {
+                            generic_params: generics.iter().map(|g| g.name.clone()).collect(),
+                            variants: variants.clone(),
+                        },
+                    );
+                    let stub_defs: Vec<EnumVariantDef> = variants
+                        .iter()
+                        .map(|v| EnumVariantDef {
+                            name: v.name.clone(),
+                            fields: v.fields.iter().map(|_| MirType::I64).collect(),
+                        })
+                        .collect();
+                    ctx.enum_defs.insert(name.clone(), stub_defs);
+                }
+            }
+            ast::Decl::Struct { name, generics, fields, .. } if !generics.is_empty() => {
+                ctx.generic_struct_templates.insert(
+                    name.clone(),
+                    GenericStructTemplate {
+                        generic_params: generics.iter().map(|g| g.name.clone()).collect(),
+                        fields: fields.clone(),
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+
     // Pre-pass: collect struct definitions and function return types so the
     // lowerer can infer correct types for field accesses and call results.
     for decl in &module.declarations {
@@ -1409,6 +1940,9 @@ pub fn lower_module_with_lambda_params(
                         }
                     }
                     ctx.struct_defs.insert(name.clone(), field_list);
+                }
+                if annotations.iter().any(|a| a.name == "opaque") {
+                    ctx.opaque_structs.insert(name.clone());
                 }
                 if annotations.iter().any(|a| a.name == "copy") {
                     ctx.copy_structs.insert(name.clone());
@@ -1479,6 +2013,14 @@ pub fn lower_module_with_lambda_params(
                     }
                 };
                 ctx.user_fn_names.insert(name.clone());
+                // A free function the program defines SHADOWS a builtin of the
+                // same name (both backends dispatch to the user definition
+                // when `user_func_names` holds the name), so every call to it
+                // gets user-function argument ownership. Left in
+                // `builtin_fn_names`, `read_file(P { .. }, 1)` was classed as a
+                // builtin call: the struct temp it borrowed was never
+                // released (a box leaked per call).
+                ctx.builtin_fn_names.remove(name.as_str());
                         ctx.func_ret_types.insert(name.clone(), mir_ret);
                 // If the return type names an actor, `resolve_type` just
                 // erased it to a bare `I64` handle. Record the logical actor
@@ -1654,7 +2196,7 @@ pub fn lower_module_with_lambda_params(
                         let body_operates_on_self = has_self
                             && body
                                 .as_ref()
-                                .is_some_and(|b| generic_instance_method_needs_body_monomorph(b));
+                                .is_some_and(generic_instance_method_needs_body_monomorph);
                         let is_ctor_instance_method = has_self
                             && (instance_ret_needs_monomorphization(ret_ty, &impl_generic_names)
                                 || has_generic_value_param
@@ -1680,7 +2222,11 @@ pub fn lower_module_with_lambda_params(
                                     (target.clone(), name.clone()),
                                     GenericImplFnTemplate {
                                         generic_params: impl_generic_names.clone(),
-                                        params: params.clone(),
+                                        params: generic_self_param_typed(
+                                            params,
+                                            target,
+                                            &impl_generic_names,
+                                        ),
                                         ret_ty: ret_ty.clone(),
                                         body: body.clone(),
                                         has_self,
@@ -1775,10 +2321,38 @@ pub fn lower_module_with_lambda_params(
                                 name,
                                 ret_ty,
                                 params,
+                                body,
                                 ..
                             } = default_method
                             {
                                 if !explicit_names.contains(name.as_str()) {
+                                    // A default method of a GENERIC impl is a
+                                    // template too: its single erased copy
+                                    // read `self`'s generic fields as i64 and
+                                    // called the erased `self.show()`, so a
+                                    // `Box<str>` printed a pointer through it
+                                    // (dyn and direct alike, ledger A8).
+                                    let has_self = params.iter().any(|p| p.name == "self");
+                                    if !impl_generics.is_empty() && has_self {
+                                        if let Some(body) = body {
+                                            let impl_generic_names: Vec<String> =
+                                                impl_generics.iter().map(|g| g.name.clone()).collect();
+                                            ctx.generic_impl_fn_templates.insert(
+                                                (target.clone(), name.clone()),
+                                                GenericImplFnTemplate {
+                                                    params: generic_self_param_typed(
+                                                        params,
+                                                        target,
+                                                        &impl_generic_names,
+                                                    ),
+                                                    generic_params: impl_generic_names,
+                                                    ret_ty: ret_ty.clone(),
+                                                    body: body.clone(),
+                                                    has_self,
+                                                },
+                                            );
+                                        }
+                                    }
                                     let mangled = format!("{target}__{name}");
                                     let mir_ret = match ret_ty {
                                         Some(ty) => ctx.resolve_type(ty),
@@ -1853,6 +2427,10 @@ pub fn lower_module_with_lambda_params(
                     };
                     ctx.impl_map
                         .insert((target.clone(), trait_name.clone()), mangled_names);
+                    if !impl_generics.is_empty() {
+                        ctx.generic_trait_impls
+                            .insert((target.clone(), trait_name.clone()));
+                    }
                 }
 
                 ctx.current_self_type = prev_self;
@@ -1935,20 +2513,37 @@ pub fn lower_module_with_lambda_params(
                     .insert(name.clone(), state_field_layout);
             }
             ast::Decl::Const {
-                name, ty, value, mutable, ..
+                name, ty, value, mutable, span, ..
             } => {
                 let mir_ty = if let Some(t) = ty {
                     lower_type_expr(t)
+                } else if let Some(te) = ctx.let_types.get(span).cloned() {
+                    // The checker's type for an unannotated module-level `let` (follow-up 15).
+                    ctx.resolve_type(&te)
                 } else {
                     infer_expr_type(&mut ctx, value)
                 };
                 ctx.func_ret_types.insert(name.clone(), mir_ty.clone());
-                if *mutable {
+                if ctx.inline_globals.is_none() {
+                    let gl: Vec<(&str, &ast::Expr)> = module
+                        .declarations
+                        .iter()
+                        .filter_map(|d| match d {
+                            ast::Decl::Const { name, value, mutable: false, .. } => Some((name.as_str(), value.as_ref())),
+                            _ => None,
+                        })
+                        .collect();
+                    ctx.inline_globals = Some(ast::inline_global_names(&gl));
+                }
+                let lazy = !*mutable && !ctx.inline_globals.as_ref().is_some_and(|g| g.contains(name));
+                if *mutable || lazy {
                     if !ctx.mutable_globals.contains_key(name) {
                         ctx.mutable_global_order.push(name.clone());
                     }
+                    ctx.func_ret_types.insert(global_init_fn(name), mir_ty.clone());
                     ctx.mutable_globals
                         .insert(name.clone(), (mir_ty, *value.clone()));
+                    ctx.lazy_globals.insert(name.clone());
                 } else {
                     ctx.const_defs
                         .insert(name.clone(), (mir_ty, *value.clone()));
@@ -2049,7 +2644,8 @@ pub fn lower_module_with_lambda_params(
         if let ast::Decl::Const { name, ty: Some(t), mutable, .. } = decl {
             let resolved = ctx.resolve_type(t);
             ctx.func_ret_types.insert(name.clone(), resolved.clone());
-            if *mutable {
+            if *mutable || ctx.lazy_globals.contains(name) {
+                ctx.func_ret_types.insert(global_init_fn(name), resolved.clone());
                 if let Some(slot) = ctx.mutable_globals.get_mut(name) {
                     slot.0 = resolved;
                 }
@@ -2086,7 +2682,6 @@ pub fn lower_module_with_lambda_params(
                 // still reflects the function just lowered (ctx.reset() only
                 // runs at the START of the NEXT lower_function call).
                 func.attributes.non_owned_locals = ctx.borrowed_locals.iter().copied().collect();
-                inject_budget_frames(&mut func, annotations);
                 functions.push(func);
             }
             ast::Decl::Impl {
@@ -2330,10 +2925,31 @@ pub fn lower_module_with_lambda_params(
         }
     }
 
+    // G4 round 37: one initializer function per stored global (see
+    // `LoweringContext::lazy_globals`).
+    let gval_order = ctx.mutable_global_order.clone();
+    for gname in gval_order {
+        let Some((gty, init)) = ctx.mutable_globals.get(&gname).cloned() else { continue };
+        let sp = init.span();
+        let body = ast::Block { stmts: vec![ast::Stmt::Return { value: Some(init), span: sp }], span: sp };
+        ctx.forced_ret_ty = Some(gty);
+        functions.push(lower_function(&mut ctx, &global_init_fn(&gname), &[], &None, &body));
+        if ctx.lazy_globals.contains(&gname) {
+            ctx.gready_for = Some(gname.clone());
+            let empty = ast::Block { stmts: vec![], span: sp };
+            functions.push(lower_function(&mut ctx, &global_ready_fn(&gname), &[], &None, &empty));
+        }
+    }
+
     // Generate dispatch functions for each actor.
     for (actor_name, handlers) in &ctx.actor_defs {
         functions.push(generate_actor_dispatch(actor_name, handlers));
     }
+
+    // A `dyn Trait` built from a monomorphized generic instance gets its own
+    // vtable of per-instance method copies (fixpoint: a copied body may build
+    // another trait object).
+    ensure_dyn_instance_vtables(&mut ctx);
 
     // Collect monomorphized specializations generated during lowering.
     functions.append(&mut ctx.monomorphized_functions);
@@ -2359,8 +2975,26 @@ pub fn lower_module_with_lambda_params(
         }
     }
 
+    ctx.owned_reg_len = usize::MAX;
+    sync_owned_struct_registry(&mut ctx);
     keep_closures_passed_to_escaping_params(&mut functions);
     crate::dyn_own::own_dyn_refs(&mut functions);
+    // (`shared` handles: `kryos_mir::shared_own::own_shared_refs_module`, run by
+    // the driver on the finished module.)
+    widen_unsigned_map_keys(&mut functions);
+    widen_unsigned_int_args(&mut functions);
+    coerce_sinks(&mut functions, &ctx.struct_defs, &ctx.enum_defs);
+    canonicalize_tuple_int_slots(&mut functions, &mut ctx.struct_defs, &mut ctx.enum_defs);
+    merge_tuple_width_instances(
+        &mut functions,
+        &mut ctx.struct_defs,
+        &mut ctx.enum_defs,
+        &ctx.mono_base,
+        &ctx.impl_map,
+        &ctx.copy_structs,
+    );
+
+    rename_builtin_shadows(&mut functions, &ctx.synthesized_eq_helpers);
 
     MirModule {
         functions,
@@ -2371,7 +3005,1310 @@ pub fn lower_module_with_lambda_params(
     }
 }
 
-/// A closure passed to a user function is borrowed by it and dropped by the
+// ---------------------------------------------------------------------------
+// The single coercion step.
+//
+// Kryos converts integer widths implicitly where the checker lets a value of
+// one integer type flow into a slot of another (`is_int_widening`, any depth).
+// MIR carries no conversion for it, and a tuple integer element lives in a
+// 64-bit slot, so the conversion has to be MADE where the slot is entered or
+// the slot keeps the wrong bits. This is that one place: `coerce_sinks` visits
+// every typed slot an instruction applies an expected type to (`inst_slots`),
+// and `coerce_operand` converts the operand for that slot.
+//
+//   * An unsigned narrow integer entering a wider integer slot is ZERO-extended
+//     by an explicit Cast (the backends sign-extend an implicit widening).
+//   * A tuple entering a tuple slot of narrower integer width is rebuilt element
+//     by element through a generated `__kryos_narrow_<A>_to_<B>` helper: each
+//     integer element is truncated to the declared width, and
+//     `canonicalize_tuple_int_slots` then re-extends it into its 64-bit slot by
+//     the TARGET's signedness. Elements that are floats, bools or nested tuples
+//     are carried through (nested tuples recursively).
+//   * A freshly built aggregate (struct / enum / array / map / tuple literal in a
+//     temp) takes the type of the first slot it flows into (`expected`), so its
+//     fields are coerced against that slot's declared instance (`G<(i32, i32)>`)
+//     and not against the literal's own inferred one.
+//
+// Slots: `let` / assignment (`Use`), call and closure-call arguments (callee
+// parameter types, and the 64-bit operands of the `min` / `max` builtins),
+// container stores (`push`, element / map-value stores), array / map / tuple /
+// struct / enum literals, `StoreField`, and `return`; a call or field result
+// assigned to a narrower or wider local.
+// ---------------------------------------------------------------------------
+
+fn nt_local_ty(locals: &[MirLocal], op: &Operand) -> Option<MirType> {
+    match op {
+        Operand::Local(id) => locals
+            .get(id.0 as usize)
+            .filter(|l| l.id == *id)
+            .or_else(|| locals.iter().find(|l| l.id == *id))
+            .map(|l| l.ty.clone()),
+        Operand::Constant(_) => None,
+    }
+}
+
+/// (width, signed) of a 8..64-bit integer type.
+fn nt_int(t: &MirType) -> Option<(u32, bool)> {
+    match t {
+        MirType::I8 => Some((8, true)),
+        MirType::I16 => Some((16, true)),
+        MirType::I32 => Some((32, true)),
+        MirType::I64 => Some((64, true)),
+        MirType::U8 => Some((8, false)),
+        MirType::U16 => Some((16, false)),
+        MirType::U32 => Some((32, false)),
+        MirType::U64 => Some((64, false)),
+        _ => None,
+    }
+}
+
+/// True when every value of integer type `a`, converted to `b` by the scalar
+/// rule (extend by the SOURCE signedness, truncate when narrower), is already
+/// in range of `b`, so a slot holding it needs no re-normalizing. A 64-bit
+/// target holds every converted value (i64 <-> u64 is a bit-cast).
+fn nt_in_range(a: &MirType, b: &MirType) -> bool {
+    match (nt_int(a), nt_int(b)) {
+        (Some((ab, asg)), Some((bb, bsg))) => a == b || bb == 64 || (bb > ab && (!asg || bsg)),
+        _ => true,
+    }
+}
+
+/// A plain scalar leaf: an 8..64-bit integer, a float or a bool (copying one
+/// needs no reference counting); a `str` is carried with one retain.
+fn nt_scalar(t: &MirType) -> bool {
+    nt_int(t).is_some() || matches!(t, MirType::F64 | MirType::F32 | MirType::Bool | MirType::Str)
+}
+
+/// A tuple whose every leaf is a plain scalar, nested tuples allowed.
+fn nt_plain_tuple(t: &MirType) -> bool {
+    match t {
+        MirType::Tuple(es) => !es.is_empty() && es.iter().all(|e| nt_scalar(e) || nt_plain_tuple(e)),
+        _ => false,
+    }
+}
+
+fn nt_base(name: &str) -> &str {
+    name.split("___").next().unwrap_or(name)
+}
+
+/// The field types of a struct, or of every variant of an enum, when `t` is an
+/// instance whose fields are all plain (scalars and plain tuples).
+fn nt_plain_fields(env: &CoerceEnv, t: &MirType) -> Option<Vec<Vec<MirType>>> {
+    let ok = |ts: &[MirType]| ts.iter().all(|e| nt_scalar(e) || nt_plain_tuple(e));
+    match t {
+        MirType::Struct(n) => {
+            let defs = env.struct_defs.get(n.as_str())?;
+            let tys: Vec<MirType> = defs.iter().map(|(_, t)| t.clone()).collect();
+            ok(&tys).then(|| vec![tys])
+        }
+        MirType::Enum(n) => {
+            let vs = env.enum_defs.get(n.as_str())?;
+            vs.iter().all(|v| ok(&v.fields)).then(|| vs.iter().map(|v| v.fields.clone()).collect())
+        }
+        _ => None,
+    }
+}
+
+/// Moving a value of type `a` into a slot declared `b` can leave an integer
+/// inside it out of range of its declared width: a tuple, or a struct / enum
+/// instance of the same generic whose fields are plain scalars and tuples.
+fn nt_needs(env: &CoerceEnv, a: &MirType, b: &MirType) -> bool {
+    match (a, b) {
+        (MirType::Tuple(ae), MirType::Tuple(be)) if ae.len() == be.len() && nt_plain_tuple(a) && nt_plain_tuple(b) => {
+            ae.iter().zip(be.iter()).any(|(x, y)| nt_field_needs(env, x, y))
+        }
+        (MirType::Struct(an), MirType::Struct(bn)) | (MirType::Enum(an), MirType::Enum(bn))
+            if an != bn && nt_base(an) == nt_base(bn) =>
+        {
+            match (nt_plain_fields(env, a), nt_plain_fields(env, b)) {
+                (Some(af), Some(bf)) if af.len() == bf.len() => af
+                    .iter()
+                    .zip(bf.iter())
+                    .any(|(x, y)| x.len() == y.len() && x.iter().zip(y.iter()).any(|(p, q)| nt_field_needs(env, p, q))),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn nt_field_needs(env: &CoerceEnv, x: &MirType, y: &MirType) -> bool {
+    match (x, y) {
+        (MirType::Tuple(_), MirType::Tuple(_)) => nt_needs(env, x, y),
+        _ => nt_int(x).is_some() && nt_int(y).is_some() && !nt_in_range(x, y),
+    }
+}
+
+/// Emit the conversion of the local `e` (type `a`) into type `b` inside a generated
+/// helper; returns the local holding the result.
+#[allow(clippy::too_many_arguments)]
+fn nt_conv_field(
+    env: &CoerceEnv,
+    e: LocalId,
+    a: &MirType,
+    b: &MirType,
+    locals: &mut Vec<MirLocal>,
+    insts: &mut Vec<Instruction>,
+    generated: &mut Vec<MirFunction>,
+    seen: &mut HashSet<String>,
+) -> LocalId {
+    let fresh = |locals: &mut Vec<MirLocal>, ty: &MirType| {
+        let id = LocalId(locals.len() as u32);
+        locals.push(MirLocal { id, name: None, ty: ty.clone(), mutable: false });
+        id
+    };
+    if matches!((a, b), (MirType::Tuple(_), MirType::Tuple(_))) && nt_needs(env, a, b) {
+        let inner = nt_conv_fn(env, a, b, generated, seen);
+        let c = fresh(locals, b);
+        insts.push(Instruction::Assign { dest: c, value: RValue::Call { func: inner, args: vec![Operand::Local(e)] } });
+        return c;
+    }
+    if a != b && nt_int(a).is_some() && nt_int(b).is_some() {
+        let c = fresh(locals, b);
+        insts.push(Instruction::Assign { dest: c, value: RValue::Cast { operand: Operand::Local(e), ty: b.clone() } });
+        return c;
+    }
+    if matches!(a, MirType::Tuple(_) | MirType::Str) {
+        // Carried through: the new value takes its own reference.
+        let sh = fresh(locals, &MirType::I64);
+        let func = if matches!(a, MirType::Str) { "kryos_string_retain_opt" } else { STRUCT_SHARE_FN };
+        insts.push(Instruction::Assign {
+            dest: sh,
+            value: RValue::Call { func: func.to_string(), args: vec![Operand::Local(e)] },
+        });
+    }
+    e
+}
+
+fn nt_new_fn(
+    name: &str,
+    a: &MirType,
+    b: &MirType,
+    locals: Vec<MirLocal>,
+    blocks: Vec<BasicBlock>,
+    generated: &mut Vec<MirFunction>,
+) {
+    generated.push(MirFunction {
+        name: name.to_string(),
+        params: vec![MirParam { local: LocalId(0), ty: a.clone() }],
+        ret_ty: b.clone(),
+        blocks,
+        locals,
+        attributes: MirAttributes::default(),
+        source_file: None,
+        source_line: 0,
+    });
+}
+
+/// `__kryos_narrow_<A>_to_<B>(v: A) -> B`: rebuild the value element by element
+/// with an explicit Cast to the declared element type (truncate, or extend by
+/// the source signedness). `canonicalize_tuple_int_slots` then re-extends each
+/// tuple element into its 64-bit slot by the TARGET's signedness, so the slot
+/// holds the value in range of its declared width. Returns a fresh value.
+fn nt_conv_fn(env: &CoerceEnv, a: &MirType, b: &MirType, generated: &mut Vec<MirFunction>, seen: &mut HashSet<String>) -> String {
+    let mangle = |t: &MirType| -> String {
+        format!("{t}").chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect()
+    };
+    let name = format!("__kryos_narrow_{}_to_{}", mangle(a), mangle(b));
+    if !seen.insert(name.clone()) {
+        return name;
+    }
+    let mut locals = vec![MirLocal { id: LocalId(0), name: Some("__nt_v".to_string()), ty: a.clone(), mutable: false }];
+    match (a, b) {
+        (MirType::Tuple(ae), MirType::Tuple(be)) => {
+            let mut insts: Vec<Instruction> = Vec::new();
+            let mut ops: Vec<Operand> = Vec::new();
+            for i in 0..ae.len() {
+                let e = LocalId(locals.len() as u32);
+                locals.push(MirLocal { id: e, name: None, ty: ae[i].clone(), mutable: false });
+                insts.push(Instruction::Assign {
+                    dest: e,
+                    value: RValue::Field { object: Operand::Local(LocalId(0)), field: i.to_string() },
+                });
+                let c = nt_conv_field(env, e, &ae[i], &be[i], &mut locals, &mut insts, generated, seen);
+                ops.push(Operand::Local(c));
+            }
+            let r = LocalId(locals.len() as u32);
+            locals.push(MirLocal { id: r, name: None, ty: b.clone(), mutable: false });
+            insts.push(Instruction::Assign { dest: r, value: RValue::Tuple(ops) });
+            let blocks = vec![BasicBlock {
+                id: BlockId(0),
+                instructions: insts,
+                terminator: Terminator::Return(Some(Operand::Local(r))),
+            }];
+            nt_new_fn(&name, a, b, locals, blocks, generated);
+        }
+        (MirType::Struct(an), MirType::Struct(bn)) => {
+            let (Some(ad), Some(bd)) = (env.struct_defs.get(an.as_str()), env.struct_defs.get(bn.as_str())) else {
+                return name;
+            };
+            let mut insts: Vec<Instruction> = Vec::new();
+            let mut fields: Vec<(String, Operand)> = Vec::new();
+            for (k, (fname, fa)) in ad.iter().enumerate() {
+                let Some((_, fb)) = bd.get(k) else { continue };
+                let e = LocalId(locals.len() as u32);
+                locals.push(MirLocal { id: e, name: None, ty: fa.clone(), mutable: false });
+                insts.push(Instruction::Assign {
+                    dest: e,
+                    value: RValue::Field { object: Operand::Local(LocalId(0)), field: fname.clone() },
+                });
+                let c = nt_conv_field(env, e, fa, fb, &mut locals, &mut insts, generated, seen);
+                fields.push((fname.clone(), Operand::Local(c)));
+            }
+            let r = LocalId(locals.len() as u32);
+            locals.push(MirLocal { id: r, name: None, ty: b.clone(), mutable: false });
+            insts.push(Instruction::Assign { dest: r, value: RValue::Struct { name: bn.clone(), fields } });
+            let blocks = vec![BasicBlock {
+                id: BlockId(0),
+                instructions: insts,
+                terminator: Terminator::Return(Some(Operand::Local(r))),
+            }];
+            nt_new_fn(&name, a, b, locals, blocks, generated);
+        }
+        (MirType::Enum(an), MirType::Enum(bn)) => {
+            let (Some(av), Some(bv)) = (env.enum_defs.get(an.as_str()), env.enum_defs.get(bn.as_str())) else {
+                return name;
+            };
+            let tag = LocalId(locals.len() as u32);
+            locals.push(MirLocal { id: tag, name: None, ty: MirType::I64, mutable: false });
+            let nv = av.len();
+            let mut blocks = vec![BasicBlock {
+                id: BlockId(0),
+                instructions: vec![Instruction::Assign { dest: tag, value: RValue::EnumTag { operand: Operand::Local(LocalId(0)) } }],
+                terminator: Terminator::Switch {
+                    value: Operand::Local(tag),
+                    targets: (0..nv).map(|k| (k as i64, BlockId(k as u32 + 1))).collect(),
+                    default: BlockId(nv as u32 + 1),
+                },
+            }];
+            #[allow(clippy::needless_range_loop)] // k is also the variant tag and block id
+            for k in 0..nv {
+                let mut insts: Vec<Instruction> = Vec::new();
+                let mut ops: Vec<Operand> = Vec::new();
+                for (i, fa) in av[k].fields.iter().enumerate() {
+                    let Some(fb) = bv.get(k).and_then(|v| v.fields.get(i)) else { continue };
+                    let e = LocalId(locals.len() as u32);
+                    locals.push(MirLocal { id: e, name: None, ty: fa.clone(), mutable: false });
+                    insts.push(Instruction::Assign {
+                        dest: e,
+                        value: RValue::EnumPayload {
+                            operand: Operand::Local(LocalId(0)),
+                            enum_name: an.clone(),
+                            variant_idx: k as u32,
+                            field_idx: i as u32,
+                        },
+                    });
+                    let c = nt_conv_field(env, e, fa, fb, &mut locals, &mut insts, generated, seen);
+                    ops.push(Operand::Local(c));
+                }
+                let r = LocalId(locals.len() as u32);
+                locals.push(MirLocal { id: r, name: None, ty: b.clone(), mutable: false });
+                insts.push(Instruction::Assign {
+                    dest: r,
+                    value: RValue::EnumVariant { enum_name: bn.clone(), variant_idx: k as u32, fields: ops },
+                });
+                blocks.push(BasicBlock {
+                    id: BlockId(k as u32 + 1),
+                    instructions: insts,
+                    terminator: Terminator::Return(Some(Operand::Local(r))),
+                });
+            }
+            blocks.push(BasicBlock { id: BlockId(nv as u32 + 1), instructions: vec![], terminator: Terminator::Unreachable });
+            nt_new_fn(&name, a, b, locals, blocks, generated);
+        }
+        _ => {}
+    }
+    name
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum NtSink {
+    /// The callee only reads the value (call argument): the converted copy is
+    /// dropped after the instruction.
+    Borrow,
+    /// The consumer keeps the value (container / field / payload store,
+    /// return): the converted copy is handed over, and the reference the
+    /// lowering took for the original (`kryos_struct_share(src)` right before
+    /// the instruction) is not needed.
+    Transfer,
+}
+
+/// Where in an instruction a typed slot sits.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum SlotAt {
+    CallArg(usize),
+    IndirectArg(usize),
+    ArrayElem(usize),
+    MapVal(usize),
+    TupleElem(usize),
+    StructField(usize),
+    VariantField(usize),
+    StoreVal,
+    /// A store into a tuple element (`t.0 = v`): the element is a 64-bit slot of a declared width.
+    TupleStore,
+}
+
+#[derive(Clone)]
+struct Slot {
+    at: SlotAt,
+    /// The declared type of the slot.
+    target: MirType,
+    kind: NtSink,
+    /// A container element / map value is also a 64-bit slot: an unsigned
+    /// narrow integer is zero-extended into it whatever the element type.
+    wide_slot: bool,
+    /// An operand of the `min` / `max` builtins: every narrower integer is
+    /// extended (by its own signedness) to the 64-bit compare width.
+    to_i64: bool,
+}
+
+struct CoerceEnv<'a> {
+    sigs: &'a HashMap<String, (Vec<MirType>, MirType)>,
+    struct_defs: &'a HashMap<String, Vec<(String, MirType)>>,
+    enum_defs: &'a HashMap<String, Vec<EnumVariantDef>>,
+}
+
+fn nt_is_share_of(inst: &Instruction, src: LocalId) -> bool {
+    matches!(
+        inst,
+        Instruction::Assign { value: RValue::Call { func, args }, .. }
+            if func == STRUCT_SHARE_FN && args.len() == 1 && matches!(&args[0], Operand::Local(l) if *l == src)
+    )
+}
+
+fn nt_is_fresh_aggregate(v: &RValue) -> bool {
+    matches!(
+        v,
+        RValue::Struct { .. } | RValue::EnumVariant { .. } | RValue::Array(_) | RValue::Map(_) | RValue::Tuple(_)
+    )
+}
+
+/// The struct / enum instance a literal in a slot of type `declared` is built
+/// as: the slot's own instance when it has the literal's shape, else the
+/// literal's own name.
+fn nt_literal_struct<'a>(env: &'a CoerceEnv, declared: Option<&'a MirType>, own: &'a str, nfields: usize) -> &'a str {
+    match declared {
+        Some(MirType::Struct(dn))
+            if nt_base(dn) == nt_base(own) && env.struct_defs.get(dn.as_str()).is_some_and(|d| d.len() == nfields) =>
+        {
+            dn.as_str()
+        }
+        _ => own,
+    }
+}
+
+fn nt_literal_enum<'a>(env: &'a CoerceEnv, declared: Option<&'a MirType>, own: &'a str, variant_idx: u32, nfields: usize) -> &'a str {
+    match declared {
+        Some(MirType::Enum(dn))
+            if nt_base(dn) == nt_base(own)
+                && env
+                    .enum_defs
+                .get(dn.as_str())
+                .and_then(|vs| vs.get(variant_idx as usize))
+                .is_some_and(|v| v.fields.len() == nfields) =>
+        {
+            dn.as_str()
+        }
+        _ => own,
+    }
+}
+
+/// The type a freshly built aggregate temp is known to have: the first slot it
+/// flows into when it has none of its own; any other destination keeps its own type.
+fn nt_declared(inst: &Instruction, locals: &[MirLocal], expected: &HashMap<LocalId, MirType>) -> Option<MirType> {
+    match inst {
+        Instruction::Assign { dest, value } => {
+            let own = nt_local_ty(locals, &Operand::Local(*dest));
+            let named = locals.iter().find(|l| l.id == *dest).is_some_and(|l| l.name.is_some());
+            match (nt_is_fresh_aggregate(value) && !named, expected.get(dest)) {
+                (true, Some(e)) => Some(e.clone()),
+                _ => own,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Every typed slot of `inst`. `declared` is the type the instruction's
+/// destination is known to have: the local's own type, or, for a freshly built
+/// aggregate temp, the type of the slot it flows into.
+fn inst_slots(inst: &Instruction, locals: &[MirLocal], declared: Option<&MirType>, env: &CoerceEnv) -> Vec<Slot> {
+    let mut out: Vec<Slot> = Vec::new();
+    let mk = |at, target: MirType, kind, wide_slot, to_i64| Slot { at, target, kind, wide_slot, to_i64 };
+    match inst {
+        Instruction::Assign { value, .. } => match value {
+            RValue::Call { func, args } => {
+                if let Some((ptys, _)) = env.sigs.get(func.as_str()) {
+                    for (k, pt) in ptys.iter().enumerate().take(args.len()) {
+                        out.push(mk(SlotAt::CallArg(k), pt.clone(), NtSink::Borrow, false, false));
+                    }
+                } else if is_container_store_fn(func) {
+                    let vi = if func == "push" { 1 } else { 2 };
+                    let elem = args.first().and_then(|c| nt_local_ty(locals, c)).and_then(|t| match t {
+                        MirType::Array(e, _) => Some(*e),
+                        MirType::Map { value, .. } => Some(*value),
+                        _ => None,
+                    });
+                    out.push(mk(SlotAt::CallArg(vi), elem.unwrap_or(MirType::I64), NtSink::Transfer, true, false));
+                } else if matches!(func.as_str(), "min" | "max") && args.len() == 2 {
+                    for k in 0..2 {
+                        out.push(mk(SlotAt::CallArg(k), MirType::I64, NtSink::Borrow, false, true));
+                    }
+                }
+            }
+            RValue::CallIndirect { callee, args } => {
+                if let Some(MirType::Function { params, .. }) = nt_local_ty(locals, callee) {
+                    for (k, pt) in params.iter().enumerate().take(args.len()) {
+                        out.push(mk(SlotAt::IndirectArg(k), pt.clone(), NtSink::Borrow, false, false));
+                    }
+                }
+            }
+            RValue::Array(ops) => {
+                if let Some(MirType::Array(e, _)) = declared {
+                    for k in 0..ops.len() {
+                        out.push(mk(SlotAt::ArrayElem(k), (**e).clone(), NtSink::Transfer, true, false));
+                    }
+                } else {
+                    for k in 0..ops.len() {
+                        out.push(mk(SlotAt::ArrayElem(k), MirType::I64, NtSink::Transfer, true, false));
+                    }
+                }
+            }
+            RValue::Map(pairs) => {
+                let vt = match declared {
+                    Some(MirType::Map { value, .. }) => (**value).clone(),
+                    _ => MirType::I64,
+                };
+                for k in 0..pairs.len() {
+                    out.push(mk(SlotAt::MapVal(k), vt.clone(), NtSink::Transfer, true, false));
+                }
+            }
+            RValue::Tuple(ops) => {
+                if let Some(MirType::Tuple(bs)) = declared {
+                    for k in 0..ops.len() {
+                        if let Some(bt) = bs.get(k) {
+                            out.push(mk(SlotAt::TupleElem(k), bt.clone(), NtSink::Transfer, false, false));
+                        }
+                    }
+                }
+            }
+            RValue::Struct { name, fields } => {
+                let sname = nt_literal_struct(env, declared, name.as_str(), fields.len());
+                if let Some(defs) = env.struct_defs.get(sname) {
+                    for (k, (fname, _)) in fields.iter().enumerate() {
+                        if let Some((_, ft)) = defs.iter().find(|(n, _)| n == fname) {
+                            out.push(mk(SlotAt::StructField(k), ft.clone(), NtSink::Transfer, false, false));
+                        }
+                    }
+                }
+            }
+            RValue::EnumVariant { enum_name, variant_idx, fields } => {
+                let ename = nt_literal_enum(env, declared, enum_name.as_str(), *variant_idx, fields.len());
+                if let Some(v) = env.enum_defs.get(ename).and_then(|vs| vs.get(*variant_idx as usize)) {
+                    for k in 0..fields.len() {
+                        if let Some(ft) = v.fields.get(k) {
+                            out.push(mk(SlotAt::VariantField(k), ft.clone(), NtSink::Transfer, false, false));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        },
+        Instruction::StoreField { object, field, .. } => match nt_local_ty(locals, object) {
+            Some(MirType::Struct(sn)) => {
+                if let Some((_, ft)) =
+                    env.struct_defs.get(sn.as_str()).and_then(|defs| defs.iter().find(|(n, _)| n == field))
+                {
+                    out.push(mk(SlotAt::StoreVal, ft.clone(), NtSink::Transfer, false, false));
+                }
+            }
+            Some(MirType::Tuple(bs)) => {
+                if let Some(bt) = field.parse::<usize>().ok().and_then(|ix| bs.get(ix)) {
+                    out.push(mk(SlotAt::TupleStore, bt.clone(), NtSink::Transfer, false, false));
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    out
+}
+
+fn slot_operand(inst: &mut Instruction, at: SlotAt) -> Option<&mut Operand> {
+    match (inst, at) {
+        (Instruction::Assign { value: RValue::Call { args, .. }, .. }, SlotAt::CallArg(k)) => args.get_mut(k),
+        (Instruction::Assign { value: RValue::CallIndirect { args, .. }, .. }, SlotAt::IndirectArg(k)) => args.get_mut(k),
+        (Instruction::Assign { value: RValue::Array(ops), .. }, SlotAt::ArrayElem(k)) => ops.get_mut(k),
+        (Instruction::Assign { value: RValue::Map(pairs), .. }, SlotAt::MapVal(k)) => pairs.get_mut(k).map(|p| &mut p.1),
+        (Instruction::Assign { value: RValue::Tuple(ops), .. }, SlotAt::TupleElem(k)) => ops.get_mut(k),
+        (Instruction::Assign { value: RValue::Struct { fields, .. }, .. }, SlotAt::StructField(k)) => {
+            fields.get_mut(k).map(|f| &mut f.1)
+        }
+        (Instruction::Assign { value: RValue::EnumVariant { fields, .. }, .. }, SlotAt::VariantField(k)) => fields.get_mut(k),
+        (Instruction::StoreField { value, .. }, SlotAt::StoreVal | SlotAt::TupleStore) => Some(value),
+        _ => None,
+    }
+}
+
+/// An unsigned narrow integer entering a wider integer slot (or any narrower
+/// integer entering a 64-bit compare slot) is converted by an explicit Cast.
+fn coerce_scalar(
+    locals: &mut Vec<MirLocal>,
+    pre: &mut Vec<Instruction>,
+    op: &mut Operand,
+    a: &MirType,
+    target: &MirType,
+    to_i64: bool,
+) {
+    let (Some((ab, asg)), Some((tb, _))) = (nt_int(a), nt_int(target)) else { return };
+    let widen = tb > ab && (!asg || to_i64);
+    if widen {
+        let tmp = LocalId(locals.len() as u32);
+        locals.push(MirLocal { id: tmp, name: None, ty: target.clone(), mutable: false });
+        pre.push(Instruction::Assign {
+            dest: tmp,
+            value: RValue::Cast { operand: std::mem::replace(op, Operand::Local(tmp)), ty: target.clone() },
+        });
+    }
+}
+
+/// The scalar counterpart for a tuple element: an integer local entering a
+/// narrower integer tuple element is cut to that width first.
+fn nt_scalar_cut(locals: &mut Vec<MirLocal>, pre: &mut Vec<Instruction>, op: &mut Operand, a: &MirType, target: &MirType) {
+    if nt_int(a).is_some() && nt_int(target).is_some() && !nt_in_range(a, target) {
+        let tmp = LocalId(locals.len() as u32);
+        locals.push(MirLocal { id: tmp, name: None, ty: target.clone(), mutable: false });
+        pre.push(Instruction::Assign {
+            dest: tmp,
+            value: RValue::Cast { operand: std::mem::replace(op, Operand::Local(tmp)), ty: target.clone() },
+        });
+    }
+}
+
+/// THE coercion: convert the operand `op` for the slot `slot`.
+#[allow(clippy::too_many_arguments)]
+fn coerce_operand(
+    env: &CoerceEnv,
+    locals: &mut Vec<MirLocal>,
+    out: &mut Vec<Instruction>,
+    pre: &mut Vec<Instruction>,
+    post: &mut Vec<Instruction>,
+    op: &mut Operand,
+    slot: &Slot,
+    in_tuple: bool,
+    generated: &mut Vec<MirFunction>,
+    seen: &mut HashSet<String>,
+) {
+    let Operand::Local(src) = *op else { return };
+    let Some(a) = nt_local_ty(locals, op) else { return };
+    if nt_int(&a).is_some() {
+        if in_tuple {
+            nt_scalar_cut(locals, pre, op, &a, &slot.target);
+        } else {
+            // A container element / map value of a narrow integer type holds the value
+            // CUT to that width (truncated, then extended by the element's signedness), as a
+            // tuple element does: `push(bytes, wide)` stores `wide as u8`.
+            if slot.wide_slot && nt_int(&slot.target).is_some() {
+                nt_scalar_cut(locals, pre, op, &a, &slot.target);
+            }
+            let a = nt_local_ty(locals, op).unwrap_or(a);
+            if slot.wide_slot {
+                coerce_scalar(locals, pre, op, &a, &MirType::I64, false);
+            }
+            if nt_int(&slot.target).is_some() {
+                let Operand::Local(_) = *op else { return };
+                let cur = nt_local_ty(locals, op).unwrap_or(a.clone());
+                coerce_scalar(locals, pre, op, &cur, &slot.target, slot.to_i64);
+            }
+        }
+        return;
+    }
+    if !nt_needs(env, &a, &slot.target) {
+        return;
+    }
+    let conv = nt_conv_fn(env, &a, &slot.target, generated, seen);
+    let tmp = LocalId(locals.len() as u32);
+    locals.push(MirLocal { id: tmp, name: None, ty: slot.target.clone(), mutable: false });
+    pre.push(Instruction::Assign { dest: tmp, value: RValue::Call { func: conv, args: vec![Operand::Local(src)] } });
+    match slot.kind {
+        NtSink::Borrow => post.push(Instruction::Drop { local: tmp }),
+        NtSink::Transfer => {
+            let mut removed = false;
+            let mut k = out.len();
+            while k > 0 {
+                k -= 1;
+                if matches!(
+                    &out[k],
+                    Instruction::Assign { value: RValue::Call { func, .. }, .. } if func == STRUCT_SHARE_FN
+                ) {
+                    if nt_is_share_of(&out[k], src) {
+                        out.remove(k);
+                        removed = true;
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let named = locals.iter().find(|l| l.id == src).is_some_and(|l| l.name.is_some());
+            if !removed && !named {
+                // A fresh temp handed over without a share: its reference was the
+                // one being transferred, now orphaned by the copy.
+                pre.push(Instruction::Drop { local: src });
+            }
+        }
+    }
+    *op = Operand::Local(tmp);
+}
+
+/// Whether building a literal as instance `a` instead of `b` keeps every field's
+/// ownership: the backends clone a `str` payload (enums only) and dup an array
+/// field at construction and move anything else, and the drop pass has already
+/// decided which source temps to drop from the name the literal was lowered
+/// with. Renaming `Result::variant#0(s)` to `Result___str_str` after that turned
+/// a move into a clone, so the `str` temp was never dropped (one leaked string
+/// per `Some(Ok("..{i}"))`, `mem_enum_nested_gate`). Only integer widths may
+/// differ.
+fn same_payload_ownership(a: Option<Vec<MirType>>, b: Option<Vec<MirType>>, str_cloned: bool) -> bool {
+    let kind = |t: &MirType| match t {
+        MirType::Array(..) => 2,
+        MirType::Str if str_cloned => 1,
+        _ => 0,
+    };
+    match (a, b) {
+        (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| kind(x) == kind(y)),
+        _ => false,
+    }
+}
+
+/// See the section comment: the one pass that makes every implicit integer
+/// width conversion explicit where the slot is entered.
+fn coerce_sinks(
+    functions: &mut Vec<MirFunction>,
+    struct_defs: &HashMap<String, Vec<(String, MirType)>>,
+    enum_defs: &HashMap<String, Vec<EnumVariantDef>>,
+) {
+    let sigs: HashMap<String, (Vec<MirType>, MirType)> = functions
+        .iter()
+        .map(|f| (f.name.clone(), (f.params.iter().map(|p| p.ty.clone()).collect(), f.ret_ty.clone())))
+        .collect();
+    let env = CoerceEnv { sigs: &sigs, struct_defs, enum_defs };
+    let mut generated: Vec<MirFunction> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for f in functions.iter_mut() {
+        let ret_ty = f.ret_ty.clone();
+        for bi in 0..f.blocks.len() {
+            let mut old = std::mem::take(&mut f.blocks[bi].instructions);
+
+            // Expected types of freshly built aggregate temps: the type of the
+            // first slot each flows into, found last instruction first so that a
+            // literal inside a literal sees its parent's instance.
+            let mut expected: HashMap<LocalId, MirType> = HashMap::new();
+            if let Terminator::Return(Some(Operand::Local(l))) = &f.blocks[bi].terminator {
+                expected.insert(*l, ret_ty.clone());
+            }
+            for inst in old.iter().rev() {
+                let declared = nt_declared(inst, &f.locals, &expected);
+                let mut probe = inst.clone();
+                for s in inst_slots(inst, &f.locals, declared.as_ref(), &env) {
+                    if let Some(Operand::Local(l)) = slot_operand(&mut probe, s.at).map(|o| o.clone()) {
+                        expected.entry(l).or_insert_with(|| s.target.clone());
+                    }
+                }
+            }
+
+            let mut out: Vec<Instruction> = Vec::with_capacity(old.len());
+            let mut i = 0;
+            while i < old.len() {
+                let mut inst = std::mem::replace(&mut old[i], Instruction::Nop);
+                i += 1;
+                let mut pre: Vec<Instruction> = Vec::new();
+                let mut post: Vec<Instruction> = Vec::new();
+                let mut skip_share_of: Option<LocalId> = None;
+
+                let declared = nt_declared(&inst, &f.locals, &expected);
+
+                // The slots of the operands.
+                for s in inst_slots(&inst, &f.locals, declared.as_ref(), &env) {
+                    let in_tuple = matches!(s.at, SlotAt::TupleElem(_) | SlotAt::TupleStore);
+                    if let Some(op) = slot_operand(&mut inst, s.at) {
+                        coerce_operand(&env, &mut f.locals, &mut out, &mut pre, &mut post, op, &s, in_tuple, &mut generated, &mut seen);
+                    }
+                }
+
+                // A literal built as a different instance than the slot it flows into
+                // is built AS the slot's instance (its field widths are the slot's, so a
+                // `K { v: u8v, w: u32v }` bound to `K<i64>` stores 64-bit fields).
+                if let Instruction::Assign { dest, value } = &mut inst {
+                    let retarget = match (&*value, &declared) {
+                        (RValue::Struct { name, fields }, Some(MirType::Struct(dn))) => {
+                            (nt_literal_struct(&env, declared.as_ref(), name.as_str(), fields.len()) == dn.as_str()
+                                && dn != name
+                                && struct_defs.get(dn.as_str()) != struct_defs.get(name.as_str())
+                                && same_payload_ownership(
+                                    struct_defs.get(dn.as_str()).map(|fs| fs.iter().map(|(_, t)| t.clone()).collect()),
+                                    struct_defs.get(name.as_str()).map(|fs| fs.iter().map(|(_, t)| t.clone()).collect()),
+                                    false,
+                                ))
+                            .then(|| (declared.clone().unwrap(), Some(dn.clone()), None))
+                        }
+                        (RValue::EnumVariant { enum_name, variant_idx, fields }, Some(MirType::Enum(dn))) => {
+                            let vf = |n: &str| enum_defs.get(n).and_then(|vs| vs.get(*variant_idx as usize)).map(|v| v.fields.clone());
+                            (nt_literal_enum(&env, declared.as_ref(), enum_name.as_str(), *variant_idx, fields.len()) == dn.as_str()
+                                && dn != enum_name
+                                && vf(dn.as_str()) != vf(enum_name.as_str())
+                                && same_payload_ownership(vf(dn.as_str()), vf(enum_name.as_str()), true))
+                            .then(|| (declared.clone().unwrap(), None, Some(dn.clone())))
+                        }
+                        _ => None,
+                    };
+                    if let Some((ty, sname, ename)) = retarget {
+                        match value {
+                            RValue::Struct { name, .. } => *name = sname.unwrap(),
+                            RValue::EnumVariant { enum_name, .. } => *enum_name = ename.unwrap(),
+                            _ => {}
+                        }
+                        if let Some(l) = f.locals.iter_mut().find(|l| l.id == *dest) {
+                            l.ty = ty;
+                        }
+                    }
+                }
+
+                if let Instruction::Assign { dest, value } = &mut inst {
+                    let dest_ty = nt_local_ty(&f.locals, &Operand::Local(*dest));
+                    // `let` / assign: the value enters the destination's slot here.
+                    if let RValue::Use(op) = value {
+                        if let (Some(dt), Some(a)) = (&dest_ty, nt_local_ty(&f.locals, op)) {
+                            if nt_needs(&env, &a, dt) {
+                                let conv = nt_conv_fn(&env, &a, dt, &mut generated, &mut seen);
+                                let RValue::Use(op) = value.clone() else { unreachable!() };
+                                *value = RValue::Call { func: conv, args: vec![op] };
+                                skip_share_of = Some(*dest);
+                            } else if nt_int(&a).is_some() {
+                                coerce_scalar(&mut f.locals, &mut pre, op, &a, dt, false);
+                            }
+                        }
+                    } else {
+                        // A call / field result assigned to a local of another width:
+                        // compute it into a temp of its own type, then convert into
+                        // `dest`.
+                        let natural: Option<MirType> = match &*value {
+                            RValue::Call { func, .. } => env.sigs.get(func.as_str()).map(|(_, r)| r.clone()),
+                            RValue::CallIndirect { callee, .. } => match nt_local_ty(&f.locals, callee) {
+                                Some(MirType::Function { ret, .. }) => Some(*ret),
+                                _ => None,
+                            },
+                            RValue::Field { object, field } => match nt_local_ty(&f.locals, object) {
+                                Some(MirType::Struct(sn)) => struct_defs
+                                    .get(sn.as_str())
+                                    .and_then(|defs| defs.iter().find(|(n, _)| n == field))
+                                    .map(|(_, t)| t.clone()),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let (Some(nt), Some(dt)) = (natural, dest_ty) {
+                            if nt_needs(&env, &nt, &dt) && !matches!(value, RValue::Field { .. }) {
+                                let conv = nt_conv_fn(&env, &nt, &dt, &mut generated, &mut seen);
+                                let tmp = LocalId(f.locals.len() as u32);
+                                f.locals.push(MirLocal { id: tmp, name: None, ty: nt, mutable: false });
+                                let real_dest = *dest;
+                                *dest = tmp;
+                                post.push(Instruction::Assign {
+                                    dest: real_dest,
+                                    value: RValue::Call { func: conv, args: vec![Operand::Local(tmp)] },
+                                });
+                                post.push(Instruction::Drop { local: tmp });
+                            } else if matches!((nt_int(&nt), nt_int(&dt)), (Some((nb, false)), Some((db, _))) if db > nb) {
+                                // A narrow unsigned result assigned to a wider local.
+                                let tmp = LocalId(f.locals.len() as u32);
+                                f.locals.push(MirLocal { id: tmp, name: None, ty: nt, mutable: false });
+                                let real_dest = *dest;
+                                *dest = tmp;
+                                post.push(Instruction::Assign {
+                                    dest: real_dest,
+                                    value: RValue::Cast { operand: Operand::Local(tmp), ty: dt },
+                                });
+                            }
+                        }
+                    }
+                }
+
+                out.extend(pre);
+                out.push(inst);
+                out.extend(post);
+                if let Some(d) = skip_share_of {
+                    if i < old.len() && nt_is_share_of(&old[i], d) {
+                        i += 1;
+                    }
+                }
+            }
+            if let Terminator::Return(Some(op)) = &mut f.blocks[bi].terminator {
+                let mut pre: Vec<Instruction> = Vec::new();
+                let mut post: Vec<Instruction> = Vec::new();
+                let slot = Slot { at: SlotAt::StoreVal, target: ret_ty.clone(), kind: NtSink::Transfer, wide_slot: false, to_i64: false };
+                coerce_operand(&env, &mut f.locals, &mut out, &mut pre, &mut post, op, &slot, false, &mut generated, &mut seen);
+                out.extend(pre);
+            }
+            f.blocks[bi].instructions = out;
+        }
+    }
+    functions.extend(generated);
+}
+
+
+// A tuple integer element is one 64-bit slot, whatever its declared width.
+///
+/// `unify` lets any integer width flow into any other inside a tuple
+/// (`is_int_widening`, both directions, at any depth), but the two backends
+/// laid `(i32, i32)` and `(i64, i64)` out differently (LLVM `{ i32, i32 }` vs
+/// `{ i64, i64 }`; the JIT sign-extended every narrow element into its slot),
+/// so a tuple (or an array of tuples, a struct field, an enum payload, a map
+/// value, ...) moved between slots of different widths was reinterpreted
+/// (A5: `0 0` / `17179869187 0`, LLVM type errors). Earlier fixes converted
+/// the value at each move site they listed and every unlisted site stayed
+/// wrong. This pass removes the difference instead: every MIR type, wherever
+/// it occurs (locals, params, returns, struct/enum definitions, casts, nested
+/// types), has its tuple integer elements replaced by the 64-bit slot type of
+/// the same signedness (`I8..I64` -> `I64`, `U8..U64` -> `U64`), so two tuples
+/// that differ only in integer widths are the SAME type and need no
+/// conversion at any site. The scalar boundary is then explicit: a scalar
+/// stored into an element is cast to the slot type (sign- or zero-extending
+/// by the SOURCE type's signedness, so the slot always holds the canonical
+/// 64-bit value), and a scalar read out of an element is cast to the width of
+/// the local that receives it (a truncation). 128-bit integers keep their
+/// own slot type.
+fn canonicalize_tuple_int_slots(
+    functions: &mut [MirFunction],
+    struct_defs: &mut HashMap<String, Vec<(String, MirType)>>,
+    enum_defs: &mut HashMap<String, Vec<EnumVariantDef>>,
+) {
+    fn slot(t: &MirType) -> MirType {
+        match t {
+            MirType::I8 | MirType::I16 | MirType::I32 | MirType::I64 => MirType::I64,
+            MirType::U8 | MirType::U16 | MirType::U32 | MirType::U64 => MirType::U64,
+            other => canon(other),
+        }
+    }
+    fn canon(t: &MirType) -> MirType {
+        match t {
+            MirType::Tuple(es) => MirType::Tuple(es.iter().map(slot).collect()),
+            MirType::Ptr(i) => MirType::Ptr(Box::new(canon(i))),
+            MirType::Ref { inner, mutable } => MirType::Ref { inner: Box::new(canon(inner)), mutable: *mutable },
+            MirType::Shared(i) => MirType::Shared(Box::new(canon(i))),
+            MirType::Array(e, n) => MirType::Array(Box::new(canon(e)), *n),
+            MirType::Function { params, ret } => MirType::Function {
+                params: params.iter().map(canon).collect(),
+                ret: Box::new(canon(ret)),
+            },
+            MirType::Map { key, value } => MirType::Map { key: Box::new(canon(key)), value: Box::new(canon(value)) },
+            other => other.clone(),
+        }
+    }
+    fn is_small_int(t: &MirType) -> bool {
+        matches!(
+            t,
+            MirType::I8
+                | MirType::I16
+                | MirType::I32
+                | MirType::I64
+                | MirType::U8
+                | MirType::U16
+                | MirType::U32
+                | MirType::U64
+        )
+    }
+    // I64 and U64 share one machine representation; every other pair of
+    // differing integer types needs an explicit extension or truncation.
+    fn needs_cast(from: &MirType, to: &MirType) -> bool {
+        is_small_int(from)
+            && is_small_int(to)
+            && from != to
+            && !matches!((from, to), (MirType::I64, MirType::U64) | (MirType::U64, MirType::I64))
+    }
+    fn tuple_slots(t: &MirType) -> Option<&Vec<MirType>> {
+        match t {
+            MirType::Tuple(es) => Some(es),
+            MirType::Ptr(i) | MirType::Shared(i) => tuple_slots(i),
+            MirType::Ref { inner, .. } => tuple_slots(inner),
+            _ => None,
+        }
+    }
+    fn local_ty(locals: &[MirLocal], op: &Operand) -> Option<MirType> {
+        match op {
+            Operand::Local(id) => locals
+                .get(id.0 as usize)
+                .filter(|l| l.id == *id)
+                .or_else(|| locals.iter().find(|l| l.id == *id))
+                .map(|l| l.ty.clone()),
+            Operand::Constant(_) => None,
+        }
+    }
+    fn new_temp(locals: &mut Vec<MirLocal>, ty: &MirType) -> LocalId {
+        let tmp = LocalId(locals.len() as u32);
+        locals.push(MirLocal { id: tmp, name: None, ty: ty.clone(), mutable: false });
+        tmp
+    }
+
+    for fields in struct_defs.values_mut() {
+        for (_, t) in fields.iter_mut() {
+            *t = canon(t);
+        }
+    }
+    for variants in enum_defs.values_mut() {
+        for v in variants.iter_mut() {
+            for t in v.fields.iter_mut() {
+                *t = canon(t);
+            }
+        }
+    }
+
+    for f in functions.iter_mut() {
+        f.ret_ty = canon(&f.ret_ty);
+        for p in f.params.iter_mut() {
+            p.ty = canon(&p.ty);
+        }
+        for l in f.locals.iter_mut() {
+            l.ty = canon(&l.ty);
+        }
+        for bi in 0..f.blocks.len() {
+            let old = std::mem::take(&mut f.blocks[bi].instructions);
+            let mut out = Vec::with_capacity(old.len());
+            for mut inst in old {
+                // Casts of a scalar into its slot, placed before the instruction.
+                let mut pre: Vec<(LocalId, Operand, MirType)> = Vec::new();
+                // Cast of a slot into the narrower local that receives it, placed after.
+                let mut post: Option<(LocalId, LocalId, MirType)> = None;
+                match &mut inst {
+                    Instruction::Assign { dest, value } => match value {
+                        RValue::Tuple(ops) => {
+                            let dest_slots = local_ty(&f.locals, &Operand::Local(*dest))
+                                .and_then(|t| tuple_slots(&t).cloned());
+                            if let Some(slots) = dest_slots {
+                                for (i, op) in ops.iter_mut().enumerate() {
+                                    let (Some(sl), Some(ot)) = (slots.get(i), local_ty(&f.locals, op)) else {
+                                        continue;
+                                    };
+                                    if needs_cast(&ot, sl) {
+                                        let tmp = new_temp(&mut f.locals, sl);
+                                        pre.push((tmp, std::mem::replace(op, Operand::Local(tmp)), sl.clone()));
+                                    }
+                                }
+                            }
+                        }
+                        RValue::Field { object, field } => {
+                            if let (Ok(idx), Some(ot)) = (field.parse::<usize>(), local_ty(&f.locals, object)) {
+                                if let Some(sl) = tuple_slots(&ot).and_then(|s| s.get(idx)).cloned() {
+                                    if let Some(dt) = local_ty(&f.locals, &Operand::Local(*dest)) {
+                                        if needs_cast(&sl, &dt) {
+                                            let tmp = new_temp(&mut f.locals, &sl);
+                                            post = Some((*dest, tmp, dt));
+                                            *dest = tmp;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        RValue::Cast { ty, .. } => *ty = canon(ty),
+                        RValue::VtableCall { return_ty, .. } => *return_ty = canon(return_ty),
+                        _ => {}
+                    },
+                    Instruction::StoreField { object, field, value } => {
+                        if let (Ok(idx), Some(ot)) = (field.parse::<usize>(), local_ty(&f.locals, object)) {
+                            if let (Some(sl), Some(vt)) =
+                                (tuple_slots(&ot).and_then(|s| s.get(idx)).cloned(), local_ty(&f.locals, value))
+                            {
+                                if needs_cast(&vt, &sl) {
+                                    let tmp = new_temp(&mut f.locals, &sl);
+                                    pre.push((tmp, std::mem::replace(value, Operand::Local(tmp)), sl));
+                                }
+                            }
+                        }
+                    }
+                    Instruction::DropIfNe { ty, .. } => *ty = canon(ty),
+                    _ => {}
+                }
+                for (tmp, src, ty) in pre {
+                    out.push(Instruction::Assign { dest: tmp, value: RValue::Cast { operand: src, ty } });
+                }
+                out.push(inst);
+                if let Some((dest, tmp, ty)) = post {
+                    out.push(Instruction::Assign { dest, value: RValue::Cast { operand: Operand::Local(tmp), ty } });
+                }
+            }
+            f.blocks[bi].instructions = out;
+        }
+    }
+}
+
+/// Generic instances that differ only in tuple integer widths are one MIR type.
+///
+/// `canonicalize_tuple_int_slots` gives every tuple one storage shape whatever
+/// its declared integer widths, but a generic struct / enum instantiated at
+/// `(i32, i32)` and at `(i64, i64)` is still two NAMED types (`W____i32__i32_`,
+/// `W____i64__i64_`), and a move between them (`let b: W<(i64, i64)> = a`, a
+/// return, an argument, a field, an array element) failed the AOT build
+/// ("defined with type %W____i32__i32_ but expected %W____i64__i64_"). The
+/// instances must stay separate while the program is lowered (a field read in
+/// `W<(u8, u8)>` has to keep narrowing to u8: the instance's own field types
+/// type the read), so they are merged here, after lowering, when and only when
+/// the merge is invisible: same generic template, and field lists (variant
+/// lists) that are IDENTICAL once tuple slots are canonical and nested
+/// instance names are merged. One representative (the smallest name) keeps the
+/// definition. An instance with a trait impl (it can be boxed as `dyn`, and
+/// the vtable is keyed by the concrete name) is never merged. A group that
+/// differs in any field stays as it is (a loud AOT build error, as before).
+fn merge_tuple_width_instances(
+    functions: &mut [MirFunction],
+    struct_defs: &mut HashMap<String, Vec<(String, MirType)>>,
+    enum_defs: &mut HashMap<String, Vec<EnumVariantDef>>,
+    mono_base: &HashMap<String, String>,
+    impl_map: &HashMap<(String, String), Vec<String>>,
+    copy_structs: &HashSet<String>,
+) {
+    fn rn(t: &MirType, m: &HashMap<String, String>) -> MirType {
+        match t {
+            MirType::Struct(n) => MirType::Struct(m.get(n).cloned().unwrap_or_else(|| n.clone())),
+            MirType::Enum(n) => MirType::Enum(m.get(n).cloned().unwrap_or_else(|| n.clone())),
+            MirType::Tuple(es) => MirType::Tuple(es.iter().map(|e| rn(e, m)).collect()),
+            MirType::Ptr(i) => MirType::Ptr(Box::new(rn(i, m))),
+            MirType::Ref { inner, mutable } => MirType::Ref { inner: Box::new(rn(inner, m)), mutable: *mutable },
+            MirType::Shared(i) => MirType::Shared(Box::new(rn(i, m))),
+            MirType::Array(e, n) => MirType::Array(Box::new(rn(e, m)), *n),
+            MirType::Function { params, ret } => MirType::Function {
+                params: params.iter().map(|p| rn(p, m)).collect(),
+                ret: Box::new(rn(ret, m)),
+            },
+            MirType::Map { key, value } => MirType::Map { key: Box::new(rn(key, m)), value: Box::new(rn(value, m)) },
+            other => other.clone(),
+        }
+    }
+    // A 64-bit signed and unsigned slot are one machine representation, so the
+    // merge key does not tell them apart (`W<(u8, u8)>` vs `W<(i64, i64)>`).
+    fn sg(t: &MirType) -> MirType {
+        match t {
+            MirType::U64 => MirType::I64,
+            MirType::Tuple(es) => MirType::Tuple(es.iter().map(sg).collect()),
+            MirType::Ptr(i) => MirType::Ptr(Box::new(sg(i))),
+            MirType::Ref { inner, mutable } => MirType::Ref { inner: Box::new(sg(inner)), mutable: *mutable },
+            MirType::Shared(i) => MirType::Shared(Box::new(sg(i))),
+            MirType::Array(e, n) => MirType::Array(Box::new(sg(e)), *n),
+            MirType::Function { params, ret } => MirType::Function {
+                params: params.iter().map(sg).collect(),
+                ret: Box::new(sg(ret)),
+            },
+            MirType::Map { key, value } => MirType::Map { key: Box::new(sg(key)), value: Box::new(sg(value)) },
+            other => other.clone(),
+        }
+    }
+    let boxed: HashSet<&String> = impl_map.keys().map(|(c, _)| c).collect();
+    let mut cands: Vec<&String> = mono_base
+        .keys()
+        .filter(|n| (struct_defs.contains_key(*n) || enum_defs.contains_key(*n)) && !boxed.contains(n))
+        .collect();
+    cands.sort();
+    let mut repr: HashMap<String, String> = cands.iter().map(|n| ((*n).clone(), (*n).clone())).collect();
+    for _ in 0..16 {
+        let mut groups: HashMap<String, String> = HashMap::new();
+        let mut next: HashMap<String, String> = HashMap::new();
+        for n in &cands {
+            let shape = if let Some(fs) = struct_defs.get(*n) {
+                format!("S {:?} {:?} {}", mono_base[*n], fs.iter().map(|(fname, t)| (fname.clone(), sg(&rn(t, &repr)))).collect::<Vec<_>>(), copy_structs.contains(*n))
+            } else {
+                let vs = &enum_defs[*n];
+                format!("E {:?} {:?}", mono_base[*n], vs.iter().map(|v| (v.name.clone(), v.fields.iter().map(|t| sg(&rn(t, &repr))).collect::<Vec<_>>())).collect::<Vec<_>>())
+            };
+            let r = groups.entry(shape).or_insert_with(|| (*n).clone()).clone();
+            next.insert((*n).clone(), r);
+        }
+        if next == repr {
+            break;
+        }
+        repr = next;
+    }
+    repr.retain(|k, v| k != v);
+    if repr.is_empty() {
+        return;
+    }
+    for fields in struct_defs.values_mut() {
+        for (_, t) in fields.iter_mut() {
+            *t = rn(t, &repr);
+        }
+    }
+    for variants in enum_defs.values_mut() {
+        for v in variants.iter_mut() {
+            for t in v.fields.iter_mut() {
+                *t = rn(t, &repr);
+            }
+        }
+    }
+    for gone in repr.keys() {
+        struct_defs.remove(gone);
+        enum_defs.remove(gone);
+    }
+    let nm = |n: &mut String| {
+        if let Some(r) = repr.get(n.as_str()) {
+            *n = r.clone();
+        }
+    };
+    for f in functions.iter_mut() {
+        f.ret_ty = rn(&f.ret_ty, &repr);
+        for p in f.params.iter_mut() {
+            p.ty = rn(&p.ty, &repr);
+        }
+        for l in f.locals.iter_mut() {
+            l.ty = rn(&l.ty, &repr);
+        }
+        for b in f.blocks.iter_mut() {
+            for inst in b.instructions.iter_mut() {
+                match inst {
+                    Instruction::Assign { value, .. } => match value {
+                        RValue::Struct { name, .. } => nm(name),
+                        RValue::EnumVariant { enum_name, .. } | RValue::EnumPayload { enum_name, .. } => nm(enum_name),
+                        RValue::Cast { ty, .. } => *ty = rn(ty, &repr),
+                        RValue::VtableCall { return_ty, .. } => *return_ty = rn(return_ty, &repr),
+                        _ => {}
+                    },
+                    Instruction::DropIfNe { ty, .. } => *ty = rn(ty, &repr),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// The runtime map keys every non-string key as an i64. Both backends widen a
+/// narrow call argument / map-literal key with a SIGN extension, while an
+/// integer literal key is already its i64 value, so a `u8` 200 variable
+/// became key -56 and missed the literal key 200 (`{200: 1}[k]` read 0,
+/// `contains` false, `m[k] = v` made a second entry; A1, M3). An explicit
+/// `Cast` to i64 goes through the backends' signedness-aware cast path, which
+/// zero-extends unsigned sources. Signed narrow keys already agree with their
+/// literals under sign extension and are left alone.
+fn widen_unsigned_map_keys(functions: &mut [MirFunction]) {
+    const KEY_AT_ARG1: &[&str] = &[
+        "kryos_map_get",
+        "kryos_map_get_or_empty",
+        "kryos_map_has",
+        "kryos_map_insert",
+        "kryos_map_delete",
+    ];
+    let narrow_unsigned = |locals: &[MirLocal], op: &Operand| -> bool {
+        match op {
+            Operand::Local(id) => locals
+                .get(id.0 as usize)
+                .is_some_and(|l| l.id == *id && matches!(l.ty, MirType::U8 | MirType::U16 | MirType::U32)),
+            Operand::Constant(_) => false,
+        }
+    };
+    for f in functions.iter_mut() {
+        for bi in 0..f.blocks.len() {
+            let old = std::mem::take(&mut f.blocks[bi].instructions);
+            let mut out = Vec::with_capacity(old.len());
+            for mut inst in old {
+                let mut keys: Vec<&mut Operand> = Vec::new();
+                if let Instruction::Assign { value, .. } = &mut inst {
+                    match value {
+                        RValue::Call { func, args } if KEY_AT_ARG1.contains(&func.as_str()) && args.len() >= 2 => {
+                            keys.push(&mut args[1]);
+                        }
+                        RValue::Map(pairs) => keys.extend(pairs.iter_mut().map(|(k, _)| k)),
+                        _ => {}
+                    }
+                }
+                for key in keys {
+                    if !narrow_unsigned(&f.locals, key) {
+                        continue;
+                    }
+                    let tmp = LocalId(f.locals.len() as u32);
+                    f.locals.push(MirLocal { id: tmp, name: None, ty: MirType::I64, mutable: false });
+                    let src = std::mem::replace(key, Operand::Local(tmp));
+                    out.push(Instruction::Assign { dest: tmp, value: RValue::Cast { operand: src, ty: MirType::I64 } });
+                }
+                out.push(inst);
+            }
+            f.blocks[bi].instructions = out;
+        }
+    }
+}
+
+/// G4 round 31: the same sign-extension bug at every other place an unsigned
+/// narrow integer meets a 64-bit integer the runtime reads: an index
+/// (`xs[b]`, `xs[b] = v`), a range bound, a channel `send`, and a builtin's
+/// `i64` parameter (`byte_at(s, b)`, `substr(s, 0, b)`): `u8` 200 became -56
+/// (out of bounds, a wrong byte, a wrong value received). Each is widened by
+/// an explicit `Cast` (zero extension for unsigned sources).
+fn widen_unsigned_int_args(functions: &mut [MirFunction]) {
+    let user: std::collections::HashSet<String> = functions.iter().map(|f| f.name.clone()).collect();
+    let narrow_unsigned = |locals: &[MirLocal], op: &Operand| -> bool {
+        match op {
+            Operand::Local(id) => locals
+                .iter()
+                .find(|l| l.id == *id)
+                .is_some_and(|l| matches!(l.ty, MirType::U8 | MirType::U16 | MirType::U32)),
+            Operand::Constant(_) => false,
+        }
+    };
+    for f in functions.iter_mut() {
+        for bi in 0..f.blocks.len() {
+            let old = std::mem::take(&mut f.blocks[bi].instructions);
+            let mut out = Vec::with_capacity(old.len());
+            for mut inst in old {
+                let mut slots: Vec<&mut Operand> = Vec::new();
+                let mut send_val: Option<&mut LocalId> = None;
+                match &mut inst {
+                    Instruction::Assign { value, .. } => match value {
+                        RValue::Index { index, .. } => slots.push(index),
+                        RValue::Range { start, end, .. } => {
+                            slots.extend(start.iter_mut());
+                            slots.extend(end.iter_mut());
+                        }
+                        RValue::Call { func, args } => {
+                            if func == "kryos_array_set" && args.len() >= 2 {
+                                slots.push(&mut args[1]);
+                            } else if !user.contains(func.as_str()) {
+                                let pos = kryos_types::check::builtin_i64_param_positions(func);
+                                for (i, a) in args.iter_mut().enumerate() {
+                                    if pos.contains(&i) {
+                                        slots.push(a);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                    Instruction::Send { value, .. } => send_val = Some(value),
+                    _ => {}
+                }
+                for op in slots {
+                    if !narrow_unsigned(&f.locals, op) {
+                        continue;
+                    }
+                    let tmp = LocalId(f.locals.len() as u32);
+                    f.locals.push(MirLocal { id: tmp, name: None, ty: MirType::I64, mutable: false });
+                    let src = std::mem::replace(op, Operand::Local(tmp));
+                    out.push(Instruction::Assign { dest: tmp, value: RValue::Cast { operand: src, ty: MirType::I64 } });
+                }
+                if let Some(v) = send_val {
+                    if narrow_unsigned(&f.locals, &Operand::Local(*v)) {
+                        let tmp = LocalId(f.locals.len() as u32);
+                        f.locals.push(MirLocal { id: tmp, name: None, ty: MirType::I64, mutable: false });
+                        out.push(Instruction::Assign {
+                            dest: tmp,
+                            value: RValue::Cast { operand: Operand::Local(*v), ty: MirType::I64 },
+                        });
+                        *v = tmp;
+                    }
+                }
+                out.push(inst);
+            }
+            f.blocks[bi].instructions = out;
+        }
+    }
+}
+
+// A closure passed to a user function is borrowed by it and dropped by the
 /// caller -- unless the callee lets that parameter ESCAPE (pushes it, stores
 /// it in a map, returns it): those stores take no reference of their own, so
 /// the caller's drop would leave the container holding a freed env
@@ -2512,8 +4449,6 @@ fn keep_closures_passed_to_escaping_params(functions: &mut [MirFunction]) {
         }
     }
 }
-
-/// Lower a single AST function declaration to a `MirFunction`.
 
 // ---------------------------------------------------------------------------
 // Debug drop-site tagging (KRYOS_MIR_DROP_TAGS=<out.tsv> at compile time).
@@ -2743,6 +4678,27 @@ fn shareable_walk_v(ctx: &LoweringContext, name: &str, is_enum: bool, depth: u32
     ok
 }
 
+/// Publish which structs are owned boxes (`is_owned_struct_ty`) to
+/// `kryos_mir::ir`, whose `tuple_array_elem_releasable` the backends call
+/// without a lowering context. Recomputed only when the struct table grew
+/// (generic instantiations are added while functions lower).
+fn sync_owned_struct_registry(ctx: &mut LoweringContext) {
+    if ctx.owned_reg_len == ctx.struct_defs.len() {
+        return;
+    }
+    ctx.owned_reg_len = ctx.struct_defs.len();
+    let mut owned = Vec::new();
+    let mut not_owned = Vec::new();
+    for n in ctx.struct_defs.keys() {
+        if !ctx.copy_structs.contains(n.as_str()) && struct_is_shareable(ctx, n) {
+            owned.push(n.clone());
+        } else {
+            not_owned.push(n.clone());
+        }
+    }
+    crate::ir::register_owned_structs(&owned, &not_owned);
+}
+
 /// A non-`@copy`, shareable struct type: its values are borrowed by calls,
 /// owned by whoever holds them, and dropped like a str/array/map handle.
 /// An enum whose values every backend can give one more owner: no Enum
@@ -2783,6 +4739,9 @@ fn is_owned_tuple_ty(ctx: &LoweringContext, ty: &MirType) -> bool {
         | MirType::Array(_, _)
         | MirType::Map { .. } => true,
         MirType::Tuple(_) => is_owned_tuple_ty(ctx, e),
+        // A `shared` handle element: the literal took its own arc reference,
+        // and every tuple drop (local, enum payload, struct field) releases it.
+        MirType::Shared(_) => true,
         _ => is_owned_struct_ty(ctx, e),
     })
 }
@@ -2797,6 +4756,106 @@ fn is_owned_value_ty(ctx: &LoweringContext, ty: &MirType) -> bool {
 fn is_owned_struct_ty(ctx: &LoweringContext, ty: &MirType) -> bool {
     matches!(ty, MirType::Struct(n)
         if !ctx.copy_structs.contains(n.as_str()) && struct_is_shareable(ctx, n))
+}
+
+/// `*h` of a `shared T` handle whose `T` carries ownership (a shareable
+/// struct / enum / tuple, a str / array / map, a closure): the read is a COPY
+/// out of the arc, so the value takes its own reference right at the read --
+/// the arc keeps the one its slot owns. As a bare alias the value dangled the
+/// moment the arc was released (`return *s` of a payload bind, `Some(*a)`,
+/// `[*a, *a]`: LEDGER item 137), and every consumer needed its own rule to
+/// share it. An unnamed temp holding the copy is released by the ordinary
+/// temp drop; a binding or a container that keeps it owns that reference.
+/// (A field path `(*h).f` is NOT a copy: it lowers as an auto-deref of the
+/// handle, the way `h.f` does.) None for a scalar payload, or an `x` that is
+/// not a handle at all.
+/// `shared x` / `weak x`: the arc block becomes one more OWNER of the value.
+/// A value that something else still owns (a named local or param, a field or
+/// element read) is copied into the arc block, which then holds the SAME box /
+/// heap leaves: the arc takes its own reference and the source keeps and drops
+/// its own. As an alias the source's drop freed what the arc still pointed at
+/// (LEDGER items 137, 138 for structs / enums; ownership round T MS-1 for a
+/// str / array / map / closure local, MS-4 for `weak` of a struct). A fresh
+/// temp (`shared make(..)`) hands its own reference over.
+fn lower_arc_alloc(ctx: &mut LoweringContext, inner: &ast::Expr) -> RValue {
+    let partial_before = ctx.partial_moved_locals.clone();
+    let inner_op = lower_expr_to_operand(ctx, inner);
+    own_named_value(ctx, inner, &inner_op, &partial_before);
+    RValue::ArcAlloc { inner: inner_op }
+}
+
+/// `inner` (already lowered to `inner_op`) is about to get one more owner (an
+/// arc block, or the place a `*r = inner` store writes): a value something else
+/// still owns -- a named local or param, a field or element read -- takes its
+/// own reference here. A fresh temp hands its reference over unchanged.
+fn own_named_value(
+    ctx: &mut LoweringContext,
+    inner: &ast::Expr,
+    inner_op: &Operand,
+    partial_before: &std::collections::HashSet<u32>,
+) {
+    if matches!(
+        inner,
+        ast::Expr::Identifier { .. } | ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. }
+    ) {
+        if let Operand::Local(l) = &inner_op {
+            let lty = ctx.locals.iter().find(|x| x.id == *l).map(|x| x.ty.clone());
+            if lty
+                .as_ref()
+                .is_some_and(|t| is_owned_struct_ty(ctx, t) || is_owned_enum_ty(ctx, t))
+            {
+                emit_value_share(ctx, *l);
+                let added: Vec<u32> =
+                    ctx.partial_moved_locals.difference(partial_before).copied().collect();
+                for id in added {
+                    ctx.partial_moved_locals.remove(&id);
+                }
+            } else if matches!(inner, ast::Expr::Identifier { .. }) {
+                // A field / element read of a str / array / map already
+                // yields its own reference; a named local does not.
+                if let Some(rf) = lty.as_ref().and_then(retain_for_ty) {
+                    let sink = ctx.alloc_temp(MirType::I64);
+                    ctx.emit(Instruction::Assign {
+                        dest: sink,
+                        value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(*l)] },
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn lower_shared_deref_owned(ctx: &mut LoweringContext, inner: &ast::Expr) -> Option<Operand> {
+    // Ownership round T (MS-2): `*r` of a `&T` reference is the same copy out
+    // of a place the reference does not own (`let t = *r` became a second owner
+    // with no reference of its own: the caller's value was freed twice).
+    let t = match infer_expr_type(ctx, inner) {
+        MirType::Shared(t) => *t,
+        MirType::Ref { inner: t, .. } => *t,
+        _ => return None,
+    };
+    let share = is_owned_value_ty(ctx, &t);
+    let retain = if share { None } else { retain_for_ty(&t) };
+    if !share && retain.is_none() {
+        return None;
+    }
+    let h = lower_expr_to_operand(ctx, inner);
+    let tmp = ctx.alloc_temp(t);
+    ctx.owned_deref_temps.insert(tmp.0);
+    ctx.emit(Instruction::Assign {
+        dest: tmp,
+        value: RValue::Deref { operand: h },
+    });
+    if share {
+        emit_value_share(ctx, tmp);
+    } else if let Some(rf) = retain {
+        let sink = ctx.alloc_temp(MirType::I64);
+        ctx.emit(Instruction::Assign {
+            dest: sink,
+            value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(tmp)] },
+        });
+    }
+    Some(Operand::Local(tmp))
 }
 
 /// The struct counterpart of `retain_for_ty`: a borrowed (param) struct value
@@ -2988,6 +5047,177 @@ fn retain_struct_heap_fields(ctx: &mut LoweringContext, holder: LocalId, struct_
     });
 }
 
+/// `y = <place read>` where `y` is a struct / enum / tuple slot (a local or a
+/// mutable global): does the read take its OWN owner for `y` while the source
+/// keeps its own, as `let y = <place read>` does (owns_element)? Only a read of
+/// a NAMED place (`s.t`, `arr[i].t`, `w.inner.t`, a global's field): `E.C` is a
+/// variant, not a read, and a struct field of a temporary (`mk(i).inner`) is
+/// moved out of a value nobody drops -- a share there leaked it. A TUPLE field
+/// of a temporary (`u = mk(i).t`, an immutable global's field -- inlined as one)
+/// owns its read too: the temporary is dropped right after, and its drop
+/// releases the tuple. `y = xs[i]` of a struct / enum element: the array keeps
+/// its own owner, so `y` takes one too. The caller removes the partial-move
+/// mark the read left on its source.
+fn assign_rhs_owns_read(ctx: &mut LoweringContext, value: &ast::Expr, dest_ty: &MirType) -> bool {
+    match value {
+        ast::Expr::FieldAccess { object, .. } => rooted_at_local(ctx, object) || is_owned_tuple_ty(ctx, dest_ty),
+        ast::Expr::IndexAccess { object, .. } => {
+            let obj_ty = infer_expr_type(ctx, object);
+            (is_owned_tuple_ty(ctx, dest_ty)
+                && ((matches!(obj_ty, MirType::Map { .. }) && rooted_at_local(ctx, object))
+                    // An array of tuples, a temporary too (`y = mk(i)[0]`): its
+                    // drop releases the element.
+                    || matches!(&obj_ty, MirType::Array(e, _) if tuple_array_elem_releasable(e))))
+                || ((is_owned_struct_ty(ctx, dest_ty) || is_owned_enum_ty(ctx, dest_ty))
+                    && matches!(obj_ty, MirType::Array(..)))
+        }
+        _ => false,
+    }
+}
+
+/// `G = <expr>` lowered to `Use(src)`: does `src` hold a value that already
+/// owns its one reference -- an unnamed temp defined by a literal, a variant
+/// (`None` included), a user function's result or a fresh clone? A named local
+/// or a temp that merely reads an existing value (a map element, a global) is
+/// an alias the slot must share.
+fn global_use_is_fresh(ctx: &LoweringContext, src: LocalId) -> bool {
+    let mut t = src;
+    for _ in 0..8 {
+        if !ctx.locals.iter().any(|l| l.id == t && l.name.is_none()) {
+            return false;
+        }
+        let def = ctx.current_instructions.iter().rev().find_map(|i| match i {
+            Instruction::Assign { dest, value } if *dest == t => Some(value),
+            _ => None,
+        });
+        match def {
+            Some(RValue::Struct { .. } | RValue::Tuple(_) | RValue::EnumVariant { .. }) => return true,
+            Some(RValue::Call { func, .. }) => {
+                return (ctx.user_fn_names.contains(func.as_str()) && !ctx.builtin_fn_names.contains(func.as_str()))
+                    || func == "__kryos_struct_index_clone"
+                    || func == "__kryos_enum_index_clone";
+            }
+            Some(RValue::CallIndirect { .. }) => return true,
+            Some(RValue::Use(Operand::Local(next))) => t = *next,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Is the value stored into an owned global a user function's / closure's
+/// result (directly, or through an unnamed temp)? Its reference is its own and
+/// may be the box the slot already holds (the callee returned its argument).
+fn global_new_is_call_result(ctx: &LoweringContext, rvalue: &RValue) -> bool {
+    let is_call = |v: &RValue| match v {
+        RValue::Call { func, .. } => {
+            ctx.user_fn_names.contains(func.as_str()) && !ctx.builtin_fn_names.contains(func.as_str())
+        }
+        RValue::CallIndirect { .. } => true,
+        _ => false,
+    };
+    if is_call(rvalue) {
+        return true;
+    }
+    let RValue::Use(Operand::Local(src)) = rvalue else { return false };
+    let mut t = *src;
+    for _ in 0..8 {
+        if !ctx.locals.iter().any(|l| l.id == t && l.name.is_none()) {
+            return false;
+        }
+        let def = ctx.current_instructions.iter().rev().find_map(|i| match i {
+            Instruction::Assign { dest, value } if *dest == t => Some(value),
+            _ => None,
+        });
+        match def {
+            Some(RValue::Use(Operand::Local(next))) => t = *next,
+            Some(v) => return is_call(v),
+            None => return false,
+        }
+    }
+    false
+}
+
+/// `G = <if / match / block value>` of an owned struct / enum / tuple slot as
+/// one assignment per branch: `if c { G = a } else { G = b }`. The value
+/// reached the slot through a hidden result local whose ownership differs per
+/// branch (a literal hands it a reference of its own, a named local is shared
+/// into it, a read of a named place is an alias that partially moves its
+/// source), so no single rule at the consumer fit every mix. Per branch the
+/// assignment sees the branch's own value, which the plain-assignment rule
+/// already classifies (fresh moves in, anything else takes a reference), and
+/// the old value is released on every path. A tail that is itself an if /
+/// match / block is desugared again when that assignment is lowered. `None`
+/// (keep the slot) when a branch does not end in a value.
+fn assign_per_branch(target: &ast::Expr, value: &ast::Expr) -> Option<ast::Stmt> {
+    fn assign_block(target: &ast::Expr, b: &ast::Block) -> Option<ast::Block> {
+        let (last, init) = b.stmts.split_last()?;
+        let last = match last {
+            ast::Stmt::Expr { expr, span } => ast::Stmt::Assign {
+                target: target.clone(),
+                op: ast::AssignOp::Assign,
+                value: expr.clone(),
+                span: *span,
+            },
+            ast::Stmt::Return { .. } | ast::Stmt::Throw { .. } => last.clone(),
+            ast::Stmt::If { condition, then_block, elif_clauses, else_block, span } => {
+                let mut elifs = Vec::with_capacity(elif_clauses.len());
+                for (c, eb) in elif_clauses {
+                    elifs.push((c.clone(), assign_block(target, eb)?));
+                }
+                ast::Stmt::If {
+                    condition: condition.clone(),
+                    then_block: assign_block(target, then_block)?,
+                    elif_clauses: elifs,
+                    else_block: Some(assign_block(target, else_block.as_ref()?)?),
+                    span: *span,
+                }
+            }
+            _ => return None,
+        };
+        let mut stmts = init.to_vec();
+        stmts.push(last);
+        Some(ast::Block { stmts, span: b.span })
+    }
+    match value {
+        ast::Expr::IfExpr { condition, then_branch, else_branch, span } => Some(ast::Stmt::If {
+            condition: (**condition).clone(),
+            then_block: assign_block(target, then_branch)?,
+            elif_clauses: vec![],
+            else_block: Some(assign_block(target, else_branch.as_ref()?)?),
+            span: *span,
+        }),
+        ast::Expr::MatchExpr { subject, arms, span } => {
+            let mut out = Vec::with_capacity(arms.len());
+            for a in arms {
+                let block = match a.body.as_ref() {
+                    ast::Expr::Block { block, .. } => block.clone(),
+                    other => ast::Block {
+                        stmts: vec![ast::Stmt::Expr { expr: other.clone(), span: a.span }],
+                        span: a.span,
+                    },
+                };
+                let block = assign_block(target, &block)?;
+                out.push(ast::MatchArm {
+                    pattern: a.pattern.clone(),
+                    guard: a.guard.clone(),
+                    body: Box::new(ast::Expr::Block { block, span: a.span }),
+                    span: a.span,
+                });
+            }
+            Some(ast::Stmt::Expr {
+                expr: ast::Expr::MatchExpr { subject: subject.clone(), arms: out, span: *span },
+                span: *span,
+            })
+        }
+        ast::Expr::Block { block, span } => Some(ast::Stmt::Expr {
+            expr: ast::Expr::Block { block: assign_block(target, block)?, span: *span },
+            span: *span,
+        }),
+        _ => None,
+    }
+}
+
 /// The pointer-inequality-guarded release function for a directly-owned
 /// container type. Mirrors `retain_for_ty` for the release side.
 fn release_if_ne_fn(ty: &MirType) -> Option<&'static str> {
@@ -3071,20 +5301,32 @@ pub fn lower_function(
     body: &ast::Block,
 ) -> MirFunction {
     let env_owned = std::mem::take(&mut ctx.pending_env_owned_captures);
+    let env_rebound = std::mem::take(&mut ctx.pending_env_rebound_captures);
+    sync_owned_struct_registry(ctx);
     ctx.reset();
     if !std::mem::take(&mut ctx.keep_closure_locals_once) {
         ctx.closure_locals.clear();
         ctx.closure_local_ids.clear();
     }
     ctx.cur_fn_name = name.to_string();
+    let param_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+    ctx.write_roots = collect_write_roots_in(&param_names, &body.stmts);
+    ctx.closure_capw = LOCAL_FN_CAPW.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    ctx.closure_writes = LOCAL_FN_WRITES.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    ctx.vcopy_live = vcopy_live_map(&body.stmts);
+    ctx.vcopy_captured = vcopy_lambda_names(&body.stmts);
+    own::set_capture_table(ctx, capture_table(&body.stmts, &ctx.vcopy_captured));
+    ctx.vcopy_cur_stmt = None;
+    ctx.vcopy_alias.clear();
 
     // Allocate entry block (id = 0).
     let _entry = ctx.alloc_block();
 
     // Lower return type - use resolve_type to correctly handle enum return types.
-    let mir_ret_ty = match ret_ty {
-        Some(ty) => ctx.resolve_type(ty),
-        None => MirType::Void,
+    let mir_ret_ty = match (ctx.forced_ret_ty.take(), ret_ty) {
+        (Some(t), _) => t,
+        (None, Some(ty)) => ctx.resolve_type(ty),
+        (None, None) => MirType::Void,
     };
     ctx.current_ret_ty = mir_ret_ty.clone();
 
@@ -3113,7 +5355,9 @@ pub fn lower_function(
             // the callee must NOT drop/free it.
             let owned_struct = matches!(&ty, MirType::Struct(n)
                 if !ctx.copy_structs.contains(n.as_str()) && struct_is_shareable(ctx, n))
-                || is_owned_enum_ty(ctx, &ty);
+                || is_owned_enum_ty(ctx, &ty)
+                || ((is_owned_tuple_ty(ctx, &ty) || matches!(ty, MirType::Function { .. } | MirType::DynTrait(_)))
+                    && env_rebound.contains(&p.name));
             // An async fn's str/array/map params are owned too: the call site
             // retained them for the future (consume_call_args).
             let async_owned = ctx.async_fn_names.contains(name)
@@ -3148,14 +5392,46 @@ pub fn lower_function(
             MirParam { local, ty }
         })
         .collect();
+    for p in &mir_params {
+        own::set_param_origin(ctx, p.local);
+    }
+    // A parameter the body writes through is the body's own value copy
+    // (`vcopy_rewrite_stmt`): `fn inc(self: S) { self.x = .. }` started as an
+    // alias of the caller's value on the JIT.
+    let vcopy_body;
+    let body = match vcopy_param_entry_copies(ctx, name, params, &mir_params, body) {
+        Some(b) => {
+            vcopy_body = b;
+            &vcopy_body
+        }
+        None => body,
+    };
     // An async body runs after its caller returned: the owner it uses was
     // taken at the call site (see consume_call_args), not here.
     if !ctx.async_fn_names.contains(name) {
         for p in &mir_params {
-            if matches!(p.ty, MirType::Struct(_) | MirType::Enum(_))
+            if matches!(p.ty, MirType::Struct(_) | MirType::Enum(_) | MirType::Tuple(_))
                 && !ctx.param_locals.contains(&p.local.0)
             {
                 emit_struct_share(ctx, p.local);
+                if !ctx.borrowed_locals.contains(&p.local.0) && is_owned_value_ty(ctx, &p.ty) {
+                    ctx.owned_param_locals.push(p.local);
+                }
+            }
+            // G4 round 47: a function value a closure body rebinds is owned
+            // by the body too (`pending_env_rebound_captures`). A rebound
+            // `dyn` is owned as well, with no retain here: `dyn_own` gives
+            // its prologue load its own reference.
+            if matches!(p.ty, MirType::Function { .. }) && !ctx.param_locals.contains(&p.local.0) {
+                let sink = ctx.alloc_temp(MirType::I64);
+                ctx.emit(Instruction::Assign {
+                    dest: sink,
+                    value: RValue::Call {
+                        func: "kryos_fn_retain".to_string(),
+                        args: vec![Operand::Local(p.local)],
+                    },
+                });
+                ctx.owned_param_locals.push(p.local);
             }
         }
     }
@@ -3183,6 +5459,46 @@ pub fn lower_function(
         }
     }
 
+    // G4 R49-4: a capture that arrives as the outer variable's box. The box
+    // local stands for the parameter the Lambda arm turns it into (the env
+    // owns it: never released here), so a closure this frame builds from the
+    // capture shares the same box instead of snapshotting the entry value.
+    let capvar_params = std::mem::take(&mut ctx.pending_capvar_params);
+    for n in capvar_params {
+        let Some(p) = ctx
+            .locals
+            .iter()
+            .find(|l| l.name.as_deref() == Some(n.as_str()) && ctx.param_locals.contains(&l.id.0))
+            .map(|l| (l.id, l.ty.clone()))
+        else {
+            continue;
+        };
+        if !is_boxable_scalar(&p.1) {
+            continue;
+        }
+        let box_id = ctx.alloc_local(Some(format!("{CAPVAR_PREFIX}{}", p.0 .0)), MirType::Shared(Box::new(p.1)), false);
+        ctx.hidden_locals.insert(box_id.0);
+        ctx.borrowed_locals.insert(box_id.0);
+        ctx.dropped_locals.insert(box_id.0);
+        ctx.capture_boxes.insert(p.0 .0, vec![box_id]);
+    }
+    // G4 R50-2: a capture this closure itself writes (`x = 5`) is a local of
+    // the frame; a closure built here that reads it gets the frame's own
+    // variable box (seeded at entry, after the env load the Lambda arm puts
+    // first), so it sees the frame's later assignments, as a `let mut` does.
+    let rebound_ids: Vec<LocalId> = ctx
+        .locals
+        .iter()
+        .filter(|l| {
+            ctx.param_locals.contains(&l.id.0)
+                && l.name.as_deref().is_some_and(|n| env_rebound.contains(n) && own::capture_mode(ctx, n) == own::CaptureMode::Box)
+        })
+        .map(|l| l.id)
+        .collect();
+    for id in rebound_ids {
+        capvar_box_local(ctx, id);
+    }
+
     // Module-level globals initializer. For the program entry point (`main`)
     // we evaluate every `let mut NAME: TY = EXPR` top-level decl exactly once
     // before any user code runs and store the resulting i64 slot into the
@@ -3196,10 +5512,14 @@ pub fn lower_function(
             .iter()
             .filter_map(|n| ctx.mutable_globals.get(n).map(|(_, e)| (n.clone(), e.clone())))
             .collect();
-        for (gname, init_expr) in init_pairs {
-            let val = lower_expr_to_operand(ctx, &init_expr);
-            emit_global_store(ctx, &gname, val);
+        for (gname, _) in init_pairs {
+            // Already set if an earlier initializer read it.
+            emit_lazy_global_init(ctx, &gname);
         }
+    }
+
+    if let Some(g) = ctx.gready_for.take() {
+        emit_lazy_global_init_inline(ctx, &g);
     }
 
     // Lower the body statements.  If the function has a non-void return type
@@ -3220,31 +5540,56 @@ pub fn lower_function(
                 ast::Expr::IfExpr { .. }
                 | ast::Expr::MatchExpr { .. }
                 | ast::Expr::FieldAccess { .. }
-                | ast::Expr::IndexAccess { .. },
+                | ast::Expr::IndexAccess { .. }
+                | ast::Expr::Block { .. }
+                | ast::Expr::Identifier { .. },
             ..
         }
         | ast::Stmt::If { .. }))
             if mir_ret_ty != MirType::Void =>
         {
+            // G4 round 46: a block tail (`fn k(a) -> [i64] { { a } }`) takes
+            // the `return` path like a closure body (`return { .. }`), where
+            // the value-copy rule sees its tails. So does a bare-name tail
+            // (`let z = p  z`): the copy rule decides on the `return` path
+            // only, and the tail handed the caller its own value (ownership
+            // round B, OB-3).
             let new_last = match last {
-                ast::Stmt::Expr { expr: expr @ (ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. }), span } => {
-                    Some(ast::Stmt::Return { value: Some(expr.clone()), span: span.clone() })
+                ast::Stmt::Expr {
+                    expr:
+                        expr @ (ast::Expr::FieldAccess { .. }
+                        | ast::Expr::IndexAccess { .. }
+                        | ast::Expr::Block { .. }
+                        | ast::Expr::Identifier { .. }),
+                    span,
+                } => {
+                    Some(ast::Stmt::Return { value: Some(expr.clone()), span: *span })
                 }
                 ast::Stmt::Expr { expr, span } => {
-                    return_per_branch(ctx, expr).map(|_| ast::Stmt::Return { value: Some(expr.clone()), span: span.clone() })
+                    return_per_branch(ctx, expr).map(|_| ast::Stmt::Return { value: Some(expr.clone()), span: *span })
                 }
-                _ => block_returning(ctx, &ast::Block { stmts: vec![last.clone()], span: body.span.clone() })
+                _ => block_returning(ctx, &ast::Block { stmts: vec![last.clone()], span: body.span })
                     .and_then(|b| b.stmts.into_iter().next()),
             };
             match new_last {
                 Some(s) => {
                     let mut stmts = body.stmts.clone();
                     *stmts.last_mut().unwrap() = s;
-                    per_branch_body = ast::Block { stmts, span: body.span.clone() };
+                    per_branch_body = ast::Block { stmts, span: body.span };
                     &per_branch_body
                 }
                 None => body,
             }
+        }
+        // G4 R50-3: a tail `push(a, v)` on a named place takes the `return`
+        // path too, where the return-copy rule copies a parameter's array.
+        Some(ast::Stmt::Expr { expr, span })
+            if mir_ret_ty != MirType::Void && vcopy_push_target(ctx, expr).is_some_and(|a| vcopy_is_place(ctx, a)) =>
+        {
+            let mut stmts = body.stmts.clone();
+            *stmts.last_mut().unwrap() = ast::Stmt::Return { value: Some(expr.clone()), span: *span };
+            per_branch_body = ast::Block { stmts, span: body.span };
+            &per_branch_body
         }
         // `fn f(x: str) -> str { x }`: a str/array/map PARAM (or mutable
         // global) as the tail takes the `return` path, which gives the caller
@@ -3265,8 +5610,25 @@ pub fn lower_function(
                 } =>
         {
             let mut stmts = body.stmts.clone();
-            *stmts.last_mut().unwrap() = ast::Stmt::Return { value: Some(expr.clone()), span: span.clone() };
-            per_branch_body = ast::Block { stmts, span: body.span.clone() };
+            *stmts.last_mut().unwrap() = ast::Stmt::Return { value: Some(expr.clone()), span: *span };
+            per_branch_body = ast::Block { stmts, span: body.span };
+            &per_branch_body
+        }
+        // `fn id(p: P) -> P { p }`: a struct / tuple PARAM as the tail takes the
+        // `return` path too, where the value-copy rule gives the caller its own
+        // copy (`vcopy_rewrite_stmt`); the tail handed over the caller's value.
+        Some(ast::Stmt::Expr { expr: expr @ ast::Expr::Identifier { name, .. }, span })
+            if mir_ret_ty != MirType::Void
+                && !name.starts_with("__")
+                && !vcopy_ret_exempt(&ctx.cur_fn_name)
+                && find_local_by_name(ctx, name).is_some_and(|l| {
+                    own::is_param_origin(ctx, l)
+                        && ctx.locals.iter().any(|x| x.id == l && vcopy_ty(ctx, &x.ty))
+                }) =>
+        {
+            let mut stmts = body.stmts.clone();
+            *stmts.last_mut().unwrap() = ast::Stmt::Return { value: Some(expr.clone()), span: *span };
+            per_branch_body = ast::Block { stmts, span: body.span };
             &per_branch_body
         }
         _ => body,
@@ -3326,6 +5688,15 @@ pub fn lower_function(
         // Lower the tail expression and capture its result.
         if let ast::Stmt::Expr { expr, .. } = &last[0] {
             let mut tail_val = lower_expr_to_operand(ctx, expr);
+            // Ownership round J (MS-1 backstop): a value-returning body whose tail has no value
+            // (a call that returns nothing) fails loud instead of handing the caller an
+            // uninitialized result; after a real `panic` / `exit` it is never reached.
+            if matches!(expr, ast::Expr::FnCall { .. } | ast::Expr::MethodCall { .. })
+                && infer_expr_type(ctx, expr) == MirType::Void
+                && ctx.blocks.len() < ctx.next_block as usize
+            {
+                emit_missing_return_panic(ctx, name);
+            }
             // Same as a `return` of a tuple that is not freshly built.
             if let Operand::Local(src) = tail_val.clone() {
                 let src_ty = ctx.locals.iter().find(|l| l.id == src).map(|l| l.ty.clone());
@@ -3467,6 +5838,16 @@ pub fn lower_function(
                     ctx.emit(Instruction::Drop { local: id });
                 }
             }
+            // Ownership round J (MS-1 backstop): a value-returning body that falls off its end
+            // fails loud instead of returning an uninitialized result.
+            if mir_ret_ty != MirType::Void && !ctx.async_fn_names.contains(name) {
+                emit_missing_return_panic(ctx, name);
+            }
+            // Ownership round K (MS-1): a `-> !` body that reaches its end returned to a caller
+            // that reads no result after the call; fail loud instead.
+            if matches!(ret_ty, Some(ast::TypeExpr::Simple { name: n, .. }) if n == "never" || n == "Never") {
+                emit_never_returned_panic(ctx, name);
+            }
             ctx.seal_block(Terminator::Return(None));
         }
     }
@@ -3495,19 +5876,27 @@ pub fn lower_function(
 
     let mut blocks = ctx.blocks.clone();
     // Only tuples whose every element both backends' Drop can release, never
-    // a parameter (the caller owns it).
+    // a parameter the caller owns (a closure's rebound tuple capture is the
+    // body's own, G4 round 47).
     let droppable_tuples: HashSet<u32> = locals
         .iter()
         .filter(|l| is_owned_tuple_ty(ctx, &l.ty))
         .map(|l| l.id.0)
-        .filter(|id| !mir_params.iter().any(|p| p.local.0 == *id))
+        .filter(|id| !(mir_params.iter().any(|p| p.local.0 == *id) && ctx.param_locals.contains(id)))
         .collect();
     let user_fns = ctx.user_fn_names.clone();
     let unowned_tuples =
-        strip_escaping_tuple_drops(&mut blocks, &locals, &droppable_tuples, &user_fns, &ctx.borrowed_locals);
-    type_array_releases(&mut blocks, &locals);
+        strip_escaping_tuple_drops(
+        &mut blocks,
+        &locals,
+        &droppable_tuples,
+        &user_fns,
+        &ctx.borrowed_locals,
+        &ctx.owned_tuple_old_reads,
+    );
+    type_array_releases(&mut blocks, &locals, &ctx.copy_structs);
 
-    MirFunction {
+    let mut func = MirFunction {
         name: name.to_string(),
         params: mir_params,
         ret_ty: mir_ret_ty,
@@ -3530,7 +5919,11 @@ pub fn lower_function(
         },
         source_file: None,
         source_line: 0,
+    };
+    if let Some(anns) = ctx.budget_bodies.get(&body.span).cloned() {
+        inject_budget_frames(&mut func, &anns);
     }
+    func
 }
 
 // ---------------------------------------------------------------------------
@@ -3632,6 +6025,11 @@ fn emit_named_scope_drops(ctx: &mut LoweringContext, scope_start: usize) {
 /// later same-scope code whose name resolution could be affected (any code
 /// textually after an unconditional break/continue is unreachable).
 fn drop_loop_exit_locals(ctx: &mut LoweringContext, tag: &str) {
+    if let Some(&from) = ctx.loop_hold_depths.last() {
+        for d in ctx.hold_unwind_list(from) {
+            ctx.emit(Instruction::Drop { local: d });
+        }
+    }
     let scope_start = match ctx.loop_scope_starts.last() {
         Some(&s) => s,
         None => return,
@@ -3640,7 +6038,9 @@ fn drop_loop_exit_locals(ctx: &mut LoweringContext, tag: &str) {
     for i in (scope_start..scope_end).rev() {
         if ctx.locals[i].name.is_some() {
             let local_id = ctx.locals[i].id;
-            if ctx.param_locals.contains(&local_id.0) || ctx.borrowed_locals.contains(&local_id.0)
+            if ctx.param_locals.contains(&local_id.0)
+                || ctx.borrowed_locals.contains(&local_id.0)
+                || ctx.sibling_arm_locals.contains(&local_id.0)
             {
                 continue;
             }
@@ -3709,6 +6109,23 @@ fn take_tail_identifier(ctx: &mut LoweringContext, name: &str, scope_start: usiz
         .iter()
         .rposition(|l| l.name.as_deref() == Some(name) && !ctx.hidden_locals.contains(&l.id.0))
     else {
+        // A mutable global's value read as the tail: the result slot takes a
+        // reference of its own (the global keeps its slot's).
+        if let Some(r) = result {
+            if is_owned_global_value_ident(ctx, name) {
+                emit_value_share(ctx, r);
+            } else if let Some(rf) = ctx.mutable_globals.get(name).and_then(|(t, _)| retain_for_ty(t)) {
+                // G4 round 38: a str / array / map / closure global too: the
+                // `let` takes the slot over as fresh (branch_value_is_fresh_in),
+                // so without its own reference the binding's drop freed the
+                // global (`let r = if c { g } else { [0] }`).
+                let sink = ctx.alloc_temp(MirType::I64);
+                ctx.emit(Instruction::Assign {
+                    dest: sink,
+                    value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(r)] },
+                });
+            }
+        }
         return;
     };
     let (id, ty) = (ctx.locals[pos].id, ctx.locals[pos].ty.clone());
@@ -3779,15 +6196,190 @@ fn arm_names_outer_owned_struct(
     if pattern.is_some_and(|p| pattern_binds(p, name)) {
         return false;
     }
+    if is_owned_global_value_ident(ctx, name) {
+        return true;
+    }
     let Some(l) = find_local_by_name(ctx, name) else { return false };
     // Declared before the match began (a name an arm's pattern binds is
     // allocated after it).
     let outer = ctx.locals.iter().position(|x| x.id == l).is_some_and(|pos| pos < locals_mark);
+    // The same value types the block-tail rule shares (`take_tail_identifier`):
+    // an owned struct the arm does not borrow, and an owned tuple or enum. An
+    // enum named by an arm was moved, so its drop was suppressed on every path
+    // and one enum leaked per execution (ownership round A, OA-5).
     outer
         && l == *id
-        && !ctx.borrowed_locals.contains(&id.0)
         && !ctx.env_owned_locals.contains(&id.0)
-        && ctx.locals.iter().any(|x| x.id == *id && is_owned_struct_ty(ctx, &x.ty))
+        && ctx.locals.iter().any(|x| {
+            x.id == *id
+                && ((is_owned_struct_ty(ctx, &x.ty) && !ctx.borrowed_locals.contains(&id.0))
+                    || is_owned_tuple_ty(ctx, &x.ty)
+                    || is_owned_enum_ty(ctx, &x.ty))
+        })
+}
+
+/// G4 round 41: a match arm whose whole body is a bare name for a str / array
+/// / map / closure local declared OUTSIDE the arm (`match k { 1 => a, _ =>
+/// ["o"] }`). Like a block tail (`take_tail_identifier`) the result slot takes
+/// a reference of its own and the name keeps its scope-end drop. Moving it
+/// suppressed that drop on every path (the arm that did not run leaked the
+/// local), and the slot's mixed ownership made the `let` retain it again.
+/// Emits the retain and returns true when it applies.
+fn retain_outer_handle_arm(
+    ctx: &mut LoweringContext,
+    pattern: Option<&ast::Pattern>,
+    locals_mark: usize,
+    body: &ast::Expr,
+    body_val: &Operand,
+) -> bool {
+    // A block arm ending in a name the block does not bind (`1 => { a }`,
+    // `Some(g) => { g }`): the tail already took its own reference
+    // (`take_tail_identifier`), so the name must keep its drop -- the arm
+    // payload's release, or the outer local's scope-end drop.
+    if matches!(body, ast::Expr::Block { .. }) {
+        return arm_tail_name(body).is_some_and(|name| {
+            find_local_by_name(ctx, name)
+                .and_then(|l| ctx.locals.iter().find(|x| x.id == l))
+                .is_some_and(|x| retain_for_ty(&x.ty).is_some())
+        });
+    }
+    let (ast::Expr::Identifier { name, .. }, Operand::Local(id)) = (body, body_val) else {
+        return false;
+    };
+    if pattern.is_some_and(|p| pattern_binds(p, name)) || !outer_handle_local(ctx, name, locals_mark) {
+        return false;
+    }
+    let Some(rf) = ctx.locals.iter().find(|x| x.id == *id).and_then(|x| retain_for_ty(&x.ty)) else {
+        return false;
+    };
+    let sink = ctx.alloc_temp(MirType::I64);
+    ctx.emit(Instruction::Assign {
+        dest: sink,
+        value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(*id)] },
+    });
+    true
+}
+
+/// G4 R48-1: a branch / arm value that is `push` on a TEMPORARY array
+/// (`if c { push([1], 2) } else { .. }`) is that temporary's buffer, but the
+/// temporary was still released after the call (as an argument, or by the
+/// arm's temp cleanup), so the result held freed memory. The temporary moves
+/// into the result: its release after the `push` call is removed. Call it
+/// after any temp cleanup that may emit that release.
+fn move_push_temp_tail(ctx: &mut LoweringContext, expr: &ast::Expr) {
+    let expr = push_tail_expr(expr);
+    let Some(arr) = vcopy_push_target(ctx, expr) else { return };
+    if vcopy_place_root(arr).is_some() {
+        return;
+    }
+    let insts = &mut ctx.current_instructions;
+    let call_at = insts
+        .iter()
+        .rposition(|i| matches!(i, Instruction::Assign { value: RValue::Call { func, .. }, .. } if func == "push"));
+    let tmp = call_at.and_then(|at| match &insts[at] {
+        Instruction::Assign { value: RValue::Call { args, .. }, .. } => match args.first() {
+            Some(Operand::Local(t)) => Some((at, *t)),
+            _ => None,
+        },
+        _ => None,
+    });
+    if let Some((at, t)) = tmp {
+        // A receiver the call path already retained for the result (an arm
+        // lowered as an operand) is balanced by its drop: keep it (G4 r49
+        // leak: removing it leaked the temporary every iteration).
+        let retained = insts[..at].iter().any(|i| {
+            matches!(i, Instruction::Assign { value: RValue::Call { func, args }, .. }
+                if func.contains("retain") && matches!(args.as_slice(), [Operand::Local(a)] if *a == t))
+        });
+        // Round Q (leak): a receiver that is an inner push's result holds the
+        // reference that push took (`if c { push(push(ys, "a"), "b") } ..`);
+        // the slot has its own, so it is released like a retained receiver.
+        if retained || own::push_result_owned(&insts[..at], t) {
+            // ... and released here when that path emitted no release of its
+            // own (a guarded or struct-pattern arm leaked it, ~85 B a time).
+            if !insts[at + 1..].iter().any(|i| matches!(i, Instruction::Drop { local } if *local == t)) {
+                ctx.emit(Instruction::Drop { local: t });
+            }
+            return;
+        }
+        if let Some(d) = insts[at + 1..].iter().position(|i| matches!(i, Instruction::Drop { local } if *local == t)) {
+            insts.remove(at + 1 + d);
+        }
+    }
+}
+
+/// G4 round 48: a value-block tail or match arm that is the builtin `push` on
+/// a named array (`if c { push(a, 2) } else { a }`): its value is that
+/// array's own buffer, which keeps its own drop, but the result slot took it
+/// as a fresh value and released it, freeing `a` (a regression of the round
+/// 41 / 44 arm ownership). The slot takes a reference of its own, as a bare
+/// outer name does.
+/// A bare array local the block itself declared (at or after `scope_start`)
+/// moves into the result instead: its scope-end drop freed the buffer the
+/// result still held (`{ let z = [1]  push(z, 2) }` read freed memory).
+/// G4 R49-1: the value of a nested value block (`{ { push([1], 2) } }`,
+/// `{ let z = 1  { push(a, z) } }`) is its innermost tail.
+fn push_tail_expr(mut expr: &ast::Expr) -> &ast::Expr {
+    while let ast::Expr::Block { block, .. } = expr {
+        match block.stmts.last() {
+            Some(ast::Stmt::Expr { expr: e, .. }) => expr = e,
+            _ => break,
+        }
+    }
+    expr
+}
+
+fn retain_push_tail(ctx: &mut LoweringContext, expr: &ast::Expr, result: LocalId, scope_start: usize) {
+    // A temporary target (`push([1, 2], 3)`, `push(f(), 3)`) is released
+    // after the call like any temporary argument, so the result needs its
+    // own reference as well (G4 R48-1: the slot kept freed memory).
+    let expr = push_tail_expr(expr);
+    let Some(arr) = vcopy_push_target(ctx, expr) else { return };
+    if vcopy_place_root(arr).is_none() {
+        move_push_temp_tail(ctx, expr);
+        return;
+    }
+    if let ast::Expr::Identifier { name, .. } = arr {
+        let own = ctx
+            .locals
+            .iter()
+            .rposition(|l| l.name.as_deref() == Some(name.as_str()) && !ctx.hidden_locals.contains(&l.id.0))
+            .filter(|&pos| pos >= scope_start)
+            .map(|pos| ctx.locals[pos].id);
+        if let Some(id) = own {
+            // Ownership round S (leak L1): a join slot takes its own reference
+            // of a `push` tail (join_into_slot: push returns its receiver), so
+            // the block local keeps its scope-end drop; moving it in as well
+            // kept one array per call (`if c { let t = xs  push(t, v) } ..`).
+            if !own::is_join_slot(ctx, result) {
+                ctx.dropped_locals.insert(id.0);
+            }
+            return;
+        }
+    }
+    // Ownership round O (leak): the push already retained its receiver for the
+    // value (the sequential match path); a second retain kept one array per call.
+    if own::push_took_receiver(&ctx.current_instructions, result) {
+        return;
+    }
+    let Some(rf) = ctx.locals.iter().find(|x| x.id == result).and_then(|x| retain_for_ty(&x.ty)) else {
+        return;
+    };
+    let sink = ctx.alloc_temp(MirType::I64);
+    ctx.emit(Instruction::Assign {
+        dest: sink,
+        value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(result)] },
+    });
+}
+
+/// Does `name` read a str / array / map / closure local declared before
+/// `locals_mark` (`retain_outer_handle_arm`)?
+fn outer_handle_local(ctx: &LoweringContext, name: &str, locals_mark: usize) -> bool {
+    let Some(l) = find_local_by_name(ctx, name) else { return false };
+    ctx.locals
+        .iter()
+        .position(|x| x.id == l)
+        .is_some_and(|pos| pos < locals_mark && retain_for_ty(&ctx.locals[pos].ty).is_some())
 }
 
 /// Is unnamed temp `t` a fresh struct copy made in this block: defined by
@@ -3826,8 +6418,27 @@ fn env_owned_copy(ctx: &LoweringContext, op: &Operand) -> Option<RValue> {
     })
 }
 
+/// Ownership rounds P / Q (MS-1): a builtin `push` written straight into a
+/// join slot (a block tail, a match arm value) skips the call-site
+/// consume_call_args, so its element never took the array's reference: a
+/// named element (`1 => push(ys, s)`) was freed by the array and by its owner.
+/// The element goes through the push contract; the receiver stays with
+/// retain_push_tail (the slot stands in for it, so it is skipped).
+fn push_tail_elem(ctx: &mut LoweringContext, rv: &RValue, result_local: LocalId) {
+    if let RValue::Call { func, args } = rv {
+        if func == "push"
+            && args.len() == 2
+            && (!ctx.user_fn_names.contains("push") || ctx.builtin_fn_names.contains("push"))
+        {
+            let elem = [Operand::Local(result_local), args[1].clone()];
+            consume_call_args(ctx, result_local, "push", &elem);
+        }
+    }
+}
+
 fn lower_block_as_value(ctx: &mut LoweringContext, stmts: &[ast::Stmt], result_local: LocalId) {
     if stmts.is_empty() {
+        own::join_unsure(ctx, result_local);
         return;
     }
     let scope_start = ctx.locals.len();
@@ -3838,11 +6449,19 @@ fn lower_block_as_value(ctx: &mut LoweringContext, stmts: &[ast::Stmt], result_l
     // Lower the last statement as a value.
     match stmts.last().unwrap() {
         ast::Stmt::Expr { expr, .. } => {
+            let tail_mark = own::mark(ctx);
             let inst_mark = ctx.current_instructions.len();
             let block_mark = ctx.next_block;
             let locals_mark = ctx.locals.len();
             let partial_moved_before = ctx.partial_moved_locals.clone();
             let rv = lower_expr_to_rvalue(ctx, expr);
+            // Ownership round P (MS-1): a `push` tail written straight into the
+            // slot skipped consume_call_args, so the element never took the
+            // array's reference while the temp sweep below still released it
+            // (`if c { push(ys, "m" + s) } ..` held a freed str). The element
+            // goes through the push contract; the receiver stays with
+            // retain_push_tail (the slot stands in for it, so it is skipped).
+            push_tail_elem(ctx, &rv, result_local);
             ctx.emit(Instruction::Assign {
                 dest: result_local,
                 value: rv,
@@ -3867,9 +6486,11 @@ fn lower_block_as_value(ctx: &mut LoweringContext, stmts: &[ast::Stmt], result_l
             if let ast::Expr::Identifier { name, .. } = expr {
                 take_tail_identifier(ctx, name, scope_start, Some(result_local));
             }
+            retain_push_tail(ctx, expr, result_local, scope_start);
             // (Enum-variant-wrapped tail moves like `catch e { Err(e) }` are
             // handled generally at the EnumVariant construction site, which
             // drop-suppresses bare heap-local fields in every context.)
+            own::join_into_slot(ctx, result_local, tail_mark);
         }
         ast::Stmt::If {
             condition,
@@ -3938,10 +6559,19 @@ fn lower_block_as_value(ctx: &mut LoweringContext, stmts: &[ast::Stmt], result_l
             // try/catch in value position: both the try tail (Ok payload)
             // and the catch tail write the result local.
             lower_try_catch(ctx, try_block, catch_name, catch_block, Some(result_local));
+            own::join_unsure(ctx, result_local);
         }
         // For any other statement kind (let, return, etc.), just lower it
         // normally - it doesn't produce a value.
-        other => lower_stmt(ctx, other),
+        other => {
+            if !matches!(
+                other,
+                ast::Stmt::Return { .. } | ast::Stmt::Throw { .. } | ast::Stmt::Break { .. } | ast::Stmt::Continue { .. }
+            ) {
+                own::join_unsure(ctx, result_local);
+            }
+            lower_stmt(ctx, other)
+        }
     }
     // The block's own names end with it: `let r = if c { let s = ..  s }
     // else { .. }` left the inner `s` visible, so every later read of an
@@ -3949,7 +6579,36 @@ fn lower_block_as_value(ctx: &mut LoweringContext, stmts: &[ast::Stmt], result_l
     // read a value freed on the previous iteration). Statement blocks
     // already hide their names; every lookup of a source name skips hidden
     // locals (visible_local).
-    hide_scope_locals(ctx, scope_start);
+    //
+    // It is also its own DROP scope (G4 round 52 F1): `if c { let xs = [..]
+    // len(xs) } else { 7 }` only hid `xs`, so the enclosing statement scope
+    // dropped it after the join, on every path and every iteration -- on the
+    // `else` path that freed a stale (recycled) array header, a use-after-free.
+    // The tail is already stored in `result_local`, so the block's own locals
+    // are released here, at the end of this path only (as `Expr::Block` and
+    // match arms do). emit_named_scope_drops also hides the names.
+    emit_named_scope_drops(ctx, scope_start);
+}
+
+/// Name prefix of a `let mut` scalar's own capture box (`capvar_box_local`).
+const CAPVAR_PREFIX: &str = "__capvar_";
+
+/// The variable box of a `Box`-mode binding (`own::CaptureMode`): made once,
+/// right after the binding stored its value, and registered in
+/// `capture_boxes` so every later assignment writes through it and every
+/// closure built from the binding shares it (G4 rounds 47-50: a closure built
+/// in a loop that made its own box stopped seeing the outer assignments).
+fn capvar_box_local(ctx: &mut LoweringContext, local: LocalId) {
+    let Some(ty) = ctx.locals.iter().find(|l| l.id == local).map(|l| l.ty.clone()) else { return };
+    // A rewritten `let` (the value-copy rule) is lowered by a nested call.
+    let box_name = format!("{CAPVAR_PREFIX}{}", local.0);
+    if !is_boxable_scalar(&ty) || ctx.locals.iter().any(|l| l.name.as_deref() == Some(box_name.as_str())) {
+        return;
+    }
+    let box_id = ctx.alloc_local(Some(box_name), MirType::Shared(Box::new(ty)), false);
+    ctx.hidden_locals.insert(box_id.0);
+    ctx.emit(Instruction::Assign { dest: box_id, value: RValue::ArcAlloc { inner: Operand::Local(local) } });
+    ctx.capture_boxes.insert(local.0, vec![box_id]);
 }
 
 fn lower_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
@@ -3962,7 +6621,31 @@ fn lower_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
     // marked src" apart from "an earlier statement genuinely moved a field
     // out of src" -- only the former is safe to reverse.
     let partial_moved_before = ctx.partial_moved_locals.clone();
+    let outer_stmt = ctx.vcopy_cur_stmt.replace(stmt.span());
+    let assign_target = match stmt {
+        ast::Stmt::Assign { target: ast::Expr::Identifier { name, .. }, op: ast::AssignOp::Assign, .. } => Some(name.clone()),
+        _ => None,
+    };
+    let outer_target = std::mem::replace(&mut ctx.concat_assign_target, assign_target);
+    let pool = global_hold_pool(ctx, stmt);
+    for h in &pool {
+        ctx.current_instructions.push(Instruction::Assign {
+            dest: h.holder,
+            value: RValue::Use(Operand::Constant(Constant::Int(0))),
+        });
+    }
+    ctx.global_hold_pools.push(pool);
     lower_stmt_inner(ctx, stmt);
+    own::box_bindings_since(ctx, locals_mark);
+    if let Some(pool) = ctx.global_hold_pools.pop() {
+        for h in pool {
+            if h.used {
+                ctx.current_instructions.push(Instruction::Drop { local: h.holder });
+            }
+        }
+    }
+    ctx.concat_assign_target = outer_target;
+    ctx.vcopy_cur_stmt = outer_stmt;
     drop_unescaped_str_temps(ctx, inst_mark, block_mark, locals_mark, &partial_moved_before, None);
     // A statement that created blocks is skipped above (its temps need not
     // dominate the end). Its LAST block, though, follows all of its branching
@@ -3973,6 +6656,64 @@ fn lower_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
         let tail_block_mark = ctx.next_block;
         drop_unescaped_str_temps(ctx, 0, tail_block_mark, locals_mark, &partial_moved_before, None);
     }
+}
+
+/// G4 round 39: the `GlobalHold` slots of `stmt`: one per read of a stored
+/// global whose value is a reference (str / array / map / closure, or a
+/// shareable struct / enum / tuple), when the statement calls anything (only
+/// a call can run code that reassigns a global). A loop statement gets none:
+/// its condition runs again on every iteration, and its body's statements
+/// have pools of their own; `for` holds its iterable itself (R37).
+fn global_hold_pool(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> Vec<GlobalHold> {
+    if ctx.mutable_globals.is_empty() {
+        return Vec::new();
+    }
+    let text = match stmt {
+        ast::Stmt::Let { .. }
+        | ast::Stmt::Assign { .. }
+        | ast::Stmt::Return { .. }
+        | ast::Stmt::Expr { .. }
+        | ast::Stmt::Throw { .. }
+        | ast::Stmt::If { .. } => format!("{stmt:?}"),
+        _ => return Vec::new(),
+    };
+    // G4 round 41: interpolation runs a type's own `to_string` (`g[2] = "{s}"`
+    // with `S.to_string` reassigning `g`), so it counts as a call too.
+    let calls = |t: &str| {
+        t.contains("FnCall {")
+            || t.contains("MethodCall {")
+            || t.contains("PipeExpr {")
+            || t.contains("InterpolatedString {")
+    };
+    // G4 round 40: reading a global whose initializer has not run yet runs
+    // it there, so a global whose initializer calls something counts as a
+    // call (`g + h` with `h`'s initializer reassigning `g`).
+    if !calls(&text)
+        && !ctx.mutable_globals.iter().any(|(name, (_, init))| {
+            text.contains(&format!("Identifier {{ name: {name:?},")) && calls(&format!("{init:?}"))
+        })
+    {
+        return Vec::new();
+    }
+    let mut wanted: Vec<(String, MirType, bool)> = Vec::new();
+    for (name, (ty, _)) in &ctx.mutable_globals {
+        let n = text.matches(&format!("Identifier {{ name: {name:?},")).count();
+        if n == 0 {
+            continue;
+        }
+        let share = is_owned_value_ty(ctx, ty);
+        if !share && retain_for_ty(ty).is_none() {
+            continue;
+        }
+        for _ in 0..n {
+            wanted.push((name.clone(), ty.clone(), share));
+        }
+    }
+    wanted.sort_by(|a, b| a.0.cmp(&b.0));
+    wanted
+        .into_iter()
+        .map(|(name, ty, share)| GlobalHold { name, holder: ctx.alloc_temp(ty), used: false, share })
+        .collect()
 }
 
 /// Calls that read a heap-typed argument and neither store nor free it --
@@ -3990,6 +6731,8 @@ const BORROWING_CALL_ARGS: &[&str] = &[
     // rewrite exists to remove (src's fields would leak once per copy).
     "__kryos_struct_index_clone",
     "__kryos_enum_index_clone",
+    // `a + b` on arrays retains every element for the result (ledger Z28).
+    "kryos_array_concat_owned",
     "len",
     "to_string",
     "println",
@@ -4167,6 +6910,12 @@ const BORROWING_CALL_ARGS: &[&str] = &[
     // reach consume_call_args in the first place -- no entry needed here.)
     "kryos_map_get",
     "kryos_map_get_str",
+    // Ownership round F: the index store's read of the REPLACED element
+    // (`h.v[0] = s` reads the old slot through `kryos_array_get(base, i)`)
+    // only reads; as an unknown callee it disqualified the store's retained
+    // field-read base (`h.v`) from its drop -- one array and its elements
+    // leaked per store into an array field.
+    "kryos_array_get",
     "kryos_map_get_or_empty",
     "kryos_map_get_str_or_empty",
     "kryos_map_has",
@@ -4238,54 +6987,6 @@ const BORROWING_CALL_ARGS: &[&str] = &[
     "kryos_tuple_handle_release_if_ne",
 ];
 
-/// Does `src`'s definition, within this instruction window, match the
-/// "Borrow-to-own" container-get pattern -- `src = call kryos_map_get(_str)`
-/// (a map read whose VALUE type is itself str/array/map) immediately
-/// compensated by a retain call on `src`? Both codegen backends emit this
-/// exact pair (`lower_expr_to_rvalue`'s Map IndexAccess arm) whenever a map's
-/// value type is a container, precisely so the destination independently
-/// owns a reference instead of aliasing the map's own entry. If so, whatever
-/// this value is subsequently `Use`d into inherits that owned reference.
-fn is_retained_container_get(instructions: &[Instruction], src: LocalId) -> bool {
-    const RETAIN_FNS: &[&str] = &[
-        "kryos_string_retain",
-        "kryos_string_retain_opt",
-        "kryos_array_retain",
-        "kryos_array_retain_opt",
-        "kryos_map_retain",
-        "kryos_map_retain_opt",
-        "kryos_fn_retain",
-    ];
-    let mut defined_by_map_get = false;
-    let mut retained = false;
-    for inst in instructions {
-        if let Instruction::Assign { dest, value } = inst {
-            if *dest == src {
-                if let RValue::Call { func, .. } = value {
-                    if is_map_get_fn(func) {
-                        defined_by_map_get = true;
-                    }
-                }
-                // A tuple element read is retained the same way in MIR
-                // (FieldAccess lowering); backends retain struct field reads
-                // themselves, so a MIR retain on a Field temp is the tuple one.
-                if matches!(value, RValue::Field { .. }) {
-                    defined_by_map_get = true;
-                }
-                continue;
-            }
-            if let RValue::Call { func, args } = value {
-                if RETAIN_FNS.contains(&func.as_str())
-                    && args.iter().any(|a| matches!(a, Operand::Local(l) if *l == src))
-                {
-                    retained = true;
-                }
-            }
-        }
-    }
-    defined_by_map_get && retained
-}
-
 /// A runtime call that stores its value argument into a container.
 fn is_container_store_fn(func: &str) -> bool {
     matches!(func, "push" | "kryos_array_set" | "kryos_map_insert" | "kryos_map_insert_str")
@@ -4298,6 +6999,19 @@ fn is_map_get_fn(func: &str) -> bool {
         func,
         "kryos_map_get" | "kryos_map_get_str" | "kryos_map_get_or_empty" | "kryos_map_get_str_or_empty"
     )
+}
+
+/// Ownership round P (L1): a match guard is a statement of its own for its
+/// temporaries. `k if len(s + "y") > 9 => ..` under `return match` left the
+/// concatenation with no release on any path (each arm returns directly).
+fn lower_guard_cond(ctx: &mut LoweringContext, g: &ast::Expr) -> Operand {
+    let inst_mark = ctx.current_instructions.len();
+    let block_mark = ctx.next_block;
+    let locals_mark = ctx.locals.len();
+    let partial_before = ctx.partial_moved_locals.clone();
+    let cond = lower_expr_to_operand(ctx, g);
+    drop_unescaped_str_temps(ctx, inst_mark, block_mark, locals_mark, &partial_before, None);
+    cond
 }
 
 /// Statement-end cleanup for string expression TEMPORARIES (leak fix).
@@ -4332,7 +7046,6 @@ fn is_map_get_fn(func: &str) -> bool {
 /// field, not just the one read) forever after the first field read
 /// anywhere in the function. See `consume_call_args` for the analogous fix
 /// on the "passed as a call argument" side of the same over-eager-move bug.
-
 fn drop_unescaped_str_temps(
     ctx: &mut LoweringContext,
     inst_mark: usize,
@@ -4344,6 +7057,240 @@ fn drop_unescaped_str_temps(
     // passes it; the statement-end caller has no escaping temp (a temp that
     // escapes into a named local disqualifies itself in the walk below).
     escaping: Option<u32>,
+) {
+    drop_unescaped_str_temps_window(
+        ctx,
+        inst_mark,
+        block_mark,
+        locals_mark,
+        partial_moved_before,
+        escaping,
+        None,
+    );
+    // A window that branched is skipped above (its temps need not dominate
+    // its end). The blocks that hold an if / match struct operand's owned copy
+    // (`own.owned_temps`) are cleaned here, one straight-line block at a time.
+    if ctx.next_block != block_mark && !ctx.own.owned_temps.is_empty() {
+        drop_branch_block_temps(ctx, block_mark, locals_mark, partial_moved_before, escaping);
+    }
+    if ctx.next_block != block_mark {
+        drop_join_block_temps(ctx, inst_mark, block_mark, locals_mark, partial_moved_before, escaping);
+    }
+}
+
+/// Ownership model: statement-end cleanup at the JOIN of a branching window.
+/// The window's start block dominates its current (join) block, so a temp
+/// whose every mention sits in those two blocks -- none in a branch, none in
+/// a terminator -- is defined before each of its uses on every path, and the
+/// straight-line analysis applies to the two blocks' instructions read as one
+/// sequence. This releases an owned `if` / `match` value a borrowing consumer
+/// read (`(if c { a } else { b })[0]`: the slot's copy) and the statement's
+/// own temporaries around it (`push([x], if ..)`: the literal receiver), which
+/// the straight-line pass skipped because the statement branched.
+fn drop_join_block_temps(
+    ctx: &mut LoweringContext,
+    inst_mark: usize,
+    block_mark: u32,
+    locals_mark: usize,
+    partial_moved_before: &std::collections::HashSet<u32>,
+    escaping: Option<u32>,
+) {
+    if std::env::var_os("KRYOS_NO_TEMP_DROPS").is_some() || ctx.current_block.0 < block_mark {
+        return;
+    }
+    // The block the window started in: the last finished block below the mark
+    // (see drop_branch_block_temps); every later one is the window's.
+    let Some(start) = ctx.blocks.iter().rposition(|b| b.id.0 < block_mark) else { return };
+    if inst_mark > ctx.blocks[start].instructions.len() {
+        return;
+    }
+    let cand_ids: Vec<LocalId> = ctx.locals[locals_mark..]
+        .iter()
+        .filter(|l| l.name.is_none() && !l.mutable)
+        .map(|l| l.id)
+        .collect();
+    let mut confined: HashSet<u32> = HashSet::new();
+    for id in cand_ids {
+        let sb = &ctx.blocks[start];
+        let elsewhere = sb.instructions[..inst_mark].iter().any(|x| instruction_mentions_local(x, id))
+            || terminator_mentions_local(&sb.terminator, id)
+            || ctx.blocks[start + 1..].iter().any(|b| {
+                b.instructions.iter().any(|x| instruction_mentions_local(x, id))
+                    || terminator_mentions_local(&b.terminator, id)
+            });
+        if !elsewhere {
+            confined.insert(id.0);
+        }
+    }
+    if confined.is_empty() {
+        return;
+    }
+    let mut seq: Vec<Instruction> = ctx.blocks[start].instructions[inst_mark..].to_vec();
+    let head = seq.len();
+    let current = std::mem::take(&mut ctx.current_instructions);
+    seq.extend(current.iter().cloned());
+    let before = seq.len();
+    ctx.current_instructions = seq;
+    let nb = ctx.next_block;
+    drop_unescaped_str_temps_window(ctx, 0, nb, locals_mark, partial_moved_before, escaping, Some(&confined));
+    let seq = std::mem::replace(&mut ctx.current_instructions, current);
+    debug_assert!(seq.len() >= before && seq[head..before].len() == ctx.current_instructions.len());
+    ctx.current_instructions.extend(seq.into_iter().skip(before));
+}
+
+/// Does `inst` mention local `id`? Unmodelled instruction kinds say yes.
+fn instruction_mentions_local(inst: &Instruction, id: LocalId) -> bool {
+    let m = |op: &Operand| matches!(op, Operand::Local(l) if *l == id);
+    match inst {
+        Instruction::Assign { dest, value } => *dest == id || rvalue_mentions_local(value, id),
+        Instruction::Drop { local }
+        | Instruction::ArcRetain { ptr: local }
+        | Instruction::ArcRelease { ptr: local } => *local == id,
+        Instruction::DropIfNe { old, new, .. } => *old == id || m(new),
+        Instruction::StoreField { object, value, .. } => m(object) || m(value),
+        Instruction::Nop | Instruction::DebugLine(_) => false,
+        _ => true,
+    }
+}
+
+fn terminator_mentions_local(t: &Terminator, id: LocalId) -> bool {
+    let m = |op: &Operand| matches!(op, Operand::Local(l) if *l == id);
+    match t {
+        Terminator::Return(Some(op)) => m(op),
+        Terminator::Branch { cond, .. } => m(cond),
+        Terminator::Switch { value, .. } => m(value),
+        Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => false,
+    }
+}
+
+/// Statement-end cleanup for the blocks of a BRANCHING window that hold the
+/// owned copy of an if / match struct operand (A17: `len(match c {..}.name)`).
+///
+/// The straight-line pass bails on a window that created blocks because a
+/// temp defined in one arm need not dominate the window end. A temp whose
+/// every mention sits in ONE block needs no dominance at all: it is defined,
+/// used and released inside that block, which runs as a unit. So each block
+/// that holds a registered copy is run through the same escape analysis, with
+/// its candidates limited to the temps confined to it. This covers the join
+/// block of every position the read can sit in (a short-circuit operand, a
+/// condition, a match subject, one of several reads in a statement, an arm of
+/// another if / match) with no per-consumer code.
+fn drop_branch_block_temps(
+    ctx: &mut LoweringContext,
+    block_mark: u32,
+    locals_mark: usize,
+    partial_moved_before: &std::collections::HashSet<u32>,
+    escaping: Option<u32>,
+) {
+    if std::env::var_os("KRYOS_NO_TEMP_DROPS").is_some() {
+        return;
+    }
+    let has_registered = |insts: &[Instruction], reg: &HashSet<u32>| {
+        insts.iter().any(|i| {
+            matches!(i, Instruction::Assign { dest, value: RValue::Use(_) } if reg.contains(&dest.0))
+        })
+    };
+    // The window's finished blocks are the tail of `ctx.blocks`, back to and
+    // including the block the window started in (the first one below the mark).
+    let mut first = ctx.blocks.len();
+    while first > 0 {
+        first -= 1;
+        if ctx.blocks[first].id.0 < block_mark {
+            break;
+        }
+    }
+    let range: Vec<usize> = (first..ctx.blocks.len()).collect();
+    let mut targets: Vec<Option<usize>> = Vec::new();
+    for &i in &range {
+        if ctx.blocks[i].id.0 >= block_mark && has_registered(&ctx.blocks[i].instructions, &ctx.own.owned_temps) {
+            targets.push(Some(i));
+        }
+    }
+    if ctx.current_block.0 >= block_mark && has_registered(&ctx.current_instructions, &ctx.own.owned_temps) {
+        targets.push(None);
+    }
+    if targets.is_empty() {
+        return;
+    }
+    let cand_ids: Vec<LocalId> = ctx.locals[locals_mark..]
+        .iter()
+        .filter(|l| l.name.is_none() && !l.mutable)
+        .map(|l| l.id)
+        .collect();
+    for target in targets {
+        // Locals mentioned by this block and by no other block of the window.
+        let mut confined: HashSet<u32> = HashSet::new();
+        for &id in &cand_ids {
+            let mut here = false;
+            let mut elsewhere = false;
+            for &i in &range {
+                let b = &ctx.blocks[i];
+                let is_target = target == Some(i);
+                let in_insts = b.instructions.iter().any(|x| instruction_mentions_local(x, id));
+                let in_term = terminator_mentions_local(&b.terminator, id);
+                if is_target {
+                    here |= in_insts;
+                    // A use by the terminator comes after the last instruction.
+                    elsewhere |= in_term;
+                } else {
+                    elsewhere |= in_insts || in_term;
+                }
+            }
+            let in_current = ctx.current_instructions.iter().any(|x| instruction_mentions_local(x, id));
+            if target.is_none() {
+                here |= in_current;
+            } else {
+                elsewhere |= in_current;
+            }
+            if here && !elsewhere {
+                confined.insert(id.0);
+            }
+        }
+        if confined.is_empty() {
+            continue;
+        }
+        match target {
+            None => {
+                let nb = ctx.next_block;
+                drop_unescaped_str_temps_window(
+                    ctx,
+                    0,
+                    nb,
+                    locals_mark,
+                    partial_moved_before,
+                    escaping,
+                    Some(&confined),
+                );
+            }
+            Some(i) => {
+                let block_insts = std::mem::take(&mut ctx.blocks[i].instructions);
+                let saved = std::mem::replace(&mut ctx.current_instructions, block_insts);
+                let nb = ctx.next_block;
+                drop_unescaped_str_temps_window(
+                    ctx,
+                    0,
+                    nb,
+                    locals_mark,
+                    partial_moved_before,
+                    escaping,
+                    Some(&confined),
+                );
+                ctx.blocks[i].instructions = std::mem::replace(&mut ctx.current_instructions, saved);
+            }
+        }
+    }
+}
+
+fn drop_unescaped_str_temps_window(
+    ctx: &mut LoweringContext,
+    inst_mark: usize,
+    block_mark: u32,
+    locals_mark: usize,
+    partial_moved_before: &std::collections::HashSet<u32>,
+    escaping: Option<u32>,
+    // When set, only these locals are drop candidates (the temps confined to
+    // the one block being cleaned; see `drop_branch_block_temps`).
+    confined: Option<&HashSet<u32>>,
 ) {
     // Diagnostic kill-switch (KRYOS_NO_TEMP_DROPS=1) for bisecting runtime
     // faults to this pass without a rebuild.
@@ -4363,6 +7310,17 @@ fn drop_unescaped_str_temps(
     // just never extended to Array/Map, so `map<str, [i64]>` leaked the
     // array contents every loop iteration (measured ~260MB/2M iters) despite
     // the map's own typed free (`kryos_map_free_typed`) working correctly.
+    // A bare `None()` / `Opt::None` has no payload to type, so its temp keeps the
+    // generic enum's own (erased, never "owned") type; it is still a fresh box
+    // of one owner, which a struct literal retains for its field and the temp
+    // must release.
+    let nullary_enum_temp = |l: &MirLocal| -> bool {
+        matches!(l.ty, MirType::Enum(_))
+            && ctx.current_instructions[inst_mark..].iter().any(|i| {
+                matches!(i, Instruction::Assign { dest, value: RValue::EnumVariant { fields, .. } }
+                    if *dest == l.id && fields.is_empty())
+            })
+    };
     let candidates: Vec<LocalId> = ctx.locals[locals_mark..]
         .iter()
         .filter(|l| {
@@ -4370,9 +7328,11 @@ fn drop_unescaped_str_temps(
                 && (matches!(l.ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. } | MirType::Function { .. })
                     || is_owned_struct_ty(ctx, &l.ty)
                     || is_owned_enum_ty(ctx, &l.ty)
-                    || is_owned_tuple_ty(ctx, &l.ty))
+                    || is_owned_tuple_ty(ctx, &l.ty)
+                    || nullary_enum_temp(l))
                 && !l.mutable
                 && escaping != Some(l.id.0)
+                && confined.is_none_or(|c| c.contains(&l.id.0))
         })
         .map(|l| l.id)
         .collect();
@@ -4412,6 +7372,10 @@ fn drop_unescaped_str_temps(
             // value itself is handled by the per-candidate walk below, which
             // treats it as the escape it is.
             | Instruction::StoreField { .. }
+            // `let h = shared x` retains `h` (`ptr` is always a `shared`
+            // handle, never one of the candidate temps below).
+            | Instruction::ArcRetain { .. }
+            | Instruction::ArcRelease { .. }
             | Instruction::Nop
             | Instruction::DebugLine(_) => {}
             _ => return,
@@ -4535,6 +7499,8 @@ fn drop_unescaped_str_temps(
                     // A fresh closure value (its env is a new arc block).
                     // Captures or not, a closure value is a fresh env block.
                     RValue::Closure { .. } => matches!(cand_ty, MirType::Function { .. }),
+                    // A copy read out of a `shared` handle took its own reference.
+                    RValue::Deref { .. } => ctx.owned_deref_temps.contains(&id.0),
                     RValue::Call { func, .. } => {
                         func == "to_string"
                             || func == "kryos_string_concat"
@@ -4553,6 +7519,9 @@ fn drop_unescaped_str_temps(
                             // items: push(self.items, s), .. }` -- which dups
                             // the array -- leaked a reference per call.
                             || (func == "push" && matches!(cand_ty, MirType::Array(_, _)))
+                            // A discarded `pop(xs)` statement: the popped element
+                            // left the array, so this temp is its only owner.
+                            || (func == "pop" && !ctx.user_fn_names.contains(func))
                             // `id` IS the map-get destination itself (the
                             // Borrow-to-own temp from `lower_expr_to_rvalue`'s
                             // Map IndexAccess arm), immediately followed in
@@ -4564,7 +7533,7 @@ fn drop_unescaped_str_temps(
                             // `Use(Local(src))` two-hop alias case below), so
                             // it owns exactly what it holds.
                             || (is_map_get_fn(func)
-                                && is_retained_container_get(
+                                && own::retained_read(
                                     &ctx.current_instructions[inst_mark..],
                                     id,
                                 ))
@@ -4583,6 +7552,18 @@ fn drop_unescaped_str_temps(
                                 .func_ret_types
                                 .get(func.as_str())
                                 .is_some_and(|rt| !is_copy_type(ctx, rt))
+                            // A closure called by its lambda name (`f()` on a
+                            // known `let f = || cap`) hands back an owned
+                            // result like any call; its recorded return type
+                            // can be the i64 default, so the temp's own
+                            // (counted) type decides.
+                            || (func.starts_with("__lambda_")
+                                && (matches!(cand_ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. })
+                                    // A struct / enum / tuple result is a fresh owner too
+                                    // (ownership round C, OC-4: `f().items[0]`).
+                                    || is_owned_struct_ty(ctx, &cand_ty)
+                                    || is_owned_enum_ty(ctx, &cand_ty)
+                                    || is_owned_tuple_ty(ctx, &cand_ty)))
                     }
                     // A CLOSURE call (`f(i)`) and a DYN method call
                     // (`obj.label()`) hand back an owned reference exactly
@@ -4606,7 +7587,25 @@ fn drop_unescaped_str_temps(
                     // for exactly this reason), so `id` is now the sole
                     // holder of that retained reference, not a bare alias.
                     RValue::Use(Operand::Local(src)) => {
-                        is_retained_container_get(&ctx.current_instructions[inst_mark..], *src)
+                        // The operand copy of an if / match struct slot whose
+                        // every branch handed the slot a fresh struct: this
+                        // temp is its sole owner, like a call result.
+                        ctx.own.owned_temps.contains(&id.0)
+                            || own::retained_read(&ctx.current_instructions[inst_mark..], *src)
+                            // The operand copy of an owned temporary (a block value
+                            // `{ .. a }` shared for the block, ownership round C,
+                            // OC-3): the source escapes into this copy below, so
+                            // the copy is the owner -- when it is the source's
+                            // only copy in the window.
+                            || (ctx.own.owned_temps.contains(&src.0)
+                                && ctx.current_instructions[inst_mark..]
+                                    .iter()
+                                    .filter(|i| {
+                                        matches!(i, Instruction::Assign { value: RValue::Use(Operand::Local(s2)), .. }
+                                            if s2 == src)
+                                    })
+                                    .count()
+                                    == 1)
                     }
                     _ => false,
                 };
@@ -4768,7 +7767,11 @@ fn drop_unescaped_str_temps(
                         if shared && container_store {
                             continue;
                         }
-                        if !(ctx.user_fn_names.contains(func) && !ctx.builtin_fn_names.contains(func)) {
+                        // A deep clone only reads its source.
+                        if matches!(func.as_str(), "__kryos_struct_index_clone" | "__kryos_enum_index_clone") {
+                            continue;
+                        }
+                        if !ctx.user_fn_names.contains(func) || ctx.builtin_fn_names.contains(func) {
                             continue 'cand;
                         }
                         continue;
@@ -4831,17 +7834,22 @@ fn drop_unescaped_str_temps(
                                     && mentions(&args[2], id)
                                     && !mentions(&args[0], id)
                                     && !mentions(&args[1], id)));
+                        // The deep-clone markers only READ their source; the clone
+                        // is an independent value (see BORROWING_CALL_ARGS).
+                        let clone_read = matches!(
+                            func.as_str(),
+                            "__kryos_struct_index_clone" | "__kryos_enum_index_clone"
+                        );
                         if matches!(cand_ty, MirType::Struct(_))
                             && !shared_store
+                            && !clone_read
                             && (func == "push"
-                                || !(ctx.user_fn_names.contains(func)
-                                    && !ctx.builtin_fn_names.contains(func)))
+                                || !ctx.user_fn_names.contains(func)
+                                || ctx.builtin_fn_names.contains(func))
                         {
                             continue 'cand;
                         }
-                        if matches!(cand_ty, MirType::Struct(_)) && shared_store {
-                            true
-                        } else
+                        if (matches!(cand_ty, MirType::Struct(_)) && shared_store)
                         // NOTE: a USER function call is deliberately NOT treated
                         // as borrowing here, even though `consume_call_args`
                         // leaves the caller owning a NAMED heap argument.
@@ -4857,7 +7865,7 @@ fn drop_unescaped_str_temps(
                         // is worse than the leak this dropped temp was fixing,
                         // so the temp stays alive; closing the leak needs the
                         // struct literal to retain str fields first.
-                        if BORROWING_CALL_ARGS.contains(&func.as_str())
+                            || BORROWING_CALL_ARGS.contains(&func.as_str())
                             // `push` RETAINS a heap value argument for the
                             // array's own share (see the push_like path in
                             // `consume_call_args`), so the caller's temp still
@@ -4871,7 +7879,14 @@ fn drop_unescaped_str_temps(
                             // reference: an array built by push in a loop --
                             // which is how most of the stdlib builds arrays --
                             // never freed its elements.
-                            || func == "push"
+                            // Ownership round P (MS-1): only when that retain is
+                            // really in this window. A push written straight into
+                            // a join slot (a match arm, a `{ push(..) }` value)
+                            // skipped consume_call_args: the array took the temp's
+                            // own reference, so dropping it freed a live element.
+                            || (func == "push"
+                                && (mentions(&args[0], id)
+                                    || own::retains(&ctx.current_instructions[inst_mark..], id)))
                             // A USER function BORROWS its Str/Array/Map
                             // arguments -- the same contract consume_call_args
                             // already applies, which is why a NAMED heap local
@@ -4914,6 +7929,18 @@ fn drop_unescaped_str_temps(
                 // appearing as the object/index of some OTHER instruction's
                 // read.)
                 RValue::Index { object, index } => mentions(object, id) || mentions(index, id),
+                // G4 round 42: a str KEY of a map literal is copied by the insert
+                // (`kryos_map_insert_str` stores `kryos_string_new` of its text on
+                // both backends), so the temp keeps its own and drops it here:
+                // `{"z" + to_string(i): 3}` leaked the key text per execution. A
+                // temp that is also a VALUE of the literal is moved in (escape).
+                RValue::Map(entries)
+                    if matches!(cand_ty, MirType::Str)
+                        && entries.iter().any(|(k, _)| mentions(k, id))
+                        && !entries.iter().any(|(_, v)| mentions(v, id)) =>
+                {
+                    true
+                }
                 // A struct literal DUPS an ARRAY field -- both backends emit
                 // `kryos_array_dup(val, elem_kind)` so the struct owns an
                 // independent copy (the spawn-isolation contract) -- which
@@ -4955,7 +7982,20 @@ fn drop_unescaped_str_temps(
                         .get(sn.as_str())
                         .and_then(|fs| fs.iter().find(|(n, _)| n == field).map(|(_, t)| t.clone()));
                     match fty {
-                        Some(MirType::Struct(_)) | Some(MirType::Enum(_)) | None => continue 'cand,
+                        // ...unless the consumer took its own owner of the
+                        // alias in this window (`let q = t.k`, `h.k = t.k`
+                        // share it): the temp then only lends the value.
+                        Some(MirType::Struct(_)) | Some(MirType::Enum(_)) => {
+                            let shared = ctx.current_instructions[inst_mark..].iter().any(|i| {
+                                matches!(i, Instruction::Assign { value: RValue::Call { func: f2, args: a2 }, .. }
+                                    if f2 == STRUCT_SHARE_FN && a2.len() == 1 && mentions(&a2[0], *dest))
+                            });
+                            if !shared {
+                                continue 'cand;
+                            }
+                            true
+                        }
+                        None => continue 'cand,
                         Some(_) => true,
                     }
                 }
@@ -5161,7 +8201,19 @@ fn drop_unescaped_str_temps(
             // The release protocol only conflicts with a read it takes part
             // in; `acc = p.tags[0]` releases `acc`, not the `p.tags` temp,
             // which leaked a reference per assignment.
+            // `slot[0] = mks().items`: the read is the value of a container
+            // store that retained it for the container, and the slot's
+            // release only compares it -- the read keeps its own reference.
+            let stored_with_retain = ctx.current_instructions[inst_mark..].iter().any(|i| {
+                matches!(i, Instruction::Assign { value: RValue::Call { func, args }, .. }
+                    if matches!(func.as_str(), "kryos_array_set" | "kryos_map_insert" | "kryos_map_insert_str")
+                        && args.len() == 3 && mentions(&args[2], id))
+            }) && ctx.current_instructions[inst_mark..].iter().any(|i| {
+                    matches!(i, Instruction::Assign { value: RValue::Call { func, args }, .. }
+                        if func.contains("_retain") && args.len() == 1 && mentions(&args[0], id))
+                });
             let in_release_protocol = window_has_release_protocol
+                && !stored_with_retain
                 && ctx.current_instructions[inst_mark..].iter().any(|i| match i {
                     Instruction::DropIfNe { old, new, .. } => *old == id || mentions(new, id),
                     Instruction::Assign { value: RValue::Call { func, args }, .. }
@@ -5179,8 +8231,23 @@ fn drop_unescaped_str_temps(
             // corruption, caught by the pinned alias-refcount output. Item 54
             // only needs the pure intermediates dropped, and those take the
             // `owns` path above, not this one.
-            if (is_str_field && !window_has_store_field)
-                || (is_container_field && !window_has_store_field && !in_release_protocol)
+            // Ownership rounds C / R: the hold-back applies only to the field
+            // store's own old-value read (an argument of its `release_if_ne`
+            // pair). Any other field read -- of another struct (`h.xs = g.xs`)
+            // or of the struct being stored into (`h.s = h.s + "x"`,
+            // `h.n = len(h.s + "y")`, round R leak L-2: one str per execution)
+            // -- is a retained read the store's pair does not balance, so it is
+            // released like any other.
+            let protocol_arg = ctx.current_instructions[inst_mark..].iter().any(|i| match i {
+                Instruction::DropIfNe { old, new, .. } => *old == id || mentions(new, id),
+                Instruction::Assign { value: RValue::Call { func, args }, .. } if func.ends_with("_release_if_ne") => {
+                    args.iter().any(|a| mentions(a, id))
+                }
+                _ => false,
+            });
+            let held_by_store = window_has_store_field && protocol_arg;
+            if (is_str_field && !held_by_store)
+                || (is_container_field && !held_by_store && !in_release_protocol)
             {
                 to_drop.push(id);
             }
@@ -5240,17 +8307,68 @@ fn drop_unescaped_str_temps(
         if ctx.dropped_locals.contains(&id.0) {
             continue;
         }
+        // A consumer that releases an owned temp itself (the try-edge release
+        // in `emit`, a for-loop iterable) emits its Drop without
+        // recording it in `dropped_locals`.
+        if ctx.current_instructions[inst_mark..]
+            .iter()
+            .any(|i| matches!(i, Instruction::Drop { local } if *local == id))
+        {
+            continue;
+        }
         drop_tag(ctx, "str-temp-drop");
         ctx.emit(Instruction::Drop { local: id });
         ctx.dropped_locals.insert(id.0);
     }
 }
 
-/// Does every value-producing branch of `e` yield a FRESH value -- a call
-/// result, a literal, or a concatenation -- rather than an existing binding
-/// that someone else owns? A diverging branch (`return` / `throw`) counts.
-fn branch_value_is_fresh(e: &ast::Expr) -> bool {
-    branch_value_is_fresh_in(e, &HashMap::<String, ()>::new(), &|_| false)
+/// The retain function for a bare name that reads a str / array / map /
+/// closure global (no local of that name in view).
+fn global_arm_retain(ctx: &LoweringContext, name: &str) -> Option<&'static str> {
+    if find_local_by_name(ctx, name).is_some() {
+        return None;
+    }
+    ctx.mutable_globals.get(name).and_then(|(t, _)| retain_for_ty(t))
+}
+
+/// G4 round 39: a match arm whose whole body is a bare str / array / map /
+/// closure global (`match k { 0 => g, _ => fresh() }`): the result slot takes
+/// a reference of its own, so the slot is owned in every arm and the `let`
+/// (or argument) holding it can release it. The arm left a borrowed value
+/// beside the fresh ones, and the fresh ones leaked.
+fn retain_global_arm(ctx: &mut LoweringContext, body: &ast::Expr, val: &Operand) {
+    let Operand::Local(t) = val else { return };
+    let Some(name) = arm_tail_name(body) else { return };
+    let Some(rf) = global_arm_retain(ctx, name) else { return };
+    let sink = ctx.alloc_temp(MirType::I64);
+    ctx.emit(Instruction::Assign {
+        dest: sink,
+        value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(*t)] },
+    });
+}
+
+/// The bare name a match arm's value is: the arm itself (`0 => g`) or the
+/// tail of its block (`0 => { let t = k  g }`, G4 round 40), unless the
+/// block binds that name itself (then the tail is the block's own local).
+fn arm_tail_name(body: &ast::Expr) -> Option<&str> {
+    match body {
+        ast::Expr::Identifier { name, .. } => Some(name.as_str()),
+        ast::Expr::Block { block, .. } => {
+            let Some((ast::Stmt::Expr { expr, .. }, rest)) = block.stmts.split_last() else {
+                return None;
+            };
+            let name = arm_tail_name(expr)?;
+            let quoted = format!("{name:?}");
+            let shadows = rest.iter().any(|s| match s {
+                ast::Stmt::Let { name: n, pattern, .. } => {
+                    n == name || pattern.as_ref().is_some_and(|p| format!("{p:?}").contains(&quoted))
+                }
+                _ => false,
+            });
+            if shadows { None } else { Some(name) }
+        }
+        _ => None,
+    }
 }
 
 /// Is `e` a place rooted at a NAMED variable -- a local or a mutable global
@@ -5274,7 +8392,7 @@ fn return_per_branch(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast::St
                 then_block,
                 elif_clauses: vec![],
                 else_block: Some(else_block),
-                span: span.clone(),
+                span: *span,
             })
         }
         ast::Expr::MatchExpr { subject, arms, span } => {
@@ -5283,21 +8401,21 @@ fn return_per_branch(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast::St
                 let block = match a.body.as_ref() {
                     ast::Expr::Block { block, .. } => block.clone(),
                     other => ast::Block {
-                        stmts: vec![ast::Stmt::Expr { expr: other.clone(), span: a.span.clone() }],
-                        span: a.span.clone(),
+                        stmts: vec![ast::Stmt::Expr { expr: other.clone(), span: a.span }],
+                        span: a.span,
                     },
                 };
                 let block = block_returning(ctx, &block)?;
                 out.push(ast::MatchArm {
                     pattern: a.pattern.clone(),
                     guard: a.guard.clone(),
-                    body: Box::new(ast::Expr::Block { block, span: a.span.clone() }),
-                    span: a.span.clone(),
+                    body: Box::new(ast::Expr::Block { block, span: a.span }),
+                    span: a.span,
                 });
             }
             Some(ast::Stmt::Expr {
-                expr: ast::Expr::MatchExpr { subject: subject.clone(), arms: out, span: span.clone() },
-                span: span.clone(),
+                expr: ast::Expr::MatchExpr { subject: subject.clone(), arms: out, span: *span },
+                span: *span,
             })
         }
         _ => None,
@@ -5307,12 +8425,21 @@ fn return_per_branch(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast::St
 /// `b` with its tail value returned (see `return_per_branch`).
 fn block_returning(ctx: &mut LoweringContext, b: &ast::Block) -> Option<ast::Block> {
     let (last, init) = b.stmts.split_last()?;
+    // G4 R49-1: a nested value block (`{ { push([1], 2) } }`) returns its own
+    // tail; nothing runs after that `return`, so its statements join this
+    // block's (the per-branch return rules then see the innermost tail).
+    if let ast::Stmt::Expr { expr: ast::Expr::Block { block: inner, .. }, .. } = last {
+        let inner = block_returning(ctx, inner)?;
+        let mut stmts = init.to_vec();
+        stmts.extend(inner.stmts);
+        return Some(ast::Block { stmts, span: b.span });
+    }
     let last = match last {
         ast::Stmt::Expr { expr, span } => {
             if matches!(infer_expr_type(ctx, expr), MirType::Void) {
                 return None;
             }
-            ast::Stmt::Return { value: Some(expr.clone()), span: span.clone() }
+            ast::Stmt::Return { value: Some(expr.clone()), span: *span }
         }
         ast::Stmt::Return { .. } | ast::Stmt::Throw { .. } => last.clone(),
         ast::Stmt::If { condition, then_block, elif_clauses, else_block, span } => {
@@ -5325,14 +8452,14 @@ fn block_returning(ctx: &mut LoweringContext, b: &ast::Block) -> Option<ast::Blo
                 then_block: block_returning(ctx, then_block)?,
                 elif_clauses: elifs,
                 else_block: Some(block_returning(ctx, else_block.as_ref()?)?),
-                span: span.clone(),
+                span: *span,
             }
         }
         _ => return None,
     };
     let mut stmts = init.to_vec();
     stmts.push(last);
-    Some(ast::Block { stmts, span: b.span.clone() })
+    Some(ast::Block { stmts, span: b.span })
 }
 
 /// Is `e` a field or element READ out of a temporary (`mk(i).t`,
@@ -5366,11 +8493,52 @@ fn fn_value_owned(ctx: &LoweringContext, e: &ast::Expr) -> bool {
         ast::Expr::FieldAccess { .. } => !is_variant_expr(ctx, e),
         ast::Expr::FnCall { .. } | ast::Expr::MethodCall { .. } | ast::Expr::StaticMethodCall { .. } => true,
         ast::Expr::IfExpr { then_branch, else_branch, .. } => {
-            tail_owned(then_branch) && else_branch.as_ref().is_some_and(|b| tail_owned(b))
+            tail_owned(then_branch) && else_branch.as_ref().is_some_and(&tail_owned)
         }
         ast::Expr::MatchExpr { arms, .. } => arms.iter().all(|a| fn_value_owned(ctx, &a.body)),
         ast::Expr::Block { block, .. } => tail_owned(block),
         _ => false,
+    }
+}
+
+/// Is `e` a field or element READ of a struct / enum / tuple value -- out of a
+/// temporary or a named place (`arr[0]`, `h.s`, `t.0`)? A join slot such a
+/// branch fills takes a reference of its own (share_temp_read_tail), so every
+/// path hands the slot an owned value and the slot is an owned temporary for
+/// every consumer (ownership round B, OB-1: a mixed `if c { mk() } else
+/// { arr[0] }` slot was owned on one path only; a literal consumer took the
+/// element without a reference and freed it twice). A map read is left out:
+/// a missing key reads a fresh default.
+fn is_value_read(ctx: &LoweringContext, e: &ast::Expr) -> bool {
+    if is_temp_read(ctx, e) {
+        return true;
+    }
+    match e {
+        ast::Expr::FieldAccess { .. } => !is_variant_expr(ctx, e),
+        ast::Expr::IndexAccess { object, .. } => matches!(named_place_ty(ctx, object), Some(MirType::Array(..))),
+        _ => false,
+    }
+}
+
+/// The type of a named place (`x`, `x.f`, `x[i].f`, a mutable global), read
+/// from the locals and the struct definitions; None for anything else.
+fn named_place_ty(ctx: &LoweringContext, e: &ast::Expr) -> Option<MirType> {
+    match e {
+        ast::Expr::Identifier { name, .. } => match visible_local(ctx, name) {
+            Some(l) => Some(l.ty.clone()),
+            None => ctx.mutable_globals.get(name.as_str()).map(|(t, _)| t.clone()),
+        },
+        ast::Expr::FieldAccess { object, field, .. } => match named_place_ty(ctx, object)? {
+            MirType::Struct(sn) => {
+                ctx.struct_defs.get(&sn)?.iter().find(|(f, _)| f == field).map(|(_, t)| t.clone())
+            }
+            _ => None,
+        },
+        ast::Expr::IndexAccess { object, .. } => match named_place_ty(ctx, object)? {
+            MirType::Array(el, _) => Some(*el),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -5381,7 +8549,8 @@ fn share_temp_read_tail(ctx: &mut LoweringContext, tail: &ast::Expr, result: Loc
     let fn_field = matches!(ty, MirType::Function { .. })
         && matches!(tail, ast::Expr::FieldAccess { .. })
         && !is_variant_expr(ctx, tail);
-    if !fn_field && !is_temp_read(ctx, tail) {
+    let value_read = is_owned_value_ty(ctx, &ty) && is_value_read(ctx, tail);
+    if !fn_field && !value_read && !is_temp_read(ctx, tail) {
         return;
     }
     if matches!(ty, MirType::Function { .. }) {
@@ -5414,12 +8583,27 @@ fn is_variant_expr(ctx: &LoweringContext, e: &ast::Expr) -> bool {
             if ctx.enum_defs.contains_key(name.as_str()) && find_local_by_name(ctx, name).is_none()))
 }
 
+/// Two field places written the same way: `a.b.c` and `a.b.c` (a plain name
+/// followed by field reads, nothing that evaluates anything twice).
+fn same_field_place(a: &ast::Expr, b: &ast::Expr) -> bool {
+    match (a, b) {
+        (ast::Expr::Identifier { name: n1, .. }, ast::Expr::Identifier { name: n2, .. }) => n1 == n2,
+        (
+            ast::Expr::FieldAccess { object: o1, field: f1, .. },
+            ast::Expr::FieldAccess { object: o2, field: f2, .. },
+        ) => f1 == f2 && same_field_place(o1, o2),
+        _ => false,
+    }
+}
+
 fn rooted_at_local(ctx: &LoweringContext, e: &ast::Expr) -> bool {
     match e {
         ast::Expr::Identifier { name, .. } => {
             find_local_by_name(ctx, name).is_some() || ctx.mutable_globals.contains_key(name.as_str())
         }
         ast::Expr::FieldAccess { object, .. } | ast::Expr::IndexAccess { object, .. } => rooted_at_local(ctx, object),
+        // `(*h).f`: a field of the value the arc holds, a named place like `h.f`.
+        ast::Expr::Deref { inner, .. } => rooted_at_local(ctx, inner),
         _ => false,
     }
 }
@@ -5436,6 +8620,26 @@ fn pattern_binds(p: &ast::Pattern, name: &str) -> bool {
         ast::Pattern::Or { patterns, .. } => patterns.iter().any(|e| pattern_binds(e, name)),
         _ => false,
     }
+}
+
+/// A bare mutable-global name (no local of that name in view) holding an owned
+/// struct, read as an if / match branch value. The read is an alias of the
+/// slot's value, so the branch shares it into the hidden result slot exactly as
+/// it does a named outer local (take_tail_identifier / arm_names_outer_owned_struct):
+/// the slot then owns a reference of its own in every branch.
+fn is_owned_global_struct_ident(ctx: &LoweringContext, name: &str) -> bool {
+    find_local_by_name(ctx, name).is_none()
+        && ctx
+            .mutable_globals
+            .get(name)
+            .is_some_and(|(t, _)| is_owned_struct_ty(ctx, t))
+}
+
+/// Same for a struct, enum or tuple global: the branch value is an alias of the
+/// slot's, and the result slot takes a share of its own.
+fn is_owned_global_value_ident(ctx: &LoweringContext, name: &str) -> bool {
+    find_local_by_name(ctx, name).is_none()
+        && ctx.mutable_globals.get(name).is_some_and(|(t, _)| is_owned_value_ty(ctx, t))
 }
 
 /// Does every value-producing branch of struct-valued `e` hand the if/match
@@ -5473,12 +8677,28 @@ fn struct_value_owned(ctx: &LoweringContext, e: &ast::Expr) -> bool {
         match b.stmts.last() {
             Some(ast::Stmt::Expr { expr: ast::Expr::Identifier { name, .. }, .. }) => {
                 // A name the block binds itself shadows the one it resolves to.
-                !b.stmts.iter().any(|s| matches!(s, ast::Stmt::Let { name: n, pattern, .. }
-                    if n == name || pattern.as_ref().is_some_and(|p| pattern_binds(p, name))))
-                    && tail_ident_owned(ctx, name)
+                let binds_name = b.stmts.iter().any(|s| matches!(s, ast::Stmt::Let { name: n, pattern, .. }
+                    if n == name || pattern.as_ref().is_some_and(|p| pattern_binds(p, name))));
+                if binds_name {
+                    // `{ let t = mkp(i)  t }`: the block's own local, moved into
+                    // the slot as the tail. It owns exactly what its initializer
+                    // produced, so it is owned when the initializer is.
+                    return b.stmts.iter().rev().find_map(|s| match s {
+                        ast::Stmt::Let { name: n, pattern: None, value: Some(v), .. } if n == name => {
+                            Some(struct_value_owned(ctx, v))
+                        }
+                        _ => None,
+                    }) == Some(true);
+                }
+                tail_ident_owned(ctx, name) || is_owned_global_struct_ident(ctx, name)
             }
             Some(ast::Stmt::Expr { expr, .. }) => struct_value_owned(ctx, expr),
             Some(ast::Stmt::Return { .. }) | Some(ast::Stmt::Throw { .. }) => true,
+            // Ownership round H (leak): a trailing `if` statement is the block's value
+            // (`{ if c { a } else { mk(i) } }`), owned when every branch is.
+            Some(ast::Stmt::If { then_block, elif_clauses, else_block: Some(eb), .. }) => {
+                block_owned(ctx, then_block) && elif_clauses.iter().all(|(_, b)| block_owned(ctx, b)) && block_owned(ctx, eb)
+            }
             _ => false,
         }
     }
@@ -5493,7 +8713,9 @@ fn struct_value_owned(ctx: &LoweringContext, e: &ast::Expr) -> bool {
                 // A bare outer name is shared into the slot (see
                 // arm_names_outer_owned_struct); one the pattern binds is not.
                 return !pattern_binds(&a.pattern, name)
-                    && (ident_owned(ctx, name) || tail_ident_owned(ctx, name));
+                    && (ident_owned(ctx, name)
+                        || tail_ident_owned(ctx, name)
+                        || is_owned_global_struct_ident(ctx, name));
             }
             !tail_ident(&a.body).is_some_and(|n| pattern_binds(&a.pattern, n)) && struct_value_owned(ctx, &a.body)
         }),
@@ -5507,13 +8729,17 @@ fn struct_value_owned(ctx: &LoweringContext, e: &ast::Expr) -> bool {
         // owned" kept the clone the `let` makes and never released the slot:
         // `let r = if c { q } else { mk(i) }` leaked one struct per run.
         ast::Expr::FnCall { .. } | ast::Expr::MethodCall { .. } | ast::Expr::StaticMethodCall { .. } => true,
-        // A read of a temporary: the branch shares it (share_temp_read_tail).
-        e if is_temp_read(ctx, e) => true,
+        // A read of a temporary or a named place: the branch shares it
+        // (share_temp_read_tail).
+        e if is_value_read(ctx, e) => true,
         _ => false,
     }
 }
 
-/// `branch_value_is_fresh`, also counting a nullary enum variant (`E.B`)
+/// Does every value-producing branch of `e` yield a FRESH value -- a call
+/// result, a literal, or a concatenation -- rather than an existing binding
+/// that someone else owns? A diverging branch (`return` / `throw`) counts.
+/// Also counts a nullary enum variant (`E.B`)
 /// as fresh -- it carries nothing to own -- and a value `temp_read` accepts
 /// (a read of a temporary, which the branch shares: share_temp_read_tail).
 fn branch_value_is_fresh_in<V>(
@@ -5522,16 +8748,26 @@ fn branch_value_is_fresh_in<V>(
     temp_read: &dyn Fn(&ast::Expr) -> bool,
 ) -> bool {
     let branch_value_is_fresh = |x: &ast::Expr| branch_value_is_fresh_in(x, enums, temp_read);
-    let block_fresh = |b: &ast::Block| -> bool {
+    fn block_fresh<V>(b: &ast::Block, enums: &HashMap<String, V>, temp_read: &dyn Fn(&ast::Expr) -> bool) -> bool {
         match b.stmts.last() {
             // A bare-identifier tail hands the result an owned reference
             // (moved, or retained -- see take_tail_identifier).
             Some(ast::Stmt::Expr { expr: ast::Expr::Identifier { .. }, .. }) => true,
             Some(ast::Stmt::Expr { expr, .. }) => branch_value_is_fresh_in(expr, enums, temp_read),
             Some(ast::Stmt::Return { .. }) | Some(ast::Stmt::Throw { .. }) => true,
+            // G4 R50-4: a nested `if` as the tail (`if c { if d { [i] } else
+            // { a } } else { a }`) is fresh when each of its branches is: the
+            // `let` took a second reference on top of the branch's own, and
+            // the value leaked every evaluation.
+            Some(ast::Stmt::If { then_block, elif_clauses, else_block, .. }) => {
+                block_fresh(then_block, enums, temp_read)
+                    && elif_clauses.iter().all(|(_, eb)| block_fresh(eb, enums, temp_read))
+                    && else_block.as_ref().is_some_and(|eb| block_fresh(eb, enums, temp_read))
+            }
             _ => false,
         }
-    };
+    }
+    let block_fresh = |b: &ast::Block| -> bool { block_fresh(b, enums, temp_read) };
     match e {
         ast::Expr::FieldAccess { object, .. }
             if matches!(object.as_ref(), ast::Expr::Identifier { name, .. } if enums.contains_key(name.as_str())) =>
@@ -5550,7 +8786,19 @@ fn branch_value_is_fresh_in<V>(
         ast::Expr::IfExpr { then_branch, else_branch, .. } => {
             block_fresh(then_branch) && else_branch.as_ref().is_some_and(block_fresh)
         }
-        ast::Expr::MatchExpr { arms, .. } => arms.iter().all(|a| branch_value_is_fresh(&a.body)),
+        // A bare outer name as an arm body hands the slot an owned value like a
+        // block-tail name (shared by arm_names_outer_owned_struct, or moved);
+        // a name the arm's own pattern binds stays a borrow of the subject.
+        // Counting it not fresh kept the slot's reference unreleased: one
+        // enum / tuple leaked per `let e = match .. { 0 => el, _ => el }`
+        // (ownership round A, OA-5).
+        ast::Expr::MatchExpr { arms, .. } => {
+            temp_read(e)
+                || arms.iter().all(|a| match a.body.as_ref() {
+                    ast::Expr::Identifier { name, .. } => !pattern_binds(&a.pattern, name),
+                    body => branch_value_is_fresh(body),
+                })
+        }
         ast::Expr::Block { block, .. } => block_fresh(block),
         e if temp_read(e) => true,
         _ => false,
@@ -5609,6 +8857,27 @@ fn destructure_tuple_let(
                 });
                 destructure_tuple_let(ctx, inner_local, &elem_ty, inner, outer_mut, owned);
             }
+            // G4 round 11: a struct sub-pattern (`let (H { s, n }, x) = ..`)
+            // bound nothing, so `s`/`n` read their zero value. Its fields are
+            // bound as borrows of the element (the tuple is not owned here:
+            // `simple_pats` excludes struct patterns).
+            ast::Pattern::Struct { name: sname, fields, .. } => {
+                let elem = ctx.alloc_temp(elem_ty.clone());
+                if !is_copy_type(ctx, &elem_ty) {
+                    ctx.borrowed_locals.insert(elem.0);
+                }
+                ctx.emit(Instruction::Assign {
+                    dest: elem,
+                    value: RValue::Field { object: Operand::Local(src), field: idx.to_string() },
+                });
+                let resolved = match (&elem_ty, sname.is_empty()) {
+                    (_, false) => sname.clone(),
+                    (MirType::Struct(n), true) => n.clone(),
+                    _ => String::new(),
+                };
+                let mut acc = None;
+                bind_struct_pattern(ctx, elem, &resolved, fields, &mut acc);
+            }
             _ => {}
         }
     }
@@ -5626,12 +8895,42 @@ fn destructure_tuple_let(
 /// which frees the buffer but not the elements -- one leaked element per
 /// overwrite. Rewrite those calls to the element-aware release. Runs last, so
 /// every pass that matches the `_release_if_ne` suffix sees the same shape.
-fn type_array_releases(blocks: &mut [BasicBlock], locals: &[MirLocal]) {
+/// Whether an array element type is, or nests, a `@copy` struct.
+fn holds_copy_struct(elem: &MirType, copy_structs: &HashSet<String>) -> bool {
+    match elem {
+        MirType::Struct(n) => copy_structs.contains(n.as_str()),
+        MirType::Array(inner, _) => holds_copy_struct(inner, copy_structs),
+        MirType::Tuple(es) => es.iter().any(|e| holds_copy_struct(e, copy_structs)),
+        _ => false,
+    }
+}
+
+fn type_array_releases(blocks: &mut [BasicBlock], locals: &[MirLocal], copy_structs: &HashSet<String>) {
     for block in blocks.iter_mut() {
-        for inst in block.instructions.iter_mut() {
+        for i in 0..block.instructions.len() {
+            let inst = &mut block.instructions[i];
             let Instruction::Assign { value: RValue::Call { func, args }, .. } = inst else {
                 continue;
             };
+            // A replaced map: `kryos_map_release_if_ne` frees the map untyped,
+            // leaving its str keys and heap values behind (`m = {"k": 1}` in a
+            // loop leaked both keys of every old map). The backends' typed map
+            // drop knows the key / value kinds.
+            if func == "kryos_map_release_if_ne" && args.len() == 2 {
+                if let Operand::Local(old) = &args[0] {
+                    if let Some(ty @ MirType::Map { .. }) = locals.iter().find(|l| l.id == *old).map(|l| &l.ty) {
+                        let (old, new_op, ty) = (*old, args[1].clone(), ty.clone());
+                        *inst = Instruction::DropIfNe {
+                            old,
+                            new: new_op,
+                            ty,
+                            retained_by_store: false,
+                            via_map: false,
+                        };
+                    }
+                }
+                continue;
+            }
             if func != "kryos_array_release_if_ne" || args.len() != 2 {
                 continue;
             }
@@ -5640,7 +8939,15 @@ fn type_array_releases(blocks: &mut [BasicBlock], locals: &[MirLocal]) {
             // both backends, so the backend's type-directed drop releases the
             // old array (and the tuples it holds) unless it is the new handle.
             if let Some(ty @ MirType::Array(elem, _)) = locals.iter().find(|l| l.id == *old).map(|l| &l.ty) {
-                if tuple_array_elem_releasable(elem) {
+                // `@copy` structs keep the no-op drop model: their values
+                // are copied on read and stored without an owner count
+                // (`push(active, interval)` of a `@copy` param, a shifted
+                // `a[k] = a[k - 1]`), so one box can sit in several slots.
+                // Releasing such elements on overwrite freed boxes still in
+                // use: the self-host `ra_linear_scan_with_calls`
+                // (`active = new_active` over `[LiveInterval]`) crashed
+                // stage-1 on elf.kry / coff.kry (rc=139).
+                if array_overwrite_elem_releasable(elem) && !holds_copy_struct(elem, copy_structs) {
                     let new_op = args[1].clone();
                     let (old, ty) = (*old, ty.clone());
                     *inst = Instruction::DropIfNe {
@@ -5658,6 +8965,9 @@ fn type_array_releases(blocks: &mut [BasicBlock], locals: &[MirLocal]) {
                     MirType::Str => 1,
                     MirType::Array(..) => 2,
                     MirType::Map { .. } => 3,
+                    // `shared` handles: the last reference to the array
+                    // releases each element's (an arc release).
+                    MirType::Shared(_) => 5,
                     _ => 0,
                 },
                 _ => 0,
@@ -5676,6 +8986,7 @@ fn strip_escaping_tuple_drops(
     droppable: &HashSet<u32>,
     user_fns: &HashSet<String>,
     non_owned: &HashSet<u32>,
+    kept_old_reads: &HashSet<u32>,
 ) -> Vec<u32> {
     use std::collections::BTreeSet;
     let tuples: HashSet<u32> = locals
@@ -5723,7 +9034,11 @@ fn strip_escaping_tuple_drops(
     let mut shared_copy_at: HashSet<(usize, usize)> = HashSet::new();
     for (bi, b) in blocks.iter().enumerate() {
         for (ii, inst) in b.instructions.iter().enumerate() {
-            if let Instruction::Assign { dest, value: value @ (RValue::Field { .. } | RValue::Index { .. }) } = inst {
+            if let Instruction::Assign {
+                dest,
+                value: value @ (RValue::Field { .. } | RValue::Index { .. } | RValue::EnumPayload { .. }),
+            } = inst
+            {
                 // An element read of an array of tuples is the binding's own
                 // only when the destination is a NAMED local: an unnamed temp
                 // followed by a share is a container store's (`push(ys,
@@ -5788,10 +9103,102 @@ fn strip_escaping_tuple_drops(
         }
         id
     };
-    for (&alias, _) in alias_of.iter() {
+    // `a = bump(a)` is lowered `p = bump(a); drop(a); a = p` (the call reads
+    // the old value, so it cannot be released first): `p`, an unnamed temp
+    // defined once by a call or tuple literal and read only by that move, is
+    // as fresh as the call itself.
+    let fresh_moved: HashSet<u32> = {
+        let mut uses: HashMap<u32, u32> = HashMap::new();
+        for b in blocks.iter() {
+            for inst in &b.instructions {
+                for u in crate::liveness::inst_defs_uses(inst).1 {
+                    *uses.entry(u.0).or_insert(0) += 1;
+                }
+            }
+            let mut tu: BTreeSet<LocalId> = BTreeSet::new();
+            crate::liveness::terminator_uses(&b.terminator, &mut tu);
+            for u in tu {
+                *uses.entry(u.0).or_insert(0) += 2;
+            }
+        }
+        blocks
+            .iter()
+            .flat_map(|b| b.instructions.iter())
+            .filter_map(|inst| match inst {
+                Instruction::Assign {
+                    dest,
+                    value: RValue::Tuple(_) | RValue::Call { .. } | RValue::CallIndirect { .. },
+                } if tuples.contains(&dest.0)
+                    && def_count.get(&dest.0) == Some(&1)
+                    && uses.get(&dest.0) == Some(&1)
+                    && locals.iter().any(|l| l.id == *dest && l.name.is_none()) =>
+                {
+                    Some(dest.0)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    // An alias whose definition and every use sit in one block with no
+    // redefinition of its root in between (`let (a, b) = u`: the destructure's
+    // temp is read once per element, each binding taking its own reference)
+    // never observes a later reassignment of the root, so that reassignment
+    // does not make the root unowned. As unowned, `u = (e, u.1); let (s, n) =
+    // u` stripped every release of `u` and leaked each value it held (one
+    // struct box per iteration, JIT and AOT).
+    let transient_alias = |alias: u32, r: u32| -> bool {
+        let mut def_at: Option<(usize, usize)> = None;
+        for (bi, b) in blocks.iter().enumerate() {
+            for (ii, inst) in b.instructions.iter().enumerate() {
+                if matches!(inst, Instruction::Assign { dest, .. } if dest.0 == alias) {
+                    def_at = Some((bi, ii));
+                }
+            }
+        }
+        let Some((db, di)) = def_at else { return false };
+        let mut last_use = di;
+        for (bi, b) in blocks.iter().enumerate() {
+            let mut tu: BTreeSet<LocalId> = BTreeSet::new();
+            crate::liveness::terminator_uses(&b.terminator, &mut tu);
+            if tu.iter().any(|l| l.0 == alias) {
+                return false;
+            }
+            for (ii, inst) in b.instructions.iter().enumerate() {
+                let (_, uses) = crate::liveness::inst_defs_uses(inst);
+                if uses.iter().any(|l| l.0 == alias) {
+                    if bi != db || ii < di {
+                        return false;
+                    }
+                    last_use = last_use.max(ii);
+                }
+            }
+        }
+        last_use > di
+            && !blocks[db].instructions[di + 1..last_use]
+            .iter()
+            .any(|inst| matches!(inst, Instruction::Assign { dest, .. } if dest.0 == r)
+                || matches!(inst, Instruction::Drop { local } if local.0 == r))
+    };
+    // Round G (leak): a chain of such aliases (`_13 = _7  _14 = _13`, a destructure through
+    // single-value blocks) is transient when each link is.
+    let chain_transient = |alias: u32, r: u32| -> bool {
+        let mut x = alias;
+        for _ in 0..16 {
+            if !transient_alias(x, r) {
+                return false;
+            }
+            match alias_of.get(&x) {
+                Some(&up) if up == r => return true,
+                Some(&up) => x = up,
+                None => return false,
+            }
+        }
+        false
+    };
+    for &alias in alias_of.keys() {
         unowned.insert(alias);
         let r = root(alias);
-        if def_count.get(&r).copied().unwrap_or(0) != 1 {
+        if def_count.get(&r).copied().unwrap_or(0) != 1 && !chain_transient(alias, r) {
             unowned.insert(r);
         }
     }
@@ -5804,8 +9211,10 @@ fn strip_escaping_tuple_drops(
                 {
                     continue;
                 }
-                Instruction::Assign { value: RValue::Field { .. } | RValue::Index { .. }, .. }
-                    if shared_copy_at.contains(&(bi, ii)) =>
+                Instruction::Assign {
+                    value: RValue::Field { .. } | RValue::Index { .. } | RValue::EnumPayload { .. },
+                    ..
+                } if shared_copy_at.contains(&(bi, ii)) =>
                 {
                     continue;
                 }
@@ -5823,10 +9232,12 @@ fn strip_escaping_tuple_drops(
                 }
                 Instruction::Assign { dest, value } => {
                     if tuples.contains(&dest.0)
+                        && !kept_old_reads.contains(&dest.0)
                         && !matches!(
                             value,
                             RValue::Tuple(_) | RValue::Call { .. } | RValue::CallIndirect { .. }
                         )
+                        && !matches!(value, RValue::Use(Operand::Local(p)) if fresh_moved.contains(&p.0))
                     {
                         unowned.insert(dest.0);
                     }
@@ -5846,6 +9257,24 @@ fn strip_escaping_tuple_drops(
                     continue;
                 }
             }
+            // `s.t = q` where this block shared `q` just before: the field took
+            // its own owner, so the store is not an escape of `q` (its own
+            // scope-end release stays). An unshared store still moves `q` in.
+            if let Instruction::StoreField { object: Operand::Local(o), value: Operand::Local(v), .. } = inst {
+                if !tuples.contains(&o.0) && tuples.contains(&v.0) {
+                    let shared_before = b.instructions[..ii]
+                        .iter()
+                        .rev()
+                        .take_while(|j| !matches!(j, Instruction::Assign { dest: d2, value: v2 }
+                            if d2 == v && !matches!(v2, RValue::Call { func, .. } if func == STRUCT_SHARE_FN)))
+                        .any(|j| matches!(j, Instruction::Assign { value: RValue::Call { func, args }, .. }
+                            if func == STRUCT_SHARE_FN && args.len() == 1
+                                && matches!(&args[0], Operand::Local(l) if l == v)));
+                    if shared_before {
+                        continue;
+                    }
+                }
+            }
             // A container store (`push`, `a[i] = t`, `m[k] = t`) of a tuple
             // that was shared took its own owner: not an escape of that tuple
             // (its own release stays). An unshared tuple argument still is.
@@ -5861,6 +9290,123 @@ fn strip_escaping_tuple_drops(
                     }
                     continue;
                 }
+            }
+            // An array literal element that is a tuple the block shared right
+            // before the literal: the array took its own reference (the share),
+            // so the named tuple keeps its scope-end release. An unshared tuple
+            // is moved into the array (an escape).
+            if let Instruction::Assign { value: RValue::Array(elems), .. } = inst {
+                for f in elems {
+                    let Operand::Local(v) = f else { continue };
+                    if !tuples.contains(&v.0) {
+                        continue;
+                    }
+                    let shared_before = b.instructions[..ii]
+                        .iter()
+                        .rev()
+                        .take_while(|j| !matches!(j, Instruction::Assign { dest: d2, value: v2 }
+                            if d2 == v && !matches!(v2, RValue::Call { func, .. } if func == STRUCT_SHARE_FN)))
+                        .any(|j| matches!(j, Instruction::Assign { value: RValue::Call { func, args }, .. }
+                            if func == STRUCT_SHARE_FN && args.len() == 1
+                                && matches!(&args[0], Operand::Local(l) if l == v)));
+                    if !shared_before {
+                        unowned.insert(v.0);
+                        unowned.insert(root(v.0));
+                    }
+                }
+                // Non-tuple operands still count as plain uses below.
+                let (_, uses) = crate::liveness::inst_defs_uses(inst);
+                for u in uses {
+                    if tuples.contains(&u.0) && !elems.iter().any(|e| matches!(e, Operand::Local(l) if *l == u)) {
+                        unowned.insert(u.0);
+                        unowned.insert(root(u.0));
+                    }
+                }
+                continue;
+            }
+            // A tuple literal element that is a tuple the block shared right
+            // before the literal (`(1, e)` of a named `e`): the outer tuple took
+            // its own reference, so `e` keeps its scope-end release (without
+            // this rule `e` counted as escaped and the share leaked one tuple
+            // per execution: the rebuilt `u = (u.0, e)` of a nested write,
+            // finish item A20). An unshared tuple is moved in.
+            if let Instruction::Assign { value: RValue::Tuple(elems), .. } = inst {
+                for f in elems {
+                    let Operand::Local(v) = f else { continue };
+                    if !tuples.contains(&v.0) {
+                        continue;
+                    }
+                    let shared_before = b.instructions[..ii]
+                        .iter()
+                        .rev()
+                        .take_while(|j| !matches!(j, Instruction::Assign { dest: d2, value: v2 }
+                            if d2 == v && !matches!(v2, RValue::Call { func, .. } if func == STRUCT_SHARE_FN)))
+                        .any(|j| matches!(j, Instruction::Assign { value: RValue::Call { func, args }, .. }
+                            if func == STRUCT_SHARE_FN && args.len() == 1
+                                && matches!(&args[0], Operand::Local(l) if l == v)));
+                    if !shared_before {
+                        unowned.insert(v.0);
+                        unowned.insert(root(v.0));
+                    }
+                }
+                continue;
+            }
+            // A map literal value that is a tuple the block shared right before
+            // the literal: the map took its own reference (the share), exactly
+            // like an array literal element, so the named tuple keeps its
+            // scope-end release. An unshared tuple is moved into the map.
+            if let Instruction::Assign { value: RValue::Map(entries), .. } = inst {
+                for (k, f) in entries {
+                    if let Operand::Local(kl) = k {
+                        if tuples.contains(&kl.0) {
+                            unowned.insert(kl.0);
+                            unowned.insert(root(kl.0));
+                        }
+                    }
+                    let Operand::Local(v) = f else { continue };
+                    if !tuples.contains(&v.0) {
+                        continue;
+                    }
+                    let shared_before = b.instructions[..ii]
+                        .iter()
+                        .rev()
+                        .take_while(|j| !matches!(j, Instruction::Assign { dest: d2, value: v2 }
+                            if d2 == v && !matches!(v2, RValue::Call { func, .. } if func == STRUCT_SHARE_FN)))
+                        .any(|j| matches!(j, Instruction::Assign { value: RValue::Call { func, args }, .. }
+                            if func == STRUCT_SHARE_FN && args.len() == 1
+                                && matches!(&args[0], Operand::Local(l) if l == v)));
+                    if !shared_before {
+                        unowned.insert(v.0);
+                        unowned.insert(root(v.0));
+                    }
+                }
+                continue;
+            }
+            // An enum variant takes ownership of a tuple payload. A tuple the
+            // block shared right before the construction gave the variant its
+            // own reference (`Some(t)` of a named `t`), so `t` keeps its own
+            // scope-end release; an unshared tuple is moved in (an escape).
+            // The variant's drop releases the payload tuple.
+            if let Instruction::Assign { value: RValue::EnumVariant { fields, .. }, .. } = inst {
+                for f in fields {
+                    let Operand::Local(v) = f else { continue };
+                    if !tuples.contains(&v.0) {
+                        continue;
+                    }
+                    let shared_before = b.instructions[..ii]
+                        .iter()
+                        .rev()
+                        .take_while(|j| !matches!(j, Instruction::Assign { dest: d2, value: v2 }
+                            if d2 == v && !matches!(v2, RValue::Call { func, .. } if func == STRUCT_SHARE_FN)))
+                        .any(|j| matches!(j, Instruction::Assign { value: RValue::Call { func, args }, .. }
+                            if func == STRUCT_SHARE_FN && args.len() == 1
+                                && matches!(&args[0], Operand::Local(l) if l == v)));
+                    if !shared_before {
+                        unowned.insert(v.0);
+                        unowned.insert(root(v.0));
+                    }
+                }
+                continue;
             }
             let (defs, uses) = crate::liveness::inst_defs_uses(inst);
             for u in uses {
@@ -5982,6 +9528,27 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
         ctx.emit(Instruction::DebugLine(line));
     }
 
+    // A value bound into a holder that can be written is a value copy
+    // (finish item A20 family, see `vcopy_rewrite_stmt`).
+    if !std::mem::take(&mut ctx.vcopy_suppress) && vcopy_rewrite_stmt(ctx, stmt) {
+        return;
+    }
+    // Ownership round E: a `let` / assignment / `return` whose value needs the
+    // evaluation-order rewrite lowers the snapshot `let`s as statements first,
+    // then the statement with the rewritten value, so the binding form sees the
+    // constructor or call itself (its own type and ownership rules) instead of
+    // a block-value temp (a generic enum's block temp lost its instantiation:
+    // the binding aliased it and one value leaked per execution).
+    // Round F: each hoisted statement is lowered as a statement of its own (its own temp
+    // cleanup window: a field store in the bound value no longer held back the drop of the
+    // place statement's retained base read).
+    if let Some(stmts) = eval_order_hoist(ctx, stmt) {
+        for s in &stmts {
+            lower_stmt(ctx, s);
+        }
+        return;
+    }
+
     match stmt {
         ast::Stmt::Let {
             name,
@@ -5992,7 +9559,25 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
             span: let_span,
             ..
         } => {
-            let mir_ty = if let Some(t) = ty {
+            // LEDGER item 6: an immutable `let x: any = <str>` takes the `str`
+            // type the checker proved and recorded (`resolved_let_types`) for its
+            // slot instead of the erased i64: `any` carries no tag, so an i64 slot
+            // holding a string handle prints as a raw pointer on the JIT and fails
+            // the AOT build (`ptr` vs `i64`).
+            let any_refined = match ty {
+                Some(ast::TypeExpr::Simple { name: tn, .. })
+                    if (tn == "any" || tn == "Any") && !*mutable && pattern.is_none() =>
+                {
+                    ctx.let_types
+                        .get(let_span)
+                        .filter(|te| matches!(te, ast::TypeExpr::Simple { name, .. } if name == "str"))
+                        .cloned()
+                }
+                _ => None,
+            };
+            let mir_ty = if let Some(te) = any_refined {
+                ctx.resolve_type(&te)
+            } else if let Some(t) = ty {
                 // A generic function body monomorphized for concrete type args
                 // still carries the RAW generic annotation on its locals
                 // (`let inner: T` / `let inner: Box<T>`) -- resolve_type would
@@ -6030,6 +9615,11 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
             if ty.is_some() {
                 ctx.pending_let_expected = Some(mir_ty.clone());
             }
+            ctx.join_let_hint = match value {
+                Some(ast::Expr::IfExpr { condition, .. }) => Some((condition.span(), mir_ty.clone())),
+                Some(ast::Expr::MatchExpr { subject, .. }) => Some((subject.span(), mir_ty.clone())),
+                _ => None,
+            };
             let rvalue_and_meta = if let Some(expr) = value {
                 // Mark source locals as non-owning when the initializer
                 // borrows from another value.
@@ -6250,10 +9840,35 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                 // references), which lets the tuple escape analysis keep
                 // `t`'s own release -- as an owner-less copy it was an escape
                 // and `t` was never freed.
-                let rhs_is_local = matches!(
-                    rvalue_and_meta.as_ref().map(|(rv, _, _, _)| rv),
-                    Some(RValue::Use(Operand::Local(_)))
-                );
+                let rhs_local = match rvalue_and_meta.as_ref().map(|(rv, _, _, _)| rv) {
+                    Some(RValue::Use(Operand::Local(l))) => Some(*l),
+                    _ => None,
+                };
+                let rhs_is_local = rhs_local.is_some();
+                // Ownership round F (L1): a tuple built in a block or an `if` / `match`
+                // (`let (a, b) = { (s, xs) }`) is held by that value's temp alone: the
+                // bindings take their own references, then the temp is released (as an
+                // alias of a named tuple it was never freed).
+                let fresh_rhs = rhs_local.filter(|l| {
+                    owned_tuple
+                        && value.as_ref().is_some_and(|v| block_moves_own_local(ctx, v, *l))
+                        || owned_tuple
+                        && ctx.locals.iter().any(|x| x.id == *l && x.name.is_none())
+                        && (fresh_ctor_root(ctx, *l).is_some()
+                            || ctx.own.owned_temps.contains(&l.0)
+                            || value.as_ref().is_some_and(|v| fresh_branch_value(ctx, v)))
+                });
+                // Round G (leak): through single-value block wrappers (`{ { if c { .. } else { .. } } }`)
+                // the value is plain copies of the `if`'s own result temp: release that one.
+                // The copies in between are aliases of it (not escapes).
+                let fresh_rhs = fresh_rhs.map(|l| {
+                    let mut chain = Vec::new();
+                    let r = unnamed_use_root(ctx, l, &mut chain);
+                    for c in chain {
+                        ctx.borrowed_locals.insert(c.0);
+                    }
+                    r
+                });
                 if rhs_is_local && !is_copy_type(ctx, &mir_ty) {
                     ctx.borrowed_locals.insert(tmp.0);
                 }
@@ -6269,13 +9884,25 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                 // strip_escaping_tuple_drops turns this into a Nop when the
                 // RHS was not a fresh tuple.
                 if owned_tuple {
-                    ctx.emit(Instruction::Drop { local: tmp });
+                    ctx.emit(Instruction::Drop { local: fresh_rhs.unwrap_or(tmp) });
                 }
                 return;
             }
 
+            // Rule 4: a binding taken uncopied from a value the caller holds (a
+            // place rooted at a parameter or a mutable global, or a branch value
+            // with such a tail) carries that origin on its own MIR local. Asked
+            // before the allocation, while the name still resolves to the
+            // previous binding: a shadowing `let p = p` (or `let p = if c { p }
+            // else { .. }`) kept the name and lost the origin, so `return p`
+            // handed the caller its own array (ownership round A, OA-2).
+            let from_caller = vcopy_ty(ctx, &mir_ty)
+                && value.as_ref().is_some_and(|v| vcopy_holds_from_caller(ctx, v));
             // Now allocate the new local (after RHS is evaluated).
             let local = ctx.alloc_local(Some(name.clone()), mir_ty, *mutable);
+            if from_caller {
+                own::set_param_origin(ctx, local);
+            }
 
             // If this `let`'s declared type names an actor, `resolve_type`
             // (above, for `mir_ty`) just erased it to a bare `I64` handle.
@@ -6334,6 +9961,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                 // bindings (strings are immutable-by-reassignment) keep the
                 // cheap share-retain.
                 let mut dup_array_kind: Option<i64> = None;
+                let mut release_src_after_dup = false;
                 // For a STRUCT/ENUM `let copy = src`, the initializer is
                 // rewritten below to the deep-clone marker so the copy owns
                 // independent heap-field references (the documented
@@ -6361,23 +9989,27 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 dup_array_kind = Some(array_elem_dup_kind(elem));
                             }
                         }
-                        let src_is_retained_get = ctx
-                            .locals
-                            .iter()
-                            .any(|l| l.id == *src && l.name.is_none())
-                            && is_retained_container_get(&ctx.current_instructions, *src);
+                        // Ownership model: an owned temp (an `if` / `match`
+                        // slot every path handed a reference, a retained read)
+                        // is taken over by the binding.
+                        let src_owned = own::is_owned_temp(ctx, &Operand::Local(*src));
                         if dup_array_kind.is_some() {
-                            // handled below (independent dup)
-                        } else if src_is_retained_get {
+                            // handled below (independent dup); the dup is the
+                            // binding's, so an owned source is released after it
+                            // (M3: `let mut v = if c { [..] } else { [..] }`
+                            // leaked the slot's array every evaluation).
+                            if src_owned {
+                                release_src_after_dup = true;
+                            }
+                        } else if src_owned {
                             // `let a = m[k]`: the map read already retained
                             // its temp for this binding; a second retain
                             // leaked one reference per read.
                         } else if retain_for_ty(&src_ty).is_some()
                             && ctx.locals.iter().any(|l| l.id == *src && l.name.is_none())
+                            && !own::recorded(ctx, *src)
                             && value.as_ref().is_some_and(|v| {
-                                matches!(v, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
-                                    && branch_value_is_fresh(v)
-                                    || matches!(src_ty, MirType::Function { .. })
+                                matches!(src_ty, MirType::Function { .. })
                                         && matches!(
                                             v,
                                             ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. } | ast::Expr::Block { .. }
@@ -6416,8 +10048,23 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     if is_owned_struct_ty(ctx, &src_ty)
                                         && ctx.locals.iter().any(|l| l.id == *src && l.name.is_none())
                                         && value.as_ref().is_some_and(|v| {
-                                            matches!(v, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
-                                                && struct_value_owned(ctx, v)
+                                            // Round H (leak): also inside single-value blocks
+                                            // (`{ if c { a } else { mk(i) } }`).
+                                            let core = strip_value_blocks(v);
+                                            let branchy = match core {
+                                                ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. } => true,
+                                                // A block ending in the `if` (`{ let a = mk(i)  if c { a } else { .. } }`).
+                                                ast::Expr::Block { block, .. } => matches!(
+                                                    block.stmts.last(),
+                                                    Some(ast::Stmt::If { else_block: Some(_), .. })
+                                                        | Some(ast::Stmt::Expr {
+                                                            expr: ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. },
+                                                            ..
+                                                        })
+                                                ),
+                                                _ => false,
+                                            };
+                                            branchy && (struct_value_owned(ctx, core) || slot_defs_all_owned(ctx, *src))
                                         }) =>
                                 {
                                     aggregate_clone = Some("__kryos_struct_index_clone");
@@ -6455,12 +10102,27 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 // as usual and the slot's own reference is
                                 // released right after; nothing released it,
                                 // one leaked tuple per execution.
+                                // Also any registered owned temp (a block value
+                                // naming an outer tuple / enum, OB-4).
                                 t if (is_owned_tuple_ty(ctx, t) || is_owned_enum_ty(ctx, t))
                                     && ctx.locals.iter().any(|l| l.id == *src && l.name.is_none())
-                                    && value.as_ref().is_some_and(|v| {
-                                        matches!(v, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
-                                            && branch_value_is_fresh_in(v, &ctx.enum_defs, &|x| is_temp_read(ctx, x))
-                                    }) =>
+                                    && (ctx.own.owned_temps.contains(&src.0)
+                                        // Ownership round E: a block value built by a
+                                        // constructor (`{ let __kry_eo_0 = s  E.Two(..) }`,
+                                        // the evaluation-order rewrite) is a fresh value
+                                        // the temp alone holds (round F: also through
+                                        // nested value blocks, `{ { (s, xs) } }`).
+                                        || fresh_ctor_root(ctx, *src).is_some()
+                                        || value.as_ref().is_some_and(|v| fresh_branch_value(ctx, v))
+                                        // Round H (leak): a block ending in an `if` / `match` whose
+                                        // every branch handed the slot an owned value.
+                                        || value.as_ref().is_some_and(|v| {
+                                            matches!(strip_value_blocks(v), ast::Expr::Block { block, .. }
+                                                if matches!(block.stmts.last(),
+                                                    Some(ast::Stmt::If { else_block: Some(_), .. })
+                                                        | Some(ast::Stmt::Expr { expr: ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. }, .. })))
+                                                && slot_defs_all_owned(ctx, *src)
+                                        })) =>
                                 {
                                     ctx.pending_let_share = true;
                                     drop_fresh_src = Some(*src);
@@ -6624,7 +10286,15 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                         dest: local,
                         value: RValue::Use(Operand::Local(dup_tmp)),
                     });
-                } else if retain_shared_container {
+                    if let (true, Some(src)) = (release_src_after_dup, param_src) {
+                        ctx.emit(Instruction::Drop { local: src });
+                    }
+                } else if retain_shared_container
+                    // A parameter source already gave the binding its one
+                    // reference (emit_param_source_retain above); a second
+                    // leaked one per `let z = p` (ownership round B, OB-3).
+                    && !param_src.is_some_and(|s| ctx.param_locals.contains(&s.0))
+                {
                     if let Some(ref ty) = holder_ty_for_retain {
                         if let Some(rf) = retain_for_ty(ty) {
                             let sink = ctx.alloc_temp(MirType::I64);
@@ -6645,8 +10315,123 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
         }
 
         ast::Stmt::Assign {
-            target, op, value, ..
+            target, op, value, span,
         } => {
+            // Ownership round C (OC-5): assigning a pure place to itself (`x = x`,
+            // `h.f = h.f`) changes nothing; lowered as a store it took a reference
+            // that the equal-pointer `release_if_ne` never gave back.
+            if matches!(op, ast::AssignOp::Assign) && same_pure_place(target, value) {
+                return;
+            }
+            // Ownership round D (OD-2, OD-4): `x = rhs` / `x op= rhs` where `rhs` itself assigns
+            // the plain local `x`. The store read `x`'s old value before `rhs` ran and released it
+            // after, but `rhs` had already released it (double free); `x += rhs` read `x` after.
+            // Evaluate in source order into snapshots, then store:
+            // `{ let __kry_eo_l = x  let __kry_eo_r = rhs  x = __kry_eo_l op __kry_eo_r }`.
+            if let ast::Expr::Identifier { name, .. } = target {
+                if !name.starts_with(EVAL_ORDER_PREFIX) && visible_local(ctx, name).is_some() {
+                    let mut asg = HashSet::new();
+                    assigned_in_expr(value, &mut asg);
+                    if asg.contains(name) {
+                        let mk_let = |n: &str, v: ast::Expr| ast::Stmt::Let {
+                            name: n.to_string(), mutable: false, ty: None, value: Some(v), pattern: None, span: *span,
+                        };
+                        let id = |n: &str| ast::Expr::Identifier { name: n.to_string(), span: *span };
+                        let l = format!("{EVAL_ORDER_PREFIX}l");
+                        let r = format!("{EVAL_ORDER_PREFIX}r");
+                        let mut stmts = Vec::new();
+                        let stored = match op {
+                            ast::AssignOp::Assign => {
+                                stmts.push(mk_let(&r, value.clone()));
+                                id(&r)
+                            }
+                            _ => {
+                                let bin_op = match op {
+                                    ast::AssignOp::AddAssign => ast::BinOp::Add,
+                                    ast::AssignOp::SubAssign => ast::BinOp::Sub,
+                                    ast::AssignOp::MulAssign => ast::BinOp::Mul,
+                                    ast::AssignOp::DivAssign => ast::BinOp::Div,
+                                    ast::AssignOp::ModAssign => ast::BinOp::Mod,
+                                    ast::AssignOp::Assign => unreachable!(),
+                                };
+                                stmts.push(mk_let(&l, target.clone()));
+                                stmts.push(mk_let(&r, value.clone()));
+                                ast::Expr::BinaryOp { left: Box::new(id(&l)), right: Box::new(id(&r)), op: bin_op, span: *span }
+                            }
+                        };
+                        stmts.push(ast::Stmt::Assign { target: target.clone(), op: ast::AssignOp::Assign, value: stored, span: *span });
+                        let block = ast::Expr::Block { block: ast::Block { stmts, span: *span }, span: *span };
+                        lower_stmt_inner(ctx, &ast::Stmt::Expr { expr: block, span: *span });
+                        return;
+                    }
+                }
+            }
+            // `h.f = v` through a `shared Struct` handle auto-derefs exactly
+            // like the read `h.f`: normalize it to `(*h).f = v` so the one
+            // read-modify-writeback rule for shared payloads applies (the
+            // un-normalized form stored into an unknown struct type).
+            if let ast::Expr::FieldAccess { object, field, span: fspan } = target {
+                if !matches!(object.as_ref(), ast::Expr::Deref { .. })
+                    && matches!(infer_expr_type(ctx, object), MirType::Shared(ref t) if matches!(**t, MirType::Struct(_)))
+                {
+                    let deref = ast::Expr::Deref { inner: object.clone(), span: *fspan };
+                    let norm = ast::Stmt::Assign {
+                        target: ast::Expr::FieldAccess {
+                            object: Box::new(deref),
+                            field: field.clone(),
+                            span: *fspan,
+                        },
+                        op: *op,
+                        value: value.clone(),
+                        span: *span,
+                    };
+                    lower_stmt_inner(ctx, &norm);
+                    return;
+                }
+            }
+            // A write BELOW a struct / tuple actor state field (`self.p.n = v`,
+            // `p.xs[0] = v`): the nested-store write-back stored the struct into
+            // the actor state as a plain field of `self` -- at offset 0,
+            // clobbering the first field (G4 round 9). Rewrite it as
+            // `let mut t = self.p; t.n = v; self.p = t` so the write-back is
+            // the actor-state store with its ownership protocol.
+            if let Some((root_field, depth)) = actor_struct_field_path(ctx, target) {
+                let tmp = format!("actor$t{}", ctx.next_local);
+                let tmp_ident = ast::Expr::Identifier { name: tmp.clone(), span: *span };
+                let self_field = ast::Expr::FieldAccess {
+                    object: Box::new(ast::Expr::Identifier { name: "self".to_string(), span: *span }),
+                    field: root_field,
+                    span: *span,
+                };
+                let stmts = vec![
+                    ast::Stmt::Let {
+                        name: tmp.clone(),
+                        mutable: true,
+                        ty: None,
+                        value: Some(self_field.clone()),
+                        pattern: None,
+                        span: *span,
+                    },
+                    ast::Stmt::Assign {
+                        target: a20_reroot(target, depth, &tmp_ident),
+                        op: *op,
+                        value: value.clone(),
+                        span: *span,
+                    },
+                    ast::Stmt::Assign { target: self_field, op: ast::AssignOp::Assign, value: tmp_ident, span: *span },
+                ];
+                let block = ast::Stmt::Expr {
+                    expr: ast::Expr::Block { block: ast::Block { stmts, span: *span }, span: *span },
+                    span: *span,
+                };
+                lower_stmt_inner(ctx, &block);
+                return;
+            }
+            // A write through a tuple projection rebuilds the tuple and
+            // assigns it to its place (finish item A20).
+            if lower_tuple_path_write(ctx, target, op, value, *span) {
+                return;
+            }
             // Reassigning a closure-holding name: later calls must go through
             // the new value, not the old lambda's direct-call shortcut.
             if let ast::Expr::Identifier { name, .. } = target {
@@ -6727,6 +10512,34 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
             } else {
                 None
             };
+
+            // `s.items = push(s.items, v)`: `push` grows the array IN PLACE and
+            // hands back the same handle, so storing the result into the field
+            // it came from changes nothing. Lowered as an assignment it is the
+            // one shape the overwrite protocol below cannot balance: the old and
+            // the new value are the same pointer, so both `release_if_ne`s skip
+            // while the field read and the receiver retain each took a reference
+            // -- the array (and every element, every `shared` handle in it) was
+            // never freed. It is the bare `push(s.items, v)` statement, which
+            // balances.
+            if actor_field_target.is_none() && matches!(op, ast::AssignOp::Assign) {
+                if let (ast::Expr::FieldAccess { .. }, ast::Expr::FnCall { callee, args, span: call_span }) = (target, value) {
+                    let is_push = matches!(callee.as_ref(), ast::Expr::Identifier { name, .. } if name == "push")
+                        && (!ctx.user_fn_names.contains("push") || ctx.builtin_fn_names.contains("push"));
+                    if is_push
+                        && args.len() == 2
+                        && same_field_place(target, &args[0])
+                        && matches!(infer_expr_type(ctx, target), MirType::Array(_, _))
+                    {
+                        let bare = ast::Stmt::Expr {
+                            expr: ast::Expr::FnCall { callee: callee.clone(), args: args.clone(), span: *call_span },
+                            span: *call_span,
+                        };
+                        lower_stmt_inner(ctx, &bare);
+                        return;
+                    }
+                }
+            }
 
             if let Some((state_ptr, field_offset, field_ty)) = actor_field_target {
                 // Actor state field assignment.
@@ -6879,9 +10692,25 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     .get(name.as_str())
                                     .map(|(t, _)| t.clone())
                                     .unwrap_or(MirType::I64);
+                                // A struct / enum / tuple global is owned by its slot:
+                                // exactly one reference, which the overwrite releases.
+                                let owned_global = is_owned_value_ty(ctx, &global_ty);
+                                if owned_global {
+                                    // `G = if c { .. } else { .. }` / a match / a block
+                                    // is one assignment per branch (assign_per_branch).
+                                    if let Some(per_branch) = assign_per_branch(target, value) {
+                                        lower_stmt_inner(ctx, &per_branch);
+                                        return;
+                                    }
+                                    // `G = G`: the value already is the slot's; nothing
+                                    // to store, share or release.
+                                    if matches!(value, ast::Expr::Identifier { name: vn, .. }
+                                        if vn == name && visible_local(ctx, vn).is_none())
+                                    {
+                                        return;
+                                    }
+                                }
                                 let release_fn = release_if_ne_fn(&global_ty);
-                                let old_snapshot = release_fn
-                                    .map(|_| emit_global_load(ctx, name, global_ty.clone()));
                                 // Detect the self-referential push-chain shape
                                 // `G = push(G, x)` at the AST level, before lowering
                                 // erases the identifier. Its first argument is a bare
@@ -6908,8 +10737,48 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                         if matches!(callee.as_ref(), ast::Expr::Identifier { name: cn, .. } if cn == "push")
                                             && matches!(args.first(), Some(ast::Expr::Identifier { name: an, .. }) if an == name)
                                 );
+                                let partial_before_rhs = ctx.partial_moved_locals.clone();
                                 let rvalue = lower_expr_to_rvalue(ctx, value);
+                                // The slot's one reference. A new value that is a
+                                // fresh owned result (a literal, a variant, a call's
+                                // result) moves in. One that is an alias -- a bare
+                                // name (a local, another global), or a read of a
+                                // named place (`G = h.g`, `G = xs[i]`) -- takes its
+                                // own reference: its source keeps its owner (and its
+                                // drop), exactly as `let y = <same expr>` does.
+                                let owns_read =
+                                    owned_global && assign_rhs_owns_read(ctx, value, &global_ty);
+                                if owns_read {
+                                    let added: Vec<u32> =
+                                        ctx.partial_moved_locals.difference(&partial_before_rhs).copied().collect();
+                                    for id in added {
+                                        ctx.partial_moved_locals.remove(&id);
+                                    }
+                                }
+                                let share_global_new = owned_global
+                                    && (owns_read
+                                        || matches!(value, ast::Expr::Identifier { name: vn, .. }
+                                            if visible_local(ctx, vn).is_some()
+                                                || ctx.mutable_globals.contains_key(vn.as_str()))
+                                        // any other bare read of an existing value (a map
+                                        // element, a named local) is the same alias.
+                                        || matches!(&rvalue, RValue::Use(Operand::Local(src))
+                                            if !global_use_is_fresh(ctx, *src)));
+                                // A call's result always carries a reference of its own,
+                                // but it may be the very value the slot already holds (a
+                                // callee that returns its argument: `G = id(G)`), so the
+                                // old reference is released unconditionally, as for a
+                                // shared alias; the pointer-inequality guard would skip
+                                // it and leave the extra reference behind.
+                                let new_owns_call_ref = owned_global && global_new_is_call_result(ctx, &rvalue);
                                 let mut retain_src: Option<&'static str> = None;
+                                // Ownership round R (leak L-1, global form): an owned
+                                // join slot (`G = if c { push(G, s) } else { G }`)
+                                // moves its own reference into the global: no retain,
+                                // and the old value is released unconditionally below.
+                                let owned_slot_src = matches!(&rvalue, RValue::Use(Operand::Local(src))
+                                    if own::slot_fact(ctx, &Operand::Local(*src)) == Some(true)
+                                        && own::is_owned_temp(ctx, &Operand::Local(*src)));
                                 if let RValue::Use(Operand::Local(src)) = &rvalue {
                                     let src_ty = ctx
                                         .locals
@@ -6917,9 +10786,10 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                         .find(|l| l.id == *src)
                                         .map(|l| l.ty.clone())
                                         .unwrap_or(MirType::I64);
-                                    if let Some(rf) = retain_for_ty(&src_ty) {
+                                    if owned_slot_src && retain_for_ty(&src_ty).is_some() {
+                                    } else if let Some(rf) = retain_for_ty(&src_ty) {
                                         retain_src = Some(rf);
-                                    } else if !is_copy_type(ctx, &src_ty) {
+                                    } else if !is_copy_type(ctx, &src_ty) && !share_global_new {
                                         ctx.dropped_locals.insert(src.0);
                                     }
                                 }
@@ -6952,7 +10822,58 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     dest: val,
                                     value: rvalue,
                                 });
+                                // G4 round 39: `G = push(G, f())` where `f` reassigns
+                                // `G`: the slot's own reference went with the
+                                // reassignment, and what keeps the pushed-to array
+                                // alive is this statement's hold on its read of `G`
+                                // (released at the statement's end). The slot then
+                                // takes a reference of its own and releases the old
+                                // value unconditionally (the same box: no change).
+                                let held_self_push = self_push_first_arg
+                                    && ctx
+                                        .global_hold_pools
+                                        .last()
+                                        .is_some_and(|p| p.iter().any(|h| h.used && h.name == *name));
+                                // The old value is read after the right-hand side
+                                // (G4 round 39): a call in it may have reassigned the
+                                // global and released what a snapshot taken before
+                                // would still name.
+                                let old_snapshot = release_fn
+                                    .map(|_| emit_global_load_unheld(ctx, name, global_ty.clone()));
+                                // Read the slot only now: the right-hand side may
+                                // itself have reassigned this global (and released
+                                // what it held). The handles are raw i64 (the
+                                // backends box a struct / enum / tuple differently:
+                                // a fresh `kryos_calloc` box per store on LLVM, the
+                                // value's own box on Cranelift), so the old one is
+                                // released through the guarded type-directed drop.
+                                let old_owned = owned_global
+                                    .then(|| emit_global_load_unheld(ctx, name, MirType::I64));
                                 emit_global_store(ctx, name, Operand::Local(val));
+                                if share_global_new {
+                                    emit_value_share(ctx, val);
+                                }
+                                if let Some(old) = old_owned {
+                                    drop_tag(ctx, "global-overwrite-owned");
+                                    // A new value that took its own reference may be
+                                    // the SAME box as the old one (Cranelift stores
+                                    // the value's own box): the slot then owns one
+                                    // reference more than before and the old one is
+                                    // released unconditionally. A fresh value moved
+                                    // in is released only when it is not the old box.
+                                    let new_op = if share_global_new || new_owns_call_ref {
+                                        Operand::Constant(Constant::Int(0))
+                                    } else {
+                                        Operand::Local(emit_global_load_unheld(ctx, name, MirType::I64))
+                                    };
+                                    ctx.emit(Instruction::DropIfNe {
+                                        old,
+                                        new: new_op,
+                                        ty: global_ty.clone(),
+                                        retained_by_store: false,
+                                        via_map: false,
+                                    });
+                                }
                                 if let Some(rf) = retain_src {
                                     let sink = ctx.alloc_temp(MirType::I64);
                                     ctx.emit(Instruction::Assign {
@@ -6964,6 +10885,21 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     });
                                 }
                                 if let (Some(rel), Some(old)) = (release_fn, old_snapshot) {
+                                    let new_arg = match retain_for_ty(&global_ty) {
+                                        Some(_) if owned_slot_src => Operand::Constant(Constant::Int(0)),
+                                        Some(rf) if held_self_push && retain_src.is_none() => {
+                                            let sink = ctx.alloc_temp(MirType::I64);
+                                            ctx.emit(Instruction::Assign {
+                                                dest: sink,
+                                                value: RValue::Call {
+                                                    func: rf.to_string(),
+                                                    args: vec![Operand::Local(val)],
+                                                },
+                                            });
+                                            Operand::Constant(Constant::Int(0))
+                                        }
+                                        _ => Operand::Local(val),
+                                    };
                                     let sink = ctx.alloc_temp(MirType::I64);
                                     ctx.emit(Instruction::Assign {
                                         dest: sink,
@@ -6971,7 +10907,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                             func: rel.to_string(),
                                             args: vec![
                                                 Operand::Local(old),
-                                                Operand::Local(val),
+                                                new_arg,
                                             ],
                                         },
                                     });
@@ -7062,6 +10998,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                         value: rvalue,
                                     });
                                     let owns_data = dyn_owns_data(ctx, &concrete_type);
+                                    note_dyn_instance(ctx, &concrete_type, &trait_name);
                                     rvalue = RValue::MakeTraitObject {
                                         value: Operand::Local(struct_tmp),
                                         concrete_type,
@@ -7183,34 +11120,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             // its read too: the temporary is dropped right
                             // after, and its drop releases the tuple.
                             let owns_read = owned_agg_dest
-                                && match value {
-                                    ast::Expr::FieldAccess { object, .. } => {
-                                        rooted_at_local(ctx, object)
-                                            || dest_ty.as_ref().is_some_and(|t| is_owned_tuple_ty(ctx, t))
-                                    }
-                                    ast::Expr::IndexAccess { object, .. } => {
-                                        let obj_ty = infer_expr_type(ctx, object);
-                                        (dest_ty.as_ref().is_some_and(|t| is_owned_tuple_ty(ctx, t))
-                                            && ((matches!(obj_ty, MirType::Map { .. }) && rooted_at_local(ctx, object))
-                                                // An array of tuples, a temporary
-                                                // too (`y = mk(i)[0]`): its drop
-                                                // releases the element.
-                                                || matches!(&obj_ty, MirType::Array(e, _) if tuple_array_elem_releasable(e))))
-                                            // `y = xs[i]` of a struct / enum
-                                            // element: the array keeps its own
-                                            // owner (overwriting the slot or
-                                            // dropping the array releases it),
-                                            // so `y` takes one too, as `let y =
-                                            // xs[i]` does (owns_element). As an
-                                            // alias it read freed memory once
-                                            // the slot was overwritten.
-                                            || (dest_ty
-                                                .as_ref()
-                                                .is_some_and(|t| is_owned_struct_ty(ctx, t) || is_owned_enum_ty(ctx, t))
-                                                && matches!(obj_ty, MirType::Array(..)))
-                                    }
-                                    _ => false,
-                                };
+                                && dest_ty.as_ref().is_some_and(|t| assign_rhs_owns_read(ctx, value, t));
                             if owns_read {
                                 let added: Vec<u32> =
                                     ctx.partial_moved_locals.difference(&partial_before_rhs).copied().collect();
@@ -7223,14 +11133,26 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             // own, so `r` takes the slot's instead of sharing
                             // it (a share left the slot's reference orphaned,
                             // one struct per assignment).
+                            // Ownership round K (leak): the slot's recorded fact decides it for
+                            // every slot type (an enum join's slot was shared and orphaned, one
+                            // payload per assignment); the struct shape rule stays for a slot
+                            // the model holds no fact for.
                             let owned_slot_src = owned_agg_dest
                                 && matches!(value, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
-                                && matches!(&rvalue, RValue::Use(Operand::Local(src))
-                                    if *src != dest
-                                        && ctx.locals.iter().any(|l| l.id == *src
-                                            && l.name.is_none()
-                                            && is_owned_struct_ty(ctx, &l.ty)))
-                                && struct_value_owned(ctx, value);
+                                && match &rvalue {
+                                    RValue::Use(Operand::Local(src)) if *src != dest => {
+                                        (own::recorded(ctx, *src) && own::is_owned_temp(ctx, &Operand::Local(*src)))
+                                            || (ctx.locals.iter().any(|l| l.id == *src
+                                                && l.name.is_none()
+                                                && is_owned_enum_ty(ctx, &l.ty))
+                                                && fresh_branch_value(ctx, value))
+                                            || (ctx.locals.iter().any(|l| l.id == *src
+                                                && l.name.is_none()
+                                                && is_owned_struct_ty(ctx, &l.ty))
+                                                && struct_value_owned(ctx, value))
+                                    }
+                                    _ => false,
+                                };
                             let share_new = owned_agg_dest
                                 && !owned_slot_src
                                 && (owns_read
@@ -7247,12 +11169,14 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     .unwrap_or(MirType::I64);
                                 // `acc = m[k]` / `acc = t.0`: the read already
                                 // retained its temp for this destination.
-                                let src_is_retained_get = ctx
-                                    .locals
-                                    .iter()
-                                    .any(|l| l.id == *src && l.name.is_none())
-                                    && is_retained_container_get(&ctx.current_instructions, *src);
-                                if src_is_retained_get {
+                                // `r = if c { g } else { [0] }`: every branch
+                                // handed the hidden slot a reference of its own
+                                // (take_tail_identifier), so `r` takes the slot
+                                // over, as `let` does (a retain leaked one
+                                // reference per assignment).
+                                // Ownership model: any owned temp source.
+                                let slot_owned = own::is_owned_temp(ctx, &Operand::Local(*src));
+                                if slot_owned {
                                 } else if let Some(rf) = retain_for_ty(&src_ty) {
                                     retain_container_src = Some(rf);
                                 } else if !is_copy_type(ctx, &src_ty)
@@ -7283,10 +11207,20 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             // (its operands are already evaluated). Dropped
                             // to a Nop with every other Drop of it when the
                             // tuple is not singly owned (strip_escaping_tuple_drops).
+                            // ...except an rvalue that still READS the target
+                            // (`a = bump(a)`: the old value is lent to the
+                            // callee): evaluate it into a temp first, or the
+                            // callee reads the freed tuple (JIT "array index
+                            // out of bounds", AOT garbage).
                             if matches!(dest_ty, Some(MirType::Tuple(_)))
                                 && !ctx.dropped_locals.contains(&dest.0)
                                 && !self_assign
                             {
+                                if !matches!(rvalue, RValue::Use(_)) && rvalue_mentions_local(&rvalue, dest) {
+                                    let pre = ctx.alloc_temp(dest_ty.clone().unwrap_or(MirType::I64));
+                                    ctx.emit(Instruction::Assign { dest: pre, value: rvalue });
+                                    rvalue = RValue::Use(Operand::Local(pre));
+                                }
                                 ctx.emit(Instruction::Drop { local: dest });
                             }
                             ctx.emit(Instruction::Assign {
@@ -7334,20 +11268,49 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             // has fully evaluated by now.
                             if let (Some(f), Some(old)) = (release_fn, old_snapshot) {
                                 drop_tag(ctx, "reassign-release");
+                                // Ownership round R (leak L-1): an owned join slot
+                                // (`xs = if c { push(xs, s) } else { .. }`, `xs =
+                                // { push(xs, s) }`) moved its own reference into
+                                // `dest`, so the old value is released even when
+                                // the slot holds the same buffer (`new = 0`, as the
+                                // global self-push path does); the pointer test
+                                // skipped it and kept one array per run.
+                                let owned_slot = param_src.is_some_and(|s| {
+                                    s != dest
+                                        && own::slot_fact(ctx, &Operand::Local(s)) == Some(true)
+                                        && own::is_owned_temp(ctx, &Operand::Local(s))
+                                });
+                                let new_arg = if owned_slot {
+                                    Operand::Constant(Constant::Int(0))
+                                } else {
+                                    Operand::Local(dest)
+                                };
                                 let sink = ctx.alloc_temp(MirType::I64);
                                 ctx.emit(Instruction::Assign {
                                     dest: sink,
                                     value: RValue::Call {
                                         func: f.to_string(),
-                                        args: vec![
-                                            Operand::Local(old),
-                                            Operand::Local(dest),
-                                        ],
+                                        args: vec![Operand::Local(old), new_arg],
                                     },
                                 });
                             } else if owned_agg_dest {
                                 if share_new {
                                     emit_struct_share(ctx, dest);
+                                    // Ownership round K (leak): `t = if c { (xs, "a") } else { .. }`
+                                    // -- every branch built the tuple slot fresh, so the slot's own
+                                    // reference is released once the destination shares it.
+                                    if let Some(src) = param_src.as_ref() {
+                                        if *src != dest
+                                            && matches!(dest_ty, Some(MirType::Tuple(_)))
+                                            && ctx.locals.iter().any(|l| l.id == *src && l.name.is_none())
+                                            && matches!(value, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
+                                            && fresh_branch_value(ctx, value)
+                                        {
+                                            drop_tag(ctx, "reassign-fresh-tuple-join");
+                                            ctx.emit(Instruction::Drop { local: *src });
+                                            ctx.dropped_locals.insert(src.0);
+                                        }
+                                    }
                                 }
                                 if let Some(old) = old_snapshot.filter(|_| !self_assign) {
                                     drop_tag(ctx, "reassign-release-owned-agg");
@@ -7391,7 +11354,104 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             // inserted `coll[k] = {}` recurses through here --
                             // and the key is simple, so re-evaluating either
                             // is harmless.
-                            if let ast::Expr::IndexAccess { object: coll, index: k, span: sp } = object.as_ref() {
+                            // A key that is not a plain variable / literal (`m[key()]["y"] = 5`,
+                            // `m[a + 1]["y"] = 5`) was never auto-filled: the missing
+                            // outer slot made the write land in a throwaway map. Bind
+                            // each such key of the place chain to a hidden `let` once
+                            // (left to right, the order they ran in), then lower the
+                            // rewritten place -- re-evaluating it for the existence
+                            // test and the fill is then harmless.
+                            let hoisted_target: Option<(ast::Expr, ast::Expr)> = (|| {
+                                let ast::Expr::IndexAccess { object: coll, index: k, span: sp } = object.as_ref() else {
+                                    return None;
+                                };
+                                let outer_is_map = matches!(
+                                    infer_expr_type(ctx, coll),
+                                    MirType::Map { value, .. } if matches!(*value, MirType::Map { .. })
+                                );
+                                if !outer_is_map {
+                                    return None;
+                                }
+                                fn is_simple(e: &ast::Expr) -> bool {
+                                    matches!(
+                                        e,
+                                        ast::Expr::Identifier { .. }
+                                            | ast::Expr::StringLiteral { .. }
+                                            | ast::Expr::IntLiteral { .. }
+                                    )
+                                }
+                                fn place_root_ok(e: &ast::Expr) -> bool {
+                                    match e {
+                                        ast::Expr::Identifier { .. } => true,
+                                        ast::Expr::FieldAccess { object, .. } => place_root_ok(object),
+                                        ast::Expr::IndexAccess { object, .. } => place_root_ok(object),
+                                        _ => false,
+                                    }
+                                }
+                                fn needs_hoist(e: &ast::Expr) -> bool {
+                                    match e {
+                                        ast::Expr::FieldAccess { object, .. } => needs_hoist(object),
+                                        ast::Expr::IndexAccess { object, index, .. } => {
+                                            needs_hoist(object) || !is_simple(index)
+                                        }
+                                        _ => false,
+                                    }
+                                }
+                                if !place_root_ok(coll) || (!needs_hoist(coll) && is_simple(k)) {
+                                    return None;
+                                }
+                                fn hoist(ctx: &mut LoweringContext, e: &ast::Expr) -> ast::Expr {
+                                    match e {
+                                        ast::Expr::FieldAccess { object, field, span } => ast::Expr::FieldAccess {
+                                            object: Box::new(hoist(ctx, object)),
+                                            field: field.clone(),
+                                            span: *span,
+                                        },
+                                        ast::Expr::IndexAccess { object, index, span } => {
+                                            let object = hoist(ctx, object);
+                                            let index = hoist_key(ctx, index);
+                                            ast::Expr::IndexAccess {
+                                                object: Box::new(object),
+                                                index: Box::new(index),
+                                                span: *span,
+                                            }
+                                        }
+                                        _ => e.clone(),
+                                    }
+                                }
+                                fn hoist_key(ctx: &mut LoweringContext, k: &ast::Expr) -> ast::Expr {
+                                    if is_simple(k) {
+                                        return k.clone();
+                                    }
+                                    let span = k.span();
+                                    let hidden = format!("__idxkey_{}", ctx.locals.len());
+                                    lower_stmt(
+                                        ctx,
+                                        &ast::Stmt::Let {
+                                            name: hidden.clone(),
+                                            mutable: false,
+                                            ty: None,
+                                            value: Some(k.clone()),
+                                            pattern: None,
+                                            span,
+                                        },
+                                    );
+                                    ast::Expr::Identifier { name: hidden, span }
+                                }
+                                let coll_h = hoist(ctx, coll);
+                                let k_h = hoist_key(ctx, k);
+                                let obj_h = ast::Expr::IndexAccess {
+                                    object: Box::new(coll_h),
+                                    index: Box::new(k_h),
+                                    span: *sp,
+                                };
+                                Some((obj_h, (**index).clone()))
+                            })();
+                            let (object, index) = match &hoisted_target {
+                                Some((o, i)) => (o, i),
+                                None => (&**object, &**index),
+                            };
+                            if let ast::Expr::IndexAccess { object: coll, index: k, span: sp } = object {
                                 fn simple(e: &ast::Expr) -> bool {
                                     matches!(
                                         e,
@@ -7431,7 +11491,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                         },
                                         then_block: ast::Block {
                                             stmts: vec![ast::Stmt::Assign {
-                                                target: object.as_ref().clone(),
+                                                target: object.clone(),
                                                 op: ast::AssignOp::Assign,
                                                 value: ast::Expr::MapLiteral { entries: Vec::new(), span: sp },
                                                 span: sp,
@@ -7619,8 +11679,14 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             let is_struct_or_enum =
                                 matches!(val_ty, MirType::Struct(_) | MirType::Enum(_))
                                     // `a[i] = (..)` on an array of tuples: the
-                                    // replaced tuple was the array's own.
-                                    || (!matches!(obj_ty, MirType::Map { .. })
+                                    // replaced tuple was the array's own. Also
+                                    // `m[k] = (..)` of a tuple layout the flat
+                                    // `tuple_kinds` release above does not
+                                    // describe (a nested tuple, a struct, a
+                                    // bool): it leaked the replaced value on
+                                    // every overwrite, which `m[k].1.0 = v`
+                                    // now is (finish item A20).
+                                    || ((!matches!(obj_ty, MirType::Map { .. }) || old_tuple.is_none())
                                         && tuple_array_elem_releasable(&val_ty));
                             let idx_ty_dropifne = infer_expr_type(ctx, index);
                             let old_dropifne = if is_struct_or_enum {
@@ -7800,7 +11866,12 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                         } else if let ast::Expr::Deref { inner, .. } = target {
                             // Deref assignment: *ptr = value → store through pointer.
                             let ptr_op = lower_expr_to_operand(ctx, inner);
+                            // Ownership round U (F5): the place `*r` names
+                            // becomes one more owner of a named value
+                            // (`*r = q`); as an alias both freed it.
+                            let partial_before = ctx.partial_moved_locals.clone();
                             let val_op = lower_expr_to_operand(ctx, value);
+                            own_named_value(ctx, value, &val_op, &partial_before);
                             ctx.emit(Instruction::StoreDeref {
                                 ptr: ptr_op,
                                 value: val_op,
@@ -7928,7 +11999,12 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 && !obj_is_tuple
                             {
                                 let old_tmp = ctx.alloc_temp(field_ty.clone());
-                                let obj_op = lower_expr_to_operand(ctx, object);
+                                // Ownership round S (leak L2): reading the old value
+                                // is not a move out of the struct (`o.h.f = ..` read
+                                // `o.h`, and the mark suppressed `o`'s drop).
+                                let before = ctx.partial_moved_locals.clone();
+                                let obj_op = old_place_operand(ctx, object);
+                                ctx.partial_moved_locals = before;
                                 ctx.emit(Instruction::Assign {
                                     dest: old_tmp,
                                     value: RValue::Field { object: obj_op, field: field.clone() },
@@ -7939,13 +12015,30 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             };
                             let old_field = release_if_ne_fn(&field_ty).map(|rel| {
                                 let old_tmp = ctx.alloc_temp(field_ty.clone());
-                                let obj_op = lower_expr_to_operand(ctx, object);
-                                ctx.emit(Instruction::Assign {
-                                    dest: old_tmp,
-                                    value: RValue::Field {
+                                // `(*h).f` reads the old field through the
+                                // handle (the auto-deref path): lowering the
+                                // `*h` object would take a whole-payload share
+                                // that nothing drops, leaking every leaf of
+                                // the payload once per store.
+                                let old_value = if matches!(object.as_ref(), ast::Expr::Deref { inner, .. }
+                                    if matches!(infer_expr_type(ctx, inner), MirType::Shared(_)))
+                                {
+                                    lower_expr_to_rvalue(ctx, target)
+                                } else {
+                                    // Ownership round S (leak L2): reading the old
+                                    // value through `o.h` is not a move out of `o`
+                                    // (`o.h.a = "x"` kept all of `o` per store).
+                                    let before = ctx.partial_moved_locals.clone();
+                                    let obj_op = old_place_operand(ctx, object);
+                                    ctx.partial_moved_locals = before;
+                                    RValue::Field {
                                         object: obj_op,
                                         field: field.clone(),
-                                    },
+                                    }
+                                };
+                                ctx.emit(Instruction::Assign {
+                                    dest: old_tmp,
+                                    value: old_value,
                                 });
                                 // The release pair below balances a RETAINED
                                 // read; the backends retain a struct field
@@ -8035,12 +12128,22 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 },
                                 _ => false,
                             };
+                            // A releasable tuple field is owned by its struct like a
+                            // struct / enum field (the struct's drop releases it), so
+                            // overwriting it releases the old tuple and its elements
+                            // (`G.t = (s, n)` leaked every replaced tuple).
+                            // A bare mutable global on the right (`s.g = G`) is read
+                            // raw: the slot keeps its reference, the field takes its own.
+                            let val_is_global_ident = matches!(value, ast::Expr::Identifier { name: vn, .. }
+                                if visible_local(ctx, vn).is_none() && ctx.mutable_globals.contains_key(vn.as_str()));
                             let owned_old = if root_owned
-                                && (is_owned_struct_ty(ctx, &field_ty) || is_owned_enum_ty(ctx, &field_ty))
+                                && (is_owned_struct_ty(ctx, &field_ty)
+                                    || is_owned_enum_ty(ctx, &field_ty)
+                                    || (!obj_is_tuple && tuple_array_elem_releasable(&field_ty)))
                             {
                                 let before = ctx.partial_moved_locals.clone();
                                 let old_tmp = ctx.alloc_temp(field_ty.clone());
-                                let obj_op = lower_expr_to_operand(ctx, object);
+                                let obj_op = old_place_operand(ctx, object);
                                 ctx.emit(Instruction::Assign {
                                     dest: old_tmp,
                                     value: RValue::Field {
@@ -8051,15 +12154,23 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 // Reading it is not a move out of the struct.
                                 ctx.partial_moved_locals = before;
                                 if let Operand::Local(vl) = &val_op {
-                                    let fresh = ctx.locals.iter().any(|l| l.id == *vl && l.name.is_none())
-                                        && ctx.current_instructions.iter().rev().any(|i| {
+                                    // An owned join slot is fresh too: it holds its own
+                                    // reference, which the field takes over (ownership
+                                    // round B, OB-5: `h.s = if c { mk() } else { .. }`
+                                    // took a second one and leaked it).
+                                    let fresh = !val_is_global_ident
+                                        && ctx.locals.iter().any(|l| l.id == *vl && l.name.is_none())
+                                        && (own::is_owned_temp(ctx, &Operand::Local(*vl))
+                                            || ctx.own.owned_temps.contains(&vl.0)
+                                            || ctx.current_instructions.iter().rev().any(|i| {
                                             matches!(i, Instruction::Assign { dest, value }
                                                 if dest == vl && matches!(value,
                                                     RValue::EnumVariant { .. }
                                                         | RValue::Struct { .. }
+                                                        | RValue::Tuple(_)
                                                         | RValue::Call { .. }
                                                         | RValue::CallIndirect { .. }))
-                                        });
+                                        }));
                                     if !fresh {
                                         // The FIELD is the new owner, also of
                                         // a borrowed value (a closure's env-
@@ -8094,7 +12205,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 let named_ty = ctx
                                     .locals
                                     .iter()
-                                    .find(|l| l.id == *vl && l.name.is_some())
+                                    .find(|l| l.id == *vl && (l.name.is_some() || val_is_global_ident))
                                     .map(|l| l.ty.clone());
                                 if let Some(rf) = named_ty.as_ref().and_then(retain_for_ty) {
                                     let sink = ctx.alloc_temp(MirType::I64);
@@ -8105,9 +12216,10 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                             args: vec![Operand::Local(*vl)],
                                         },
                                     });
-                                } else if named_ty.as_ref().is_some_and(|t| is_owned_tuple_ty(ctx, t))
-                                    || (matches!(value, ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. })
-                                        && is_owned_tuple_ty(ctx, &field_ty))
+                                } else if !val_shared
+                                    && (named_ty.as_ref().is_some_and(|t| is_owned_tuple_ty(ctx, t))
+                                        || (matches!(value, ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. })
+                                            && is_owned_tuple_ty(ctx, &field_ty)))
                                 {
                                     // A tuple field releases its tuple when the
                                     // struct is dropped: the field takes its own
@@ -8158,6 +12270,9 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             }
                             if let Some(old_tmp) = owned_old {
                                 drop_tag(ctx, "owned-field-overwrite");
+                                if matches!(field_ty, MirType::Tuple(_)) {
+                                    ctx.owned_tuple_old_reads.insert(old_tmp.0);
+                                }
                                 ctx.emit(Instruction::Drop { local: old_tmp });
                                 ctx.dropped_locals.insert(old_tmp.0);
                             }
@@ -8206,6 +12321,30 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 if let Some((mir_ty, _)) =
                                     ctx.mutable_globals.get(name.as_str()).cloned()
                                 {
+                                    // `G += ys` on a global array is `G = G + ys`
+                                    // (an integer add of the two handles crashed
+                                    // the JIT and failed the LLVM build).
+                                    // Round Q (leak): `G += "x"` on a global str is
+                                    // `G = G + "x"` too (the old string was never
+                                    // released).
+                                    if *op == ast::AssignOp::AddAssign && matches!(mir_ty, MirType::Array(_, _) | MirType::Str) {
+                                        let sp = target.span();
+                                        let synthetic = ast::Stmt::Assign {
+                                            target: target.clone(),
+                                            op: ast::AssignOp::Assign,
+                                            value: ast::Expr::BinaryOp {
+                                                op: ast::BinOp::Add,
+                                                left: Box::new(target.clone()),
+                                                right: Box::new(value.clone()),
+                                                span: sp,
+                                            },
+                                            span: sp,
+                                        };
+                                        let outer = ctx.concat_assign_target.replace(name.clone());
+                                        lower_stmt_inner(ctx, &synthetic);
+                                        ctx.concat_assign_target = outer;
+                                        return;
+                                    }
                                     let mir_op = match op {
                                         ast::AssignOp::AddAssign => MirBinOp::Add,
                                         ast::AssignOp::SubAssign => MirBinOp::Sub,
@@ -8231,6 +12370,38 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             }
                             let dest = find_local_by_name(ctx, name)
                                 .expect("internal: compound assign target local not found");
+                            // `xs += ys` on arrays is `xs = xs + ys`: the plain
+                            // assign releases the old array, which keeps its own
+                            // element references after the concatenation.
+                            let dest_is_array = ctx
+                                .locals
+                                .iter()
+                                .any(|l| l.id == dest && matches!(l.ty, MirType::Array(_, _)));
+                            // Round Q (leak): `v += "x"` on a str is `v = v + "x"`
+                            // as well: the bare BinOp overwrote `v` without
+                            // releasing the old string (one per execution).
+                            let dest_is_str = ctx.locals.iter().any(|l| l.id == dest && matches!(l.ty, MirType::Str));
+                            if *op == ast::AssignOp::AddAssign
+                                && ((dest_is_array && matches!(infer_expr_type(ctx, value), MirType::Array(_, _)))
+                                    || (dest_is_str && matches!(infer_expr_type(ctx, value), MirType::Str)))
+                            {
+                                let sp = target.span();
+                                let synthetic = ast::Stmt::Assign {
+                                    target: target.clone(),
+                                    op: ast::AssignOp::Assign,
+                                    value: ast::Expr::BinaryOp {
+                                        op: ast::BinOp::Add,
+                                        left: Box::new(target.clone()),
+                                        right: Box::new(value.clone()),
+                                        span: sp,
+                                    },
+                                    span: sp,
+                                };
+                                let outer = ctx.concat_assign_target.replace(name.clone());
+                                lower_stmt_inner(ctx, &synthetic);
+                                ctx.concat_assign_target = outer;
+                                return;
+                            }
                             let mir_op = match op {
                                 ast::AssignOp::AddAssign => MirBinOp::Add,
                                 ast::AssignOp::SubAssign => MirBinOp::Sub,
@@ -8241,29 +12412,6 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             };
                             let rhs = lower_expr_to_operand(ctx, value);
 
-                            // Array += : desugar to kryos_array_concat call.
-                            if *op == ast::AssignOp::AddAssign {
-                                let dest_ty = ctx
-                                    .locals
-                                    .iter()
-                                    .find(|l| l.id == dest)
-                                    .map(|l| l.ty.clone());
-                                let rhs_ty = infer_expr_type(ctx, value);
-                                if matches!(
-                                    (&dest_ty, &rhs_ty),
-                                    (Some(MirType::Array(_, _)), MirType::Array(_, _))
-                                ) {
-                                    ctx.emit(Instruction::Assign {
-                                        dest,
-                                        value: RValue::Call {
-                                            func: "kryos_array_concat".to_string(),
-                                            args: vec![Operand::Local(dest), rhs],
-                                        },
-                                    });
-                                    return;
-                                }
-                            }
-
                             ctx.emit(Instruction::Assign {
                                 dest,
                                 value: RValue::BinOp {
@@ -8272,6 +12420,17 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     right: rhs,
                                 },
                             });
+                            // G4 round 48: `j += 2` updates the capture boxes
+                            // a plain `j = ..` does (a closure that reads `j`
+                            // kept the old value).
+                            if let Some(boxes) = ctx.capture_boxes.get(&dest.0).cloned() {
+                                for box_id in boxes {
+                                    ctx.emit(Instruction::StoreDeref {
+                                        ptr: Operand::Local(box_id),
+                                        value: Operand::Local(dest),
+                                    });
+                                }
+                            }
                         } else {
                             // Compound assignment to a NON-identifier lvalue
                             // (`a.field += n`, `arr[i] += n`, `*p += n`): the arm
@@ -8661,6 +12820,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                     // Params are caller-owned; borrowed locals are aliases.
                     if ctx.param_locals.contains(&local_id.0)
                         || ctx.borrowed_locals.contains(&local_id.0)
+                        || ctx.sibling_arm_locals.contains(&local_id.0)
                     {
                         continue;
                     }
@@ -8679,6 +12839,17 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
             }
             for id in path_drops {
                 ctx.dropped_locals.remove(&id);
+            }
+            // The iterables of the enclosing `for` loops: leaving through
+            // `return` skips the drop after the loop.
+            let iter_drops: Vec<LocalId> = ctx.loop_iter_drops.iter().rev().copied().collect();
+            for it in iter_drops {
+                if returned_local_id != Some(it.0) {
+                    ctx.emit(Instruction::Drop { local: it });
+                }
+            }
+            for d in ctx.hold_unwind_list(0) {
+                ctx.emit(Instruction::Drop { local: d });
             }
             let next = ctx.alloc_block();
             ctx.finish_block(Terminator::Return(operand), next);
@@ -8731,6 +12902,15 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
         }
 
         ast::Stmt::Expr { expr, .. } => {
+            // `push(u.0.arr, v)` and the other in-place array builtins on a
+            // path through a tuple (finish item A20).
+            if let ast::Expr::FnCall { callee, args, span: cspan } = expr {
+                if a20_mutating_builtin(ctx, callee, args)
+                    && lower_tuple_path_call(ctx, callee, args, *cspan, true).is_some()
+                {
+                    return;
+                }
+            }
             // Lower the expression for its side effects.
             let rvalue = lower_expr_to_rvalue(ctx, expr);
 
@@ -8749,13 +12929,30 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                     // invisible to `drop_unescaped_str_temps`, so every call
                     // leaked its result (~300MB per 1.6M struct results).
                     // Builtins keep Void: a discarded `push` relies on it.
+                    // Enum and tuple results too, not only structs: `pop` of an
+                    // aggregate array lowers to a generated helper that lands
+                    // here, and a discarded `pop(xs)` / `mk_pair(i)` of a tuple
+                    // or enum leaked the value and its heap fields
+                    // (tests/mem_discard_result_gate.sh).
                     let ret_ty = if ctx.user_fn_names.contains(func)
                         && !ctx.builtin_fn_names.contains(func)
                     {
                         ctx.func_ret_types.get(func.as_str()).cloned().filter(|t| {
                             matches!(t, MirType::Str | MirType::Array(_, _) | MirType::Map { .. })
-                                || is_owned_struct_ty(ctx, t)
+                                || is_owned_value_ty(ctx, t)
                         })
+                    } else if func == "pop" && args.len() == 1 {
+                        // `pop(xs)` as a statement: the element leaves the
+                        // array (its length drops by one), so the discarded
+                        // result is the element's only owner. A Void temp
+                        // left every popped struct / tuple / str / array
+                        // behind (A11). `push` keeps Void: its result is the
+                        // receiver itself.
+                        match infer_expr_type(ctx, expr) {
+                            t @ (MirType::Str | MirType::Array(_, _) | MirType::Map { .. }) => Some(t),
+                            t if is_owned_value_ty(ctx, &t) => Some(t),
+                            _ => None,
+                        }
                     } else {
                         None
                     };
@@ -8838,13 +13035,39 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                 });
                 Operand::Local(s)
             };
-            // The thrown string enters the exception slot / Err aggregate as
+            // A freshly built message (an interpolation / concat / user call
+            // result, or the stringified non-str value) is an unnamed temp this
+            // throw owns outright: nothing else will ever release it.
+            let fresh_owned = match &val {
+                Operand::Local(l) => {
+                    ctx.locals.iter().find(|x| x.id == *l).is_some_and(|x| x.name.is_none())
+                        && (throw_ty != MirType::Str
+                            || match expr {
+                                ast::Expr::InterpolatedString { .. } => true,
+                                ast::Expr::BinaryOp { .. } => true,
+                                ast::Expr::FnCall { callee, .. } => match callee.as_ref() {
+                                    ast::Expr::Identifier { name, .. } => {
+                                        ctx.user_fn_names.contains(name.as_str())
+                                            && !ctx.builtin_fn_names.contains(name.as_str())
+                                    }
+                                    _ => false,
+                                },
+                                _ => false,
+                            })
+                }
+                _ => false,
+            };
+            // The thrown string enters the Err aggregate (inside a try) as
             // a second reference: retain it, or the throwing scope's unwind
             // drop frees the buffer the catch binding still points at
             // (double-free of "thrown-msg" under KRYOS_FREE_DIAG). The
             // retain only executes when the throw executes, so the
-            // non-throwing path's refcounts are untouched.
-            if let Operand::Local(_) = &val {
+            // non-throwing path's refcounts are untouched. A fresh message
+            // hands its own reference to the catch binding instead, and a
+            // throw out of the function needs no retain at all: the runtime
+            // copies the value before the unwind drops below run.
+            if ctx.try_catch_target.is_some() && !fresh_owned {
+                if let Operand::Local(_) = &val {
                 let sink = ctx.alloc_temp(MirType::I64);
                 ctx.emit(Instruction::Assign {
                     dest: sink,
@@ -8853,12 +13076,19 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                         args: vec![val.clone()],
                     },
                 });
+                }
             }
             if let Some(ref target) = ctx.try_catch_target {
                 // Inside a try block: store Result::Err into the try/catch
                 // result local and jump to the tag-check block.
                 let result_local = target.result_local;
                 let check_block = target.check_block;
+                let (scope_start, iter_start) = (target.scope_start, target.iter_start);
+                let hold_start = target.hold_start;
+                // This throw leaves the try body for the catch block, a path
+                // the success-path scope drops never reach: the Err takes the
+                // thrown value (a local's own reference is separate from the
+                // one retained above), then what the try body owns is released.
                 ctx.emit(Instruction::Assign {
                     dest: result_local,
                     value: RValue::EnumVariant {
@@ -8867,6 +13097,12 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                         fields: vec![val],
                     },
                 });
+                for d in ctx.unwind_drop_list(scope_start, iter_start, None) {
+                    ctx.emit_unwind_release(d, "throw-in-try-unwind");
+                }
+                for d in ctx.hold_unwind_list(hold_start) {
+                    ctx.emit(Instruction::Drop { local: d });
+                }
                 // Allocate a dead block to receive the remaining unreachable stmts.
                 let dead_bb = ctx.alloc_block();
                 ctx.finish_block(Terminator::Goto(check_block), dead_bb);
@@ -8874,14 +13110,46 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                 // Outside try: store the exception in the thread-local via
                 // kryos_exception_throw and return from this function so the
                 // caller can detect the pending exception and unwind.
+                // The runtime copies the thrown value into the exception slot,
+                // so the throw runs first and the drops below can then release
+                // anything the message was built from.
                 let throw_result = ctx.alloc_temp(MirType::I64);
                 ctx.emit(Instruction::Assign {
                     dest: throw_result,
                     value: RValue::Call {
                         func: "kryos_exception_throw".into(),
-                        args: vec![val],
+                        args: vec![val.clone()],
                     },
                 });
+                // This `throw` leaves the function through the Return below, a
+                // path no codegen unwind check sees (that check only runs after
+                // a CALL that left an exception pending). So the throw releases,
+                // exactly as a `return` does, every named local live on this
+                // path and the iterables of the enclosing `for` loops.
+                for d in ctx.unwind_drop_list(0, 0, None) {
+                    ctx.emit_unwind_release(d, "throw-stmt-unwind");
+                }
+                for d in ctx.hold_unwind_list(0) {
+                    ctx.emit(Instruction::Drop { local: d });
+                }
+                // The unwind path releases the named locals but never a param:
+                // the struct / enum params this function owns go here, as a
+                // `return` would release them.
+                let owned: Vec<LocalId> = ctx.owned_param_locals.clone();
+                for p in owned {
+                    if !ctx.dropped_locals.contains(&p.0)
+                        && !ctx.partial_moved_locals.contains(&p.0)
+                        && !ctx.borrowed_locals.contains(&p.0)
+                    {
+                        ctx.emit(Instruction::Drop { local: p });
+                    }
+                }
+                // A freshly built message was copied above and nothing else owns it.
+                if fresh_owned {
+                    if let Operand::Local(m) = &val {
+                        ctx.emit(Instruction::Drop { local: *m });
+                    }
+                }
                 // Return immediately to unwind toward the nearest try/catch.
                 // Use the right return form based on the function's return type.
                 let ret_operand = if ctx.current_ret_ty == MirType::Void {
@@ -9307,10 +13575,12 @@ fn lower_while(ctx: &mut LoweringContext, condition: &ast::Expr, body: &ast::Blo
     ctx.loop_headers.push(header_bb);
     ctx.loop_exits.push(exit_bb);
     ctx.loop_scope_starts.push(ctx.locals.len());
+    ctx.loop_hold_depths.push(ctx.global_hold_pools.len());
     lower_block_stmts(ctx, &body.stmts);
     ctx.loop_headers.pop();
     ctx.loop_exits.pop();
     ctx.loop_scope_starts.pop();
+    ctx.loop_hold_depths.pop();
 
     // Back-edge: jump to header.
     ctx.finish_block(Terminator::Goto(header_bb), exit_bb);
@@ -9326,7 +13596,7 @@ fn lower_for(
     // simple counter loop instead of the general len-based iteration.
     if let ast::Expr::FnCall { callee, args, .. } = iterable {
         if let ast::Expr::Identifier { name, .. } = callee.as_ref() {
-            if name == "range" && args.len() == 2 {
+            if name == "range" && args.len() == 2 && !range_is_local_fn(ctx) {
                 lower_for_range(ctx, pattern, &args[0], &args[1], body, false);
                 return;
             }
@@ -9390,10 +13660,31 @@ fn lower_for(
     let iter_locals_mark = ctx.locals.len();
     let iter_partial_before = ctx.partial_moved_locals.clone();
     let iter_rvalue = lower_expr_to_rvalue(ctx, iterable);
+    // An owned iterable value (an `if` / `match` slot every path handed a
+    // reference of its own) is the loop's to release, like a call result.
+    let iter_value_owned = matches!(iter_rvalue, RValue::Use(Operand::Local(_)))
+        && own::rvalue_own(ctx, &iter_rvalue, &iter_type) == own::Own::Owned;
+    // `for e in push(xs, v)`: the value is the receiver, borrowed (the
+    // producer table), so the loop takes its own reference -- before the
+    // statement-end cleanup releases a temp receiver (`push([5, 6], 3)`),
+    // which freed the array the loop then read and released again.
+    let iter_push_alias = matches!(iter_type, MirType::Array(_, _))
+        && matches!(&iter_rvalue, RValue::Call { func, .. } if func == "push")
+        && own::rvalue_own(ctx, &iter_rvalue, &iter_type) == own::Own::Borrowed;
     ctx.emit(Instruction::Assign {
         dest: iter_local,
         value: iter_rvalue,
     });
+    if iter_push_alias {
+        let sink = ctx.alloc_temp(MirType::I64);
+        ctx.emit(Instruction::Assign {
+            dest: sink,
+            value: RValue::Call {
+                func: "kryos_array_retain_opt".into(),
+                args: vec![Operand::Local(iter_local)],
+            },
+        });
+    }
     drop_unescaped_str_temps(
         ctx,
         iter_inst_mark,
@@ -9402,6 +13693,23 @@ fn lower_for(
         &iter_partial_before,
         None,
     );
+    // G4 round 37: a variable (local or module-level) iterable was a borrowed
+    // alias, so a body reassigning that variable (`g = [7]`, or a called
+    // function reassigning the global) freed the array the loop still read.
+    // The loop takes its own reference, released after the loop like an owned
+    // iterable's.
+    let iter_borrowed_var = matches!(iter_type, MirType::Array(_, _))
+        && matches!(iterable, ast::Expr::Identifier { .. });
+    if iter_borrowed_var {
+        let sink = ctx.alloc_temp(MirType::I64);
+        ctx.emit(Instruction::Assign {
+            dest: sink,
+            value: RValue::Call {
+                func: "kryos_array_retain_opt".into(),
+                args: vec![Operand::Local(iter_local)],
+            },
+        });
+    }
 
     let idx_local = ctx.alloc_local(Some("_idx".into()), MirType::I64, true);
     ctx.emit(Instruction::Assign {
@@ -9466,11 +13774,16 @@ fn lower_for(
     // value the variable still read (empty string / use-after-free).
     let value_elem_owned = matches!(pattern, ast::Pattern::Ident { .. })
         && (is_owned_struct_ty(ctx, &elem_type) || is_owned_enum_ty(ctx, &elem_type));
-    let loop_var_owned = (matches!(elem_type, MirType::Str | MirType::Array(_, _) | MirType::Map { .. })
-        && matches!(pattern, ast::Pattern::Ident { .. }))
+    // A closure element's read takes a reference too (ownership round B, OB-8:
+    // `for f in fs` leaked every closure it visited).
+    let loop_var_owned = (matches!(
+        elem_type,
+        MirType::Str | MirType::Array(_, _) | MirType::Map { .. } | MirType::Function { .. }
+    ) && matches!(pattern, ast::Pattern::Ident { .. }))
         || tuple_elem_owned
         || value_elem_owned;
     let loop_scope_start = ctx.locals.len();
+    let iter_from_caller = vcopy_holds_from_caller(ctx, iterable);
     let loop_var = ctx.alloc_local(Some(loop_var_name), elem_type, false);
     if !loop_var_owned {
         ctx.borrowed_locals.insert(loop_var.0);
@@ -9490,18 +13803,33 @@ fn lower_for(
     // else a/b were undefined temporaries reading 0).
     // Nested tuple sub-patterns (`for ((p, s), n) in xs`) recurse; they used
     // to bind nothing (0 / "" / a crash for a struct element).
-    fn bind_for_tuple(ctx: &mut LoweringContext, src: LocalId, src_ty: &MirType, elements: &[ast::Pattern]) {
+    // A str / array / map / closure leaf is a binding (Rule 3, like
+    // `let (a, k) = t`): it takes its own reference, returned in `owned` for
+    // the per-iteration release. As a borrowed alias, rebinding a `mut` leaf
+    // (`for (mut a, k) in xs { a = [0] }`) released the array's own element
+    // (ownership round A, OA-1).
+    fn bind_for_tuple(
+        ctx: &mut LoweringContext,
+        src: LocalId,
+        src_ty: &MirType,
+        elements: &[ast::Pattern],
+        owned: &mut Vec<LocalId>,
+    ) {
         let elem_tys = if let MirType::Tuple(ts) = src_ty { ts.clone() } else { Vec::new() };
         for (ei, epat) in elements.iter().enumerate() {
             let ety = elem_tys.get(ei).cloned().unwrap_or(MirType::I64);
             let dest = match epat {
                 ast::Pattern::Ident { name, .. } => ctx.alloc_local(Some(name.clone()), ety.clone(), false),
-                ast::Pattern::Tuple { .. } => ctx.alloc_temp(ety.clone()),
+                ast::Pattern::Tuple { .. } | ast::Pattern::Struct { .. } => ctx.alloc_temp(ety.clone()),
                 _ => continue,
             };
-            if !is_copy_type(ctx, &ety) {
+            let leaf_rf = match epat {
+                ast::Pattern::Ident { .. } => retain_for_ty(&ety),
+                _ => None,
+            };
+            if !is_copy_type(ctx, &ety) && leaf_rf.is_none() {
                 ctx.borrowed_locals.insert(dest.0);
-                if matches!(epat, ast::Pattern::Tuple { .. }) {
+                if matches!(epat, ast::Pattern::Tuple { .. } | ast::Pattern::Struct { .. }) {
                     ctx.dropped_locals.insert(dest.0);
                 }
             }
@@ -9509,29 +13837,148 @@ fn lower_for(
                 dest,
                 value: RValue::Field { object: Operand::Local(src), field: ei.to_string() },
             });
+            if let Some(rf) = leaf_rf {
+                let sink = ctx.alloc_temp(MirType::I64);
+                ctx.emit(Instruction::Assign {
+                    dest: sink,
+                    value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(dest)] },
+                });
+                owned.push(dest);
+            }
             if let ast::Pattern::Tuple { elements: inner, .. } = epat {
-                bind_for_tuple(ctx, dest, &ety, inner);
+                bind_for_tuple(ctx, dest, &ety, inner, owned);
+            }
+            if let ast::Pattern::Struct { name: sname, fields, .. } = epat {
+                let resolved = match (&ety, sname.is_empty()) {
+                    (_, false) => sname.clone(),
+                    (MirType::Struct(n), true) => n.clone(),
+                    _ => String::new(),
+                };
+                let mut acc = None;
+                let mark = ctx.locals.len();
+                bind_struct_pattern(ctx, dest, &resolved, fields, &mut acc);
+                // A struct field read of a str / array / map takes its own
+                // reference, so a named field binding owns it and is released
+                // every iteration like a tuple leaf (ownership round B, OB-6:
+                // `for (P { q }, j) in ps` leaked `q` each iteration).
+                for i in mark..ctx.locals.len() {
+                    let (id, named, counted) = {
+                        let l = &ctx.locals[i];
+                        (
+                            l.id,
+                            l.name.is_some(),
+                            matches!(l.ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. }),
+                        )
+                    };
+                    // bind_struct_pattern no longer marks these borrowed
+                    // (round Q); every named counted binding it made is owned.
+                    if named && counted {
+                        ctx.borrowed_locals.remove(&id.0);
+                        owned.push(id);
+                    }
+                }
             }
         }
     }
+    let mut owned_leaves: Vec<LocalId> = Vec::new();
     if let ast::Pattern::Tuple { elements, .. } = pattern {
-        bind_for_tuple(ctx, loop_var, &elem_type_for_destructure, elements);
+        bind_for_tuple(ctx, loop_var, &elem_type_for_destructure, elements, &mut owned_leaves);
+    }
+    // A top-level struct pattern (`for P { q, s, n } in ps`) bound nothing:
+    // every field read 0 / "" / an empty array on both backends (round Q,
+    // found with the for-pattern leak). Bind it like the tuple-element case;
+    // the str / array / map bindings own their field read and are released
+    // each iteration.
+    if let ast::Pattern::Struct { name: sname, fields, .. } = pattern {
+        let resolved = match (&elem_type_for_destructure, sname.is_empty()) {
+            (_, false) => sname.clone(),
+            (MirType::Struct(n), true) => n.clone(),
+            _ => String::new(),
+        };
+        let mut acc = None;
+        let mark = ctx.locals.len();
+        bind_struct_pattern(ctx, loop_var, &resolved, fields, &mut acc);
+        for i in mark..ctx.locals.len() {
+            let l = &ctx.locals[i];
+            let counted = matches!(l.ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. });
+            if l.name.is_some() && counted {
+                let id = l.id;
+                ctx.borrowed_locals.remove(&id.0);
+                owned_leaves.push(id);
+            }
+        }
+    }
+    // Rule 4: the loop bindings over an iterable that holds the caller's
+    // storage (`for p in [p]`, `for x in p`) carry the caller origin, so a
+    // value returned out of them is copied (ownership round A, OA-2). The
+    // iterable's names still resolve as they did before the loop bound its own.
+    if iter_from_caller {
+        for i in loop_scope_start..ctx.locals.len() {
+            let (id, ty) = (ctx.locals[i].id, ctx.locals[i].ty.clone());
+            if vcopy_ty(ctx, &ty) {
+                own::set_param_origin(ctx, id);
+            }
+        }
     }
 
     // `continue` must jump to increment_bb (not header), otherwise _idx
     // never advances and the loop spins forever.
     ctx.loop_headers.push(increment_bb);
     ctx.loop_exits.push(exit_bb);
-    // From the loop variable on: `break`/`continue` release an owned one.
-    ctx.loop_scope_starts.push(if loop_var_owned { loop_scope_start } else { ctx.locals.len() });
+    // From the loop variable on: `break`/`continue` release an owned one
+    // (and the owned tuple-pattern leaves; a borrowed loop variable is
+    // skipped by the scope drop).
+    ctx.loop_scope_starts.push(if loop_var_owned || !owned_leaves.is_empty() {
+        loop_scope_start
+    } else {
+        ctx.locals.len()
+    });
+    ctx.loop_hold_depths.push(ctx.global_hold_pools.len());
+    // The iterable's own reference (see the drop after the loop below): a
+    // `return` inside the body releases it too.
+    // G4 round 7: an actor handler's `self.items` is an ActorStateLoad, a
+    // BORROW of the actor's state (no retain), so releasing it after the loop
+    // freed the actor's own array (the next scan saw it empty).
+    let actor_state_read = ctx.current_actor.is_some()
+        && matches!(iterable, ast::Expr::FieldAccess { object, .. }
+            if matches!(object.as_ref(), ast::Expr::Identifier { name, .. } if name == "self"));
+    let iter_owned = iter_borrowed_var
+        || iter_push_alias
+        || matches!(iter_type, MirType::Array(_, _))
+        && !actor_state_read
+        && (iter_value_owned
+            || matches!(
+                iterable,
+                ast::Expr::FnCall { .. }
+                    | ast::Expr::MethodCall { .. }
+                    | ast::Expr::StaticMethodCall { .. }
+                    | ast::Expr::ArrayLiteral { .. }
+                    | ast::Expr::IndexAccess { .. }
+                    | ast::Expr::FieldAccess { .. }
+            ));
+    if iter_owned {
+        ctx.loop_iter_drops.push(iter_local);
+    }
+    // The loop variables are bound: box the `Box`-mode ones (G4 R49-3, R50-1).
+    own::box_bindings_since(ctx, loop_scope_start);
     lower_block_stmts(ctx, &body.stmts);
+    if iter_owned {
+        ctx.loop_iter_drops.pop();
+    }
     ctx.loop_headers.pop();
     ctx.loop_exits.pop();
     ctx.loop_scope_starts.pop();
+    ctx.loop_hold_depths.pop();
     if loop_var_owned {
         // The fallthrough path's release; then no later scope drop of it.
         ctx.emit(Instruction::Drop { local: loop_var });
         ctx.dropped_locals.insert(loop_var.0);
+    }
+    for leaf in owned_leaves {
+        if !ctx.dropped_locals.contains(&leaf.0) && !ctx.partial_moved_locals.contains(&leaf.0) {
+            ctx.emit(Instruction::Drop { local: leaf });
+        }
+        ctx.dropped_locals.insert(leaf.0);
     }
 
     // Fall through to increment block.
@@ -9554,17 +14001,7 @@ fn lower_for(
     // and nothing released it -- the whole array leaked once its owner
     // dropped (master too), and a missing map key's fresh empty array leaked
     // on every loop.
-    if matches!(iter_type, MirType::Array(_, _))
-        && matches!(
-            iterable,
-            ast::Expr::FnCall { .. }
-                | ast::Expr::MethodCall { .. }
-                | ast::Expr::StaticMethodCall { .. }
-                | ast::Expr::ArrayLiteral { .. }
-                | ast::Expr::IndexAccess { .. }
-                | ast::Expr::FieldAccess { .. }
-        )
-    {
+    if iter_owned {
         ctx.emit(Instruction::Drop { local: iter_local });
     }
     hide_scope_locals(ctx, for_scope_start);
@@ -9596,19 +14033,39 @@ fn lower_for_range(
     // leaves the outer `i` resolving to the loop's i64 var (a segfault when
     // the types differ). The body's OWN locals are hidden by lower_block_stmts.
     let for_scope_start = ctx.locals.len();
+    // A u64 bound makes the whole range u64: the index, the bound and the loop variable are
+    // u64 locals, so the header compare is unsigned (a bound above i64::MAX is negative as i64
+    // and ran the loop zero times). Every other range stays i64.
+    let range_ty = if matches!(infer_expr_type(ctx, start_expr), MirType::U64)
+        || matches!(infer_expr_type(ctx, end_expr), MirType::U64)
+    {
+        MirType::U64
+    } else {
+        MirType::I64
+    };
     // Lower start and end bounds.
     let start_op = lower_expr_to_operand(ctx, start_expr);
+    // Ownership round E (OE-2): the start is read before an end bound that
+    // reassigns it (`for i in a..{ a = 100  4 }`): copy a named local now.
+    let start_op = match start_op {
+        Operand::Local(l) => {
+            let t = ctx.alloc_temp(range_ty.clone());
+            ctx.emit(Instruction::Assign { dest: t, value: RValue::Use(Operand::Local(l)) });
+            Operand::Local(t)
+        }
+        op => op,
+    };
     let end_op = lower_expr_to_operand(ctx, end_expr);
 
     // Store end in a local so it's only evaluated once.
-    let end_local = ctx.alloc_temp(MirType::I64);
+    let end_local = ctx.alloc_temp(range_ty.clone());
     ctx.emit(Instruction::Assign {
         dest: end_local,
         value: RValue::Use(end_op),
     });
 
     // let _idx = start
-    let idx_local = ctx.alloc_local(Some("_idx".into()), MirType::I64, true);
+    let idx_local = ctx.alloc_local(Some("_idx".into()), range_ty.clone(), true);
     ctx.emit(Instruction::Assign {
         dest: idx_local,
         value: RValue::Use(start_op),
@@ -9618,6 +14075,11 @@ fn lower_for_range(
     let body_bb = ctx.alloc_block();
     let increment_bb = ctx.alloc_block();
     let exit_bb = ctx.alloc_block();
+    // Inclusive `..=` only: `continue` and the end of the body land here, test
+    // `_idx == end` and leave BEFORE the increment. Incrementing first and
+    // re-testing `_idx <= end` wraps at the type's MAX (u64::MAX + 1 = 0,
+    // i64::MAX + 1 = i64::MIN) and never ends.
+    let check_bb = if inclusive { Some(ctx.alloc_block()) } else { None };
 
     // Jump to header.
     ctx.finish_block(Terminator::Goto(header_bb), header_bb);
@@ -9625,6 +14087,8 @@ fn lower_for_range(
     // Header: `_idx < end` (exclusive `..`) or `_idx <= end` (inclusive `..=`).
     // The parser records the `..=` form in RangeExpr.inclusive; dropping it
     // here made `for i in 0..=5` iterate as 0..5 -- silently wrong sums.
+    // For `..=` the header runs ONCE (the lo > hi emptiness test, in the range's
+    // own signedness); the back-edge goes check_bb -> increment_bb -> body_bb.
     let cond_temp = ctx.alloc_temp(MirType::Bool);
     ctx.emit(Instruction::Assign {
         dest: cond_temp,
@@ -9648,23 +14112,52 @@ fn lower_for_range(
         ast::Pattern::Ident { name, .. } => name.clone(),
         _ => "_anon".into(),
     };
-    let loop_var = ctx.alloc_local(Some(loop_var_name), MirType::I64, false);
+    let loop_var_mark = ctx.locals.len();
+    let loop_var = ctx.alloc_local(Some(loop_var_name), range_ty, false);
     ctx.emit(Instruction::Assign {
         dest: loop_var,
         value: RValue::Use(Operand::Local(idx_local)),
     });
+    // G4 R50-1: `for mut i in 0..n` read by a stored closure: its box.
+    own::box_bindings_since(ctx, loop_var_mark);
 
-    // `continue` must jump to increment_bb so _idx advances.
-    ctx.loop_headers.push(increment_bb);
+    // `continue` must jump to increment_bb so _idx advances (exclusive), or to
+    // check_bb so the `_idx == end` exit test runs first (inclusive).
+    let continue_bb = check_bb.unwrap_or(increment_bb);
+    ctx.loop_headers.push(continue_bb);
     ctx.loop_exits.push(exit_bb);
     ctx.loop_scope_starts.push(ctx.locals.len());
+    ctx.loop_hold_depths.push(ctx.global_hold_pools.len());
     lower_block_stmts(ctx, &body.stmts);
     ctx.loop_headers.pop();
     ctx.loop_exits.pop();
     ctx.loop_scope_starts.pop();
+    ctx.loop_hold_depths.pop();
 
-    // Fall through to increment block.
-    ctx.finish_block(Terminator::Goto(increment_bb), increment_bb);
+    if let Some(check_bb) = check_bb {
+        // Fall through to the inclusive end test: `if _idx == end { exit }`.
+        ctx.finish_block(Terminator::Goto(check_bb), check_bb);
+        let at_end = ctx.alloc_temp(MirType::Bool);
+        ctx.emit(Instruction::Assign {
+            dest: at_end,
+            value: RValue::BinOp {
+                op: MirBinOp::Eq,
+                left: Operand::Local(idx_local),
+                right: Operand::Local(end_local),
+            },
+        });
+        ctx.finish_block(
+            Terminator::Branch {
+                cond: Operand::Local(at_end),
+                then_block: exit_bb,
+                else_block: increment_bb,
+            },
+            increment_bb,
+        );
+    } else {
+        // Fall through to increment block.
+        ctx.finish_block(Terminator::Goto(increment_bb), increment_bb);
+    }
 
     // Increment block: _idx += 1, then back-edge to header.
     ctx.emit(Instruction::Assign {
@@ -9675,7 +14168,8 @@ fn lower_for_range(
             right: Operand::Constant(Constant::Int(1)),
         },
     });
-    ctx.finish_block(Terminator::Goto(header_bb), exit_bb);
+    let back_edge = if check_bb.is_some() { body_bb } else { header_bb };
+    ctx.finish_block(Terminator::Goto(back_edge), exit_bb);
     hide_scope_locals(ctx, for_scope_start);
 }
 
@@ -9722,7 +14216,7 @@ fn lower_parallel_for(
     let (start_expr, end_expr) = match iterable {
         ast::Expr::FnCall { callee, args, .. } => {
             if let ast::Expr::Identifier { name, .. } = callee.as_ref() {
-                if name == "range" && args.len() == 2 {
+                if name == "range" && args.len() == 2 && !range_is_local_fn(ctx) {
                     (&args[0], &args[1])
                 } else {
                     lower_for(ctx, pattern, iterable, body);
@@ -9930,6 +14424,49 @@ fn lower_spawn(ctx: &mut LoweringContext, expr: &ast::Expr) {
             };
             let mir_args: Vec<Operand> =
                 args.iter().map(|a| lower_expr_to_operand(ctx, a)).collect();
+            // G4 round 29: the runtime calls a spawned function with every
+            // argument in an integer slot, so an `f64` / `f32` parameter read
+            // garbage from the float register (JIT) or broke the AOT build.
+            // Such calls go through a wrapper: the arguments are evaluated
+            // here, bound to locals and captured (captures box floats).
+            let params = ctx.func_param_types.get(&func_name).cloned().unwrap_or_default();
+            let op_ty = |ctx: &LoweringContext, op: &Operand| -> Option<MirType> {
+                match op {
+                    Operand::Local(id) => ctx.locals.iter().find(|l| l.id == *id).map(|l| l.ty.clone()),
+                    Operand::Constant(Constant::Float(_)) => Some(MirType::F64),
+                    _ => None,
+                }
+            };
+            let is_float = |t: &MirType| spawn_box_ty(t).is_some();
+            let float_param = params.iter().any(is_float)
+                || mir_args.iter().any(|a| op_ty(ctx, a).is_some_and(|t| is_float(&t)));
+            if float_param {
+                let n = ctx.spawn_counter;
+                let mut call_args = Vec::new();
+                for (k, op) in mir_args.into_iter().enumerate() {
+                    let name = format!("__spa_{}_{}", n, k);
+                    let ty = op_ty(ctx, &op)
+                        .or_else(|| params.get(k).cloned())
+                        .unwrap_or(match &op {
+                            Operand::Constant(Constant::Bool(_)) => MirType::Bool,
+                            Operand::Constant(Constant::Str(_)) => MirType::Str,
+                            _ => MirType::I64,
+                        });
+                    let l = ctx.alloc_local(Some(name.clone()), ty, false);
+                    ctx.emit(Instruction::Assign { dest: l, value: RValue::Use(op) });
+                    call_args.push(ast::Expr::Identifier { name, span: kryos_errors::Span::DUMMY });
+                }
+                let call = ast::Expr::FnCall {
+                    callee: callee.clone(),
+                    args: call_args,
+                    span: kryos_errors::Span::DUMMY,
+                };
+                lower_spawn_block(
+                    ctx,
+                    &[ast::Stmt::Expr { expr: call, span: kryos_errors::Span::DUMMY }],
+                );
+                return;
+            }
             ctx.emit(Instruction::Spawn {
                 func: func_name,
                 args: mir_args,
@@ -9978,6 +14515,27 @@ fn lower_spawn(ctx: &mut LoweringContext, expr: &ast::Expr) {
     }
 }
 
+/// G4 round 29: the runtime hands a spawned function its arguments in
+/// 64-bit integer slots, so a scalar of another shape (a float in a float
+/// register, a `bool` / narrow integer with garbage upper bits) arrived
+/// wrong. Such a capture travels boxed in a tuple of this element type
+/// (`f32` widened to `f64`, which is exact) and is unpacked in the wrapper.
+fn spawn_box_ty(t: &MirType) -> Option<MirType> {
+    match t {
+        MirType::F32 => Some(MirType::F64),
+        MirType::F64
+        | MirType::Bool
+        | MirType::Char
+        | MirType::I8
+        | MirType::I16
+        | MirType::I32
+        | MirType::U8
+        | MirType::U16
+        | MirType::U32 => Some(t.clone()),
+        _ => None,
+    }
+}
+
 /// Generate a `__spawn_N` wrapper function for a spawn block body.
 ///
 /// Uses the same save/restore pattern as lambda lowering:
@@ -10004,20 +14562,75 @@ fn lower_spawn_block_prefixed(ctx: &mut LoweringContext, stmts: &[ast::Stmt], pr
     // capture's type is what lets a method call inside the spawn body
     // (e.g. `w.run()`) resolve to the mangled `Worker__run` instead of a
     // bare unmangled `run` symbol that fails to link (backlog #32).
+    // G4 round 7: an OS-thread spawn takes a SNAPSHOT of each capture. The
+    // backend's dup is shallow, so an array of arrays (or a struct holding
+    // one) still shared its inner arrays: the parent's `nested[0][0] = v`
+    // raced the thread, and replacing an inner element freed one it read.
+    let deep = prefix != "__coopspawn_";
     let capture_ops: Vec<Operand> = captures
         .iter()
         .map(|name| {
             let local =
                 find_local_by_name(ctx, name).expect("internal: spawn capture local not found");
-            Operand::Local(local)
+            let ty = ctx.locals.iter().find(|l| l.id == local).map(|l| l.ty.clone());
+            match ty {
+                // G4 round 29: the runtime passes captures in integer slots;
+                // a bare float is handed over inside a tuple and unpacked
+                // at the top of the wrapper (see `float_caps` below).
+                Some(t) if spawn_box_ty(&t).is_some() => {
+                    let bt = spawn_box_ty(&t).unwrap();
+                    let mut v = Operand::Local(local);
+                    if bt != t {
+                        let w = ctx.alloc_temp(bt.clone());
+                        ctx.emit(Instruction::Assign {
+                            dest: w,
+                            value: RValue::Cast { operand: v, ty: bt.clone() },
+                        });
+                        v = Operand::Local(w);
+                    }
+                    let tmp = ctx.alloc_temp(MirType::Tuple(vec![bt, MirType::I64]));
+                    ctx.emit(Instruction::Assign {
+                        dest: tmp,
+                        value: RValue::Tuple(vec![v, Operand::Constant(Constant::Int(0))]),
+                    });
+                    Operand::Local(tmp)
+                }
+                Some(t) if deep && snap_ty(ctx, &t) => {
+                    let e = ast::Expr::Identifier { name: name.clone(), span: kryos_errors::Span::DUMMY };
+                    let copied = snap_wrap(ctx, e, &t);
+                    match lower_expr_to_operand(ctx, &copied) {
+                        Operand::Local(id) => Operand::Local(id),
+                        other => {
+                            let tmp = ctx.alloc_temp(t.clone());
+                            ctx.emit(Instruction::Assign { dest: tmp, value: RValue::Use(other) });
+                            Operand::Local(tmp)
+                        }
+                    }
+                }
+                _ => Operand::Local(local),
+            }
         })
         .collect();
-    let capture_tys: Vec<Option<ast::TypeExpr>> = captures
+    let cap_mir_tys: Vec<Option<MirType>> = captures
         .iter()
         .map(|name| {
             find_local_by_name(ctx, name)
                 .and_then(|lid| ctx.locals.iter().find(|l| l.id == lid))
-                .and_then(|l| mir_type_to_type_expr(&l.ty))
+                .map(|l| l.ty.clone())
+        })
+        .collect();
+    let float_caps: Vec<bool> = cap_mir_tys
+        .iter()
+        .map(|t| t.as_ref().is_some_and(|t| spawn_box_ty(t).is_some()))
+        .collect();
+    let capture_tys: Vec<Option<ast::TypeExpr>> = cap_mir_tys
+        .iter()
+        .map(|t| match t {
+            Some(f) if spawn_box_ty(f).is_some() => {
+                mir_type_to_type_expr(&MirType::Tuple(vec![spawn_box_ty(f).unwrap(), MirType::I64]))
+            }
+            Some(t) => mir_type_to_type_expr(t),
+            None => None,
         })
         .collect();
 
@@ -10028,17 +14641,47 @@ fn lower_spawn_block_prefixed(ctx: &mut LoweringContext, stmts: &[ast::Stmt], pr
     // method/field resolution inside the spawn body sees the real type.
     let params: Vec<ast::Param> = captures
         .iter()
-        .zip(capture_tys.into_iter())
-        .map(|(name, ty)| ast::Param {
-            name: name.clone(),
+        .zip(capture_tys)
+        .zip(float_caps.iter())
+        .map(|((name, ty), fl)| ast::Param {
+            name: if *fl { format!("__spf_{}", name) } else { name.clone() },
             ty,
             default: None,
             span: kryos_errors::Span::DUMMY,
         })
         .collect();
 
+    let mut body_stmts: Vec<ast::Stmt> = Vec::new();
+    for ((name, fl), t) in captures.iter().zip(float_caps.iter()).zip(cap_mir_tys.iter()) {
+        if !*fl {
+            continue;
+        }
+        let d = kryos_errors::Span::DUMMY;
+        body_stmts.push(ast::Stmt::Let {
+            name: name.clone(),
+            mutable: true,
+            ty: t.as_ref().and_then(mir_type_to_type_expr),
+            value: Some({
+                let get = ast::Expr::FieldAccess {
+                    object: Box::new(ast::Expr::Identifier { name: format!("__spf_{}", name), span: d }),
+                    field: "0".to_string(),
+                    span: d,
+                };
+                match t.as_ref() {
+                    Some(t) if spawn_box_ty(t).as_ref() != Some(t) => match mir_type_to_type_expr(t) {
+                        Some(te) => ast::Expr::Cast { expr: Box::new(get), ty: te, span: d },
+                        None => get,
+                    },
+                    _ => get,
+                }
+            }),
+            pattern: None,
+            span: d,
+        });
+    }
+    body_stmts.extend(stmts.iter().cloned());
     let body = ast::Block {
-        stmts: stmts.to_vec(),
+        stmts: body_stmts,
         span: kryos_errors::Span::DUMMY,
     };
 
@@ -10106,7 +14749,13 @@ fn lower_coop_spawn(ctx: &mut LoweringContext, arg: &ast::Expr) {
 ///   continue_bb:
 ///     ... (subsequent instructions) ...
 /// ```
-fn emit_exception_check(ctx: &mut LoweringContext, result_local: LocalId, check_bb: BlockId) {
+fn emit_exception_check(
+    ctx: &mut LoweringContext,
+    result_local: LocalId,
+    check_bb: BlockId,
+    drops: &[LocalId],
+    unwind: &[LocalId],
+) {
     let exc_flag = ctx.alloc_temp(MirType::I64);
     ctx.emit(Instruction::Assign {
         dest: exc_flag,
@@ -10145,9 +14794,20 @@ fn emit_exception_check(ctx: &mut LoweringContext, result_local: LocalId, check_
             fields: vec![Operand::Local(exc_val)],
         },
     });
+    // The call threw: what it only borrowed is still the statement's.
+    for d in drops {
+        ctx.emit(Instruction::Drop { local: *d });
+    }
+    // ... and the try body's own locals are released before the catch runs.
+    for d in unwind {
+        ctx.emit_unwind_release(*d, "unwind-to-catch");
+    }
     ctx.finish_block(Terminator::Goto(check_bb), continue_bb);
 
     // continue_bb: normal execution continues here.
+    for d in drops {
+        ctx.emit(Instruction::Drop { local: *d });
+    }
 }
 
 /// Lower `try { body } catch e { handler }` into:
@@ -10195,6 +14855,9 @@ fn lower_try_catch(
     ctx.try_catch_target = Some(TryCatchTarget {
         result_local,
         check_block: check_bb,
+        scope_start: try_scope_start,
+        iter_start: ctx.loop_iter_drops.len(),
+        hold_start: ctx.global_hold_pools.len(),
     });
 
     // Lower the try block body. The last expression is wrapped in Result::Ok.
@@ -10227,7 +14890,7 @@ fn lower_try_catch(
                 };
                 // Before wrapping in Ok, check if a cross-function throw
                 // set the thread-local exception during this expression.
-                emit_exception_check(ctx, result_local, check_bb);
+                emit_exception_check(ctx, result_local, check_bb, &[], &[]);
                 ctx.emit(Instruction::Assign {
                     dest: result_local,
                     value: RValue::EnumVariant {
@@ -10260,7 +14923,7 @@ fn lower_try_catch(
                     }
                     other => other,
                 };
-                emit_exception_check(ctx, result_local, check_bb);
+                emit_exception_check(ctx, result_local, check_bb, &[], &[]);
                 ctx.emit(Instruction::Assign {
                     dest: result_local,
                     value: RValue::EnumVariant {
@@ -10271,7 +14934,7 @@ fn lower_try_catch(
                 });
             } else {
                 lower_stmt(ctx, stmt);
-                emit_exception_check(ctx, result_local, check_bb);
+                emit_exception_check(ctx, result_local, check_bb, &[], &[]);
                 ctx.emit(Instruction::Assign {
                     dest: result_local,
                     value: RValue::EnumVariant {
@@ -10283,7 +14946,7 @@ fn lower_try_catch(
             }
         } else {
             lower_stmt(ctx, stmt);
-            emit_exception_check(ctx, result_local, check_bb);
+            emit_exception_check(ctx, result_local, check_bb, &[], &[]);
         }
     }
 
@@ -10455,6 +15118,18 @@ fn tuple_elem_seq_safe(pat: &ast::Pattern) -> bool {
         // such match took its first arm.
         ast::Pattern::Enum { fields, .. } => fields.iter().all(tuple_elem_seq_safe),
         ast::Pattern::Tuple { elements, .. } => elements.iter().all(tuple_elem_seq_safe),
+        // G4 round 11: a struct element binds through bind_struct_pattern.
+        ast::Pattern::Struct { fields, .. } => fields.iter().all(|(_, p)| {
+            matches!(
+                p,
+                ast::Pattern::Literal { .. }
+                    | ast::Pattern::Ident { .. }
+                    | ast::Pattern::Wildcard { .. }
+                    | ast::Pattern::Struct { .. }
+                    | ast::Pattern::Tuple { .. }
+                    | ast::Pattern::Enum { .. }
+            )
+        }),
         _ => false,
     }
 }
@@ -10757,6 +15432,20 @@ fn is_narrow_int_ty(t: &MirType) -> bool {
     )
 }
 
+/// True when the integer literal `v` (a parsed `i64`; above `i64::MAX` it arrives negative) is
+/// a value of the narrow integer type `t`.
+fn lit_fits_narrow(t: &MirType, v: i64) -> bool {
+    match t {
+        MirType::I8 => i8::try_from(v).is_ok(),
+        MirType::I16 => i16::try_from(v).is_ok(),
+        MirType::I32 => i32::try_from(v).is_ok(),
+        MirType::U8 => u8::try_from(v).is_ok(),
+        MirType::U16 => u16::try_from(v).is_ok(),
+        MirType::U32 => u32::try_from(v).is_ok(),
+        _ => true,
+    }
+}
+
 fn wider_int_type(lty: &MirType, rty: &MirType) -> MirType {
     fn rank(t: &MirType) -> Option<u8> {
         match t {
@@ -10947,6 +15636,27 @@ fn bind_tuple_pattern(
                 };
                 bind_tuple_pattern(ctx, elem, sub_elements, &sub_elem_tys, acc);
             }
+            // G4 round 11: a struct element (`(H { s, n }, x) =>`) bound
+            // nothing. Bind/test its fields like a top-level struct pattern.
+            ast::Pattern::Struct { name: sname, fields, .. } => {
+                let elem = ctx.alloc_temp(ety.clone());
+                if !is_copy_type(ctx, &ety) {
+                    ctx.dropped_locals.insert(elem.0);
+                }
+                ctx.emit(Instruction::Assign {
+                    dest: elem,
+                    value: RValue::Field {
+                        object: Operand::Local(tuple_local),
+                        field: ei.to_string(),
+                    },
+                });
+                let resolved = match (&ety, sname.is_empty()) {
+                    (_, false) => sname.clone(),
+                    (MirType::Struct(n), true) => n.clone(),
+                    _ => String::new(),
+                };
+                bind_struct_pattern(ctx, elem, &resolved, fields, acc);
+            }
             // Any other nested sub-pattern: excluded by tuple_seq_safe;
             // treat defensively as always-match.
             _ => {}
@@ -10983,9 +15693,34 @@ fn bind_struct_pattern(
         };
         match fpat {
             ast::Pattern::Wildcard { .. } => {}
+            // G4 round 12: a bare variant in a field (`W { o: None, k }`) is a
+            // tag test. Bound as a local named `None`, it matched every value
+            // and shadowed the `None` constructor for the rest of the function.
+            ast::Pattern::Ident { name, .. }
+                if ident_variant_of(ctx, name, &recover_enum_types(ctx, fty.clone())).is_some() =>
+            {
+                let fty = recover_enum_types(ctx, fty.clone());
+                let elem = ctx.alloc_temp(fty.clone());
+                if !is_copy_type(ctx, &fty) {
+                    ctx.dropped_locals.insert(elem.0);
+                }
+                ctx.emit(Instruction::Assign {
+                    dest: elem,
+                    value: RValue::Field {
+                        object: Operand::Local(struct_local),
+                        field: fname.clone(),
+                    },
+                });
+                refine_pattern_acc(ctx, elem, &fty, fpat, acc);
+            }
             ast::Pattern::Ident { name, mutable, .. } => {
                 let bound = ctx.alloc_local(Some(name.clone()), fty.clone(), *mutable);
-                if !is_copy_type(ctx, &fty) {
+                // Round Q (leak): a str / array / map field read takes its own
+                // reference (producer table, own.rs), so the binding owns it
+                // and drops it at scope end (`P { s, n } => len(s)` kept one
+                // str per match). Other field types stay borrowed.
+                let owns_read = matches!(fty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. });
+                if !is_copy_type(ctx, &fty) && !owns_read {
                     ctx.borrowed_locals.insert(bound.0);
                 }
                 ctx.emit(Instruction::Assign {
@@ -11054,9 +15789,25 @@ fn bind_struct_pattern(
                 };
                 bind_tuple_pattern(ctx, elem, elements, &sub_elem_tys, acc);
             }
-            // Nested enum / or-pattern inside a struct field is rare; treat
-            // defensively as always-match (bind nothing) rather than emit a
-            // wrong test.
+            // G4 round 12: an enum sub-pattern in a field (`S { o: Some(x) }`)
+            // tests its tag and binds its payload like a tuple element does.
+            ast::Pattern::Enum { .. } => {
+                let fty = recover_enum_types(ctx, fty.clone());
+                let elem = ctx.alloc_temp(fty.clone());
+                if !is_copy_type(ctx, &fty) {
+                    ctx.dropped_locals.insert(elem.0);
+                }
+                ctx.emit(Instruction::Assign {
+                    dest: elem,
+                    value: RValue::Field {
+                        object: Operand::Local(struct_local),
+                        field: fname.clone(),
+                    },
+                });
+                refine_pattern_acc(ctx, elem, &fty, fpat, acc);
+            }
+            // An or-pattern inside a struct field: the checker constrains
+            // these; bind nothing rather than emit a wrong test.
             _ => {}
         }
     }
@@ -11090,6 +15841,7 @@ fn lower_match_sequential(
     for arm in arms {
         let body_bb = ctx.alloc_block();
         let next_bb = ctx.alloc_block();
+        let arm_locals_mark = ctx.locals.len();
 
         // 1. Pattern test / binding in the current block.
         let matched: Option<Operand> = match &arm.pattern {
@@ -11223,11 +15975,20 @@ fn lower_match_sequential(
             _ => None,
         };
 
+        // Ownership round O (leak): bindings above were emitted (and retained)
+        // before the pattern test and the guard; a path that fails either one
+        // releases them on its way to the next arm (`(a, b) if b < 0 => a`
+        // kept one str per call).
+        let bound = own::retained_bindings_since(ctx, arm_locals_mark);
+        let can_fail = matched.is_some() || arm.guard.is_some();
+        let release_bb = if bound.is_empty() || !can_fail { None } else { Some(ctx.alloc_block()) };
+        let fail_bb = release_bb.unwrap_or(next_bb);
+
         // 2. Combine with the guard.
         let cond: Option<Operand> = match (&matched, &arm.guard) {
             (Some(m), None) => Some(m.clone()),
             (None, None) => None,
-            (None, Some(g)) => Some(lower_expr_to_operand(ctx, g)),
+            (None, Some(g)) => Some(lower_guard_cond(ctx, g)),
             (Some(m), Some(g)) => {
                 // Pattern test first, then the guard in its own block so the
                 // guard only evaluates when the pattern matched.
@@ -11236,11 +15997,11 @@ fn lower_match_sequential(
                     Terminator::Branch {
                         cond: m.clone(),
                         then_block: guard_bb,
-                        else_block: next_bb,
+                        else_block: fail_bb,
                     },
                     guard_bb,
                 );
-                Some(lower_expr_to_operand(ctx, g))
+                Some(lower_guard_cond(ctx, g))
             }
         };
 
@@ -11250,7 +16011,7 @@ fn lower_match_sequential(
                     Terminator::Branch {
                         cond: c,
                         then_block: body_bb,
-                        else_block: next_bb,
+                        else_block: fail_bb,
                     },
                     body_bb,
                 );
@@ -11260,9 +16021,16 @@ fn lower_match_sequential(
             }
         }
 
-        // 3. Arm body.
+        // 3. Arm body. G4 R49-3: the pattern's `Box`-mode bindings get
+        // their variable box first, as on the enum-arm path (R48-4).
+        own::box_bindings_since(ctx, arm_locals_mark);
         let arm_partial_before = ctx.partial_moved_locals.clone();
+        let arm_mark = own::mark(ctx);
+        let body_inst_mark = ctx.current_instructions.len();
+        let body_block_mark = ctx.next_block;
+        let body_locals_mark = ctx.locals.len();
         let body_val = lower_expr_to_operand(ctx, &arm.body);
+        retain_global_arm(ctx, &arm.body, &body_val);
         // If the arm body MOVES a non-copy local into the result (e.g. a block
         // tail `{ let b = "x"  b }`), mark the source consumed so scope cleanup
         // doesn't double-drop the buffer the result now owns. Mirrors the
@@ -11270,6 +16038,8 @@ fn lower_match_sequential(
         // is correctly str-typed both the tail local and the result free the
         // same pointer (Pass-18 latent double-free behind the type bug).
         let share_named = arm_names_outer_owned_struct(ctx, Some(&arm.pattern), usize::MAX, &arm.body, &body_val);
+        let retained_handle =
+            !share_named && retain_outer_handle_arm(ctx, Some(&arm.pattern), usize::MAX, &arm.body, &body_val);
         let arm_value = match env_owned_copy(ctx, &body_val) {
             Some(copy) => copy,
             None => {
@@ -11280,13 +16050,14 @@ fn lower_match_sequential(
                         .find(|l| l.id == *src)
                         .map(|l| l.ty.clone())
                         .unwrap_or(MirType::I64);
-                    if !is_copy_type(ctx, &src_ty) && !share_named {
+                    if !is_copy_type(ctx, &src_ty) && !share_named && !retained_handle {
                         ctx.dropped_locals.insert(src.0);
                     }
                 }
                 RValue::Use(body_val)
             }
         };
+        push_tail_elem(ctx, &arm_value, result_local);
         ctx.emit(Instruction::Assign {
             dest: result_local,
             value: arm_value,
@@ -11296,8 +16067,24 @@ fn lower_match_sequential(
             // its scope-end drop (as a block tail does, take_tail_identifier).
             emit_value_share(ctx, result_local);
         }
+        retain_push_tail(ctx, &arm.body, result_local, usize::MAX);
         share_temp_read_tail(ctx, &arm.body, result_local, &arm_partial_before);
+        // Round Q (leak): the statement-end cleanup the switch-path arms get
+        // (`n if n >= 0 => push(ys, "m" + to_string(i))` kept both strs).
+        drop_unescaped_str_temps(
+            ctx,
+            body_inst_mark,
+            body_block_mark,
+            body_locals_mark,
+            &arm_partial_before,
+            None,
+        );
+        move_push_temp_tail(ctx, &arm.body);
+        own::join_into_slot(ctx, result_local, arm_mark);
         ctx.finish_block(Terminator::Goto(merge_bb), next_bb);
+        if let Some(rel) = release_bb {
+            own::push_release_block(ctx, rel, &bound, next_bb);
+        }
     }
 
     // Fallthrough: nothing matched.
@@ -11324,6 +16111,9 @@ fn is_refutable_subpattern(ctx: &LoweringContext, pat: &ast::Pattern) -> bool {
         ast::Pattern::Ident { name, .. } => find_enum_variant(ctx, name).is_some(),
         ast::Pattern::Tuple { elements, .. } => {
             elements.iter().any(|e| is_refutable_subpattern(ctx, e))
+        }
+        ast::Pattern::Struct { fields, .. } => {
+            fields.iter().any(|(_, p)| is_refutable_subpattern(ctx, p))
         }
         _ => false,
     }
@@ -11575,8 +16365,54 @@ fn lower_refutable_bind(
                 }
             }
         }
-        // Or / Struct sub-patterns: unsupported in nested position (kept at
-        // today's bind-nothing behavior; the checker constrains these).
+        // G4 round 12: a struct sub-pattern (`E.X(Q { a, b })`, `Some(P { a: 99, b })`)
+        // bound nothing and tested nothing: fields read 0 and a literal field never
+        // refuted the arm. Extract each named field and recurse, like a tuple.
+        ast::Pattern::Struct { name, fields, .. } => {
+            let sname = match value_ty {
+                MirType::Struct(n) => n.clone(),
+                _ => name.clone(),
+            };
+            for (fname, fpat) in fields {
+                if matches!(fpat, ast::Pattern::Wildcard { .. }) {
+                    continue;
+                }
+                let fty = ctx
+                    .struct_defs
+                    .get(sname.as_str())
+                    .and_then(|fs| fs.iter().find(|(n, _)| n == fname).map(|(_, t)| t.clone()))
+                    .unwrap_or(MirType::I64);
+                let fty = recover_enum_types(ctx, fty);
+                let bind_name = match fpat {
+                    ast::Pattern::Ident { name: bn, mutable, .. }
+                        if ident_variant_of(ctx, bn, &fty).is_none() =>
+                    {
+                        Some((bn.clone(), *mutable))
+                    }
+                    _ => None,
+                };
+                let dest = if let Some((bn, m)) = &bind_name {
+                    ctx.alloc_local(Some(bn.clone()), fty.clone(), *m)
+                } else {
+                    ctx.alloc_temp(fty.clone())
+                };
+                if !is_copy_type(ctx, &fty) {
+                    ctx.dropped_locals.insert(dest.0);
+                }
+                ctx.emit(Instruction::Assign {
+                    dest,
+                    value: RValue::Field {
+                        object: value_op.clone(),
+                        field: fname.clone(),
+                    },
+                });
+                if bind_name.is_none() {
+                    lower_refutable_bind(ctx, Operand::Local(dest), &fty, fpat, fail_bb);
+                }
+            }
+        }
+        // Or sub-patterns: unsupported in nested position (kept at today's
+        // bind-nothing behavior; the checker constrains these).
         _ => {}
     }
 }
@@ -11624,12 +16460,11 @@ fn arm_body_diverges(body: &ast::Expr) -> bool {
 /// truncates ctx.locals and restores ctx.next_local afterwards.
 fn overlay_arm_bindings(ctx: &mut LoweringContext, ty: &MirType, pat: &ast::Pattern) {
     match pat {
-        ast::Pattern::Ident { name, .. } => {
+        ast::Pattern::Ident { name, .. }
             // A bare variant name is a tag test, not a binding.
-            if ident_variant_of(ctx, name, ty).is_none() {
+            if ident_variant_of(ctx, name, ty).is_none() => {
                 ctx.alloc_local(Some(name.clone()), ty.clone(), false);
             }
-        }
         ast::Pattern::Tuple { elements, .. } => {
             let elem_tys = match ty {
                 MirType::Tuple(e) => e.clone(),
@@ -11729,6 +16564,17 @@ fn infer_match_arm_type(
     subject: &ast::Expr,
     arms: &[ast::MatchArm],
 ) -> MirType {
+    // Follow-up 17: the arm that decides the join's integer type is the first live arm that is
+    // not literal-only (the checker's join); the literal-only arms before it take its type.
+    let live: Vec<&ast::MatchArm> = arms.iter().filter(|a| !arm_body_diverges(&a.body)).collect();
+    let parts: Vec<ast::JoinPart<'_>> = live.iter().map(|a| ast::JoinPart::Expr(&a.body)).collect();
+    let ctx_typed = arms.first().is_some_and(|a| join_ctx_typed(ctx, a.span));
+    if let Some(i) = ast::typed_join_part(&parts).filter(|i| *i > 0 && !ctx_typed) {
+        let t = infer_one_arm_type(ctx, subject, live[i]);
+        if is_int_mir(&t) {
+            return t;
+        }
+    }
     arms.iter()
         .find(|a| !arm_body_diverges(&a.body))
         .or_else(|| arms.first())
@@ -11806,6 +16652,37 @@ fn infer_one_arm_type(
     inferred
 }
 
+/// True when every payload of every variant of the enum `ty` either is a
+/// scalar or gets its OWN reference at a match payload bind (str/array/map,
+/// an owned struct/enum, a `shared` handle -- the shared-handle pass retains
+/// an alias): a bind of any other payload is a bare alias of the subject, so
+/// the subject must outlive the arm.
+fn enum_payloads_own_refs(ctx: &LoweringContext, ty: &MirType) -> bool {
+    let MirType::Enum(name) = ty else { return false };
+    let Some(variants) = ctx.enum_defs.get(name.as_str()) else { return false };
+    variants.iter().all(|v| {
+        v.fields.iter().all(|f| {
+            is_copy_type(ctx, f)
+                || matches!(
+                    f,
+                    MirType::Str
+                        | MirType::Array(_, _)
+                        | MirType::Map { .. }
+                        | MirType::Shared(_)
+                        | MirType::I8
+                        | MirType::I16
+                        | MirType::U16
+                        | MirType::U32
+                        | MirType::U64
+                        | MirType::Char
+                )
+                || is_owned_struct_ty(ctx, f)
+                || is_owned_enum_ty(ctx, f)
+                || is_owned_tuple_ty(ctx, f)
+        })
+    })
+}
+
 /// `match <call> { .. }` on a str/array/map or shareable enum: the call's
 /// result was never released (a leak per match). Bind it to a hidden local,
 /// match on that, and release it after the match (a `return` inside an arm
@@ -11813,6 +16690,71 @@ fn infer_one_arm_type(
 /// the WHOLE subject (`other => other` would alias what is released) or for a
 /// struct/tuple subject (their pattern bindings alias fields).
 fn lower_match(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::MatchArm]) -> Operand {
+    // Pattern bindings the value-copy rule copies (finish item A20 family,
+    // see `vcopy_rewrite_stmt`).
+    if !std::mem::take(&mut ctx.vcopy_arms_done) {
+        if let Some(new_arms) = vcopy_rewrite_arms(ctx, subject, arms) {
+            ctx.vcopy_arms_done = true;
+            return lower_match(ctx, subject, &new_arms);
+        }
+    }
+    // Ownership round L (L-1): a subject that builds a value (an array / tuple / struct literal,
+    // an `if` / `match` / block join, an interpolated string, ...) is an owned temporary; matched
+    // in place, nothing released it (`match [i, i] { v => .. }`, `match (if c { Ok(xs) } else
+    // { Err(..) }) { .. }` leaked once per match). It is bound like any other value -- `let
+    // __msubj = <subject>`, then `match __msubj { .. }` -- so the `let` owns it; the fall-through
+    // after the match releases it, and an arm that leaves the match releases it with the
+    // scope's other locals. A call keeps its own handling below; a place (name, field, element)
+    // is not a temporary. (Not wrapped in a block: a block given the subject's span took the
+    // subject's checked type as its own value type.)
+    // Ownership round N (N-1, N-2): a guard can reassign a NAMED subject (`match s { _ if { s =
+    // ..; false } => .., "abc7" => .., t => t }`). The later arms then compared freed bytes
+    // and a whole bind read the new value. With a guard in the match, a named heap subject is
+    // bound the same way -- `let __msubj = s` takes its own reference to the value matched --
+    // so every arm tests and binds that value whatever the guards do to `s`.
+    let guarded_name = matches!(subject, ast::Expr::Identifier { name, .. } if !name.starts_with("__msubj_"))
+        && arms.iter().any(|a| a.guard.is_some());
+    if guarded_name
+        || !matches!(
+            subject,
+            ast::Expr::Identifier { .. }
+                | ast::Expr::FieldAccess { .. }
+                | ast::Expr::IndexAccess { .. }
+                | ast::Expr::FnCall { .. }
+                | ast::Expr::MethodCall { .. }
+                | ast::Expr::StaticMethodCall { .. }
+        )
+    {
+        let sty = infer_expr_type(ctx, subject);
+        if !is_copy_type(ctx, &sty) && !matches!(sty, MirType::Void) {
+            let ms = format!("__msubj_{}", ctx.locals.len());
+            let sspan = subject.span();
+            let let_span = ast::Span { start: sspan.start, end: sspan.start, ..sspan };
+            lower_stmt(
+                ctx,
+                &ast::Stmt::Let {
+                    name: ms.clone(),
+                    mutable: false,
+                    ty: None,
+                    value: Some(subject.clone()),
+                    pattern: None,
+                    span: let_span,
+                },
+            );
+            if let Some(subj) = find_local_by_name(ctx, &ms) {
+                let ident = ast::Expr::Identifier { name: ms, span: sspan };
+                let result = lower_match(ctx, &ident, arms);
+                // Reached only by fall-through: an arm that leaves the match marked the local in
+                // the path-insensitive `dropped_locals`, which must not skip this release (the
+                // same rule as the `__match_subj` path below).
+                drop_tag(ctx, "match-subject-temp");
+                ctx.emit(Instruction::Drop { local: subj });
+                ctx.dropped_locals.insert(subj.0);
+                ctx.hidden_locals.insert(subj.0);
+                return result;
+            }
+        }
+    }
     let fresh = matches!(
         subject,
         ast::Expr::FnCall { .. } | ast::Expr::MethodCall { .. } | ast::Expr::StaticMethodCall { .. }
@@ -11823,8 +16765,193 @@ fn lower_match(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::Matc
         subject,
         ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. }
     );
+    // A whole-subject bind of a fresh call result is `let x = <call>` over the
+    // arm body: `match mkt(i) { x => body }` bound `x` as an alias of a
+    // temporary nothing owned, so the tuple / struct / str / array leaked once
+    // per match (LEDGER item A19). Lowered as a `let`, `x` is an ordinary owning
+    // local: the scope-end drop, the move-out of a tail / `return x`, and every
+    // consumer of an owned local already apply to it.
+    if fresh && arms.len() == 1 && arms[0].guard.is_none() {
+        if let ast::Pattern::Ident { name, mutable, span: pspan } = &arms[0].pattern {
+            if find_enum_variant(ctx, name).is_none() {
+                let sty = infer_expr_type(ctx, subject);
+                if !is_copy_type(ctx, &sty) && !matches!(sty, MirType::Void) {
+                    let mut stmts = vec![ast::Stmt::Let {
+                        name: name.clone(),
+                        mutable: *mutable,
+                        ty: None,
+                        value: Some(subject.clone()),
+                        pattern: None,
+                        span: *pspan,
+                    }];
+                    match arms[0].body.as_ref() {
+                        ast::Expr::Block { block, .. } => stmts.extend(block.stmts.iter().cloned()),
+                        other => stmts.push(ast::Stmt::Expr {
+                            expr: other.clone(),
+                            span: other.span(),
+                        }),
+                    }
+                    let block = ast::Expr::Block {
+                        block: ast::Block { stmts, span: arms[0].span },
+                        span: arms[0].span,
+                    };
+                    return lower_expr_to_operand(ctx, &block);
+                }
+            }
+        }
+    }
+    // The same rule for a whole-subject bind that is NOT the sole arm
+    // (`match mks(i) { "zzz" => .., other => len(other) }`, a guarded `x if g`,
+    // a catch-all after refutable arms) or whose subject is a retained str /
+    // array / map field or element read (`match p.name { s => .. }`): `x`
+    // aliased a call-result / retained-read temporary that nothing owned. The call result goes into an owning local `__ws`, the
+    // match runs on it, and each whole-bind arm takes its OWN reference by an
+    // ordinary `let x = __ws` (a copy retains) with its guard evaluated the same
+    // way; `__ws` is released by the block's scope-end drop on every exit path.
+    let whole_flags: Vec<bool> = arms
+        .iter()
+        .map(|a| {
+            matches!(&a.pattern, ast::Pattern::Ident { name, .. }
+                if find_enum_variant(ctx, name).is_none())
+        })
+        .collect();
+    // Ownership round M (M-1): a whole-subject bind of a NAMED str / map local
+    // (`match s { t => t }`, and the round L `__msubj` temporary) bound `t` as an alias the
+    // match result then took over while `s` kept its own release: a double free, and with the
+    // `__msubj` temporary a use after free of the match's value. Each such arm takes its own
+    // reference by `let t = s` (a copy retains), like the `__ws` path below.
+    let named_heap = matches!(subject, ast::Expr::Identifier { .. })
+        && whole_flags.iter().any(|f| *f)
+        && matches!(
+            infer_expr_type(ctx, subject),
+            MirType::Str | MirType::Array(_, _) | MirType::Map { .. }
+        );
+    if (fresh || retained_read || named_heap) && whole_flags.iter().any(|f| *f) {
+        let sty = infer_expr_type(ctx, subject);
+        // A field / element read is retained only for str / array / map (the
+        // `owned` set below); `let __ws = <read>` is then an ordinary owning
+        // `let` of that read.
+        let readable = fresh
+            || matches!(sty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. });
+        if readable && !is_copy_type(ctx, &sty) && !matches!(sty, MirType::Void) {
+            let ws = format!("__ws_{}", ctx.locals.len());
+            let sspan = subject.span();
+            let ws_ident = if named_heap {
+                subject.clone()
+            } else {
+                ast::Expr::Identifier { name: ws.clone(), span: sspan }
+            };
+            let bind_stmt = |name: &String, mutable: bool, span: &ast::Span| ast::Stmt::Let {
+                name: name.clone(),
+                mutable,
+                ty: None,
+                value: Some(ws_ident.clone()),
+                pattern: None,
+                span: *span,
+            };
+            let new_arms: Vec<ast::MatchArm> = arms
+                .iter()
+                .zip(whole_flags.iter())
+                .map(|(a, is_whole)| {
+                    let ast::Pattern::Ident { name, mutable, span: pspan } = &a.pattern else {
+                        return a.clone();
+                    };
+                    if !*is_whole {
+                        return a.clone();
+                    }
+                    let guard = a.guard.as_ref().map(|g| {
+                        Box::new(ast::Expr::Block {
+                            block: ast::Block {
+                                stmts: vec![
+                                    bind_stmt(name, *mutable, pspan),
+                                    ast::Stmt::Expr { expr: (**g).clone(), span: g.span() },
+                                ],
+                                span: a.span,
+                            },
+                            span: a.span,
+                        })
+                    });
+                    let mut stmts = vec![bind_stmt(name, *mutable, pspan)];
+                    match a.body.as_ref() {
+                        ast::Expr::Block { block, .. } => stmts.extend(block.stmts.iter().cloned()),
+                        other => stmts.push(ast::Stmt::Expr { expr: other.clone(), span: other.span() }),
+                    }
+                    ast::MatchArm {
+                        pattern: ast::Pattern::Wildcard { span: *pspan },
+                        guard,
+                        body: Box::new(ast::Expr::Block {
+                            block: ast::Block { stmts, span: a.span },
+                            span: a.span,
+                        }),
+                        span: a.span,
+                    }
+                })
+                .collect();
+            let inner = ast::Expr::MatchExpr {
+                subject: Box::new(ws_ident.clone()),
+                arms: new_arms,
+                span: sspan,
+            };
+            if named_heap {
+                // Lowered directly, not as a new `MatchExpr` node: a node with the subject's span
+                // would take the subject's checked type as the match's value type.
+                if let ast::Expr::MatchExpr { arms: new_arms, .. } = &inner {
+                    return lower_match(ctx, subject, new_arms);
+                }
+            }
+            let block = ast::Expr::Block {
+                block: ast::Block {
+                    stmts: vec![
+                        ast::Stmt::Let {
+                            name: ws,
+                            mutable: false,
+                            ty: None,
+                            value: Some(subject.clone()),
+                            pattern: None,
+                            span: sspan,
+                        },
+                        ast::Stmt::Expr { expr: inner, span: sspan },
+                    ],
+                    span: sspan,
+                },
+                span: sspan,
+            };
+            return lower_expr_to_operand(ctx, &block);
+        }
+    }
     if fresh || retained_read {
         let sty = infer_expr_type(ctx, subject);
+        // An enum read out of a struct FIELD (`match h.o { .. }`): the read is a
+        // bit-copy alias that marked the struct partially moved, so the struct
+        // (a callee-owned param, a local) was never dropped and its reference
+        // leaked (LEDGER item 139). The struct keeps its field and its drop;
+        // every payload bind takes its OWN reference (see
+        // `enum_payloads_own_refs`), so the alias is only read to dispatch and
+        // bind and needs neither a reference nor a release of its own.
+        let field_enum_read = matches!(subject, ast::Expr::FieldAccess { .. })
+            && is_owned_enum_ty(ctx, &sty)
+            && enum_payloads_own_refs(ctx, &sty);
+        let binds_whole_field = arms.iter().any(|a| {
+            matches!(&a.pattern, ast::Pattern::Ident { name, .. }
+                if find_enum_variant(ctx, name).is_none())
+        });
+        if field_enum_read && !binds_whole_field {
+            let partial_before = ctx.partial_moved_locals.clone();
+            let op = lower_expr_to_operand(ctx, subject);
+            let added: Vec<u32> =
+                ctx.partial_moved_locals.difference(&partial_before).copied().collect();
+            for id in added {
+                ctx.partial_moved_locals.remove(&id);
+            }
+            let hidden = format!("__match_subj_{}", ctx.locals.len());
+            let subj = ctx.alloc_local(Some(hidden.clone()), sty, false);
+            ctx.borrowed_locals.insert(subj.0);
+            ctx.emit(Instruction::Assign { dest: subj, value: RValue::Use(op) });
+            let ident = ast::Expr::Identifier { name: hidden, span: subject.span() };
+            let result = lower_match_inner(ctx, &ident, arms);
+            ctx.hidden_locals.insert(subj.0);
+            return result;
+        }
         let owned = matches!(sty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. })
             || (fresh && is_owned_enum_ty(ctx, &sty))
             // A fresh tuple: its pattern bindings retain str/array/map
@@ -11870,7 +16997,17 @@ fn lower_match(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::Matc
     lower_match_inner(ctx, subject, arms)
 }
 
+/// `lower_match_arms`, whose result slot every arm hands a reference of its
+/// own (ownership model: join_into_slot / finish_join).
 fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::MatchArm]) -> Operand {
+    let result = lower_match_arms(ctx, subject, arms);
+    if let Operand::Local(slot) = result {
+        own::finish_join(ctx, slot);
+    }
+    result
+}
+
+fn lower_match_arms(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::MatchArm]) -> Operand {
     let match_locals_mark = ctx.locals.len();
     // Normalize BARE enum-variant idents (`Red =>`, parsed as Pattern::Ident)
     // into the qualified `Pattern::Enum` shape before any dispatch decision.
@@ -11904,7 +17041,9 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
 
     let subj_op = lower_expr_to_operand(ctx, subject);
     let result_ty = infer_match_result_type(ctx, subject, arms);
+    let result_ty = take_join_let_hint(ctx, subject.span(), result_ty);
     let result_local = ctx.alloc_temp(result_ty);
+    own::begin_join(ctx, result_local);
     let merge_bb = ctx.alloc_block();
 
     // Scalar matches containing guards or binding arms cannot go through the
@@ -11950,7 +17089,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
         // without needing to recurse into `(a, (c, d))`.
         let has_nested_refutable_tuple = arms.iter().any(|a| match &a.pattern {
             ast::Pattern::Tuple { elements, .. } => elements.iter().any(|e| {
-                matches!(e, ast::Pattern::Enum { .. } | ast::Pattern::Tuple { .. })
+                matches!(e, ast::Pattern::Enum { .. } | ast::Pattern::Tuple { .. } | ast::Pattern::Struct { .. })
             }),
             _ => false,
         });
@@ -11992,8 +17131,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
     // the REMAINING arms. (Bare-variant idents were normalized to
     // Pattern::Enum above, so a Pattern::Ident here is a genuine binding.)
     let mut arms_rest: &[ast::MatchArm] = arms;
-    loop {
-        let Some(first) = arms_rest.first() else { break };
+    while let Some(first) = arms_rest.first() {
         let is_catch_all = matches!(
             &first.pattern,
             ast::Pattern::Wildcard { .. } | ast::Pattern::Ident { .. }
@@ -12018,7 +17156,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
                 value: RValue::Use(subj_op.clone()),
             });
         }
-        let cond = lower_expr_to_operand(ctx, first.guard.as_deref().unwrap());
+        let cond = lower_guard_cond(ctx, first.guard.as_deref().unwrap());
         ctx.finish_block(
             Terminator::Branch {
                 cond,
@@ -12028,8 +17166,12 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
             body_bb,
         );
         let arm_partial_before = ctx.partial_moved_locals.clone();
+        let arm_mark = own::mark(ctx);
         let body_val = lower_expr_to_operand(ctx, &first.body);
+        retain_global_arm(ctx, &first.body, &body_val);
         let share_named = arm_names_outer_owned_struct(ctx, Some(&first.pattern), match_locals_mark, &first.body, &body_val);
+        let retained_handle = !share_named
+            && retain_outer_handle_arm(ctx, Some(&first.pattern), match_locals_mark, &first.body, &body_val);
         let arm_value = match env_owned_copy(ctx, &body_val) {
             Some(copy) => copy,
             None => {
@@ -12040,13 +17182,14 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
                         .find(|l| l.id == *src)
                         .map(|l| l.ty.clone())
                         .unwrap_or(MirType::I64);
-                    if !is_copy_type(ctx, &src_ty) && !share_named {
+                    if !is_copy_type(ctx, &src_ty) && !share_named && !retained_handle {
                         ctx.dropped_locals.insert(src.0);
                     }
                 }
                 RValue::Use(body_val)
             }
         };
+        push_tail_elem(ctx, &arm_value, result_local);
         ctx.emit(Instruction::Assign {
             dest: result_local,
             value: arm_value,
@@ -12056,7 +17199,9 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
             // its scope-end drop (as a block tail does, take_tail_identifier).
             emit_value_share(ctx, result_local);
         }
+        retain_push_tail(ctx, &first.body, result_local, usize::MAX);
         share_temp_read_tail(ctx, &first.body, result_local, &arm_partial_before);
+        own::join_into_slot(ctx, result_local, arm_mark);
         ctx.finish_block(Terminator::Goto(merge_bb), next_bb);
         arms_rest = &arms_rest[1..];
     }
@@ -12558,6 +17703,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
     }
 
     // Emit each arm block.
+    let mut match_sibling_locals: Vec<u32> = Vec::new();
     for (i, (arm_bb, body, enum_binding, tuple_binding)) in arm_blocks.iter().enumerate() {
         if i > 0 {
             ctx.current_block = *arm_bb;
@@ -12748,7 +17894,8 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
                         &field_type,
                         MirType::Str | MirType::Array(_, _) | MirType::Map { .. }
                     ) || is_owned_struct_ty(ctx, &field_type)
-                        || is_owned_enum_ty(ctx, &field_type);
+                        || is_owned_enum_ty(ctx, &field_type)
+                        || is_owned_tuple_ty(ctx, &field_type);
                     if !is_copy_type(ctx, &field_type) {
                         if field_gets_independent_ref {
                             arm_owned_payload_locals.push(local);
@@ -12817,7 +17964,19 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
                             });
                         }
                     }
-                    _ if is_owned_struct_ty(ctx, &field_type) || is_owned_enum_ty(ctx, &field_type) => {
+                    // Ownership round P (L3, deferred leak): a nested enum / struct
+                    // pattern's temp takes a share nothing releases, and the
+                    // bindings read out of it (`Out.W(In.X(s)) => s`) take no
+                    // reference of their own -- the share is what keeps a returned
+                    // binding alive. Dropping it needs those bindings to own their
+                    // values first (zero_holes op_nested_pattern_alias).
+                    _ if is_owned_struct_ty(ctx, &field_type)
+                        || is_owned_enum_ty(ctx, &field_type)
+                        // An owned tuple bound by name takes its own owner like
+                        // every other owned payload (a nested pattern's temp is
+                        // an alias and is never dropped, so it takes none).
+                        || (ident_bind_name.is_some() && is_owned_tuple_ty(ctx, &field_type)) =>
+                    {
                         emit_struct_share(ctx, dest);
                     }
                     MirType::Struct(struct_name) if !is_copy_type(ctx, &field_type) => {
@@ -12875,27 +18034,45 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
         // guard and, on false, fall through to this arm's fail target (the
         // next same-tag arm, else the default, else the synthetic no-match).
         // The guard-true path continues into a fresh block that emits the body.
+        let mut guard_release: Option<(BlockId, Vec<LocalId>, BlockId)> = None;
         if let Some(guard) = arm_guards.get(&arm_bb.0) {
-            let cond = lower_expr_to_operand(ctx, guard);
+            // Ownership round O (leak): a payload binding retained for this arm
+            // (`Some(w) if c => ..`) is released when the guard is false; the
+            // path to the next arm used to keep it (one str per call).
+            // The block is filled once the body is lowered (`push_release_block`):
+            // only a binding the body moved out loses its scope-end drop.
+            // Round P (L4): read before the guard is lowered -- a guard with `&&`
+            // ends in a later block, where the bindings' retains are not seen.
+            let bound = own::retained_bindings_since(ctx, arm_scope_start);
+            let cond = lower_guard_cond(ctx, guard);
             let body_bb = ctx.alloc_block();
             let fail_bb = arm_fail_targets[i].unwrap_or(merge_bb);
-            ctx.finish_block(
-                Terminator::Branch {
-                    cond,
-                    then_block: body_bb,
-                    else_block: fail_bb,
-                },
-                body_bb,
-            );
+            let else_block = if bound.is_empty() {
+                fail_bb
+            } else {
+                let rel = ctx.alloc_block();
+                guard_release = Some((rel, bound, fail_bb));
+                rel
+            };
+            ctx.finish_block(Terminator::Branch { cond, then_block: body_bb, else_block }, body_bb);
         }
 
+        own::box_bindings_since(ctx, arm_scope_start);
+        let arm_mark = own::mark(ctx);
         let arm_inst_mark = ctx.current_instructions.len();
         let arm_block_mark = ctx.next_block;
         let arm_locals_mark = ctx.locals.len();
         let arm_partial_before = ctx.partial_moved_locals.clone();
         let arm_rvalue = lower_expr_to_rvalue(ctx, body);
+        if let RValue::Use(op) = &arm_rvalue {
+            retain_global_arm(ctx, body, op);
+        }
         let share_named = match &arm_rvalue {
             RValue::Use(op) => arm_names_outer_owned_struct(ctx, None, match_locals_mark, body, op),
+            _ => false,
+        };
+        let retained_handle = match &arm_rvalue {
+            RValue::Use(op) if !share_named => retain_outer_handle_arm(ctx, None, match_locals_mark, body, op),
             _ => false,
         };
         // If the arm body moves a non-copy local into the result, mark the
@@ -12907,7 +18084,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
                 .find(|l| l.id == *src)
                 .map(|l| l.ty.clone())
                 .unwrap_or(MirType::I64);
-            if !is_copy_type(ctx, &src_ty) && !share_named {
+            if !is_copy_type(ctx, &src_ty) && !share_named && !retained_handle {
                 ctx.dropped_locals.insert(src.0);
             }
         }
@@ -12934,6 +18111,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
             None
         }
         .unwrap_or(arm_rvalue);
+        push_tail_elem(ctx, &arm_rvalue, result_local);
         ctx.emit(Instruction::Assign {
             dest: result_local,
             value: arm_rvalue,
@@ -12941,6 +18119,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
         if share_named {
             emit_value_share(ctx, result_local);
         }
+        retain_push_tail(ctx, body, result_local, usize::MAX);
         share_temp_read_tail(ctx, body, result_local, &arm_partial_before);
         // The arm value's intermediate temps (`"A(" + s` feeding
         // `"A(" + s + ")"`) get the statement-end cleanup an expression arm
@@ -12953,6 +18132,8 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
             &arm_partial_before,
             None,
         );
+        move_push_temp_tail(ctx, body);
+        own::join_into_slot(ctx, result_local, arm_mark);
         let next_bb = if i + 1 < arm_blocks.len() {
             arm_blocks[i + 1].0
         } else if let Some((db, _)) = default_arm {
@@ -12961,7 +18142,19 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
             merge_bb
         };
         ctx.finish_block(Terminator::Goto(merge_bb), next_bb);
+        if let Some((rel, bound, fail_bb)) = guard_release.take() {
+            own::push_release_block(ctx, rel, &bound, fail_bb);
+        }
         hide_scope_locals(ctx, arm_scope_start);
+        // A guarded arm whose guard fails falls through with its bindings
+        // assigned: only an unguarded arm's locals are off every later path.
+        if !arm_guards.contains_key(&arm_bb.0) {
+            for l in &ctx.locals[arm_scope_start..] {
+                if ctx.sibling_arm_locals.insert(l.id.0) {
+                    match_sibling_locals.push(l.id.0);
+                }
+            }
+        }
     }
 
     // Default arm.
@@ -12976,13 +18169,21 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
             }
             ctx.emit(Instruction::Assign { dest: bound, value: RValue::Use(subj_op.clone()) });
         }
+        let arm_mark = own::mark(ctx);
         let arm_inst_mark = ctx.current_instructions.len();
         let arm_block_mark = ctx.next_block;
         let arm_locals_mark = ctx.locals.len();
         let arm_partial_before = ctx.partial_moved_locals.clone();
         let arm_rvalue = lower_expr_to_rvalue(ctx, body);
+        if let RValue::Use(op) = &arm_rvalue {
+            retain_global_arm(ctx, body, op);
+        }
         let share_named = match &arm_rvalue {
             RValue::Use(op) => arm_names_outer_owned_struct(ctx, None, match_locals_mark, body, op),
+            _ => false,
+        };
+        let retained_handle = match &arm_rvalue {
+            RValue::Use(op) if !share_named => retain_outer_handle_arm(ctx, None, match_locals_mark, body, op),
             _ => false,
         };
         if let RValue::Use(Operand::Local(src)) = &arm_rvalue {
@@ -12992,7 +18193,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
                 .find(|l| l.id == *src)
                 .map(|l| l.ty.clone())
                 .unwrap_or(MirType::I64);
-            if !is_copy_type(ctx, &src_ty) && !share_named {
+            if !is_copy_type(ctx, &src_ty) && !share_named && !retained_handle {
                 ctx.dropped_locals.insert(src.0);
             }
         }
@@ -13002,6 +18203,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
             None
         }
         .unwrap_or(arm_rvalue);
+        push_tail_elem(ctx, &arm_rvalue, result_local);
         ctx.emit(Instruction::Assign {
             dest: result_local,
             value: arm_rvalue,
@@ -13009,6 +18211,7 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
         if share_named {
             emit_value_share(ctx, result_local);
         }
+        retain_push_tail(ctx, body, result_local, usize::MAX);
         share_temp_read_tail(ctx, body, result_local, &arm_partial_before);
         // The same statement-end cleanup the case arms get: a `_` arm computing
         // `"y{i}" + "z"` leaked the interpolated string on every evaluation.
@@ -13020,6 +18223,8 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
             &arm_partial_before,
             None,
         );
+        move_push_temp_tail(ctx, body);
+        own::join_into_slot(ctx, result_local, arm_mark);
         ctx.finish_block(Terminator::Goto(merge_bb), merge_bb);
     }
 
@@ -13062,6 +18267,11 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
         ctx.finish_block(Terminator::Goto(merge_bb), merge_bb);
     }
 
+    // After the join every arm's path is possible again.
+    for id in match_sibling_locals {
+        ctx.sibling_arm_locals.remove(&id);
+    }
+
     // Seal the unreachable default block (exhaustive enum match), restoring the
     // cursor to merge_bb so subsequent lowering continues from the join.
     if let Some(unreach_bb) = unreachable_default {
@@ -13075,6 +18285,29 @@ fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast
 // ---------------------------------------------------------------------------
 // Expression type inference
 // ---------------------------------------------------------------------------
+
+/// Is `t` an unnamed temporary holding the result of `push(root, ..)` that
+/// took its own reference right before the call (the operand path's receiver
+/// retain), with `root == dest`? Then `dest = push(t, v)` hands `dest` its old
+/// buffer back: the reassignment's release_if_ne skips the same pointer, so
+/// `dest` keeps its own reference and the temporary releases the one it took.
+fn nested_push_onto(ctx: &LoweringContext, t: LocalId, dest: LocalId) -> bool {
+    if !ctx.locals.iter().any(|l| l.id == t && l.name.is_none()) {
+        return false;
+    }
+    let insts = &ctx.current_instructions;
+    let Some(at) = insts.iter().rposition(|i| matches!(i, Instruction::Assign { dest, .. } if *dest == t)) else {
+        return false;
+    };
+    match &insts[at] {
+        Instruction::Assign { value: RValue::Call { func, args }, .. } if func == "push" => match args.first() {
+            Some(Operand::Local(r)) if *r == dest => own::retains(&insts[at.saturating_sub(2)..at], *r),
+            Some(Operand::Local(r)) => nested_push_onto(ctx, *r, dest),
+            _ => false,
+        },
+        _ => false,
+    }
+}
 
 /// Mark non-copy (str / enum) call arguments as consumed so scope cleanup
 /// won't emit a double-free after the callee takes ownership.
@@ -13152,6 +18385,14 @@ fn consume_call_args(ctx: &mut LoweringContext, dest: LocalId, func: &str, args:
         }
         if let Operand::Local(local_id) = arg {
             if *local_id == dest {
+                continue;
+            }
+            // Round Q (leak): `ys = push(push(ys, "a"), "b")` gives `ys` its own
+            // buffer back (the reassignment's release_if_ne skips the same
+            // pointer), so the outer push takes no reference for its result;
+            // the inner temporary releases the one it took. A second retain
+            // kept one array per statement.
+            if push_like && arg_idx == 0 && nested_push_onto(ctx, *local_id, dest) {
                 continue;
             }
             let local_ty = ctx
@@ -13250,7 +18491,7 @@ fn consume_call_args(ctx: &mut LoweringContext, dest: LocalId, func: &str, args:
                     // JSON value back as another variant).
                     // (Also through a block's materialized copy: `push(xs,
                     // { p.n = k  p })` of a closure's capture leaked one.)
-                    if !is_fresh_struct_clone(ctx, *local_id) && !ctx.owned_slot_temps.contains(&local_id.0) {
+                    if !is_fresh_struct_clone(ctx, *local_id) && !ctx.own.owned_temps.contains(&local_id.0) {
                         emit_value_share(ctx, *local_id);
                     }
                     continue;
@@ -13306,8 +18547,15 @@ fn is_copy_type(ctx: &LoweringContext, ty: &MirType) -> bool {
 /// tail isn't such an identifier, so the caller keeps its existing inference.
 fn block_tail_let_type(ctx: &mut LoweringContext, block: &ast::Block) -> Option<MirType> {
     let last = block.stmts.last()?;
+    // Follow-up 18: a trailing if-else is the block's value expression, typed with the block's
+    // own `let`s in scope like any other tail (unless every branch diverges).
+    let synth;
     let tail_expr = match last {
         ast::Stmt::Expr { expr, .. } => expr,
+        ast::Stmt::If { .. } if !block_tail_diverges(block) => {
+            synth = last.as_value_if_expr()?;
+            &synth
+        }
         _ => return None,
     };
     // If the block declares no `let`s, its tail can't reference a block-local,
@@ -13366,6 +18614,18 @@ fn infer_if_value_type(
     then_branch: &ast::Block,
     else_branch: Option<&ast::Block>,
 ) -> MirType {
+    // Follow-up 17: a literal-only then-branch takes the else-branch's integer type, so
+    // `if c { 5 } else { b }` is typed like `if c { b } else { 5 }` (the checker's join).
+    if let Some(eb) = else_branch.filter(|_| !join_ctx_typed(ctx, then_branch.span)) {
+        let parts = [ast::JoinPart::Block(then_branch), ast::JoinPart::Block(eb)];
+        if ast::typed_join_part(&parts) == Some(1) {
+            if let Some(t) = infer_branch_value_type(ctx, eb) {
+                if is_int_mir(&t) {
+                    return t;
+                }
+            }
+        }
+    }
     let t = infer_branch_value_type(ctx, then_branch);
     match t {
         // Only a stub then-branch needs the else branch's say; every other
@@ -13398,7 +18658,39 @@ fn infer_branch_value_type(ctx: &mut LoweringContext, block: &ast::Block) -> Opt
     }
 }
 
+/// The block never yields a value: it ends in `return` / `throw`, or in an if-else whose every
+/// branch does.
+fn block_tail_diverges(block: &ast::Block) -> bool {
+    match block.stmts.last() {
+        Some(ast::Stmt::Return { .. }) | Some(ast::Stmt::Throw { .. }) => true,
+        Some(ast::Stmt::If { then_block, elif_clauses, else_block: Some(else_block), .. }) => {
+            block_tail_diverges(then_block)
+                && elif_clauses.iter().all(|(_, b)| block_tail_diverges(b))
+                && block_tail_diverges(else_block)
+        }
+        _ => false,
+    }
+}
+
 fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
+    // A call whose checked type is u64 (a generic return bound to u64, `b.get() / 2`).
+    if matches!(
+        expr,
+        ast::Expr::FnCall { .. } | ast::Expr::MethodCall { .. } | ast::Expr::StaticMethodCall { .. }
+    ) {
+        let sp = expr.span();
+        let key = kryos_types::TypeChecker::export_key(kryos_types::TypeChecker::EXPR_TYPE_FILE, sp);
+        if let Some(ast::TypeExpr::Simple { name, .. }) = ctx.let_types.get(&key) {
+            if name == "u64" {
+                return MirType::U64;
+            }
+        }
+        // A call used as the receiver of another method call (`nb.get().get()`): the checker's type.
+        let rkey = kryos_types::TypeChecker::export_key(kryos_types::TypeChecker::RECV_TYPE_FILE, sp);
+        if let Some(te) = ctx.let_types.get(&rkey).cloned() {
+            return ctx.resolve_type(&te);
+        }
+    }
     match expr {
         ast::Expr::IntLiteral { .. } => MirType::I64,
         ast::Expr::FloatLiteral { .. } => MirType::F64,
@@ -13424,6 +18716,12 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
             // type: a raw pointer printed as a name, an LLVM type mismatch).
             if let Some(local_ty) = visible_local(ctx, name).map(|l| l.ty.clone()) {
                 return local_ty;
+            }
+            // A bare actor state field inside a handler (`store[k]`, `for v in
+            // items`) has the field's type, as the read lowers it: unknown, a
+            // `map` field was indexed as an array (G4 round 8).
+            if let Some(fty) = bare_actor_field_type(ctx, name) {
+                return fty;
             }
             // Check if it's a mutable module-level global.
             if let Some((mir_ty, _)) = ctx.mutable_globals.get(name.as_str()) {
@@ -13558,6 +18856,18 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
                 }
             }
 
+            // A shift's result has the type of the VALUE being shifted; the
+            // shift count never promotes it. `u8 << i64` is a u8 (wraps to 0
+            // for 1 << 9), not an i64 -- ranking the count's width in via
+            // wider_int_type left the result temp i64-sized so 512 leaked.
+            if matches!(op, ast::BinOp::Shl | ast::BinOp::Shr)
+                && is_narrow_int_ty(&lty)
+                && matches!(rty, MirType::I8 | MirType::I16 | MirType::I32 | MirType::I64
+                    | MirType::U8 | MirType::U16 | MirType::U32 | MirType::U64)
+            {
+                return lty;
+            }
+
             match (&lty, &rty) {
                 (MirType::F64, _) | (_, MirType::F64) => MirType::F64,
                 (MirType::F32, _) | (_, MirType::F32) => MirType::F32,
@@ -13573,13 +18883,15 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
                 // not the wrapped 0. Keeping the narrow type makes the result
                 // temp narrow, so the store-time ireduce masks it consistently,
                 // matching the documented narrow-int truncation-on-overflow.
+                // A literal that does NOT fit the narrow type (`u8 + 300`) widens the
+                // operation instead (D1): it falls through to the mixed-width promotion.
                 _ if is_narrow_int_ty(&lty)
-                    && matches!(right.as_ref(), ast::Expr::IntLiteral { .. }) =>
+                    && matches!(right.as_ref(), ast::Expr::IntLiteral { value, .. } if lit_fits_narrow(&lty, *value)) =>
                 {
                     lty.clone()
                 }
                 _ if is_narrow_int_ty(&rty)
-                    && matches!(left.as_ref(), ast::Expr::IntLiteral { .. }) =>
+                    && matches!(left.as_ref(), ast::Expr::IntLiteral { value, .. } if lit_fits_narrow(&rty, *value)) =>
                 {
                     rty.clone()
                 }
@@ -13597,8 +18909,19 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
         ast::Expr::UnaryOp { operand, .. } => infer_expr_type(ctx, operand),
 
         ast::Expr::FnCall { callee, args, .. } => {
+            if let Some(t) = exported_subject_type(ctx, expr) {
+                return t;
+            }
             // If the callee is a simple identifier, look up the return type.
             if let ast::Expr::Identifier { name, .. } = callee.as_ref() {
+                // A visible function-typed local shadows every builtin and
+                // function of its name, as the call lowers (G4 round 8).
+                if let Some(MirType::Function { ret, .. }) = visible_local(ctx, name).map(|l| l.ty.clone()) {
+                    return *ret;
+                }
+                if let Some(ret) = global_fn_value_ret(ctx, name) {
+                    return ret;
+                }
                 // Bare (unqualified) enum-variant construction: `Circle(2)` /
                 // `Some(x)` types as the variant's enum. Must agree with the
                 // lowering (find_enum_variant -> RValue::EnumVariant), else the
@@ -13620,6 +18943,11 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
                 if ctx.actor_defs.contains_key(name.as_str()) {
                     return MirType::Struct(name.clone());
                 }
+                if let Some(kind) = int_arith_builtin_kind(name) {
+                    if args.len() == 2 && !ctx.user_fn_names.contains(name.as_str()) {
+                        return if kind >= 6 { MirType::Bool } else { int_arith_join_type(ctx, args) };
+                    }
+                }
                 // For generic functions, the return type depends on argument types.
                 if let Some(ret) = infer_generic_fn_call_ret(ctx, name.as_str(), args) {
                     return ret;
@@ -13631,6 +18959,14 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
                             let arg_ty = infer_expr_type(ctx, first_arg);
                             if arg_ty == MirType::F64 {
                                 return MirType::F64;
+                            }
+                            // `min` / `max` of `u64` compare and print unsigned, whichever
+                            // argument (a literal first, `max(9223372036854775808, c64)`) is it.
+                            if matches!(name.as_str(), "min" | "max")
+                                && (arg_ty == MirType::U64
+                                    || args.get(1).is_some_and(|a| infer_expr_type(ctx, a) == MirType::U64))
+                            {
+                                return MirType::U64;
                             }
                         }
                     }
@@ -13696,6 +19032,9 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
         }
 
         ast::Expr::MethodCall { object, method, args, .. } => {
+            if let Some(t) = exported_subject_type(ctx, expr) {
+                return t;
+            }
             // Check if this is an enum variant constructor.
             if let ast::Expr::Identifier { name, .. } = object.as_ref() {
                 if ctx.enum_defs.contains_key(name.as_str()) {
@@ -13885,10 +19224,8 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
             // `transform: fn(i64) -> i64`. Return the closure's declared ret ty.
             if let Some(type_name) = infer_type_name_with(ctx, object, obj_ty.clone()) {
                 if let Some(fields) = ctx.struct_defs.get(type_name.as_str()) {
-                    if let Some((_, ty)) = fields.iter().find(|(n, _)| n == method) {
-                        if let MirType::Function { ret, .. } = ty {
-                            return (**ret).clone();
-                        }
+                    if let Some((_, MirType::Function { ret, .. })) = fields.iter().find(|(n, _)| n == method) {
+                        return (**ret).clone();
                     }
                 }
             }
@@ -13898,6 +19235,9 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
         ast::Expr::StaticMethodCall {
             type_name, method, args, ..
         } => {
+            if let Some(t) = exported_subject_type(ctx, expr) {
+                return t;
+            }
             // `Enum::Variant(..)` constructs an enum value (see the matching branch
             // in lower_expr_to_rvalue); its type is the enum, not Void. Returning
             // Void here made AOT emit a `store void` for `let x = Opt::Some(7)`.
@@ -13945,14 +19285,23 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
             MirType::Struct(resolve_struct_literal_name(ctx, name, fields))
         }
         ast::Expr::ArrayLiteral { elements, .. } => {
-            // Infer element type from the first element.
-            let elem_ty = elements
-                .first()
+            if let Some(t) = exported_subject_type(ctx, expr) {
+                return t;
+            }
+            // The element type comes from the element that decides the join (the first that is
+            // not literal-only; the literals take its type, follow-up 15), else the first element.
+            let parts: Vec<ast::JoinPart<'_>> = elements.iter().map(ast::JoinPart::Expr).collect();
+            let elem_ty = ast::typed_join_part(&parts)
+                .map(|i| &elements[i])
+                .or(elements.first())
                 .map(|e| infer_expr_type(ctx, e))
                 .unwrap_or(MirType::I64);
             MirType::Array(Box::new(elem_ty), Some(elements.len() as u64))
         }
         ast::Expr::TupleLiteral { elements, .. } => {
+            if let Some(t) = exported_subject_type(ctx, expr) {
+                return t;
+            }
             // Infer the tuple's type element-wise. Returning a scalar here
             // (the old stub) gave destructure temporaries the wrong type, so
             // the Cranelift field-access guard (`match l.ty { Tuple(_) => .. }`)
@@ -14102,6 +19451,17 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
             }
         }
         ast::Expr::MoveExpr { inner, .. } => infer_expr_type(ctx, inner),
+        // `shared X` is an arc handle to an X. It had no arm and typed Void, so
+        // a binding of it held an untyped handle that no ownership logic could
+        // see, and `Some(shared X)` kept the generic variant template type.
+        ast::Expr::SharedExpr { inner, .. } => {
+            let inner_ty = infer_expr_type(ctx, inner);
+            if matches!(inner_ty, MirType::Void) {
+                MirType::Void
+            } else {
+                MirType::Shared(Box::new(inner_ty))
+            }
+        }
         ast::Expr::WeakExpr { inner, .. } => {
             let inner_ty = infer_expr_type(ctx, inner);
             MirType::Shared(Box::new(inner_ty))
@@ -14109,10 +19469,17 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
         ast::Expr::RangeExpr { .. } => MirType::I64,
 
         ast::Expr::MatchExpr { subject, arms, .. } => {
-            infer_match_result_type(ctx, subject, arms)
+            if let Some(t) = exported_subject_type(ctx, expr) {
+                return t;
+            }
+            let t = infer_match_result_type(ctx, subject, arms);
+            exported_join_type(ctx, subject.span(), t)
         }
 
-        ast::Expr::IfExpr { then_branch, else_branch, .. } => {
+        ast::Expr::IfExpr { condition, then_branch, else_branch, .. } => {
+            if let Some(t) = exported_subject_type(ctx, expr) {
+                return t;
+            }
             // Type from the first branch that PRODUCES a value; a divergent
             // (throw/return) branch yields no type and is skipped. This MUST
             // match the if-expression lowering (which uses the same
@@ -14121,7 +19488,8 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
             // `let f = if c { throw } else { "s" }` typed `f` as I64 (the throw
             // arm) while the str "s" was stored, so println(f) printed the raw
             // pointer bits. (Was: looked only at the then-branch's Stmt::Expr.)
-            infer_if_value_type(ctx, then_branch, else_branch.as_ref())
+            let t = infer_if_value_type(ctx, then_branch, else_branch.as_ref());
+            exported_join_type(ctx, condition.span(), t)
         }
 
         ast::Expr::ComptimeBlock { body, .. } => {
@@ -14139,6 +19507,9 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
         }
 
         ast::Expr::Block { block, .. } | ast::Expr::UnsafeBlock { body: block, .. } => {
+            if let Some(t) = exported_subject_type(ctx, expr) {
+                return t;
+            }
             // A block expression's value is its last expression. Falling to
             // the Void catch-all typed `let x = { 40 + 2 }` (and the
             // `unsafe { ... }` form) as a void slot -- a `store void` codegen
@@ -14186,6 +19557,2998 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
 // Expression lowering
 // ---------------------------------------------------------------------------
 
+/// Finish item A20: a tuple is a VALUE, so a write through a tuple
+/// projection never mutates a tuple in place. On the Cranelift JIT a tuple is
+/// one refcounted heap box that every copy shares (`let mut u = t`, `push(a,
+/// t)`, `S { p: t }`, `m[k] = t`, a global read, a struct clone, ...), and the
+/// in-place element store showed through every other holder; the LLVM tuple is
+/// an inline value whose element store was right, but a struct or array held
+/// IN the tuple is still one shared box after a copy, so `u.0.arr[1] = v`
+/// aliased there too. Whole-tuple assignment to a place (`X = (..)` for a
+/// local, global, struct field, array element or map value) is already a
+/// value operation on both backends, so a write whose path goes through a
+/// tuple projection is lowered as one: with `X.k` the deepest tuple projection
+/// on the target path and `rest` the path below it,
+///
+/// ```text
+/// X.k rest <op>= v   ==>   { let mut e = <value copy of X.k>
+///                            e rest <op>= v
+///                            X = (X.0, .., e, .., X.n) }
+/// ```
+///
+/// The last assignment is lowered again, so a projection higher on the path
+/// (`n.1.0 = v`, `m[k].1.0 = v`) rebuilds its tuple the same way, up to the
+/// first holder that is not a tuple. When nothing below `X.k` is written the
+/// element is replaced, not mutated: a scalar / str / array element is read
+/// into a plain `let mut e` (so `+=` works), a tuple / struct / enum element
+/// is bound to `v` itself (`let e = v`); when `rest` writes INTO the element
+/// (a struct field, an array slot, or an in-place builtin, see
+/// `a20_mutating_builtin`), the
+/// element is copied the way `let mut b = a` copies a struct (deep clone) or
+/// an array (dup). Every index on the path that is not a name or a literal is
+/// evaluated once, root first, before anything else. Returns false (the old
+/// lowering) for a path this does not cover: no tuple projection, a root that
+/// is not a named place, or a write into an element that is neither a struct
+/// nor an array (a map; a `shared` handle, whose writes every holder is meant
+/// to see).
+fn lower_tuple_path_write(
+    ctx: &mut LoweringContext,
+    target: &ast::Expr,
+    op: &ast::AssignOp,
+    value: &ast::Expr,
+    span: ast::Span,
+) -> bool {
+    // `u.0 = push(u.0, v)`: the in-place push IS the write (see the bare-push
+    // rule in `Stmt::Assign`); lower it as the call statement.
+    if matches!(op, ast::AssignOp::Assign) {
+        if let ast::Expr::FnCall { callee, args, .. } = value {
+            if matches!(callee.as_ref(), ast::Expr::Identifier { name, .. } if name == "push")
+                && args.len() == 2
+                && same_field_place(target, &args[0])
+                && a20_mutating_builtin(ctx, callee, args)
+                && lower_tuple_path_call(ctx, callee, args, span, true).is_some() {
+                    return true;
+                }
+        }
+    }
+    if a20_owned_local_path(ctx, target) && !a20_replaces_heap_tuple_element(ctx, target) {
+        return a20_owned_write(ctx, target, op, value, span);
+    }
+    let Some(split) = a20_split(ctx, target, span, false) else { return false };
+    let mut stmts = split.prefix;
+    if split.replace_value && matches!(op, ast::AssignOp::Assign) {
+        // The new element replaces a tuple / struct / enum element whole:
+        // bind the value itself (`let e = v`), not a copy of the old element
+        // that is then overwritten.
+        if let Some(ast::Stmt::Let { value: v, mutable, .. }) = stmts.last_mut() {
+            *v = Some(value.clone());
+            *mutable = false;
+        }
+    } else {
+        stmts.push(ast::Stmt::Assign { target: split.place, op: *op, value: value.clone(), span });
+    }
+    stmts.push(split.writeback);
+    lower_block_stmts(ctx, &stmts);
+    true
+}
+
+/// `push` / `pop` / `sort` / `reverse` (a builtin, not a user function of that
+/// name) whose first argument is a path through a tuple projection: the call
+/// mutates the array at the end of that path IN PLACE, so it is the same kind
+/// of write as `u.0.arr[i] = v` (finish item A20) and is lowered the same way:
+/// the element of the deepest projection gets its own copy, the call runs on
+/// the copy, and the tuple is rebuilt and assigned back to its place.
+fn a20_mutating_builtin(ctx: &mut LoweringContext, callee: &ast::Expr, args: &[ast::Expr]) -> bool {
+    let ast::Expr::Identifier { name, .. } = callee else { return false };
+    if !matches!(name.as_str(), "push" | "pop" | "sort" | "reverse") || args.is_empty() {
+        return false;
+    }
+    if ctx.user_fn_names.contains(name.as_str()) && !ctx.builtin_fn_names.contains(name.as_str()) {
+        return false;
+    }
+    if find_local_by_name(ctx, name).is_some() {
+        return false;
+    }
+    matches!(infer_expr_type(ctx, &args[0]), MirType::Array(_, _))
+}
+
+/// See `a20_mutating_builtin`. Returns the call's result, or None (nothing
+/// emitted) when the first argument does not go through a tuple projection.
+/// `as_stmt`: a statement call, whose discarded result keeps the statement
+/// rules (a popped element is released); the result is then a dummy.
+fn lower_tuple_path_call(
+    ctx: &mut LoweringContext,
+    callee: &ast::Expr,
+    args: &[ast::Expr],
+    span: ast::Span,
+    as_stmt: bool,
+) -> Option<Operand> {
+    if a20_owned_local_path(ctx, &args[0]) {
+        return a20_owned_call(ctx, callee, args, span, as_stmt);
+    }
+    let split = a20_split(ctx, &args[0], span, true)?;
+    if as_stmt {
+        let mut stmts = split.prefix;
+        let mut new_args = args.to_vec();
+        new_args[0] = split.place;
+        let call = ast::Expr::FnCall { callee: Box::new(callee.clone()), args: new_args, span };
+        stmts.push(ast::Stmt::Expr { expr: call, span });
+        stmts.push(split.writeback);
+        lower_block_stmts(ctx, &stmts);
+        return Some(Operand::Constant(Constant::Int(0)));
+    }
+    for st in &split.prefix {
+        lower_stmt(ctx, st);
+    }
+    let mut new_args = args.to_vec();
+    new_args[0] = split.place;
+    let call = ast::Expr::FnCall { callee: Box::new(callee.clone()), args: new_args, span };
+    let result = lower_expr_to_operand(ctx, &call);
+    lower_stmt(ctx, &split.writeback);
+    Some(result)
+}
+
+/// `X.k = v` where `X.k` is a tuple element that owns heap storage (a `str`,
+/// array, map, struct, tuple or enum): the store must release the element it
+/// replaces, which the tuple rebuild does and the plain projection store does
+/// not. A scalar element, or a write below the element, has nothing to release.
+fn a20_replaces_heap_tuple_element(ctx: &mut LoweringContext, target: &ast::Expr) -> bool {
+    let ast::Expr::FieldAccess { object, field, .. } = target else { return false };
+    if field.parse::<usize>().is_err() || !matches!(infer_expr_type(ctx, object), MirType::Tuple(_)) {
+        return false;
+    }
+    !matches!(
+        infer_expr_type(ctx, target),
+        MirType::I8
+            | MirType::I16
+            | MirType::I32
+            | MirType::I64
+            | MirType::U8
+            | MirType::U16
+            | MirType::U32
+            | MirType::U64
+            | MirType::F32
+            | MirType::F64
+            | MirType::Bool
+            | MirType::Char
+    )
+}
+
+/// A write through an exclusively owned path (see `a20_owned_local_path`): the
+/// store is the plain in-place one. Only an index that is not a name or a
+/// literal is hoisted into its own `let` first, so a compound write evaluates
+/// it once. false (nothing emitted) when no index needs that.
+fn a20_owned_write(
+    ctx: &mut LoweringContext,
+    target: &ast::Expr,
+    op: &ast::AssignOp,
+    value: &ast::Expr,
+    span: ast::Span,
+) -> bool {
+    let mut stmts: Vec<ast::Stmt> = Vec::new();
+    let n = ctx.next_local;
+    let hoisted = a20_hoist_indices(target, n, &mut stmts, span);
+    if stmts.is_empty() {
+        return false;
+    }
+    stmts.push(ast::Stmt::Assign { target: hoisted, op: *op, value: value.clone(), span });
+    lower_block_stmts(ctx, &stmts);
+    true
+}
+
+/// `push` / `pop` / `sort` / `reverse` on an exclusively owned path: the plain
+/// in-place call, with a non-trivial index hoisted (see `a20_owned_write`).
+/// None (nothing emitted) when no index needs hoisting.
+fn a20_owned_call(
+    ctx: &mut LoweringContext,
+    callee: &ast::Expr,
+    args: &[ast::Expr],
+    span: ast::Span,
+    as_stmt: bool,
+) -> Option<Operand> {
+    let mut stmts: Vec<ast::Stmt> = Vec::new();
+    let n = ctx.next_local;
+    let hoisted = a20_hoist_indices(&args[0], n, &mut stmts, span);
+    if stmts.is_empty() {
+        return None;
+    }
+    let mut new_args = args.to_vec();
+    new_args[0] = hoisted;
+    let call = ast::Expr::FnCall { callee: Box::new(callee.clone()), args: new_args, span };
+    if as_stmt {
+        stmts.push(ast::Stmt::Expr { expr: call, span });
+        lower_block_stmts(ctx, &stmts);
+        return Some(Operand::Constant(Constant::Int(0)));
+    }
+    for st in &stmts {
+        lower_stmt(ctx, st);
+    }
+    Some(lower_expr_to_operand(ctx, &call))
+}
+
+/// A write path whose every holder is exclusively owned by one named local:
+/// the root is a local (not a parameter, whose arrays are the caller's at
+/// entry, see `pcopy_wrap`; not a global, not captured by a closure,
+/// not a deref) and each step goes through a struct field, a tuple projection
+/// or an ARRAY index (not a map, enum payload or shared handle, which the
+/// value-copy rule does not cover). The value-copy rule gave that local its own
+/// copy of everything it holds when it was bound (it is written through, so
+/// every binding of it and every value stored into it was copied), so the write
+/// goes straight to the storage: no copy per write. A path the rule does not
+/// cover keeps the rebuild, which copies the element it writes into.
+fn a20_owned_local_path(ctx: &mut LoweringContext, path: &ast::Expr) -> bool {
+    let mut cur = path;
+    loop {
+        match cur {
+            ast::Expr::FieldAccess { object, .. } | ast::Expr::IndexAccess { object, .. } => {
+                match infer_expr_type(ctx, object) {
+                    MirType::Struct(_) | MirType::Tuple(_) => {}
+                    // An element that is a tuple is a box the array's own
+                    // copy rules own (the LLVM array of tuples is not
+                    // written in place through a projection).
+                    MirType::Array(elem, _) if !matches!(elem.as_ref(), MirType::Tuple(_)) => {}
+                    _ => return false,
+                }
+                cur = object;
+            }
+            ast::Expr::Identifier { name, .. } => {
+                return find_local_by_name(ctx, name).is_some_and(|id| !own::is_param_origin(ctx, id))
+                    && !ctx.mutable_globals.contains_key(name.as_str())
+                    && !ctx.vcopy_captured.contains(name.as_str());
+            }
+            _ => return false,
+        }
+    }
+}
+
+struct A20Split {
+    /// Index hoists, then `let mut e = <copy of X.k>`.
+    prefix: Vec<ast::Stmt>,
+    /// The written path re-rooted at `e`.
+    place: ast::Expr,
+    /// `X = (X.0, .., e, .., X.n)`.
+    writeback: ast::Stmt,
+    /// A plain `X.k = v` of a tuple / struct / enum element: the caller binds
+    /// `e` to `v` itself (see `lower_tuple_path_write`).
+    replace_value: bool,
+}
+
+/// The pieces of the A20 rewrite of a write through `path` (see
+/// `lower_tuple_path_write`). `into_element`: the write mutates the element
+/// of the deepest projection (or something below it) in place, so the element
+/// is copied, which needs a struct or an array element; otherwise (a plain
+/// assignment to `X.k` itself) the element is only replaced.
+fn a20_split(ctx: &mut LoweringContext, path: &ast::Expr, span: ast::Span, into_element: bool) -> Option<A20Split> {
+    let mut depth = 0usize;
+    let mut proj_depth = None;
+    let mut cur = path;
+    loop {
+        match cur {
+            ast::Expr::FieldAccess { object, field, .. } => {
+                if proj_depth.is_none()
+                    && field.parse::<usize>().is_ok()
+                    && matches!(infer_expr_type(ctx, object), MirType::Tuple(_))
+                {
+                    proj_depth = Some(depth);
+                }
+                cur = object;
+            }
+            ast::Expr::IndexAccess { object, .. } => cur = object,
+            _ => break,
+        }
+        depth += 1;
+    }
+    let proj_depth = proj_depth?;
+    match cur {
+        ast::Expr::Identifier { name, .. } => {
+            if find_local_by_name(ctx, name).is_none() && !ctx.mutable_globals.contains_key(name.as_str()) {
+                return None;
+            }
+        }
+        ast::Expr::Deref { .. } => {}
+        _ => return None,
+    }
+    let into_element = into_element || proj_depth > 0;
+    let n = ctx.next_local;
+    let mut prefix: Vec<ast::Stmt> = Vec::new();
+    let path = a20_hoist_indices(path, n, &mut prefix, span);
+    let mut proj = &path;
+    for _ in 0..proj_depth {
+        proj = match proj {
+            ast::Expr::FieldAccess { object, .. } | ast::Expr::IndexAccess { object, .. } => object,
+            _ => return None,
+        };
+    }
+    let ast::Expr::FieldAccess { object: x, field: k, .. } = proj else { return None };
+    let k: usize = k.parse().ok()?;
+    let MirType::Tuple(elems) = infer_expr_type(ctx, x) else { return None };
+    if k >= elems.len() {
+        return None;
+    }
+    // The element is written INTO: it gets its own copy first.
+    if into_element && !matches!(&elems[k], MirType::Struct(_) | MirType::Array(_, _)) {
+        return None;
+    }
+    let ident = |name: &str| ast::Expr::Identifier { name: name.to_string(), span };
+    let let_stmt = |name: &str, mutable: bool, value: ast::Expr| ast::Stmt::Let {
+        name: name.to_string(),
+        mutable,
+        ty: None,
+        value: Some(value),
+        pattern: None,
+        span,
+    };
+    let e_name = format!("a20$e{n}");
+    if into_element {
+        // `let mut e = r` of a struct / array LOCAL is the value copy of
+        // `let mut b = a` (deep clone / dup); a field read is not.
+        let r_name = format!("a20$r{n}");
+        prefix.push(let_stmt(&r_name, false, proj.clone()));
+        prefix.push(let_stmt(&e_name, true, ident(&r_name)));
+    } else {
+        prefix.push(let_stmt(&e_name, true, proj.clone()));
+    }
+    let place = a20_reroot(&path, proj_depth, &ident(&e_name));
+    let elements = (0..elems.len())
+        .map(|j| {
+            if j == k {
+                ident(&e_name)
+            } else {
+                ast::Expr::FieldAccess { object: x.clone(), field: j.to_string(), span }
+            }
+        })
+        .collect();
+    let writeback = ast::Stmt::Assign {
+        target: (**x).clone(),
+        op: ast::AssignOp::Assign,
+        value: ast::Expr::TupleLiteral { elements, span },
+        span,
+    };
+    let replace_value = !into_element
+        && !matches!(
+            &elems[k],
+            MirType::I8
+                | MirType::I16
+                | MirType::I32
+                | MirType::I64
+                | MirType::U8
+                | MirType::U16
+                | MirType::U32
+                | MirType::U64
+                | MirType::F32
+                | MirType::F64
+                | MirType::Bool
+                | MirType::Char
+                | MirType::Str
+                | MirType::Array(_, _)
+                | MirType::Map { .. }
+        );
+    Some(A20Split { prefix, place, writeback, replace_value })
+}
+
+// ---------------------------------------------------------------------------
+// Value copy at entry into a holder that can be written (finish item A20 and
+// its language-wide family)
+// ---------------------------------------------------------------------------
+//
+// A struct, a tuple and an array are VALUES. Storage is never written in
+// place through more than one holder, because the only holders that write
+// in place own their storage exclusively. The one rule:
+//
+//   A struct / tuple / array value read out of a NAMED place (a local, a
+//   parameter, a mutable global, or a field / element / tuple projection
+//   rooted at one) and bound to a new holder is a deep value copy
+//   (`__kryos_vcopy_<T>`) whenever the new holder or the source's root can be
+//   written through in this function (`collect_write_roots`) or the source's
+//   root is a mutable global; a struct / tuple parameter the body writes
+//   through is copied at entry; a value returned out of a parameter or a
+//   mutable global is copied. (An ARRAY parameter stays the caller's array:
+//   an in-place `push(a, v)` in the callee is seen by the caller.)
+//
+// Holders are every binding form: `let`, `x = ..` of a whole local or
+// global, `let (..)`, `for` and `match` pattern bindings (guarded arms
+// included), parameters, and `return`. The copy is deep through structs,
+// tuples and arrays (so an array of structs held by a struct is copied
+// element by element); `str` is immutable and shared, maps, enums, closures
+// and `@copy` structs keep their own (unchanged) rules. A holder that is
+// never written through, bound from a root never written through, aliases
+// its source: nobody can observe the difference, and that keeps reads
+// (`let tok = p.toks[i]` with `p` unwritten) free.
+//
+// The copy is a synthesized user function, so every ownership rule of an
+// ordinary call result (fresh, owned by its binding) applies to it on both
+// backends; no backend change is involved.
+
+const VCOPY_PREFIX: &str = "__kryos_vcopy_";
+
+/// A type the value-copy rule copies.
+fn vcopy_ty(ctx: &LoweringContext, ty: &MirType) -> bool {
+    match ty {
+        MirType::Struct(n) => {
+            // An actor is a shared handle (its state is private to its
+            // thread), never a value to copy.
+            ctx.struct_defs.contains_key(n.as_str())
+                && !ctx.actor_defs.contains_key(n.as_str())
+                && !ctx.copy_structs.contains(n.as_str())
+                && n.chars().all(|c| c.is_alphanumeric() || c == '_')
+        }
+        MirType::Tuple(es) => !es.is_empty(),
+        MirType::Array(_, _) => true,
+        // A thread snapshot copies maps (and what they hold); the A20
+        // value rule does not.
+        MirType::Map { .. } => ctx.vcopy_snapshot,
+        // ... and enums (an Option / Result / user enum can hold a map or
+        // an array: G4 round 9).
+        MirType::Enum(n) => ctx.vcopy_snapshot && ctx.enum_defs.contains_key(n.as_str()),
+        _ => false,
+    }
+}
+
+/// `e` as a thread snapshot (spawn capture, actor message): a deep copy
+/// that also copies maps (G4 round 8).
+fn snap_wrap(ctx: &mut LoweringContext, e: ast::Expr, ty: &MirType) -> ast::Expr {
+    let was = ctx.vcopy_snapshot;
+    ctx.vcopy_snapshot = true;
+    let r = vcopy_wrap(ctx, e, ty);
+    ctx.vcopy_snapshot = was;
+    r
+}
+
+fn snap_ty(ctx: &mut LoweringContext, ty: &MirType) -> bool {
+    let was = ctx.vcopy_snapshot;
+    ctx.vcopy_snapshot = true;
+    let r = vcopy_ty(ctx, ty);
+    ctx.vcopy_snapshot = was;
+    r
+}
+
+/// `ty` with every array length dropped (an array literal's local is typed
+/// `[T; n]`; the value is the same dynamic array).
+fn vcopy_norm(ty: &MirType) -> MirType {
+    match ty {
+        MirType::Array(e, _) => MirType::Array(Box::new(vcopy_norm(e)), None),
+        MirType::Tuple(es) => MirType::Tuple(es.iter().map(vcopy_norm).collect()),
+        other => other.clone(),
+    }
+}
+
+/// `e` copied as a value of type `ty` (unchanged when `ty` is not copied).
+fn vcopy_wrap(ctx: &mut LoweringContext, e: ast::Expr, ty: &MirType) -> ast::Expr {
+    if !vcopy_ty(ctx, ty) {
+        return e;
+    }
+    let span = e.span();
+    let name = ensure_vcopy_helper(ctx, &vcopy_norm(ty));
+    ast::Expr::FnCall { callee: Box::new(ast::Expr::Identifier { name, span }), args: vec![e], span }
+}
+
+/// The `__kryos_vcopy_<T>(v: T) -> T` deep copy of `ty`, synthesized on first
+/// use: a struct / tuple is rebuilt from its (copied) fields, an array of
+/// copied values is rebuilt element by element, any other array is dup'd by
+/// `let mut o = v` (str elements shared).
+fn ensure_vcopy_helper(ctx: &mut LoweringContext, ty: &MirType) -> String {
+    let mangle: String = format!("{ty}")
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+        .collect();
+    let name = if ctx.vcopy_snapshot {
+        format!("{VCOPY_PREFIX}snap_{mangle}")
+    } else {
+        format!("{VCOPY_PREFIX}{mangle}")
+    };
+    if ctx.synthesized_eq_helpers.contains(&name) {
+        return name;
+    }
+    // Registered before the body is built: a recursive type (`struct T { kids:
+    // [T] }`) calls its own helper.
+    ctx.synthesized_eq_helpers.insert(name.clone());
+    ctx.func_ret_types.insert(name.clone(), ty.clone());
+    ctx.user_fn_names.insert(name.clone());
+    let span = kryos_errors::Span::DUMMY;
+    let te = mir_type_to_type_expr_spanned(ty, span);
+    let ident = |n: &str| ast::Expr::Identifier { name: n.to_string(), span };
+    let proj = |n: &str, f: String| ast::Expr::FieldAccess { object: Box::new(ident(n)), field: f, span };
+    let v = "__vc_v";
+    let o = "__vc_o";
+    let mut stmts = Vec::new();
+    let ret = match ty {
+        MirType::Struct(sn) => {
+            let fields = ctx.struct_defs.get(sn.as_str()).cloned().unwrap_or_default();
+            let mut fs = Vec::new();
+            for (fname, fty) in &fields {
+                let e = vcopy_wrap(ctx, proj(v, fname.clone()), fty);
+                fs.push((fname.clone(), e));
+            }
+            ast::Expr::StructLiteral { name: sn.clone(), fields: fs, span }
+        }
+        MirType::Tuple(es) => {
+            let mut elements = Vec::new();
+            for (i, ety) in es.iter().enumerate() {
+                elements.push(vcopy_wrap(ctx, proj(v, i.to_string()), ety));
+            }
+            ast::Expr::TupleLiteral { elements, span }
+        }
+        MirType::Array(elem, _) if vcopy_ty(ctx, elem) => {
+            let e = "__vc_e";
+            stmts.push(ast::Stmt::Let {
+                name: o.to_string(),
+                mutable: true,
+                ty: Some(te.clone()),
+                value: Some(ast::Expr::ArrayLiteral { elements: vec![], span }),
+                pattern: None,
+                span,
+            });
+            let copy = vcopy_wrap(ctx, ident(e), elem);
+            let push = ast::Expr::FnCall { callee: Box::new(ident("push")), args: vec![ident(o), copy], span };
+            stmts.push(ast::Stmt::For {
+                parallel: false,
+                pattern: ast::Pattern::Ident { name: e.to_string(), mutable: false, span },
+                iterable: ident(v),
+                body: ast::Block {
+                    stmts: vec![ast::Stmt::Assign { target: ident(o), op: ast::AssignOp::Assign, value: push, span }],
+                    span,
+                },
+                span,
+            });
+            ident(o)
+        }
+        MirType::Enum(en) if ctx.vcopy_snapshot => {
+            // `match v { E::A(a0, a1) => E::A(copy(a0), copy(a1)), E::B => E::B }`
+            let variants = ctx.enum_defs.get(en.as_str()).cloned().unwrap_or_default();
+            let mut arms = Vec::new();
+            for var in &variants {
+                let binds: Vec<String> = (0..var.fields.len()).map(|i| format!("__vc_f{i}")).collect();
+                let pattern = ast::Pattern::Enum {
+                    name: en.clone(),
+                    variant: var.name.clone(),
+                    fields: binds
+                        .iter()
+                        .map(|b| ast::Pattern::Ident { name: b.clone(), mutable: false, span })
+                        .collect(),
+                    span,
+                };
+                let body = if var.fields.is_empty() {
+                    ident(&format!("{en}::{}", var.name))
+                } else {
+                    let mut cargs = Vec::new();
+                    for (b, fty) in binds.iter().zip(var.fields.iter()) {
+                        cargs.push(vcopy_wrap(ctx, ident(b), fty));
+                    }
+                    ast::Expr::StaticMethodCall { type_name: en.clone(), method: var.name.clone(), args: cargs, span }
+                };
+                arms.push(ast::MatchArm { pattern, guard: None, body: Box::new(body), span });
+            }
+            ast::Expr::MatchExpr { subject: Box::new(ident(v)), arms, span }
+        }
+        MirType::Map { value: vty, .. } if ctx.vcopy_snapshot => {
+            // `let mut o: map<K, V> = {}` then `for k in keys(v) { o[k] = copy(v[k]) }`.
+            let k = "__vc_k";
+            stmts.push(ast::Stmt::Let {
+                name: o.to_string(),
+                mutable: true,
+                ty: Some(te.clone()),
+                value: Some(ast::Expr::MapLiteral { entries: vec![], span }),
+                pattern: None,
+                span,
+            });
+            let read = ast::Expr::IndexAccess { object: Box::new(ident(v)), index: Box::new(ident(k)), span };
+            let copy = vcopy_wrap(ctx, read, vty);
+            let target = ast::Expr::IndexAccess { object: Box::new(ident(o)), index: Box::new(ident(k)), span };
+            let ks = ast::Expr::FnCall { callee: Box::new(ident("keys")), args: vec![ident(v)], span };
+            stmts.push(ast::Stmt::For {
+                parallel: false,
+                pattern: ast::Pattern::Ident { name: k.to_string(), mutable: false, span },
+                iterable: ks,
+                body: ast::Block {
+                    stmts: vec![ast::Stmt::Assign { target, op: ast::AssignOp::Assign, value: copy, span }],
+                    span,
+                },
+                span,
+            });
+            ident(o)
+        }
+        _ => {
+            stmts.push(ast::Stmt::Let {
+                name: o.to_string(),
+                mutable: true,
+                ty: None,
+                value: Some(ident(v)),
+                pattern: None,
+                span,
+            });
+            ident(o)
+        }
+    };
+    stmts.push(ast::Stmt::Return { value: Some(ret), span });
+    let params = vec![ast::Param { name: v.to_string(), ty: Some(te.clone()), default: None, span }];
+    let body = ast::Block { stmts, span };
+    // `lower_function` sets `cur_fn_name`; the function being lowered when
+    // the helper was first needed goes on under its own name.
+    let outer_name = ctx.cur_fn_name.clone();
+    let saved = ctx.save_function_state();
+    let snap = std::mem::replace(&mut ctx.vcopy_snapshot, false);
+    let f = lower_function(ctx, &name, &params, &Some(te), &body);
+    ctx.vcopy_snapshot = snap;
+    ctx.restore_function_state(saved);
+    ctx.cur_fn_name = outer_name;
+    ctx.monomorphized_functions.push(f);
+    name
+}
+
+/// `__kryos_popne_<T>(a: [T]) -> T`: `pop(a)` that panics when `a` is empty.
+fn ensure_pop_nonempty_helper(ctx: &mut LoweringContext, arr_ty: &MirType) -> String {
+    let mangle: String = format!("{arr_ty}")
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+        .collect();
+    let name = format!("__kryos_popne_{mangle}");
+    if ctx.synthesized_eq_helpers.contains(&name) {
+        return name;
+    }
+    ctx.synthesized_eq_helpers.insert(name.clone());
+    let elem_ty = match arr_ty {
+        MirType::Array(e, _) => e.as_ref().clone(),
+        other => other.clone(),
+    };
+    ctx.func_ret_types.insert(name.clone(), elem_ty.clone());
+    ctx.user_fn_names.insert(name.clone());
+    let span = kryos_errors::Span::DUMMY;
+    let ident = |n: &str| ast::Expr::Identifier { name: n.to_string(), span };
+    let v = "__pp_v";
+    let len_call = ast::Expr::FnCall { callee: Box::new(ident("len")), args: vec![ident(v)], span };
+    let cond = ast::Expr::BinaryOp {
+        left: Box::new(len_call),
+        op: ast::BinOp::Eq,
+        right: Box::new(ast::Expr::IntLiteral { value: 0, span }),
+        span,
+    };
+    let panic_call = ast::Expr::FnCall {
+        callee: Box::new(ident("panic")),
+        args: vec![ast::Expr::StringLiteral { value: "pop: the array is empty".to_string(), span }],
+        span,
+    };
+    let guard = ast::Stmt::Expr {
+        expr: ast::Expr::IfExpr {
+            condition: Box::new(cond),
+            then_branch: ast::Block { stmts: vec![ast::Stmt::Expr { expr: panic_call, span }], span },
+            else_branch: None,
+            span,
+        },
+        span,
+    };
+    let pop_call = ast::Expr::FnCall { callee: Box::new(ident("pop")), args: vec![ident(v)], span };
+    let body = ast::Block { stmts: vec![guard, ast::Stmt::Return { value: Some(pop_call), span }], span };
+    let params = vec![ast::Param {
+        name: v.to_string(),
+        ty: Some(mir_type_to_type_expr_spanned(arr_ty, span)),
+        default: None,
+        span,
+    }];
+    let ret_te = mir_type_to_type_expr_spanned(&elem_ty, span);
+    let outer_name = ctx.cur_fn_name.clone();
+    let saved = ctx.save_function_state();
+    let f = lower_function(ctx, &name, &params, &Some(ret_te), &body);
+    ctx.restore_function_state(saved);
+    ctx.cur_fn_name = outer_name;
+    ctx.monomorphized_functions.push(f);
+    name
+}
+
+const PCOPY_PREFIX: &str = "__kryos_pcopy_";
+
+/// A parameter's entry copy: struct and tuple layers are copied, and every
+/// array in them is the caller's handle at entry (the AOT's by-value
+/// parameter: a struct is passed by value and an array field is a shared
+/// handle, so `pop(self.items)` in a method is seen by the caller;
+/// std::collections List relies on it). What the callee can then do to those
+/// arrays differs. A STRUCT parameter's array fields stay shared: `s.a[0] = v`
+/// and `push(s.a, v)` are seen by the caller. A TUPLE parameter (or a tuple
+/// held in a struct parameter) ends up copied whole, array elements included:
+/// a write below a tuple projection of a parameter takes the tuple rebuild
+/// (`a20_split`), which copies the element it writes into, so `t.1[0] = v` and
+/// `push(t.1, v)` are never seen by the caller (`a20_owned_local_path` leaves a
+/// parameter on that path for this reason).
+fn pcopy_wrap(ctx: &mut LoweringContext, e: ast::Expr, ty: &MirType) -> ast::Expr {
+    if !matches!(ty, MirType::Struct(_) | MirType::Tuple(_)) || !vcopy_ty(ctx, ty) {
+        return e;
+    }
+    let span = e.span();
+    let name = ensure_pcopy_helper(ctx, &vcopy_norm(ty));
+    ast::Expr::FnCall { callee: Box::new(ast::Expr::Identifier { name, span }), args: vec![e], span }
+}
+
+/// `__kryos_pcopy_<T>(v: T) -> T` (see `pcopy_wrap`): a struct is rebuilt with
+/// its array fields stored back as the same handles (a struct literal would
+/// dup them), a tuple literal shares its array elements.
+fn ensure_pcopy_helper(ctx: &mut LoweringContext, ty: &MirType) -> String {
+    let mangle: String = format!("{ty}")
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+        .collect();
+    let name = format!("{PCOPY_PREFIX}{mangle}");
+    if ctx.synthesized_eq_helpers.contains(&name) {
+        return name;
+    }
+    ctx.synthesized_eq_helpers.insert(name.clone());
+    ctx.func_ret_types.insert(name.clone(), ty.clone());
+    ctx.user_fn_names.insert(name.clone());
+    let span = kryos_errors::Span::DUMMY;
+    let te = mir_type_to_type_expr_spanned(ty, span);
+    let ident = |n: &str| ast::Expr::Identifier { name: n.to_string(), span };
+    let proj = |n: &str, f: String| ast::Expr::FieldAccess { object: Box::new(ident(n)), field: f, span };
+    let v = "__pc_v";
+    let c = "__pc_c";
+    let mut stmts = Vec::new();
+    match ty {
+        MirType::Struct(sn) => {
+            let fields = ctx.struct_defs.get(sn.as_str()).cloned().unwrap_or_default();
+            let mut fs = Vec::new();
+            let mut arrays = Vec::new();
+            for (fname, fty) in &fields {
+                if matches!(fty, MirType::Array(_, _)) {
+                    fs.push((fname.clone(), ast::Expr::ArrayLiteral { elements: vec![], span }));
+                    arrays.push(fname.clone());
+                } else {
+                    let e = pcopy_wrap(ctx, proj(v, fname.clone()), fty);
+                    fs.push((fname.clone(), e));
+                }
+            }
+            stmts.push(ast::Stmt::Let {
+                name: c.to_string(),
+                mutable: true,
+                ty: None,
+                value: Some(ast::Expr::StructLiteral { name: sn.clone(), fields: fs, span }),
+                pattern: None,
+                span,
+            });
+            for f in arrays {
+                stmts.push(ast::Stmt::Assign {
+                    target: proj(c, f.clone()),
+                    op: ast::AssignOp::Assign,
+                    value: proj(v, f),
+                    span,
+                });
+            }
+            stmts.push(ast::Stmt::Return { value: Some(ident(c)), span });
+        }
+        MirType::Tuple(es) => {
+            let mut elements = Vec::new();
+            for (i, ety) in es.iter().enumerate() {
+                elements.push(pcopy_wrap(ctx, proj(v, i.to_string()), ety));
+            }
+            stmts.push(ast::Stmt::Return { value: Some(ast::Expr::TupleLiteral { elements, span }), span });
+        }
+        _ => stmts.push(ast::Stmt::Return { value: Some(ident(v)), span }),
+    }
+    let params = vec![ast::Param { name: v.to_string(), ty: Some(te.clone()), default: None, span }];
+    let body = ast::Block { stmts, span };
+    // `lower_function` sets `cur_fn_name`; the function being lowered when
+    // the helper was first needed goes on under its own name.
+    let outer_name = ctx.cur_fn_name.clone();
+    let saved = ctx.save_function_state();
+    let f = lower_function(ctx, &name, &params, &Some(te), &body);
+    ctx.restore_function_state(saved);
+    ctx.cur_fn_name = outer_name;
+    ctx.monomorphized_functions.push(f);
+    name
+}
+
+/// The name a place expression is rooted at (`a.b[i].0` -> `a`).
+fn vcopy_place_root(e: &ast::Expr) -> Option<&str> {
+    match e {
+        ast::Expr::Identifier { name, .. } => Some(name.as_str()),
+        ast::Expr::FieldAccess { object, .. } | ast::Expr::IndexAccess { object, .. } => vcopy_place_root(object),
+        _ => None,
+    }
+}
+
+/// Some(is_global) when `name` is a local / parameter (false) or a mutable
+/// global (true) here; None for anything else (a function, a constant).
+fn vcopy_root_kind(ctx: &LoweringContext, name: &str) -> Option<bool> {
+    if find_local_by_name(ctx, name).is_some() {
+        Some(false)
+    } else if ctx.mutable_globals.contains_key(name) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// The value-copy rule for a value read out of `place` into `holder`
+/// (`holder_global`: the holder is a mutable global).
+fn vcopy_needed(ctx: &LoweringContext, holder: &str, holder_global: bool, place: &ast::Expr) -> bool {
+    let Some(root) = vcopy_place_root(place) else { return false };
+    let Some(root_global) = vcopy_root_kind(ctx, root) else { return false };
+    (holder_global || root_global || ctx.write_roots.contains(holder) || ctx.write_roots.contains(root))
+        && !vcopy_moved_last_use(ctx, place)
+}
+
+/// The root a name's storage really belongs to (through uncopied bindings).
+fn vcopy_resolve_alias(ctx: &LoweringContext, name: &str) -> String {
+    let mut cur = name.to_string();
+    for _ in 0..64 {
+        match ctx.vcopy_alias.get(&cur) {
+            Some(up) if *up != cur => cur = up.clone(),
+            _ => break,
+        }
+    }
+    cur
+}
+
+/// `name` was bound without a copy: from a named place it aliases that
+/// place's root, otherwise it owns what it holds.
+fn vcopy_note_alias(ctx: &mut LoweringContext, name: &str, value: Option<&ast::Expr>) {
+    match value.and_then(vcopy_place_root) {
+        Some(root) if vcopy_root_kind(ctx, root).is_some() && root != name => {
+            let r = vcopy_resolve_alias(ctx, root);
+            ctx.vcopy_alias.insert(name.to_string(), r);
+        }
+        _ => {
+            ctx.vcopy_alias.remove(name);
+        }
+    }
+}
+
+/// Every binding of `pat` over `subject` aliases the subject's root (the
+/// ones the rule copies are re-bound by their copy, which owns its value).
+fn vcopy_note_pattern_aliases(ctx: &mut LoweringContext, pat: &ast::Pattern, ty: &MirType, subject: &ast::Expr) {
+    let mut binds = Vec::new();
+    vcopy_pattern_bindings(ctx, pat, ty, &mut binds);
+    for (name, _) in binds {
+        vcopy_note_alias(ctx, &name, Some(subject));
+    }
+}
+
+/// `place` is a bare local that is written through in this function and is
+/// not referenced again after the statement being lowered (and no closure
+/// captures it): its value is moved into the new holder, no copy. Such a
+/// local never shares its storage with another holder (every value taken
+/// out of it or put into it was copied, because it is written through), so
+/// once it is dead the holder is the only owner.
+fn vcopy_moved_last_use(ctx: &LoweringContext, place: &ast::Expr) -> bool {
+    let ast::Expr::Identifier { name, .. } = place else { return false };
+    let Some(span) = ctx.vcopy_cur_stmt else { return false };
+    if span == kryos_errors::Span::DUMMY || !ctx.write_roots.contains(name) || ctx.vcopy_captured.contains(name) {
+        return false;
+    }
+    match find_local_by_name(ctx, name) {
+        Some(id) if !own::is_param_origin(ctx, id) => {}
+        _ => return false,
+    }
+    ctx.vcopy_live.get(&span).is_some_and(|live| !live.contains(name))
+}
+
+/// Statement span -> every name a statement that may run after it
+/// references (later statements of each enclosing block, the whole loop for
+/// a statement inside a loop body). Conservative: names, not bindings.
+fn vcopy_live_map(stmts: &[ast::Stmt]) -> HashMap<kryos_errors::Span, HashSet<String>> {
+    let mut map = HashMap::new();
+    lv_block(stmts, &HashSet::new(), &mut map);
+    map
+}
+
+fn lv_block(stmts: &[ast::Stmt], live_out: &HashSet<String>, map: &mut HashMap<kryos_errors::Span, HashSet<String>>) {
+    let mut live = live_out.clone();
+    for st in stmts.iter().rev() {
+        map.entry(st.span()).or_default().extend(live.iter().cloned());
+        let mut names = HashSet::new();
+        vc_walk_stmt(st, &mut |e| {
+            if let ast::Expr::Identifier { name, .. } = e {
+                names.insert(name.clone());
+            }
+            true
+        });
+        // Statements nested in this one may be followed by anything this
+        // statement references (a loop body runs again; the rest of an
+        // expression runs after a nested block).
+        let inner_out: HashSet<String> = live.union(&names).cloned().collect();
+        let mut nested: Vec<&ast::Block> = Vec::new();
+        match st {
+            ast::Stmt::If { then_block, elif_clauses, else_block, .. } => {
+                nested.push(then_block);
+                nested.extend(elif_clauses.iter().map(|(_, b)| b));
+                if let Some(b) = else_block {
+                    nested.push(b);
+                }
+            }
+            ast::Stmt::While { body, .. } | ast::Stmt::For { body, .. } | ast::Stmt::DenyBlock { body, .. } => nested.push(body),
+            ast::Stmt::TryCatch { try_block, catch_block, .. } => {
+                nested.push(try_block);
+                nested.push(catch_block);
+            }
+            ast::Stmt::Select { branches, .. } => nested.extend(branches.iter().map(|b| &b.body)),
+            _ => {}
+        }
+        for b in nested {
+            lv_block(&b.stmts, &inner_out, map);
+        }
+        for b in lv_expr_blocks(st) {
+            lv_block(&b.stmts, &inner_out, map);
+        }
+        live = inner_out;
+    }
+}
+
+/// The expression blocks directly under `st`'s own expressions. The walk stops at each block, so
+/// a block nested inside another is reached by `lv_block`'s recursion into the outer one (with a
+/// superset of these live names), not collected again here: collecting every depth at every level
+/// cloned an `elif` chain n deep n^2 times (10 GB at 1500 in `parser_nesting_gate`). Nested
+/// statement bodies are `lv_block`'s `nested` list, so only the statement's own expressions are roots.
+fn lv_expr_blocks(st: &ast::Stmt) -> Vec<&ast::Block> {
+    let mut work: Vec<&ast::Expr> = Vec::new();
+    match st {
+        ast::Stmt::Let { value: Some(v), .. } | ast::Stmt::Return { value: Some(v), .. } => work.push(v),
+        ast::Stmt::Assign { target, value, .. } => {
+            work.push(target);
+            work.push(value);
+        }
+        ast::Stmt::Expr { expr, .. } | ast::Stmt::Spawn { expr, .. } | ast::Stmt::Throw { expr, .. } => work.push(expr),
+        ast::Stmt::If { condition, elif_clauses, .. } => {
+            work.push(condition);
+            work.extend(elif_clauses.iter().map(|(c, _)| c));
+        }
+        ast::Stmt::While { condition, .. } => work.push(condition),
+        ast::Stmt::For { iterable, .. } => work.push(iterable),
+        ast::Stmt::Select { branches, .. } => work.extend(branches.iter().map(|b| &b.channel)),
+        _ => {}
+    }
+    let mut blocks = Vec::new();
+    while let Some(root) = work.pop() {
+        vc_walk_expr(root, &mut |e| match e {
+            ast::Expr::Block { block, .. } => {
+                blocks.push(block);
+                false
+            }
+            ast::Expr::IfExpr { condition, then_branch, else_branch, .. } => {
+                blocks.push(then_branch);
+                blocks.extend(else_branch.iter());
+                work.push(condition);
+                false
+            }
+            ast::Expr::ComptimeBlock { body, .. } | ast::Expr::QuantumBlock { body, .. } | ast::Expr::UnsafeBlock { body, .. } => {
+                blocks.push(body);
+                false
+            }
+            _ => true,
+        });
+    }
+    blocks
+}
+
+/// The capture table (ownership model step 4): the names a closure of these
+/// statements captures (`captured`) that are also assigned somewhere in them,
+/// closure bodies included. Only such a binding can be seen differently
+/// through a snapshot than through a variable, so only these get a box
+/// (`own::CaptureMode::Box`). Name-keyed and scope-blind: a shadowing
+/// binding of the same name is boxed too, which costs a box, never a value.
+fn capture_table(stmts: &[ast::Stmt], captured: &HashSet<String>) -> HashSet<String> {
+    let mut assigned = HashSet::new();
+    assigned_in_stmts(stmts, &mut assigned);
+    assigned.retain(|n| captured.contains(n));
+    assigned
+}
+
+fn assigned_in_stmts(stmts: &[ast::Stmt], out: &mut HashSet<String>) {
+    for st in stmts {
+        match st {
+            ast::Stmt::Let { value: Some(v), .. } => assigned_in_expr(v, out),
+            ast::Stmt::Assign { target, value, .. } => {
+                if let ast::Expr::Identifier { name, .. } = target {
+                    out.insert(name.clone());
+                }
+                assigned_in_expr(target, out);
+                assigned_in_expr(value, out);
+            }
+            ast::Stmt::Return { value: Some(v), .. } => assigned_in_expr(v, out),
+            ast::Stmt::Expr { expr, .. } | ast::Stmt::Spawn { expr, .. } | ast::Stmt::Throw { expr, .. } => {
+                assigned_in_expr(expr, out)
+            }
+            ast::Stmt::If { condition, then_block, elif_clauses, else_block, .. } => {
+                assigned_in_expr(condition, out);
+                assigned_in_stmts(&then_block.stmts, out);
+                for (c, b) in elif_clauses {
+                    assigned_in_expr(c, out);
+                    assigned_in_stmts(&b.stmts, out);
+                }
+                if let Some(b) = else_block {
+                    assigned_in_stmts(&b.stmts, out);
+                }
+            }
+            ast::Stmt::While { condition, body, .. } => {
+                assigned_in_expr(condition, out);
+                assigned_in_stmts(&body.stmts, out);
+            }
+            ast::Stmt::For { iterable, body, .. } => {
+                assigned_in_expr(iterable, out);
+                assigned_in_stmts(&body.stmts, out);
+            }
+            ast::Stmt::TryCatch { try_block, catch_block, .. } => {
+                assigned_in_stmts(&try_block.stmts, out);
+                assigned_in_stmts(&catch_block.stmts, out);
+            }
+            ast::Stmt::Select { branches, .. } => {
+                for b in branches {
+                    assigned_in_expr(&b.channel, out);
+                    assigned_in_stmts(&b.body.stmts, out);
+                }
+            }
+            ast::Stmt::DenyBlock { body, .. } => assigned_in_stmts(&body.stmts, out),
+            _ => {}
+        }
+    }
+}
+
+/// `assigned_in_stmts` for the statements nested in an expression (blocks,
+/// `if` branches, closure bodies).
+fn assigned_in_expr(e: &ast::Expr, out: &mut HashSet<String>) {
+    vc_walk_expr(e, &mut |x| match x {
+        ast::Expr::Block { block, .. } => {
+            assigned_in_stmts(&block.stmts, out);
+            false
+        }
+        ast::Expr::IfExpr { condition, then_branch, else_branch, .. } => {
+            assigned_in_expr(condition, out);
+            assigned_in_stmts(&then_branch.stmts, out);
+            if let Some(b) = else_branch {
+                assigned_in_stmts(&b.stmts, out);
+            }
+            false
+        }
+        ast::Expr::ComptimeBlock { body, .. } | ast::Expr::QuantumBlock { body, .. } | ast::Expr::UnsafeBlock { body, .. } => {
+            assigned_in_stmts(&body.stmts, out);
+            false
+        }
+        _ => true,
+    });
+}
+
+/// Every name referenced inside a closure body of these statements.
+fn vcopy_lambda_names(stmts: &[ast::Stmt]) -> HashSet<String> {
+    let mut lambdas: Vec<ast::Expr> = Vec::new();
+    for st in stmts {
+        vc_walk_stmt(st, &mut |e| {
+            if let ast::Expr::Lambda { body, .. } = e {
+                lambdas.push((**body).clone());
+            }
+            true
+        });
+    }
+    let mut out = HashSet::new();
+    for b in &lambdas {
+        vc_walk_expr(b, &mut |e| {
+            if let ast::Expr::Identifier { name, .. } = e {
+                out.insert(name.clone());
+            }
+            true
+        });
+    }
+    out
+}
+
+fn vc_walk_block<'a>(b: &'a ast::Block, f: &mut dyn FnMut(&'a ast::Expr) -> bool) {
+    for s in &b.stmts {
+        vc_walk_stmt(s, f);
+    }
+}
+
+/// Call `f` on every expression inside `st` (nested statements, closure
+/// bodies and match arms included). `f` returning false skips that expression's children.
+fn vc_walk_stmt<'a>(st: &'a ast::Stmt, f: &mut dyn FnMut(&'a ast::Expr) -> bool) {
+    match st {
+        ast::Stmt::Let { value: Some(v), .. } => vc_walk_expr(v, f),
+        ast::Stmt::Assign { target, value, .. } => {
+            vc_walk_expr(target, f);
+            vc_walk_expr(value, f);
+        }
+        ast::Stmt::Return { value: Some(v), .. } => vc_walk_expr(v, f),
+        ast::Stmt::Expr { expr, .. } | ast::Stmt::Spawn { expr, .. } | ast::Stmt::Throw { expr, .. } => vc_walk_expr(expr, f),
+        ast::Stmt::If { condition, then_block, elif_clauses, else_block, .. } => {
+            vc_walk_expr(condition, f);
+            vc_walk_block(then_block, f);
+            for (c, b) in elif_clauses {
+                vc_walk_expr(c, f);
+                vc_walk_block(b, f);
+            }
+            if let Some(b) = else_block {
+                vc_walk_block(b, f);
+            }
+        }
+        ast::Stmt::While { condition, body, .. } => {
+            vc_walk_expr(condition, f);
+            vc_walk_block(body, f);
+        }
+        ast::Stmt::For { iterable, body, .. } => {
+            vc_walk_expr(iterable, f);
+            vc_walk_block(body, f);
+        }
+        ast::Stmt::TryCatch { try_block, catch_block, .. } => {
+            vc_walk_block(try_block, f);
+            vc_walk_block(catch_block, f);
+        }
+        ast::Stmt::Select { branches, .. } => {
+            for b in branches {
+                vc_walk_expr(&b.channel, f);
+                vc_walk_block(&b.body, f);
+            }
+        }
+        ast::Stmt::DenyBlock { body, .. } => vc_walk_block(body, f),
+        _ => {}
+    }
+}
+
+fn vc_walk_expr<'a>(e: &'a ast::Expr, f: &mut dyn FnMut(&'a ast::Expr) -> bool) {
+    if !f(e) {
+        return;
+    }
+    match e {
+        ast::Expr::Block { block, .. } => vc_walk_block(block, f),
+        ast::Expr::IfExpr { condition, then_branch, else_branch, .. } => {
+            vc_walk_expr(condition, f);
+            vc_walk_block(then_branch, f);
+            if let Some(b) = else_branch {
+                vc_walk_block(b, f);
+            }
+        }
+        ast::Expr::MatchExpr { subject, arms, .. } => {
+            vc_walk_expr(subject, f);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    vc_walk_expr(g, f);
+                }
+                vc_walk_expr(&a.body, f);
+            }
+        }
+        ast::Expr::ComptimeBlock { body, .. } | ast::Expr::QuantumBlock { body, .. } | ast::Expr::UnsafeBlock { body, .. } => {
+            vc_walk_block(body, f)
+        }
+        ast::Expr::Lambda { body, .. } => vc_walk_expr(body, f),
+        ast::Expr::BinaryOp { left, right, .. } | ast::Expr::PipeExpr { left, right, .. } => {
+            vc_walk_expr(left, f);
+            vc_walk_expr(right, f);
+        }
+        ast::Expr::UnaryOp { operand, .. } => vc_walk_expr(operand, f),
+        ast::Expr::FnCall { callee, args, .. } => {
+            vc_walk_expr(callee, f);
+            for a in args {
+                vc_walk_expr(a, f);
+            }
+        }
+        ast::Expr::MethodCall { object, args, .. } => {
+            vc_walk_expr(object, f);
+            for a in args {
+                vc_walk_expr(a, f);
+            }
+        }
+        ast::Expr::StaticMethodCall { args, .. } => {
+            for a in args {
+                vc_walk_expr(a, f);
+            }
+        }
+        ast::Expr::FieldAccess { object, .. } => vc_walk_expr(object, f),
+        ast::Expr::IndexAccess { object, index, .. } => {
+            vc_walk_expr(object, f);
+            vc_walk_expr(index, f);
+        }
+        ast::Expr::Borrow { inner, .. }
+        | ast::Expr::Deref { inner, .. }
+        | ast::Expr::SharedExpr { inner, .. }
+        | ast::Expr::MoveExpr { inner, .. }
+        | ast::Expr::WeakExpr { inner, .. } => vc_walk_expr(inner, f),
+        ast::Expr::Cast { expr, .. } => vc_walk_expr(expr, f),
+        ast::Expr::StructLiteral { fields, .. } => {
+            for (_, v) in fields {
+                vc_walk_expr(v, f);
+            }
+        }
+        ast::Expr::ArrayLiteral { elements, .. } | ast::Expr::TupleLiteral { elements, .. } => {
+            for x in elements {
+                vc_walk_expr(x, f);
+            }
+        }
+        ast::Expr::MapLiteral { entries, .. } => {
+            for (k, v) in entries {
+                vc_walk_expr(k, f);
+                vc_walk_expr(v, f);
+            }
+        }
+        ast::Expr::RangeExpr { start, end, .. } => {
+            if let Some(x) = start {
+                vc_walk_expr(x, f);
+            }
+            if let Some(x) = end {
+                vc_walk_expr(x, f);
+            }
+        }
+        ast::Expr::Await { value, .. } => vc_walk_expr(value, f),
+        ast::Expr::InterpolatedString { parts, .. } => {
+            for part in parts {
+                if let ast::StringPart::Expr(x) = part {
+                    vc_walk_expr(x, f);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+
+/// The (name, type) of every binding of `pat` matched against a value of
+/// type `ty`.
+fn vcopy_pattern_bindings(ctx: &LoweringContext, pat: &ast::Pattern, ty: &MirType, out: &mut Vec<(String, MirType)>) {
+    match pat {
+        ast::Pattern::Ident { name, .. }
+            // A nullary variant name in a pattern position is not a binding.
+            if !ctx.enum_defs.values().any(|vs| vs.iter().any(|v| v.name == *name)) => {
+                out.push((name.clone(), ty.clone()));
+            }
+        ast::Pattern::Tuple { elements, .. } => {
+            if let MirType::Tuple(tys) = ty {
+                for (p, t) in elements.iter().zip(tys.iter()) {
+                    vcopy_pattern_bindings(ctx, p, t, out);
+                }
+            }
+        }
+        ast::Pattern::Struct { fields, .. } => {
+            if let MirType::Struct(sn) = ty {
+                let defs = ctx.struct_defs.get(sn.as_str()).cloned().unwrap_or_default();
+                for (f, p) in fields {
+                    if let Some((_, t)) = defs.iter().find(|(n, _)| n == f) {
+                        vcopy_pattern_bindings(ctx, p, t, out);
+                    }
+                }
+            }
+        }
+        ast::Pattern::Enum { variant, fields, .. } => {
+            if let MirType::Enum(en) = ty {
+                let vdef = ctx
+                    .enum_defs
+                    .get(en.as_str())
+                    .and_then(|vs| vs.iter().find(|v| v.name == *variant))
+                    .map(|v| v.fields.clone());
+                if let Some(ftys) = vdef {
+                    for (p, t) in fields.iter().zip(ftys.iter()) {
+                        vcopy_pattern_bindings(ctx, p, t, out);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `let mut x = __kryos_vcopy_<T>(x)` for every binding of `pat` the rule
+/// copies (`subject` is the matched value).
+fn vcopy_binding_copies(
+    ctx: &mut LoweringContext,
+    pat: &ast::Pattern,
+    ty: &MirType,
+    subject: &ast::Expr,
+) -> Vec<ast::Stmt> {
+    let mut binds = Vec::new();
+    vcopy_pattern_bindings(ctx, pat, ty, &mut binds);
+    let root = vcopy_place_root(subject).map(str::to_string);
+    let root_kind = root.as_deref().and_then(|r| vcopy_root_kind(ctx, r));
+    let mut out = Vec::new();
+    for (name, bty) in binds {
+        if !vcopy_ty(ctx, &bty) {
+            continue;
+        }
+        let needed = ctx.write_roots.contains(&name)
+            || match (&root, root_kind) {
+                (Some(r), Some(g)) => g || ctx.write_roots.contains(r.as_str()),
+                _ => false,
+            };
+        if !needed {
+            continue;
+        }
+        let span = pat.span();
+        let value = vcopy_wrap(ctx, ast::Expr::Identifier { name: name.clone(), span }, &bty);
+        out.push(ast::Stmt::Let { name, mutable: true, ty: None, value: Some(value), pattern: None, span });
+    }
+    out
+}
+
+/// A parameter the body writes through starts as the body's own copy:
+/// `let mut p = __kryos_vcopy_<T>(p)` ahead of the body. Not for a closure's
+/// or a helper's frame (`__*`: a closure's captures are its state) or an async
+/// body.
+fn vcopy_param_entry_copies(
+    ctx: &mut LoweringContext,
+    fn_name: &str,
+    params: &[ast::Param],
+    mir_params: &[MirParam],
+    body: &ast::Block,
+) -> Option<ast::Block> {
+    if fn_name.starts_with("__") || ctx.async_fn_names.contains(fn_name) {
+        return None;
+    }
+    let mut lets = Vec::new();
+    for (p, mp) in params.iter().zip(mir_params.iter()) {
+        // A `@copy` struct parameter the body writes through is the body's own
+        // copy too: `let mut p = p` is a deep copy of an `@copy` struct on
+        // every backend. Without it a field store (`p.name = ..`) released the
+        // CALLER's old field: LLVM's by-value copy shares it (use after free,
+        // double free), Cranelift aliases the caller's struct
+        // (`tests/zero_holes/mem_copy_param_field_store.kry`).
+        if ctx.write_roots.contains(&p.name)
+            && matches!(&mp.ty, MirType::Struct(n) if ctx.copy_structs.contains(n.as_str()))
+        {
+            let value = ast::Expr::Identifier { name: p.name.clone(), span: p.span };
+            lets.push(ast::Stmt::Let { name: p.name.clone(), mutable: true, ty: None, value: Some(value), pattern: None, span: p.span });
+            continue;
+        }
+        // An ARRAY parameter is the caller's array: an in-place `push(a, v)` /
+        // `a[i] = v` in the callee is seen by the caller on both backends (finish
+        // item M2 pins it), unlike a struct or tuple parameter.
+        if !ctx.write_roots.contains(&p.name) || !vcopy_ty(ctx, &mp.ty) || matches!(mp.ty, MirType::Array(_, _)) {
+            continue;
+        }
+        let value = pcopy_wrap(ctx, ast::Expr::Identifier { name: p.name.clone(), span: p.span }, &mp.ty);
+        own::expect_param_copy(ctx, &p.name);
+        lets.push(ast::Stmt::Let { name: p.name.clone(), mutable: true, ty: None, value: Some(value), pattern: None, span: p.span });
+    }
+    if lets.is_empty() {
+        return None;
+    }
+    lets.extend(body.stmts.iter().cloned());
+    Some(ast::Block { stmts: lets, span: body.span })
+}
+
+/// Apply the value-copy rule to one statement. True when the statement was
+/// lowered here (rewritten).
+fn vcopy_rewrite_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> bool {
+    if ctx.cur_fn_name.starts_with(VCOPY_PREFIX) || ctx.cur_fn_name.starts_with(PCOPY_PREFIX) {
+        return false;
+    }
+    // G4 R48-2: in a closure, a literal / variant holding a capture or
+    // parameter that is first bound (`let (p, q) = (xs, 1)`, `let w = [xs]`,
+    // `w = [xs]`, `for v in [xs]`) copies that component, as a returned one
+    // does (R47-2): whatever is later taken out of the binding and returned
+    // was the capture's own buffer.
+    if ctx.cur_fn_name.starts_with("__lambda_") {
+        let direct = |e: &ast::Expr| {
+            matches!(
+                e,
+                ast::Expr::TupleLiteral { .. }
+                    | ast::Expr::ArrayLiteral { .. }
+                    | ast::Expr::StructLiteral { .. }
+                    | ast::Expr::MapLiteral { .. }
+                    | ast::Expr::FnCall { .. }
+                    | ast::Expr::MethodCall { .. }
+                    | ast::Expr::StaticMethodCall { .. }
+            )
+        };
+        // G4 R49-2: also an `if` / `match` / block whose value can be such
+        // a literal (`let w = if c { [xs] } else { [[0]] }`, `{ [xs] }`).
+        let lit = |e: &ast::Expr| {
+            direct(e) || {
+                let mut tails = Vec::new();
+                vcopy_branch_tails(e, &mut tails) && tails.iter().any(|t| direct(t))
+            }
+        };
+        let rewritten = match stmt {
+            ast::Stmt::Let { value: Some(v), .. } if lit(v) => vcopy_ret_components(ctx, v).map(|nv| {
+                let mut s = stmt.clone();
+                if let ast::Stmt::Let { value, .. } = &mut s {
+                    *value = Some(nv);
+                }
+                s
+            }),
+            ast::Stmt::Assign { op: ast::AssignOp::Assign, value: v, .. } if lit(v) => {
+                vcopy_ret_components(ctx, v).map(|nv| {
+                    let mut s = stmt.clone();
+                    if let ast::Stmt::Assign { value, .. } = &mut s {
+                        *value = nv;
+                    }
+                    s
+                })
+            }
+            ast::Stmt::For { iterable: v, .. } if lit(v) => vcopy_ret_components(ctx, v).map(|nv| {
+                let mut s = stmt.clone();
+                if let ast::Stmt::For { iterable, .. } = &mut s {
+                    *iterable = nv;
+                }
+                s
+            }),
+            _ => None,
+        };
+        if let Some(s) = rewritten {
+            lower_stmt(ctx, &s);
+            return true;
+        }
+    }
+    match stmt {
+        ast::Stmt::Let { name, mutable, ty, value: Some(v), pattern: None, span }
+            if !vcopy_is_place(ctx, v) =>
+        {
+            ctx.vcopy_alias.remove(name.as_str());
+            // Resolve the annotation only for a shape vcopy_indirect_value
+            // handles: resolve_type registers generic instances, and in a
+            // generic body an unrelated `let m: map<str, Option<V>> = {}`
+            // would register a phantom `Option<V>` (undefined drop on LLVM).
+            let indirect_shape = vcopy_push_target(ctx, v).is_some() || {
+                let mut tails = Vec::new();
+                vcopy_branch_tails(v, &mut tails)
+                    && tails.iter().any(|t| {
+                        matches!(t, ast::Expr::Identifier { .. } | ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. })
+                    })
+            };
+            let annotated_other = indirect_shape
+                && ty.as_ref().is_some_and(|t| vcopy_norm(&ctx.resolve_type(t)) != vcopy_norm(&infer_expr_type(ctx, v)));
+            if indirect_shape && !annotated_other {
+                match vcopy_indirect_value(ctx, name, false, v) {
+                    Some(Some(value)) => {
+                        let st = ast::Stmt::Let { name: name.clone(), mutable: *mutable, ty: ty.clone(), value: Some(value), pattern: None, span: *span };
+                        lower_stmt(ctx, &st);
+                        return true;
+                    }
+                    Some(None) => return false,
+                    None => {}
+                }
+            }
+            // A literal bound to a holder that is written through: its
+            // components are stored into that holder.
+            if !ctx.write_roots.contains(name) {
+                return false;
+            }
+            let Some(value) = vcopy_stored_value(ctx, v, true) else { return false };
+            let st = ast::Stmt::Let { name: name.clone(), mutable: *mutable, ty: ty.clone(), value: Some(value), pattern: None, span: *span };
+            lower_stmt(ctx, &st);
+            true
+        }
+        ast::Stmt::Let { name, mutable, ty, value: Some(v), pattern: None, span } => {
+            let vty = infer_expr_type(ctx, v);
+            if !vcopy_ty(ctx, &vty) || !vcopy_needed(ctx, name, false, v) {
+                vcopy_note_alias(ctx, name, Some(v));
+                return false;
+            }
+            // An annotation naming another type (`any`, a generic slot) keeps
+            // the binding's own conversion rules.
+            if let Some(t) = ty {
+                if vcopy_norm(&ctx.resolve_type(t)) != vcopy_norm(&vty) {
+                    vcopy_note_alias(ctx, name, Some(v));
+                    return false;
+                }
+            }
+            ctx.vcopy_alias.remove(name);
+            let value = vcopy_wrap(ctx, v.clone(), &vty);
+            let st = ast::Stmt::Let { name: name.clone(), mutable: *mutable, ty: ty.clone(), value: Some(value), pattern: None, span: *span };
+            lower_stmt(ctx, &st);
+            true
+        }
+        ast::Stmt::Let { value: Some(v), pattern: Some(pat), .. } => {
+            let vty = infer_expr_type(ctx, v);
+            vcopy_note_pattern_aliases(ctx, pat, &vty, v);
+            let copies = vcopy_binding_copies(ctx, pat, &vty, v);
+            if copies.is_empty() {
+                return false;
+            }
+            ctx.vcopy_suppress = true;
+            lower_stmt(ctx, stmt);
+            for st in &copies {
+                lower_stmt(ctx, st);
+            }
+            true
+        }
+        ast::Stmt::Assign { target: ast::Expr::Identifier { name, .. }, op: ast::AssignOp::Assign, value, span } => {
+            if matches!(value, ast::Expr::Identifier { name: n, .. } if n == name) {
+                return false;
+            }
+            let holder_global = match vcopy_root_kind(ctx, name) {
+                Some(g) => g,
+                None => return false,
+            };
+            let new_value = if vcopy_is_place(ctx, value) {
+                let vty = infer_expr_type(ctx, value);
+                if !vcopy_ty(ctx, &vty) || !vcopy_needed(ctx, name, holder_global, value) {
+                    vcopy_note_alias(ctx, name, Some(value));
+                    return false;
+                }
+                ctx.vcopy_alias.remove(name);
+                vcopy_wrap(ctx, value.clone(), &vty)
+            } else {
+                ctx.vcopy_alias.remove(name.as_str());
+                match vcopy_indirect_value(ctx, name, holder_global, value) {
+                    Some(Some(v)) => v,
+                    Some(None) => return false,
+                    None => {
+                        if !holder_global && !ctx.write_roots.contains(name) {
+                            return false;
+                        }
+                        let Some(v) = vcopy_stored_value(ctx, value, true) else { return false };
+                        v
+                    }
+                }
+            };
+            let st = ast::Stmt::Assign {
+                target: ast::Expr::Identifier { name: name.clone(), span: *span },
+                op: ast::AssignOp::Assign,
+                value: new_value,
+                span: *span,
+            };
+            lower_stmt(ctx, &st);
+            true
+        }
+        // `x.f = v`, `a[i] = v`, `m[k] = v`: the holder is written through.
+        ast::Stmt::Assign { target, op: ast::AssignOp::Assign, value, span }
+            if matches!(target, ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. }) =>
+        {
+            let Some(v) = vcopy_stored_value(ctx, value, true) else { return false };
+            let st = ast::Stmt::Assign { target: target.clone(), op: ast::AssignOp::Assign, value: v, span: *span };
+            lower_stmt(ctx, &st);
+            true
+        }
+        ast::Stmt::For { parallel: false, pattern, iterable, body, span } => {
+            let MirType::Array(elem, _) = infer_expr_type(ctx, iterable) else { return false };
+            vcopy_note_pattern_aliases(ctx, pattern, &elem, iterable);
+            let copies = vcopy_binding_copies(ctx, pattern, &elem, iterable);
+            if copies.is_empty() {
+                return false;
+            }
+            let mut stmts = copies;
+            stmts.extend(body.stmts.iter().cloned());
+            let st = ast::Stmt::For {
+                parallel: false,
+                pattern: pattern.clone(),
+                iterable: iterable.clone(),
+                body: ast::Block { stmts, span: body.span },
+                span: *span,
+            };
+            ctx.vcopy_suppress = true;
+            lower_stmt(ctx, &st);
+            true
+        }
+        ast::Stmt::Return { value: Some(v), span } => {
+            // G4 round 45: a closure body is a `__lambda_N` function whose
+            // captures and parameters are its parameters; returning one of
+            // them handed the caller the capture itself (an immutable outer
+            // `let`, or a moved capture another thread grows under the
+            // closure's lock). Closures follow the rule; other synthesized
+            // `__` helpers do not.
+            // G4 round 46: so do a block value whose tail is such a place
+            // (`|| { if c { a } else { .. } }`, `{ { a } }`) and `push` on a
+            // capture the closure owns (its value is the capture).
+            if vcopy_ret_exempt(&ctx.cur_fn_name) {
+                return false;
+            }
+            // G4 R50-3: `return push(a, v)` with `a` a parameter / capture is
+            // that parameter's own buffer, as `let r = push(a, v)  return r`.
+            let shape = vcopy_place_root(v).is_some()
+                || matches!(v, ast::Expr::Block { .. } | ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
+                || vcopy_push_target(ctx, v).is_some_and(|a| vcopy_is_place(ctx, a));
+            if shape && vcopy_ret_from_caller(ctx, v) {
+                let vty = infer_expr_type(ctx, v);
+                if vcopy_ty(ctx, &vty) {
+                    // G4 R51-3: an `if` / `match` / block value is copied tail by
+                    // tail, so every branch hands the slot a value of its own.
+                    let branchy = matches!(v, ast::Expr::Block { .. } | ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. });
+                    let per_tail = if branchy { vcopy_ret_components_in(ctx, v, false) } else { None };
+                    let value = per_tail.unwrap_or_else(|| vcopy_wrap(ctx, v.clone(), &vty));
+                    lower_stmt(ctx, &ast::Stmt::Return { value: Some(value), span: *span });
+                    return true;
+                }
+            }
+            // G4 round 47 (R47-2): a closure's literal / variant value holding
+            // a capture copies that component (named functions keep the
+            // documented parameter-into-literal sharing, CLAUDE.md #23).
+            if !ctx.cur_fn_name.starts_with("__lambda_") {
+                return false;
+            }
+            let Some(value) = vcopy_ret_components(ctx, v) else { return false };
+            lower_stmt(ctx, &ast::Stmt::Return { value: Some(value), span: *span });
+            true
+        }
+        _ => false,
+    }
+}
+
+/// `match` arms whose bindings the value-copy rule copies start with the
+/// copies. Ownership round S (MS-1 / SWV-1): a guard that names a copied
+/// binding gets its own copies too (`E.A(mut p) if { p.s = ..  false }`
+/// wrote the matched value itself, and on LLVM freed its str twice); the
+/// guard's writes stay in the guard and the body starts from the matched
+/// value. None when no arm changes.
+fn vcopy_rewrite_arms(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::MatchArm]) -> Option<Vec<ast::MatchArm>> {
+    let subject_ty = infer_expr_type(ctx, subject);
+    let mut changed = false;
+    let mut out = Vec::new();
+    for arm in arms {
+        vcopy_note_pattern_aliases(ctx, &arm.pattern, &subject_ty, subject);
+        let copies = vcopy_binding_copies(ctx, &arm.pattern, &subject_ty, subject);
+        if copies.is_empty() {
+            out.push(arm.clone());
+            continue;
+        }
+        changed = true;
+        let sp = arm.span;
+        let guard = arm.guard.as_ref().map(|g| {
+            let mut named: HashSet<&str> = HashSet::new();
+            vc_walk_expr(g, &mut |e| {
+                if let ast::Expr::Identifier { name, .. } = e {
+                    named.insert(name.as_str());
+                }
+                true
+            });
+            let mut gstmts: Vec<ast::Stmt> = copies
+                .iter()
+                .filter(|s| matches!(s, ast::Stmt::Let { name, .. } if named.contains(name.as_str())))
+                .cloned()
+                .collect();
+            if gstmts.is_empty() {
+                return g.clone();
+            }
+            let gsp = g.span();
+            gstmts.push(ast::Stmt::Expr { expr: (**g).clone(), span: gsp });
+            Box::new(ast::Expr::Block { block: ast::Block { stmts: gstmts, span: gsp }, span: gsp })
+        });
+        let mut stmts = copies;
+        stmts.push(ast::Stmt::Expr { expr: (*arm.body).clone(), span: sp });
+        out.push(ast::MatchArm {
+            pattern: arm.pattern.clone(),
+            guard,
+            body: Box::new(ast::Expr::Block { block: ast::Block { stmts, span: sp }, span: sp }),
+            span: sp,
+        });
+    }
+    changed.then_some(out)
+}
+
+/// Is `e` a read of a named place the rule can copy (a local, parameter or
+/// mutable global, or a projection rooted at one)?
+fn vcopy_is_place(ctx: &LoweringContext, e: &ast::Expr) -> bool {
+    matches!(e, ast::Expr::Identifier { .. } | ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. })
+        && vcopy_place_root(e).is_some_and(|r| vcopy_root_kind(ctx, r).is_some())
+}
+
+/// Functions the return-copy rule skips: synthesized `__` helpers, except a
+/// closure body (`__lambda_N`) and a program function renamed because it
+/// shares a builtin's name (`__kry_shadow_<name>`, G4 round 46).
+fn vcopy_ret_exempt(fn_name: &str) -> bool {
+    fn_name.starts_with("__") && !fn_name.starts_with("__lambda_") && !fn_name.starts_with(kryos_errors::SHADOW_PREFIX)
+}
+
+/// The array the builtin `push(x, v)` / `x.push(v)` appends to: the call's
+/// value is that array's own buffer.
+fn vcopy_push_target<'a>(ctx: &LoweringContext, e: &'a ast::Expr) -> Option<&'a ast::Expr> {
+    match e {
+        ast::Expr::FnCall { callee, args, .. }
+            if args.len() == 2
+                && matches!(callee.as_ref(), ast::Expr::Identifier { name, .. } if name == "push")
+                && (!ctx.user_fn_names.contains("push") || ctx.builtin_fn_names.contains("push"))
+                && find_local_by_name(ctx, "push").is_none() =>
+        {
+            Some(&args[0])
+        }
+        ast::Expr::MethodCall { object, method, args, .. } if method == "push" && args.len() == 1 => Some(object.as_ref()),
+        _ => None,
+    }
+}
+
+/// G4 round 47 (R47-1): a holder bound to an `if` / `match` / block whose
+/// value can be a named place (`let r = if c { a } else { [5] }`), or to the
+/// builtin `push` on one (`let r = push(a, 2)`), holds that place's buffer,
+/// but the rule saw a fresh value: a write through the holder changed the
+/// place, and a closure returning the holder handed out its capture. The
+/// branch form is copied when the rule would copy any such tail (a tail
+/// rooted at a block-local name always: its alias is not tracked);
+/// otherwise, and for `push` (whose result aliases its array by design,
+/// CLAUDE.md #22), the holder is noted as an alias of the place, so a later
+/// `return` of it is copied. None when `v` has neither shape.
+fn vcopy_indirect_value(
+    ctx: &mut LoweringContext,
+    holder: &str,
+    holder_global: bool,
+    v: &ast::Expr,
+) -> Option<Option<ast::Expr>> {
+    if let Some(arr) = vcopy_push_target(ctx, v) {
+        if !vcopy_is_place(ctx, arr) {
+            return None;
+        }
+        vcopy_note_alias(ctx, holder, Some(arr));
+        return Some(None);
+    }
+    let mut tails = Vec::new();
+    if !vcopy_branch_tails(v, &mut tails) {
+        return None;
+    }
+    let named: Vec<&ast::Expr> = tails
+        .into_iter()
+        .filter(|t| matches!(t, ast::Expr::Identifier { .. } | ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. }))
+        .collect();
+    if named.is_empty() {
+        return None;
+    }
+    let ty = infer_expr_type(ctx, v);
+    if !vcopy_ty(ctx, &ty) {
+        return None;
+    }
+    if named.iter().any(|t| !vcopy_is_place(ctx, t) || vcopy_needed(ctx, holder, holder_global, t)) {
+        // Ownership round G (leak): the copy is taken of each tail inside its branch, not of
+        // the whole value: `vcopy({ let u = mk(i)  u })` moved `u` out of its block into a
+        // temp the copy only read, so nothing released it. `{ let u = mk(i)  vcopy(u) }`
+        // leaves `u` a block local, released at the block's end.
+        return Some(Some(vcopy_wrap_tails(ctx, v, &ty)));
+    }
+    let pick = named.iter().copied().find(|t| vcopy_ret_from_caller(ctx, t)).unwrap_or(named[0]);
+    vcopy_note_alias(ctx, holder, Some(pick));
+    Some(None)
+}
+
+/// G4 round 47 (R47-2): a closure returning a literal or an enum variant that
+/// holds one of its captures (`(xs, 1)`, `[xs]`, `Some(xs)`, `S { a: xs }`,
+/// also as an `if` / `match` / block tail) handed the caller the capture's
+/// own buffer, so the caller's writes changed an outer `let`. Each component
+/// that is a place the caller already holds is copied. None when nothing
+/// changes.
+fn vcopy_ret_components(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast::Expr> {
+    vcopy_ret_components_in(ctx, e, true)
+}
+
+/// `vcopy_ret_components`; with `literals` false only the value tails of an
+/// `if` / `match` / block are copied (a named function's `return`, G4 R51-3:
+/// copying the whole result slot left a fresh branch's value unreleased),
+/// literal components keep the documented sharing (CLAUDE.md #23).
+fn vcopy_ret_components_in(ctx: &mut LoweringContext, e: &ast::Expr, literals: bool) -> Option<ast::Expr> {
+    fn list(ctx: &mut LoweringContext, xs: &[ast::Expr], literals: bool) -> Option<Vec<ast::Expr>> {
+        if !literals {
+            return None;
+        }
+        let mut changed = false;
+        let mut out = Vec::with_capacity(xs.len());
+        for x in xs {
+            match vcopy_ret_components_in(ctx, x, literals) {
+                Some(n) => {
+                    changed = true;
+                    out.push(n);
+                }
+                None => out.push(x.clone()),
+            }
+        }
+        changed.then_some(out)
+    }
+    fn block(ctx: &mut LoweringContext, b: &ast::Block, literals: bool) -> Option<ast::Block> {
+        let (last, rest) = b.stmts.split_last()?;
+        let new_last = match last {
+            ast::Stmt::Expr { expr, span } => {
+                ast::Stmt::Expr { expr: vcopy_ret_components_in(ctx, expr, literals)?, span: *span }
+            }
+            ast::Stmt::If { condition, then_block, elif_clauses, else_block, span } => {
+                let t = block(ctx, then_block, literals);
+                let mut changed = t.is_some();
+                let mut elifs = Vec::with_capacity(elif_clauses.len());
+                for (c, b) in elif_clauses {
+                    match block(ctx, b, literals) {
+                        Some(nb) => {
+                            changed = true;
+                            elifs.push((c.clone(), nb));
+                        }
+                        None => elifs.push((c.clone(), b.clone())),
+                    }
+                }
+                let e = else_block.as_ref().and_then(|b| block(ctx, b, literals));
+                changed |= e.is_some();
+                if !changed {
+                    return None;
+                }
+                ast::Stmt::If {
+                    condition: condition.clone(),
+                    then_block: t.unwrap_or_else(|| then_block.clone()),
+                    elif_clauses: elifs,
+                    else_block: e.or_else(|| else_block.clone()),
+                    span: *span,
+                }
+            }
+            _ => return None,
+        };
+        let mut stmts = rest.to_vec();
+        stmts.push(new_last);
+        Some(ast::Block { stmts, span: b.span })
+    }
+    match e {
+        ast::Expr::Identifier { .. } | ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. } => {
+            if !vcopy_ret_from_caller(ctx, e) {
+                return None;
+            }
+            let ty = infer_expr_type(ctx, e);
+            // A map / enum capture is copied as a thread snapshot copies it
+            // (G4 R48-2: `return m` of a captured map is E0300; a literal
+            // holding it must not hand it out either).
+            if literals
+                && (matches!(ty, MirType::Map { .. })
+                    || matches!(&ty, MirType::Enum(n) if ctx.enum_defs.contains_key(n.as_str())))
+            {
+                return Some(snap_wrap(ctx, e.clone(), &ty));
+            }
+            vcopy_ty(ctx, &ty).then(|| vcopy_wrap(ctx, e.clone(), &ty))
+        }
+        // G4 R51-3: `push` on a place the caller holds is that place.
+        e if !literals && vcopy_push_target(ctx, e).is_some_and(|a| vcopy_is_place(ctx, a)) => {
+            if !vcopy_ret_from_caller(ctx, e) {
+                return None;
+            }
+            let ty = infer_expr_type(ctx, e);
+            vcopy_ty(ctx, &ty).then(|| vcopy_wrap(ctx, e.clone(), &ty))
+        }
+        ast::Expr::TupleLiteral { elements, span } => {
+            Some(ast::Expr::TupleLiteral { elements: list(ctx, elements, literals)?, span: *span })
+        }
+        ast::Expr::ArrayLiteral { elements, span } => {
+            Some(ast::Expr::ArrayLiteral { elements: list(ctx, elements, literals)?, span: *span })
+        }
+        ast::Expr::StructLiteral { name, fields, span } => {
+            let vals: Vec<ast::Expr> = fields.iter().map(|(_, v)| v.clone()).collect();
+            let new_vals = list(ctx, &vals, literals)?;
+            let fields = fields.iter().zip(new_vals).map(|((f, _), v)| (f.clone(), v)).collect();
+            Some(ast::Expr::StructLiteral { name: name.clone(), fields, span: *span })
+        }
+        // G4 R49-2: a map literal's values (`{"k": xs}`) as well.
+        ast::Expr::MapLiteral { entries, span } => {
+            let vals: Vec<ast::Expr> = entries.iter().map(|(_, v)| v.clone()).collect();
+            let new_vals = list(ctx, &vals, literals)?;
+            let entries = entries.iter().zip(new_vals).map(|((k, _), v)| (k.clone(), v)).collect();
+            Some(ast::Expr::MapLiteral { entries, span: *span })
+        }
+        ast::Expr::FnCall { callee, args, span }
+            if matches!(callee.as_ref(), ast::Expr::Identifier { name, .. }
+                if find_local_by_name(ctx, name).is_none()
+                    && !ctx.user_fn_names.contains(name.as_str())
+                    && find_enum_variant(ctx, name).is_some()) =>
+        {
+            Some(ast::Expr::FnCall { callee: callee.clone(), args: list(ctx, args, literals)?, span: *span })
+        }
+        ast::Expr::MethodCall { object, method, args, span }
+            if matches!(object.as_ref(), ast::Expr::Identifier { name, .. }
+                if find_local_by_name(ctx, name).is_none() && vcopy_is_variant(ctx, name, method)) =>
+        {
+            Some(ast::Expr::MethodCall {
+                object: object.clone(),
+                method: method.clone(),
+                args: list(ctx, args, literals)?,
+                span: *span,
+            })
+        }
+        ast::Expr::StaticMethodCall { type_name, method, args, span } if vcopy_is_variant(ctx, type_name, method) => {
+            Some(ast::Expr::StaticMethodCall {
+                type_name: type_name.clone(),
+                method: method.clone(),
+                args: list(ctx, args, literals)?,
+                span: *span,
+            })
+        }
+        ast::Expr::IfExpr { condition, then_branch, else_branch, span } => {
+            let t = block(ctx, then_branch, literals);
+            let el = else_branch.as_ref().and_then(|b| block(ctx, b, literals));
+            if t.is_none() && el.is_none() {
+                return None;
+            }
+            Some(ast::Expr::IfExpr {
+                condition: condition.clone(),
+                then_branch: t.unwrap_or_else(|| then_branch.clone()),
+                else_branch: el.or_else(|| else_branch.clone()),
+                span: *span,
+            })
+        }
+        ast::Expr::MatchExpr { subject, arms, span } => {
+            let mut changed = false;
+            let mut out = Vec::with_capacity(arms.len());
+            for a in arms {
+                let mut arm = a.clone();
+                if let Some(b) = vcopy_ret_components_in(ctx, &a.body, literals) {
+                    changed = true;
+                    arm.body = Box::new(b);
+                }
+                out.push(arm);
+            }
+            changed.then(|| ast::Expr::MatchExpr { subject: subject.clone(), arms: out, span: *span })
+        }
+        ast::Expr::Block { block: b, span } => Some(ast::Expr::Block { block: block(ctx, b, literals)?, span: *span }),
+        _ => None,
+    }
+}
+
+/// Does returning `e` hand the caller a value it already holds: a place rooted
+/// at a parameter (a closure's capture included) or a mutable global, a
+/// `push` on such a place, or a block / `if` / `match` with such a tail?
+fn vcopy_ret_from_caller(ctx: &LoweringContext, e: &ast::Expr) -> bool {
+    // G4 R50-3: `push` on a place the caller holds returns that place (a
+    // capture the closure owns by move is one of its parameters, G4 round 46).
+    if let Some(arr) = vcopy_push_target(ctx, e) {
+        return vcopy_is_place(ctx, arr) && vcopy_ret_from_caller(ctx, arr);
+    }
+    let mut tails = Vec::new();
+    if vcopy_branch_tails(e, &mut tails) {
+        return tails.iter().any(|t| vcopy_ret_from_caller(ctx, t));
+    }
+    let Some(root) = vcopy_place_root(e) else { return false };
+    let root = vcopy_resolve_alias(ctx, root);
+    // G4 R51-1: a parameter the body writes through is rebound to its entry
+    // copy (`vcopy_param_entry_copies`), which still shares the caller's
+    // arrays: the copy carries the parameter's origin.
+    match find_local_by_name(ctx, root.as_str()) {
+        Some(id) => own::is_param_origin(ctx, id),
+        None => ctx.mutable_globals.contains_key(root.as_str()),
+    }
+}
+
+/// Does a value bound from `e` hold storage the caller holds: `e` itself
+/// (`vcopy_ret_from_caller`), or an array / tuple / struct literal with such a
+/// component (stored uncopied when nobody writes it)? A binding of it carries
+/// the caller origin (Rule 4), so a value later returned out of it (`w[0]`,
+/// `t.0`, a `for` binding over `[p]`) is copied (ownership round A, OA-2/OA-3).
+fn vcopy_holds_from_caller(ctx: &LoweringContext, e: &ast::Expr) -> bool {
+    match e {
+        ast::Expr::ArrayLiteral { elements, .. } | ast::Expr::TupleLiteral { elements, .. } => {
+            elements.iter().any(|c| vcopy_holds_from_caller(ctx, c))
+        }
+        ast::Expr::StructLiteral { fields, .. } => fields.iter().any(|(_, c)| vcopy_holds_from_caller(ctx, c)),
+        _ => vcopy_ret_from_caller(ctx, e),
+    }
+}
+
+/// The value tails of an `if` / `match` / block, nested forms flattened (a
+/// block ending in an `if` statement included). False when `e` is none of those.
+fn vcopy_branch_tails<'a>(e: &'a ast::Expr, out: &mut Vec<&'a ast::Expr>) -> bool {
+    fn block_tail<'a>(b: &'a ast::Block, out: &mut Vec<&'a ast::Expr>) {
+        match b.stmts.last() {
+            Some(ast::Stmt::Expr { expr, .. })
+                if !vcopy_branch_tails(expr, out) => {
+                    out.push(expr);
+                }
+            Some(ast::Stmt::If { then_block, elif_clauses, else_block, .. }) => {
+                block_tail(then_block, out);
+                for (_, b) in elif_clauses {
+                    block_tail(b, out);
+                }
+                if let Some(b) = else_block {
+                    block_tail(b, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    match e {
+        ast::Expr::IfExpr { then_branch, else_branch, .. } => {
+            block_tail(then_branch, out);
+            if let Some(b) = else_branch.as_ref() {
+                block_tail(b, out);
+            }
+        }
+        ast::Expr::MatchExpr { arms, .. } => {
+            for a in arms {
+                if !vcopy_branch_tails(&a.body, out) {
+                    out.push(&a.body);
+                }
+            }
+        }
+        ast::Expr::Block { block, .. } => block_tail(block, out),
+        _ => return false,
+    }
+    true
+}
+
+/// `e` (an `if` / `match` / block) with each branch tail that is a named place or a literal
+/// replaced by its value copy; a tail that builds a fresh value (a call) is left as it is.
+fn vcopy_wrap_tails(ctx: &mut LoweringContext, e: &ast::Expr, ty: &MirType) -> ast::Expr {
+    // Does a literal hold a named place anywhere inside it (directly, or as an
+    // argument of a variant / call component)?
+    fn holds_place(e: &ast::Expr) -> bool {
+        match e {
+            ast::Expr::Identifier { .. } | ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. } => true,
+            ast::Expr::ArrayLiteral { elements, .. } | ast::Expr::TupleLiteral { elements, .. } => {
+                elements.iter().any(holds_place)
+            }
+            ast::Expr::StructLiteral { fields, .. } => fields.iter().any(|(_, v)| holds_place(v)),
+            ast::Expr::MapLiteral { entries, .. } => entries.iter().any(|(_, v)| holds_place(v)),
+            ast::Expr::FnCall { args, .. }
+            | ast::Expr::MethodCall { args, .. }
+            | ast::Expr::StaticMethodCall { args, .. } => args.iter().any(holds_place),
+            _ => false,
+        }
+    }
+    fn wrap(ctx: &mut LoweringContext, t: &mut ast::Expr, ty: &MirType) {
+        match t {
+            ast::Expr::Identifier { .. } | ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. } => {
+                *t = vcopy_wrap(ctx, t.clone(), ty);
+            }
+            ast::Expr::ArrayLiteral { .. }
+            | ast::Expr::TupleLiteral { .. }
+            | ast::Expr::StructLiteral { .. }
+            | ast::Expr::MapLiteral { .. } => {
+                // Ownership round O (leak): a literal tail is a fresh temporary.
+                // Copying it in place (`vcopy([9])`) left the literal itself with
+                // no owner (one array per call). A literal holding no place is
+                // already the slot's own value; one holding a place is bound to a
+                // block local first, so the copy reads it and the block releases it.
+                if !holds_place(t) {
+                    return;
+                }
+                let sp = t.span();
+                let name = format!("__vlit_{}_{}", ctx.locals.len(), sp.start);
+                let id = ast::Expr::Identifier { name: name.clone(), span: sp };
+                let bind = ast::Stmt::Let { name, mutable: false, ty: None, value: Some(t.clone()), pattern: None, span: sp };
+                let tail = ast::Stmt::Expr { expr: vcopy_wrap(ctx, id, ty), span: sp };
+                *t = ast::Expr::Block { block: ast::Block { stmts: vec![bind, tail], span: sp }, span: sp };
+            }
+            _ => {}
+        }
+    }
+    fn block(ctx: &mut LoweringContext, b: &mut ast::Block, ty: &MirType) {
+        match b.stmts.last_mut() {
+            Some(ast::Stmt::Expr { expr, .. }) => {
+                if !branch(ctx, expr, ty) {
+                    wrap(ctx, expr, ty);
+                }
+            }
+            Some(ast::Stmt::If { then_block, elif_clauses, else_block, .. }) => {
+                block(ctx, then_block, ty);
+                for (_, b) in elif_clauses.iter_mut() {
+                    block(ctx, b, ty);
+                }
+                if let Some(b) = else_block.as_mut() {
+                    block(ctx, b, ty);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn branch(ctx: &mut LoweringContext, e: &mut ast::Expr, ty: &MirType) -> bool {
+        match e {
+            ast::Expr::IfExpr { then_branch, else_branch, .. } => {
+                block(ctx, then_branch, ty);
+                if let Some(b) = else_branch.as_mut() {
+                    block(ctx, b, ty);
+                }
+            }
+            ast::Expr::MatchExpr { arms, .. } => {
+                for a in arms.iter_mut() {
+                    if !branch(ctx, &mut a.body, ty) {
+                        wrap(ctx, &mut a.body, ty);
+                    }
+                }
+            }
+            ast::Expr::Block { block: b, .. } => block(ctx, b, ty),
+            _ => return false,
+        }
+        true
+    }
+    let mut out = e.clone();
+    if !branch(ctx, &mut out, ty) {
+        wrap(ctx, &mut out, ty);
+    }
+    out
+}
+
+/// A value stored INTO a holder: a container slot (`push(xs, v)`, `x.f = v`,
+/// `a[i] = v`, `m[k] = v`) or a component of a struct / tuple / array literal.
+/// A named place is copied when `force` (the holder is written through or
+/// escapes into one that is) or when its own root is written through / a
+/// mutable global; a nested literal is visited with the same `force`. None
+/// when nothing changes.
+fn vcopy_stored_value(ctx: &mut LoweringContext, e: &ast::Expr, force: bool) -> Option<ast::Expr> {
+    if vcopy_is_place(ctx, e) {
+        let ty = infer_expr_type(ctx, e);
+        if !vcopy_ty(ctx, &ty) {
+            return None;
+        }
+        let root = vcopy_place_root(e).unwrap_or_default().to_string();
+        // G4 round 43: a tuple with an enum / closure element has no share
+        // (`is_owned_tuple_ty` is false), so a holder that keeps it took a bit
+        // copy and its drop freed what the place still read (`Some(t)`,
+        // `S { t: t }`): such a holder always gets its own copy.
+        let unshareable = matches!(ty, MirType::Tuple(_)) && !is_owned_tuple_ty(ctx, &ty);
+        let needed = (force
+            || unshareable
+            || vcopy_root_kind(ctx, &root) == Some(true)
+            || ctx.write_roots.contains(&root))
+            && !vcopy_moved_last_use(ctx, e);
+        return needed.then(|| vcopy_wrap(ctx, e.clone(), &ty));
+    }
+    // G4 round 44: an `if` / `match` / block whose value is a named place in
+    // some branch (`push(keep, if c { a } else { b })`) stored the place's
+    // buffer bare; the holder's writes changed the source. The whole value is
+    // copied when any such tail would be (a tail rooted at a block-local name
+    // is copied too: its alias to an outer place is not tracked).
+    let mut tails = Vec::new();
+    if vcopy_branch_tails(e, &mut tails) {
+        let ty = infer_expr_type(ctx, e);
+        if !vcopy_ty(ctx, &ty) {
+            return None;
+        }
+        let unshareable = matches!(ty, MirType::Tuple(_)) && !is_owned_tuple_ty(ctx, &ty);
+        let needed = tails.iter().any(|t| {
+            if !vcopy_is_place(ctx, t) {
+                return matches!(t, ast::Expr::Identifier { .. } | ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. });
+            }
+            let root = vcopy_place_root(t).unwrap_or_default();
+            force
+                || unshareable
+                || vcopy_root_kind(ctx, root) == Some(true)
+                || ctx.write_roots.contains(root)
+        });
+        if needed {
+            return Some(vcopy_wrap(ctx, e.clone(), &ty));
+        }
+        // Ownership round P (SWV-1): a literal tail holding a place (`if c { [ys] }
+        // else { [[9]] }`, `(ys, 1)`) stored the place's buffer bare: its
+        // components are copied as a literal bound to the holder directly is.
+        return lit_tails(ctx, e, force);
+    }
+    // Ownership round P (SWV-2): an element / field of a literal or branch value
+    // holding a place (`[x1][0]`, `[st][0]`, `(if c { [x7] } else { [] })[0]`) is
+    // that place's buffer: the projected value's components are copied first.
+    match e {
+        ast::Expr::IndexAccess { object, index, span } => {
+            let o = vcopy_stored_value(ctx, object, force)?;
+            return Some(ast::Expr::IndexAccess { object: Box::new(o), index: index.clone(), span: *span });
+        }
+        ast::Expr::FieldAccess { object, field, span } => {
+            let o = vcopy_stored_value(ctx, object, force)?;
+            return Some(ast::Expr::FieldAccess { object: Box::new(o), field: field.clone(), span: *span });
+        }
+        _ => {}
+    }
+    /// `e` (an `if` / `match` / block) with each value tail that is not a named
+    /// place rewritten by `vcopy_stored_value`; None when no tail changes.
+    fn lit_tails(ctx: &mut LoweringContext, e: &ast::Expr, force: bool) -> Option<ast::Expr> {
+        fn tail(ctx: &mut LoweringContext, t: &ast::Expr, force: bool) -> Option<ast::Expr> {
+            if matches!(t, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. } | ast::Expr::Block { .. }) {
+                return lit_tails(ctx, t, force);
+            }
+            if matches!(t, ast::Expr::Identifier { .. } | ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. })
+                && vcopy_place_root(t).is_some()
+            {
+                return None;
+            }
+            vcopy_stored_value(ctx, t, force)
+        }
+        fn block(ctx: &mut LoweringContext, b: &ast::Block, force: bool) -> Option<ast::Block> {
+            let (last, rest) = b.stmts.split_last()?;
+            let new_last = match last {
+                ast::Stmt::Expr { expr, span } => ast::Stmt::Expr { expr: tail(ctx, expr, force)?, span: *span },
+                ast::Stmt::If { condition, then_block, elif_clauses, else_block, span } => {
+                    let t = block(ctx, then_block, force);
+                    let mut changed = t.is_some();
+                    let mut elifs = Vec::with_capacity(elif_clauses.len());
+                    for (c, eb) in elif_clauses {
+                        match block(ctx, eb, force) {
+                            Some(nb) => {
+                                changed = true;
+                                elifs.push((c.clone(), nb));
+                            }
+                            None => elifs.push((c.clone(), eb.clone())),
+                        }
+                    }
+                    let el = else_block.as_ref().and_then(|eb| block(ctx, eb, force));
+                    changed |= el.is_some();
+                    if !changed {
+                        return None;
+                    }
+                    ast::Stmt::If {
+                        condition: condition.clone(),
+                        then_block: t.unwrap_or_else(|| then_block.clone()),
+                        elif_clauses: elifs,
+                        else_block: el.or_else(|| else_block.clone()),
+                        span: *span,
+                    }
+                }
+                _ => return None,
+            };
+            let mut stmts = rest.to_vec();
+            stmts.push(new_last);
+            Some(ast::Block { stmts, span: b.span })
+        }
+        match e {
+            ast::Expr::IfExpr { condition, then_branch, else_branch, span } => {
+                let t = block(ctx, then_branch, force);
+                let el = else_branch.as_ref().and_then(|b| block(ctx, b, force));
+                if t.is_none() && el.is_none() {
+                    return None;
+                }
+                Some(ast::Expr::IfExpr {
+                    condition: condition.clone(),
+                    then_branch: t.unwrap_or_else(|| then_branch.clone()),
+                    else_branch: el.or_else(|| else_branch.clone()),
+                    span: *span,
+                })
+            }
+            ast::Expr::MatchExpr { subject, arms, span } => {
+                let mut changed = false;
+                let mut out = Vec::with_capacity(arms.len());
+                for a in arms {
+                    let mut arm = a.clone();
+                    if let Some(b) = tail(ctx, &a.body, force) {
+                        changed = true;
+                        arm.body = Box::new(b);
+                    }
+                    out.push(arm);
+                }
+                changed.then(|| ast::Expr::MatchExpr { subject: subject.clone(), arms: out, span: *span })
+            }
+            ast::Expr::Block { block: b, span } => Some(ast::Expr::Block { block: block(ctx, b, force)?, span: *span }),
+            _ => None,
+        }
+    }
+    let mut changed = false;
+    let mut visit = |ctx: &mut LoweringContext, c: &ast::Expr| -> ast::Expr {
+        match vcopy_stored_value(ctx, c, force) {
+            Some(n) => {
+                changed = true;
+                n
+            }
+            None => c.clone(),
+        }
+    };
+    let out = match e {
+        ast::Expr::StructLiteral { name, fields, span } => ast::Expr::StructLiteral {
+            name: name.clone(),
+            fields: fields.iter().map(|(f, v)| (f.clone(), visit(ctx, v))).collect(),
+            span: *span,
+        },
+        ast::Expr::TupleLiteral { elements, span } => ast::Expr::TupleLiteral {
+            elements: elements.iter().map(|v| visit(ctx, v)).collect(),
+            span: *span,
+        },
+        ast::Expr::ArrayLiteral { elements, span } => ast::Expr::ArrayLiteral {
+            elements: elements.iter().map(|v| visit(ctx, v)).collect(),
+            span: *span,
+        },
+        _ => return None,
+    };
+    changed.then_some(out)
+}
+
+/// `ty_name.method` names a variant of an enum.
+fn vcopy_is_variant(ctx: &LoweringContext, ty_name: &str, method: &str) -> bool {
+    ctx.enum_defs.get(ty_name).is_some_and(|vs| vs.iter().any(|v| v.name == method))
+}
+
+/// The arguments of an enum variant constructor with each named-place
+/// payload copied per the rule; None when nothing changes.
+fn vcopy_payload_args(ctx: &mut LoweringContext, args: &[ast::Expr]) -> Option<Vec<ast::Expr>> {
+    let mut changed = false;
+    let mut out = Vec::new();
+    for a in args {
+        match vcopy_stored_value(ctx, a, false) {
+            Some(n) => {
+                changed = true;
+                out.push(n);
+            }
+            None => out.push(a.clone()),
+        }
+    }
+    changed.then_some(out)
+}
+
+/// The expression-level half of the rule: a literal's components and the
+/// value of a builtin `push` (the array is written through by the push itself).
+fn vcopy_rewrite_expr(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast::Expr> {
+    if ctx.cur_fn_name.starts_with(VCOPY_PREFIX) || ctx.cur_fn_name.starts_with(PCOPY_PREFIX) {
+        return None;
+    }
+    match e {
+        ast::Expr::StructLiteral { .. } | ast::Expr::TupleLiteral { .. } | ast::Expr::ArrayLiteral { .. } => {
+            vcopy_stored_value(ctx, e, false)
+        }
+        ast::Expr::FnCall { callee, args, span }
+            if args.len() == 2
+                && matches!(callee.as_ref(), ast::Expr::Identifier { name, .. } if name == "push")
+                && (!ctx.user_fn_names.contains("push") || ctx.builtin_fn_names.contains("push"))
+                && find_local_by_name(ctx, "push").is_none() =>
+        {
+            let v = vcopy_stored_value(ctx, &args[1], true)?;
+            Some(ast::Expr::FnCall { callee: callee.clone(), args: vec![args[0].clone(), v], span: *span })
+        }
+        // An enum variant constructor stores its arguments as the payload:
+        // bare `Some(s)` (FnCall), dotted `E.V(s)` / `Option.Some(s)`
+        // (MethodCall) and `E::V(s)` (StaticMethodCall).
+        ast::Expr::FnCall { callee, args, span }
+            if matches!(callee.as_ref(), ast::Expr::Identifier { name, .. }
+                if find_local_by_name(ctx, name).is_none()
+                    && !ctx.user_fn_names.contains(name.as_str())
+                    && find_enum_variant(ctx, name).is_some()) =>
+        {
+            let new_args = vcopy_payload_args(ctx, args)?;
+            Some(ast::Expr::FnCall { callee: callee.clone(), args: new_args, span: *span })
+        }
+        ast::Expr::MethodCall { object, method, args, span }
+            if matches!(object.as_ref(), ast::Expr::Identifier { name, .. }
+                if find_local_by_name(ctx, name).is_none() && vcopy_is_variant(ctx, name, method)) =>
+        {
+            let new_args = vcopy_payload_args(ctx, args)?;
+            Some(ast::Expr::MethodCall { object: object.clone(), method: method.clone(), args: new_args, span: *span })
+        }
+        ast::Expr::StaticMethodCall { type_name, method, args, span } if vcopy_is_variant(ctx, type_name, method) => {
+            let new_args = vcopy_payload_args(ctx, args)?;
+            Some(ast::Expr::StaticMethodCall { type_name: type_name.clone(), method: method.clone(), args: new_args, span: *span })
+        }
+        _ => None,
+    }
+}
+
+thread_local! {
+    /// G4 round 45: per function (`name`, or `.method` for impl / trait
+    /// methods, `self` counted), the parameter positions its body writes
+    /// through, directly or by passing them on to a callee that does.
+    static PARAM_WRITES: std::cell::RefCell<HashMap<String, Vec<usize>>> = std::cell::RefCell::new(HashMap::new());
+    /// G4 round 46: the same for every local name of the body being scanned
+    /// (parameter, `let`, closure parameter, pattern binding) a call could go
+    /// through: a `let`-bound closure's written parameters, a named function's
+    /// summary for `let g = f`, or None (unknown: every argument is written).
+    /// A name bound twice keeps the union, never the smaller summary.
+    static LOCAL_FN_WRITES: std::cell::RefCell<HashMap<String, Option<Vec<usize>>>> = std::cell::RefCell::new(HashMap::new());
+    /// Ownership round G (SWV-2): for each local bound to a closure, the outer names its body
+    /// writes in place (`let f = || { sort(xs) }` writes `xs`). A reference to the local
+    /// (a call, or handing it to something that calls it) counts as those writes.
+    static LOCAL_FN_CAPW: std::cell::RefCell<HashMap<String, HashSet<String>>> = std::cell::RefCell::new(HashMap::new());
+    /// Every method name an impl or trait declares.
+    static KNOWN_METHODS: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::new(HashSet::new());
+    /// Ownership round H (SWV-1): per function key (as `PARAM_WRITES`), the module-level globals
+    /// its body reassigns or writes in place, directly or through a callee; `*` when it calls a
+    /// function value the summary cannot name (it may write any global).
+    static GLOBAL_WRITES: std::cell::RefCell<HashMap<String, HashSet<String>>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// See `GLOBAL_WRITES`.
+fn compute_global_writes(fns: &[(String, Vec<String>, &ast::Block)], globals: &HashSet<String>) -> HashMap<String, HashSet<String>> {
+    let mut map: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut calls: HashMap<String, HashSet<String>> = HashMap::new();
+    for (key, params, body) in fns {
+        let mut w = collect_write_roots_in(params, &body.stmts);
+        assigned_in_stmts(&body.stmts, &mut w);
+        let mut own: HashSet<String> = w.into_iter().filter(|n| globals.contains(n) && !params.contains(n)).collect();
+        let mut cs: HashSet<String> = HashSet::new();
+        for st in &body.stmts {
+            vc_walk_stmt(st, &mut |x| {
+                match x {
+                    ast::Expr::FnCall { callee, .. } => match callee.as_ref() {
+                        ast::Expr::Identifier { name, .. } if params.contains(name) => {
+                            own.insert("*".to_string());
+                        }
+                        ast::Expr::Identifier { name, .. } => {
+                            cs.insert(name.clone());
+                        }
+                        ast::Expr::Lambda { .. } => {}
+                        _ => {
+                            own.insert("*".to_string());
+                        }
+                    },
+                    ast::Expr::MethodCall { method, .. } => {
+                        if KNOWN_METHODS.with(|k| k.borrow().contains(method.as_str())) {
+                            cs.insert(format!(".{method}"));
+                        } else if !is_builtin_method_name(method) {
+                            own.insert("*".to_string());
+                        }
+                    }
+                    ast::Expr::StaticMethodCall { type_name, method, .. } => {
+                        cs.insert(format!("{type_name}::{method}"));
+                        cs.insert(method.clone());
+                    }
+                    ast::Expr::PipeExpr { right, .. } => match right.as_ref() {
+                        ast::Expr::Identifier { name, .. } if params.contains(name) => {
+                            own.insert("*".to_string());
+                        }
+                        ast::Expr::Identifier { name, .. } => {
+                            cs.insert(name.clone());
+                        }
+                        ast::Expr::FnCall { .. } | ast::Expr::Lambda { .. } => {}
+                        _ => {
+                            own.insert("*".to_string());
+                        }
+                    },
+                    _ => {}
+                }
+                if implicit_to_string(x) {
+                    cs.insert(".to_string".to_string());
+                }
+                true
+            });
+        }
+        map.entry(key.clone()).or_default().extend(own);
+        calls.entry(key.clone()).or_default().extend(cs);
+    }
+    for _ in 0..=fns.len() {
+        let mut changed = false;
+        for (key, cs) in &calls {
+            let mut add: HashSet<String> = HashSet::new();
+            for c in cs {
+                if let Some(w) = map.get(c) {
+                    add.extend(w.iter().cloned());
+                }
+            }
+            let e = map.entry(key.clone()).or_default();
+            for a in add {
+                changed |= e.insert(a);
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    map.retain(|_, v| !v.is_empty());
+    LOCAL_FN_WRITES.with(|p| p.borrow_mut().clear());
+    LOCAL_FN_CAPW.with(|p| p.borrow_mut().clear());
+    map
+}
+
+/// A method spelling of a builtin (`xs.len()`, `s.trim()`): no user code runs.
+fn is_builtin_method_name(m: &str) -> bool {
+    matches!(
+        m,
+        "len" | "push" | "pop" | "contains" | "starts_with" | "ends_with" | "trim" | "to_upper" | "to_lower"
+            | "replace" | "split" | "join" | "substr" | "sort" | "reverse" | "abs" | "to_string"
+    )
+}
+
+/// Round H (SWV-1): the module-level globals a call inside `e` may write (`GLOBAL_WRITES`), and
+/// whether it calls something the summary cannot name (a local function value, a call result).
+fn global_writes_in(ctx: &LoweringContext, e: &ast::Expr) -> (HashSet<String>, bool) {
+    let mut out: HashSet<String> = HashSet::new();
+    let mut all = false;
+    GLOBAL_WRITES.with(|g| {
+        let g = g.borrow();
+        let add = |k: &str, out: &mut HashSet<String>, all: &mut bool| {
+            if let Some(w) = g.get(k) {
+                *all |= w.contains("*");
+                out.extend(w.iter().cloned());
+            }
+        };
+        vc_walk_expr(e, &mut |x| {
+            match x {
+                ast::Expr::FnCall { callee, .. } => match callee.as_ref() {
+                    ast::Expr::Identifier { name, .. } if visible_local(ctx, name).is_some() => all = true,
+                    ast::Expr::Identifier { name, .. } => add(name, &mut out, &mut all),
+                    ast::Expr::Lambda { .. } => {}
+                    _ => all = true,
+                },
+                ast::Expr::MethodCall { method, .. } => {
+                    if KNOWN_METHODS.with(|k| k.borrow().contains(method.as_str())) {
+                        add(&format!(".{method}"), &mut out, &mut all);
+                    } else if !is_builtin_method_name(method) {
+                        all = true;
+                    }
+                }
+                ast::Expr::StaticMethodCall { type_name, method, .. } => {
+                    add(&format!("{type_name}::{method}"), &mut out, &mut all);
+                    add(method, &mut out, &mut all);
+                }
+                // Round I (SWV-5): `x |> f` calls `f`.
+                ast::Expr::PipeExpr { right, .. } => match right.as_ref() {
+                    ast::Expr::Identifier { name, .. } if visible_local(ctx, name).is_some() => all = true,
+                    ast::Expr::Identifier { name, .. } => add(name, &mut out, &mut all),
+                    ast::Expr::FnCall { .. } | ast::Expr::Lambda { .. } => {}
+                    _ => all = true,
+                },
+                _ => {}
+            }
+            // Round I (SWV-6): interpolation / printing runs a user `to_string` method.
+            if implicit_to_string(x) {
+                add(".to_string", &mut out, &mut all);
+            }
+            true
+        });
+    });
+    (out, all)
+}
+
+/// Round I (SWV-6): an expression that may call a user `to_string` method without naming it:
+/// string interpolation, and the builtins that format their argument.
+fn implicit_to_string(e: &ast::Expr) -> bool {
+    match e {
+        ast::Expr::InterpolatedString { .. } => true,
+        ast::Expr::FnCall { callee, .. } => matches!(callee.as_ref(), ast::Expr::Identifier { name, .. }
+            if matches!(name.as_str(), "to_string" | "println" | "print" | "eprintln" | "eprint" | "assert_eq" | "assert_ne")),
+        _ => false,
+    }
+}
+
+/// G4 round 45: a callee writing an array argument in place (`fn setz(a:
+/// [i64]) { a[0] = 99 }`) wrote the caller's root without the caller seeing
+/// it, so `let ys = xs` then `setz(xs)` skipped the snapshot. Computes the
+/// written parameter positions of every function to a fixed point.
+fn compute_param_writes(decls: &[ast::Decl]) -> HashMap<String, Vec<usize>> {
+    let mut fns: Vec<(String, Vec<String>, &ast::Block)> = Vec::new();
+    for d in decls {
+        match d {
+            ast::Decl::Function { name, params, body: Some(b), .. } => {
+                fns.push((name.clone(), params.iter().map(|p| p.name.clone()).collect(), b));
+            }
+            ast::Decl::Impl { methods, .. } | ast::Decl::Trait { methods, .. } => {
+                // G4 round 46: `T::m(..)` (a static method, or an instance one
+                // called with `self` first) is keyed `T::m`.
+                let target = match d {
+                    ast::Decl::Impl { target, .. } => Some(target),
+                    _ => None,
+                };
+                for m in methods {
+                    if let ast::Decl::Function { name, params, body, .. } = m {
+                        KNOWN_METHODS.with(|k| k.borrow_mut().insert(name.clone()));
+                        let Some(b) = body else { continue };
+                        let ps: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+                        fns.push((format!(".{name}"), ps.clone(), b));
+                        if let Some(t) = target {
+                            fns.push((format!("{t}::{name}"), ps, b));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut map: HashMap<String, Vec<usize>> = HashMap::new();
+    // Each pass that changes adds a position, so the fixed point is reached
+    // within (positions + 1) passes (G4 round 46: a fixed 64 stopped a
+    // 70-deep call chain short).
+    let positions: usize = fns.iter().map(|(_, ps, _)| ps.len()).sum();
+    for _ in 0..=positions {
+        PARAM_WRITES.with(|p| *p.borrow_mut() = map.clone());
+        let mut changed = false;
+        for (key, params, body) in &fns {
+            let roots = collect_write_roots_in(params, &body.stmts);
+            let entry = map.entry(key.clone()).or_default();
+            for (i, p) in params.iter().enumerate() {
+                if roots.contains(p) && !entry.contains(&i) {
+                    entry.push(i);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let globals: HashSet<String> = decls
+        .iter()
+        .filter_map(|d| match d {
+            ast::Decl::Const { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    let gw = compute_global_writes(&fns, &globals);
+    GLOBAL_WRITES.with(|g| *g.borrow_mut() = gw);
+    map.retain(|_, v| !v.is_empty());
+    LOCAL_FN_WRITES.with(|p| p.borrow_mut().clear());
+    map
+}
+
+/// The positions a call through the name `name` writes: a local's summary
+/// (None: unknown), else the named function's.
+fn wr_callee_writes(name: &str) -> Option<Vec<usize>> {
+    if let Some(l) = LOCAL_FN_WRITES.with(|p| p.borrow().get(name).cloned()) {
+        return l;
+    }
+    Some(PARAM_WRITES.with(|p| p.borrow().get(name).cloned()).unwrap_or_default())
+}
+
+/// Records what a call through the local `name` writes, keeping the union
+/// with what it was bound to before (an inner-block rebinding, or a
+/// reassignment, never shrinks it).
+fn wr_bind_local(name: &str, w: Option<Vec<usize>>) {
+    LOCAL_FN_WRITES.with(|p| {
+        let mut p = p.borrow_mut();
+        match (p.get_mut(name), w) {
+            (Some(Some(old)), Some(new)) => {
+                for i in new {
+                    if !old.contains(&i) {
+                        old.push(i);
+                    }
+                }
+            }
+            (Some(slot), None) => *slot = None,
+            (Some(None), Some(_)) => {}
+            (None, w) => {
+                p.insert(name.to_string(), w);
+            }
+        }
+    });
+}
+
+/// What a call through a local bound to `v` writes: a closure literal's
+/// written parameters, the summary of the function or local `v` names, or
+/// None (any other value: unknown).
+fn wr_value_writes(v: &ast::Expr) -> Option<Vec<usize>> {
+    match v {
+        ast::Expr::Lambda { params, body, .. } => {
+            for p in params {
+                wr_bind_local(&p.name, None);
+            }
+            let mut inner = HashSet::new();
+            wr_expr(body, &mut inner);
+            Some(params.iter().enumerate().filter(|(_, p)| inner.contains(&p.name)).map(|(i, _)| i).collect())
+        }
+        ast::Expr::Identifier { name, .. } => wr_callee_writes(name),
+        _ => None,
+    }
+}
+
+/// The roots a call's arguments are written through by the callee (`idx`
+/// None: every argument).
+fn wr_call_args(idx: Option<Vec<usize>>, receiver: Option<&ast::Expr>, args: &[ast::Expr], out: &mut HashSet<String>) {
+    let n = args.len() + usize::from(receiver.is_some());
+    for i in idx.unwrap_or_else(|| (0..n).collect()) {
+        let arg = match receiver {
+            Some(r) if i == 0 => Some(r),
+            Some(_) => args.get(i - 1),
+            None => args.get(i),
+        };
+        if let Some(r) = arg.and_then(vcopy_place_root) {
+            out.insert(r.to_string());
+        }
+    }
+}
+
+/// Every name the statements write THROUGH: the root of an assignment target
+/// with a projection (`x.f = ..`, `x[i] += ..`, `x.0.y = ..`), the root of
+/// the array argument of an in-place builtin (`push(x, v)`, `pop(x.items)`,
+/// `sort(..)`, `reverse(..)`) and an argument a callee writes through
+/// (`PARAM_WRITES`). A whole reassignment (`x = ..`) does not write through.
+/// Closure bodies count (they write the captured value).
+/// `params` are the body's parameters (a call through one writes every
+/// argument).
+fn collect_write_roots_in(params: &[String], stmts: &[ast::Stmt]) -> HashSet<String> {
+    LOCAL_FN_WRITES.with(|p| p.borrow_mut().clear());
+    LOCAL_FN_CAPW.with(|p| p.borrow_mut().clear());
+    for p in params {
+        wr_bind_local(p, None);
+    }
+    let mut out = HashSet::new();
+    for st in stmts {
+        wr_stmt(st, &mut out);
+    }
+    out
+}
+
+fn wr_block(b: &ast::Block, out: &mut HashSet<String>) {
+    for st in &b.stmts {
+        wr_stmt(st, out);
+    }
+}
+
+/// Binds every name of a pattern as an unknown callable.
+fn wr_bind_pattern(p: &ast::Pattern) {
+    let mut names = HashSet::new();
+    collect_pattern_names(p, &mut names);
+    for n in names {
+        wr_bind_local(&n, None);
+    }
+}
+
+fn wr_stmt(st: &ast::Stmt, out: &mut HashSet<String>) {
+    match st {
+        ast::Stmt::Let { name, value, pattern, .. } => {
+            if let Some(p) = pattern {
+                wr_bind_pattern(p);
+            }
+            match value {
+                Some(v) => {
+                    let w = wr_value_writes(v);
+                    wr_bind_local(name, w);
+                    wr_bind_capw(name, v);
+                    wr_expr(v, out);
+                }
+                None => wr_bind_local(name, None),
+            }
+        }
+        ast::Stmt::Assign { target, value, .. } => {
+            match target {
+                // `g = |q| ..`: a call through `g` may reach either value.
+                ast::Expr::Identifier { name, .. } => {
+                    let w = wr_value_writes(value);
+                    wr_bind_local(name, w);
+                    wr_bind_capw(name, value);
+                }
+                _ => {
+                    if let Some(r) = vcopy_place_root(target) {
+                        out.insert(r.to_string());
+                    }
+                }
+            }
+            wr_expr(target, out);
+            wr_expr(value, out);
+        }
+        ast::Stmt::Return { value: Some(v), .. } => wr_expr(v, out),
+        ast::Stmt::Expr { expr, .. } | ast::Stmt::Spawn { expr, .. } | ast::Stmt::Throw { expr, .. } => wr_expr(expr, out),
+        ast::Stmt::If { condition, then_block, elif_clauses, else_block, .. } => {
+            wr_expr(condition, out);
+            wr_block(then_block, out);
+            for (c, b) in elif_clauses {
+                wr_expr(c, out);
+                wr_block(b, out);
+            }
+            if let Some(b) = else_block {
+                wr_block(b, out);
+            }
+        }
+        ast::Stmt::While { condition, body, .. } => {
+            wr_expr(condition, out);
+            wr_block(body, out);
+        }
+        ast::Stmt::For { pattern, iterable, body, .. } => {
+            wr_bind_pattern(pattern);
+            wr_expr(iterable, out);
+            wr_block(body, out);
+        }
+        ast::Stmt::TryCatch { try_block, catch_block, .. } => {
+            wr_block(try_block, out);
+            wr_block(catch_block, out);
+        }
+        ast::Stmt::Select { branches, .. } => {
+            for b in branches {
+                wr_expr(&b.channel, out);
+                wr_block(&b.body, out);
+            }
+        }
+        ast::Stmt::DenyBlock { body, .. } => wr_block(body, out),
+        _ => {}
+    }
+}
+
+fn wr_expr(e: &ast::Expr, out: &mut HashSet<String>) {
+    match e {
+        ast::Expr::Block { block, .. } => wr_block(block, out),
+        ast::Expr::IfExpr { condition, then_branch, else_branch, .. } => {
+            wr_expr(condition, out);
+            wr_block(then_branch, out);
+            if let Some(b) = else_branch {
+                wr_block(b, out);
+            }
+        }
+        ast::Expr::MatchExpr { subject, arms, .. } => {
+            wr_expr(subject, out);
+            for a in arms {
+                wr_bind_pattern(&a.pattern);
+                if let Some(g) = &a.guard {
+                    wr_expr(g, out);
+                }
+                wr_expr(&a.body, out);
+            }
+        }
+        ast::Expr::ComptimeBlock { body, .. } | ast::Expr::QuantumBlock { body, .. } | ast::Expr::UnsafeBlock { body, .. } => {
+            wr_block(body, out)
+        }
+        ast::Expr::Lambda { params, body, .. } => {
+            for p in params {
+                wr_bind_local(&p.name, None);
+            }
+            wr_expr(body, out)
+        }
+        // G4 round 46: `xs |> setz` is the call `setz(xs)`.
+        ast::Expr::PipeExpr { left, right, span } => wr_expr(&desugar_pipe(left, right, *span), out),
+        ast::Expr::BinaryOp { left, right, .. } => {
+            wr_expr(left, out);
+            wr_expr(right, out);
+        }
+        ast::Expr::UnaryOp { operand, .. } => wr_expr(operand, out),
+        ast::Expr::FnCall { callee, args, .. } => {
+            // G4 round 46: a callee the summary cannot name (a function value
+            // in a parameter, a field, an element, a call result) writes
+            // every argument, like the `parallel for` rule.
+            let idx = match callee.as_ref() {
+                ast::Expr::Identifier { name, .. } => {
+                    if matches!(name.as_str(), "push" | "pop" | "sort" | "reverse" | "insert" | "remove" | "clear" | "swap" | "truncate") {
+                        if let Some(r) = args.first().and_then(vcopy_place_root) {
+                            out.insert(r.to_string());
+                        }
+                    }
+                    wr_callee_writes(name)
+                }
+                ast::Expr::Lambda { .. } => wr_value_writes(callee),
+                _ => None,
+            };
+            wr_call_args(idx, None, args, out);
+            wr_expr(callee, out);
+            for a in args {
+                wr_expr(a, out);
+            }
+        }
+        ast::Expr::MethodCall { object, method, args, .. } => {
+            if matches!(method.as_str(), "push" | "pop" | "sort" | "reverse" | "insert" | "remove" | "clear" | "swap" | "truncate") {
+                if let Some(r) = vcopy_place_root(object) {
+                    out.insert(r.to_string());
+                }
+            }
+            // A method no impl declares and no builtin spells is a function
+            // value read from a field (`h.f(xs)`): unknown.
+            let known = KNOWN_METHODS.with(|k| k.borrow().contains(method.as_str()))
+                || matches!(
+                    method.as_str(),
+                    "len" | "push" | "pop" | "contains" | "starts_with" | "ends_with" | "trim" | "to_upper" | "to_lower"
+                        | "replace" | "split" | "join" | "substr" | "sort" | "reverse" | "abs" | "to_string"
+                );
+            let idx = if known { PARAM_WRITES.with(|p| p.borrow().get(&format!(".{method}")).cloned()).or(Some(Vec::new())) } else { None };
+            wr_call_args(idx, Some(object), args, out);
+            wr_expr(object, out);
+            for a in args {
+                wr_expr(a, out);
+            }
+        }
+        ast::Expr::StaticMethodCall { type_name, method, args, .. } => {
+            // `T::m(..)`; a module-qualified call (`m::f(..)`) is `f`.
+            let idx = PARAM_WRITES
+                .with(|p| {
+                    let p = p.borrow();
+                    p.get(&format!("{type_name}::{method}")).or_else(|| p.get(method.as_str())).cloned()
+                })
+                .unwrap_or_default();
+            wr_call_args(Some(idx), None, args, out);
+            for a in args {
+                wr_expr(a, out);
+            }
+        }
+        ast::Expr::FieldAccess { object, .. } => wr_expr(object, out),
+        ast::Expr::IndexAccess { object, index, .. } => {
+            wr_expr(object, out);
+            wr_expr(index, out);
+        }
+        ast::Expr::Borrow { inner, .. }
+        | ast::Expr::Deref { inner, .. }
+        | ast::Expr::SharedExpr { inner, .. }
+        | ast::Expr::MoveExpr { inner, .. }
+        | ast::Expr::WeakExpr { inner, .. } => wr_expr(inner, out),
+        ast::Expr::Cast { expr, .. } => wr_expr(expr, out),
+        ast::Expr::StructLiteral { fields, .. } => {
+            for (_, v) in fields {
+                wr_expr(v, out);
+            }
+        }
+        ast::Expr::ArrayLiteral { elements, .. } | ast::Expr::TupleLiteral { elements, .. } => {
+            for x in elements {
+                wr_expr(x, out);
+            }
+        }
+        ast::Expr::MapLiteral { entries, .. } => {
+            for (k, v) in entries {
+                wr_expr(k, out);
+                wr_expr(v, out);
+            }
+        }
+        ast::Expr::RangeExpr { start, end, .. } => {
+            if let Some(s) = start {
+                wr_expr(s, out);
+            }
+            if let Some(x) = end {
+                wr_expr(x, out);
+            }
+        }
+        ast::Expr::Await { value, .. } => wr_expr(value, out),
+        ast::Expr::InterpolatedString { parts, .. } => {
+            for part in parts {
+                if let ast::StringPart::Expr(x) = part {
+                    wr_expr(x, out);
+                }
+            }
+        }
+        // Round G (SWV-2): naming a closure local reaches what its body writes.
+        ast::Expr::Identifier { name, .. } => {
+            if let Some(w) = LOCAL_FN_CAPW.with(|p| p.borrow().get(name).cloned()) {
+                out.extend(w);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Records the outer names a closure bound to `name` writes in place (`v` a closure literal, or
+/// another closure local), keeping the union with what `name` held before.
+fn wr_bind_capw(name: &str, v: &ast::Expr) {
+    let w: HashSet<String> = match v {
+        ast::Expr::Lambda { params, body, .. } => {
+            let mut inner = HashSet::new();
+            wr_expr(body, &mut inner);
+            for p in params {
+                inner.remove(&p.name);
+            }
+            inner
+        }
+        ast::Expr::Identifier { name: src, .. } => LOCAL_FN_CAPW.with(|p| p.borrow().get(src).cloned()).unwrap_or_default(),
+        _ => return,
+    };
+    if w.is_empty() {
+        return;
+    }
+    LOCAL_FN_CAPW.with(|p| p.borrow_mut().entry(name.to_string()).or_default().extend(w));
+}
+
+/// `e` with every index that is not a name or a literal evaluated once, root
+/// first, into a `let` appended to `stmts` (`lower_tuple_path_write` reads the
+/// path more than once).
+fn a20_hoist_indices(e: &ast::Expr, n: u32, stmts: &mut Vec<ast::Stmt>, span: ast::Span) -> ast::Expr {
+    match e {
+        ast::Expr::FieldAccess { object, field, span: s } => ast::Expr::FieldAccess {
+            object: Box::new(a20_hoist_indices(object, n, stmts, span)),
+            field: field.clone(),
+            span: *s,
+        },
+        ast::Expr::IndexAccess { object, index, span: s } => {
+            let obj = a20_hoist_indices(object, n, stmts, span);
+            let idx = match index.as_ref() {
+                ast::Expr::Identifier { .. } | ast::Expr::IntLiteral { .. } | ast::Expr::StringLiteral { .. } => {
+                    (**index).clone()
+                }
+                _ => {
+                    let name = format!("a20$i{n}_{}", stmts.len());
+                    stmts.push(ast::Stmt::Let {
+                        name: name.clone(),
+                        mutable: false,
+                        ty: None,
+                        value: Some((**index).clone()),
+                        pattern: None,
+                        span,
+                    });
+                    ast::Expr::Identifier { name, span }
+                }
+            };
+            ast::Expr::IndexAccess { object: Box::new(obj), index: Box::new(idx), span: *s }
+        }
+        _ => e.clone(),
+    }
+}
+
+/// The path `e` with the node `depth` steps below it replaced by `root`.
+fn a20_reroot(e: &ast::Expr, depth: usize, root: &ast::Expr) -> ast::Expr {
+    if depth == 0 {
+        return root.clone();
+    }
+    match e {
+        ast::Expr::FieldAccess { object, field, span } => ast::Expr::FieldAccess {
+            object: Box::new(a20_reroot(object, depth - 1, root)),
+            field: field.clone(),
+            span: *span,
+        },
+        ast::Expr::IndexAccess { object, index, span } => ast::Expr::IndexAccess {
+            object: Box::new(a20_reroot(object, depth - 1, root)),
+            index: index.clone(),
+            span: *span,
+        },
+        _ => root.clone(),
+    }
+}
+
+/// Ownership round S (leak L3): the old value of a field store is read through
+/// the place the store writes. A map element (`ms["k"].s = ..`, `ms["k"].h.s = ..`)
+/// is the raw entry the store itself fetches (the statement inserted the key
+/// first), so the read adds none of the has / default branches that stopped the
+/// statement's temp pass (`ms["k"].s = ms["k"].s + "x"` kept the field read,
+/// `ms["k"].s = "x" + to_string(k)` the to_string temp). Other places lower as
+/// before.
+fn old_place_operand(ctx: &mut LoweringContext, object: &ast::Expr) -> Operand {
+    fn on_map_entry(ctx: &mut LoweringContext, e: &ast::Expr) -> bool {
+        match e {
+            ast::Expr::IndexAccess { object: coll, .. } => matches!(infer_expr_type(ctx, coll), MirType::Map { .. }),
+            ast::Expr::FieldAccess { object: inner, .. } => {
+                matches!(infer_expr_type(ctx, inner), MirType::Struct(_)) && on_map_entry(ctx, inner)
+            }
+            _ => false,
+        }
+    }
+    if !on_map_entry(ctx, object) {
+        return lower_expr_to_operand(ctx, object);
+    }
+    match object {
+        ast::Expr::IndexAccess { object: coll, index, .. } => {
+            let MirType::Map { value, .. } = infer_expr_type(ctx, coll) else {
+                return lower_expr_to_operand(ctx, object);
+            };
+            let map_op = lower_expr_to_operand(ctx, coll);
+            let key_op = lower_expr_to_operand(ctx, index);
+            let get_fn = if infer_expr_type(ctx, index) == MirType::Str { "kryos_map_get_str" } else { "kryos_map_get" };
+            let t = ctx.alloc_temp(*value);
+            ctx.emit(Instruction::Assign {
+                dest: t,
+                value: RValue::Call { func: get_fn.to_string(), args: vec![map_op, key_op] },
+            });
+            Operand::Local(t)
+        }
+        ast::Expr::FieldAccess { object: inner, field, .. } => {
+            let base = old_place_operand(ctx, inner);
+            let fty = infer_expr_type(ctx, object);
+            let t = ctx.alloc_temp(fty);
+            ctx.emit(Instruction::Assign { dest: t, value: RValue::Field { object: base, field: field.clone() } });
+            Operand::Local(t)
+        }
+        _ => lower_expr_to_operand(ctx, object),
+    }
+}
+
 /// Lower `object.field = value` using read-modify-writeback when `object` is
 /// itself a FieldAccess (nested mutation like `o.a.v = 99`). Direct local
 /// targets (base case) emit a plain StoreField exactly as before.
@@ -14228,7 +22591,13 @@ fn lower_nested_field_assign(
         } => {
             let mid_ty = infer_expr_type(ctx, object);
             let tmp = ctx.alloc_local(None, mid_ty, true);
+            // The load is a read-modify-writeback of the intermediate struct,
+            // not a move out of its parent: the writeback below stores it
+            // back. Its partial-move mark on the root suppressed the root's
+            // scope-end drop, so every `g.h.t = v` leaked all of `g`.
+            let partial_before_load = ctx.partial_moved_locals.clone();
             let load_rvalue = lower_expr_to_rvalue(ctx, object);
+            ctx.partial_moved_locals = partial_before_load;
             ctx.emit(Instruction::Assign {
                 dest: tmp,
                 value: load_rvalue,
@@ -14239,6 +22608,37 @@ fn lower_nested_field_assign(
                 value,
             });
             lower_nested_field_assign(ctx, parent, mid_field, Operand::Local(tmp));
+        }
+        // `(*h).field = v` through a `shared T` handle. The deref is a COPY
+        // of the payload on LLVM (an inline aggregate), so a plain StoreField
+        // on it wrote into the copy and the arc kept the old field (JIT only
+        // worked because its deref is the payload's own box). Same
+        // read-modify-writeback as the nested-field arm, with the handle's
+        // payload as the parent: load a mutable copy WITHOUT taking a share
+        // (it is not a second owner: the writeback overwrites the payload
+        // with the same leaves, the new field value in place of the old),
+        // store the field, store the copy back through the handle.
+        ast::Expr::Deref { inner, .. }
+            if matches!(infer_expr_type(ctx, inner), MirType::Shared(ref t) if matches!(**t, MirType::Struct(_))) =>
+        {
+            let MirType::Shared(payload_ty) = infer_expr_type(ctx, inner) else {
+                unreachable!()
+            };
+            let handle = lower_expr_to_operand(ctx, inner);
+            let tmp = ctx.alloc_local(None, *payload_ty, true);
+            ctx.emit(Instruction::Assign {
+                dest: tmp,
+                value: RValue::Deref { operand: handle.clone() },
+            });
+            ctx.emit(Instruction::StoreField {
+                object: Operand::Local(tmp),
+                field: field.to_string(),
+                value,
+            });
+            ctx.emit(Instruction::StoreDeref {
+                ptr: handle,
+                value: Operand::Local(tmp),
+            });
         }
         // Array/map index: `arr[i].field = v` or `map[k].field = v`.
         // Array elements are heap-boxed; kryos_array_get returns the box pointer as i64.
@@ -14339,6 +22739,95 @@ fn lower_nested_field_assign(
 /// the struct (see `RValue::MakeTraitObject::owns_data`)? Exactly the structs
 /// whose values are shared by STRUCT_SHARE_FN: for any other the source value
 /// keeps the old never-dropped behavior (and so is never dropped by MIR).
+/// Give a `self` param of a generic-impl template the type `Target<G..>`.
+/// `self`, `self: Self` and `self: Target` all lower to the bare struct name,
+/// which `extract_type_bindings` cannot bind the impl generics from, so every
+/// receiver was monomorphized at the erased i64 (a `str` / `f64` field then
+/// printed as a raw pointer / the bits of the float).
+fn generic_self_param_typed(
+    params: &[ast::Param],
+    target: &str,
+    impl_generic_names: &[String],
+) -> Vec<ast::Param> {
+    params
+        .iter()
+        .map(|p| {
+            let bare = match &p.ty {
+                None => true,
+                Some(ast::TypeExpr::Simple { name, .. }) => name == "Self" || name == target,
+                _ => false,
+            };
+            if p.name == "self" && bare && !impl_generic_names.is_empty() {
+                let span = p.span;
+                ast::Param {
+                    name: p.name.clone(),
+                    ty: Some(ast::TypeExpr::Generic {
+                        name: target.to_string(),
+                        args: impl_generic_names
+                            .iter()
+                            .map(|g| ast::TypeExpr::Simple { name: g.clone(), span })
+                            .collect(),
+                        span,
+                    }),
+                    default: p.default.clone(),
+                    span: p.span,
+                }
+            } else {
+                p.clone()
+            }
+        })
+        .collect()
+}
+
+/// Record that a trait object was built from `concrete` (a monomorphized
+/// generic struct) so `ensure_dyn_instance_vtables` registers its vtable.
+fn note_dyn_instance(ctx: &mut LoweringContext, concrete: &str, trait_name: &str) {
+    if ctx.mono_instance_args.contains_key(concrete) {
+        ctx.pending_dyn_instances
+            .push((concrete.to_string(), trait_name.to_string()));
+    }
+}
+
+/// For every `(Base___args, Trait)` a trait object was built from, register
+/// `impl_map[(Base___args, Trait)]` = the trait's methods, each a per-instance
+/// monomorphized copy when the impl method is a template (its body operates on
+/// `self`), else the erased shared copy. Without it the codegen falls back to
+/// the erased `Base__method` for every instance, whose generic-typed fields
+/// are i64 (a `Box<str>` field printed as a pointer through `dyn`).
+fn ensure_dyn_instance_vtables(ctx: &mut LoweringContext) {
+    let mut done: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    while let Some((concrete, trait_name)) = ctx.pending_dyn_instances.pop() {
+        if !done.insert((concrete.clone(), trait_name.clone())) {
+            continue;
+        }
+        let Some(base) = concrete.split("___").next().map(str::to_string) else {
+            continue;
+        };
+        if base == concrete || !ctx.generic_trait_impls.contains(&(base.clone(), trait_name.clone())) {
+            continue;
+        }
+        let Some(base_names) = ctx.impl_map.get(&(base.clone(), trait_name.clone())).cloned() else {
+            continue;
+        };
+        let recv = MirType::Struct(concrete.clone());
+        let prefix = format!("{base}__");
+        let mut names = Vec::new();
+        for n in &base_names {
+            let method = n.strip_prefix(prefix.as_str()).unwrap_or(n).to_string();
+            let templated = ctx
+                .generic_impl_fn_templates
+                .get(&(base.clone(), method.clone()))
+                .is_some_and(|t| t.has_self);
+            if templated {
+                names.push(monomorphize_impl_fn(ctx, &base, &method, &[], Some(&recv)));
+            } else {
+                names.push(n.clone());
+            }
+        }
+        ctx.impl_map.insert((concrete, trait_name), names);
+    }
+}
+
 fn dyn_owns_data(ctx: &LoweringContext, concrete: &str) -> bool {
     is_owned_struct_ty(ctx, &MirType::Struct(concrete.to_string()))
 }
@@ -14353,6 +22842,7 @@ fn coerce_to_dyn_if_needed(
         if let MirType::Struct(ref concrete_type) = infer_expr_type(ctx, source_expr) {
             let tmp = ctx.alloc_temp(MirType::DynTrait(trait_name.clone()));
             let owns_data = dyn_owns_data(ctx, concrete_type);
+            note_dyn_instance(ctx, concrete_type, trait_name);
             ctx.emit(Instruction::Assign {
                 dest: tmp,
                 value: RValue::MakeTraitObject {
@@ -14366,6 +22856,42 @@ fn coerce_to_dyn_if_needed(
         }
     }
     operand
+}
+
+/// A top-level constant of a declared integer type other than `i64`: inlined bare, its value
+/// would be an `i64` constant at the use site, and `K / 2`, `K % 10`, `K >> 60`, `K > 5` with
+/// `let K: u64 = 18446744073709551615` would compute signed (0, -1, -1, false).
+/// The checker marked this `if` (then-block span) / `match` (first arm span) as typed by its
+/// context (an annotation, a parameter): it keeps that typing, not the order-independent join.
+fn join_ctx_typed(ctx: &LoweringContext, sp: kryos_errors::Span) -> bool {
+    let key = kryos_types::TypeChecker::export_key(kryos_types::TypeChecker::JOIN_CTX_FILE, sp);
+    ctx.let_types.contains_key(&key)
+}
+
+fn is_int_mir(ty: &MirType) -> bool {
+    matches!(
+        ty,
+        MirType::I8 | MirType::I16 | MirType::I32 | MirType::I64 | MirType::U8 | MirType::U16 | MirType::U32 | MirType::U64
+    )
+}
+
+fn const_needs_typed_use(ty: &MirType) -> bool {
+    matches!(ty, MirType::I8 | MirType::I16 | MirType::I32 | MirType::U8 | MirType::U16 | MirType::U32 | MirType::U64)
+}
+
+/// The value of the immutable top-level constant `name` at a use site, typed as declared: its
+/// value expression is inlined, and an integer constant of a type other than `i64` is held in
+/// a temporary of that type, so every operation on it computes in the declared type exactly as
+/// it does on a local of that type. None when `name` is not such a constant.
+fn lower_const_use(ctx: &mut LoweringContext, name: &str) -> Option<Operand> {
+    let (ty, const_expr) = ctx.const_defs.get(name).cloned()?;
+    let op = lower_expr_to_operand(ctx, &const_expr);
+    if !const_needs_typed_use(&ty) {
+        return Some(op);
+    }
+    let tmp = ctx.alloc_temp(ty.clone());
+    ctx.emit(Instruction::Assign { dest: tmp, value: RValue::Cast { operand: op, ty } });
+    Some(Operand::Local(tmp))
 }
 
 fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand {
@@ -14387,10 +22913,10 @@ fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand
                     return Operand::Local(emit_global_load(ctx, name, mir_ty));
                 }
             }
-            // Immutable constant: inline its value expression at the use site.
+            // Immutable constant: inline its value expression at the use site, as its type.
             if !is_local {
-                if let Some((_, const_expr)) = ctx.const_defs.get(name.as_str()).cloned() {
-                    return lower_expr_to_operand(ctx, &const_expr);
+                if let Some(op) = lower_const_use(ctx, name) {
+                    return op;
                 }
             }
             // Function name used as a value (function pointer).
@@ -14462,6 +22988,11 @@ fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand
             Operand::Local(local)
         }
         _ => {
+            if let ast::Expr::Deref { inner, .. } = expr {
+                if let Some(owned) = lower_shared_deref_owned(ctx, inner) {
+                    return owned;
+                }
+            }
             // Complex expression - lower to rvalue, store in temp.
             // Infer the type so the temp has the correct MIR type instead
             // of defaulting to I64 for everything.
@@ -14486,16 +23017,734 @@ fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand
             if let RValue::Call { ref func, ref args } = rvalue {
                 consume_call_args(ctx, temp, func, args);
             }
+            let fresh_branch = matches!(rvalue, RValue::Use(Operand::Local(_)))
+                && matches!(expr, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. });
+            let slot = match &rvalue {
+                RValue::Use(Operand::Local(s)) if fresh_branch => Some(*s),
+                _ => None,
+            };
             ctx.emit(Instruction::Assign {
                 dest: temp,
                 value: rvalue,
             });
+            // Ownership model: the copy of an owned join slot (an `if` /
+            // `match` str / array / map value every path handed a reference
+            // of its own) is an owned temporary like a call result. A reading
+            // consumer leaves it to the statement-end temp drop; a consumer
+            // that takes it over escapes it there.
+            let slot_owned = slot.is_some_and(|s| own::recorded(ctx, s) && own::is_owned_temp(ctx, &Operand::Local(s)));
+            if fresh_branch
+                && ctx.locals.iter().any(|x| {
+                    x.id == temp && matches!(x.ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. })
+                })
+                && slot_owned
+            {
+                own::note_own(ctx, temp, own::Own::Owned);
+                ctx.own.owned_temps.insert(temp.0);
+            }
+            // The same rule for a struct / enum / tuple join slot (Rule 2 for
+            // value types): when every path handed the slot a value of its own
+            // (fresh, or an outer name shared into it), the operand copy is an
+            // owned temporary like a call result, for EVERY consumer at once.
+            // Only `push` and a field read registered it; a call argument
+            // (`use_s(if c { sl } else { sl })`, the value copy
+            // `__kryos_vcopy_S(..)`) leaked one value per execution
+            // (ownership round A, OA-8).
+            if fresh_branch && slot.is_some() {
+                let ty = ctx.locals.iter().find(|x| x.id == temp).map(|x| x.ty.clone());
+                let owned = match &ty {
+                    Some(t) if is_owned_struct_ty(ctx, t) => struct_value_owned(ctx, expr),
+                    Some(t) if is_owned_tuple_ty(ctx, t) || is_owned_enum_ty(ctx, t) => {
+                        branch_value_is_fresh_in(expr, &ctx.enum_defs, &|x| is_value_read(ctx, x))
+                    }
+                    _ => false,
+                };
+                if owned {
+                    ctx.own.owned_temps.insert(temp.0);
+                }
+            }
+            // A plain copy of a recorded owned temp (a block value, a join
+            // slot reached through another wrapper) carries its reference on:
+            // the copy is the owned temp from here.
+            if !fresh_branch {
+                let src = ctx.current_instructions.last().and_then(|i| match i {
+                    Instruction::Assign { dest, value: RValue::Use(Operand::Local(s)) } if *dest == temp => Some(*s),
+                    _ => None,
+                });
+                if let Some(s) = src {
+                    if own::slot_fact(ctx, &Operand::Local(s)) == Some(true) && own::is_owned_temp(ctx, &Operand::Local(s)) {
+                        own::note_own(ctx, temp, own::Own::Owned);
+                        ctx.own.owned_temps.insert(temp.0);
+                    }
+                }
+            }
             Operand::Local(temp)
         }
     }
 }
 
+/// The `kryos_int_arith` kind of a v1.4 integer-arithmetic builtin.
+fn int_arith_builtin_kind(name: &str) -> Option<i64> {
+    Some(match name {
+        "wrapping_add" => 0,
+        "wrapping_sub" => 1,
+        "wrapping_mul" => 2,
+        "saturating_add" => 3,
+        "saturating_sub" => 4,
+        "saturating_mul" => 5,
+        "add_overflows" => 6,
+        "sub_overflows" => 7,
+        "mul_overflows" => 8,
+        _ => return None,
+    })
+}
+
+/// Width in bits and signedness of a MIR integer type.
+fn mir_int_shape(t: &MirType) -> Option<(i64, bool)> {
+    Some(match t {
+        MirType::I8 => (8, false),
+        MirType::I16 => (16, false),
+        MirType::I32 => (32, false),
+        MirType::I64 => (64, false),
+        MirType::U8 => (8, true),
+        MirType::U16 => (16, true),
+        MirType::U32 => (32, true),
+        MirType::U64 => (64, true),
+        _ => return None,
+    })
+}
+
+fn is_int_literal_expr(e: &ast::Expr) -> bool {
+    match e {
+        ast::Expr::IntLiteral { .. } => true,
+        ast::Expr::UnaryOp { op: ast::UnOp::Neg, operand, .. } => is_int_literal_expr(operand),
+        _ => false,
+    }
+}
+
+/// The one integer type both arguments of an integer-arithmetic builtin join
+/// into: a literal takes the other argument's type, otherwise the wider one
+/// (the checker rejects a lossy mix).
+fn int_arith_join_type(ctx: &mut LoweringContext, args: &[ast::Expr]) -> MirType {
+    let ta = infer_expr_type(ctx, &args[0]);
+    let tb = infer_expr_type(ctx, &args[1]);
+    let (la, lb) = (is_int_literal_expr(&args[0]), is_int_literal_expr(&args[1]));
+    let pick = match (la, lb) {
+        (true, false) => tb.clone(),
+        (false, true) => ta.clone(),
+        _ => match (mir_int_shape(&ta), mir_int_shape(&tb)) {
+            (Some((wa, ua)), Some((wb, ub))) => {
+                if wa > wb {
+                    ta.clone()
+                } else if wb > wa || (ub && !ua) {
+                    tb.clone()
+                } else {
+                    ta.clone()
+                }
+            }
+            (Some(_), None) => ta.clone(),
+            (None, Some(_)) => tb.clone(),
+            _ => MirType::I64,
+        },
+    };
+    if mir_int_shape(&pick).is_some() { pick } else { MirType::I64 }
+}
+
+fn lower_int_arith_builtin(ctx: &mut LoweringContext, name: &str, args: &[ast::Expr]) -> RValue {
+    let kind = int_arith_builtin_kind(name).unwrap_or(0);
+    let ty = int_arith_join_type(ctx, args);
+    let (bits, uns) = mir_int_shape(&ty).unwrap_or((64, false));
+    let mut wide = Vec::with_capacity(2);
+    for a in args {
+        let op = lower_expr_to_operand(ctx, a);
+        // Read the operand at the joined type first (a literal or a narrower
+        // argument), then extend it to the i64 the runtime takes.
+        let at = ctx.alloc_temp(ty.clone());
+        ctx.emit(Instruction::Assign { dest: at, value: RValue::Cast { operand: op, ty: ty.clone() } });
+        let w = ctx.alloc_temp(MirType::I64);
+        ctx.emit(Instruction::Assign { dest: w, value: RValue::Cast { operand: Operand::Local(at), ty: MirType::I64 } });
+        wide.push(Operand::Local(w));
+    }
+    let r = ctx.alloc_temp(MirType::I64);
+    ctx.emit(Instruction::Assign {
+        dest: r,
+        value: RValue::Call {
+            func: "kryos_int_arith".to_string(),
+            args: vec![
+                Operand::Constant(Constant::Int(kind)),
+                wide[0].clone(),
+                wide[1].clone(),
+                Operand::Constant(Constant::Int(bits)),
+                Operand::Constant(Constant::Int(i64::from(uns))),
+            ],
+        },
+    });
+    if kind >= 6 {
+        RValue::BinOp { op: MirBinOp::Neq, left: Operand::Local(r), right: Operand::Constant(Constant::Int(0)) }
+    } else {
+        RValue::Cast { operand: Operand::Local(r), ty }
+    }
+}
+
+/// `a` and `b` name the same place through plain names and field reads only
+/// (`x`, `h.f.g`): reading it has no side effect and cannot fail.
+fn same_pure_place(a: &ast::Expr, b: &ast::Expr) -> bool {
+    match (a, b) {
+        (ast::Expr::Identifier { name: n1, .. }, ast::Expr::Identifier { name: n2, .. }) => n1 == n2,
+        (
+            ast::Expr::FieldAccess { object: o1, field: f1, .. },
+            ast::Expr::FieldAccess { object: o2, field: f2, .. },
+        ) => f1 == f2 && same_pure_place(o1, o2),
+        // The value-copy rewrite has already wrapped the value (`h.xs = vcopy(h.xs)`).
+        (_, ast::Expr::FnCall { callee, args, .. }) if args.len() == 1 => {
+            matches!(callee.as_ref(), ast::Expr::Identifier { name, .. }
+                if name.starts_with(VCOPY_PREFIX) || name.starts_with(PCOPY_PREFIX))
+                && same_pure_place(a, &args[0])
+        }
+        _ => false,
+    }
+}
+
+/// Prefix of the snapshot locals `eval_order_rewrite` introduces.
+const EVAL_ORDER_PREFIX: &str = "__kry_eo_";
+
+/// Ownership round C (OC-1 / OC-2): an operand that is a plain local is read where it is used, as
+/// `Operand::Local`, so a LATER operand that assigns a variable (`add(x, { x = 5  2 })`,
+/// `Some(v) => f(v, { o = None  0 })`) changed or freed the value the earlier operand names before
+/// the call ran. When a later operand assigns any variable, every earlier plain-local operand is
+/// bound first, in order, to a snapshot `let` that holds its own reference:
+/// `{ let __kry_eo_0 = x  add(__kry_eo_0, { x = 5  2 }) }`. Any assignment counts, not only one
+/// to the operand's own name: a match binding aliases the matched variable's payload.
+fn eval_order_rewrite(ctx: &mut LoweringContext, expr: &ast::Expr) -> Option<ast::Expr> {
+    let ops: Vec<&ast::Expr> = match expr {
+        ast::Expr::FnCall { args, .. } | ast::Expr::StaticMethodCall { args, .. } => args.iter().collect(),
+        ast::Expr::MethodCall { object, args, .. } => std::iter::once(&**object).chain(args.iter()).collect(),
+        ast::Expr::ArrayLiteral { elements, .. } | ast::Expr::TupleLiteral { elements, .. } => {
+            elements.iter().collect()
+        }
+        ast::Expr::StructLiteral { fields, .. } => fields.iter().map(|(_, e)| e).collect(),
+        ast::Expr::BinaryOp { left, right, op, .. } if !matches!(op, ast::BinOp::And | ast::BinOp::Or) => {
+            vec![&**left, &**right]
+        }
+        // Round D (OD-1): map literal entries in source order, key before value.
+        ast::Expr::MapLiteral { entries, .. } => entries.iter().flat_map(|(k, v)| [k, v]).collect(),
+        // Round D (OD-3): the base of `xs[i]` before an index that reassigns it.
+        ast::Expr::IndexAccess { object, index, .. } => vec![&**object, &**index],
+        // Round E (OE-1): interpolation parts in source order.
+        ast::Expr::InterpolatedString { parts, .. } => parts
+            .iter()
+            .filter_map(|p| match p {
+                ast::StringPart::Expr(e) => Some(&**e),
+                ast::StringPart::Literal(_) => None,
+            })
+            .collect(),
+        _ => return None,
+    };
+    // Round F (SWV-1): an operand consumed as a value (a literal component, an operator, or an
+    // argument the callee does not write) may be a deep copy; a receiver or an argument the
+    // callee writes in place must stay the caller's own value.
+    // Round G (SWV-4): a method receiver (position 0) or argument the method does not write is
+    // consumed as a value too; an in-place builtin's array (`push(xs, ..)`, `xs.sort()`) is not.
+    let in_place = |name: &str| {
+        matches!(name, "push" | "pop" | "sort" | "reverse" | "insert" | "remove" | "clear" | "swap" | "truncate")
+    };
+    let copy_ok = |i: usize| -> bool {
+        match expr {
+            ast::Expr::FnCall { callee, .. } => match callee.as_ref() {
+                ast::Expr::Identifier { name, .. } => {
+                    visible_local(ctx, name).is_none()
+                        && !(i == 0 && in_place(name))
+                        && wr_callee_writes(name).is_some_and(|w| !w.contains(&i))
+                }
+                _ => false,
+            },
+            ast::Expr::MethodCall { method, .. } => {
+                let known = KNOWN_METHODS.with(|k| k.borrow().contains(method.as_str()))
+                    || matches!(
+                        method.as_str(),
+                        "len" | "contains" | "starts_with" | "ends_with" | "trim" | "to_upper" | "to_lower" | "replace"
+                            | "split" | "join" | "substr" | "abs" | "to_string"
+                    );
+                known
+                    && !(i == 0 && in_place(method))
+                    && !PARAM_WRITES.with(|p| p.borrow().get(&format!(".{method}")).is_some_and(|w| w.contains(&i)))
+            }
+            ast::Expr::StaticMethodCall { type_name, method, .. } => !PARAM_WRITES.with(|p| {
+                let p = p.borrow();
+                p.get(&format!("{type_name}::{method}")).or_else(|| p.get(method.as_str())).is_some_and(|w| w.contains(&i))
+            }),
+            _ => true,
+        }
+    };
+    let mut pick = vec![false; ops.len()];
+    let mut copy = vec![false; ops.len()];
+    for i in 0..ops.len() {
+        let is_ident = matches!(ops[i], ast::Expr::Identifier { .. });
+        let root = match ops[i] {
+            ast::Expr::Identifier { name, .. } if !name.starts_with(EVAL_ORDER_PREFIX) => Some(name.as_str()),
+            // Round F (L3): a pure field read (`h.s`) whose root a later operand stores into.
+            ast::Expr::FieldAccess { .. } => pure_field_root(ops[i]),
+            // Round G (SWV-3): an element read (`ys[0]`, `h.v[i]`).
+            ast::Expr::IndexAccess { .. } => vcopy_place_root(ops[i]),
+            _ => None,
+        };
+        let Some(root) = root else { continue };
+        if root.starts_with(EVAL_ORDER_PREFIX) {
+            continue;
+        }
+        // Round G (SWV-1): a mutable global root is snapshotted like a local one, by value copy
+        // only (a whole reassignment of a global is already ordered).
+        let global = visible_local(ctx, root).is_none();
+        if global && !ctx.mutable_globals.contains_key(root) {
+            continue;
+        }
+        let mut later = HashSet::new();
+        let mut through = HashSet::new();
+        for e in &ops[i + 1..] {
+            assigned_in_expr(e, &mut later);
+            through.extend(write_roots_of(ctx, e));
+        }
+        if global {
+            // Round H (SWV-1): a later operand calling a function that writes the global.
+            let mut gw = HashSet::new();
+            let mut all = false;
+            for e in &ops[i + 1..] {
+                let (w, a) = global_writes_in(ctx, e);
+                gw.extend(w);
+                all |= a;
+            }
+            copy[i] = (through.contains(root) || all || gw.contains(root)) && copy_ok(i);
+            pick[i] = copy[i];
+            continue;
+        }
+        copy[i] = through.contains(root) && copy_ok(i);
+        // Every name the operand reads (an index variable a later operand reassigns too).
+        let mut names = HashSet::new();
+        vc_walk_expr(ops[i], &mut |x| {
+            if let ast::Expr::Identifier { name, .. } = x {
+                names.insert(name.clone());
+            }
+            true
+        });
+        pick[i] = copy[i]
+            || if is_ident {
+                !later.is_empty()
+            } else {
+                through.contains(root) || names.iter().any(|n| later.contains(n))
+            };
+    }
+    if !pick.iter().any(|p| *p) {
+        return None;
+    }
+    let mut vals: Vec<Option<ast::Expr>> = vec![None; ops.len()];
+    for i in 0..ops.len() {
+        if !pick[i] {
+            continue;
+        }
+        let e = ops[i].clone();
+        vals[i] = Some(if copy[i] {
+            let ty = match ops[i] {
+                ast::Expr::Identifier { name, .. } => visible_local(ctx, name)
+                    .map(|l| l.ty.clone())
+                    .or_else(|| ctx.mutable_globals.get(name.as_str()).map(|g| g.0.clone())),
+                _ => Some(infer_expr_type(ctx, ops[i])),
+            };
+            match ty {
+                Some(t) => vcopy_wrap(ctx, e, &t),
+                None => e,
+            }
+        } else {
+            e
+        });
+    }
+    let span = expr.span();
+    let mut stmts = Vec::new();
+    let mut k = 0usize;
+    let mut take = |e: &ast::Expr, i: usize, stmts: &mut Vec<ast::Stmt>| -> ast::Expr {
+        let Some(v) = vals[i].clone() else { return e.clone() };
+        let name = format!("{EVAL_ORDER_PREFIX}{k}");
+        k += 1;
+        stmts.push(ast::Stmt::Let { name: name.clone(), mutable: false, ty: None, value: Some(v), pattern: None, span });
+        ast::Expr::Identifier { name, span }
+    };
+    let rewritten = match expr {
+        ast::Expr::FnCall { callee, args, span } => ast::Expr::FnCall {
+            callee: callee.clone(),
+            args: args.iter().enumerate().map(|(i, a)| take(a, i, &mut stmts)).collect(),
+            span: *span,
+        },
+        ast::Expr::StaticMethodCall { type_name, method, args, span } => ast::Expr::StaticMethodCall {
+            type_name: type_name.clone(),
+            method: method.clone(),
+            args: args.iter().enumerate().map(|(i, a)| take(a, i, &mut stmts)).collect(),
+            span: *span,
+        },
+        ast::Expr::MethodCall { object, method, args, span } => {
+            let object = Box::new(take(object, 0, &mut stmts));
+            ast::Expr::MethodCall {
+                object,
+                method: method.clone(),
+                args: args.iter().enumerate().map(|(i, a)| take(a, i + 1, &mut stmts)).collect(),
+                span: *span,
+            }
+        }
+        ast::Expr::ArrayLiteral { elements, span } => ast::Expr::ArrayLiteral {
+            elements: elements.iter().enumerate().map(|(i, a)| take(a, i, &mut stmts)).collect(),
+            span: *span,
+        },
+        ast::Expr::TupleLiteral { elements, span } => ast::Expr::TupleLiteral {
+            elements: elements.iter().enumerate().map(|(i, a)| take(a, i, &mut stmts)).collect(),
+            span: *span,
+        },
+        ast::Expr::StructLiteral { name, fields, span } => ast::Expr::StructLiteral {
+            name: name.clone(),
+            fields: fields.iter().enumerate().map(|(i, (f, a))| (f.clone(), take(a, i, &mut stmts))).collect(),
+            span: *span,
+        },
+        ast::Expr::BinaryOp { left, right, op, span } => {
+            let left = Box::new(take(left, 0, &mut stmts));
+            ast::Expr::BinaryOp { left, right: right.clone(), op: *op, span: *span }
+        }
+        ast::Expr::MapLiteral { entries, span } => ast::Expr::MapLiteral {
+            entries: entries
+                .iter()
+                .enumerate()
+                .map(|(i, (k, v))| {
+                    let k2 = take(k, 2 * i, &mut stmts);
+                    (k2, take(v, 2 * i + 1, &mut stmts))
+                })
+                .collect(),
+            span: *span,
+        },
+        ast::Expr::IndexAccess { object, index, span } => {
+            let object = Box::new(take(object, 0, &mut stmts));
+            ast::Expr::IndexAccess { object, index: index.clone(), span: *span }
+        }
+        ast::Expr::InterpolatedString { parts, span } => {
+            let mut i = 0usize;
+            let parts = parts
+                .iter()
+                .map(|p| match p {
+                    ast::StringPart::Expr(e) => {
+                        let e2 = take(e, i, &mut stmts);
+                        i += 1;
+                        ast::StringPart::Expr(Box::new(e2))
+                    }
+                    lit => lit.clone(),
+                })
+                .collect();
+            ast::Expr::InterpolatedString { parts, span: *span }
+        }
+        _ => return None,
+    };
+    stmts.push(ast::Stmt::Expr { expr: rewritten, span });
+    Some(ast::Expr::Block { block: ast::Block { stmts, span }, span })
+}
+
+/// The statement form of `eval_order_rewrite` (see its use in `lower_stmt_inner`):
+/// the snapshot `let`s, then `stmt` with its value replaced by the rewritten one.
+fn eval_order_hoist(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> Option<Vec<ast::Stmt>> {
+    // Round F (SWV-2): `place = value` evaluates the value first, then the place (as Rust
+    // does). A value that assigns or writes a name the place uses (`h.v[0] = { h.v = [..]  s }`)
+    // is bound first, so the store lands in the place as the value left it -- for a field,
+    // tuple-element, nested or global base, as it already did for a local one.
+    if let ast::Stmt::Assign { target, op: ast::AssignOp::Assign, value, span } = stmt {
+        if !matches!(target, ast::Expr::Identifier { .. }) && !is_eval_order_name(value) {
+            let mut touched = HashSet::new();
+            assigned_in_expr(value, &mut touched);
+            touched.extend(write_roots_of(ctx, value));
+            // Round I (SWV-4): a call in the value that writes a mutable global the place uses
+            // (`G[0] = seta()` with `seta` doing `G = [..]`).
+            let (gw, all) = global_writes_in(ctx, value);
+            let mut tnames: Vec<String> = Vec::new();
+            vc_walk_expr(target, &mut |e| {
+                if let ast::Expr::Identifier { name, .. } = e {
+                    tnames.push(name.clone());
+                }
+                true
+            });
+            let uses = tnames.iter().any(|name| {
+                touched.contains(name)
+                    || ((all || gw.contains(name))
+                        && visible_local(ctx, name).is_none()
+                        && ctx.mutable_globals.contains_key(name))
+            });
+            if uses {
+                let name = format!("{EVAL_ORDER_PREFIX}rhs");
+                let span = *span;
+                return Some(vec![
+                    ast::Stmt::Let { name: name.clone(), mutable: false, ty: None, value: Some(value.clone()), pattern: None, span },
+                    ast::Stmt::Assign {
+                        target: target.clone(),
+                        op: ast::AssignOp::Assign,
+                        value: ast::Expr::Identifier { name, span },
+                        span,
+                    },
+                ]);
+            }
+        }
+    }
+    let value = match stmt {
+        ast::Stmt::Let { value: Some(v), .. } | ast::Stmt::Return { value: Some(v), .. } => v,
+        ast::Stmt::Assign { value, .. } => value,
+        _ => return None,
+    };
+    let ast::Expr::Block { block, .. } = eval_order_rewrite(ctx, value)? else { return None };
+    let mut stmts = block.stmts;
+    let Some(ast::Stmt::Expr { expr: v2, .. }) = stmts.pop() else { return None };
+    let mut s2 = stmt.clone();
+    match &mut s2 {
+        ast::Stmt::Let { value: Some(v), .. } | ast::Stmt::Return { value: Some(v), .. } => *v = v2,
+        ast::Stmt::Assign { value, .. } => *value = v2,
+        _ => return None,
+    }
+    stmts.push(s2);
+    Some(stmts)
+}
+
+/// Ownership rounds J / K (leak): the instance type for the join at `sp` (its condition /
+/// subject span) when the branches only gave the generic enum's template (`Ok(xs)` / `Err("e")`
+/// give bare `Result`), so the join's slot is the owned instance and is released. Candidates:
+/// the `let` annotation (`join_let_hint`), then the checker's type of the join itself, which
+/// covers every place a join lands (argument, field, assignment, `return`).
+fn take_join_let_hint(ctx: &mut LoweringContext, sp: kryos_errors::Span, ty: MirType) -> MirType {
+    let mut cands: Vec<MirType> = Vec::new();
+    if matches!(&ctx.join_let_hint, Some((hs, _)) if *hs == sp) {
+        if let Some((_, hint)) = ctx.join_let_hint.take() {
+            cands.push(hint);
+        }
+    }
+    let MirType::Enum(stub) = &ty else { return ty };
+    if !is_template_stub(ctx, &ty) {
+        return ty;
+    }
+    let prefix = format!("{stub}__");
+    for c in cands {
+        if matches!(&c, MirType::Enum(inst) if inst.starts_with(&prefix)) {
+            return c;
+        }
+    }
+    exported_join_type(ctx, sp, ty)
+}
+
+/// Ownership round K (leak): the checker's instance type of the `if` / `match` at `sp` (its
+/// condition / subject span) when `ty` is only the generic enum's template; else `ty`. The join's
+/// slot and every place that types the join (a call argument's temporary, a field) agree on it.
+fn exported_join_type(ctx: &mut LoweringContext, sp: kryos_errors::Span, ty: MirType) -> MirType {
+    let MirType::Enum(stub) = &ty else { return ty };
+    if !is_template_stub(ctx, &ty) {
+        return ty;
+    }
+    let key = kryos_types::TypeChecker::export_key(kryos_types::TypeChecker::JOIN_TYPE_FILE, sp);
+    let Some(te) = ctx.let_types.get(&key).cloned() else { return ty };
+    let c = ctx.resolve_type(&te);
+    if matches!(&c, MirType::Enum(inst) if inst.starts_with(&format!("{stub}__"))) {
+        return c;
+    }
+    ty
+}
+
+/// Ownership round K (MS-1): a runtime panic for a `-> !` body that reached its end (the checker
+/// rejects `return` in one; this catches a body that simply falls off).
+fn emit_never_returned_panic(ctx: &mut LoweringContext, fname: &str) {
+    let sink = ctx.alloc_temp(MirType::Void);
+    ctx.emit(Instruction::Assign {
+        dest: sink,
+        value: RValue::Call {
+            func: "panic".to_string(),
+            args: vec![Operand::Constant(Constant::Str(format!(
+                "function `{fname}` is declared `-> !` but returned"
+            )))],
+        },
+    });
+}
+
+/// Ownership round J: a runtime panic for a value-returning body that reached its end without a
+/// value (the checker rejects every such path it can see; this is the backstop).
+fn emit_missing_return_panic(ctx: &mut LoweringContext, fname: &str) {
+    let sink = ctx.alloc_temp(MirType::Void);
+    ctx.emit(Instruction::Assign {
+        dest: sink,
+        value: RValue::Call {
+            func: "panic".to_string(),
+            args: vec![Operand::Constant(Constant::Str(format!(
+                "function `{fname}` ended without returning a value"
+            )))],
+        },
+    });
+}
+
+/// Round F (L1 / L2): `l` is an unnamed temp whose value -- directly, or through plain copies of
+/// other unnamed temps in this block (nested value blocks) -- was built by a tuple / enum
+/// constructor that nothing else owns; returns the constructor's temp.
+fn fresh_ctor_root(ctx: &LoweringContext, l: LocalId) -> Option<LocalId> {
+    let mut cur = l;
+    for _ in 0..16 {
+        if !ctx.locals.iter().any(|x| x.id == cur && x.name.is_none()) {
+            return None;
+        }
+        let v = ctx.current_instructions.iter().rev().find_map(|i| match i {
+            Instruction::Assign { dest, value } if *dest == cur => Some(value),
+            _ => None,
+        })?;
+        match v {
+            RValue::EnumVariant { .. } | RValue::Tuple(_) => return Some(cur),
+            // Round G (leak): a value copy (`{ let u = mk(i)  vcopy(u) }`) is fresh too.
+            RValue::Call { func, .. } if func.starts_with(VCOPY_PREFIX) => return Some(cur),
+            RValue::Use(Operand::Local(p)) => cur = *p,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Ownership round H (leak): every assignment to the hidden result slot `l` (in this function's
+/// blocks so far) hands it an owned value -- a user function's result, a value copy, a struct
+/// clone, or a copy of a place immediately shared (`share_fn`, e.g. `kryos_struct_share`).
+fn slot_defs_all_owned(ctx: &LoweringContext, l: LocalId) -> bool {
+    slot_defs_owned_by(ctx, l, "kryos_struct_share")
+}
+
+fn slot_defs_owned_by(ctx: &LoweringContext, l: LocalId, share_fn: &str) -> bool {
+    let mut n = 0usize;
+    let lists = ctx.blocks.iter().map(|b| &b.instructions).chain(std::iter::once(&ctx.current_instructions));
+    for ins in lists {
+        for (k, i) in ins.iter().enumerate() {
+            let Instruction::Assign { dest, value } = i else { continue };
+            if *dest != l {
+                continue;
+            }
+            n += 1;
+            let ok = match value {
+                RValue::Call { func, .. } => {
+                    func.starts_with(VCOPY_PREFIX)
+                        || func == "__kryos_struct_index_clone"
+                        || func == "__kryos_enum_index_clone"
+                        || !(func.starts_with("kryos_") || func.starts_with("__kryos"))
+                }
+                RValue::Use(Operand::Local(_)) => ins.get(k + 1).is_some_and(|nx| {
+                    matches!(nx, Instruction::Assign { value: RValue::Call { func, args }, .. }
+                        if func == share_fn && matches!(args.first(), Some(Operand::Local(x)) if *x == l))
+                }),
+                // Round I (leak): a constructor built into the slot (`Some([k])`, `(xs, 6)`)
+                // owns its payload, like `fresh_ctor_root`.
+                RValue::EnumVariant { .. } | RValue::Tuple(_) => true,
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    n > 0
+}
+
+/// Round G (leak): `v` is a value block whose tail is a local the block itself declares
+/// (`{ let t = mk(i)  t }`), moved out as the block's value (`take_tail_identifier`), and `l`
+/// is that local: the value's one reference is `l`'s, and nothing else releases it.
+fn block_moves_own_local(ctx: &LoweringContext, v: &ast::Expr, l: LocalId) -> bool {
+    let ast::Expr::Block { block, .. } = v else { return false };
+    let Some(ast::Stmt::Expr { expr: ast::Expr::Identifier { name, .. }, .. }) = block.stmts.last() else {
+        return false;
+    };
+    block.stmts[..block.stmts.len() - 1]
+        .iter()
+        .any(|s| matches!(s, ast::Stmt::Let { name: n, pattern: None, .. } if n == name))
+        && ctx.dropped_locals.contains(&l.0)
+        && ctx.locals.iter().any(|x| x.id == l && x.name.as_deref() == Some(name.as_str()))
+}
+
+/// The unnamed temp `l` is a plain copy of (through a chain in this block): `l` itself when it
+/// is not such a copy. A named local ends the chain.
+fn unnamed_use_root(ctx: &LoweringContext, l: LocalId, chain: &mut Vec<LocalId>) -> LocalId {
+    let mut cur = l;
+    for _ in 0..16 {
+        let def = ctx.current_instructions.iter().rev().find_map(|i| match i {
+            Instruction::Assign { dest, value } if *dest == cur => Some(value),
+            _ => None,
+        });
+        match def {
+            Some(RValue::Use(Operand::Local(p))) if ctx.locals.iter().any(|x| x.id == *p && x.name.is_none()) => {
+                chain.push(cur);
+                cur = *p
+            }
+            _ => break,
+        }
+    }
+    cur
+}
+
+/// `v` is an `if` / `match` value (also inside single-value blocks, `{ { if c { .. } else { .. } } }`)
+/// every branch of which hands its result slot an owned value.
+fn fresh_branch_value(ctx: &LoweringContext, v: &ast::Expr) -> bool {
+    let v = strip_value_blocks(v);
+    let branchy = match v {
+        ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. } => true,
+        ast::Expr::Block { block, .. } => {
+            matches!(block.stmts.as_slice(), [ast::Stmt::If { else_block: Some(_), .. }])
+        }
+        _ => false,
+    };
+    branchy && branch_value_is_fresh_in(v, &ctx.enum_defs, &|x| is_value_read(ctx, x))
+}
+
+/// `e` without single-value block wrappers (`{ { if c { a } else { b } } }` is the `if`).
+fn strip_value_blocks(mut e: &ast::Expr) -> &ast::Expr {
+    while let ast::Expr::Block { block, .. } = e {
+        match block.stmts.as_slice() {
+            [ast::Stmt::Expr { expr, .. }] => e = expr,
+            _ => break,
+        }
+    }
+    e
+}
+
+fn is_eval_order_name(e: &ast::Expr) -> bool {
+    matches!(e, ast::Expr::Identifier { name, .. } if name.starts_with(EVAL_ORDER_PREFIX))
+}
+
+/// The root name of a pure field read (`h.s`, `g.h.v`); None for anything else.
+fn pure_field_root(e: &ast::Expr) -> Option<&str> {
+    match e {
+        ast::Expr::FieldAccess { object, .. } => match object.as_ref() {
+            ast::Expr::Identifier { name, .. } => Some(name.as_str()),
+            o => pure_field_root(o),
+        },
+        _ => None,
+    }
+}
+
+/// Every name `e` writes in place (an index / field store, `push`, a call that writes that
+/// argument, a closure local of this function whose body writes it), from the write-summary
+/// walk; the walk's scratch state is left as it was.
+fn write_roots_of(ctx: &LoweringContext, e: &ast::Expr) -> HashSet<String> {
+    let saved = LOCAL_FN_WRITES.with(|p| std::mem::replace(&mut *p.borrow_mut(), ctx.closure_writes.clone()));
+    let saved_capw = LOCAL_FN_CAPW.with(|p| std::mem::replace(&mut *p.borrow_mut(), ctx.closure_capw.clone()));
+    let mut out = HashSet::new();
+    wr_expr(e, &mut out);
+    LOCAL_FN_WRITES.with(|p| *p.borrow_mut() = saved);
+    LOCAL_FN_CAPW.with(|p| *p.borrow_mut() = saved_capw);
+    out
+}
+
 fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
+    // A value stored into a literal or pushed is a value copy when the rule
+    // says so (finish item A20 family, see `vcopy_rewrite_stmt`).
+    if let Some(e2) = vcopy_rewrite_expr(ctx, expr) {
+        return lower_expr_to_rvalue(ctx, &e2);
+    }
+    // Operands are evaluated left to right (ownership round C, OC-1 / OC-2).
+    if let Some(e2) = eval_order_rewrite(ctx, expr) {
+        return lower_expr_to_rvalue(ctx, &e2);
+    }
+    // `pop(u.0)` / `push(u.0.arr, v)` as a value (finish item A20).
+    if let ast::Expr::FnCall { callee, args, span } = expr {
+        if a20_mutating_builtin(ctx, callee, args) {
+            if let Some(op) = lower_tuple_path_call(ctx, callee, args, *span, false) {
+                return RValue::Use(op);
+            }
+        }
+    }
     match expr {
         ast::Expr::IntLiteral { value, .. } => RValue::ConstInt(*value),
         ast::Expr::FloatLiteral { value, .. } => RValue::ConstFloat(*value),
@@ -14524,9 +23773,14 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     return RValue::Use(Operand::Local(local));
                 }
             }
-            // Immutable constant: inline its value expression at the use site.
+            // Immutable constant: inline its value expression at the use site, as its type.
             if !is_local {
-                if let Some((_, const_expr)) = ctx.const_defs.get(name.as_str()).cloned() {
+                if let Some((ty, const_expr)) = ctx.const_defs.get(name.as_str()).cloned() {
+                    if const_needs_typed_use(&ty) {
+                        if let Some(op) = lower_const_use(ctx, name) {
+                            return RValue::Use(op);
+                        }
+                    }
                     return lower_expr_to_rvalue(ctx, &const_expr);
                 }
             }
@@ -14648,16 +23902,35 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 return RValue::Use(Operand::Local(result));
             }
 
-            // Array concatenation: a + b → kryos_array_concat(a, b)
+            // Array concatenation: a new array with its own reference to every
+            // element; the operands keep theirs (ledger Z28).
             if *op == ast::BinOp::Add {
                 let lty = infer_expr_type(ctx, left);
                 let rty = infer_expr_type(ctx, right);
-                if matches!((&lty, &rty), (MirType::Array(_, _), MirType::Array(_, _))) {
-                    let lhs = lower_expr_to_operand(ctx, left);
-                    let rhs = lower_expr_to_operand(ctx, right);
+                if let (MirType::Array(elem, _), MirType::Array(_, _)) = (&lty, &rty) {
+                    let kind = array_elem_dup_kind(elem);
+                    // Elements the value-copy rule copies (arrays, structs,
+                    // tuples) are copied out of a named operand: the result is
+                    // a new value, and sharing them let `b[0][0] = 9` on
+                    // `let mut b = a + a` write into `a` (ledger Z28b). The
+                    // assigned variable itself (`xs = xs + ..`) is released
+                    // right after, so its elements move over uncopied.
+                    let copy_elems = vcopy_ty(ctx, &vcopy_norm(elem));
+                    let operand = |ctx: &mut LoweringContext, e: &ast::Expr, ty: &MirType| -> ast::Expr {
+                        let is_target = matches!(e, ast::Expr::Identifier { name, .. }
+                            if ctx.concat_assign_target.as_deref() == Some(name.as_str()));
+                        if copy_elems && !is_target && vcopy_is_place(ctx, e) {
+                            vcopy_wrap(ctx, e.clone(), ty)
+                        } else {
+                            e.clone()
+                        }
+                    };
+                    let (left_e, right_e) = (operand(ctx, left, &lty), operand(ctx, right, &rty));
+                    let lhs = lower_expr_to_operand(ctx, &left_e);
+                    let rhs = lower_expr_to_operand(ctx, &right_e);
                     return RValue::Call {
-                        func: "kryos_array_concat".to_string(),
-                        args: vec![lhs, rhs],
+                        func: "kryos_array_concat_owned".to_string(),
+                        args: vec![lhs, rhs, Operand::Constant(Constant::Int(kind))],
                     };
                 }
             }
@@ -14669,6 +23942,24 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             // falling into the generic scalar BinOp path below.
             if matches!(op, ast::BinOp::Eq | ast::BinOp::Neq) {
                 let lty = infer_expr_type(ctx, left);
+                // G4 round 25: `==` on two `dyn` values (through a generic `T`, a
+                // struct field or a stdlib helper; the checker rejects the direct
+                // form) compared box addresses. Fail loud instead.
+                if matches!(lty, MirType::DynTrait(_)) {
+                    let _ = lower_expr_to_operand(ctx, left);
+                    let _ = lower_expr_to_operand(ctx, right);
+                    let sink = ctx.alloc_temp(MirType::Void);
+                    ctx.emit(Instruction::Assign {
+                        dest: sink,
+                        value: RValue::Call {
+                            func: "panic".to_string(),
+                            args: vec![Operand::Constant(Constant::Str(
+                                "`dyn` values cannot be compared; compare what their trait methods return".to_string(),
+                            ))],
+                        },
+                    });
+                    return RValue::Use(Operand::Constant(Constant::Bool(false)));
+                }
                 let helper_name = match &lty {
                     MirType::Struct(name) => Some(ensure_struct_eq_helper(ctx, name)),
                     MirType::Enum(name) => Some(ensure_enum_eq_helper(ctx, name)),
@@ -14763,6 +24054,25 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
         }
 
         ast::Expr::UnaryOp { op, operand, .. } => {
+            // A negated integer literal is a constant (the checker already
+            // range-checked it): `-9223372036854775808` must not reach the
+            // trapping runtime negation of its i64::MIN-wrapped magnitude.
+            if let (ast::UnOp::Neg, ast::Expr::IntLiteral { value, .. }) = (op, operand.as_ref()) {
+                return RValue::Use(Operand::Constant(Constant::Int(value.wrapping_neg())));
+            }
+            // `-1 as u8` parses as `-(1 as u8)` but is the narrow constant `(-1) as u8`
+            // (the checker folds it that way, documented: `(-129 as i8)` is 127), so it
+            // is the cast of the negated literal, never a trapping runtime negation.
+            if let (ast::UnOp::Neg, ast::Expr::Cast { expr: inner_e, ty, span }) = (op, operand.as_ref()) {
+                if let ast::Expr::IntLiteral { value, span: lsp } = inner_e.as_ref() {
+                    let folded = ast::Expr::Cast {
+                        expr: Box::new(ast::Expr::IntLiteral { value: value.wrapping_neg(), span: *lsp }),
+                        ty: ty.clone(),
+                        span: *span,
+                    };
+                    return lower_expr_to_rvalue(ctx, &folded);
+                }
+            }
             let inner = lower_expr_to_operand(ctx, operand);
             RValue::UnOp {
                 op: lower_unop(*op),
@@ -14793,6 +24103,55 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 }
             };
 
+            // A visible local or parameter of function type shadows every
+            // builtin of its name (the checker typed the call as that value), so
+            // it is called before any by-name builtin lowering below: a closure
+            // `let range = |a, b| [..]` or `let keys = |m| [..]` was lowered as
+            // the builtin, typed by the closure (an integer became an array
+            // handle: G4 round 8).
+            if visible_local(ctx, &func_name).is_some_and(|l| matches!(l.ty, MirType::Function { .. })) {
+                return lower_local_fn_value_call(ctx, &func_name, args);
+            }
+            // ... and so does a module-level `let` holding a function value
+            // (`let wrapping_sub = |x, y| [0]` at top level, G4 round 9).
+            if global_fn_value_ret(ctx, &func_name).is_some() {
+                let callee_op = lower_expr_to_operand(ctx, callee);
+                let mir_args: Vec<Operand> = args.iter().map(|a| lower_expr_to_operand(ctx, a)).collect();
+                return RValue::CallIndirect { callee: callee_op, args: mir_args };
+            }
+
+            // `pop` of an empty array returns 0; for an element that is a
+            // struct / tuple / enum box that is a null handle the next field
+            // read dereferences (rc 139, G4 round 8). Those pops panic on an
+            // empty array instead (a scalar keeps the documented 0). Round 9:
+            // a map / array / function element is a null handle too (a write
+            // into the popped map was silently lost, a call segfaulted).
+            if func_name == "pop"
+                && args.len() == 1
+                && !ctx.user_fn_names.contains("pop")
+                && !ctx.cur_fn_name.starts_with("__kryos_popne_")
+            {
+                if let MirType::Array(elem, _) = infer_expr_type(ctx, &args[0]) {
+                    if matches!(
+                        elem.as_ref(),
+                        MirType::Struct(_)
+                            | MirType::Tuple(_)
+                            | MirType::Enum(_)
+                            | MirType::Map { .. }
+                            | MirType::Array(..)
+                            | MirType::Function { .. }
+                    ) {
+                        let helper = ensure_pop_nonempty_helper(ctx, &MirType::Array(elem.clone(), None));
+                        let call = ast::Expr::FnCall {
+                            callee: Box::new(ast::Expr::Identifier { name: helper, span: args[0].span() }),
+                            args: args.clone(),
+                            span: args[0].span(),
+                        };
+                        return lower_expr_to_rvalue(ctx, &call);
+                    }
+                }
+            }
+
             // Cooperative async executor surface. `coop_spawn(taskExpr)` is a
             // dedicated form (it must NOT eagerly evaluate its argument), so we
             // intercept it before the generic call path. It evaluates to the
@@ -14800,6 +24159,15 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             if func_name == "coop_spawn" && args.len() == 1 {
                 lower_coop_spawn(ctx, &args[0]);
                 return RValue::Use(Operand::Constant(Constant::Int(0)));
+            }
+
+            // v1.4 integer-arithmetic builtins at the operands' own width:
+            // `wrapping_*` / `saturating_*` / `*_overflows` (see kryos_int_arith).
+            if args.len() == 2
+                && int_arith_builtin_kind(&func_name).is_some()
+                && !ctx.user_fn_names.contains(func_name.as_str())
+            {
+                return lower_int_arith_builtin(ctx, &func_name, args);
             }
 
             // The builtin `assert_eq(a, b)` compares the two values' STRING
@@ -14856,6 +24224,28 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                         stmts: vec![ast::Stmt::Expr { expr: e, span }],
                         span,
                     };
+                    // G4 round 5: two unequal values can format to the same
+                    // text (a type's own `to_string`); the mismatch branch then
+                    // marks the left text so the string comparison still fails.
+                    let differs = ast::Expr::IfExpr {
+                        condition: Box::new(ast::Expr::BinaryOp {
+                            op: ast::BinOp::Eq,
+                            left: Box::new(ts(&args[0])),
+                            right: Box::new(ts(&args[1])),
+                            span,
+                        }),
+                        then_branch: tail(ast::Expr::BinaryOp {
+                            op: ast::BinOp::Add,
+                            left: Box::new(ts(&args[0])),
+                            right: Box::new(ast::Expr::StringLiteral {
+                                value: " (unequal values with the same text)".to_string(),
+                                span,
+                            }),
+                            span,
+                        }),
+                        else_branch: Some(tail(ts(&args[0]))),
+                        span,
+                    };
                     let left = ast::Expr::IfExpr {
                         condition: Box::new(ast::Expr::BinaryOp {
                             op: ast::BinOp::Eq,
@@ -14864,7 +24254,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                             span,
                         }),
                         then_branch: tail(ts(&args[1])),
-                        else_branch: Some(tail(ts(&args[0]))),
+                        else_branch: Some(tail(differs)),
                         span,
                     };
                     // The two formatted strings are hidden `let`s too, so
@@ -14886,8 +24276,10 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                         );
                         ast::Expr::Identifier { name: hidden, span }
                     };
+                    let hidden = hide_shadows(ctx);
                     let shown_left = bind(ctx, left);
                     let shown_right = bind(ctx, ts(&args[1]));
+                    restore_shadows(ctx, hidden);
                     let rewritten = ast::Expr::FnCall {
                         callee: Box::new(ast::Expr::Identifier { name: "assert_eq".to_string(), span }),
                         args: vec![shown_left, shown_right],
@@ -14895,6 +24287,68 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     };
                     return lower_expr_to_rvalue(ctx, &rewritten);
                 }
+            }
+
+            // `println(r)` of a `Result` / `Option` VALUE printed the handle of the
+            // enum as a number on both backends (the backends stringify only
+            // scalars). Print its string form instead, exactly what
+            // `println(to_string(r))` prints.
+            if matches!(func_name.as_str(), "println" | "print" | "eprintln" | "eprint")
+                && args.len() == 1
+                && matches!(
+                    infer_expr_type(ctx, &args[0]),
+                    MirType::Enum(ref n)
+                        if n == "Result" || n == "Option"
+                            || n.starts_with("Result___") || n.starts_with("Option___")
+                ) || matches!(func_name.as_str(), "println" | "print" | "eprintln" | "eprint")
+                && args.len() == 1
+                // G3-N9: an array, tuple or map printed directly printed its
+                // address; it prints its contents, as interpolation does.
+                // G4 round 7: so does a struct or enum value (the JIT printed
+                // its address, AOT its first field). An actor is a handle.
+                && match infer_expr_type(ctx, &args[0]) {
+                    MirType::Array(..) | MirType::Tuple(..) | MirType::Map { .. } => true,
+                    MirType::Struct(n) => !ctx.actor_defs.contains_key(&n),
+                    MirType::Enum(_) => true,
+                    // G4 round 28: a `dyn` printed its box address.
+                    MirType::DynTrait(_) => true,
+                    _ => false,
+                }
+            {
+                // Synthesized nodes get a span no source expression has: the
+                // exported-type map is keyed by (start, end), so the argument's own
+                // span would read its type back as the type of the `to_string(..)`
+                // call and re-enter this rewrite forever.
+                let span = kryos_errors::Span::new(0, u32::MAX - 9, u32::MAX - 8);
+                // The argument is the program's own expression: evaluate it
+                // first, with program functions visible; only the generated
+                // `to_string` resolves to the builtin.
+                let hidden_arg = format!("__print_arg_{}", ctx.locals.len());
+                lower_stmt(
+                    ctx,
+                    &ast::Stmt::Let {
+                        name: hidden_arg.clone(),
+                        mutable: false,
+                        ty: None,
+                        value: Some(args[0].clone()),
+                        pattern: None,
+                        span: args[0].span(),
+                    },
+                );
+                let shown = ast::Expr::FnCall {
+                    callee: Box::new(ast::Expr::Identifier { name: "to_string".to_string(), span }),
+                    args: vec![ast::Expr::Identifier { name: hidden_arg, span }],
+                    span,
+                };
+                let rewritten = ast::Expr::FnCall {
+                    callee: callee.clone(),
+                    args: vec![shown],
+                    span,
+                };
+                let hidden = hide_shadows(ctx);
+                let r = lower_expr_to_rvalue(ctx, &rewritten);
+                restore_shadows(ctx, hidden);
+                return r;
             }
 
             // `to_string(aggregate)` has no string representation and printed a
@@ -14905,7 +24359,13 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             // and the generic-monomorphized case. A user `to_string` METHOD is
             // called via `x.to_string()` (a MethodCall, a different path) and is
             // unaffected -- only the free-function builtin is intercepted.
-            if func_name == "to_string" && args.len() == 1 {
+            if func_name == "to_string"
+                && args.len() == 1
+                && {
+                    let aty = infer_expr_type(ctx, &args[0]);
+                    !program_fn_takes(ctx, "to_string", &aty)
+                }
+            {
                 let aty = infer_expr_type(ctx, &args[0]);
                 // A char is stored as its i64 code point; to_string must produce
                 // the CHARACTER (via char_from), not the numeric code -- the
@@ -14979,6 +24439,10 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     MirType::Tuple(_) => Some("<tuple>".to_string()),
                     MirType::Map { .. } => Some("<map>".to_string()),
                     MirType::Function { .. } => Some("<fn>".to_string()),
+                    // G4 round 25: a `dyn` (also reached through a generic `T`, or
+                    // inside a container / field the fmt helper walks) printed
+                    // its box address.
+                    MirType::DynTrait(t) => Some(format!("<dyn {t}>")),
                     _ => None,
                 };
                 if let Some(ph) = placeholder {
@@ -15057,6 +24521,21 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                             // init for Array/Map. Field words: struct = field
                             // count, enum = 1 (tag) + max payload fields,
                             // tuple = element count.
+                            // G4 round 9: a zeroed box is not a zero VALUE: a
+                            // struct's array field was a null handle (pushes
+                            // into it were lost) and an enum's zero tag read
+                            // as its first variant with a null payload
+                            // (`Some(null)`, a segfault on the field read).
+                            // Build the type's zero value instead.
+                            Some(ref t @ (MirType::Struct(_) | MirType::Enum(_) | MirType::Tuple(_)))
+                                if actor_zero_value_expr(ctx, t, 0).is_some() =>
+                            {
+                                let e = actor_zero_value_expr(ctx, t, 0).expect("checked");
+                                let op = lower_expr_to_operand(ctx, &e);
+                                let tmp = ctx.alloc_temp(t.clone());
+                                ctx.emit(Instruction::Assign { dest: tmp, value: RValue::Use(op) });
+                                Operand::Local(tmp)
+                            }
                             Some(MirType::Struct(ref sn)) | Some(MirType::Enum(ref sn)) => {
                                 let words = if let Some(fs) = ctx.struct_defs.get(sn) {
                                     fs.len().max(1)
@@ -15190,7 +24669,8 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             ) && !args.is_empty()
             {
                 let obj_ty = infer_expr_type(ctx, &args[0]);
-                if let MirType::Map { key, .. } = &obj_ty {
+                let shadowed = program_fn_takes(ctx, &func_name, &obj_ty);
+                if let (MirType::Map { key, .. }, false) = (&obj_ty, shadowed) {
                     let key_is_str = matches!(key.as_ref(), MirType::Str);
                     let rt = match func_name.as_str() {
                         "contains" | "map_has" => {
@@ -15204,8 +24684,13 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                         }
                         _ => unreachable!(),
                     };
-                    let mir_args: Vec<Operand> =
-                        args.iter().map(|a| lower_expr_to_operand(ctx, a)).collect();
+                    let mir_args: Vec<Operand> = args
+                        .iter()
+                        .map(|a| {
+                            
+                            lower_expr_to_operand(ctx, a)
+                        })
+                        .collect();
                     return RValue::Call {
                         func: rt.to_string(),
                         args: mir_args,
@@ -15241,8 +24726,13 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                         _ => Some("kryos_array_contains"),
                     };
                     if let Some(rt) = rt {
-                        let mut mir_args: Vec<Operand> =
-                            args.iter().map(|a| lower_expr_to_operand(ctx, a)).collect();
+                        let mut mir_args: Vec<Operand> = args
+                            .iter()
+                            .map(|a| {
+                                
+                                lower_expr_to_operand(ctx, a)
+                            })
+                            .collect();
                         // The runtime compares full i64 slots. A narrow needle
                         // (`x: u8 = 200`) reaches the i64 param with undefined
                         // or sign-extended upper bits on the JIT and AOT, so
@@ -15317,35 +24807,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     // is `__lambda_N`).
                     || ctx.closure_locals.contains_key(&func_name);
                 if is_fn_local {
-                    // If this local is a tracked closure with captures,
-                    // emit a direct call with captures prepended.
-                    let shortcut_stale = ctx.closure_local_ids.get(&func_name).is_some_and(|&lid| {
-                        find_local_by_name(ctx, &func_name).map(|l| l.0) != Some(lid)
-                    });
-                    if let Some((real_func, capture_ops)) = ctx
-                        .closure_locals
-                        .get(&func_name)
-                        .cloned()
-                        .filter(|_| !shortcut_stale)
-                    {
-                        let mut mir_args: Vec<Operand> = capture_ops;
-                        for a in args {
-                            mir_args.push(lower_expr_to_operand(ctx, a));
-                        }
-                        return RValue::Call {
-                            func: real_func,
-                            args: mir_args,
-                        };
-                    }
-
-                    let callee_local = find_local_by_name(ctx, &func_name)
-                        .expect("internal: indirect call callee local not found");
-                    let mir_args: Vec<Operand> =
-                        args.iter().map(|a| lower_expr_to_operand(ctx, a)).collect();
-                    return RValue::CallIndirect {
-                        callee: Operand::Local(callee_local),
-                        args: mir_args,
-                    };
+                    return lower_local_fn_value_call(ctx, &func_name, args);
                 }
             }
 
@@ -15368,7 +24830,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                                 .iter()
                                 .any(|x| x.id == *l && x.name.is_none() && is_owned_struct_ty(ctx, &x.ty));
                             if owned_struct && struct_value_owned(ctx, a) {
-                                ctx.owned_slot_temps.insert(l.0);
+                                ctx.own.owned_temps.insert(l.0);
                             }
                         }
                     }
@@ -15458,6 +24920,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                                 // Emit MakeTraitObject to wrap the struct into a fat pointer.
                                 let tmp = ctx.alloc_temp(MirType::DynTrait(trait_name.clone()));
                                 let owns_data = dyn_owns_data(ctx, concrete_type);
+                                note_dyn_instance(ctx, concrete_type, trait_name);
                                 ctx.emit(Instruction::Assign {
                                     dest: tmp,
                                     value: RValue::MakeTraitObject {
@@ -15601,8 +25064,18 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                                 tmp
                             }
                         };
-                        let send_args: Vec<Operand> =
-                            args.iter().map(|a| lower_expr_to_operand(ctx, a)).collect();
+                        // G4 round 7: a message is a SNAPSHOT. The handler
+                        // runs on the actor's thread while the sender goes on;
+                        // a shared `[[str]]` let the sender replace an inner
+                        // element the handler was reading (use-after-free).
+                        let send_args: Vec<Operand> = args
+                            .iter()
+                            .map(|a| {
+                                let ty = infer_expr_type(ctx, a);
+                                let copied = snap_wrap(ctx, a.clone(), &ty);
+                                lower_expr_to_operand(ctx, &copied)
+                            })
+                            .collect();
                         // The handler runs after this frame may have dropped
                         // its arguments (`a.take(s)` then `s` dropped: the
                         // JIT handler segfaulted). Give the message its own
@@ -15948,7 +25421,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 .map(|e| {
                     let before = ctx.partial_moved_locals.clone();
                     let op = lower_expr_to_operand(ctx, e);
-                    if retain_or_move_literal_element(ctx, e, &op) {
+                    if literal_element_is_user_call(ctx, e) || retain_or_move_literal_element(ctx, e, &op) {
                         let added: Vec<u32> =
                             ctx.partial_moved_locals.difference(&before).copied().collect();
                         for a in added {
@@ -15967,7 +25440,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 .map(|e| {
                     let before = ctx.partial_moved_locals.clone();
                     let op = lower_expr_to_operand(ctx, e);
-                    if retain_or_move_literal_element(ctx, e, &op) {
+                    if literal_element_is_user_call(ctx, e) || retain_or_move_literal_element(ctx, e, &op) {
                         let added: Vec<u32> =
                             ctx.partial_moved_locals.difference(&before).copied().collect();
                         for a in added {
@@ -16156,7 +25629,19 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             }
         }
 
-        ast::Expr::FieldAccess { object, field, .. } => {
+        ast::Expr::FieldAccess { object, field, span } => {
+            // `(*h).f` of a shared handle is the auto-deref path `h.f`: a read
+            // of one field through the arc, no copy of the whole value.
+            if let ast::Expr::Deref { inner: dinner, .. } = object.as_ref() {
+                if matches!(infer_expr_type(ctx, dinner), MirType::Shared(_)) {
+                    let through = ast::Expr::FieldAccess {
+                        object: dinner.clone(),
+                        field: field.clone(),
+                        span: *span,
+                    };
+                    return lower_expr_to_rvalue(ctx, &through);
+                }
+            }
             // Check if this is an enum variant construction (e.g., `Color.Red`).
             if let ast::Expr::Identifier { name, .. } = object.as_ref() {
                 if let Some(variants) = ctx.enum_defs.get(name.as_str()) {
@@ -16218,7 +25703,49 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             }
 
             let obj_ty = infer_expr_type(ctx, object);
+            // Ownership round S (leak L2): the intermediate read of a place chain
+            // (`o.h` in `o.h.a`, `o.h.n`) is not a move out of `o` when the final
+            // field is a copy or a retained str / array / map read; its mark
+            // suppressed `o`'s drop (`o.h.n = len(o.h.a)` kept all of `o`).
+            let chain_read = matches!(object.as_ref(), ast::Expr::FieldAccess { .. }) && {
+                let mut root = object.as_ref();
+                while let ast::Expr::FieldAccess { object: inner, .. } = root {
+                    root = inner.as_ref();
+                }
+                let fty = match &obj_ty {
+                    MirType::Struct(sn) => ctx
+                        .struct_defs
+                        .get(sn.as_str())
+                        .and_then(|fs| fs.iter().find(|(n, _)| n == field.as_str()).map(|(_, t)| t.clone())),
+                    _ => None,
+                };
+                matches!(root, ast::Expr::Identifier { .. })
+                    && fty.is_some_and(|t| {
+                        matches!(t, MirType::Str | MirType::Array(_, _) | MirType::Map { .. }) || is_copy_type(ctx, &t)
+                    })
+            };
+            let partial_before_chain = chain_read.then(|| ctx.partial_moved_locals.clone());
             let obj = lower_expr_to_operand(ctx, object);
+            if let Some(before) = partial_before_chain {
+                ctx.partial_moved_locals = before;
+            }
+
+            // A field read off an if / match whose every branch hands the
+            // hidden result slot a fresh struct (A17): the operand copy of that
+            // slot is an OWNED temporary exactly like the result of a call
+            // (`mkp(i).name`), which the statement-end temp drop already
+            // releases. Registering it is the whole rule; every consumer of the
+            // read (a call argument, a condition, a `let`, a field store, a
+            // short-circuit operand, ...) then follows the call-result path
+            // instead of each needing its own release of the slot.
+            if matches!(object.as_ref(), ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
+                && is_owned_struct_ty(ctx, &obj_ty)
+                && struct_value_owned(ctx, object)
+            {
+                if let Operand::Local(l) = &obj {
+                    ctx.own.owned_temps.insert(l.0);
+                }
+            }
 
             // Partial-move tracking: if a non-copy field is moved out of a
             // non-@copy struct local, mark the source local so scope cleanup
@@ -16248,6 +25775,11 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                                         // dyn_own retains a trait object read
                                         // out of a field.
                                         | MirType::DynTrait(_)
+                                        // shared_own retains a `shared` handle
+                                        // read out of a field: the reader owns
+                                        // a reference of its own, the struct
+                                        // keeps and drops the one it holds.
+                                        | MirType::Shared(_)
                                 );
                                 if !is_copy_type(ctx, &field_ty) && !retained_read {
                                     ctx.partial_moved_locals.insert(source_id.0);
@@ -16468,14 +26000,14 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
 
         ast::Expr::Deref { inner, .. } => {
             // *x → load from reference
+            if let Some(owned) = lower_shared_deref_owned(ctx, inner) {
+                return RValue::Use(owned);
+            }
             let inner_op = lower_expr_to_operand(ctx, inner);
             RValue::Deref { operand: inner_op }
         }
 
-        ast::Expr::SharedExpr { inner, .. } => {
-            let inner_op = lower_expr_to_operand(ctx, inner);
-            RValue::ArcAlloc { inner: inner_op }
-        }
+        ast::Expr::SharedExpr { inner, .. } => lower_arc_alloc(ctx, inner),
 
         ast::Expr::Cast { expr, ty, .. } => {
             let inner = lower_expr_to_operand(ctx, expr);
@@ -16509,8 +26041,29 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             // look at the tail expression of the then-branch, fall back to the
             // else-branch's tail, then to I64 as a last resort.
             let result_ty = infer_if_value_type(ctx, then_branch, else_branch.as_ref());
+            let result_ty = take_join_let_hint(ctx, condition.span(), result_ty);
             let result_local = ctx.alloc_temp(result_ty);
+            // The condition's own heap temporaries are released before the
+            // branch, as in `lower_if`: `if len(x.s) > 2 { .. } else { .. }`
+            // as a value (a match-arm tail, `let v = if ..`) leaked the
+            // retained field read once per evaluation.
+            let cond_inst_mark = ctx.current_instructions.len();
+            let cond_block_mark = ctx.next_block;
+            let cond_locals_mark = ctx.locals.len();
+            let cond_partial_moved = ctx.partial_moved_locals.clone();
             let cond_op = lower_expr_to_operand(ctx, condition);
+            let cond_escaping = match &cond_op {
+                Operand::Local(id) => Some(id.0),
+                _ => None,
+            };
+            drop_unescaped_str_temps(
+                ctx,
+                cond_inst_mark,
+                cond_block_mark,
+                cond_locals_mark,
+                &cond_partial_moved,
+                cond_escaping,
+            );
             let then_bb = ctx.alloc_block();
             let else_bb = ctx.alloc_block();
             let merge_bb = ctx.alloc_block();
@@ -16524,15 +26077,20 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 then_bb,
             );
 
-            // Then.
+            // Then. Every path hands the slot a reference of its own
+            // (ownership model: join_into_slot / finish_join).
+            own::begin_join(ctx, result_local);
             lower_block_as_value(ctx, &then_branch.stmts, result_local);
             ctx.finish_block(Terminator::Goto(merge_bb), else_bb);
 
             // Else.
             if let Some(else_blk) = else_branch {
                 lower_block_as_value(ctx, &else_blk.stmts, result_local);
+            } else {
+                own::join_unsure(ctx, result_local);
             }
             ctx.finish_block(Terminator::Goto(merge_bb), merge_bb);
+            own::finish_join(ctx, result_local);
 
             RValue::Use(Operand::Local(result_local))
         }
@@ -16591,8 +26149,87 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                                     return RValue::Use(Operand::Local(tmp));
                                 }
                             }
+                            // An outer struct / tuple / enum local is shared for
+                            // the block's value (take_tail_identifier's cases), so
+                            // the value is an owned temporary: the copy takes the
+                            // share itself (`tmp = a  share(tmp)`, the shape the
+                            // tuple drop pass reads as an independent owner).
+                            // Returned as the bare name, the consumer applied its
+                            // own place rule and never released that share
+                            // (ownership round B, OB-4: `{ let t = 1  a }`).
+                            if let RValue::Use(Operand::Local(id)) = &rv {
+                                let id = *id;
+                                let outer = ctx
+                                    .locals
+                                    .iter()
+                                    .rposition(|l| l.name.as_deref() == Some(name.as_str()) && !ctx.hidden_locals.contains(&l.id.0))
+                                    .filter(|p| *p < scope_start)
+                                    .map(|p| (ctx.locals[p].id, ctx.locals[p].ty.clone()));
+                                if let Some((oid, ty)) = outer {
+                                    let shared = oid == id
+                                        && !ctx.env_owned_locals.contains(&oid.0)
+                                        && (is_owned_tuple_ty(ctx, &ty)
+                                            || is_owned_enum_ty(ctx, &ty)
+                                            || (is_owned_struct_ty(ctx, &ty) && !ctx.borrowed_locals.contains(&oid.0)));
+                                    if shared {
+                                        let tmp = ctx.alloc_temp(ty);
+                                        ctx.emit(Instruction::Assign { dest: tmp, value: rv });
+                                        take_tail_identifier(ctx, name, scope_start, Some(tmp));
+                                        emit_named_scope_drops(ctx, scope_start);
+                                        ctx.own.owned_temps.insert(tmp.0);
+                                        return RValue::Use(Operand::Local(tmp));
+                                    }
+                                }
+                            }
                             take_tail_identifier(ctx, name, scope_start, None);
                             emit_named_scope_drops(ctx, scope_start);
+                            // Ownership model: a counted local named as the
+                            // tail was retained (declared outside the block)
+                            // or moved (declared in it) for the block's value,
+                            // so the value is an owned temporary. Returned as
+                            // the bare name, every consumer took it as a
+                            // borrowed place and retained it again.
+                            if let RValue::Use(Operand::Local(id)) = &rv {
+                                let id = *id;
+                                let named = ctx.locals.iter().find(|l| l.id == id).map(|l| (l.ty.clone(), l.name.is_some()));
+                                if let Some((ty, named)) = named.filter(|(t, _)| own::is_counted(t)) {
+                                    // A module-level value read (an unnamed
+                                    // `kryos_global_get` result) is the
+                                    // global's own reference: the block's
+                                    // value takes one of its own, as a
+                                    // branch tail naming a global does.
+                                    let borrowed_global = !named
+                                        && own::operand_own(ctx, &Operand::Local(id)) == own::Own::Borrowed;
+                                    if named || borrowed_global {
+                                        let tmp = ctx.alloc_temp(ty.clone());
+                                        ctx.emit(Instruction::Assign { dest: tmp, value: rv });
+                                        if let Some(rf) = retain_for_ty(&ty).filter(|_| borrowed_global) {
+                                            let sink = ctx.alloc_temp(MirType::I64);
+                                            ctx.emit(Instruction::Assign {
+                                                dest: sink,
+                                                value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(tmp)] },
+                                            });
+                                        }
+                                        own::note_own(ctx, tmp, own::Own::Owned);
+                                        ctx.own.owned_temps.insert(tmp.0);
+                                        return RValue::Use(Operand::Local(tmp));
+                                    }
+                                }
+                                // The same for a module-level struct / enum /
+                                // tuple: the block's value takes a reference of
+                                // its own and is an owned temporary. Returned as
+                                // the global's read, a keeping consumer (a
+                                // literal, `return`) took over the global's own
+                                // reference and freed it (ownership round B, OB-2).
+                                let ty = ctx.locals.iter().find(|l| l.id == id && l.name.is_none()).map(|l| l.ty.clone());
+                                if let Some(ty) = ty.filter(|t| is_owned_value_ty(ctx, t) && is_owned_global_value_ident(ctx, name)) {
+                                    let tmp = ctx.alloc_temp(ty);
+                                    ctx.emit(Instruction::Assign { dest: tmp, value: rv });
+                                    emit_value_share(ctx, tmp);
+                                    ctx.own.owned_temps.insert(tmp.0);
+                                    return RValue::Use(Operand::Local(tmp));
+                                }
+                            }
                             return rv;
                         }
                         // Any OTHER tail (a call, binop, ...) is returned as an
@@ -16613,15 +26250,66 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                         let fn_field = matches!(ty, MirType::Function { .. })
                             && matches!(expr, ast::Expr::FieldAccess { .. });
                         let tmp = ctx.alloc_temp(ty);
+                        // `{ push([5, 6], 3) }` / `{ push(pl, 3) }`: the value
+                        // is the receiver's buffer, which the statement-end
+                        // cleanup or the receiver's scope releases; it takes a
+                        // reference of its own, as a used `push` result does in
+                        // an operand (consume_call_args), and is an owned
+                        // temporary from here. (A receiver this block declared
+                        // is retained below, through vcopy_push_target.)
+                        let inner_push_target = matches!(
+                            vcopy_push_target(ctx, expr),
+                            Some(ast::Expr::Identifier { name, .. }) if ctx.locals.iter()
+                                .rposition(|l| l.name.as_deref() == Some(name.as_str()) && !ctx.hidden_locals.contains(&l.id.0))
+                                .is_some_and(|pos| pos >= scope_start)
+                        );
+                        let push_on_temp = matches!(&rv, RValue::Call { func, .. } if func == "push") && !inner_push_target;
+                        // Round Q (MS-1): the element takes the array's reference
+                        // here too (`Some(w) => { push(ys, w) }`, a `w =>` arm).
+                        push_tail_elem(ctx, &rv, tmp);
                         ctx.emit(Instruction::Assign {
                             dest: tmp,
                             value: rv,
                         });
+                        if let Some(rf) = ctx.locals.iter().find(|x| x.id == tmp).and_then(|x| retain_for_ty(&x.ty)).filter(|_| push_on_temp) {
+                            let sink = ctx.alloc_temp(MirType::I64);
+                            ctx.emit(Instruction::Assign {
+                                dest: sink,
+                                value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(tmp)] },
+                            });
+                        }
                         // `{ h.f }` / `{ mk(i).f }`: the value takes its own
                         // reference to the closure before the struct is
                         // dropped or overwritten (see share_temp_read_tail).
                         if fn_field {
                             share_temp_read_tail(ctx, expr, tmp, &tail_partial_before);
+                        }
+                        // G4 round 48: `{ let z = [1]  push(z, 2) }`: the value
+                        // is z's buffer, which the scope drops below freed
+                        // before the caller took its share of the block value
+                        // (a use-after-free). It keeps a reference of its own.
+                        // An outer array's `{ push(a, 2) }` already balances.
+                        if let Some(ast::Expr::Identifier { name, .. }) = vcopy_push_target(ctx, expr) {
+                            let inner = ctx
+                                .locals
+                                .iter()
+                                .rposition(|l| l.name.as_deref() == Some(name.as_str()) && !ctx.hidden_locals.contains(&l.id.0))
+                                .is_some_and(|pos| pos >= scope_start);
+                            let rf = ctx.locals.iter().find(|x| x.id == tmp).and_then(|x| retain_for_ty(&x.ty));
+                            if let (true, Some(rf)) = (inner, rf) {
+                                let sink = ctx.alloc_temp(MirType::I64);
+                                ctx.emit(Instruction::Assign {
+                                    dest: sink,
+                                    value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(tmp)] },
+                                });
+                            }
+                        }
+                        // Ownership model: an owned tail (a call result, a
+                        // literal, a retained read) makes the block's value an
+                        // owned temporary consumers take over or release.
+                        if own::is_owned_temp(ctx, &Operand::Local(tmp)) {
+                            own::note_own(ctx, tmp, own::Own::Owned);
+                            ctx.own.owned_temps.insert(tmp.0);
                         }
                         emit_named_scope_drops(ctx, scope_start);
                         return RValue::Use(Operand::Local(tmp));
@@ -16720,7 +26408,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 })
                 .collect();
             let rewritten_body;
-            let body: &Box<ast::Expr> = if struct_capture_fields.is_empty() {
+            let body: &ast::Expr = if struct_capture_fields.is_empty() {
                 body
             } else {
                 let mut b = (**body).clone();
@@ -16800,9 +26488,16 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             for (i, p) in params.iter().enumerate() {
                 if p.ty.is_none() {
                     if let Some(Some(te)) = resolved_params.as_ref().and_then(|rp| rp.get(i)) {
+                        // G4 round 27: the checker writes a generic parameter
+                        // as its name (`T`); substitute this instantiation's.
+                        let te = if ctx.active_generic_bindings.is_empty() {
+                            te.clone()
+                        } else {
+                            substitute_type_expr(te, &ctx.active_generic_bindings)
+                        };
                         all_params.push(ast::Param {
                             name: p.name.clone(),
-                            ty: Some(te.clone()),
+                            ty: Some(te),
                             default: p.default.clone(),
                             span: p.span,
                         });
@@ -16826,7 +26521,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                         });
                         continue;
                     }
-                } else if !ctx.active_generic_bindings.is_empty() {
+                } else if let (Some(pty), false) = (p.ty.as_ref(), ctx.active_generic_bindings.is_empty()) {
                     // An EXPLICITLY-annotated closure param can still name the
                     // enclosing generic function's own type parameter directly
                     // (`fn curry_add<T>(a: T) -> .. { return |b: T| (|c: T| ..) }`).
@@ -16845,7 +26540,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     // fails outright (`load %T, ptr %_1_arg`). Regression:
                     // tests/conformance/conf_curried_generic_closure.kry.
                     let substituted = substitute_type_expr(
-                        p.ty.as_ref().expect("p.ty checked Some in this branch"),
+                        pty,
                         &ctx.active_generic_bindings,
                     );
                     all_params.push(ast::Param {
@@ -16866,8 +26561,16 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             // wrapping it in `return body` and defaulting the return type
             // to i64 - which would silently discard the call and produce a
             // closure that does nothing observable.
+            // G4 round 32: the checker's own verdict that the closure returns
+            // nothing (`|| { println("in") \n return }`, `if n > 0 { return }`)
+            // wins over the syntactic guess below.
+            let checker_void = ret_ty.is_none()
+                && matches!(
+                    resolved_params.as_ref().and_then(|rp| rp.get(params.len())),
+                    Some(Some(ast::TypeExpr::Simple { name, .. })) if name == "void"
+                );
             let body_is_void_call = if ret_ty.is_none() {
-                match body.as_ref() {
+                checker_void || match body {
                     ast::Expr::FnCall { callee, .. } => {
                         if let ast::Expr::Identifier { name: cname, .. } = callee.as_ref() {
                             matches!(
@@ -16911,6 +26614,33 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 false
             };
 
+            // G4 R48-3: a read-only capture of a `let mut` scalar that has its
+            // variable box (`own::box_bindings_since`, or a box parameter of the
+            // enclosing closure, R49-4) is read through it by every closure,
+            // so a copy that is stored, pushed, aliased or returned (which
+            // skips the direct-call re-read) still sees later assignments.
+            let capvar_caps: HashSet<String> = captures
+                .iter()
+                .filter(|c| {
+                    find_local_by_name(ctx, c).is_some_and(|local| {
+                        ctx.capture_boxes.get(&local.0).is_some_and(|bs| {
+                            bs.iter().any(|b| {
+                                ctx.locals.iter().any(|l| {
+                                    l.id == *b && l.name.as_deref().is_some_and(|n| n.starts_with(CAPVAR_PREFIX))
+                                })
+                            })
+                        })
+                    })
+                })
+                .cloned()
+                .collect();
+            let box_all = box_scalar_captures || !mutated_captures.is_empty();
+            ctx.pending_capvar_params = captures
+                .iter()
+                .filter(|c| (box_all || capvar_caps.contains(*c)) && !mutated_captures.contains(*c))
+                .cloned()
+                .collect();
+
             // Save state, lower the lambda as a standalone function.
             let saved = ctx.save_function_state();
 
@@ -16932,19 +26662,39 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     .insert(self_name, (lambda_name.clone(), Vec::new()));
             }
 
+            // A block body ending in a name it binds itself (`|q| { let z = q
+            // z }`) is lowered as its statements and then `return z`, as a
+            // named function's tail is: the value-copy rule decides on the
+            // `return` path once `z` exists, and saw an unknown name inside
+            // `return { .. }` (ownership round B, OB-3).
+            let flat_tail = match body {
+                ast::Expr::Block { block, .. } if !body_is_void_call && block.stmts.len() > 1 => {
+                    match block.stmts.last() {
+                        Some(ast::Stmt::Expr { expr: tail @ ast::Expr::Identifier { name, .. }, span })
+                            if block.stmts.iter().any(|s| matches!(s, ast::Stmt::Let { name: n, pattern: None, .. } if n == name)) =>
+                        {
+                            let mut stmts = block.stmts[..block.stmts.len() - 1].to_vec();
+                            stmts.push(ast::Stmt::Return { value: Some(tail.clone()), span: *span });
+                            Some(stmts)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
             // Create a block from the body expression.
             let body_block = ast::Block {
-                stmts: vec![if body_is_void_call {
+                stmts: if let Some(stmts) = flat_tail { stmts } else { vec![if body_is_void_call {
                     ast::Stmt::Expr {
-                        expr: body.as_ref().clone(),
+                        expr: body.clone(),
                         span: kryos_errors::Span::DUMMY,
                     }
                 } else {
                     ast::Stmt::Return {
-                        value: Some(body.as_ref().clone()),
+                        value: Some(body.clone()),
                         span: kryos_errors::Span::DUMMY,
                     }
-                }],
+                }] },
                 span: kryos_errors::Span::DUMMY,
             };
 
@@ -16982,13 +26732,23 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 Some(_) => ret_ty,
                 None if body_is_void_call => &None,
                 None => {
-                    let agg_hint = lambda_ret_hint.as_ref().and_then(|(_, fr)| {
-                        if matches!(fr, MirType::Tuple(_) | MirType::Struct(_)) {
-                            mir_type_to_type_expr(fr)
-                        } else {
-                            None
-                        }
-                    });
+                    let agg_hint = lambda_ret_hint
+                        .as_ref()
+                        .and_then(|(_, fr)| {
+                            if matches!(fr, MirType::Tuple(_) | MirType::Struct(_)) {
+                                mir_type_to_type_expr(fr)
+                            } else {
+                                None
+                            }
+                        })
+                        // G4 round 26: the checker's inferred aggregate return
+                        // (trailing entry of `lambda_param_types`).
+                        .or_else(|| {
+                            resolved_params
+                                .as_ref()
+                                .and_then(|rp| rp.get(params.len()))
+                                .and_then(|o| o.clone())
+                        });
                     inferred_ret = Some(agg_hint.unwrap_or_else(|| ast::TypeExpr::Simple {
                         name: "i64".to_string(),
                         span: kryos_errors::Span::DUMMY,
@@ -16999,6 +26759,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
 
             ctx.keep_closure_locals_once = true;
             ctx.pending_env_owned_captures = struct_capture_fields.keys().cloned().collect();
+            ctx.pending_env_rebound_captures = mutated_captures.iter().cloned().collect();
             let mut mir_func =
                 lower_function(ctx, &lambda_name, &all_params, effective_ret, &body_block);
             ctx.restore_function_state(saved);
@@ -17050,9 +26811,9 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             // by-reference-into-subobjects boundary, is left exactly as
             // before).
             let mut boxed_capture_names: HashSet<String> = HashSet::new();
-            if box_scalar_captures || !mutated_captures.is_empty() {
+            if box_all || !capvar_caps.is_empty() {
                 for (idx, cap_name) in captures.iter().enumerate() {
-                    if mutated_captures.contains(cap_name) {
+                    if mutated_captures.contains(cap_name) || (!box_all && !capvar_caps.contains(cap_name)) {
                         continue;
                     }
                     let Some(param) = mir_func.params.get(idx) else {
@@ -17063,21 +26824,30 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     if !is_boxable_scalar(&orig_ty) {
                         continue;
                     }
-                    let ptr_id = LocalId(
-                        mir_func
-                            .locals
-                            .iter()
-                            .map(|l| l.id.0)
-                            .max()
-                            .map(|m| m + 1)
-                            .unwrap_or(0),
-                    );
-                    mir_func.locals.push(MirLocal {
-                        id: ptr_id,
-                        name: None,
-                        ty: MirType::Shared(Box::new(orig_ty.clone())),
-                        mutable: false,
-                    });
+                    // G4 R49-4: the frame already named this box (a closure
+                    // it builds shares it); that local becomes the parameter.
+                    let frame_box = format!("{CAPVAR_PREFIX}{}", orig_id.0);
+                    let ptr_id = match mir_func.locals.iter().find(|l| l.name.as_deref() == Some(frame_box.as_str())) {
+                        Some(l) => l.id,
+                        None => {
+                            let ptr_id = LocalId(
+                                mir_func
+                                    .locals
+                                    .iter()
+                                    .map(|l| l.id.0)
+                                    .max()
+                                    .map(|m| m + 1)
+                                    .unwrap_or(0),
+                            );
+                            mir_func.locals.push(MirLocal {
+                                id: ptr_id,
+                                name: None,
+                                ty: MirType::Shared(Box::new(orig_ty.clone())),
+                                mutable: false,
+                            });
+                            ptr_id
+                        }
+                    };
                     mir_func.params[idx] = MirParam {
                         local: ptr_id,
                         ty: MirType::Shared(Box::new(orig_ty)),
@@ -17135,7 +26905,26 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 };
                 let orig_id = param.local;
                 let orig_ty = param.ty.clone();
-                if !is_boxable_scalar(&orig_ty) {
+                // G4 round 46: a rebound `str` / array / map capture gets the
+                // same prologue load and write-back, through the address of
+                // its env slot (`heap_capture_addr_slots`) instead of a box:
+                // the env keeps owning the handle the closure last bound.
+                // Round 47: an owned enum, tuple, function value or `dyn` too
+                // (G4-R46-7). The body owns it like an enum parameter (entry
+                // share, a rebind drops the old value, exit drop; the others
+                // through `pending_env_rebound_captures`); the epilogue below
+                // gives the env its own reference.
+                let owned_enum = is_owned_enum_ty(ctx, &orig_ty)
+                    || is_owned_tuple_ty(ctx, &orig_ty)
+                    || matches!(orig_ty, MirType::Function { .. } | MirType::DynTrait(_));
+                // Any other tuple / enum (an enum or closure element keeps a
+                // tuple unowned): the body owns no reference, so the plain
+                // write-back a `str` gets.
+                let heap = matches!(
+                    orig_ty,
+                    MirType::Str | MirType::Array(..) | MirType::Map { .. } | MirType::Tuple(_) | MirType::Enum(_)
+                ) || owned_enum;
+                if !is_boxable_scalar(&orig_ty) && !heap {
                     continue; // struct captures use `mutated_capture_ptr_slots` below
                 }
                 let ptr_id = LocalId(
@@ -17153,6 +26942,9 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     ty: MirType::Shared(Box::new(orig_ty.clone())),
                     mutable: false,
                 });
+                if heap {
+                    mir_func.attributes.heap_capture_addr_slots.push(idx as u32);
+                }
                 mir_func.params[idx] = MirParam {
                     local: ptr_id,
                     ty: MirType::Shared(Box::new(orig_ty.clone())),
@@ -17176,13 +26968,60 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 // return-value-smuggling trick this does not care whether
                 // the tail expression is this identifier, or how many other
                 // captures are also mutated.
+                // An owned enum / tuple / function value: the env takes its
+                // own reference to what the body holds and releases the one
+                // it had, `old = *slot; share(v); *slot = v; drop(old)`,
+                // before the body's exit `drop(v)`. Balanced whether or not
+                // the body rebound it.
+                let owned_ids = owned_enum.then(|| {
+                    let old = LocalId(ptr_id.0 + 1);
+                    let sink = LocalId(ptr_id.0 + 2);
+                    mir_func.locals.push(MirLocal { id: old, name: None, ty: orig_ty.clone(), mutable: false });
+                    mir_func.locals.push(MirLocal { id: sink, name: None, ty: MirType::I64, mutable: false });
+                    (old, sink)
+                });
+                // `dyn_own` retains for a `dyn` stored through a pointer.
+                let share_fn = match orig_ty {
+                    MirType::Function { .. } => Some("kryos_fn_retain"),
+                    MirType::DynTrait(_) => None,
+                    _ => Some(STRUCT_SHARE_FN),
+                };
                 for block in mir_func.blocks.iter_mut() {
-                    if matches!(block.terminator, Terminator::Return(_)) {
+                    if !matches!(block.terminator, Terminator::Return(_)) {
+                        continue;
+                    }
+                    let Some((old, sink)) = owned_ids else {
                         block.instructions.push(Instruction::StoreDeref {
                             ptr: Operand::Local(ptr_id),
                             value: Operand::Local(orig_id),
                         });
-                    }
+                        continue;
+                    };
+                    // Before the exit drop: the last `drop(v)` with no later
+                    // rebind of `v` (else the end of the block).
+                    let ins = &block.instructions;
+                    let pos = ins
+                        .iter()
+                        .rposition(|i| matches!(i, Instruction::Drop { local } if *local == orig_id))
+                        .filter(|&p| {
+                            !ins[p + 1..]
+                                .iter()
+                                .any(|i| matches!(i, Instruction::Assign { dest, .. } if *dest == orig_id))
+                        })
+                        .unwrap_or(ins.len());
+                    let epilogue = [
+                        Instruction::Assign { dest: old, value: RValue::Deref { operand: Operand::Local(ptr_id) } },
+                        match share_fn {
+                            Some(f) => Instruction::Assign {
+                                dest: sink,
+                                value: RValue::Call { func: f.to_string(), args: vec![Operand::Local(orig_id)] },
+                            },
+                            None => Instruction::Nop,
+                        },
+                        Instruction::StoreDeref { ptr: Operand::Local(ptr_id), value: Operand::Local(orig_id) },
+                        Instruction::Drop { local: old },
+                    ];
+                    block.instructions.splice(pos..pos, epilogue);
                 }
                 // LEDGER item 21: also record this (ptr, value) pair so
                 // codegen can replay the SAME write-back at its own
@@ -17195,8 +27034,25 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     .attributes
                     .mutated_scalar_writeback_pairs
                     .push((ptr_id.0, orig_id.0));
-                boxed_capture_names.insert(cap_name.clone());
-                mutated_scalar_boxed.insert(cap_name.clone());
+                // A heap capture stays a plain env slot (no box).
+                if !heap {
+                    boxed_capture_names.insert(cap_name.clone());
+                    mutated_scalar_boxed.insert(cap_name.clone());
+                }
+            }
+
+            // A captured array or map can be changed IN PLACE by the body
+            // (`push(xs, v)`, `m[k] = v`, or a call that does it) without the
+            // capture counting as mutated; a closure shared by two `spawn`s
+            // then raced on the buffer (corrupt array header, G4 round 8).
+            // Serialize such a closure's calls like a mutating one.
+            if captures.iter().enumerate().any(|(idx, _)| {
+                matches!(
+                    mir_func.params.get(idx).map(|p| &p.ty),
+                    Some(MirType::Array(..)) | Some(MirType::Map { .. })
+                )
+            }) {
+                mir_func.attributes.needs_capture_lock = true;
             }
 
             // Record mutation info for the codegen backends. ANY mutated
@@ -17256,6 +27112,25 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             for name in &captures {
                 let local = find_local_by_name(ctx, name)
                     .expect("internal: lambda capture local not found");
+                // G4 round 48 (R47-3): a read-only capture of a `let mut`
+                // scalar that has its own variable box (`own::CaptureMode::Box`)
+                // shares it: every closure built from that variable, in a loop
+                // too, sees each later assignment. A box per construction
+                // left the older closures reading the value of the iteration
+                // that built them.
+                let var_box = ctx.capture_boxes.get(&local.0).and_then(|bs| {
+                    bs.iter().copied().find(|b| {
+                        ctx.locals
+                            .iter()
+                            .any(|l| l.id == *b && l.name.as_deref().is_some_and(|n| n.starts_with(CAPVAR_PREFIX)))
+                    })
+                });
+                if let (true, false, Some(b)) =
+                    (boxed_capture_names.contains(name), mutated_scalar_boxed.contains(name), var_box)
+                {
+                    capture_ops.push(Operand::Local(b));
+                    continue;
+                }
                 if boxed_capture_names.contains(name) {
                     // Boxed scalar capture: allocate the box HERE (at
                     // construction time, in the ENCLOSING function's own
@@ -17303,7 +27178,10 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     // dangled once its owner freed it.
                     let lty = ctx.locals.iter().find(|l| l.id == local).map(|l| l.ty.clone());
                     match lty {
-                        Some(t) if is_owned_tuple_ty(ctx, &t) => {
+                        // G4 round 43: also a tuple with an enum / closure
+                        // element (no share): captured by alias, the env's
+                        // release freed what the local still read.
+                        Some(t) if matches!(t, MirType::Tuple(_)) => {
                             let copy = emit_tuple_clone(ctx, local, &t);
                             capture_ops.push(Operand::Local(copy));
                         }
@@ -17327,7 +27205,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             // direct call to an undefined symbol -> LNK2001), dyn coercion,
             // and call-arg consumption bookkeeping.
             let call = desugar_pipe(left, right, *span);
-            return lower_expr_to_rvalue(ctx, &call);
+            lower_expr_to_rvalue(ctx, &call)
         }
 
         ast::Expr::InterpolatedString { parts, .. } => {
@@ -17369,6 +27247,17 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                             });
                             return Operand::Local(tmp);
                         }
+                        // G4 round 25: a `dyn` reached through a generic `T`
+                        // printed its box address.
+                        if let MirType::DynTrait(t) = &ety {
+                            let _ = lower_expr_to_operand(ctx, e);
+                            let tmp = ctx.alloc_temp(MirType::Str);
+                            ctx.emit(Instruction::Assign {
+                                dest: tmp,
+                                value: RValue::ConstString(format!("<dyn {t}>")),
+                            });
+                            return Operand::Local(tmp);
+                        }
                         if matches!(
                             ety,
                             MirType::Struct(_)
@@ -17379,15 +27268,34 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                         ) {
                             // Same formatting as `to_string(e)` (a user
                             // `to_string` method, else the synthesized one).
+                            // G4 round 6: never a program's top-level
+                            // `to_string` function -- an implicit call runs
+                            // with no capability charged. `e` is the
+                            // program's own expression, so it is evaluated
+                            // first with program functions visible.
+                            let hidden_arg = format!("__interp_arg_{}", ctx.locals.len());
+                            lower_stmt(
+                                ctx,
+                                &ast::Stmt::Let {
+                                    name: hidden_arg.clone(),
+                                    mutable: false,
+                                    ty: None,
+                                    value: Some(e.as_ref().clone()),
+                                    pattern: None,
+                                    span: e.span(),
+                                },
+                            );
                             let call = ast::Expr::FnCall {
                                 callee: Box::new(ast::Expr::Identifier {
                                     name: "to_string".to_string(),
                                     span: e.span(),
                                 }),
-                                args: vec![e.as_ref().clone()],
+                                args: vec![ast::Expr::Identifier { name: hidden_arg, span: e.span() }],
                                 span: e.span(),
                             };
+                            let hidden = hide_shadows(ctx);
                             let rv = lower_expr_to_rvalue(ctx, &call);
+                            restore_shadows(ctx, hidden);
                             let tmp = ctx.alloc_temp(MirType::Str);
                             ctx.emit(Instruction::Assign { dest: tmp, value: rv });
                             return Operand::Local(tmp);
@@ -17420,13 +27328,45 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 .map(|(k, v)| {
                     let kop = lower_expr_to_operand(ctx, k);
                     let before = ctx.partial_moved_locals.clone();
+                    // G4 round 43: a named tuple with no share (an enum / closure
+                    // element) is stored as its own copy: the map's free released
+                    // the bit copy the local still read (JIT).
+                    let vty0 = infer_expr_type(ctx, v);
+                    let copied;
+                    let v = if matches!(vty0, MirType::Tuple(_))
+                        && !is_owned_tuple_ty(ctx, &vty0)
+                        && vcopy_is_place(ctx, v)
+                    {
+                        copied = vcopy_wrap(ctx, v.clone(), &vty0);
+                        &copied
+                    } else {
+                        v
+                    };
                     let vop = lower_expr_to_operand(ctx, v);
-                    // A struct/enum VALUE takes its own owner, as an array
-                    // literal element does: the map releases its values when
-                    // freed, so `{"a": e}` with a live local `e` freed it
-                    // twice.
+                    // G4 round 43: a NAMED str / array / map value (a local, a
+                    // parameter, a global) is an alias its owner still releases;
+                    // the map frees its values, so it takes its own reference
+                    // (`{ "k": v }` freed a caller's argument).
+                    if let (ast::Expr::Identifier { .. }, Operand::Local(vl)) = (v, &vop) {
+                        if let Some(rf) = retain_for_ty(&vty0).filter(|_| {
+                            matches!(vty0, MirType::Str | MirType::Array(..) | MirType::Map { .. })
+                        }) {
+                            let sink = ctx.alloc_temp(MirType::I64);
+                            ctx.emit(Instruction::Assign {
+                                dest: sink,
+                                value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(*vl)] },
+                            });
+                        }
+                    }
+                    // A struct/enum/tuple VALUE takes its own owner, as an
+                    // array literal element does: the map releases its values
+                    // when freed, so `{"a": e}` with a live local `e` freed it
+                    // twice. A named tuple was MOVED in with no reference
+                    // (and its own release stripped as an escape), so `mm["a"]
+                    // = (..)` released the box `mk` still read (finish item
+                    // A20: index out of bounds on the JIT).
                     let vty = infer_expr_type(ctx, v);
-                    if (is_owned_struct_ty(ctx, &vty) || is_owned_enum_ty(ctx, &vty))
+                    if is_owned_value_ty(ctx, &vty)
                         && retain_or_move_literal_element(ctx, v, &vop)
                     {
                         let added: Vec<u32> = ctx.partial_moved_locals.difference(&before).copied().collect();
@@ -17447,11 +27387,9 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             lower_expr_to_rvalue(ctx, inner)
         }
 
-        ast::Expr::WeakExpr { inner, .. } => {
-            // Weak reference - lower inner, ARC alloc is tracked separately.
-            let inner_op = lower_expr_to_operand(ctx, inner);
-            RValue::ArcAlloc { inner: inner_op }
-        }
+        // `weak x` is lowered as a strong arc handle (LEDGER: weak is not a
+        // separate count yet), so it takes its own owner exactly like `shared`.
+        ast::Expr::WeakExpr { inner, .. } => lower_arc_alloc(ctx, inner),
 
         ast::Expr::RangeExpr {
             start,
@@ -17460,6 +27398,16 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             ..
         } => {
             let s = start.as_ref().map(|e| lower_expr_to_operand(ctx, e));
+            // Round E (OE-2): read the start before an end that reassigns it.
+            let s = s.map(|op| match op {
+                Operand::Local(l) => {
+                    let ty = ctx.locals.iter().find(|x| x.id == l).map(|x| x.ty.clone()).unwrap_or(MirType::I64);
+                    let t = ctx.alloc_temp(ty);
+                    ctx.emit(Instruction::Assign { dest: t, value: RValue::Use(Operand::Local(l)) });
+                    Operand::Local(t)
+                }
+                op => op,
+            });
             let e = end.as_ref().map(|e| lower_expr_to_operand(ctx, e));
             RValue::Range {
                 start: s,
@@ -17721,6 +27669,26 @@ fn mir_type_to_type_expr(ty: &MirType) -> Option<ast::TypeExpr> {
             name: "f64".to_string(),
             span,
         }),
+        // A narrow integer, char or f32 fell to the `_ => None` (i64) default, so a
+        // closure capturing a `fn(u8) -> u8` saw `fn(i64) -> i64` and read the
+        // narrow return sign-extended (`sort_by_key` on u8 keys put 200 before 4,
+        // ledger Z12).
+        MirType::I8 | MirType::I16 | MirType::I32 | MirType::U8 | MirType::U16 | MirType::U32 | MirType::U64
+        | MirType::F32 | MirType::Char => Some(ast::TypeExpr::Simple {
+            name: match ty {
+                MirType::I8 => "i8",
+                MirType::I16 => "i16",
+                MirType::I32 => "i32",
+                MirType::U8 => "u8",
+                MirType::U16 => "u16",
+                MirType::U32 => "u32",
+                MirType::U64 => "u64",
+                MirType::F32 => "f32",
+                _ => "char",
+            }
+            .to_string(),
+            span,
+        }),
         MirType::Bool => Some(ast::TypeExpr::Simple {
             name: "bool".to_string(),
             span,
@@ -17808,6 +27776,16 @@ fn mir_type_to_type_expr(ty: &MirType) -> Option<ast::TypeExpr> {
                 span,
             })
         }
+        // A captured `shared` handle: without its type the closure / spawn body
+        // saw an opaque i64, so `(*h).field` had no struct to read (LLVM could
+        // not type the access) and no ownership logic could see the handle.
+        MirType::Shared(inner) => {
+            let inner_ty = mir_type_to_type_expr(inner).unwrap_or_else(|| ast::TypeExpr::Simple {
+                name: "i64".to_string(),
+                span,
+            });
+            Some(ast::TypeExpr::Shared { inner: Box::new(inner_ty), span })
+        }
         _ => None, // fall back to default i64
     }
 }
@@ -17824,7 +27802,12 @@ fn mir_type_to_type_expr(ty: &MirType) -> Option<ast::TypeExpr> {
 /// local of the global's declared MirType and lets the codegen pick the
 /// right ABI moves.
 fn emit_global_load(ctx: &mut LoweringContext, name: &str, mir_ty: MirType) -> LocalId {
-    let temp = ctx.alloc_temp(mir_ty);
+    emit_lazy_global_init(ctx, name);
+    let held = retain_for_ty(&mir_ty).is_some();
+    let temp = ctx.alloc_temp(mir_ty.clone());
+    if held {
+        ctx.global_load_temps.insert(temp.0);
+    }
     ctx.emit(Instruction::Assign {
         dest: temp,
         value: RValue::Call {
@@ -17832,7 +27815,126 @@ fn emit_global_load(ctx: &mut LoweringContext, name: &str, mir_ty: MirType) -> L
             args: vec![Operand::Constant(Constant::Str(name.to_string()))],
         },
     });
+    let slot = ctx.global_hold_pools.last_mut().and_then(|pool| {
+        let h = pool.iter_mut().find(|h| !h.used && h.name == name)?;
+        h.used = true;
+        Some((h.holder, h.share))
+    });
+    if let Some((holder, share)) = slot {
+        let func = if share { STRUCT_SHARE_FN } else { retain_for_ty(&mir_ty).unwrap_or("kryos_arc_retain_i64") };
+        ctx.current_instructions.push(Instruction::Assign { dest: holder, value: RValue::Use(Operand::Local(temp)) });
+        let sink = ctx.alloc_temp(MirType::I64);
+        ctx.current_instructions.push(Instruction::Assign {
+            dest: sink,
+            value: RValue::Call { func: func.to_string(), args: vec![Operand::Local(holder)] },
+        });
+    }
     temp
+}
+
+/// A read the global store itself makes after the right-hand side (the old
+/// value it releases): consumed before any further call, so it takes no
+/// `GlobalHold`.
+fn emit_global_load_unheld(ctx: &mut LoweringContext, name: &str, mir_ty: MirType) -> LocalId {
+    ctx.global_hold_pools.push(Vec::new());
+    let t = emit_global_load(ctx, name, mir_ty);
+    ctx.global_hold_pools.pop();
+    t
+}
+
+/// The synthesized initializer function of the stored global `name`.
+fn global_init_fn(name: &str) -> String {
+    format!("__kryos_gval_{name}")
+}
+
+/// G4 round 36 / 37: run the initializer of the stored module-level `let`
+/// `name` when its slot is still unset (see `LoweringContext::lazy_globals`):
+///
+/// ```text
+/// if kryos_global_has(name) == 0 {
+///     if kryos_global_once_begin(name) == 1 {   // 0: another thread finished it
+///         kryos_global_set(name, __kryos_gval_name())
+///         kryos_global_once_end(name)
+///     }
+/// }
+/// ```
+fn emit_lazy_global_init(ctx: &mut LoweringContext, name: &str) {
+    if !ctx.lazy_globals.contains(name) {
+        return;
+    }
+    // G4 round 39: one call, not the check's own branches: a read inline
+    // split every statement touching a global into blocks, and the
+    // statement-end release of temporaries skips a statement that branches
+    // (`sg = S { v: mk(i) }` leaked the array `mk` returned, 16 KB a time).
+    let sink = ctx.alloc_temp(MirType::I64);
+    ctx.emit(Instruction::Assign {
+        dest: sink,
+        value: RValue::Call { func: global_ready_fn(name), args: vec![] },
+    });
+}
+
+/// `__kryos_gready_<name>`: runs global `name`'s initializer once if it has
+/// not run (see `emit_lazy_global_init_inline`).
+fn global_ready_fn(name: &str) -> String {
+    format!("__kryos_gready_{name}")
+}
+
+/// The body of `__kryos_gready_<name>`: initialize the global under its
+/// once-guard unless it is set.
+fn emit_lazy_global_init_inline(ctx: &mut LoweringContext, name: &str) {
+    let Some((gty, _)) = ctx.mutable_globals.get(name).cloned() else { return };
+    let name_op = || Operand::Constant(Constant::Str(name.to_string()));
+    let has = ctx.alloc_temp(MirType::I64);
+    ctx.emit(Instruction::Assign {
+        dest: has,
+        value: RValue::Call { func: "kryos_global_has".to_string(), args: vec![name_op()] },
+    });
+    let unset = ctx.alloc_temp(MirType::I64);
+    ctx.emit(Instruction::Assign {
+        dest: unset,
+        value: RValue::BinOp {
+            op: MirBinOp::Eq,
+            left: Operand::Local(has),
+            right: Operand::Constant(Constant::Int(0)),
+        },
+    });
+    let begin_bb = ctx.alloc_block();
+    let init_bb = ctx.alloc_block();
+    let join_bb = ctx.alloc_block();
+    ctx.finish_block(
+        Terminator::Branch { cond: Operand::Local(unset), then_block: begin_bb, else_block: join_bb },
+        begin_bb,
+    );
+    let begin = ctx.alloc_temp(MirType::I64);
+    ctx.emit(Instruction::Assign {
+        dest: begin,
+        value: RValue::Call { func: "kryos_global_once_begin".to_string(), args: vec![name_op()] },
+    });
+    let go = ctx.alloc_temp(MirType::I64);
+    ctx.emit(Instruction::Assign {
+        dest: go,
+        value: RValue::BinOp {
+            op: MirBinOp::Eq,
+            left: Operand::Local(begin),
+            right: Operand::Constant(Constant::Int(1)),
+        },
+    });
+    ctx.finish_block(
+        Terminator::Branch { cond: Operand::Local(go), then_block: init_bb, else_block: join_bb },
+        init_bb,
+    );
+    let val = ctx.alloc_temp(gty);
+    ctx.emit(Instruction::Assign {
+        dest: val,
+        value: RValue::Call { func: global_init_fn(name), args: vec![] },
+    });
+    emit_global_store(ctx, name, Operand::Local(val));
+    let done = ctx.alloc_temp(MirType::I64);
+    ctx.emit(Instruction::Assign {
+        dest: done,
+        value: RValue::Call { func: "kryos_global_once_end".to_string(), args: vec![name_op()] },
+    });
+    ctx.finish_block(Terminator::Goto(join_bb), join_bb);
 }
 
 /// Emit a runtime store to a mutable module-level global named `name`.
@@ -17871,6 +27973,151 @@ fn visible_local<'a>(ctx: &'a LoweringContext, name: &str) -> Option<&'a MirLoca
         .iter()
         .rev()
         .find(|l| l.name.as_deref() == Some(name) && !ctx.hidden_locals.contains(&l.id.0))
+}
+
+/// The type of `name` as a bare state field of the actor whose handler is
+/// being lowered (a visible local of that name shadows it).
+fn bare_actor_field_type(ctx: &LoweringContext, name: &str) -> Option<MirType> {
+    if visible_local(ctx, name).is_some() {
+        return None;
+    }
+    let aname = ctx.current_actor.as_ref()?;
+    ctx.actor_state_fields.get(aname)?.iter().find(|(n, _)| n == name)?;
+    ctx.struct_defs.get(aname.as_str())?.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone())
+}
+
+/// The zero value of an actor state field of type `ty`, as an expression:
+/// numbers 0, `""`, `false`, an empty array / map, a struct of zero fields, a
+/// tuple of zero elements, an enum's first nullary variant (`None`) or else its
+/// first variant with zero payloads. `None` when there is no such value (a
+/// function, an unknown type, nesting past 8 levels).
+fn actor_zero_value_expr(ctx: &LoweringContext, ty: &MirType, depth: usize) -> Option<ast::Expr> {
+    let span = kryos_errors::Span::DUMMY;
+    if depth > 8 {
+        return None;
+    }
+    Some(match ty {
+        MirType::I8 | MirType::I16 | MirType::I32 | MirType::I64 | MirType::U8 | MirType::U16
+        | MirType::U32 | MirType::U64 => ast::Expr::IntLiteral { value: 0, span },
+        MirType::F64 | MirType::F32 => ast::Expr::FloatLiteral { value: 0.0, span },
+        MirType::Bool => ast::Expr::BoolLiteral { value: false, span },
+        MirType::Str => ast::Expr::StringLiteral { value: String::new(), span },
+        MirType::Array(..) => ast::Expr::ArrayLiteral { elements: vec![], span },
+        MirType::Map { .. } => ast::Expr::MapLiteral { entries: vec![], span },
+        MirType::Tuple(es) => ast::Expr::TupleLiteral {
+            elements: es.iter().map(|e| actor_zero_value_expr(ctx, e, depth + 1)).collect::<Option<Vec<_>>>()?,
+            span,
+        },
+        MirType::Struct(sn) => {
+            if ctx.actor_defs.contains_key(sn.as_str()) {
+                return None;
+            }
+            let fs = ctx.struct_defs.get(sn.as_str())?;
+            let mut fields = Vec::new();
+            for (n, t) in fs {
+                fields.push((n.clone(), actor_zero_value_expr(ctx, t, depth + 1)?));
+            }
+            ast::Expr::StructLiteral { name: sn.clone(), fields, span }
+        }
+        MirType::Enum(en) => {
+            let vs = ctx.enum_defs.get(en.as_str())?;
+            if let Some(v) = vs.iter().find(|v| v.fields.is_empty()) {
+                ast::Expr::Identifier { name: format!("{en}::{}", v.name), span }
+            } else {
+                let v = vs.first()?;
+                let args = v
+                    .fields
+                    .iter()
+                    .map(|t| actor_zero_value_expr(ctx, t, depth + 1))
+                    .collect::<Option<Vec<_>>>()?;
+                ast::Expr::StaticMethodCall { type_name: en.clone(), method: v.name.clone(), args, span }
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// For an assignment target that writes BELOW a struct / tuple state field of
+/// the actor being lowered (`self.p.n`, `p.xs[0]` with `p` a bare state field),
+/// that field's name and the number of projection steps from `target` down to
+/// the field.
+fn actor_struct_field_path(ctx: &LoweringContext, target: &ast::Expr) -> Option<(String, usize)> {
+    let aname = ctx.current_actor.as_ref()?;
+    let fields = ctx.actor_state_fields.get(aname)?;
+    let is_struct_field = |f: &str| {
+        fields.iter().any(|(n, _)| n == f)
+            && ctx
+                .struct_defs
+                .get(aname.as_str())
+                .and_then(|fs| fs.iter().find(|(n, _)| n == f))
+                .is_some_and(|(_, t)| matches!(t, MirType::Struct(_) | MirType::Tuple(_)))
+    };
+    let mut cur = target;
+    let mut depth = 0usize;
+    loop {
+        let child = match cur {
+            ast::Expr::FieldAccess { object, .. } | ast::Expr::IndexAccess { object, .. } => object.as_ref(),
+            _ => return None,
+        };
+        depth += 1;
+        match child {
+            ast::Expr::FieldAccess { object, field, .. }
+                if matches!(object.as_ref(), ast::Expr::Identifier { name, .. } if name == "self"
+                    && visible_local(ctx, "self").is_some())
+                    && is_struct_field(field) =>
+            {
+                return Some((field.clone(), depth));
+            }
+            ast::Expr::Identifier { name, .. } if visible_local(ctx, name).is_none() && is_struct_field(name) => {
+                return Some((name.clone(), depth));
+            }
+            _ => cur = child,
+        }
+    }
+}
+
+/// `range` names a visible function-typed local (a closure or parameter),
+/// which shadows the builtin: `for x in range(a, b)` iterates its result.
+fn range_is_local_fn(ctx: &LoweringContext) -> bool {
+    visible_local(ctx, "range").is_some_and(|l| matches!(l.ty, MirType::Function { .. }))
+        || global_fn_value_ret(ctx, "range").is_some()
+}
+
+/// The return type of the module-level `let` function value `name` (not
+/// shadowed by a visible local).
+fn global_fn_value_ret(ctx: &LoweringContext, name: &str) -> Option<MirType> {
+    if visible_local(ctx, name).is_some() {
+        return None;
+    }
+    let ty = ctx
+        .const_defs
+        .get(name)
+        .or_else(|| ctx.mutable_globals.get(name))
+        .map(|(t, _)| t)?;
+    match ty {
+        MirType::Function { ret, .. } => Some(ret.as_ref().clone()),
+        _ => None,
+    }
+}
+
+/// A call through the local function value `name`: a tracked closure with
+/// captures is called directly with its captures prepended, any other value
+/// indirectly.
+fn lower_local_fn_value_call(ctx: &mut LoweringContext, name: &str, args: &[ast::Expr]) -> RValue {
+    let shortcut_stale = ctx
+        .closure_local_ids
+        .get(name)
+        .is_some_and(|&lid| find_local_by_name(ctx, name).map(|l| l.0) != Some(lid));
+    if let Some((real_func, capture_ops)) = ctx.closure_locals.get(name).cloned().filter(|_| !shortcut_stale) {
+        let mut mir_args: Vec<Operand> = capture_ops;
+        for a in args {
+            mir_args.push(lower_expr_to_operand(ctx, a));
+        }
+        return RValue::Call { func: real_func, args: mir_args };
+    }
+    let callee_local = find_local_by_name(ctx, name).expect("internal: indirect call callee local not found");
+    let mir_args: Vec<Operand> = args.iter().map(|a| lower_expr_to_operand(ctx, a)).collect();
+    RValue::CallIndirect { callee: Operand::Local(callee_local), args: mir_args }
 }
 
 /// Infer the type name of an expression (for method call resolution).
@@ -18031,6 +28278,21 @@ fn suppress_enum_field_arg_drops(
     ops: &mut [Operand],
     partial_before_args: &HashSet<u32>,
 ) {
+    // A mutable global's struct / enum / tuple is owned by its slot and the
+    // slot's overwrite releases it, so the variant that copies it (`Some(G)`,
+    // `W.Has(G)`, `Ok(G)`) takes its own reference: its drop would otherwise
+    // free what the slot still holds.
+    for (a, m) in args.iter().zip(ops.iter()) {
+        if let (ast::Expr::Identifier { name: an, .. }, Operand::Local(l)) = (a, m) {
+            if visible_local(ctx, an).is_none() && ctx.mutable_globals.contains_key(an.as_str()) {
+                let l = *l;
+                let ty = ctx.locals.iter().find(|x| x.id == l).map(|x| x.ty.clone());
+                if ty.is_some_and(|t| is_owned_value_ty(ctx, &t)) {
+                    emit_value_share(ctx, l);
+                }
+            }
+        }
+    }
     // A struct/enum/tuple payload READ out of a place (`E.A(s.t)`,
     // `Some(arr[0].inner)`): an alias of a value its source still owns and
     // releases -- since struct drops release tuple fields, overwriting the
@@ -18185,15 +28447,23 @@ fn suppress_enum_field_arg_drops(
                             value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(id)] },
                         });
                     }
-                } else if matches!(
-                    lty,
-                    MirType::Str
-                        | MirType::Array(..)
-                        | MirType::Map { .. }
-                        | MirType::Struct(_)
-                        | MirType::Enum(_)
-                        | MirType::Shared(_)
-                ) {
+                } else if matches!(lty, MirType::Str | MirType::Array(..) | MirType::Map { .. }) {
+                    // G4 round 42: a str / array / map local in an ERASED field
+                    // (the generic template `Res` / `Result`, built when the
+                    // instance cannot be inferred from the arguments, as for
+                    // `Ok(t)` or `Res.Good(t)`) takes its own reference and the
+                    // local keeps its drop. Marking it moved skipped its drop on
+                    // every path (a leak where the constructor did not run)
+                    // while reads after the constructor stayed legal, so the
+                    // instance-typed enum's drop freed what `t` still pointed at.
+                    if let Some(rf) = retain_for_ty(&lty) {
+                        let sink = ctx.alloc_temp(MirType::I64);
+                        ctx.emit(Instruction::Assign {
+                            dest: sink,
+                            value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(id)] },
+                        });
+                    }
+                } else if matches!(lty, MirType::Struct(_) | MirType::Enum(_) | MirType::Shared(_)) {
                     ctx.dropped_locals.insert(id.0);
                 }
             }
@@ -18371,35 +28641,6 @@ fn find_mutated_captures(body: &ast::Expr, capture_names: &[String]) -> Vec<Stri
         .collect()
 }
 
-/// True if the lambda body's effective return value is exactly a bare
-/// reference to `name` -- the "mutate then return the same variable" idiom
-/// (`|| { count = count + 1  count }`, `|| { total = total + x  total }`).
-///
-/// Used to gate `MirAttributes::mutated_capture_slot`: it is only safe for
-/// the env-thunk to write a closure call's return value back into a
-/// mutated capture's persistent env slot when the return value on every
-/// path IS that capture's current value. Without this check, a closure
-/// that mutates a capture but returns something unrelated (`|| { count =
-/// count + 1  return 99 }`) would have 99 silently written into count's
-/// slot instead of the incremented value -- a real miscompile, not just an
-/// unoptimized case. Deliberately conservative: only the flat "last
-/// statement is the bare identifier" and "single bare-identifier body"
-/// shapes are recognized; anything branchier (if/match tails) returns
-/// false and falls back to the pre-fix behavior (no write-back).
-fn tail_value_is_identifier(body: &ast::Expr, name: &str) -> bool {
-    match body {
-        ast::Expr::Identifier { name: n, .. } => n == name,
-        ast::Expr::Block { block, .. } => match block.stmts.last() {
-            Some(ast::Stmt::Expr { expr, .. }) => tail_value_is_identifier(expr, name),
-            Some(ast::Stmt::Return {
-                value: Some(expr), ..
-            }) => tail_value_is_identifier(expr, name),
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
 fn expr_mutates_names(
     expr: &ast::Expr,
     names: &std::collections::HashSet<&str>,
@@ -18537,7 +28778,28 @@ fn block_mutates_names(
     names: &std::collections::HashSet<&str>,
     out: &mut std::collections::HashSet<String>,
 ) {
-    for stmt in stmts {
+    fn pattern_idents<'a>(p: &'a ast::Pattern, out: &mut Vec<&'a str>) {
+        match p {
+            ast::Pattern::Ident { name, .. } => out.push(name.as_str()),
+            ast::Pattern::Tuple { elements, .. } | ast::Pattern::Enum { fields: elements, .. } => {
+                for e in elements {
+                    pattern_idents(e, out);
+                }
+            }
+            ast::Pattern::Struct { fields, .. } => {
+                for (_, e) in fields {
+                    pattern_idents(e, out);
+                }
+            }
+            ast::Pattern::Or { patterns, .. } => {
+                for e in patterns {
+                    pattern_idents(e, out);
+                }
+            }
+            ast::Pattern::Wildcard { .. } | ast::Pattern::Literal { .. } => {}
+        }
+    }
+    for (i, stmt) in stmts.iter().enumerate() {
         match stmt {
             ast::Stmt::Assign { target, value, .. } => {
                 if let Some(root) = assign_target_root_name(target) {
@@ -18548,8 +28810,24 @@ fn block_mutates_names(
                 expr_mutates_names(target, names, out);
                 expr_mutates_names(value, names, out);
             }
-            ast::Stmt::Let { value: Some(v), .. } => expr_mutates_names(v, names, out),
-            ast::Stmt::Let { value: None, .. } => {}
+            ast::Stmt::Let { name, value, pattern, .. } => {
+                if let Some(v) = value {
+                    expr_mutates_names(v, names, out);
+                }
+                // G4 R48-5: a closure-local `let` of a captured name shadows
+                // it: writes after it are to the local, not the capture.
+                let mut bound: Vec<&str> = Vec::new();
+                match pattern {
+                    Some(p) => pattern_idents(p, &mut bound),
+                    None => bound.push(name.as_str()),
+                }
+                if bound.iter().any(|b| names.contains(b)) {
+                    let rest: std::collections::HashSet<&str> =
+                        names.iter().copied().filter(|n| !bound.contains(n)).collect();
+                    block_mutates_names(&stmts[i + 1..], &rest, out);
+                    return;
+                }
+            }
             ast::Stmt::Return { value: Some(v), .. } => expr_mutates_names(v, names, out),
             ast::Stmt::Return { value: None, .. } => {}
             ast::Stmt::Expr { expr, .. } | ast::Stmt::Spawn { expr, .. } => {
@@ -18576,9 +28854,13 @@ fn block_mutates_names(
                 expr_mutates_names(condition, names, out);
                 block_mutates_names(&body.stmts, names, out);
             }
-            ast::Stmt::For { iterable, body, .. } => {
+            ast::Stmt::For { iterable, body, pattern, .. } => {
                 expr_mutates_names(iterable, names, out);
-                block_mutates_names(&body.stmts, names, out);
+                let mut bound: Vec<&str> = Vec::new();
+                pattern_idents(pattern, &mut bound);
+                let inner: std::collections::HashSet<&str> =
+                    names.iter().copied().filter(|n| !bound.contains(n)).collect();
+                block_mutates_names(&body.stmts, &inner, out);
             }
             ast::Stmt::TryCatch {
                 try_block,
@@ -19210,11 +29492,10 @@ fn extract_type_bindings(
                 }
             }
         }
-        (ast::TypeExpr::Simple { name, .. }, c) => {
-            if generic_params.iter().any(|gp| gp == name) {
+        (ast::TypeExpr::Simple { name, .. }, c)
+            if generic_params.iter().any(|gp| gp == name) => {
                 out.entry(name.clone()).or_insert_with(|| c.clone());
             }
-        }
         (ast::TypeExpr::Array { element, .. }, MirType::Array(elem_ty, _)) => {
             extract_type_bindings(ctx, element, elem_ty, generic_params, out);
         }
@@ -19343,11 +29624,32 @@ fn extract_type_bindings_from_arg(
     generic_params: &[String],
     out: &mut HashMap<String, MirType>,
 ) {
-    if let (ast::TypeExpr::Generic { name: pname, args: pargs, .. }, ast::Expr::FnCall { callee, args: cargs, .. }) =
-        (param_ty, arg_expr)
+    // The constructor may be written `One(x)`, `W.One(x)` or `W::One(x)`
+    // (G4 round 17: only the first was recognized, so `uw(W.One(2.5))`
+    // bound T to the erased i64 and `+ 1.0` printed NaN).
+    let ctor: Option<(String, &[ast::Expr])> = match arg_expr {
+        ast::Expr::FnCall { callee, args, .. } => match callee.as_ref() {
+            ast::Expr::Identifier { name, .. } => Some((name.clone(), args.as_slice())),
+            _ => None,
+        },
+        ast::Expr::MethodCall { object, method, args, .. } => match object.as_ref() {
+            ast::Expr::Identifier { name, .. } if ctx.enum_defs.contains_key(name) => {
+                Some((format!("{name}::{method}"), args.as_slice()))
+            }
+            _ => None,
+        },
+        ast::Expr::StaticMethodCall { type_name, method, args, .. }
+            if ctx.enum_defs.contains_key(type_name) =>
+        {
+            Some((format!("{type_name}::{method}"), args.as_slice()))
+        }
+        _ => None,
+    };
+    if let (ast::TypeExpr::Generic { name: pname, args: pargs, .. }, Some((vname, cargs))) =
+        (param_ty, ctor)
     {
-        if let ast::Expr::Identifier { name: vname, .. } = callee.as_ref() {
-            if let Some((enum_name, variant_idx)) = find_enum_variant(ctx, vname) {
+        {
+            if let Some((enum_name, variant_idx)) = find_enum_variant(ctx, &vname) {
                 // Only trust this recovery when the param's declared generic
                 // name actually matches the constructed enum (or is itself a
                 // known generic enum template) -- avoids misfiring on an
@@ -19775,7 +30077,7 @@ fn mono_base_name(ctx: &LoweringContext, name: &str) -> String {
     let mut best: Option<&str> = None;
     for b in ctx.struct_defs.keys().chain(ctx.enum_defs.keys()) {
         if let Some(rest) = name.strip_prefix(b.as_str()) {
-            if rest.starts_with("___") && best.map_or(true, |cur| b.len() > cur.len()) {
+            if rest.starts_with("___") && best.is_none_or(|cur| b.len() > cur.len()) {
                 best = Some(b.as_str());
             }
         }
@@ -20076,6 +30378,13 @@ fn instance_ret_needs_monomorphization(
             params.iter().any(mentions) || mentions(ret)
         }
         Some(ast::TypeExpr::Optional { inner, .. }) => mentions(inner),
+        // G3-N7: a bare `-> T` return. The erased single copy returns T in an
+        // i64 slot that each consumer had to re-type itself, and several did
+        // not: `b.get().name` and `b.get() + "cd"` used the pointer as an
+        // integer, `b.get() + 1.0` added f64 bits as integers, and
+        // `{b.get(): 1}` keyed a map by the pointer. One copy per receiver
+        // instantiation returns the real type to every consumer.
+        Some(ast::TypeExpr::Simple { name, .. }) => impl_generics.iter().any(|g| g == name),
         _ => false,
     }
 }
@@ -20167,9 +30476,9 @@ fn block_mentions_self(b: &ast::Block) -> bool {
 fn stmt_mentions_self(s: &ast::Stmt) -> bool {
     use ast::Stmt::*;
     match s {
-        Let { value, .. } => value.as_ref().is_some_and(|v| expr_mentions_self(v)),
+        Let { value, .. } => value.as_ref().is_some_and(expr_mentions_self),
         Assign { target, value, .. } => expr_mentions_self(target) || expr_mentions_self(value),
-        Return { value, .. } => value.as_ref().is_some_and(|v| expr_mentions_self(v)),
+        Return { value, .. } => value.as_ref().is_some_and(expr_mentions_self),
         If {
             condition,
             then_block,
@@ -20231,6 +30540,21 @@ fn generic_instance_method_needs_body_monomorph(body: &ast::Block) -> bool {
     !is_single_bare_self_passthrough(body) && block_mentions_self(body)
 }
 
+/// A literal element that is a call of a user function: the callee BORROWS its
+/// arguments and hands back a value of its own, so the field reads that
+/// evaluated the arguments (`(cp(h.t.0), n)`, and every value copy the A20
+/// rule inserts, `__kryos_vcopy_<T>(h.t.0)`) moved nothing out of their
+/// sources. Their partial-move marks must not outlive the element: a mark
+/// suppresses the source's scope-end drop, and `h.t = (cp(h.t.0), [1])` leaked
+/// the whole of `h` (and the tuple it held) once per store.
+fn literal_element_is_user_call(ctx: &LoweringContext, e: &ast::Expr) -> bool {
+    let ast::Expr::FnCall { callee, .. } = e else { return false };
+    let ast::Expr::Identifier { name, .. } = callee.as_ref() else { return false };
+    ctx.user_fn_names.contains(name.as_str())
+        && !ctx.builtin_fn_names.contains(name.as_str())
+        && find_local_by_name(ctx, name).is_none()
+}
+
 /// Balance ownership for a BARE-IDENTIFIER heap element placed into an array or
 /// tuple LITERAL. Both backends store the element as a raw i64 slot (the box
 /// POINTER for a str/array/map, an inline aggregate for a struct/enum) with NO
@@ -20244,6 +30568,7 @@ fn generic_instance_method_needs_body_monomorph(body: &ast::Block) -> bool {
 ///   - struct/enum -> no refcounted box to retain (raw aggregate value), so mark
 ///     the source local's scope-end drop as already accounted for (its ownership
 ///     moved into the literal).
+///
 /// Only a BARE IDENTIFIER is handled: a fresh temp (literal / call / concat)
 /// already hands over its own +1. A PARAM or BORROWED source is skipped -- it
 /// gets no scope-end Drop, so retaining/moving it would leak or double-account.
@@ -20264,16 +30589,12 @@ fn retain_or_move_literal_element(ctx: &mut LoweringContext, e: &ast::Expr, op: 
         emit_value_share(ctx, *id);
         return true;
     }
-    // A closure FIELD read (`[mkh(i).f]`, `[hs[0].f]`): the struct drop
-    // releases function fields, so the slot takes its own reference. (An
-    // element read `fs[i]` is retained by the read itself.)
-    if matches!(e, ast::Expr::FieldAccess { .. }) && matches!(ty, MirType::Function { .. }) {
-        let sink = ctx.alloc_temp(MirType::I64);
-        ctx.emit(Instruction::Assign {
-            dest: sink,
-            value: RValue::Call { func: "kryos_fn_retain".to_string(), args: vec![op.clone()] },
-        });
-        return true;
+    // A str / array / map / closure element: the ownership model's store
+    // consumer (an owned operand moves in, a borrowed one -- a name, a param,
+    // a closure field read, `push`'s receiver -- is retained for the slot).
+    // A closure field read's partial-move mark is undone by the caller.
+    if own::consume_store(ctx, op) {
+        return matches!(e, ast::Expr::FieldAccess { .. }) && matches!(ty, MirType::Function { .. });
     }
     if !matches!(e, ast::Expr::Identifier { .. }) {
         return false;
@@ -20286,38 +30607,9 @@ fn retain_or_move_literal_element(ctx: &mut LoweringContext, e: &ast::Expr, op: 
         emit_value_share(ctx, *id);
         return false;
     }
-    // Same for a str/array/map: the slot is the new owner, so a param or a
-    // borrowed alias is retained too (`fn tw(x: str) -> [str] { return [x, x] }`
-    // double-freed `x` on both backends).
     let borrowed = ctx.param_locals.contains(&id.0) || ctx.borrowed_locals.contains(&id.0);
-    if borrowed
-        && !matches!(ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. } | MirType::Function { .. })
-    {
-        return false;
-    }
-    let retain_fn = match ty {
-        // A closure value: array drops release function elements, so the
-        // slot needs its own reference (`[g, g]` released g's env three
-        // times -- the local's drop plus one per slot).
-        MirType::Function { .. } => Some("kryos_fn_retain"),
-        MirType::Str => Some("kryos_string_retain"),
-        MirType::Array(_, _) => Some("kryos_array_retain"),
-        MirType::Map { .. } => Some("kryos_map_retain"),
-        MirType::Struct(_) | MirType::Enum(_) => {
-            ctx.partial_moved_locals.insert(id.0);
-            None
-        }
-        _ => None,
-    };
-    if let Some(f) = retain_fn {
-        let scratch = ctx.alloc_temp(MirType::I64);
-        ctx.emit(Instruction::Assign {
-            dest: scratch,
-            value: RValue::Call {
-                func: f.into(),
-                args: vec![op.clone()],
-            },
-        });
+    if !borrowed && matches!(ty, MirType::Struct(_) | MirType::Enum(_)) {
+        ctx.partial_moved_locals.insert(id.0);
     }
     false
 }
@@ -20377,6 +30669,8 @@ fn monomorphize_struct(
         .entry(mangled.clone())
         .or_insert_with(|| concrete_ordered.clone());
 
+    ctx.mono_base.entry(mangled.clone()).or_insert_with(|| struct_name.to_string());
+
     // If already monomorphized, just return the name.
     if ctx.struct_defs.contains_key(&mangled) {
         return mangled;
@@ -20422,6 +30716,8 @@ fn monomorphize_struct(
     // Insert the monomorphized struct definition (overwrites the placeholder).
     ctx.struct_defs.insert(mangled.clone(), field_list);
     exit_mono_frame(ctx);
+    ctx.owned_reg_len = usize::MAX;
+    sync_owned_struct_registry(ctx);
 
     mangled
 }
@@ -20456,6 +30752,33 @@ fn infer_generic_variant_instance(
     let concrete: Option<Vec<MirType>> =
         template.generic_params.iter().map(|g| bound.get(g).cloned()).collect();
     Some(monomorphize_enum(ctx, enum_name, &concrete?))
+}
+
+/// The type the type checker resolved for an expression consumed by its type
+/// with no `let` to retype it (a `match` scrutinee, an interpolated part, an
+/// argument of `to_string` / `println`), when it is or contains a `Result` /
+/// `Option` instance (`match Ok("v1") { Ok(p) => .. }`, `"{Ok("v1")}"`,
+/// `match f("c1")` over an unannotated closure that returns `Ok(x)`, `match
+/// (Ok("t"), 1) { .. }`). The MIR types a call from its arguments or callee
+/// alone, so the payload of the stub was an i64 and a `str` printed as a raw
+/// pointer. Only those spans are exported, so a constructor in any other
+/// position (an argument, a field) keeps the type, and the build, it always
+/// had. `None` for
+/// any other expression and for a module that declares its own enum named
+/// `Result` / `Option`.
+fn exported_subject_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> Option<MirType> {
+    let builtin_shape = ["Result", "Option"].iter().all(|n| {
+        ctx.enum_defs
+            .get(*n)
+            .is_none_or(|vs| vs.iter().all(|v| v.fields.iter().all(|f| *f == MirType::I64)))
+    });
+    if !builtin_shape {
+        return None;
+    }
+    let sp = expr.span();
+    let key = kryos_types::TypeChecker::export_key(kryos_types::TypeChecker::EXPR_TYPE_FILE, sp);
+    let te = ctx.let_types.get(&key).cloned()?;
+    Some(ctx.resolve_type(&te))
 }
 
 fn monomorphize_enum(ctx: &mut LoweringContext, enum_name: &str, type_args: &[MirType]) -> String {
@@ -20497,6 +30820,8 @@ fn monomorphize_enum(ctx: &mut LoweringContext, enum_name: &str, type_args: &[Mi
     ctx.mono_instance_args
         .entry(mangled.clone())
         .or_insert_with(|| concrete_ordered.clone());
+
+    ctx.mono_base.entry(mangled.clone()).or_insert_with(|| enum_name.to_string());
 
     // If already monomorphized, just return the name.
     if ctx.enum_defs.contains_key(&mangled) {
@@ -20658,7 +30983,9 @@ fn ensure_struct_eq_helper(ctx: &mut LoweringContext, struct_name: &str) -> Stri
     });
 
     let saved = ctx.save_function_state();
+    let hidden = hide_shadows(ctx);
     let mir_func = lower_function(ctx, &helper_name, &params, &ret_ty, &body);
+    restore_shadows(ctx, hidden);
     ctx.restore_function_state(saved);
     ctx.func_ret_types
         .insert(helper_name.clone(), MirType::Bool);
@@ -20751,7 +31078,9 @@ fn ensure_tuple_eq_helper(ctx: &mut LoweringContext, elems: &[MirType]) -> Strin
     });
 
     let saved = ctx.save_function_state();
+    let hidden = hide_shadows(ctx);
     let mir_func = lower_function(ctx, &helper_name, &params, &ret_ty, &body);
+    restore_shadows(ctx, hidden);
     ctx.restore_function_state(saved);
     ctx.func_ret_types
         .insert(helper_name.clone(), MirType::Bool);
@@ -20809,6 +31138,132 @@ fn eq_field_access_expr(a_name: &str, b_name: &str, field: &str, span: kryos_err
 /// and strings compare by content. Before these existed `==` on arrays was
 /// rejected at type-check -- but a generic `fn same<T>(a: T, b: T)` with
 /// `T = [i64]` slipped past and compared HANDLES (`same([1], [1])` false).
+/// Builtins the compiler's generated code (container/struct/enum/tuple
+/// equality, value formatting, the `assert_eq` / `println` rewrites) calls by
+/// name. A program may define its own top-level function with one of these
+/// names; G4 round 6: the generated code then called THAT function, with
+/// values of any type (an integer element passed as its `[i64]` parameter:
+/// arbitrary read/write on the JIT) and with no capability charged.
+const SHADOWABLE_BUILTINS: &[&str] = &["to_string", "len", "keys", "contains", "replace"];
+
+/// Saved program-function state for the names in `SHADOWABLE_BUILTINS`.
+struct HiddenShadows {
+    names: Vec<String>,
+    ret_types: Vec<(String, Option<MirType>)>,
+    templates: Vec<(String, GenericTemplate)>,
+}
+
+/// While generated code is lowered, make every `SHADOWABLE_BUILTINS` name
+/// resolve to the builtin, not to a program function of that name (a plain
+/// one, or a generic one such as an imported `std::option::replace<T>`,
+/// which a call would instantiate by name).
+fn hide_shadows(ctx: &mut LoweringContext) -> HiddenShadows {
+    let names: Vec<String> = SHADOWABLE_BUILTINS
+        .iter()
+        .filter(|n| ctx.user_fn_names.remove(**n))
+        .map(|n| n.to_string())
+        .collect();
+    let templates: Vec<(String, GenericTemplate)> = SHADOWABLE_BUILTINS
+        .iter()
+        .filter_map(|n| ctx.generic_templates.remove(*n).map(|t| (n.to_string(), t)))
+        .collect();
+    let mut ret_types = Vec::new();
+    let mut touched: Vec<String> = names.clone();
+    for (n, _) in &templates {
+        if !touched.contains(n) {
+            touched.push(n.clone());
+        }
+    }
+    for n in &touched {
+        let prev = ctx.func_ret_types.remove(n.as_str());
+        ret_types.push((n.clone(), prev));
+        match n.as_str() {
+            "to_string" | "replace" => {
+                ctx.func_ret_types.insert(n.clone(), MirType::Str);
+            }
+            "len" => {
+                ctx.func_ret_types.insert(n.clone(), MirType::I64);
+            }
+            _ => {}
+        }
+    }
+    HiddenShadows { names, ret_types, templates }
+}
+
+fn restore_shadows(ctx: &mut LoweringContext, h: HiddenShadows) {
+    for n in h.names {
+        ctx.user_fn_names.insert(n);
+    }
+    for (n, t) in h.templates {
+        ctx.generic_templates.insert(n, t);
+    }
+    for (n, prev) in h.ret_types {
+        ctx.func_ret_types.remove(n.as_str());
+        if let Some(t) = prev {
+            ctx.func_ret_types.insert(n, t);
+        }
+    }
+}
+
+/// A program function `name` is visible here and its first parameter has
+/// type `arg`: a call `name(arg, ..)` is the program's, not the builtin the
+/// lowering would otherwise substitute (`to_string` of an aggregate, the map
+/// `contains`/`keys`). A same-named function taking another type (an imported
+/// `std::set::contains(s: [i64], ..)`) leaves the builtin's map form alone.
+fn program_fn_takes(ctx: &LoweringContext, name: &str, arg: &MirType) -> bool {
+    // An array literal's type carries its length; a parameter's does not.
+    fn same(a: &MirType, b: &MirType) -> bool {
+        match (a, b) {
+            (MirType::Array(x, _), MirType::Array(y, _)) => same(x, y),
+            _ => a == b,
+        }
+    }
+    ctx.user_fn_names.contains(name)
+        && ctx
+            .func_param_types
+            .get(name)
+            .and_then(|ps| ps.first())
+            .is_some_and(|p| same(p, arg))
+}
+
+/// G4 round 6, the other half of `hide_shadows`: a program function named
+/// like a shadowable builtin is renamed `__user_<name>`, together with every
+/// call to that name OUTSIDE the generated helpers (where the call resolved
+/// to it before), so that in the helpers the name reaches the builtin in
+/// every backend (the backends bind a name to a program function first).
+fn rename_builtin_shadows(functions: &mut [MirFunction], helpers: &HashSet<String>) {
+    let shadowed: Vec<&str> = SHADOWABLE_BUILTINS
+        .iter()
+        .copied()
+        .filter(|n| functions.iter().any(|f| f.name == *n))
+        .collect();
+    if shadowed.is_empty() {
+        return;
+    }
+    let renamed = |n: &str| format!("__user_{n}");
+    for f in functions.iter_mut() {
+        if let Some(n) = shadowed.iter().find(|n| f.name == **n) {
+            f.name = renamed(n);
+        }
+        if helpers.contains(&f.name) {
+            continue;
+        }
+        for b in f.blocks.iter_mut() {
+            for inst in b.instructions.iter_mut() {
+                match inst {
+                    Instruction::Assign { value: RValue::Call { func, .. }, .. }
+                    | Instruction::Assign { value: RValue::Closure { func_name: func, .. }, .. }
+                    | Instruction::Spawn { func, .. }
+                        if shadowed.contains(&func.as_str()) => {
+                            *func = renamed(func);
+                        }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 fn ensure_container_eq_helper(ctx: &mut LoweringContext, ty: &MirType) -> String {
     // One helper per element type: a literal's fixed size is not part of it.
     fn drop_size(t: &MirType) -> MirType {
@@ -20934,7 +31389,9 @@ fn ensure_container_eq_helper(ctx: &mut LoweringContext, ty: &MirType) -> String
     let body = ast::Block { stmts, span };
 
     let saved = ctx.save_function_state();
+    let hidden = hide_shadows(ctx);
     let mir_func = lower_function(ctx, &helper_name, &params, &ret_ty, &body);
+    restore_shadows(ctx, hidden);
     ctx.restore_function_state(saved);
     ctx.func_ret_types.insert(helper_name.clone(), MirType::Bool);
     ctx.user_fn_names.insert(helper_name.clone());
@@ -21104,6 +31561,10 @@ fn ensure_fmt_helper(ctx: &mut LoweringContext, ty: &MirType) -> Option<String> 
             }
             vec![ret(add(acc, lit(")")))]
         }
+        MirType::Struct(n) if ctx.opaque_structs.contains(n.split("___").next().unwrap_or(n)) => {
+            let shown = n.split("___").next().unwrap_or(n);
+            vec![ret(lit(&format!("{shown}(<opaque>)")))]
+        }
         MirType::Struct(n) => {
             let fields = ctx.struct_defs.get(n).cloned().unwrap_or_default();
             let shown = n.split("___").next().unwrap_or(n).to_string();
@@ -21163,12 +31624,18 @@ fn ensure_fmt_helper(ctx: &mut LoweringContext, ty: &MirType) -> Option<String> 
     let params = vec![ast::Param { name: "__f_v".to_string(), ty: Some(pty), default: None, span }];
     let ret_ty = Some(ast::TypeExpr::Simple { name: "str".to_string(), span });
     let body = ast::Block { stmts, span };
-    let saved = ctx.save_function_state();
-    let mir_func = lower_function(ctx, &helper_name, &params, &ret_ty, &body);
-    ctx.restore_function_state(saved);
+    // Registered BEFORE the body is lowered: a recursive type's helper calls
+    // itself (`to_string(field)`), and that call's str result is an owned temp
+    // only once the helper is known to return one. Registered after, every
+    // level leaked its whole tail (quadratic: ~900 MB for a 10k-deep list).
     ctx.func_ret_types.insert(helper_name.clone(), MirType::Str);
     // A callee that BORROWS its argument: a temp passed to it is still dropped.
     ctx.user_fn_names.insert(helper_name.clone());
+    let saved = ctx.save_function_state();
+    let hidden = hide_shadows(ctx);
+    let mir_func = lower_function(ctx, &helper_name, &params, &ret_ty, &body);
+    restore_shadows(ctx, hidden);
+    ctx.restore_function_state(saved);
     ctx.monomorphized_functions.push(mir_func);
     Some(helper_name)
 }
@@ -21430,7 +31897,9 @@ fn ensure_enum_eq_helper(ctx: &mut LoweringContext, enum_name: &str) -> String {
     });
 
     let saved = ctx.save_function_state();
+    let hidden = hide_shadows(ctx);
     let mir_func = lower_function(ctx, &helper_name, &params, &ret_ty, &body);
+    restore_shadows(ctx, hidden);
     ctx.restore_function_state(saved);
     ctx.func_ret_types
         .insert(helper_name.clone(), MirType::Bool);
@@ -21516,6 +31985,7 @@ fn lower_generic_fn_call(
                 if let MirType::Struct(ref concrete_type) = infer_expr_type(ctx, a) {
                     let tmp = ctx.alloc_temp(MirType::DynTrait(trait_name.clone()));
                     let owns_data = dyn_owns_data(ctx, concrete_type);
+                    note_dyn_instance(ctx, concrete_type, trait_name);
                     ctx.emit(Instruction::Assign {
                         dest: tmp,
                         value: RValue::MakeTraitObject {
@@ -21922,6 +32392,13 @@ fn mir_type_to_type_expr_spanned(ty: &MirType, span: kryos_errors::Span) -> ast:
         // with no retain while the caller released the result as owned.
         MirType::DynTrait(name) => ast::TypeExpr::DynTrait {
             trait_name: name.clone(),
+            span,
+        },
+        // Likewise a `shared T` binding: as a plain name the instance's param
+        // and return were typed i64, so its `return x` of a borrowed handle took
+        // no reference while the caller released the result as owned.
+        MirType::Shared(inner) => ast::TypeExpr::Shared {
+            inner: Box::new(mir_type_to_type_expr_spanned(inner, span)),
             span,
         },
         other => ast::TypeExpr::Simple {

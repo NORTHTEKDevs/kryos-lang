@@ -16,6 +16,11 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
+use crate::live_handles::LiveHandles;
+
+/// Channels a program may still use (ledger G4-N2).
+static LIVE_CHANNELS: LiveHandles = LiveHandles::new("channel");
+
 /// Internal channel state.
 struct ChannelInner {
     /// Element size in bytes.
@@ -42,7 +47,8 @@ pub extern "C" fn kryos_chan_new(elem_size: usize) -> *mut u8 {
         closed: AtomicBool::new(false),
         ref_count: AtomicUsize::new(1),
     });
-    Box::into_raw(inner) as *mut u8
+    // G4-V4: the program sees a never-reused ID, not the address.
+    LIVE_CHANNELS.insert(Box::into_raw(inner) as usize) as *mut u8
 }
 
 /// Send data through a channel.
@@ -54,7 +60,7 @@ pub extern "C" fn kryos_chan_send(handle: *mut u8, data_ptr: *const u8, data_len
     if handle.is_null() || data_ptr.is_null() {
         return -1;
     }
-    let inner = unsafe { &*(handle as *const ChannelInner) };
+    let inner = LIVE_CHANNELS.pin::<ChannelInner>(handle as usize);
 
     if inner.closed.load(Ordering::Acquire) {
         return -1;
@@ -89,7 +95,7 @@ pub extern "C" fn kryos_chan_recv(handle: *mut u8, buf_ptr: *mut u8, buf_len: us
     if handle.is_null() || buf_ptr.is_null() {
         return -1;
     }
-    let inner = unsafe { &*(handle as *const ChannelInner) };
+    let inner = LIVE_CHANNELS.pin::<ChannelInner>(handle as usize);
 
     let mut queue = match inner.queue.lock() {
         Ok(q) => q,
@@ -129,7 +135,7 @@ pub extern "C" fn kryos_chan_try_recv(handle: *mut u8, buf_ptr: *mut u8, buf_len
     if handle.is_null() || buf_ptr.is_null() {
         return -1;
     }
-    let inner = unsafe { &*(handle as *const ChannelInner) };
+    let inner = LIVE_CHANNELS.pin::<ChannelInner>(handle as usize);
 
     let mut queue = match inner.queue.lock() {
         Ok(q) => q,
@@ -161,7 +167,7 @@ pub extern "C" fn kryos_chan_close(handle: *mut u8) {
     if handle.is_null() {
         return;
     }
-    let inner = unsafe { &*(handle as *const ChannelInner) };
+    let inner = LIVE_CHANNELS.pin::<ChannelInner>(handle as usize);
     inner.closed.store(true, Ordering::Release);
     inner.not_empty.notify_all();
 }
@@ -173,13 +179,14 @@ pub extern "C" fn kryos_chan_drop(handle: *mut u8) {
     if handle.is_null() {
         return;
     }
-    let inner = unsafe { &*(handle as *const ChannelInner) };
+    let inner = LIVE_CHANNELS.pin::<ChannelInner>(handle as usize);
     let prev = inner.ref_count.fetch_sub(1, Ordering::Release);
     if prev == 1 {
         std::sync::atomic::fence(Ordering::Acquire);
-        unsafe {
-            drop(Box::from_raw(handle as *mut ChannelInner));
-        }
+        // Destroyed when this call's own pin (and any other thread's) drops.
+        LIVE_CHANNELS.free(handle as usize, |addr| unsafe {
+            drop(Box::from_raw(addr as *mut ChannelInner));
+        });
     }
 }
 
@@ -191,7 +198,7 @@ pub extern "C" fn kryos_chan_is_closed(handle: *mut u8) -> i32 {
     if handle.is_null() {
         return -1;
     }
-    let inner = unsafe { &*(handle as *const ChannelInner) };
+    let inner = LIVE_CHANNELS.pin::<ChannelInner>(handle as usize);
     if inner.closed.load(Ordering::Acquire) {
         1
     } else {
@@ -205,7 +212,7 @@ pub extern "C" fn kryos_chan_clone(handle: *mut u8) -> *mut u8 {
     if handle.is_null() {
         return std::ptr::null_mut();
     }
-    let inner = unsafe { &*(handle as *const ChannelInner) };
+    let inner = LIVE_CHANNELS.pin::<ChannelInner>(handle as usize);
     inner.ref_count.fetch_add(1, Ordering::Relaxed);
     handle
 }

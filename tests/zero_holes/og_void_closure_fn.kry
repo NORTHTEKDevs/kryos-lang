@@ -1,0 +1,12 @@
+// Ownership round G (MS-1): a closure whose body ends without a value returns void; using its
+// result as a function value read an uninitialized return slot (JIT segfault).
+// expect-check: E0100
+fn main() {
+    let mut xs: [i64] = [3, 1, 2]
+    let f = |k: i64| {
+        let t = "abc" + to_string(k)
+        sort(xs)
+    }
+    let h: fn() -> i64 = f(5)
+    println(h())
+}

@@ -37,6 +37,7 @@ fn test_stream_batches_records() {
 }
 
 @test
+@capabilities(fs:write, io)
 fn test_caps_sidecar_array_object_and_missing() {
     file_write("caps_arr.json", json_stringify(json_array([json_string("net"), json_string("db")])))
     let a = read_caps_sidecar("caps_arr.json")

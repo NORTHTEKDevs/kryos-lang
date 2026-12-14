@@ -1,0 +1,22 @@
+// expect-out: n=1 len=1 | n=2 len=2 | n=3 len=3
+// G4 round 9: pushes into the array field of a zero-initialized struct actor field were lost.
+struct P { xs: [i64], n: i64 }
+actor W {
+    p: P,
+    fn go(reply: i64) {
+        p.xs = push(p.xs, 5)
+        p.n = p.n + 1
+        println("n={p.n} len={len(p.xs)}")
+        send(reply, 1)
+    }
+}
+fn main() {
+    let w = W()
+    let ch = chan()
+    w.go(ch)
+    recv(ch)
+    w.go(ch)
+    recv(ch)
+    w.go(ch)
+    recv(ch)
+}

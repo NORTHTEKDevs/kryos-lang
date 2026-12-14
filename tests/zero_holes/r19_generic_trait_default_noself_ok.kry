@@ -1,0 +1,15 @@
+// expect-out: 42 | a container
+// G4 round 19: (no-cascade) a default of a generic trait that never uses `self` and does not name the trait's parameters still works.
+trait Container<T> {
+    fn get(self: Self) -> T
+    fn describe(self: Self) -> str { return "a container" }
+}
+struct Box2 { v: i64 }
+impl Container<i64> for Box2 {
+    fn get(self: Box2) -> i64 { return self.v }
+}
+fn main() {
+    let b = Box2 { v: 42 }
+    println(b.get())
+    println(b.describe())
+}

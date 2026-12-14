@@ -1,0 +1,12 @@
+// Ownership round G (MS-1): a closure passed where `fn() -> [i64]` is expected must produce one.
+// expect-check: E0100
+fn mk(f: fn() -> [i64]) -> [i64] {
+    return f()
+}
+
+fn main() {
+    let v = mk(|| {
+        println("x")
+    })
+    println(v[0])
+}

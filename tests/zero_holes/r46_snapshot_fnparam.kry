@@ -1,0 +1,17 @@
+// expect-out: 1 99
+// G4 round 46: `let ys = xs` then `apply(setz, xs)`: a call through a function parameter writes its arguments.
+fn setz(a: [i64]) {
+    a[0] = 99
+}
+
+fn apply(f: fn([i64]), a: [i64]) {
+    f(a)
+}
+
+@capabilities(all)
+fn main() {
+    let xs: [i64] = [1, 2, 3]
+    let ys: [i64] = xs
+    apply(setz, xs)
+    println(to_string(ys[0]) + " " + to_string(xs[0]))
+}

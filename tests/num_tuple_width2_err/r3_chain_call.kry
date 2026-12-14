@@ -1,0 +1,5 @@
+fn g() -> u8 { return 1 }
+fn main() {
+ let x: u8 = g() + 1 + 300
+ println("{x}")
+}

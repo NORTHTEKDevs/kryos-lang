@@ -1,0 +1,44 @@
+fn main() {
+    let lo: u8 = 250
+    let hi: u8 = 255
+    let mut n = 0
+    let mut last = 0
+    for i in lo..=hi {
+        n = n + 1
+        last = i
+        if n > 10 {
+            break
+        }
+    }
+    println("u8 {n} {last}")
+    let mut q = 0
+    let mut sq = 0
+    for x in 0..=255 {
+        q = q + 1
+        sq = sq + x
+        if q > 300 {
+            break
+        }
+    }
+    println("0..=255 {q} {sq}")
+    let a: i8 = -128
+    let b: i8 = 127
+    let mut c = 0
+    let mut sc = 0
+    for y in a..=b {
+        c = c + 1
+        sc = sc + y
+        if c > 300 {
+            break
+        }
+    }
+    println("i8 {c} {sc}")
+    let mut d = 0
+    for z in -128..=127 {
+        d = d + 1
+        if d > 300 {
+            break
+        }
+    }
+    println("lit i8 {d}")
+}

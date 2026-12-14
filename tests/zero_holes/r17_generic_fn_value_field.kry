@@ -1,0 +1,9 @@
+// expect-check: E0110
+// G4 round 17: the same stored in a struct field.
+struct S { f: fn(str) -> str }
+fn id<T>(x: T) -> T { return x }
+@capabilities(all)
+fn main() {
+    let s = S { f: id }
+    println(s.f("abc") + "!")
+}

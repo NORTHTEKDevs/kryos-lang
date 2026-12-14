@@ -1,0 +1,6 @@
+// expect: E0115
+// a negative constant makes it an i64 operation: i64::MIN * -1 overflows
+fn main() {
+    let a: u64 = -9223372036854775808 * -1
+    println("{a}")
+}

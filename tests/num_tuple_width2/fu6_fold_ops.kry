@@ -1,0 +1,22 @@
+// Every constant operation is folded exactly with the language semantics (truncating division,
+// remainder takes the dividend's sign, arithmetic shift right); results are judged by value.
+fn main() {
+    let a: u8 = 1 << 7
+    let b: i64 = 1 << 62
+    let c: i64 = 1 << 63
+    let d: i8 = -8 >> 1
+    let e: u8 = 255 >> 4
+    let f: u8 = 1000 & 15
+    let g: u8 = (1000 & 255) | 7
+    let h: u8 = 0xFFFF ^ 0xFF00
+    let i: i8 = -1000 / 100
+    let j: u8 = 256 * 256 / 1000
+    let k: u8 = (300 - 200) * (300 - 298)
+    let l: i64 = 9223372036854775807 + 0
+    let m: i64 = -9223372036854775807 - 1
+    let n: u64 = 18446744073709551615 - 1
+    let o: u8 = 1000 % 7 * 30
+    let p: i64 = 3 << 62
+    let q: u64 = 1 << 63
+    println("{a} {b} {c} {d} {e} {f} {g} {h} {i} {j} {k} {l} {m} {n} {o} {p} {q}")
+}

@@ -1,0 +1,11 @@
+// expect-out: s=aa | s=bb | s=cc | s=dd
+// G4 round 37: the same over a `[str]` (rc 139).
+fn main() {
+    let mut g: [str] = ["aa", "bb", "cc", "dd"]
+    let mut keep: [[i64]] = []
+    for s in g {
+        g = ["z"]
+        keep = push(keep, [4919, 4919, 4919, 4919])
+        println("s=" + s)
+    }
+}

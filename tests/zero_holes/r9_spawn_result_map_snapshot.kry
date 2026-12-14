@@ -1,0 +1,37 @@
+// expect-out: parent 20001 20001
+// G4 round 9: a spawn capture of a `Result` holding a map of arrays was shared (race).
+use std::result::{Result, Ok, Err}
+fn main() {
+    let r: Result<map<i64, [i64]>, str> = Ok({0: [1]})
+    let ch = chan()
+    spawn {
+        match r {
+            Ok(m) => {
+                let mut i = 0
+                while i < 20000 {
+                    m[i] = [i]
+                    push(m[0], i)
+                    i = i + 1
+                }
+            },
+            Err(e) => println(e),
+        }
+        send(ch, 1)
+    }
+    match r {
+        Ok(m) => {
+            let mut i = 0
+            while i < 20000 {
+                m[i + 100000] = [i]
+                push(m[0], i)
+                i = i + 1
+            }
+        },
+        Err(e) => println(e),
+    }
+    recv(ch)
+    match r {
+        Ok(m) => println("parent {len(m)} {len(m[0])}"),
+        Err(e) => println(e),
+    }
+}

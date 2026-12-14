@@ -1,0 +1,9 @@
+// expect-out: [111, 222, 333, 444, 555]
+// G4 round 49: `push` on a temporary array as an `if` branch value was released after the call, so the result pointed at freed memory a later array reused (R48-1).
+fn main() {
+    let c = true
+    let r = if c { push([1, 2, 3], 4) } else { [0] }
+    let b: [i64] = [111, 222, 333, 444, 555]
+    let r2 = push(r, 777)
+    println(b)
+}

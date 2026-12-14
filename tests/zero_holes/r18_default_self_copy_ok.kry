@@ -1,0 +1,21 @@
+// expect-out: 4
+// G4 round 18: (no-cascade) a valid instantiation through a copy of `self` still runs.
+trait Sz {
+    fn sz(self: Self) -> i64
+    fn go(self: Self) -> i64 {
+        let s = self
+        return s.sz()
+    }
+}
+struct Box<T> {
+    v: T,
+}
+impl<T> Sz for Box<T> {
+    fn sz(self: Self) -> i64 {
+        return len(self.v)
+    }
+}
+fn main() {
+    let b = Box { v: "abcd" }
+    println(b.go())
+}

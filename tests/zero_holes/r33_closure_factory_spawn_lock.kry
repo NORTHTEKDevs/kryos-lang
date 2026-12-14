@@ -1,0 +1,23 @@
+// expect-out: 20000000
+// G4 round 33 (OK case): a factory-made closure writing its captured array, shared by 4 spawns, is exact.
+fn make() -> fn(i64) -> i64 {
+    let xs: [i64] = [0]
+    return |v: i64| { xs[0] = xs[0] + v
+        return xs[0] }
+}
+fn main() {
+    let add = make()
+    let ch = chan()
+    for t in range(0, 4) {
+        spawn {
+            for k in range(0, 5000000) {
+                add(1)
+            }
+            send(ch, 1)
+        }
+    }
+    for t in range(0, 4) {
+        recv(ch)
+    }
+    println(to_string(add(0)))
+}

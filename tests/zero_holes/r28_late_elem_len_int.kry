@@ -1,0 +1,14 @@
+// expect-check: E0100
+// G4 round 28: `len(xs[0])` before `let mut xs = []` received an `i64` (segfault).
+fn main() {
+    let mut xs = []
+    let mut i = 0
+    while i < 2 {
+        if i == 1 {
+            println(len(xs[0]))
+        } else {
+            xs = push(xs, 7)
+        }
+        i = i + 1
+    }
+}

@@ -1,0 +1,22 @@
+// expect-out: actor 2 | parent 1
+// G4 round 8: an actor message `map<str, [i64]>` shared its arrays with the sender.
+actor A {
+    n: i64,
+
+    fn take(m: map<str, [i64]>, reply: i64) {
+        let mut a = m["k"]
+        a = push(a, 42)
+        m["k"] = a
+        println("actor {len(m["k"])}")
+        send(reply, 1)
+    }
+}
+
+fn main() {
+    let a = A()
+    let m: map<str, [i64]> = {"k": [1]}
+    let ch = chan()
+    a.take(m, ch)
+    recv(ch)
+    println("parent {len(m["k"])}")
+}

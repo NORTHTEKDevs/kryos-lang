@@ -1,0 +1,10 @@
+// expect-check: E0110
+// G4 round 5: `x as T` with `x: any`, instantiated at `str`.
+fn f<T>(x: any) -> T {
+    return x as T
+}
+fn main() {
+    let a: any = 4096
+    let s: str = f(a)
+    println(len(s))
+}

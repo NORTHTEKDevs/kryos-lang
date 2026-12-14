@@ -1,0 +1,18 @@
+// Follow-up 9: a top-level constant used in arithmetic is folded exactly in its declared type;
+// the valid uses keep their values.
+let K: u64 = 18446744073709551615
+let I: i64 = 9223372036854775807
+let M: i64 = -9223372036854775807 - 1
+let Z: u64 = 0
+let H: u64 = K / 2
+fn main() {
+    println("{K / 2} {K % 10} {K >> 60} {K > 5} {K - 1}")
+    println("{I / 2} {I % 10} {I - 1} {I > 5} {M + 1} {M / 2}")
+    println("{Z + 1} {Z * 5} {H} {H + 1} {K - H}")
+    let v: u64 = 7
+    println("{v < K} {K > v} {K == 18446744073709551615}")
+    let w: u64 = K - 5
+    println("{w}")
+    let a: i64 = 5
+    println("{K > a}")
+}

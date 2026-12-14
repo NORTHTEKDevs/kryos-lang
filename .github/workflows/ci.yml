@@ -307,6 +307,39 @@ jobs:
         # Windows-only (PowerShell PeakWorkingSet64) -- SKIPs elsewhere.
         run: bash tests/mem_struct_field_read_gate.sh
 
+      - name: "Struct/enum array overwrite memory gate (A10)"
+        # Overwriting a [Struct] / [Enum] / [[Struct]] variable released only the
+        # array buffer, never the element boxes: peak RSS on both backends.
+        run: bash tests/mem_struct_array_overwrite_gate.sh
+
+      - name: "Exception unwind and closure-env release gate (leakmode)"
+        # A throw (direct, in a try body, or from a callee caught in the same
+        # function) leaked the frame's locals; a closure env / struct field
+        # holding a tuple was released one level deep; a released local was
+        # released again by a later throwing call's unwind cleanup.
+        run: bash tests/mem_leakmode_unwind_gate.sh
+
+      - name: "Copy-struct memory gate (copy-assign-leak)"
+        # An @copy struct literal and each `let c = b` copy were never freed:
+        # box balance on the JIT, peak RSS on both backends.
+        run: bash tests/mem_copy_assign_gate.sh
+
+      - name: Cross-block @copy struct memory gate (LEDGER item copy-assign-leak)
+        # An @copy local read in a different basic block than its definition
+        # (if/else, loop, continue) must be freed: box balance + peak RSS.
+        run: bash tests/mem_copy_assign_xblock_gate.sh
+
+      - name: Tail / return / overwrite @copy struct memory gate (LEDGER item copy-assign-leak)
+        # A tail if/else, else-if, match or early `return` over an @copy local,
+        # and an overwritten `let mut` @copy local, must be freed.
+        run: bash tests/mem_copy_assign_tail_gate.sh
+
+      - name: Arm-declared @copy struct memory gate (LEDGER item copy-assign-leak)
+        # An @copy local declared inside an arm of a value-producing if/else or
+        # else-if chain, or in a loop body arm, must be freed (box balance +
+        # peak RSS on both backends).
+        run: bash tests/mem_copy_assign_decl_gate.sh
+
       - name: Struct-argument memory gate (LEDGER item 3)
         # Passing a heap-bearing struct to a function, and chaining
         # struct-returning methods, must stay flat on BOTH backends. Pre-fix
@@ -365,6 +398,24 @@ jobs:
         # 12 legs over the ceiling; fixed ~4MB. Windows-only -- SKIPs elsewhere.
         run: bash tests/mem_tuple_gate.sh
 
+      - name: Array of tuples holding a struct memory gate
+        # The array owns each tuple and the struct box inside it (A18); master at
+        # 1M: every leg over the ceiling. Windows-only -- SKIPs elsewhere.
+        run: bash tests/mem_tuple_struct_arr_gate.sh
+
+      - name: Discarded call result memory gate
+        # A statement-position call or `pop` whose tuple / enum / Option / struct
+        # result is discarded releases it (finish item A11); before the fix 12 of
+        # 16 legs leaked per iteration. Counter-based (KRYOS_MEMSTATS /
+        # KRYOS_ALLOC_STATS), so it does not depend on the OS.
+        run: bash tests/mem_discard_result_gate.sh
+
+      - name: Whole-subject match bind memory gate
+        # `match <call> { x => body }` owns the call result like `let x = <call>`
+        # (A19); master at 1M: every non-copy leg over the ceiling. Windows-only --
+        # SKIPs elsewhere.
+        run: bash tests/mem_whole_subject_gate.sh
+
       - name: Aggregate-operation memory gate
         # Structural ==, to_string and assert_eq of structs/arrays/tuples, an
         # `and` chain over field reads, an element read off a fresh tuple:
@@ -389,6 +440,21 @@ jobs:
         # plateaus near 3-4MB on all four. Windows-only (PowerShell
         # PeakWorkingSet64 polling) -- SKIPs cleanly elsewhere.
         run: bash tests/mem_enum_overwrite_gate.sh
+
+      - name: Alloc/free balance gate (KRYOS_ALLOC_STATS counts) -- Linux, NOT YET BLOCKING
+        # Builds tests/mem/shared_leak.kry on both backends and compares the
+        # exit-time arc/box live counts (arc/box balance only; strings, arrays
+        # and maps are not counted) with the pinned table in the script.
+        # The table was measured on WINDOWS ONLY (e.g. plain_embedded/llvm
+        # allocates no box there because LLVM keeps the struct inline; other
+        # platforms may inline differently). Until a CI run on this runner
+        # confirms the numbers, a red result must not break master:
+        # continue-on-error. TODO: once the first CI run shows this step green
+        # (or the table is corrected from its output), delete the
+        # continue-on-error line so it becomes blocking. The Windows job below
+        # is already blocking.
+        continue-on-error: true
+        run: bash tests/mem_balance_gate.sh
 
       - name: Backend parity matrix (Cranelift vs LLVM)
         shell: bash
@@ -779,6 +845,14 @@ jobs:
           printf "Hello, Kryos!\n" > hello_expected.txt
           diff hello_expected.txt hello_output.txt
 
+      - name: Alloc/free balance gate (KRYOS_ALLOC_STATS counts) -- macOS, NOT YET BLOCKING
+        shell: bash
+        # Same pinned table as the Linux job (arc/box balance only), measured
+        # on Windows only. continue-on-error until a CI run on this runner
+        # confirms the numbers; then delete the line to make it blocking.
+        continue-on-error: true
+        run: bash tests/mem_balance_gate.sh
+
       - name: Backend parity matrix
         shell: bash
         # Re-runs all smoke tests under both backends; the Darwin port
@@ -956,6 +1030,13 @@ jobs:
           KRYOS_STDLIB_DIR: ${{ github.workspace }}/compiler/stdlib
         run: bash tests/repl_capability_gate.sh
 
+      - name: Alloc/free balance gate (KRYOS_ALLOC_STATS counts) -- Windows (blocking; the table was measured here)
+        shell: bash
+        env:
+          KRYOS_BIN: ${{ github.workspace }}/compiler/target/release/kryos.exe
+          KRYOS_STDLIB_DIR: ${{ github.workspace }}/compiler/stdlib
+        run: bash tests/mem_balance_gate.sh
+
       - name: Stdlib compiles + CLI smoke -- Windows
         shell: bash
         env:
@@ -971,6 +1052,7 @@ jobs:
           bash tests/stdlib_compile_gate.sh
           bash tests/cli_smoke_gate.sh
           bash tests/authority_surface_gate.sh
+          bash tests/decl_order_gate.sh
           bash tests/jit_symbols_gate.sh
 
       - name: CodeView (.pdb) emission smoke

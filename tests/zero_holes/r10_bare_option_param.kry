@@ -1,0 +1,15 @@
+// expect-check: E0110
+// G4 round 10: a bare `Option` parameter returned as `Option<str>`.
+use std::option::{Option, Some, None}
+
+fn conv(o: Option) -> Option<str> {
+    return o
+}
+
+fn main() {
+    let s: Option<str> = conv(Option.Some(305419896))
+    match s {
+        Some(t) => println(len(t)),
+        None => println("none"),
+    }
+}

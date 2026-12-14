@@ -1,0 +1,28 @@
+// expect-check: E0110
+// Ownership round U (F1): a closure called in place returned `&local`;
+// the reference outlived the closure's frame (a freed string was printed).
+fn call<T>(f: fn() -> T) -> T {
+    return f()
+}
+
+fn clobber(k: i64) -> i64 {
+    let a = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" + to_string(k)
+    let b = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" + to_string(k)
+    let c = [k, k, k, k, k, k, k, k]
+    return len(a) + len(b) + len(c)
+}
+
+fn show(r: &str) {
+    let n = clobber(7)
+    let x1 = "XXXXXXXXXXXXX" + to_string(1)
+    let x2 = "YYYYYYYYYYYYY" + to_string(2)
+    println(*r)
+    println(n + len(x1) + len(x2))
+}
+
+fn main() {
+    show((|| {
+        let t = "heap-" + to_string(12345)
+        return &t
+    })())
+}

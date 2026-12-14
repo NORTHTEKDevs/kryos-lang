@@ -1,0 +1,18 @@
+// expect-out: 5 | 5
+// G4 round 7: the JIT lowered `int(x)` to an identity cast by name, so a program
+// `fn int(a: i64) -> str` turned an integer into a string handle.
+fn int(a: i64) -> str {
+    return "never"
+}
+
+fn addr_of(x: any) -> i64 {
+    return x
+}
+
+fn main() {
+    let victim: [i64] = [7020383521004660040, 0, 0]
+    let s: str = int(addr_of(victim))
+    println(len(s))
+    let t: str = int(4096)
+    println(len(t))
+}

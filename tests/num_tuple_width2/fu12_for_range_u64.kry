@@ -1,0 +1,73 @@
+fn main() {
+    // literal bound above i64::MAX
+    let s: u64 = 0
+    let mut n = 0
+    for i in s..(18446744073709551615 / 2 + 2) {
+        n = n + 1
+        if n > 3 {
+            break
+        }
+    }
+    println("lit {n}")
+    // variable bound above i64::MAX
+    let e: u64 = 9223372036854775809
+    let mut m = 0
+    for i in s..e {
+        m = m + 1
+        if m > 4 {
+            break
+        }
+    }
+    println("var {m}")
+    // start above i64::MAX, collected values
+    let mut vals = []
+    for i in 9223372036854775808..9223372036854775811 {
+        vals.push(i)
+    }
+    println("start {vals[0]} {vals[1]} {vals[2]} {len(vals)}")
+    // start and end both variables above i64::MAX
+    let a: u64 = 18446744073709551613
+    let b: u64 = 18446744073709551615
+    let mut c = 0
+    for i in a..b {
+        c = c + 1
+    }
+    println("hi {c}")
+    // inclusive up to u64::MAX stops after MAX is not reachable; stop at MAX - 1
+    let mut d = 0
+    let mut last: u64 = 0
+    for i in a..=18446744073709551614 {
+        d = d + 1
+        last = i
+    }
+    println("incl {d} {last}")
+    // loop variable is unsigned
+    let mut big: u64 = 0
+    for i in 9223372036854775807..9223372036854775810 {
+        big = i
+    }
+    println("last {big} {big / 2} {big > 5}")
+    // empty when start >= end
+    let mut z = 0
+    for i in b..a {
+        z = z + 1
+    }
+    println("empty {z}")
+    // plain i64 ranges stay signed
+    let mut t = 0
+    for i in -3..2 {
+        t = t + i
+    }
+    println("neg {t}")
+    let mut q = 0
+    for i in -3..=2 {
+        q = q * 2 + i
+    }
+    println("negincl {q}")
+    let lo: i64 = -5
+    let mut r = 0
+    for i in lo..0 {
+        r = r + 1
+    }
+    println("negvar {r}")
+}

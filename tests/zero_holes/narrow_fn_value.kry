@@ -1,0 +1,8 @@
+// expect-check: E0100
+// A call through a function value was taken for a constructor and never judged.
+fn dbl(x: i64) -> i64 { return x * 2 }
+fn main() {
+    let g = dbl
+    let y: u8 = g(200)
+    println("{y}")
+}

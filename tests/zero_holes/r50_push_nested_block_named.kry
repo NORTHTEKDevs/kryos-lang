@@ -1,0 +1,13 @@
+// expect-out: ["s1", "pad-ffffffffffffffffffffffffffffffffff", "x"] | ["s1", "pad-ffffffffffffffffffffffffffffffffff", "x"]
+// G4 round 50: a nested-block `push` on a named array as an argument freed the array (R49-1).
+fn keep(xs: [str]) -> [str] {
+    return xs
+}
+fn main() {
+    let c = true
+    let a: [str] = ["s" + to_string(1), "pad-ffffffffffffffffffffffffffffffffff"]
+    let k = keep(if c { { push(a, "x") } } else { a })
+    let b: [str] = ["other-" + to_string(1), "pad-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"]
+    println(a)
+    println(k)
+}

@@ -1,0 +1,15 @@
+// expect-out: 1
+// G4 round 36: false reject: importing (not calling) `std::chan::fan_out` did the same.
+use std::chan::{fan_out}
+struct Btn { on_click: fn() -> i64 }
+@capabilities(all)
+fn main() {
+    let mut clicks: map<str, i64> = {"ok": 0}
+    let b = Btn { on_click: || {
+        clicks["ok"] = clicks["ok"] + 1
+        return 0
+    } }
+    let f = b.on_click
+    f()
+    println(to_string(clicks["ok"]))
+}

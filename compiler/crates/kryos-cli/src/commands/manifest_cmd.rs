@@ -260,7 +260,7 @@ pub fn execute(opts: ManifestOptions) -> Result<(), String> {
     } else {
         // JSON (default).
         if is_single {
-            let fr = file_results.iter().next().map(|fr| SingleManifest {
+            let fr = file_results.first().map(|fr| SingleManifest {
                 schema: "kryos-manifest-v1",
                 source: fr.source.clone(),
                 functions: make_fn_map(fr),

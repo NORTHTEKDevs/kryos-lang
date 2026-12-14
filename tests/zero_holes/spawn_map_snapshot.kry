@@ -1,0 +1,34 @@
+// expect-out: child 2 | parent 1 1 1 1
+// G4 round 8: a spawn capture of a map holding arrays / structs / maps was shallow: the child's
+// `push(m["k"], 42)` was seen by the parent, and concurrent pushes corrupted the shared array.
+struct T {
+    tags: [str],
+}
+
+fn main() {
+    let m: map<str, [i64]> = {"k": [1]}
+    let am: [map<str, [i64]>] = [{"k": [1]}]
+    let ms: map<str, T> = {"t": T { tags: ["a"] }}
+    let mm: map<str, map<str, [i64]>> = {"o": {"i": [1]}}
+    let ch = chan()
+    spawn {
+        let mut a = m["k"]
+        a = push(a, 42)
+        m["k"] = a
+        let mut b = am[0]["k"]
+        b = push(b, 42)
+        am[0]["k"] = b
+        let mut t = ms["t"]
+        t.tags = push(t.tags, "b")
+        ms["t"] = t
+        let mut inner = mm["o"]
+        let mut c = inner["i"]
+        c = push(c, 42)
+        inner["i"] = c
+        mm["o"] = inner
+        println("child {len(m["k"])}")
+        send(ch, 1)
+    }
+    recv(ch)
+    println("parent {len(m["k"])} {len(am[0]["k"])} {len(ms["t"].tags)} {len(mm["o"]["i"])}")
+}

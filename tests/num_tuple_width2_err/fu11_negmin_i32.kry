@@ -1,0 +1,7 @@
+// expect: E0115
+// follow-up 11: negating MIN of a named i32 constant
+let N: i32 = -2147483648
+fn main() {
+    let a = -N
+    println("{a}")
+}

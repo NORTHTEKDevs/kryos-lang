@@ -1,0 +1,21 @@
+// expect-check: E0100
+// G4 round 16: the same with `impl E` above `enum E<T>`.
+impl E {
+    fn n(self) {
+        match self {
+            A(x) => reverse(x),
+            B => println(0)
+        }
+    }
+}
+enum E<T> {
+    A(T),
+    B
+}
+fn main() {
+    let victim = [10, 20, 30]
+    let a: any = victim
+    let addr: i64 = a
+    A(addr).n()
+    println(victim[0])
+}

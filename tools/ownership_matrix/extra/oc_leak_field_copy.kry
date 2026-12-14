@@ -1,0 +1,26 @@
+// Ownership round C (OC-5): a field store whose value reads a field of another struct
+// (`h.xs = g.xs`, `h.s = g.s`) releases the read's reference once the store has copied it.
+struct H { xs: [i64], s: str }
+
+fn body(n: i64) -> i64 {
+    let mut h = H { xs: [n, 3], s: "s" + to_string(n) }
+    let g = H { xs: [n, 5], s: "t" + to_string(n) }
+    h.xs = g.xs
+    h.s = g.s
+    return h.xs[1] + g.xs[1] + len(h.s)
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    println(total)
+}

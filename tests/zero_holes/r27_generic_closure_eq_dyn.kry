@@ -1,0 +1,16 @@
+// expect-rc: 101
+// expect-err: `dyn` values cannot be compared
+// G4 round 27: `==` on `dyn` through a closure in a generic body compared addresses silently.
+trait Sh { fn area(self: Self) -> i64 }
+struct A { v: i64, s: str }
+impl Sh for A { fn area(self: A) -> i64 { return self.v + len(self.s) } }
+fn mk(n: i64) -> dyn Sh { return A { v: n, s: "abc" + to_string(n) } }
+fn eq<T>(x: T, y: T) -> bool {
+    let f = |a, b| a == b
+    return f(x, y)
+}
+fn main() {
+    let s1 = "a" + to_string(1)
+    let s2 = "a" + to_string(1)
+    println(eq(mk(1), mk(1)))
+}

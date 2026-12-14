@@ -1,0 +1,21 @@
+// expect-out: 2000000
+// G4 round 48: a per-iteration `let mut` read by a mutating closure after `m += 1` (R47-3).
+fn main() {
+    let mut j = 0
+    let mut t = 0
+    let mut c = 0
+    while j < 1000 {
+        let mut m = j
+        let g = || -> i64 {
+            c = c + 1
+            return m + j
+        }
+        m += 1
+        t = t + g()
+        let mut rb: [fn() -> i64] = []
+        rb = push(rb, g)
+        t = t + rb[0]()
+        j = j + 1
+    }
+    println(t)
+}

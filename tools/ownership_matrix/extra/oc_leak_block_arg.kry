@@ -1,0 +1,42 @@
+// Ownership round C (OC-3): a block whose value is an outer struct local (`{ let k = 1  a }`)
+// is an owned temporary; consumed as a call argument, a pushed element or a literal field it is
+// released exactly once.
+struct S { items: [i64] }
+struct H { v: S }
+
+fn ua(x: S) -> i64 {
+    return x.items[0]
+}
+
+fn body(n: i64) -> i64 {
+    let a = S { items: [n, 2] }
+    let r1 = ua({
+        let k = 1
+        a
+    })
+    let mut bag: [S] = []
+    bag = push(bag, {
+        let k = 1
+        a
+    })
+    let h = H { v: {
+        let k = 1
+        a
+    } }
+    return r1 + bag[0].items[0] + h.v.items[0]
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    println(total)
+}

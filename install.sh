@@ -78,7 +78,9 @@ echo "Installing Kryos ($PLATFORM-$ARCH)..."
 # (2026-10-13: v1.1.0 published; the filter resolves to it live.)
 # (2026-10-31: v1.2.0 published; the filter resolves to it live.)
 # (2026-11-03: v1.3.0 published; the filter resolves to it live.)
-FALLBACK_VERSION="v1.3.0"
+# (2026-12-13: v1.4.0 cut as a public preview (GitHub pre-release); the
+# filter reads the full release list, pre-releases included, so it resolves to it.)
+FALLBACK_VERSION="v1.4.0"
 if [ -n "${KRYOS_VERSION:-}" ]; then
     TAG="$KRYOS_VERSION"
     echo "Installing pinned version: $TAG"

@@ -1,4 +1,4 @@
-//! Type environment — scope-based symbol table for type checking.
+//! Type environment - scope-based symbol table for type checking.
 //!
 //! Tracks variable types, function signatures, struct/enum definitions,
 //! trait methods, and impl blocks across nested lexical scopes.
@@ -41,7 +41,7 @@ pub struct FunctionSig {
     /// Capability-row variable IDs for every UNANNOTATED fn-typed parameter
     /// or return position in this declaration's OWN signature (not counting
     /// row vars nested further inside a called/returned function's own
-    /// signature). Populated independently of `generic_var_ids` — a
+    /// signature). Populated independently of `generic_var_ids` - a
     /// type-monomorphic HOF (`fn apply(f: fn()->str) -> str`) gets a fresh
     /// row var here even with `generic_var_ids` empty, per
     /// `docs/capability-effects-spec.md` §2.3's generalization rule (the
@@ -52,14 +52,14 @@ pub struct FunctionSig {
     /// A SEPARATE capability-row var representing this declaration's OWN
     /// total inferred capability requirement (the union of its direct
     /// gated-builtin calls plus the rows of everything it calls,
-    /// including — for a HOF — its own `generic_cap_var_ids` entries).
+    /// including - for a HOF - its own `generic_cap_var_ids` entries).
     /// Bound exactly once, by `check_decl`, after the declaration's body
     /// has been walked; every REFERENCE to this function as a value reads
     /// it (freshening any `generic_cap_var_ids` it happens to mention,
     /// via `InferenceEngine::instantiate_row`) rather than the raw
     /// template value, so two different call sites of a row-polymorphic
     /// HOF never share a binding. Deliberately NOT itself a member of
-    /// `generic_cap_var_ids` — see `check.rs`'s `Expr::Identifier` arm for
+    /// `generic_cap_var_ids` - see `check.rs`'s `Expr::Identifier` arm for
     /// the resolve-then-instantiate sequencing this requires.
     pub own_cap_var: CapVarId,
     pub params: Vec<(String, Type)>,
@@ -77,9 +77,12 @@ pub struct TraitDef {
 /// A single lexical scope level.
 #[derive(Debug, Clone)]
 struct Scope {
+    /// Unique per pushed scope (0 = the global scope): a scope that was popped
+    /// never comes back, so an id says whether a scope is still open.
+    id: u64,
     /// Variable name -> type
     variables: HashMap<String, Type>,
-    /// Variables declared with `let mut` — assignment allowed.
+    /// Variables declared with `let mut` - assignment allowed.
     mutable_vars: HashSet<String>,
     /// Function name -> signature
     functions: HashMap<String, FunctionSig>,
@@ -96,6 +99,7 @@ struct Scope {
 impl Scope {
     fn new() -> Self {
         Self {
+            id: 0,
             variables: HashMap::new(),
             mutable_vars: HashSet::new(),
             functions: HashMap::new(),
@@ -114,6 +118,7 @@ impl Scope {
 #[derive(Debug)]
 pub struct TypeEnv {
     scopes: Vec<Scope>,
+    next_scope_id: u64,
 }
 
 impl Default for TypeEnv {
@@ -127,12 +132,31 @@ impl TypeEnv {
     pub fn new() -> Self {
         Self {
             scopes: vec![Scope::new()],
+            next_scope_id: 0,
         }
     }
 
     /// Push a new nested scope.
     pub fn push_scope(&mut self) {
-        self.scopes.push(Scope::new());
+        self.next_scope_id += 1;
+        let mut s = Scope::new();
+        s.id = self.next_scope_id;
+        self.scopes.push(s);
+    }
+
+    /// The id of the innermost open scope.
+    pub fn current_scope_id(&self) -> u64 {
+        self.scopes.last().map_or(0, |s| s.id)
+    }
+
+    /// The id of the scope that binds `name`.
+    pub fn var_scope_id(&self, name: &str) -> Option<u64> {
+        self.scopes.iter().rev().find(|s| s.variables.contains_key(name)).map(|s| s.id)
+    }
+
+    /// Is the scope with this id still open?
+    pub fn scope_is_open(&self, id: u64) -> bool {
+        self.scopes.iter().any(|s| s.id == id)
     }
 
     /// Pop the innermost scope.
@@ -165,6 +189,16 @@ impl TypeEnv {
         false
     }
 
+    /// The number of open scopes.
+    pub fn depth(&self) -> usize {
+        self.scopes.len()
+    }
+
+    /// The index of the scope that binds `name` (0 = global).
+    pub fn var_depth(&self, name: &str) -> Option<usize> {
+        self.scopes.iter().rposition(|s| s.variables.contains_key(name))
+    }
+
     /// Look up a variable, searching from innermost to outermost scope.
     pub fn lookup_var(&self, name: &str) -> Option<&Type> {
         for scope in self.scopes.iter().rev() {
@@ -175,6 +209,16 @@ impl TypeEnv {
         None
     }
 
+    /// Is `name` bound in the global (module-level) scope, with no inner binding shadowing it?
+    pub fn is_global_var(&self, name: &str) -> bool {
+        for (i, scope) in self.scopes.iter().enumerate().rev() {
+            if scope.variables.contains_key(name) {
+                return i == 0;
+            }
+        }
+        false
+    }
+
     // ── Functions ─────────────────────────────────────────────────────
 
     /// Define a function signature in the current scope.
@@ -182,6 +226,14 @@ impl TypeEnv {
         self.current_scope_mut()
             .functions
             .insert(sig.name.clone(), sig);
+    }
+
+    /// Every function name defined in any scope.
+    pub fn function_names(&self) -> Vec<String> {
+        self.scopes
+            .iter()
+            .flat_map(|s| s.functions.keys().cloned())
+            .collect()
     }
 
     /// Look up a function signature by name.
@@ -308,6 +360,65 @@ impl TypeEnv {
             }
         }
         None
+    }
+
+    /// Every impl method named `method` of an `impl <trait_name> for ...`
+    /// block in scope: the candidates a call through a generic bound or a
+    /// `dyn` (or through `self` inside a trait default body) can reach. A
+    /// default method an impl inherits carries the trait's own signature, so it
+    /// is listed once, under the trait's own-row var.
+    pub fn impl_methods_of_trait(&self, trait_name: &str, method: &str) -> Vec<FunctionSig> {
+        let mut out: Vec<FunctionSig> = Vec::new();
+        for scope in self.scopes.iter().rev() {
+            for ((_ty, tr), methods) in &scope.impls {
+                if tr.as_deref() == Some(trait_name) {
+                    for m in methods.iter().filter(|m| m.name == method) {
+                        if !out.iter().any(|o| o.own_cap_var == m.own_cap_var) {
+                            out.push(m.clone());
+                        }
+                    }
+                }
+            }
+        }
+        // The impls live in a hash map: fix the order the candidates are referenced in.
+        out.sort_by_key(|m| m.own_cap_var);
+        out
+    }
+
+    /// G4 round 32: the parameter names (without `self`) of every impl method named
+    /// `method`, in any impl in scope: the candidates a method call can reach through a
+    /// concrete receiver, a generic bound or a `dyn`.
+    pub fn method_param_names_any(&self, method: &str) -> Vec<Vec<String>> {
+        let mut out: Vec<Vec<String>> = Vec::new();
+        for scope in self.scopes.iter() {
+            for methods in scope.impls.values() {
+                for m in methods.iter().filter(|m| m.name == method) {
+                    let names: Vec<String> = m.params.iter().map(|(n, _)| n.clone()).filter(|n| n != "self").collect();
+                    if !out.contains(&names) {
+                        out.push(names);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The target names (`str`, `i64`, `Point`, ...) of every impl block in scope,
+    /// inherent or trait, that declares a method named `method_name`, counting a
+    /// default method a trait impl inherits. Sorted, one entry per name. Used to
+    /// find out whether the program gave a builtin type a method that a builtin's
+    /// method spelling would otherwise take over (`builtin_methods.rs`).
+    pub fn impl_targets_with_method(&self, method_name: &str) -> Vec<String> {
+        let mut targets: Vec<String> = Vec::new();
+        for scope in self.scopes.iter().rev() {
+            for ((ty, _trait), methods) in &scope.impls {
+                if methods.iter().any(|m| m.name == method_name) && !targets.contains(ty) {
+                    targets.push(ty.clone());
+                }
+            }
+        }
+        targets.sort();
+        targets
     }
 
     /// Collect every method name visible for the given type (across all impls

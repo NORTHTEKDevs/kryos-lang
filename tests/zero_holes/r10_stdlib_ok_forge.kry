@@ -1,0 +1,24 @@
+// expect-check: E0110
+// G4 round 10: `std::result::ok(addr)` (a bare `Result`) flowed into `Result<[i64], str>`.
+use std::result::{Result, Ok, Err, ok}
+
+fn poke(a: [i64], i: i64, v: i64) {
+    a[i] = v
+}
+
+fn main() {
+    let victim: [i64] = [111, 222, 333]
+    let h: any = victim
+    let addr: i64 = h
+    let r: Result<[i64], str> = ok(addr)
+    match r {
+        Ok(a) => poke(a, 2, 31337),
+        Err(e) => println(e),
+    }
+    println(victim)
+    let w: Result<[i64], str> = ok(305419896)
+    match w {
+        Ok(a) => println(len(a)),
+        Err(e) => println(e),
+    }
+}

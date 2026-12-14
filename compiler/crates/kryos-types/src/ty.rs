@@ -113,8 +113,12 @@ impl CapBits {
 }
 
 /// The capabilities of `denied` (names as written in a `deny!`) that the
-/// authority `used` includes, by the lattice: a coarse family in `used` covers
-/// each of its sub-capabilities, `all` covers everything. `Unknown` was erased to
+/// authority `used` overlaps, by the lattice, in BOTH directions: a coarse
+/// family in `used` covers each of its sub-capabilities, and a denied coarse
+/// family (`fs`, `io`, `net`, `all`) covers every sub-capability `used` holds.
+/// Containment in one direction only (`satisfies_required`) let `deny!(fs)`
+/// accept a block that used `fs:read` (LEDGER 121); this is the same reading
+/// `CapabilitySet::without` takes for the shape layer. `Unknown` was erased to
 /// `all` before it got here (`CapRow::concrete_bits`).
 ///
 /// This is the ONE place a `deny!` verdict is decided, shared by the check taken
@@ -132,7 +136,7 @@ pub fn denied_caps_used(denied: &[String], used: CapBits) -> Vec<String> {
         let Some(dcap) = Capability::from_str(d) else {
             continue;
         };
-        if have.satisfies_required(&dcap) {
+        if have.overlaps_capability(dcap) {
             out.push(d.clone());
         }
     }
@@ -596,6 +600,72 @@ impl Type {
         }
     }
 
+    /// Like `with_caps_erased_to_unknown`, except that the row of a function type
+    /// that sits inside a CONTAINER (an array / set / map element, a generic
+    /// argument, the target of a `&mut`) is kept. That row is the storage of the
+    /// container, not the authority of a closure: the container a dispatch hands
+    /// back is one of the candidates' own, so a store through it has to reach
+    /// theirs, and an erased row has no var to carry the store. The closure
+    /// VALUES a dispatch hands back (`fn() -> str`, a function inside a tuple, an
+    /// `Option` or a `Result`) are erased as before.
+    pub fn with_value_caps_erased_to_unknown(&self) -> Type {
+        self.erase_value_caps(false)
+    }
+
+    fn erase_value_caps(&self, in_container: bool) -> Type {
+        match self {
+            Type::Array { element, size } => Type::Array {
+                element: Box::new(element.erase_value_caps(true)),
+                size: *size,
+            },
+            Type::Set { element } => Type::Set {
+                element: Box::new(element.erase_value_caps(true)),
+            },
+            Type::Map { key, value } => Type::Map {
+                key: Box::new(key.erase_value_caps(true)),
+                value: Box::new(value.erase_value_caps(true)),
+            },
+            Type::Tuple { elements } => Type::Tuple {
+                elements: elements.iter().map(|e| e.erase_value_caps(in_container)).collect(),
+            },
+            Type::Option { inner } => Type::Option {
+                inner: Box::new(inner.erase_value_caps(in_container)),
+            },
+            Type::Result { ok, err } => Type::Result {
+                ok: Box::new(ok.erase_value_caps(in_container)),
+                err: Box::new(err.erase_value_caps(in_container)),
+            },
+            Type::Struct { name, generics } => Type::Struct {
+                name: name.clone(),
+                generics: generics.iter().map(|g| g.erase_value_caps(true)).collect(),
+            },
+            Type::Enum { name, generics } => Type::Enum {
+                name: name.clone(),
+                generics: generics.iter().map(|g| g.erase_value_caps(true)).collect(),
+            },
+            Type::Function { params, ret, caps } => Type::Function {
+                params: params.iter().map(|p| p.with_caps_erased_to_unknown()).collect(),
+                ret: Box::new(ret.with_caps_erased_to_unknown()),
+                caps: if in_container { caps.clone() } else { CapRow::unknown() },
+            },
+            Type::Reference { inner, mutable } => Type::Reference {
+                inner: Box::new(inner.erase_value_caps(in_container || *mutable)),
+                mutable: *mutable,
+            },
+            Type::Shared { inner } => Type::Shared {
+                inner: Box::new(inner.erase_value_caps(in_container)),
+            },
+            Type::Weak { inner } => Type::Weak {
+                inner: Box::new(inner.erase_value_caps(in_container)),
+            },
+            Type::Pointer { inner, mutable } => Type::Pointer {
+                inner: Box::new(inner.erase_value_caps(in_container || *mutable)),
+                mutable: *mutable,
+            },
+            other => other.with_caps_erased_to_unknown(),
+        }
+    }
+
     /// Resolve a simple type name string to a concrete Type.
     pub fn from_name(name: &str) -> Option<Type> {
         match name {
@@ -728,5 +798,75 @@ impl fmt::Display for Type {
             Type::Var(id) => write!(f, "?T{id}"),
             Type::Error => write!(f, "<error>"),
         }
+    }
+}
+
+#[cfg(test)]
+mod deny_lattice_tests {
+    use super::{denied_caps_used, CapBits};
+
+    // (name as written in a `deny!`, the bit a body using that capability holds)
+    const CAPS: &[(&str, CapBits)] = &[
+        ("net", CapBits::NET),
+        ("net:http", CapBits::NET_HTTP),
+        ("net:tcp", CapBits::NET_TCP),
+        ("io", CapBits::IO),
+        ("fs", CapBits::IO),
+        ("fs:read", CapBits::FS_READ),
+        ("fs:write", CapBits::FS_WRITE),
+        ("ffi", CapBits::FFI),
+        ("compute", CapBits::COMPUTE),
+        ("crypto", CapBits::CRYPTO),
+        ("process", CapBits::PROCESS),
+        ("env", CapBits::ENV),
+        ("term", CapBits::TERM),
+        ("db", CapBits::DB),
+        ("time", CapBits::TIME),
+        ("all", CapBits::ALL),
+    ];
+
+    fn canon(n: &str) -> &str {
+        if n == "fs" { "io" } else { n }
+    }
+
+    fn family(n: &str) -> &str {
+        match n {
+            "net:http" | "net:tcp" => "net",
+            "fs:read" | "fs:write" => "io",
+            other => other,
+        }
+    }
+
+    /// The lattice written out by hand, not read from the compiler: a deny
+    /// covers a used capability iff they are equal, either is `all`, or one is
+    /// the coarse family of the other.
+    fn expected(denied: &str, used: &str) -> bool {
+        let (d, u) = (canon(denied), canon(used));
+        d == "all" || u == "all" || d == u || d == family(u) || u == family(d)
+    }
+
+    #[test]
+    fn deny_verdict_is_overlap_for_every_pair() {
+        let mut wrong = Vec::new();
+        for (d, _) in CAPS {
+            for (u, bits) in CAPS {
+                let got = !denied_caps_used(&[d.to_string()], *bits).is_empty();
+                if got != expected(d, u) {
+                    wrong.push(format!("deny!({d}) used={u}: expected {}, got {got}", expected(d, u)));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong:
+{}", wrong.len(), wrong.join("
+"));
+    }
+
+    #[test]
+    fn fine_deny_allows_sibling_and_unrelated() {
+        assert!(denied_caps_used(&["fs:read".into()], CapBits::FS_WRITE).is_empty());
+        assert!(denied_caps_used(&["fs:write".into()], CapBits::FS_READ).is_empty());
+        assert!(denied_caps_used(&["net:http".into()], CapBits::NET_TCP).is_empty());
+        assert!(denied_caps_used(&["all".into()], CapBits::EMPTY).is_empty());
+        assert!(denied_caps_used(&["fs".into()], CapBits::NET_HTTP).is_empty());
     }
 }

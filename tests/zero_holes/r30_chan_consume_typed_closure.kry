@@ -1,0 +1,8 @@
+// expect-check: E0100
+// G4 round 30: a `|v: str|` closure handed to `std::chan::consume` received an integer (segfault).
+use std::chan::{new_channel, send_val, consume}
+fn main() {
+    let ch = new_channel()
+    send_val(ch, 4096)
+    consume(ch, |v: str| println(v))
+}

@@ -1,0 +1,12 @@
+// expect-out: hello1 | XXXXXX2
+// G4 round 27: a closure returning its generic parameter (`let f = |a| a` in `id<T>`) freed the value it returned (use-after-free).
+fn id<T>(x: T) -> T {
+    let f = |a| a
+    return f(x)
+}
+fn main() {
+    let s = id("hello" + to_string(1))
+    let t = "XXXXXX" + to_string(2)
+    println(s)
+    println(t)
+}

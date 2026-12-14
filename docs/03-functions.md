@@ -90,6 +90,8 @@ println(apply_twice(double, 3))  // 12
 
 `apply_twice` takes any function `f` and applies it to `x` twice. `double(3)` gives 6, then `double(6)` gives 12.
 
+A bare `fn` is `fn(any) -> any`: integers, arrays and structs cross it, but a `str`, `f64` or `bool` passed to it or returned from it is a compile error (`E0110`, because `any` carries no type tag at runtime). Write the whole type when the callback works on those: `f: fn(str) -> str`, or `f: fn(T) -> T` with a generic `<T>`.
+
 ## Closures
 
 A closure is a function that captures variables from its surrounding scope. In Kryos, you create closures by returning inner functions:
@@ -201,6 +203,6 @@ The inner call evaluates first: `square(3)` returns 9, then `add_one(9)` returns
 ## Coming from Rust
 
 - **Simpler closure syntax.** No `|x| x + 1` syntax -- Kryos closures are just inner `fn` declarations or `fn(params) { body }` anonymous functions.
-- **`fn` as a type.** When accepting a function parameter, you write `f: fn` rather than `f: impl Fn(i32) -> i32`. Simpler, but less precise.
+- **`fn` as a type.** When accepting a function parameter, you write `f: fn` rather than `f: impl Fn(i32) -> i32`. Simpler, but less precise: a bare `fn` only carries integers, arrays and structs (see above); spell the full type, `fn(i32) -> i32`, for anything else.
 - **No lifetime annotations.** Closures capture by value. No need to reason about `'a` or `move`.
 - **Tail expression return.** Like Rust, the last expression in a function body is implicitly returned if it matches the return type. Explicit `return` is also supported and preferred for clarity.

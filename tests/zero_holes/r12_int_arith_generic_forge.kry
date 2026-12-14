@@ -1,0 +1,20 @@
+// expect-check: E0100
+// G4 round 12: `wrapping_add` / `wrapping_sub` in a generic body instantiated with arrays computed a chosen handle.
+fn add<T>(a: T, b: T) -> T {
+    return wrapping_add(a, b)
+}
+fn sub<T>(a: T, b: T) -> T {
+    return wrapping_sub(a, b)
+}
+fn main() {
+    let b: [i64] = [10, 11, 12]
+    let a: [i64] = [20, 21, 22]
+    let c: [i64] = [30, 31, 32]
+    let victim: [i64] = [40, 41, 42]
+    let delta: [i64] = sub(a, b)
+    let f: [i64] = add(c, delta)
+    println("len(f) = " + to_string(len(f)))
+    println("f[0] = " + to_string(f[0]))
+    f[0] = 777
+    println("victim = " + to_string(victim[0]) + " " + to_string(victim[1]))
+}

@@ -1,0 +1,14 @@
+// Follow-up 15: a module-level unannotated `let` takes the checker's type, like a local one:
+// array elements, `if` arms and `match` arms join at the widest literal type.
+let K = [5, 18446744073709551615]
+let I = if false { 5 } else { 18446744073709551615 }
+let M = match 2 { 1 => 5, _ => 18446744073709551615 }
+let N = [[1, 2], [3, 18446744073709551615]]
+let P = [7, 8]
+fn main() {
+    println("{K[1]} {K[1] / 2} {K[0]}")
+    println("{I} {I / 2} {I > 5}")
+    println("{M} {M % 10}")
+    println("{N[1][1] / 2} {N[0][0]}")
+    println("{P[0] + P[1]}")
+}

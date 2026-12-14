@@ -1,0 +1,14 @@
+// expect-check: E0110
+// G4 round 19: a valid-looking default of `trait G<U>` printed raw float bits and a pointer.
+trait G<U> {
+    fn get(self: Self) -> U
+    fn again(self: Self) -> U { return self.get() }
+}
+struct Box<T> { v: T }
+impl<T> G<T> for Box<T> {
+    fn get(self: Self) -> T { return self.v }
+}
+fn main() {
+    println(Box { v: 2.5 }.again())
+    println(Box { v: "str" }.again())
+}

@@ -1,0 +1,13 @@
+// expect-out: 1 99 0
+// G4 round 46: a pipe `xs |> setz`.
+fn setz(a: [i64]) -> i64 {
+    a[0] = 99
+    return 0
+}
+
+fn main() {
+    let xs: [i64] = [1, 2, 3]
+    let ys: [i64] = xs
+    let r = xs |> setz
+    println(to_string(ys[0]) + " " + to_string(xs[0]) + " " + to_string(r))
+}

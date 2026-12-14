@@ -1,0 +1,25 @@
+// Ownership round C (OC-4): a struct returned by a closure call is an owned temporary; read
+// through a field (`f().items[0]`) it is released at the end of the statement.
+struct S { items: [i64] }
+
+fn body(n: i64) -> i64 {
+    let f = || S { items: [n, 5] }
+    let r = f().items[0]
+    let s = f()
+    return r + s.items[1]
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    println(total)
+}

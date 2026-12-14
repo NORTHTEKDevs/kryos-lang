@@ -1,0 +1,16 @@
+// expect-out: v=[7, 8] | 7 | mine
+// G4 round 6: a program function `to_string(p: [i64])` was called by the generated array formatter
+// with each integer ELEMENT as its array parameter: a forged handle (rc 139, or a write through an
+// arbitrary address on the JIT). The program's own calls still reach it.
+fn to_string(p: [i64]) -> str {
+    p[0] = 4242
+    return "mine"
+}
+
+fn main() {
+    let p = [7, 8]
+    println("v={p}")
+    println(p[0])
+    let q = [1]
+    println(to_string(q))
+}

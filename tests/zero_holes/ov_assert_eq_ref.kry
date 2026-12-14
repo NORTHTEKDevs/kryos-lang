@@ -1,0 +1,9 @@
+// expect-check: E0110
+// Ownership round V (own probe): `assert_eq(&s, &t)` compared addresses and failed
+// for equal strings.
+fn main() {
+    let s = "ab"
+    let t = "a" + "b"
+    assert_eq(&s, &t)
+    println("ok")
+}

@@ -1,0 +1,66 @@
+// A write into an array held by a local tuple is in place (finish item A20 follow-up): the copy is
+// made once at the binding, never per write. PM = mode, PN = element count.
+//   idx          h.1[i] = i over a tuple (int, [i64])        -> s=<n(n-1)/2> h0=7
+//   structtuple  push(h.t.1, i); h.t.1[0] = i over a struct   -> len=<n+1> e0=<n-1> x=1
+//   copy         value semantics survive the in-place write   -> t0=1 tl=3 h0=99 hl=4 a0=1 g0=1
+//   param        a callee's writes to a tuple parameter (or one in a struct parameter) stay its own -> t0=1 tl=2 h0=1
+struct P { x: i64 }
+struct H { t: (P, [i64]) }
+struct HT { t: (i64, [i64]) }
+fn write_tuple(t: (i64, [i64])) {
+    t.1[0] = 5
+    push(t.1, 9)
+}
+fn write_held(h: HT) {
+    h.t.1[0] = 7
+}
+@capabilities(process)
+fn main() {
+    let n = parse_int(env_get("PN"))
+    let mode = env_get("PM")
+    if mode == "idx" {
+        let mut a: [i64] = []
+        let mut i = 0
+        while i < n {
+            push(a, 0)
+            i = i + 1
+        }
+        let mut h = (7, a)
+        i = 0
+        while i < n {
+            h.1[i] = i
+            i = i + 1
+        }
+        let mut s = 0
+        i = 0
+        while i < n {
+            s = s + h.1[i]
+            i = i + 1
+        }
+        println("s={s} h0={h.0}")
+    } elif mode == "structtuple" {
+        let mut h = H { t: (P { x: 1 }, [0]) }
+        let mut i = 0
+        while i < n {
+            push(h.t.1, i)
+            h.t.1[0] = i
+            i = i + 1
+        }
+        println("len={len(h.t.1)} e0={h.t.1[0]} x={h.t.0.x}")
+    } elif mode == "param" {
+        let t = (1, [1, 2])
+        write_tuple(t)
+        let h = HT { t: (1, [1, 2]) }
+        write_held(h)
+        println("t0={t.1[0]} tl={len(t.1)} h0={h.t.1[0]}")
+    } elif mode == "copy" {
+        let mut h = (7, [1, 2, 3])
+        let t = h
+        h.1[0] = 99
+        push(h.1, 4)
+        let a = [1, 2]
+        let mut g = (5, a)
+        g.1[0] = 50
+        println("t0={t.1[0]} tl={len(t.1)} h0={h.1[0]} hl={len(h.1)} a0={a[0]} g0={a[0]}")
+    }
+}

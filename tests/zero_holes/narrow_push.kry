@@ -1,0 +1,8 @@
+// expect-check: E0100
+// push stores its value into the array: an i64 into [i8] is an implicit narrowing.
+fn src() -> i64 { return 4886719437 }
+fn main() {
+    let mut a: [i8] = []
+    push(a, src())
+    println("{a[0]}")
+}

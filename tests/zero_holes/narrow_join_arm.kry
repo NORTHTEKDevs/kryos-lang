@@ -1,0 +1,8 @@
+// expect-check: E0100
+// The typed arm of a join is any value of its type: an i64 arm into a u8 slot narrows.
+fn main() {
+    let x: i64 = 300
+    let c = true
+    let y: u8 = if c { x } else { 1 }
+    println("{y}")
+}

@@ -1,0 +1,8 @@
+// expect-rc: 98
+// expect-err: out of range
+// G4 round 2: shape_dim out of range returned -1, silently.
+use std::tensor::{tensor_from_data, tensor_shape_dim}
+fn main() {
+    let a = tensor_from_data([1.0, 2.0], [2])
+    println(tensor_shape_dim(a, 3))
+}

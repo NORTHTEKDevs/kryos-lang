@@ -1,0 +1,15 @@
+// Ownership round I (MS-1): a user fn named `todo` is not a diverging builtin.
+// expect-check: E0110
+fn todo() {
+    println("t")
+}
+
+fn mk() -> [i64] {
+    todo()
+}
+
+fn main() {
+    let q = mk()
+    println(to_string(len(q)))
+    println(to_string(q[0]))
+}

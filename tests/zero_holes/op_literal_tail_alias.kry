@@ -1,0 +1,101 @@
+// expect-out: [5, 6] | [5, 6] | [5, 6] | [5, 6] | [5, 6] | [[1, 1], [2, 2], [3, 3], [5, 5], [6, 6], [7, 7], [8, 8]] | S { n: 1, a: [1] } | (1, [2]) | 17 | 51 | [[6, 6], [7, 7], [8, 8]]
+// Ownership round P (SWV-1, SWV-2): a holder that is written through gets its own
+// copy of a place held by a literal branch tail (`if c { [ys] } else { [[9]] }`,
+// `(ys, 1)`, nested `[[x6]]`) and by an element / field of a literal or branch value
+// (`[x1][0]`, `(x2, 1).0`, `S { a: x3 }.a`, `[st][0]`, `(if c { [x7] } else { [] })[0]`):
+// a write through the holder never changes the source.
+struct S {
+    n: i64,
+    a: [i64],
+}
+struct T {
+    n: i64,
+    a: [i64],
+    s: str,
+}
+fn f(i: i64) -> i64 {
+    let st = T { n: i, a: [i, i + 1, i + 2], s: "s" + to_string(i) }
+    let mut s = [st][0]
+    s.a = [5, 5]
+    s.s = "t"
+    let junk = [100, 200, 300]
+    let j2 = "zzzz" + to_string(i)
+    return st.a[0] + len(st.a) + len(st.s) + s.a[0]
+}
+fn g(i: i64) -> i64 {
+    let st = S { n: i, a: [i, i + 1] }
+    let mut s = [st][0]
+    let mut k = 0
+    while k < 40 {
+        push(s.a, k)
+        k = k + 1
+    }
+    let junk = [100, 200, 300, 400, 500, 600, 700, 800]
+    return st.a[0] + len(st.a) + len(s.a)
+}
+fn main() {
+    let ys = [5, 6]
+    let mut q = if len(ys) > 1 { [ys] } else { [[9]] }
+    q[0][0] = 42
+    println(ys)
+    let zs = [5, 6]
+    let mut w = match len(zs) { 2 => [zs], _ => [[9]] }
+    w[0][0] = 42
+    println(zs)
+    let us = [5, 6]
+    let mut v = { [us] }
+    v[0][0] = 42
+    println(us)
+    let ts = [5, 6]
+    let mut t = if len(ts) > 1 { (ts, 1) } else { ([9], 2) }
+    t.0[0] = 42
+    println(ts)
+    let ss = [5, 6]
+    let mut sv = if len(ss) > 1 { S { n: 0, a: ss } } else { S { n: 1, a: [9] } }
+    sv.a[0] = 42
+    println(ss)
+    let x1 = [1, 1]
+    let mut r1 = [x1][0]
+    r1[0] = 42
+    let x2 = [2, 2]
+    let mut r2 = (x2, 1).0
+    r2[0] = 42
+    let x3 = [3, 3]
+    let mut r3 = S { n: 0, a: x3 }.a
+    r3[0] = 42
+    let x5 = [5, 5]
+    let mut r5 = [[x5]]
+    r5[0][0][0] = 42
+    let x6 = [6, 6]
+    let mut r6 = if true { [[x6]] } else { [] }
+    r6[0][0][0] = 42
+    let x7 = [7, 7]
+    let mut r7 = if true { S { n: 0, a: x7 } } else { S { n: 0, a: [] } }
+    push(r7.a, 9)
+    let x8 = [8, 8]
+    let mut r8 = if true { ([x8], 0) } else { ([], 1) }
+    r8.0[0][0] = 42
+    println([x1, x2, x3, x5, x6, x7, x8])
+    let st = S { n: 1, a: [1] }
+    let mut s = [st][0]
+    s.n = 99
+    s.a[0] = 98
+    let tu = (1, [2])
+    let mut tt = [tu][0]
+    tt.0 = 77
+    tt.1[0] = 76
+    println(st)
+    println(tu)
+    println(f(7))
+    println(g(7))
+    let y6 = [6, 6]
+    let mut p6 = ([y6], 1).0[0]
+    p6[0] = 42
+    let y7 = [7, 7]
+    let mut p7 = (if true { [y7] } else { [] })[0]
+    p7[0] = 42
+    let y8 = [8, 8]
+    let mut p8 = [[y8]][0][0]
+    p8[0] = 42
+    println([y6, y7, y8])
+}

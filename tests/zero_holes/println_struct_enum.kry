@@ -1,0 +1,22 @@
+// expect-out: P { x: 1 } | A(5) | B | (1, "x")
+// G4 round 7: `println` of a struct / enum value printed its address (JIT) or first field (AOT).
+struct P {
+    x: i64,
+}
+
+enum E {
+    A(i64),
+    B,
+}
+
+fn main() {
+    let a = P { x: 1 }
+    println(a)
+    let e = E.A(5)
+    println(e)
+    let f = E.B
+    print(f)
+    println("")
+    let t = (1, "x")
+    println(t)
+}

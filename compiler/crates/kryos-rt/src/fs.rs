@@ -3,13 +3,17 @@
 use std::fs;
 
 /// Safely convert a raw byte pointer and length to a `&str`.
-/// Returns `""` if the pointer is null or the bytes are not valid UTF-8.
+/// Panics loudly on invalid UTF-8 (a path of "" would silently address something else).
 unsafe fn bytes_to_str<'a>(ptr: *const u8, len: usize) -> &'a str {
-    let slice = std::slice::from_raw_parts(ptr, len);
-    std::str::from_utf8(slice).unwrap_or("")
+    crate::string::utf8_or_panic(std::slice::from_raw_parts(ptr, len))
 }
 
-/// Read a file's contents as a KryosString. Returns null on error.
+/// Read a file's contents as a KryosString. Returns null only when the file
+/// does not exist.
+///
+/// Ledger G5 Z09: every read error (permission, a directory, invalid UTF-8)
+/// returned null too, the same as a missing file. Invalid UTF-8 now panics
+/// through the one decoder and any other read error panics naming the path.
 #[no_mangle]
 pub unsafe extern "C" fn kryos_fs_read(
     path_ptr: *const u8,
@@ -19,9 +23,16 @@ pub unsafe extern "C" fn kryos_fs_read(
         return std::ptr::null_mut();
     }
     let path = bytes_to_str(path_ptr, path_len);
-    match fs::read_to_string(path) {
-        Ok(contents) => crate::string::kryos_string_new(contents.as_ptr(), contents.len() as i64),
-        Err(_) => std::ptr::null_mut(),
+    match fs::read(path) {
+        Ok(bytes) => {
+            let contents = crate::string::utf8_or_panic(&bytes);
+            crate::string::kryos_string_new(contents.as_ptr(), contents.len() as i64)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::ptr::null_mut(),
+        Err(e) => {
+            let msg = format!("fs_read: {path}: {e}");
+            crate::panic::kryos_panic(msg.as_ptr(), msg.len())
+        }
     }
 }
 

@@ -1,0 +1,24 @@
+// expect-out: hi 3
+// G4 round 16: (no-cascade) a partial-arity impl and an impl above its struct still work for receivers their bodies support.
+impl Bx {
+    fn n(self) -> i64 {
+        return len(self.v)
+    }
+}
+struct Bx<T> {
+    v: T
+}
+struct P<A, B> {
+    a: A,
+    b: B
+}
+impl<A> P<A> {
+    fn first(self) -> A {
+        return self.a
+    }
+}
+fn main() {
+    let p: P<str, [i64]> = P { a: "hi", b: [1, 2] }
+    let b: Bx<str> = Bx { v: "abc" }
+    println(p.first() + " " + to_string(b.n()))
+}

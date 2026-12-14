@@ -1,0 +1,9 @@
+// expect-check: E0100
+// G4 round 5: a lambda indexing its parameter, called with a bare type parameter.
+fn g<T>(x: T) -> i64 {
+    let f = |p| p[0]
+    return f(x)
+}
+fn main() {
+    println(g(7))
+}

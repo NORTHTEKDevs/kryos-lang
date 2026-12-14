@@ -1,0 +1,21 @@
+// expect-check: E0100
+// G4 round 18: `len` of an `f64` through the same path crashed.
+trait Sz {
+    fn sz(self: Self) -> i64
+    fn go(self: Self) -> i64 {
+        let s = self
+        return s.sz()
+    }
+}
+struct Box<T> {
+    v: T,
+}
+impl<T> Sz for Box<T> {
+    fn sz(self: Self) -> i64 {
+        return len(self.v)
+    }
+}
+fn main() {
+    let x = 4611686018427387904
+    println(Box { v: 1.5 }.go())
+}

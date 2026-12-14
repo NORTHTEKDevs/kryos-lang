@@ -1,0 +1,8 @@
+// expect-check: E0100
+// G4 round 30: `call_once` called a one-parameter closure with no argument (garbage register read).
+use std::chan::{new_once, call_once}
+fn main() {
+    let o = new_once()
+    let r = call_once(o, |s: [i64]| len(s))
+    println(to_string(r))
+}

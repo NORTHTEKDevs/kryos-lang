@@ -1,0 +1,15 @@
+// expect-rc: 127
+// expect-err: unequal values with the same text
+// G4 round 5: `assert_eq` passed on unequal structs whose `to_string` texts are equal.
+struct S { x: i64 }
+impl S {
+    fn to_string(self) -> str {
+        return "same"
+    }
+}
+fn main() {
+    let a = S { x: 1 }
+    let b = S { x: 2 }
+    assert_eq(a, b)
+    println("passed")
+}

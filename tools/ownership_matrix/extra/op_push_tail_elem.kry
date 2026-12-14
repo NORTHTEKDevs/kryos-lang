@@ -1,0 +1,35 @@
+// Ownership round P (MS-1): a `push` of an owned temporary (str, array) as an
+// `if` / `match` / block tail on a local, a parameter and a global keeps the
+// element exactly once (it was released after the push: a double free).
+let mut G: [str] = []
+fn mk(i: i64) -> [i64] {
+    return [i, i]
+}
+fn a(i: i64) -> i64 {
+    let mut ys = ["y"]
+    let r = if i >= 0 { push(ys, "m" + to_string(i)) } else { ys }
+    return len(r) + len(r[1])
+}
+fn b(i: i64, xs: [[i64]]) -> i64 {
+    let r = match i % 2 { 0 => push(xs, mk(i)), _ => push(xs, mk(i + 1)) }
+    return len(r) + r[1][0]
+}
+fn c(i: i64) -> i64 {
+    let q = { push(G, "k" + to_string(i)) }
+    return len(q[len(q) - 1])
+}
+fn main() {
+    let args0 = args()
+    let mut it = 200
+    if len(args0) > 1 {
+        it = parse_int(args0[len(args0) - 1])
+    }
+    let mut total = 0
+    let mut i = 0
+    while i < it {
+        G = ["g"]
+        total = total + a(i) + b(i, [[0]]) + c(i)
+        i = i + 1
+    }
+    println(total)
+}

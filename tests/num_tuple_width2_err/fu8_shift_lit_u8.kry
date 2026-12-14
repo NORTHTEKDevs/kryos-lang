@@ -1,0 +1,7 @@
+// expect: E0115
+// a narrow value shifts at 64 bits: an amount that fits u8 but not 0..=63 is still E0115
+fn main() {
+    let a: u8 = 3
+    let b: u8 = a << 100
+    println("{b}")
+}

@@ -1,0 +1,17 @@
+// expect-out: true | 5 | true
+// Ownership round V (control): comparing and printing the VALUES behind references.
+fn eq(a: &str, b: &str) -> bool {
+    return *a == *b
+}
+fn show(r: &i64) -> str {
+    return to_string(*r)
+}
+fn main() {
+    let s = "ab"
+    let t = "a" + "b"
+    println(eq(&s, &t))
+    let x = 5
+    println(show(&x))
+    let r = &x
+    println(*r == 5)
+}

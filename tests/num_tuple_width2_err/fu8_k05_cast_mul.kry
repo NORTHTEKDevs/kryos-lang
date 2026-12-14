@@ -1,0 +1,6 @@
+// expect: E0115
+// finding 5 (kept): `as u64` does not change the type the inner constant computes in
+fn main() {
+    let a = (9223372036854775807 * 2) as u64
+    println("{a}")
+}

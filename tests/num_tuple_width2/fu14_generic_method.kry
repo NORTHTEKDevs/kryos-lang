@@ -1,0 +1,36 @@
+struct Box<T> { v: T }
+impl<T> Box<T> {
+    fn get(self) -> T { self.v }
+}
+struct Outer<T> { b: Box<T> }
+impl<T> Outer<T> {
+    fn inner(self) -> T { self.b.get() }
+    fn twice(self) -> T { self.inner() }
+}
+fn main() {
+    let g = Box { v: 18446744073709551615 }.get()
+    println("{g} {g / 2} {g % 10} {g > 5}")
+    let b = Box { v: 18446744073709551615 }
+    let h = b.get()
+    println("{h} {h / 2} {h % 10} {h > 5}")
+    let bt: Box<u64> = Box { v: 9223372036854775808 }
+    let k = bt.get()
+    println("{k} {k / 2} {k % 10} {k > 5}")
+    let nb = Box { v: Box { v: 18446744073709551615 } }
+    let ni = nb.get()
+    let nn = ni.get()
+    println("{nn} {nn / 2} {nn % 10} {nn > 5}")
+    let o = Outer { b: Box { v: 18446744073709551615 } }
+    let oi = o.inner()
+    println("{oi} {oi / 2} {oi % 10} {oi > 5}")
+    let ot = Outer { b: Box { v: 9223372036854775808 } }
+    let tw = ot.twice()
+    println("{tw} {tw / 2} {tw % 10} {tw > 5}")
+    println("{b.get() / 2} {b.get() > 5} {nb.get().get() % 10} {nb.get().get() / 2}")
+    let ib = Box { v: Box { v: 5 } }
+    println("{ib.get().get() / 2}")
+    let small = Box { v: 7 }.get()
+    println("{small} {small / 2}")
+    let neg = Box { v: -7 }.get()
+    println("{neg} {neg / 2}")
+}

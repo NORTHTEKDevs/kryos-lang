@@ -1,0 +1,17 @@
+// expect-check: E0100
+// Ownership round L (found while fixing MS-1): `let mut f = g` (a `-> !` function) then `f = h`
+// turned a returning function into a never-returning one; the call's result was read as a
+// struct (JIT segfault). Inside a function type an expected `!` takes only a `!`.
+struct P { a: i64, s: str }
+fn g() -> ! {
+    panic("g")
+}
+fn h() -> i64 {
+    return 5
+}
+fn main() {
+    let mut f = g
+    f = h
+    let p: P = f()
+    println(p.s)
+}

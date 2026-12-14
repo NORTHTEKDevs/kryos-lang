@@ -1,0 +1,7 @@
+// expect-out: false | true
+// G4 round 28: `<` on strings through unannotated parameters ordered by address.
+fn lt(a, b) -> bool { return a < b }
+fn main() {
+    println(lt("b" + to_string(1), "a" + to_string(1)))
+    println(lt("a" + to_string(1), "b" + to_string(1)))
+}

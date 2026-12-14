@@ -1,0 +1,11 @@
+// expect-out: 2
+// G4 round 14: (no-cascade) `self.m0()` inside `impl<T> B<T>` with `B<str>` was wrongly E0100 (judged as `i64`).
+struct B<T> { v: T }
+impl<T> B<T> {
+    fn m0(self) -> i64 { return len(self.v) }
+    fn m1(self) -> i64 { return self.m0() }
+}
+fn main() {
+    let b: B<str> = B { v: "ab" }
+    println(to_string(b.m1()))
+}

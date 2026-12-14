@@ -1,0 +1,9 @@
+// expect-rc: 98
+// expect-err: do not match
+// G4 round 2: [2,3] + [3,2] had equal element counts and was accepted, silently.
+use std::tensor::{tensor_from_data, tensor_add, tensor_numel}
+fn main() {
+    let a = tensor_from_data([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3])
+    let b = tensor_from_data([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [3, 2])
+    println(tensor_numel(tensor_add(a, b)))
+}

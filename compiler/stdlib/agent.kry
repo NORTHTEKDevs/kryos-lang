@@ -166,7 +166,14 @@ impl Agent {
         description: str
     ) -> Agent {
         let tool = AgentTool { name: name, description: description, handler: handler }
-        return Agent { name: self.name, goal: self.goal, alignment: self.alignment, state: self.state, memory: self.memory, tools: push(self.tools, tool), audit_trail: self.audit_trail, action_count: self.action_count, total_cost: self.total_cost, capabilities: push(self.capabilities, name) }
+        // Copies: `push` grows a shared buffer in place, and `spawn_child`
+        // shares its parent's arrays, so a tool added to the parent was
+        // granted to every child (G4 round 7).
+        let mut tools = self.tools
+        tools = push(tools, tool)
+        let mut caps = self.capabilities
+        caps = push(caps, name)
+        return Agent { name: self.name, goal: self.goal, alignment: self.alignment, state: self.state, memory: self.memory, tools: tools, audit_trail: self.audit_trail, action_count: self.action_count, total_cost: self.total_cost, capabilities: caps }
     }
 
     fn use_tool(self: Agent, tool_name: str, input: str) -> str {
@@ -212,8 +219,13 @@ impl Agent {
         let alignment_names = ["STRICT", "STANDARD", "MINIMAL", "UNRESTRICTED"]
         // Cast f64 total_cost to micro-USD (i64) to avoid to_string(f64) which
         // is unsupported in the Cranelift JIT backend.
-        let cost_int: i64 = (self.total_cost * 1000000.0) as i64
-        return "Agent: " + self.name + "\n" + "Goal: " + self.goal + "\n" + "State: " + state_names[self.state] + "\n" + "Alignment: " + alignment_names[self.alignment] + "\n" + "Actions: " + to_string(self.action_count) + "\n" + "Total cost: $" + to_string(cost_int) + "e-6\n" + "Tools: " + to_string(len(self.tools))
+        // G4 round 35: a cost past i64 micro-dollars saturated; print the float then.
+        let scaled = self.total_cost * 1000000.0
+        let mut cost_text = to_string(self.total_cost) + "e0"
+        if scaled > -9000000000000000000.0 and scaled < 9000000000000000000.0 {
+            cost_text = to_string(scaled as i64) + "e-6"
+        }
+        return "Agent: " + self.name + "\n" + "Goal: " + self.goal + "\n" + "State: " + state_names[self.state] + "\n" + "Alignment: " + alignment_names[self.alignment] + "\n" + "Actions: " + to_string(self.action_count) + "\n" + "Total cost: $" + cost_text + "\n" + "Tools: " + to_string(len(self.tools))
     }
 }
 
@@ -228,7 +240,9 @@ fn agent_swarm(name: str) -> AgentSwarm {
 
 impl AgentSwarm {
     fn add(self: AgentSwarm, agent: Agent) -> AgentSwarm {
-        return AgentSwarm { name: self.name, agents: push(self.agents, agent) }
+        let mut agents = self.agents
+        agents = push(agents, agent)
+        return AgentSwarm { name: self.name, agents: agents }
     }
 
     fn terminate_all(self: AgentSwarm) -> AgentSwarm {

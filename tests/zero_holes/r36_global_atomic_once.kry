@@ -1,0 +1,10 @@
+// expect-out: 3
+// G4 round 36: `let hits: AtomicInt = atomic_int(0)` made a fresh atomic at every use (printed 0).
+use std::sync::{atomic_int, AtomicInt}
+let hits: AtomicInt = atomic_int(0)
+fn main() {
+    hits.increment()
+    hits.increment()
+    hits.increment()
+    println(to_string(hits.load()))
+}

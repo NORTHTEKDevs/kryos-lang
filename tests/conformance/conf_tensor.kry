@@ -26,7 +26,8 @@ fn main() {
     expect(near(tensor_mse_loss(a, b), 16.0), "mse_loss matches the documented 16.0")
 
     let logits1d = tensor_from_data([1.0, 2.0, 3.0], [3])
-    let tgt1d = tensor_from_data([2.0, 0.0, 0.0], [3])
+    // 1-D logits are one sample, so one target (extra targets now panic: G4-R2-6).
+    let tgt1d = tensor_from_data([2.0], [1])
     let ce = tensor_cross_entropy(logits1d, tgt1d)
     expect(ce > 0.0, "cross_entropy on 1D logits does not segfault and returns a positive loss")
 

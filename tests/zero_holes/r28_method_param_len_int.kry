@@ -1,0 +1,12 @@
+// expect-check: E0100
+// G4 round 28: `len(a)` on an unannotated method parameter bound to `i64` (segfault).
+struct S { k: i64 }
+impl S {
+    fn m(self: S, a) -> i64 {
+        return len(a)
+    }
+}
+fn main() {
+    let s = S { k: 1 }
+    println(s.m(9))
+}

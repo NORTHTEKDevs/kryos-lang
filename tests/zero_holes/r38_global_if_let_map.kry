@@ -1,0 +1,18 @@
+// expect-out: 1 | 1 true
+// G4 round 38: the same with a map global.
+let m: map<str, str> = mk()
+fn mk() -> map<str, str> {
+    let mut r: map<str, str> = {}
+    r["k"] = "v" + "v"
+    return r
+}
+fn pick() -> i64 {
+    let r = if len(args()) < 100 { m } else { mk() }
+    return len(r)
+}
+fn main() {
+    println(to_string(pick()))
+    let mut junk: map<str, str> = {}
+    junk["zz"] = "j" + "j"
+    println(to_string(len(m)) + " " + to_string(contains(m, "k")))
+}

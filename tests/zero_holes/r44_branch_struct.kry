@@ -1,0 +1,19 @@
+// expect-out: 1 | [1, 2]
+// G4 round 44: an `if` / `match` / block whose value names an array or struct
+// place was stored bare (push, index / field store, literal component); the
+// holder's writes changed the source. The stored value is now its own copy.
+struct P {
+    n: i64,
+    v: [i64],
+}
+
+fn main() {
+    let p = P { n: 1, v: [1, 2] }
+    let q = P { n: 2, v: [3] }
+    let mut ps: [P] = []
+    ps = push(ps, if true { p } else { q })
+    ps[0].n = 50
+    ps[0].v[0] = 51
+    println(p.n)
+    println(p.v)
+}

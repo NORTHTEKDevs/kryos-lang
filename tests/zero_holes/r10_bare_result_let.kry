@@ -1,0 +1,8 @@
+// expect-check: E0110
+// G4 round 10: a bare `Result` return into `Result<str, str>`.
+use std::result::{Result, Ok, Err}
+fn f() -> Result { return Result.Ok(4096) }
+fn main() {
+    let r: Result<str, str> = f()
+    match r { Ok(s) => println(len(s)), Err(e) => println(e) }
+}

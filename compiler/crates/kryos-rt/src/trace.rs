@@ -72,7 +72,7 @@ pub fn take_profile_counts() -> Vec<(String, u64)> {
         Err(p) => p.into_inner(),
     };
     let mut v: Vec<(String, u64)> = guard.iter().map(|(k, v)| (k.clone(), *v)).collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v.sort_by_key(|e| std::cmp::Reverse(e.1));
     v
 }
 

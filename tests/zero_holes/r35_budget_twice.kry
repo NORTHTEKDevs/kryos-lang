@@ -1,0 +1,12 @@
+// expect-check: E0110
+// G4 round 35: a second `@budget` was silently dropped (a $5 charge passed a $1 limit).
+use std::llm::{budget_charge_usd, budget_remaining_usd}
+@budget(usd = 100.0)
+@budget(usd = 1.0)
+fn work() {
+    println(to_string(budget_charge_usd(5.0)))
+    println(to_string(budget_remaining_usd()))
+}
+fn main() {
+    work()
+}

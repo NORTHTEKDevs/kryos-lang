@@ -1,0 +1,21 @@
+// expect-test: 2 passed
+// G4 round 38: control: a test declaring what the initializer needs, and a test that never reads
+// the global, both run.
+fn secret() -> str {
+    return env_get("USERNAME")
+}
+let P: str = secret()
+let N: [i64] = [1, 2, 3]
+@capabilities(process)
+fn main() {
+    println(P)
+}
+@capabilities(process)
+@test
+fn t1() {
+    assert(len(P) >= 0)
+}
+@test
+fn t2() {
+    assert(len(N) == 3)
+}

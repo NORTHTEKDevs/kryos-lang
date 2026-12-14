@@ -1,4 +1,4 @@
-//! Package registry — Git-based package index and distribution.
+//! Package registry - Git-based package index and distribution.
 //!
 //! The Kryos package registry is a Git repository containing a JSON index.
 //! Each package has an entry at `<first-two-chars>/<name>.json` containing
@@ -199,6 +199,67 @@ pub fn content_checksum(project_dir: &Path) -> Result<String, String> {
     }
 
     Ok(format!("sha256:{}", crate::sha256::sha256_hex(&buf)))
+}
+
+/// Delete everything in a fetched package directory that `content_checksum`
+/// does not cover: anything at the top level other than `kryos.toml`, `src/`
+/// and `stdlib/`, and anything under `src/` / `stdlib/` that is not a `.kry`
+/// file or a directory. After this, the package holds exactly the content its
+/// checksum verifies. Without it an unverified `.kryos/deps/<pkg>.redirect`
+/// shipped inside the package was honored by the import resolver (it follows
+/// the nearest redirect walking up from the importing file), re-routing the
+/// package's own imports to unverified code while the checksum still matched.
+/// A symlink is deleted, never followed.
+pub fn prune_to_checksummed(project_dir: &Path) -> Result<(), String> {
+    fn remove(p: &Path) -> Result<(), String> {
+        let meta = std::fs::symlink_metadata(p)
+            .map_err(|e| format!("failed to stat {}: {e}", p.display()))?;
+        let r = if meta.is_dir() {
+            std::fs::remove_dir_all(p)
+        } else {
+            std::fs::remove_file(p).or_else(|_| std::fs::remove_dir(p))
+        };
+        r.map_err(|e| format!("failed to remove unverified {}: {e}", p.display()))
+    }
+    fn prune_tree(dir: &Path) -> Result<(), String> {
+        let entries = std::fs::read_dir(dir)
+            .map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("directory entry error: {e}"))?;
+            let path = entry.path();
+            let ft = entry.file_type().map_err(|e| format!("file type error: {e}"))?;
+            if ft.is_symlink() {
+                remove(&path)?;
+            } else if ft.is_dir() {
+                prune_tree(&path)?;
+            } else if path.extension().map(|e| e == "kry").unwrap_or(false) {
+                // verified content
+            } else {
+                remove(&path)?;
+            }
+        }
+        Ok(())
+    }
+    let entries = std::fs::read_dir(project_dir)
+        .map_err(|e| format!("failed to read directory {}: {e}", project_dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("directory entry error: {e}"))?;
+        let path = entry.path();
+        let ft = entry.file_type().map_err(|e| format!("file type error: {e}"))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let keep_tree = ft.is_dir() && (name == "src" || name == "stdlib");
+        let keep_manifest = ft.is_file() && name == "kryos.toml";
+        if keep_tree {
+            prune_tree(&path)?;
+        } else if !keep_manifest {
+            remove(&path)?;
+        }
+    }
+    // A `.redirect` file anywhere under src/ or stdlib/ (the resolver also
+    // walks up through `src/.kryos/deps/`) is not a `.kry` file, so
+    // `prune_tree` already removed it; `.kry` files are checksummed and stay.
+    Ok(())
 }
 
 /// Read a capability badge from `<project_dir>/target/caps.json` if present.
@@ -405,7 +466,7 @@ impl RegistryClient {
 }
 
 /// Parse a single JSON index entry line.
-/// Minimal parser — avoids serde dependency.
+/// Minimal parser - avoids serde dependency.
 fn parse_index_entry(json: &str, name: &str) -> Option<RegistryEntry> {
     // Extract version field.
     let version_str = extract_json_string(json, "version")?;
@@ -450,7 +511,7 @@ fn parse_index_entry(json: &str, name: &str) -> Option<RegistryEntry> {
 }
 
 /// Extract a string value from a JSON object by key.
-/// Minimal parser — no serde dependency.
+/// Minimal parser - no serde dependency.
 fn extract_json_string(json: &str, key: &str) -> Option<String> {
     let pattern = format!("\"{}\"", key);
     let start = json.find(&pattern)?;
@@ -565,7 +626,7 @@ mod tests {
     fn parse_canonical_registry_entry() {
         // This is the byte-for-byte index entry that lives at
         // https://github.com/NORTHTEKDevs/kryos-registry/blob/master/ht/http-router.json
-        // — the canonical shape the live registry actually uses.
+        // - the canonical shape the live registry actually uses.
         let line = r#"{"name": "http-router", "version": "0.1.0", "dependencies": {}, "checksum": "sha256:176df653ffa02096dfc3c486afb553040fed2e7e9d00270b3b0ae127a3e99469", "download_url": "https://raw.githubusercontent.com/NORTHTEKDevs/kryos-registry/master/tarballs/http-router-0.1.0.tar.gz"}"#;
 
         let entry = parse_index_entry(line, "http-router").expect("must parse");
@@ -769,7 +830,7 @@ mod tests {
 
     #[test]
     fn parse_entry_without_caps_yields_none() {
-        // Canonical pre-badging entry — no "capabilities" key.
+        // Canonical pre-badging entry - no "capabilities" key.
         let line = r#"{"name": "http-router", "version": "0.1.0", "dependencies": {}, "checksum": "sha256:176df653ffa02096dfc3c486afb553040fed2e7e9d00270b3b0ae127a3e99469"}"#;
         let entry = parse_index_entry(line, "http-router").expect("must parse");
         assert!(entry.capabilities.is_none());

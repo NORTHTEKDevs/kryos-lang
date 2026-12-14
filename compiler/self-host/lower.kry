@@ -101,7 +101,7 @@ fn ctx_enum_variant_tag(ctx: LowerCtx, name: str) -> i32 {
         let mut j = 0
         while j < len(ed.variant_names) {
             if ed.variant_names[j] == name {
-                return j
+                return j as i32
             }
             j = j + 1
         }
@@ -224,7 +224,7 @@ fn ctx_field_index(ctx: LowerCtx, sname: str, fname: str) -> i32 {
             let mut j = 0
             while j < len(fnames) {
                 if fnames[j] == fname {
-                    return j
+                    return j as i32
                 }
                 j = j + 1
             }
@@ -1720,7 +1720,7 @@ fn lower_pattern_bind(ctx: LowerCtx, subject: Operand, pat: Pattern) {
     // Tuple pattern: destructure into sub-patterns
     if pat.kind == PAT_TUPLE {
         for i in range(0, len(pat.sub_patterns)) {
-            let idx_op: Operand = op_int(i)
+            let idx_op: Operand = op_int(i as i32)
             let elem = ctx_alloc_temp(ctx, mir_ty_simple(MIR_TY_ANY))
             ctx_emit(ctx, inst_assign(elem, rv_index(subject, idx_op)))
             lower_pattern_bind(ctx, op_local(elem), pat.sub_patterns[i])
@@ -1745,7 +1745,7 @@ fn lower_pattern_bind(ctx: LowerCtx, subject: Operand, pat: Pattern) {
     if pat.kind == PAT_ENUM {
         for i in range(0, len(pat.sub_patterns)) {
             let payload_val = ctx_alloc_temp(ctx, mir_ty_simple(MIR_TY_ANY))
-            ctx_emit(ctx, inst_assign(payload_val, rv_enum_payload(subject, 0, i)))
+            ctx_emit(ctx, inst_assign(payload_val, rv_enum_payload(subject, 0, i as i32)))
             lower_pattern_bind(ctx, op_local(payload_val), pat.sub_patterns[i])
         }
         return

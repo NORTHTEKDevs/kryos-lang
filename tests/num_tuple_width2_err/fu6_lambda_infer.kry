@@ -1,0 +1,6 @@
+// expect: E0111
+fn ap<T>(f: fn() -> T) -> T { return f() }
+fn main() {
+    let x: u8 = ap(fn() { 300 })
+    println("{x}")
+}

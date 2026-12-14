@@ -1,0 +1,9 @@
+// expect-out: -9223372036854775808 | -128 | -5
+// A negated literal is a constant, never a trapping runtime negation.
+fn main() {
+    let imin: i64 = -9223372036854775808
+    println("{imin}")
+    let m: i8 = -128
+    println("{m}")
+    println("{-5}")
+}

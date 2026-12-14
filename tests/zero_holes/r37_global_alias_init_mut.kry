@@ -1,0 +1,10 @@
+// expect-out: A before=[10, 20, 30, 40] | A after=[10, 20, 30, 40] (A is immutable) junk=[111, 222, 333, 444]
+// G4 round 37: an immutable `let A = G` shared the `let mut G` array; reassigning G freed A.
+let mut G: [i64] = [10, 20, 30, 40]
+let A: [i64] = G
+fn main() {
+    println("A before={A}")
+    G = [9]
+    let junk = [111, 222, 333, 444]
+    println("A after={A} (A is immutable) junk={junk}")
+}

@@ -1,0 +1,11 @@
+// expect-check: E0009
+// C04(4): a default parameter value parsed but was never applied (and
+// check_deny_callback_args read a missing argument as the default). Default
+// values are not part of the language; declaring one is rejected.
+fn g(x: str = "d") -> str {
+    return x
+}
+
+fn main() {
+    println(g("a"))
+}

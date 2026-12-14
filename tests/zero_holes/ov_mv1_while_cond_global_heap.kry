@@ -1,0 +1,27 @@
+// expect-out: zzzz | zzzz | zzzz | zzw | yyw | xxw | 3
+// free-diag: 1
+// MV-1 heap variant: a `[str]` global reassigned by calls in a `while` condition, and inside the body of a `for` over the global.
+let mut g: [str] = ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "b"]
+fn f() -> i64 {
+    g = ["zz", "yy", "xx"]
+    return 0
+}
+fn h() -> [str] {
+    g = ["q"]
+    return ["w"]
+}
+fn main() {
+    let mut n = 0
+    while len(g[f()]) > 1 && g[f()] != "" {
+        n = n + 1
+        println(g[0] + g[f()])
+        if n > 2 {
+            break
+        }
+    }
+    for s in g {
+        let t = h()
+        println(s + t[0])
+    }
+    println(n)
+}

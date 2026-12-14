@@ -1,0 +1,7 @@
+// expect-rc: 98
+// expect-err: integer overflow: `**`
+// G4 round 5: `2 ** 64` wrapped to 0.
+fn main() {
+    let e = 64
+    println(2 ** e)
+}

@@ -1,6 +1,6 @@
-// THREAT-MODEL.md B5: an unannotated @test fn is not a boundary in the default
-// mode. check accepts it (rejected only with --strict-capabilities) and
-// `kryos test` runs it.
+// THREAT-MODEL.md B5 (closed for @test in v1.4, G4 round 37): an unannotated @test fn
+// is a boundary like `main`, so check rejects it in the default mode and
+// `kryos test` refuses to run it.
 @test
 fn leaks() {
     let p = env_get("PATH")

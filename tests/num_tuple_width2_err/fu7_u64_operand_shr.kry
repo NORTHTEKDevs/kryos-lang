@@ -1,0 +1,7 @@
+// expect: E0115
+// a u64 operand makes the constant side a u64 operation: u64 overflow
+fn main() {
+    let x: u64 = 1
+    let a: u64 = x + (18446744073709551615 + 1)
+    println("{a}")
+}

@@ -1,0 +1,25 @@
+// expect-out: hihi 2.52.5 7 x/1.5 okok
+// A trait default method of a generic impl used the erased copy: a str or
+// f64 field printed as a pointer / raw bits through it (A8).
+trait Show {
+    fn show(self) -> str
+    fn twice(self) -> str {
+        return self.show() + self.show()
+    }
+}
+struct Box<T> { v: T }
+impl<T> Show for Box<T> {
+    fn show(self) -> str { return "{self.v}" }
+}
+struct Pair<A, B> { a: A, b: B }
+impl<A, B> Show for Pair<A, B> {
+    fn show(self) -> str { return "{self.a}/{self.b}" }
+}
+fn main() {
+    let d: dyn Show = Box { v: "hi" }
+    let e: dyn Show = Box { v: 2.5 }
+    let n: dyn Show = Box { v: 7 }
+    let p: dyn Show = Pair { a: "x", b: 1.5 }
+    let b = Box { v: "ok" }
+    println("{d.twice()} {e.twice()} {n.show()} {p.show()} {b.twice()}")
+}

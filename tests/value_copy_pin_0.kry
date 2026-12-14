@@ -1,0 +1,44 @@
+// Pin (A20 family, language-wide, no tuple involved): a struct or array value copy is independent
+// of its source, down through arrays of structs and nested arrays, on both backends.
+struct Pt { x: i64, tag: str }
+struct Bag { pts: [Pt], n: i64 }
+struct Deep { arr: [i64], p: Pt }
+struct Holder { ds: [Deep] }
+fn main() {
+    let b = Bag { pts: [Pt { x: 1, tag: "p" }, Pt { x: 2, tag: "q" }], n: 1 }
+    let mut b2 = b
+    b2.pts[0].x = 55
+    b2.pts[1].tag = "changed"
+    println("W1 b={b.pts[0].x}/{b.pts[1].tag} b2={b2.pts[0].x}/{b2.pts[1].tag}")
+    let a = [Pt { x: 1, tag: "a" }]
+    let mut a2 = a
+    a2[0].x = 5
+    println("W2 a={a[0].x} a2={a2[0].x}")
+    let h = Holder { ds: [Deep { arr: [1, 2], p: Pt { x: 3, tag: "d" } }] }
+    let mut h2 = h
+    h2.ds[0].arr[0] = 77
+    h2.ds[0].p.x = 78
+    println("W3 h={h.ds[0].arr[0]}/{h.ds[0].p.x} h2={h2.ds[0].arr[0]}/{h2.ds[0].p.x}")
+    let ub = (b, 1)
+    let mut ub2 = ub
+    ub2.0.pts[0].x = 99
+    println("W4 ub={ub.0.pts[0].x} ub2={ub2.0.pts[0].x}")
+    let sa = Pt { x: 1, tag: "s" }
+    let mut s5 = Pt { x: 0, tag: "z" }
+    s5 = sa
+    s5.x = 33
+    println("W5 sa={sa.x} s5={s5.x}")
+    let mut ia = [1, 2]
+    let ib = ia
+    ia[0] = 50
+    println("W6 ia={ia[0]} ib={ib[0]}")
+    let mut pa = [Pt { x: 1, tag: "a" }]
+    let pb = pa
+    pa[0].x = 60
+    println("W7 pa={pa[0].x} pb={pb[0].x}")
+    let mut nn = [[1, 2], [3]]
+    let mut nn2 = nn
+    nn2[0][0] = 9
+    push(nn2[1], 4)
+    println("W8 nn={nn[0][0]}/{len(nn[1])} nn2={nn2[0][0]}/{len(nn2[1])}")
+}

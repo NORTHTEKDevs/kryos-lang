@@ -1,0 +1,23 @@
+// expect-out: new-1 new-1 tnew-1 tnew-1
+// free-diag: 1
+// Ownership round U (F5): `*r = q` through `&mut` with a named value took
+// no reference of its own (both owners freed it).
+struct P { s: str, n: i64 }
+
+fn setf(r: &mut P, q: P) {
+    *r = q
+}
+
+fn sets(r: &mut str, q: str) {
+    *r = q
+}
+
+fn main() {
+    let mut p = P { s: "p" + to_string(0), n: 1 }
+    let q = P { s: "new-" + to_string(1), n: 2 }
+    setf(&mut p, q)
+    let mut s = "s" + to_string(0)
+    let t = "tnew-" + to_string(1)
+    sets(&mut s, t)
+    println(p.s + " " + q.s + " " + s + " " + t)
+}

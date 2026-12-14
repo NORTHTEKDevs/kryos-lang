@@ -1,0 +1,21 @@
+// expect-out: 1
+// G4 round 36: false reject: a declared but never created actor with a function-typed message parameter made every escaping closure E0110.
+struct Btn { on_click: fn() -> i64 }
+@capabilities(all)
+actor Bus {
+    n: i64
+    fn run(self, f: fn() -> i64) {
+        f()
+    }
+}
+@capabilities(all)
+fn main() {
+    let mut clicks: map<str, i64> = {"ok": 0}
+    let b = Btn { on_click: || {
+        clicks["ok"] = clicks["ok"] + 1
+        return 0
+    } }
+    let f = b.on_click
+    f()
+    println(to_string(clicks["ok"]))
+}

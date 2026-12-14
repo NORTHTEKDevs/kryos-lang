@@ -1,0 +1,7 @@
+// expect: E0115
+// a top-level initializer that uses a constant is checked too
+let K: u64 = 18446744073709551615
+let L: u64 = K + 1
+fn main() {
+    println("{L}")
+}

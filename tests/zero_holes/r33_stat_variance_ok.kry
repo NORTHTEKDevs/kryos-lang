@@ -1,0 +1,11 @@
+// expect-out: 1666 | 0 | 0
+// G4 round 33 (OK case): ordinary variance_x1000 values are unchanged.
+use std::stat::{variance_x1000}
+fn main() {
+    let xs: [i64] = [1, 2, 3, 4]
+    println(to_string(variance_x1000(xs)))
+    let ys: [i64] = [5, 5, 5]
+    println(to_string(variance_x1000(ys)))
+    let zs: [i64] = [9]
+    println(to_string(variance_x1000(zs)))
+}

@@ -1,0 +1,15 @@
+// expect-check: E0110
+// Ownership round V F3: `&mut` of an element, field or map entry was accepted and the
+// write through it was lost (silent wrong value). `&mut` borrows a variable by name.
+struct P {
+    s: str
+    n: i64
+}
+fn sets(r: &mut str) {
+    *r = "SET"
+}
+fn main() {
+    let mut m = {"k": "c"}
+    sets(&mut m["k"])
+    println(m)
+}

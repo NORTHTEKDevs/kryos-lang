@@ -1,0 +1,26 @@
+// expect-out: 1 | 1
+// G4 round 46: a `for` binding passed to a function value that writes it changed the immutable source.
+fn setz(a: [i64]) {
+    a[0] = 99
+}
+
+fn each(xs: [[i64]], f: fn([i64])) {
+    for x in xs {
+        f(x)
+    }
+}
+
+fn each_direct(xs: [[i64]]) {
+    for x in xs {
+        x[0] = 77
+    }
+}
+
+@capabilities(all)
+fn main() {
+    let xss: [[i64]] = [[1, 2], [3, 4]]
+    each_direct(xss)
+    println(to_string(xss[0][0]))
+    each(xss, setz)
+    println(to_string(xss[0][0]))
+}

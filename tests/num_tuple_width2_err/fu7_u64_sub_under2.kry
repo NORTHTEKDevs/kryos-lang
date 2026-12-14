@@ -1,0 +1,6 @@
+// expect: E0115
+// u64 underflow in an intermediate step
+fn main() {
+    let a: u64 = 5 - 6 + 10
+    println("{a}")
+}

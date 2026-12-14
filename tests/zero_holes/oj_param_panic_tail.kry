@@ -1,0 +1,21 @@
+// expect-check: E0110
+// Ownership round J (MS-1): a local or parameter named like a diverging builtin is a function
+// value that returns; a call through it as the last statement of a value body is a missing return.
+struct P {
+    a: i64,
+    s: str,
+}
+fn get(k: i64, panic: fn(str)) -> P {
+    if k == 0 {
+        return P { a: 1, s: "x" }
+    }
+    panic("boom")
+}
+fn noop(m: str) {
+    let z = 1
+}
+fn main() {
+    let p = get(3, noop)
+    println(p.a)
+    println(p.s)
+}

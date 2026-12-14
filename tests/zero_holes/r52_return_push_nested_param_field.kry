@@ -1,0 +1,17 @@
+// expect-out: 1 99
+// G4 round 52: a nested field `push(p.q.items, 3)` (R51-1).
+struct Q {
+    items: [i64]
+}
+struct P {
+    q: Q
+}
+fn g(p: P) -> [i64] {
+    return push(p.q.items, 3)
+}
+fn main() {
+    let p = P { q: Q { items: [1, 2] } }
+    let mut r = g(p)
+    r[0] = 99
+    println("{p.q.items[0]} {r[0]}")
+}

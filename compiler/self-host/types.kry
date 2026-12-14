@@ -474,7 +474,7 @@ fn tc_push_scope(tc: TypeChecker) -> TypeChecker {
     push(scopes, new_scope)
     let new_idx = len(scopes) - 1
     return TypeChecker {
-        scopes: scopes, current_scope: new_idx,
+        scopes: scopes, current_scope: new_idx as i32,
         struct_defs: tc.struct_defs, enum_defs: tc.enum_defs,
         fn_sigs: tc.fn_sigs, trait_defs: tc.trait_defs,
         type_aliases: tc.type_aliases,
@@ -579,7 +579,7 @@ fn tc_lookup(tc: TypeChecker, name: str) -> LookupResult {
 fn tc_find_struct(tc: TypeChecker, name: str) -> i32 {
     for i in range(0, len(tc.struct_defs)) {
         if tc.struct_defs[i].name == name {
-            return i
+            return i as i32
         }
     }
     return -1
@@ -588,7 +588,7 @@ fn tc_find_struct(tc: TypeChecker, name: str) -> i32 {
 fn tc_find_enum(tc: TypeChecker, name: str) -> i32 {
     for i in range(0, len(tc.enum_defs)) {
         if tc.enum_defs[i].name == name {
-            return i
+            return i as i32
         }
     }
     return -1
@@ -597,7 +597,7 @@ fn tc_find_enum(tc: TypeChecker, name: str) -> i32 {
 fn tc_find_fn(tc: TypeChecker, name: str) -> i32 {
     for i in range(0, len(tc.fn_sigs)) {
         if tc.fn_sigs[i].name == name {
-            return i
+            return i as i32
         }
     }
     return -1
@@ -606,7 +606,7 @@ fn tc_find_fn(tc: TypeChecker, name: str) -> i32 {
 fn tc_find_trait(tc: TypeChecker, name: str) -> i32 {
     for i in range(0, len(tc.trait_defs)) {
         if tc.trait_defs[i].name == name {
-            return i
+            return i as i32
         }
     }
     return -1
@@ -615,7 +615,7 @@ fn tc_find_trait(tc: TypeChecker, name: str) -> i32 {
 fn tc_find_alias(tc: TypeChecker, name: str) -> i32 {
     for i in range(0, len(tc.type_aliases)) {
         if tc.type_aliases[i].name == name {
-            return i
+            return i as i32
         }
     }
     return -1

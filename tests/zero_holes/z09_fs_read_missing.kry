@@ -1,0 +1,11 @@
+// expect-out: 0
+// G5 Z09 control: a missing file still reads as null (0).
+extern "C" {
+    fn kryos_fs_read(p: i64, n: i64) -> i64
+}
+
+@capabilities(ffi, fs:read)
+fn main() {
+    let path = "tests/zero_holes/no_such_file_z09.txt"
+    println(kryos_fs_read(str_to_ptr(path), len(path)))
+}

@@ -1,0 +1,8 @@
+// expect-out: 2
+// G4 round 26: no false reject: `group_by` with a struct key (printed by content).
+use std::iter::{group_by}
+struct P { a: i64 }
+fn main() {
+    let g = group_by([1, 2, 3, 4], |x: i64| P { a: x % 2 })
+    println(len(g))
+}

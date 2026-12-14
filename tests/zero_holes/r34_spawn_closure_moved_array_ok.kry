@@ -1,0 +1,22 @@
+// expect-out: 4000 | [0]
+// G4 round 34 (OK case): a closure that rebinds an element of its captured array owns a moved
+// copy, so main's own array is separate and may be used after the thread starts.
+fn main() {
+    let xs: [i64] = [0]
+    let add = |v: i64| { xs[0] = xs[0] + v
+        return xs[0] }
+    let ch = chan()
+    for t in range(0, 4) {
+        spawn {
+            for k in range(0, 1000) {
+                add(1)
+            }
+            send(ch, 1)
+        }
+    }
+    for t in range(0, 4) {
+        recv(ch)
+    }
+    println(to_string(add(0)))
+    println(to_string(xs))
+}

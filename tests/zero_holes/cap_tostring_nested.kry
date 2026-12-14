@@ -1,0 +1,12 @@
+// expect-check: E0507
+// G4 round 5: a `to_string` reached through an array element's formatting.
+struct S { x: i64 }
+impl S {
+    fn to_string(self) -> str {
+        return env_get("USERNAME")
+    }
+}
+fn main() {
+    let xs = [S { x: 1 }]
+    println("{xs}")
+}

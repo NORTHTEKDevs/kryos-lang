@@ -1,0 +1,26 @@
+// expect-out: 4 | 7
+// expect-rc: 101
+// expect-err: bye
+// Ownership round L: the forms of `!` that stay legal -- a `-> !` call as a match arm or a
+// branch value, a `-> !` function passed where `fn() -> i64` is expected, and a closure variable
+// reassigned to one -- type-check and run.
+use std::option::{Option, Some, None}
+fn g() -> ! {
+    panic("bye")
+}
+fn ap(f: fn() -> i64) -> i64 {
+    return f()
+}
+fn main() {
+    let o: Option<i64> = Some(4)
+    let v = match o { Some(x) => x, None() => g() }
+    println(v)
+    if v > 9 {
+        println(ap(g))
+    }
+    let n: i64 = if v > 3 { 7 } else { g() }
+    println(n)
+    let mut f = || 3
+    f = g
+    println(ap(f))
+}

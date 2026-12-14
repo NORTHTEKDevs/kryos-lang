@@ -1,0 +1,13 @@
+// expect-out: done
+// G4 round 32: a parallel for inside a function called from a parallel for body hung at exit.
+fn inner(i: i64) {
+    parallel for j in range(0, 2) {
+        let k = i + j
+    }
+}
+fn main() {
+    parallel for i in range(0, 2) {
+        inner(i)
+    }
+    println("done")
+}

@@ -221,7 +221,7 @@ pub fn format_source_preserving_comments(source: &str) -> Result<Option<String>,
         let _ = idx;
     }
     // comments at EOF with no following code line
-    let eof_block: Vec<String> = pending_block.drain(..).collect();
+    let eof_block: Vec<String> = std::mem::take(&mut pending_block);
 
     if items.is_empty() && eof_block.is_empty() {
         return Ok(Some(formatted));

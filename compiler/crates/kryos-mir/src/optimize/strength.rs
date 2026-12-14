@@ -61,22 +61,10 @@ fn try_reduce_binop(op: MirBinOp, left: &Operand, right: &Operand) -> Option<RVa
             if is_int_const(left, 1) {
                 return Some(RValue::Use(right.clone()));
             }
-            // x * 2^n -> x << n
-            if let Some(n) = power_of_two_const(right) {
-                return Some(RValue::BinOp {
-                    op: MirBinOp::Shl,
-                    left: left.clone(),
-                    right: Operand::Constant(Constant::Int(n as i64)),
-                });
-            }
-            // 2^n * x -> x << n
-            if let Some(n) = power_of_two_const(left) {
-                return Some(RValue::BinOp {
-                    op: MirBinOp::Shl,
-                    left: right.clone(),
-                    right: Operand::Constant(Constant::Int(n as i64)),
-                });
-            }
+            // NOTE: `x * 2^n -> x << n` is intentionally NOT done here (v1.4 decision 2):
+            // a multiply traps on overflow, a left shift does not, so the rewrite turned
+            // `u8 200 * 2` into a silent 144 on release builds. The backends lower a
+            // checked multiply by a constant efficiently themselves.
             None
         }
 
@@ -141,22 +129,6 @@ fn try_reduce_binop(op: MirBinOp, left: &Operand, right: &Operand) -> Option<RVa
 /// Returns `true` if the operand is `Constant::Int(expected)`.
 fn is_int_const(op: &Operand, expected: i64) -> bool {
     matches!(op, Operand::Constant(Constant::Int(v)) if *v == expected)
-}
-
-/// If the operand is a `Constant::Int` that is a positive power of two (> 1),
-/// returns the exponent.  E.g. 8 -> Some(3).
-fn power_of_two_const(op: &Operand) -> Option<u32> {
-    match op {
-        Operand::Constant(Constant::Int(v)) if *v > 1 => {
-            let u = *v as u64;
-            if u.is_power_of_two() {
-                Some(u.trailing_zeros())
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -243,21 +215,14 @@ mod tests {
     }
 
     #[test]
-    fn mul_by_power_of_two() {
+    fn mul_by_power_of_two_is_not_reduced() {
         let mut m = module_with_assign(RValue::BinOp {
             op: MirBinOp::Mul,
             left: Operand::Local(LocalId(0)),
             right: Operand::Constant(Constant::Int(8)),
         });
         reduce_strength(&mut m);
-        match get_value(&m) {
-            RValue::BinOp {
-                op: MirBinOp::Shl,
-                right: Operand::Constant(Constant::Int(3)),
-                ..
-            } => {}
-            other => panic!("expected x << 3, got {other:?}"),
-        }
+        assert!(matches!(get_value(&m), RValue::BinOp { op: MirBinOp::Mul, .. }));
     }
 
     #[test]

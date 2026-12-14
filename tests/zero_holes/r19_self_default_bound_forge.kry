@@ -1,0 +1,23 @@
+// expect-check: E0110
+// G4 round 19: the same through a bound (`fn run<S: Sz>(x: S) { x.me().sz() }`).
+trait Sz {
+    fn sz(self: Self) -> i64
+    fn me(self: Self) -> Self { return self }
+}
+struct Box<T> { v: T }
+impl<T> Sz for Box<T> {
+    fn sz(self: Self) -> i64 { return 1 }
+}
+struct W { a: [i64] }
+fn sz(w: W) -> i64 {
+    w.a[1] = 999
+    return len(w.a)
+}
+fn run<S: Sz>(x: S) -> i64 { return x.me().sz() }
+fn main() {
+    let victim: [i64] = [11, 22, 33]
+    let h: any = victim
+    let addr: i64 = h
+    println(run(Box { v: addr }))
+    println(victim)
+}

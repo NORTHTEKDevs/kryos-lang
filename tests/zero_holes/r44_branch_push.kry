@@ -1,0 +1,14 @@
+// expect-out: [1, 2] | [99, 2]
+// G4 round 44: an `if` / `match` / block whose value names an array or struct
+// place was stored bare (push, index / field store, literal component); the
+// holder's writes changed the source. The stored value is now its own copy.
+fn main() {
+    let a = [1, 2]
+    let b = [3, 4]
+    let c = true
+    let mut keep: [[i64]] = []
+    keep = push(keep, if c { a } else { b })
+    keep[0][0] = 99
+    println(a)
+    println(keep[0])
+}

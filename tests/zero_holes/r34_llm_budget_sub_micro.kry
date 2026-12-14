@@ -1,0 +1,18 @@
+// expect-out: 1 | 0 | false | false
+// G4 round 34: a charge under $0.000001 was truncated to $0, so any number of them passed; a
+// negative charge was reported as applied.
+use std::llm::{budget_charge_usd, budget_remaining_usd}
+@budget(usd = 0.000001)
+fn work() {
+    let mut ok = 0
+    for i in range(0, 10) {
+        if budget_charge_usd(0.0000009) { ok = ok + 1 }
+    }
+    println(to_string(ok))
+    println(to_string(budget_remaining_usd()))
+    println(to_string(budget_charge_usd(-100.0)))
+    println(to_string(budget_charge_usd(0.0000001)))
+}
+fn main() {
+    work()
+}

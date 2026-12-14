@@ -1,0 +1,12 @@
+// expect-out: [1, 2, 3]
+// G4 round 49: a closure returning `p` from `let (p, q) = (xs, 1)` handed out its read-only capture (R48-2).
+fn main() {
+    let xs: [i64] = [1, 2, 3]
+    let f5 = || -> [i64] {
+        let (p, q) = (xs, 1)
+        return p
+    }
+    let mut d = f5()
+    d[0] = 400
+    println(xs)
+}

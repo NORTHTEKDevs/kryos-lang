@@ -1,0 +1,30 @@
+// Ownership round B (OB-6): a struct sub-pattern inside a `for` tuple pattern binds a counted field.
+// The binding holds its own reference for the iteration and releases it at the iteration's end.
+struct P { q: [i64] }
+
+fn body(n: i64) -> i64 {
+    let ps: [(P, i64)] = [(P { q: [n, 7] }, 1), (P { q: [8] }, 2)]
+    let mut pk: [P] = []
+    let mut acc = 0
+    for (P { q }, j) in ps {
+        acc = acc + q[0] + j
+        pk = push(pk, P { q: q })
+    }
+    pk[0].q[0] = 900
+    return acc + ps[0].0.q[0] + pk[0].q[0] + len(pk)
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    println(total)
+}

@@ -1,0 +1,46 @@
+// expect-out: first-1 | second-2 | 2 | 11 | ab-1 | 7 | w-1
+// free-diag: 1
+// Ownership round U (control): legal reference code the round U rules keep:
+// reassigning after the reference's scope ended, `&x` as an argument with the
+// reassignment after the call, a closure returning a value (not a reference),
+// `parallel for` / `spawn` that use no reference, and `*r = q` of a fresh value.
+fn show(r: &str) {
+    println(*r)
+}
+
+fn bump(x: &mut i64) {
+    *x = *x + 1
+}
+
+fn put(r: &mut str) {
+    *r = "w-" + to_string(1)
+}
+
+fn main() {
+    let mut s = "first-" + to_string(1)
+    if true {
+        let r = &s
+        show(r)
+    }
+    s = "second-" + to_string(2)
+    show(&s)
+    let mut c = 1
+    bump(&mut c)
+    println(c)
+    c = 10
+    bump(&mut c)
+    println(c)
+    let t = "ab-" + to_string(1)
+    let rt = &t
+    let v = *rt
+    let f = || v
+    println(f())
+    let ch = chan()
+    spawn {
+        send(ch, 7)
+    }
+    println(recv(ch))
+    let mut w = "w0"
+    put(&mut w)
+    println(w)
+}

@@ -1,0 +1,13 @@
+// expect-check: E0110
+// Ownership round L (MS-1): `!` was compatible with every type both ways, so a returning
+// function stored into `fn() -> !` came back from a call the caller treated as never returning
+// (JIT segfault reading `p.s`). The never type is written only as a named function's return type.
+struct P { a: i64, s: str }
+fn h() -> i64 {
+    return 5
+}
+fn main() {
+    let f: fn() -> ! = h
+    let p: P = f()
+    println(p.s)
+}

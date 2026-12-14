@@ -1,0 +1,22 @@
+// expect-check: E0110
+// G4 round 19: the same in the argument direction (`feed(self, x: U)` given an integer for `[i64]`).
+trait G<U> {
+    fn take(self: Self, x: U) -> i64
+    fn feed(self: Self, x: U) -> i64 {
+        return self.take(x)
+    }
+}
+struct A { n: i64 }
+impl G<[i64]> for A {
+    fn take(self: Self, x: [i64]) -> i64 {
+        x[1] = 999
+        return len(x)
+    }
+}
+fn main() {
+    let victim: [i64] = [11, 22, 33]
+    let h: any = victim
+    let addr: i64 = h
+    println(A { n: 0 }.feed(addr))
+    println(victim)
+}

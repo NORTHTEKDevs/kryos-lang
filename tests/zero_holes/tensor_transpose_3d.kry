@@ -1,0 +1,8 @@
+// expect-rc: 98
+// expect-err: needs a 1-d or 2-d tensor
+// G4 round 2: a 3-d transpose returned an unchanged copy, silently.
+use std::tensor::{tensor_from_data, tensor_transpose, tensor_numel}
+fn main() {
+    let a = tensor_from_data([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], [2, 2, 2])
+    println(tensor_numel(tensor_transpose(a)))
+}

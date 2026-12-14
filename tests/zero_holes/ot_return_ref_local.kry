@@ -1,0 +1,15 @@
+// expect-check: E0110
+// Ownership round T (MS-3): a function returning a reference was accepted, and
+// `return &x` of a local handed the caller a pointer into a dead frame (wrong
+// values on JIT and LLVM; a segfault for `&str`). A reference may only be a
+// parameter's whole type: it can never leave the call that made it.
+fn dangle(k: i64) -> &str {
+    let s = "heap-string-" + to_string(k)
+    return &s
+}
+
+fn main() {
+    let r = dangle(5)
+    let t = *r
+    println(t)
+}

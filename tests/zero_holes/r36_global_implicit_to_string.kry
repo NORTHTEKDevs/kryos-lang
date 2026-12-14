@@ -1,0 +1,26 @@
+// expect-check: E0110
+// G4 round 36: a `to_string` method reached only through interpolation wrote a global from two threads (rc 127).
+let mut g: map<i64, i64> = {0: 0}
+struct S { b: i64 }
+impl S {
+    fn to_string(self) -> str {
+        g[len(g) * 2 + self.b] = 1
+        return ""
+    }
+}
+fn main() {
+    let ch = chan()
+    spawn {
+        let s = S { b: 1 }
+        for k in range(0, 100000) {
+            let t = "{s}"
+        }
+        send(ch, 1)
+    }
+    let z = S { b: 0 }
+    for k in range(0, 100000) {
+        let t = "{z}"
+    }
+    recv(ch)
+    println(to_string(len(g)))
+}

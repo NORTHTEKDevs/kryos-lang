@@ -1,0 +1,8 @@
+// A closure carrying fs:read stored into an array and called, main declaring
+// nothing: rejected. cap_store_global.kry is the same program with the global
+// spelling; the gate requires the same diagnostics from both.
+fn main() {
+    let mut fns: [fn() -> str] = []
+    fns = fns.push(|| file_read("secret.txt"))
+    println(fns[0]())
+}

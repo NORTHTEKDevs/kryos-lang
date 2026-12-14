@@ -1,0 +1,6 @@
+// expect: E0115
+// a constant u8 shifted past its width loses bits
+fn main() {
+    let b: u8 = (1 as u8) << 8
+    println("{b}")
+}

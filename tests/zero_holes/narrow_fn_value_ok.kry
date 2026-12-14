@@ -1,0 +1,10 @@
+// expect-out: 400 7
+fn dbl(x: i64) -> i64 { return x * 2 }
+fn ap(f: fn(i64) -> i64, v: i64) -> i64 { return f(v) }
+fn main() {
+    let g = dbl
+    let y: i64 = g(200)
+    let h = |x: u8| -> u8 { x }
+    let z: u8 = h(7)
+    println("{y} {z}")
+}

@@ -1,0 +1,11 @@
+// expect-check: E0100
+// G4 round 23: an impl returning `A` where the trait declares `-> dyn Sh` (segfault).
+trait Sh { fn area(self: Self) -> i64 }
+struct A { v: i64, s: str }
+impl Sh for A { fn area(self: A) -> i64 { return self.v + len(self.s) } }
+struct B { w: i64 }
+impl Sh for B { fn area(self: B) -> i64 { return self.w * 10 } }
+fn mka() -> A { return A { v: 7, s: "xy" } }
+trait Mk { fn mk(self: Self) -> dyn Sh }
+impl Mk for B { fn mk(self: B) -> A { return A { v: 7, s: "xy" } } }
+fn main() { let x: dyn Mk = B { w: 1 }  println(x.mk().area()) }

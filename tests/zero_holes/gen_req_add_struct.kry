@@ -1,0 +1,8 @@
+// expect-check: E0100
+// G3-N5: `a + b` with a struct T segfaulted.
+struct P { a: i64 }
+fn add<T>(a: T, b: T) -> T { return a + b }
+fn main() {
+    let p = add(P { a: 5 }, P { a: 6 })
+    println("{p.a}")
+}

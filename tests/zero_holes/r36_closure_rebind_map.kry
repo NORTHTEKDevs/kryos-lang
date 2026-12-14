@@ -1,0 +1,25 @@
+// expect-check: E0110
+// G4 round 36: a dead `m = ..` in the closure made it look like it owned a moved copy of `m`, but a map is not copied: it wrote the caller's map from the thread (rc 139).
+@capabilities(all)
+fn main() {
+    let mut m: map<i64, i64> = {0: 0}
+    let a = |v: i64| {
+        m[v * 2 + 1] = v
+        if v < 0 {
+            m = {0: 0}
+        }
+        return 0
+    }
+    let ch = chan()
+    spawn {
+        for k in range(0, 200000) {
+            a(k)
+        }
+        send(ch, 1)
+    }
+    for k in range(0, 200000) {
+        m[k * 2] = k
+    }
+    recv(ch)
+    println(to_string(len(m)))
+}

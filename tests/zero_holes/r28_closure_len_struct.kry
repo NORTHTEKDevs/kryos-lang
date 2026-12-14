@@ -1,0 +1,8 @@
+// expect-check: E0100
+// G4 round 28: `|a| len(a)` on a struct printed its first field.
+struct P { a: i64, s: str }
+fn main() {
+    let f = |a| len(a)
+    let p = P { a: 123456, s: "z" }
+    println(f(p))
+}

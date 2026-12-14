@@ -1,0 +1,5 @@
+// expect: E0115
+// a constant with no typed slot (a println argument) is an i64 operation: i64 overflow
+fn main() {
+    println(9223372036854775807 * 2)
+}

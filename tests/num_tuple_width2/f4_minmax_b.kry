@@ -1,0 +1,28 @@
+fn main() {
+    let ys: [u8] = [3, 250, 128, 0, 255]
+    let mut m: u8 = 0
+    let mut i = 0
+    while i < 5 { m = max(m, ys[i]) i = i + 1 }
+    println("while-idx {m}")
+    let mut m2: u8 = 0
+    for y in ys { let z: u8 = y m2 = max(m2, z) }
+    println("for-let {m2}")
+    let a: u8 = ys[1]
+    let b: u8 = ys[4]
+    println("elem {max(a, b)} {min(a, b)}")
+    let mut m3: u8 = 0
+    for y in ys { m3 = max(m3, y) }
+    println("for {m3}")
+    let ws: [u32] = [3, 4000000000, 5]
+    let mut m4: u32 = 0
+    for y in ws { m4 = max(m4, y) }
+    println("for32 {m4}")
+    let vs: [i32] = [3, -40, 5]
+    let mut m5: i32 = -100
+    for y in vs { m5 = max(m5, y) }
+    println("for-i32 {m5}")
+    let ts: [i64] = [3, -40, 5]
+    let mut m6: i64 = -100
+    for y in ts { m6 = max(m6, y) }
+    println("for-i64 {m6}")
+}

@@ -1,0 +1,12 @@
+// expect-out: C=[8] (expected [8])
+// G4 round 37: the same with the local of another type (rc 139).
+let A: [i64] = first()
+fn first() -> [i64] {
+    let B: i64 = 4919
+    return [C[0], B]
+}
+let B: [i64] = [7]
+let C: [i64] = [B[0] + 1]
+fn main() {
+    println("C={C} (expected [8])")
+}

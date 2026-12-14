@@ -1,0 +1,33 @@
+// expect-out: secret-1 | first3 | 9099 | mapval7 | 14
+// Ownership round T (MS-1): `shared x` of a named str / array / map / closure
+// local took no reference of its own: the arc and the local both owned one
+// count, so reassigning the local freed what the arc still pointed at (a freed
+// read, wrong values, a double free of the map's strings) on all three backends.
+@capabilities(all)
+fn main() {
+    let mut s = "secret-" + to_string(1)
+    let b = shared s
+    s = "y"
+    let other = "OVERWRITE" + to_string(2)
+    println(*b)
+    let mut xs = ["first" + to_string(3)]
+    let a = shared xs
+    xs = ["zz"]
+    let other2 = ["AAAAAAAAAAAAAAAAAAAAA" + to_string(4)]
+    let v = *a
+    println(v[0])
+    let cap = ["captured" + to_string(1)]
+    let mut f = || len(cap[0]) * 1000 + byte_at(cap[0], 0)
+    let fa = shared f
+    f = || 5
+    let o1 = ["OVERWRITE1" + to_string(9), "x"]
+    let g = *fa
+    println(g())
+    let mut m = {"k": "mapval" + to_string(7)}
+    let c = shared m
+    m = {"j": "x"}
+    let junk = ["ZZZZZZZZZZZZZZZZZZZZZZZ" + to_string(8)]
+    let cv = *c
+    println(cv["k"])
+    println(len(other) - len(other2) - len(o1) - len(junk) + len(s) + len(xs) + len(m) + f())
+}

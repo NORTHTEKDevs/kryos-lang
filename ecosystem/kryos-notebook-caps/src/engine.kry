@@ -41,7 +41,7 @@ struct RunResult {
 // The dev-build probe lets `kryos run` work from the project root without
 // requiring the user to export KRYOS or put kryos on PATH.
 @capabilities(process, io)
-fn kryos_bin() -> str {
+fn locate_kryos() -> str {
     let v = env_get("KRYOS")
     if len(v) > 0 {
         return v
@@ -88,7 +88,7 @@ fn write_temp(name: str, content: str) -> str {
 @capabilities(process, io)
 fn check_strict(source: str) -> str {
     let path = write_temp("kryos_nb_badge.kry", source)
-    let mut cmd = command(kryos_bin())
+    let mut cmd = command(locate_kryos())
     cmd = cmd.arg("check")
     cmd = cmd.arg("--strict-capabilities")
     cmd = cmd.arg(path)
@@ -100,7 +100,7 @@ fn check_strict(source: str) -> str {
 @capabilities(process, io)
 fn run_source(source: str) -> RunResult {
     let path = write_temp("kryos_nb_run.kry", source)
-    let mut cmd = command(kryos_bin())
+    let mut cmd = command(locate_kryos())
     cmd = cmd.arg("run")
     cmd = cmd.arg(path)
     let r = cmd.run()

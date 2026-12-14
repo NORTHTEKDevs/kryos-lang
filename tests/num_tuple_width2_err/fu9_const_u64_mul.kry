@@ -1,0 +1,6 @@
+// expect: E0115
+// u64 MAX constant times 2 is E0115
+let K: u64 = 18446744073709551615
+fn main() {
+    println("{K * 2}")
+}

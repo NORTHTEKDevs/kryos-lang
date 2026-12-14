@@ -1,0 +1,13 @@
+// expect-rc: 98
+// expect-err: fs_read: tests/zero_holes
+// G5 Z09: a read error other than "not found" (here: a directory) is loud.
+extern "C" {
+    fn kryos_fs_read(p: i64, n: i64) -> i64
+}
+
+@capabilities(ffi, fs:read)
+fn main() {
+    let path = "tests/zero_holes"
+    let h = kryos_fs_read(str_to_ptr(path), len(path))
+    println("unreachable " + to_string(h))
+}

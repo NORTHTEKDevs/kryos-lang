@@ -192,7 +192,7 @@ fn eval_binop(op: MirBinOp, left: &Constant, right: &Constant) -> RValue {
             }
         }
         (MirBinOp::Pow, Constant::Int(a), Constant::Int(b)) if *b >= 0 => {
-            match a.checked_pow(*b as u32) {
+            match u32::try_from(*b).ok().and_then(|e| a.checked_pow(e)) {
                 Some(v) => RValue::ConstInt(v),
                 None => RValue::BinOp {
                     op,

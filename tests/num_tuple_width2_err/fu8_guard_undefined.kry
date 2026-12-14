@@ -1,0 +1,10 @@
+// expect: E0102
+// a guard naming an undefined variable is a compile error
+fn main() {
+    let v: i64 = 7
+    let r = match v {
+        n if n + undefined_name > 1 => 1
+        _ => 2
+    }
+    println("{r}")
+}

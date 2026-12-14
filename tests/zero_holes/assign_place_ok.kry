@@ -1,0 +1,14 @@
+// expect-out: 1 5 1 2 9
+struct S { m: map<str, i64>, a: [i64] }
+fn main() {
+    let mut m: map<str, map<str, i64>> = {}
+    m["k"]["y"] += 1
+    let mut n: map<str, map<str, i64>> = {}
+    n["k"]["y"] = 5
+    let mut s = S { m: {}, a: [0, 0] }
+    s.m["z"] = 1
+    s.a[1] = 2
+    let mut aa: [[i64]] = [[0]]
+    aa[0][0] = 9
+    println("{m["k"]["y"]} {n["k"]["y"]} {s.m["z"]} {s.a[1]} {aa[0][0]}")
+}

@@ -1,0 +1,24 @@
+// expect-check: E0110
+// G4 round 35: a thread read a module-level array while main grew it: segfault.
+let mut g: [i64] = [1]
+fn total() -> i64 {
+    let mut t = 0
+    for x in g {
+        t = t + x
+    }
+    return t
+}
+fn main() {
+    let ch = chan()
+    spawn {
+        let mut s = 0
+        for k in range(0, 3000) {
+            s = s + total()
+        }
+        send(ch, s)
+    }
+    for k in range(0, 300000) {
+        g = push(g, 1)
+    }
+    println(to_string(recv(ch)))
+}

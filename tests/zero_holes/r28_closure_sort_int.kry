@@ -1,0 +1,7 @@
+// expect-check: E0100
+// G4 round 28: `|a| sort(a)` called with an integer (segfault).
+fn main() {
+    let f = |a| { sort(a) }
+    f(16)
+    println("after")
+}

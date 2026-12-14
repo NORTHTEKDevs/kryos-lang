@@ -169,6 +169,10 @@ impl JitCompiler {
             kryos_rt::array::kryos_array_dup as *const u8,
         );
         jit_builder.symbol(
+            "kryos_array_concat_owned",
+            kryos_rt::array::kryos_array_concat_owned as *const u8,
+        );
+        jit_builder.symbol(
             "kryos_array_contains",
             kryos_rt::array::kryos_array_contains as *const u8,
         );
@@ -221,6 +225,10 @@ impl JitCompiler {
         jit_builder.symbol(
             "kryos_array_free_elems",
             kryos_rt::array::kryos_array_free_elems as *const u8,
+        );
+        jit_builder.symbol(
+            "kryos_drop_call",
+            kryos_rt::alloc::kryos_drop_call as *const u8,
         );
         jit_builder.symbol(
             "kryos_array_free_chain",
@@ -341,6 +349,14 @@ impl JitCompiler {
             kryos_rt::budget::kryos_budget_push_usd as *const u8,
         );
         jit_builder.symbol(
+            "kryos_budget_frame_push",
+            kryos_rt::budget::kryos_budget_frame_push as *const u8,
+        );
+        jit_builder.symbol(
+            "kryos_budget_frame_pop",
+            kryos_rt::budget::kryos_budget_frame_pop as *const u8,
+        );
+        jit_builder.symbol(
             "kryos_budget_charge_usd_micros",
             kryos_rt::budget::kryos_budget_charge_usd_micros as *const u8,
         );
@@ -369,6 +385,9 @@ impl JitCompiler {
             "kryos_check_sdiv_i64",
             kryos_rt::builtins::kryos_check_sdiv_i64 as *const u8,
         );
+        jit_builder.symbol("kryos_int_arith", kryos_rt::builtins::kryos_int_arith as *const u8);
+        jit_builder.symbol("kryos_overflow_panic", kryos_rt::builtins::kryos_overflow_panic as *const u8);
+        jit_builder.symbol("kryos_null_fn_panic", kryos_rt::builtins::kryos_null_fn_panic as *const u8);
 
         // Builtins and type conversions
         jit_builder.symbol(
@@ -1168,6 +1187,14 @@ impl JitCompiler {
             "kryos_global_has",
             kryos_rt::globals::kryos_global_has as *const u8,
         );
+        jit_builder.symbol(
+            "kryos_global_once_begin",
+            kryos_rt::globals::kryos_global_once_begin as *const u8,
+        );
+        jit_builder.symbol(
+            "kryos_global_once_end",
+            kryos_rt::globals::kryos_global_once_end as *const u8,
+        );
 
         // Stdlib-native: datetime
         jit_builder.symbol(
@@ -1416,6 +1443,10 @@ impl JitCompiler {
             kryos_rt::builtins::kryos_builtin_exit as *const u8,
         );
         jit_builder.symbol(
+            "kryos_builtin_abort",
+            kryos_rt::builtins::kryos_builtin_abort as *const u8,
+        );
+        jit_builder.symbol(
             "kryos_builtin_args",
             kryos_rt::builtins::kryos_builtin_args as *const u8,
         );
@@ -1461,6 +1492,7 @@ impl JitCompiler {
         jit_builder.symbol("kryos_builtin_sort", kryos_rt::builtins::kryos_builtin_sort as *const u8);
         jit_builder.symbol("kryos_builtin_sort_str", kryos_rt::builtins::kryos_builtin_sort_str as *const u8);
         jit_builder.symbol("kryos_builtin_sort_f64", kryos_rt::builtins::kryos_builtin_sort_f64 as *const u8);
+        jit_builder.symbol("kryos_builtin_sort_u64", kryos_rt::builtins::kryos_builtin_sort_u64 as *const u8);
         jit_builder.symbol("kryos_builtin_split", kryos_rt::builtins::kryos_builtin_split as *const u8);
         jit_builder.symbol("kryos_builtin_sqrt", kryos_rt::builtins::kryos_builtin_sqrt as *const u8);
         jit_builder.symbol("kryos_builtin_starts_with", kryos_rt::builtins::kryos_builtin_starts_with as *const u8);
@@ -1665,9 +1697,12 @@ impl JitCompiler {
         jit_builder.symbol("kryos_realloc", kryos_rt::alloc::kryos_realloc as *const u8);
         jit_builder.symbol("kryos_regex_capture", kryos_stdlib_native::re::kryos_regex_capture as *const u8);
         jit_builder.symbol("kryos_regex_capture_at", kryos_stdlib_native::re::kryos_regex_capture_at as *const u8);
+        jit_builder.symbol("kryos_regex_capture_at_valid", kryos_stdlib_native::re::kryos_regex_capture_at_valid as *const u8);
+        jit_builder.symbol("kryos_regex_check_text", kryos_stdlib_native::re::kryos_regex_check_text as *const u8);
         jit_builder.symbol("kryos_regex_capture_count", kryos_stdlib_native::re::kryos_regex_capture_count as *const u8);
         jit_builder.symbol("kryos_regex_find", kryos_stdlib_native::re::kryos_regex_find as *const u8);
         jit_builder.symbol("kryos_regex_find_at", kryos_stdlib_native::re::kryos_regex_find_at as *const u8);
+        jit_builder.symbol("kryos_regex_find_at_valid", kryos_stdlib_native::re::kryos_regex_find_at_valid as *const u8);
         jit_builder.symbol("kryos_regex_replace_all", kryos_stdlib_native::re::kryos_regex_replace_all as *const u8);
         jit_builder.symbol("kryos_rt_init", kryos_rt::stack_guard::kryos_rt_init as *const u8);
         jit_builder.symbol("kryos_saturating_add_i64", kryos_rt::builtins::kryos_saturating_add_i64 as *const u8);
@@ -1829,7 +1864,7 @@ impl JitCompiler {
         // `{func_name}_env(env, user_args...) -> i64` for each function used
         // as a function-pointer value. This is required for the env-based
         // CallIndirect calling convention (env[0] = thunk fn ptr). The AOT
-        // path does the same scan/declare/define dance — without it, a
+        // path does the same scan/declare/define dance - without it, a
         // `let f: fn(...) = bare_fn; f(arg)` lowers to a CallIndirect that
         // dereferences the raw function address as if it were an env block,
         // causing a segfault (regression test: tests/smoke/test_fn_pointer).
@@ -1925,6 +1960,7 @@ impl JitCompiler {
                 builder.finalize();
             }
 
+            crate::codegen::check_value_limit(&cl_func.dfg, &mir_func.name)?;
             let mut ctx = Context::for_function(cl_func);
             self.module.define_function(func_id, &mut ctx).map_err(|e| {
                 // Include the function name AND a debug-formatted error so
@@ -2200,6 +2236,7 @@ impl JitCompiler {
             builder.finalize();
         }
 
+        crate::codegen::check_value_limit(&cl_func.dfg, &mir_func.name)?;
         let mut ctx = Context::for_function(cl_func);
         self.module
             .define_function(func_id, &mut ctx)
@@ -2290,6 +2327,7 @@ fn declare_runtime_builtins<M: Module>(
 
     // --- Utility builtins ---
     decl!("exit", "kryos_builtin_exit", sig(1));
+    decl!("abort", "kryos_builtin_abort", sig(0));
     decl!("len", "kryos_builtin_len", sig(1));
     decl!("to_string", "kryos_builtin_to_string", sig(1));
     decl!("kryos_f64_to_string", "kryos_f64_to_string", sig(1));
@@ -2343,6 +2381,7 @@ fn declare_runtime_builtins<M: Module>(
     decl!("kryos_string_retain_opt", "kryos_string_retain_opt", sig(1));
     decl!("kryos_array_retain_opt", "kryos_array_retain_opt", sig(1));
     decl!("kryos_array_dup", "kryos_array_dup", sig(2));
+    decl!("kryos_array_concat_owned", "kryos_array_concat_owned", sig(3));
     decl!("kryos_array_contains", "kryos_array_contains", sig(2));
     decl!("kryos_array_contains_f64", "kryos_array_contains_f64", sig(2));
     decl!("kryos_array_contains_str", "kryos_array_contains_str", sig(2));
@@ -2384,7 +2423,7 @@ fn declare_runtime_builtins<M: Module>(
     decl!("kryos_map_keys_str", "kryos_map_keys_str", sig(1));
 
     // --- Trace runtime (uses ensure_func_ref_void in codegen, but we
-    //     declare with i64 return for consistency — unused return is fine) ---
+    //     declare with i64 return for consistency - unused return is fine) ---
     decl!("kryos_trace_enter", "kryos_trace_enter", sig(5));
     decl!("kryos_trace_exit", "kryos_trace_exit", sig(0));
 
@@ -2401,6 +2440,9 @@ fn declare_runtime_builtins<M: Module>(
         sig(1)
     );
     decl!("kryos_check_sdiv_i64", "kryos_check_sdiv_i64", sig(3));
+    decl!("kryos_int_arith", "kryos_int_arith", sig(5));
+    decl!("kryos_overflow_panic", "kryos_overflow_panic", sig(3));
+    decl!("kryos_null_fn_panic", "kryos_null_fn_panic", sig(0));
 
     // --- Channel / Actor / Spawn ---
     decl!("kryos_chan_new_i64", "kryos_chan_new_i64", sig(0));
@@ -2440,6 +2482,8 @@ fn declare_runtime_builtins<M: Module>(
     decl!("kryos_budget_remaining_tokens", "kryos_budget_remaining_tokens", sig(0));
     decl!("kryos_budget_remaining_calls", "kryos_budget_remaining_calls", sig(0));
     decl!("kryos_budget_push_usd", "kryos_budget_push_usd", sig(3));
+    decl!("kryos_budget_frame_push", "kryos_budget_frame_push", sig(3));
+    decl!("kryos_budget_frame_pop", "kryos_budget_frame_pop", sig(1));
     decl!("kryos_budget_charge_usd_micros", "kryos_budget_charge_usd_micros", sig(1));
     decl!("kryos_budget_remaining_usd_micros", "kryos_budget_remaining_usd_micros", sig(0));
 
@@ -2568,6 +2612,8 @@ fn declare_runtime_builtins<M: Module>(
     // the assigned-but-unused throwaway temp.
     decl!("kryos_global_set", "kryos_global_set", sig(2));
     decl!("kryos_global_has", "kryos_global_has", sig(1));
+    decl!("kryos_global_once_begin", "kryos_global_once_begin", sig(1));
+    decl!("kryos_global_once_end", "kryos_global_once_end", sig(1));
 
     Ok(())
 }

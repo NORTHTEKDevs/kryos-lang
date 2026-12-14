@@ -1,0 +1,20 @@
+// expect-out: name=srv | A = 8080
+// G4 round 37: the same with a struct (rc 139).
+struct Cfg {
+    name: str
+    port: i64
+}
+
+let A: i64 = mk()
+
+fn mk() -> i64 {
+    let c = CFG
+    println("name=" + c.name)
+    return c.port
+}
+
+let mut CFG: Cfg = Cfg { name: "srv", port: 8080 }
+
+fn main() {
+    println("A = {A}")
+}

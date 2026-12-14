@@ -1,0 +1,30 @@
+// expect-out: 2 | 3 | -4 | 105 | 9000 | 7 | 9000
+// G4 round 10: a `return` in a match arm dropped the bindings of every earlier arm (locals never
+// assigned on that path; O(n^2) code on a big match). Heap payloads, a guarded arm that falls
+// through, and a loop exercise the per-arm drops.
+enum E { A(str), B([i64]), C(str), D(i64) }
+fn f(e: E, k: i64) -> i64 {
+    match e {
+        E.A(s) if k > 0 => { return len(s) },
+        E.B(xs) => { return len(xs) },
+        E.C(t) => { return len(t) + 100 },
+        E.A(s2) => { return 0 - len(s2) },
+        E.D(n) => { println(n) },
+    }
+    return 7
+}
+fn main() {
+    println(f(E.A("hi"), 1))
+    println(f(E.B([1, 2, 3]), 0))
+    println(f(E.A("four"), 0))
+    println(f(E.C("abcde"), 0))
+    let mut t = 0
+    let mut i = 0
+    while i < 3000 {
+        t = t + f(E.B([i, i, i]), 0)
+        i = i + 1
+    }
+    let z = f(E.D(9000), 0)
+    println(z)
+    println(t)
+}

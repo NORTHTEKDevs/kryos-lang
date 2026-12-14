@@ -1,0 +1,24 @@
+// expect-out: 1 2 3
+// G4 round 46: a named function whose body ends in a block `{ a }` returned the caller's array.
+fn k(a: [i64]) -> [i64] {
+    { a }
+}
+
+fn m(a: [i64], x: i64) -> [i64] {
+    match x {
+        0 => a,
+        _ => [0]
+    }
+}
+
+fn main() {
+    let a: [i64] = [1, 2, 3]
+    let mut c = k(a)
+    c[0] = 91
+    let mut d = m(a, 0)
+    d[1] = 92
+    let cl = |x: i64| { match x { 0 => a, _ => [0] } }
+    let mut e = cl(0)
+    e[2] = 93
+    println(to_string(a[0]) + " " + to_string(a[1]) + " " + to_string(a[2]))
+}

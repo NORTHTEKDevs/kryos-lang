@@ -1,0 +1,15 @@
+// expect-out: 1 99
+// G4 round 52: `let r = push(p.items, 3)  return r` (R51-1).
+struct P {
+    items: [i64]
+}
+fn g(p: P) -> [i64] {
+    let r = push(p.items, 3)
+    return r
+}
+fn main() {
+    let p = P { items: [1, 2] }
+    let mut r = g(p)
+    r[0] = 99
+    println("{p.items[0]} {r[0]}")
+}

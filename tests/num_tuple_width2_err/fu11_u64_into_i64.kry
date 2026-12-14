@@ -1,0 +1,5 @@
+// follow-up 11: a literal above i64::MAX is a u64, not an i64
+fn main() {
+    let x: i64 = 9223372036854775808
+    println("{x}")
+}

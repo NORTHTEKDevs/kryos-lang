@@ -1,0 +1,7 @@
+use std::re
+
+@capabilities(ffi)
+fn main() {
+    let b = "a" + substr("€", 0, 2) + "bc"
+    println("{len(std::re::split("b", b))}")
+}

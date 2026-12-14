@@ -1,0 +1,8 @@
+// expect-rc: 98
+// expect-err: out of range
+// G4 round 2: an out-of-range get returned NaN, silently.
+use std::tensor::{tensor_from_data, tensor_get}
+fn main() {
+    let a = tensor_from_data([1.0, 2.0], [2])
+    println(tensor_get(a, 5))
+}

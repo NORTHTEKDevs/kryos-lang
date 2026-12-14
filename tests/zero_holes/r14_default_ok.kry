@@ -1,0 +1,14 @@
+// expect-out: 5
+// G4 round 14: (no-cascade) a default method calling `self.get()` on a `Box<str>` still works.
+trait L {
+    fn get(self) -> i64
+    fn n(self) -> i64 { return self.get() }
+}
+struct Box<T> { v: T }
+impl<T> L for Box<T> {
+    fn get(self) -> i64 { return len(self.v) }
+}
+fn main() {
+    let c: Box<str> = Box { v: "hello" }
+    println(to_string(c.n()))
+}

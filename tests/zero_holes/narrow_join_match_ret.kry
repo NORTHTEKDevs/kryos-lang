@@ -1,0 +1,7 @@
+// expect-check: E0100
+fn f(x: i64, c: bool) -> u64 {
+    return match c { true => x, false => 0 }
+}
+fn main() {
+    println("{f(-1, true)}")
+}

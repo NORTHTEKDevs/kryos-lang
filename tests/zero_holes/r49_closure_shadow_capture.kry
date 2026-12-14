@@ -1,0 +1,27 @@
+// expect-out: 2 2051 2 2 | 100 20 20 | 100 20 20 | 100 20 20
+// G4 round 49: a closure-local `let mut j` shadowing a capture made the outer `j` a stale by-move copy (R48-5).
+fn main() {
+    let mut c = 0
+    let mut j = 1
+    let g = || -> i64 {
+        c = c + 1
+        return j
+    }
+    let h = || -> i64 {
+        let a = j
+        let mut j = 50
+        j = j + 1
+        return a * 1000 + j
+    }
+    j = 2
+    println("{g()} {h()} {g()} {j}")
+    let mut k = 0
+    while k < 3 {
+        let mut m = 10
+        let q = || -> i64 { let mut m = 99  m = m + 1  return m }
+        let r = || -> i64 { c = c + 1  return m }
+        m = 20
+        println("{q()} {r()} {m}")
+        k = k + 1
+    }
+}

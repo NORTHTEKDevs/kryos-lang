@@ -11,10 +11,7 @@ pub extern "C" fn kryos_path_exists(path_ptr: *const u8, path_len: usize) -> i32
         return -1;
     }
     let path = unsafe { std::slice::from_raw_parts(path_ptr, path_len) };
-    let path = match std::str::from_utf8(path) {
-        Ok(s) => s,
-        Err(_) => return -1,
-    };
+    let path = kryos_rt::string::utf8_or_panic(path);
     if std::path::Path::new(path).exists() {
         1
     } else {
@@ -31,10 +28,7 @@ pub extern "C" fn kryos_dir_create(path_ptr: *const u8, path_len: usize) -> i32 
         return -1;
     }
     let path = unsafe { std::slice::from_raw_parts(path_ptr, path_len) };
-    let path = match std::str::from_utf8(path) {
-        Ok(s) => s,
-        Err(_) => return -1,
-    };
+    let path = kryos_rt::string::utf8_or_panic(path);
     match std::fs::create_dir_all(path) {
         Ok(()) => 0,
         Err(_) => -1,
@@ -50,10 +44,7 @@ pub extern "C" fn kryos_file_remove(path_ptr: *const u8, path_len: usize) -> i32
         return -1;
     }
     let path = unsafe { std::slice::from_raw_parts(path_ptr, path_len) };
-    let path = match std::str::from_utf8(path) {
-        Ok(s) => s,
-        Err(_) => return -1,
-    };
+    let path = kryos_rt::string::utf8_or_panic(path);
     match std::fs::remove_file(path) {
         Ok(()) => 0,
         Err(_) => -1,
@@ -77,10 +68,10 @@ pub extern "C" fn kryos_fs_rename(
     }
     let from = unsafe { std::slice::from_raw_parts(from_ptr, from_len) };
     let to = unsafe { std::slice::from_raw_parts(to_ptr, to_len) };
-    let (from, to) = match (std::str::from_utf8(from), std::str::from_utf8(to)) {
-        (Ok(f), Ok(t)) => (f, t),
-        _ => return -1,
-    };
+    let (from, to) = (
+        kryos_rt::string::utf8_or_panic(from),
+        kryos_rt::string::utf8_or_panic(to),
+    );
     match std::fs::rename(from, to) {
         Ok(()) => 0,
         Err(_) => -1,

@@ -1,0 +1,22 @@
+// expect-out: before [777, 888, 999] | after  [777, 888, 999]
+// G4 round 30: a `coop_spawn` task wrote into an array its spawning function had freed (JIT).
+fn helper() {
+    let xs: [i64] = [11, 22, 33]
+    coop_spawn({
+        xs[0] = 5
+    })
+}
+fn other() -> [i64] {
+    let mut ys: [i64] = []
+    ys = push(ys, 777)
+    ys = push(ys, 888)
+    ys = push(ys, 999)
+    return ys
+}
+fn main() {
+    helper()
+    let k = other()
+    println("before " + to_string(k))
+    coop_run()
+    println("after  " + to_string(k))
+}

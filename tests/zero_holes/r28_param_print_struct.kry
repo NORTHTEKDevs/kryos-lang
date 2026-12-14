@@ -1,0 +1,9 @@
+// expect-out: P { a: 3, s: "x" } | true
+// G4 round 28: an unannotated parameter printed a struct as its address and compared structs by address.
+struct P { a: i64, s: str }
+fn pr(a) { println(a) }
+fn eq(a, b) -> bool { return a == b }
+fn main() {
+    pr(P { a: 3, s: "x" })
+    println(eq(P { a: 3, s: "x" }, P { a: 3, s: "x" }))
+}

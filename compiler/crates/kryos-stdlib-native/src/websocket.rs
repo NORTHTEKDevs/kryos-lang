@@ -59,16 +59,13 @@ pub extern "C" fn kryos_ws_accept_key_ks(key_handle: i64) -> i64 {
         return 0;
     }
     let key_bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-    let key_str = match std::str::from_utf8(key_bytes) {
-        Ok(s) => s,
-        Err(_) => return 0,
-    };
+    let key_str = kryos_rt::string::utf8_or_panic(key_bytes);
     let mut concat = String::new();
     concat.push_str(key_str.trim());
     concat.push_str(GUID);
     let mut digest = [0u8; 20];
     let cb = concat.as_bytes();
-    let rc = crate::crypto::kryos_sha1(cb.as_ptr(), cb.len(), digest.as_mut_ptr() as *mut u8);
+    let rc = crate::crypto::kryos_sha1(cb.as_ptr(), cb.len(), digest.as_mut_ptr());
     if rc != 0 {
         return 0;
     }
@@ -106,6 +103,9 @@ fn encode_frame(opcode: u8, data: &[u8]) -> Vec<u8> {
 pub extern "C" fn kryos_ws_encode_text_ks(payload_handle: i64) -> i64 {
     let (ptr, len) = unsafe { handle_to_bytes(payload_handle) };
     let payload = if ptr.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(ptr, len) } };
+    // RFC 6455 section 5.6: a text frame carries UTF-8. Invalid text fails loudly
+    // (use ws_encode_binary for arbitrary bytes), like every other text builtin.
+    let _ = kryos_rt::string::utf8_or_panic(payload);
     vec_to_handle(encode_frame(0x1, payload))
 }
 
@@ -213,6 +213,7 @@ pub extern "C" fn kryos_ws_decode_frame_ks(
 /// Control frames (close, ping, pong) are returned with a 1-byte prefix:
 ///   - first byte = opcode (0x8 close, 0x9 ping, 0xA pong)
 ///   - rest      = payload
+///
 /// Text/binary frames are returned with the raw payload only (opcode is implied).
 ///
 /// To distinguish: use a sentinel byte by checking length+content, or call the

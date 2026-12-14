@@ -25,7 +25,11 @@ use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use kryos_rt::executor::{kryos_coop_current, kryos_coop_yield};
+use kryos_rt::live_handles::LiveHandles;
 use kryos_rt::panic::kryos_panic;
+
+/// Mutexes a program may still use (ledger G4-N2).
+static LIVE_MUTEXES: LiveHandles = LiveHandles::new("mutex");
 
 /// Internal wrapper holding the lock state. `true` = held, `false` = free.
 struct KryosMutex {
@@ -42,7 +46,8 @@ pub extern "C" fn kryos_mutex_new() -> *mut u8 {
     let km = Box::new(KryosMutex {
         locked: AtomicBool::new(false),
     });
-    Box::into_raw(km) as *mut u8
+    // G4-V4: a never-reused ID, not the address.
+    LIVE_MUTEXES.insert(Box::into_raw(km) as usize) as *mut u8
 }
 
 // ---------------------------------------------------------------------------
@@ -90,14 +95,17 @@ pub extern "C" fn kryos_mutex_lock(mutex: *mut u8) -> i32 {
     if mutex.is_null() {
         return -1;
     }
+    // The self-held bookkeeping keys on the address, as `release_lock` does.
+    let pin = LIVE_MUTEXES.pin::<KryosMutex>(mutex as usize);
+    let mutex = pin.as_ptr() as *mut u8;
     let key = mutex as usize;
     let already_held = HELD_MUTEX_LOCKS.with(|m| {
         let mut m = m.borrow_mut();
-        if m.contains_key(&key) {
-            true
-        } else {
-            m.insert(key, ());
+        if let std::collections::hash_map::Entry::Vacant(e) = m.entry(key) {
+            e.insert(());
             false
+        } else {
+            true
         }
     });
     if already_held {
@@ -152,6 +160,14 @@ pub extern "C" fn kryos_mutex_unlock(mutex: *mut u8) -> i32 {
     if mutex.is_null() {
         return -1;
     }
+    let pin = LIVE_MUTEXES.pin::<KryosMutex>(mutex as usize);
+    release_lock(pin.as_ptr() as *mut u8)
+}
+
+/// Releases a lock word. Shared by `kryos_mutex_unlock` and the closure-call
+/// lock, whose lock word lives inline in the closure environment and is never
+/// a `kryos_mutex_new` handle, so it is not in `LIVE_MUTEXES`.
+fn release_lock(mutex: *mut u8) -> i32 {
     let km = unsafe { &*(mutex as *mut KryosMutex) };
     // swap returns the previous state; releasing an already-free lock is a
     // caller error but harmless (stays free).
@@ -396,11 +412,11 @@ pub extern "C" fn kryos_closure_lock_acquire(mutex: *mut u8) -> i32 {
     let key = mutex as usize;
     let already_held = HELD_CLOSURE_LOCKS.with(|m| {
         let mut m = m.borrow_mut();
-        if m.contains_key(&key) {
-            true
-        } else {
-            m.insert(key, ());
+        if let std::collections::hash_map::Entry::Vacant(e) = m.entry(key) {
+            e.insert(());
             false
+        } else {
+            true
         }
     });
     if already_held {
@@ -503,7 +519,7 @@ pub extern "C" fn kryos_closure_lock_release(mutex: *mut u8) -> i32 {
             let mut g = closure_lock_graph().lock().unwrap();
             g.owners.remove(&key);
         }
-        kryos_mutex_unlock(mutex);
+        release_lock(mutex);
         0
     } else {
         -1
@@ -521,10 +537,13 @@ pub extern "C" fn kryos_mutex_drop(mutex: *mut u8) {
     // tight `mutex_new()`/`.drop()` loop can and does reuse the allocator's
     // last-freed address) could inherit a stale "already held" entry from
     // an unrelated prior mutex and falsely panic on its very first lock().
-    let key = mutex as usize;
+    let key = LIVE_MUTEXES.pin::<KryosMutex>(mutex as usize).addr();
     HELD_MUTEX_LOCKS.with(|m| {
         m.borrow_mut().remove(&key);
     });
-    // Reclaim and drop the box; the atomic needs no explicit release.
-    let _ = unsafe { Box::from_raw(mutex as *mut KryosMutex) };
+    // Reclaim and drop the box (deferred while another thread holds a pin);
+    // the atomic needs no explicit release.
+    LIVE_MUTEXES.free(mutex as usize, |addr| unsafe {
+        drop(Box::from_raw(addr as *mut KryosMutex));
+    });
 }

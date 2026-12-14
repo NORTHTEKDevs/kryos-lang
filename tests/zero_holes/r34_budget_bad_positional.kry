@@ -1,0 +1,9 @@
+// expect-check: E0110
+// G4 round 34: a positional `@budget(N)` was ignored (unlimited).
+@budget(1000)
+fn work() {
+    println("x")
+}
+fn main() {
+    work()
+}

@@ -1,0 +1,8 @@
+// expect-rc: 101
+// expect-err: does not fit in i64
+// G4 round 34: std::json to_int saturated a number past i64 (1e30 read as i64::MAX).
+use std::json::{parse, get, to_int}
+fn main() {
+    let v = parse("{{\"amount\": 1e30}}")
+    println(to_string(to_int(get(v, "amount"))))
+}

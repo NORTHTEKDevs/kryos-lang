@@ -1,0 +1,21 @@
+// Measured 2026-12-12 on closeout/zero-holes 145b8360 (JIT = kryos run, CL = kryos build, LL = kryos build --release): strings live grow 200 per 200 calls on JIT, CL and LL.
+// EXPECTED: flat RSS over 2,000,000 iterations.
+// ACTUAL (LEDGER 14591, round T verifier leak): a three-level chain store after `let hh = m.o.h` leaks. Leak only.
+struct H { s: str }
+struct O { h: H }
+struct M { o: O }
+fn run(i: i64) -> i64 {
+    let mut m = M { o: O { h: H { s: "a" } } }
+    let hh = m.o.h
+    m.o.h.s = "b" + to_string(i)
+    return len(hh.s) + len(m.o.h.s)
+}
+fn main() {
+    let mut i = 0
+    let mut tot = 0
+    while i < 2000000 {
+        tot = tot + run(i)
+        i = i + 1
+    }
+    println(tot)
+}

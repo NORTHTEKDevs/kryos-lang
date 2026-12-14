@@ -1,0 +1,40 @@
+// expect-out: a7 | a7 | a7 | 7 | 7 | a7 | d7
+// Ownership round M (M-1): a whole-subject bind of a str / map (`match s { t => t }`) gave the
+// match's value no reference of its own: with a named local it was released twice, with a
+// subject that builds a value (round L's hidden temporary) the value was freed when the match
+// ended and read back as "" (or 0 from a map).
+fn d(i: i64) -> str {
+    return match "d{i}" {
+        t => t,
+    }
+}
+fn main() {
+    let i = 7
+    let s = "a" + to_string(i)
+    let r = match s {
+        t => t,
+    }
+    let r2 = match "a" + to_string(i) {
+        t => t,
+    }
+    let r3 = match "a" + to_string(i) {
+        "zz" => "no",
+        t => t,
+    }
+    let m = {"k": i}
+    let mr = match m {
+        t => t,
+    }
+    let mr2 = match {"k": i} {
+        t => t,
+    }
+    let x = "b" + to_string(i + 1)
+    let y = "c" + to_string(i + 2)
+    println(r)
+    println(r2)
+    println(r3)
+    println(to_string(mr["k"]))
+    println(to_string(mr2["k"]))
+    println(s)
+    println(d(i))
+}

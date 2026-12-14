@@ -1,0 +1,6 @@
+// expect: E0115
+// follow-up 10: (1 as u8) << 8
+fn main() {
+    let a = (1 as u8) << 8
+    println("{a}")
+}

@@ -1,0 +1,7 @@
+// expect-rc: 98
+// expect-err: abs of the minimum i32
+fn v(x: i32) -> i32 { return x }
+fn main() {
+    let m: i32 = -2147483648
+    println("{abs(v(m))}")
+}

@@ -1,0 +1,8 @@
+// expect-rc: 98
+// expect-err: empty tensor
+// G4 round 2: argmax of an empty tensor returned -1, silently.
+use std::tensor::{tensor_zeros, tensor_argmax}
+fn main() {
+    let a = tensor_zeros([0])
+    println(tensor_argmax(a))
+}

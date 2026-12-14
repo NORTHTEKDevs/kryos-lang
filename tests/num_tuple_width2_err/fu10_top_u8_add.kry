@@ -1,0 +1,7 @@
+// expect: E0115
+// follow-up 10: top-level u8 constant plus literal
+let B: u8 = 200
+fn main() {
+    let a = B + 100
+    println("{a}")
+}

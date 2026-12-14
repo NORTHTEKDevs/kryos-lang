@@ -1,0 +1,8 @@
+// expect-check: E0110
+// Ownership round L (MS-1): `let x: ! = 5` then `let s: str = x` used the integer 5 as a string
+// pointer (JIT segfault). A value cannot be declared `!`.
+fn main() {
+    let x: ! = 5
+    let s: str = x
+    println(len(s))
+}

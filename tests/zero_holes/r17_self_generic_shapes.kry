@@ -1,0 +1,18 @@
+// expect-out: four! | 2four | 2.5 | xy
+// G4 round 17: `Self` in a generic impl's signatures inside `[Self]` and on a generic enum (once accepted, lowering read a bare `Self` as the erased target: internal codegen error).
+struct B<T> { v: T }
+enum E<T> { A(T), Z }
+impl<T> E<T> { fn me(self) -> Self { return self } }
+impl<T> B<T> {
+    fn cp(self) -> Self { let c: B<T> = B { v: self.v }
+        return c }
+    fn two(self) -> [Self] { return [self, B { v: self.v }] }
+}
+fn main() {
+    let p = B { v: "four" }
+    println(p.cp().v + "!")
+    println(to_string(len(p.two())) + p.two()[1].v)
+    let q = B { v: 1.5 }
+    println(to_string(q.cp().v + 1.0))
+    match E.A("x").me() { E.A(s) => println(s + "y"), E.Z => println("z") }
+}

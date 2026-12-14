@@ -1,0 +1,15 @@
+// expect-out: 1 | 11 | 1
+// G4 round 9: a module-level closure named like a builtin (`wrapping_sub`) was skipped and the builtin
+// ran, so `forged: [i64] = wrapping_sub(addr, 0)` forged an array handle from any integer.
+let wrapping_sub = |x: i64, y: i64| [0]
+fn main() {
+    let victim = [11, 22, 33]
+    let a: any = victim
+    let addr: i64 = a
+    let forged: [i64] = wrapping_sub(addr, 0)
+    println(len(forged))
+    forged[0] = 777
+    println(victim[0])
+    let shifted: [i64] = wrapping_sub(addr, 8)
+    println(len(shifted))
+}

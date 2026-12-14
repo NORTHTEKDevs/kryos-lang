@@ -1,0 +1,29 @@
+// expect-out: deep | 5 | 9 | 2.25 | 7 | 4 | xy | 5 | 5 | true
+// G3-N4/N5/N6: every instantiation here supports the body's operations.
+fn rec<T>(x: T, n: i64) -> T {
+    if n == 0 { return x }
+    return rec(x, n - 1)
+}
+fn first_plus<T>(xs: [T]) -> T { return xs[0] + 1 }
+fn sq<T>(x: T) -> T { return x * x }
+fn clamp0<T>(x: T) -> T {
+    if x < 0 { return 0 - x }
+    return x
+}
+fn mean<T>(a: T, b: T) -> T { return (a + b) / 2 }
+fn add<T>(a: T, b: T) -> T { return a + b }
+fn inc<T>(x: T) -> T { return x + 1 }
+fn twice<U>(y: U) -> U { return inc(inc(y)) }
+fn lt<T>(a: T, b: T) -> bool { return a < b }
+fn main() {
+    println(rec("deep", 3))
+    println(first_plus([4, 5]))
+    println(sq(3))
+    println(sq(1.5))
+    println(clamp0(-7))
+    println(mean(3, 5))
+    println(add("x", "y"))
+    println(add(2, 3))
+    println(twice(3))
+    println(lt("a", "b"))
+}

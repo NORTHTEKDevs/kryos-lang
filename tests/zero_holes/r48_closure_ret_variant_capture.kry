@@ -1,0 +1,34 @@
+// expect-out: [1, 2, 3] | [1, 2, 3] | [1, 2, 3]
+// G4 round 48: the same through `Some(xs)`, `E.A(xs)` and a nested tuple (R47-2).
+use std::option::{Option, Some, None}
+
+enum E {
+    A([i64]),
+    N,
+}
+
+fn main() {
+    let xs: [i64] = [1, 2, 3]
+    let f1 = || -> Option<[i64]> { return Some(xs) }
+    let f2 = || -> E { return E.A(xs) }
+    let f3 = || -> (([i64], i64), i64) { return ((xs, 1), 2) }
+    match f1() {
+        Some(v) => {
+            let mut w = v
+            w[0] = 10
+        },
+        None => {},
+    }
+    println(xs)
+    match f2() {
+        E.A(v) => {
+            let mut w = v
+            w[1] = 20
+        },
+        E.N => {},
+    }
+    println(xs)
+    let mut t = f3()
+    t.0.0[2] = 30
+    println(xs)
+}

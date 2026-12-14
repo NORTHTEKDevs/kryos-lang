@@ -1,0 +1,56 @@
+// Ownership round R (leak L-3): a guarded arm binding a struct payload
+// (`E.A(p) if <false> => .., E.A(p) => ..`, `Some(p) if ..` on `Option<P>`)
+// took a struct share for `p`; the failed guard never released it (round O's
+// release block covered only retained str / array / map bindings).
+use std::option::{Option, Some, None}
+
+struct P { s: str, xs: [i64] }
+
+enum E {
+    A(P),
+    B(i64),
+}
+
+fn f1(i: i64) -> i64 {
+    let e = E.A(P { s: "p" + to_string(i), xs: [i] })
+    let r = match e {
+        E.A(p) if len(p.s) > 100 => 0,
+        E.A(p) => len(p.s) + len(p.xs),
+        E.B(n) => n,
+    }
+    return r
+}
+
+fn f2(i: i64) -> i64 {
+    let o: Option<P> = Some(P { s: "q" + to_string(i), xs: [i, i] })
+    return match o {
+        Some(p) if len(p.xs) > 5 => 0,
+        Some(p) if len(p.s) > 50 => 1,
+        Some(p) => len(p.xs),
+        None() => 0,
+    }
+}
+
+fn f3(i: i64) -> P {
+    let e = E.A(P { s: "r" + to_string(i), xs: [1] })
+    return match e {
+        E.A(p) if i < 0 => p,
+        E.A(p) => p,
+        E.B(_) => P { s: "", xs: [] },
+    }
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut t = 0
+    let mut n = 0
+    while n < it {
+        t = t + f1(n) + f2(n) + len(f3(n).s)
+        n = n + 1
+    }
+    println(t)
+}

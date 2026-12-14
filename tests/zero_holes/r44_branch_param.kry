@@ -1,0 +1,16 @@
+// expect-out: [100, 200]
+// G4 round 44: an `if` / `match` / block whose value names an array or struct
+// place was stored bare (push, index / field store, literal component); the
+// holder's writes changed the source. The stored value is now its own copy.
+fn callee(a: [i64]) -> i64 {
+    let mut xs: [[i64]] = [[0]]
+    xs[0] = if true { a } else { [0] }
+    xs[0][0] = 999
+    return len(xs)
+}
+
+fn main() {
+    let balance = [100, 200]
+    let n = callee(balance)
+    println(balance)
+}

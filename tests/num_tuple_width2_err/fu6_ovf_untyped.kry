@@ -1,0 +1,6 @@
+// expect: E0115
+// follow-up 11: the literal 18446744073709551615 is a u64, so the unannotated sum is a u64 overflow (was E0111, an i64 literal)
+fn main() {
+    let x = 18446744073709551615 + 1
+    println("{x}")
+}

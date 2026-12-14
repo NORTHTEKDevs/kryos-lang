@@ -1,0 +1,40 @@
+// Ownership round D (OD-1): a map literal entry reading a plain local keeps that value when a
+// later entry (key or value) reassigns the local.
+fn body(n: i64) -> i64 {
+    let mut s = "old" + to_string(n)
+    let m: map<str, str> = {"a": s, "b": { s = "new" + to_string(n)  "x" }}
+    let mut ys: [i64] = [n, 1]
+    let zero: [i64] = [0]
+    let m2: map<str, [i64]> = {"a": ys, "b": { ys = [6, 6]  zero }}
+    let mut k = "k" + to_string(n)
+    let m3: map<str, i64> = {k: 1, { k = "z" + to_string(n)  "q" }: 2}
+    let mut r = 0
+    if m["a"] == "old" + to_string(n) {
+        r = r + 1
+    }
+    if m2["a"][0] == n {
+        r = r + 10
+    }
+    if contains(m3, "k" + to_string(n)) {
+        r = r + 100
+    }
+    if s == "new" + to_string(n) {
+        r = r + 1000
+    }
+    return r
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    println(total)
+}

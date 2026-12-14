@@ -1,0 +1,23 @@
+// expect-out: [1, 2, 3] | [7, 8, 9]
+// G4 round 48: a named function returning a local bound to `if .. { G } ..` let the caller write the immutable global (R47-1).
+let G: [i64] = [1, 2, 3]
+
+fn f(k: i64) -> [i64] {
+    let r = if k > 0 { G } else { [0] }
+    return r
+}
+
+fn g(p: [i64], k: i64) -> [i64] {
+    let r = if k > 0 { p } else { [0] }
+    return r
+}
+
+fn main() {
+    let mut e = f(1)
+    e[1] = 50
+    println(G)
+    let xs: [i64] = [7, 8, 9]
+    let mut d = g(xs, 1)
+    d[0] = 70
+    println(xs)
+}

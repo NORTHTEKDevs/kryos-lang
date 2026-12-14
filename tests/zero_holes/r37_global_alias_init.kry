@@ -1,0 +1,9 @@
+// expect-out: A=[10, 20, 30, 40] junk=[111, 222, 333, 444]
+// G4 round 37: `let mut B = A` at module level shared A's array, so reassigning B freed A.
+let A: [i64] = [10, 20, 30, 40]
+let mut B: [i64] = A
+fn main() {
+    B = [9]
+    let junk = [111, 222, 333, 444]
+    println("A={A} junk={junk}")
+}

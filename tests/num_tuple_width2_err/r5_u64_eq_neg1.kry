@@ -1,0 +1,4 @@
+fn main() {
+ let u: u64 = 5
+ if u == -1 { println("eq") }
+}

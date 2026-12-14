@@ -1,0 +1,21 @@
+// expect-check: E0110
+// G4 round 32: a write reached through a `dyn` method in a threaded parallel for (lost).
+trait W {
+    fn w(self, a: [i64])
+}
+struct A {
+    k: i64
+}
+impl W for A {
+    fn w(self, a: [i64]) {
+        push(a, 7)
+    }
+}
+fn main() {
+    let xs: [i64] = [0]
+    let d: dyn W = A { k: 1 }
+    parallel for i in range(0, 4) {
+        d.w(xs)
+    }
+    println(to_string(len(xs)))
+}

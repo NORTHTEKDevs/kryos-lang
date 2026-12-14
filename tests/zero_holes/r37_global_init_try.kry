@@ -1,0 +1,22 @@
+// expect-check: E0110
+// G4 round 37: `?` in a module-level initializer returned out of whichever function first read the global.
+use std::result::{Result, Ok, Err}
+let mut CALLS: i64 = 0
+fn mk() -> Result<[i64], str> {
+    CALLS = CALLS + 1
+    if CALLS == 1 {
+        return Err("bad")
+    }
+    return Ok([5])
+}
+let X: i64 = first()
+fn first() -> i64 {
+    let a = A
+    println("first() continues after reading A")
+    return 1000 + len(a)
+}
+let A: [i64] = mk()?
+fn main() -> i64 {
+    println("X={X} (first() can only return 1000+len) A={A}")
+    return 0
+}

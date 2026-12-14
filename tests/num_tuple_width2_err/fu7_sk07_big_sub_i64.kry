@@ -1,0 +1,6 @@
+// expect: E0111
+// a literal above i64::MAX in an i64 operation
+fn main() {
+    let a: i64 = (18446744073709551615 - 1) / 2
+    println("{a}")
+}

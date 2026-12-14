@@ -1,0 +1,27 @@
+// Pin (finish item A20, round-3 verifier residuals): a tuple holding a struct holding an array
+// (`u.0.arr[1] = v`, `push(u.0.arr, v)` after `let mut u = t`) changed `t` on both backends; a
+// struct taken out of a tuple into a mutable binding (`let mut s = c.0`, `let (mut s, n) = c`,
+// `for (mut s, k) in tl`) shared the tuple's struct box on the JIT.
+struct A { arr: [i64], x: i64 }
+struct C { x: i64, name: str }
+fn main() {
+    let t = (A { arr: [1, 2, 3], x: 1 }, 2)
+    let mut u = t
+    u.0.arr[1] = 99
+    println("R1 t={t.0.arr[1]} u={u.0.arr[1]}")
+    push(u.0.arr, 4)
+    println("R2 t={len(t.0.arr)} u={len(u.0.arr)}")
+    let c = (C { x: 3, name: "c" }, 1)
+    let mut s5 = c.0
+    s5.x = 1
+    println("R4 c={c.0.x} s5={s5.x}")
+    let (mut s6, n) = c
+    s6.name = "zz"
+    println("R5 c={c.0.name} s6={s6.name} n={n}")
+    let tl = [(C { x: 4, name: "l" }, 1)]
+    for (mut s7, k) in tl {
+        s7.x = 50
+        println("R6 s7={s7.x} k={k}")
+    }
+    println("R7 tl={tl[0].0.x}")
+}

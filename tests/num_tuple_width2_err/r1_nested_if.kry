@@ -1,0 +1,5 @@
+fn main() {
+ let a: u8 = 1
+ let n2: u8 = if a > 0 { if a < 5 { 300 } else { 2 } } else { 1 }
+ println("{n2}")
+}

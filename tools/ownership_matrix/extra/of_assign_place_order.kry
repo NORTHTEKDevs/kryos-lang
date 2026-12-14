@@ -1,0 +1,79 @@
+// Ownership round F (SWV-2): `place = value` evaluates the value first, then the place, so a
+// value that replaces the place's container (`h.v[0] = { h.v = [..]  "s" }`) stores into the
+// new container -- for a field, tuple-element, nested or global base, as for a local one.
+struct H {
+    v: [str]
+    m: map<str, str>
+}
+
+struct G {
+    h: H
+}
+
+let mut GA: [str] = ["ga0"]
+
+fn body(n: i64) -> i64 {
+    let ns = to_string(n)
+    let mut r = 0
+    let mut h = H { v: ["old-" + ns], m: {"k": "mk-" + ns} }
+    h.v[0] = {
+        h.v = ["new-" + ns]
+        "stored-" + ns
+    }
+    if h.v[0] == "stored-" + ns && len(h.v) == 1 {
+        r = r + 1
+    }
+    h.m["k"] = {
+        h.m = {"q": "mq-" + ns}
+        "ms-" + ns
+    }
+    if len(h.m) == 2 && h.m["k"] == "ms-" + ns {
+        r = r + 10
+    }
+    let mut t = (1, ["t-" + ns])
+    t.1[0] = {
+        t = (2, ["tn-" + ns])
+        "ts-" + ns
+    }
+    if t.0 == 2 && t.1[0] == "ts-" + ns {
+        r = r + 100
+    }
+    let mut g = G { h: H { v: ["g-" + ns], m: {"a": "b"} } }
+    g.h.v[0] = {
+        g.h = H { v: ["gh-" + ns], m: {"c": "d"} }
+        "gs-" + ns
+    }
+    if g.h.v[0] == "gs-" + ns && g.h.m["c"] == "d" {
+        r = r + 1000
+    }
+    GA[0] = {
+        GA = ["nga-" + ns, "pad"]
+        "gas-" + ns
+    }
+    if GA[0] == "gas-" + ns && len(GA) == 2 {
+        r = r + 10000
+    }
+    // A plain element store into an array field (its base read was never released).
+    let mut h2 = H { v: ["p-" + ns], m: {"x": "y"} }
+    let s2 = "plain-" + ns
+    h2.v[0] = s2
+    if h2.v[0] == "plain-" + ns {
+        r = r + 100000
+    }
+    return r
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + body(n)
+        n = n + 1
+    }
+    println(total)
+}

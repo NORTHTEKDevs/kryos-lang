@@ -1,0 +1,8 @@
+// expect-check: E0100
+// G4 round 2: sort on a generic parameter instantiated with i64.
+fn g<T>(x: T) {
+    sort(x)
+}
+fn main() {
+    g(4096)
+}

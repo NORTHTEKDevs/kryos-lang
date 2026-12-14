@@ -1,0 +1,15 @@
+// expect-out: true | -5 | 300 | 120
+// G4 round 29: a `spawn` block capturing a `bool` (AOT build failure) and a negative `i32` (garbage upper bits on JIT).
+fn main() {
+    let b: bool = true
+    let c: i32 = -5
+    let u: u16 = 300
+    let ch: char = 'x'
+    spawn {
+        println(b)
+        println(c)
+        println(u)
+        println(ch)
+    }
+    sleep(300)
+}

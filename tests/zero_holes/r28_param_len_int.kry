@@ -1,0 +1,8 @@
+// expect-check: E0100
+// G4 round 28: `len(a)` on an unannotated parameter later bound to `i64` (segfault).
+fn h(a) -> i64 {
+    return len(a)
+}
+fn main() {
+    println(h(7))
+}

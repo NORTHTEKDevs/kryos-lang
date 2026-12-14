@@ -1,0 +1,5 @@
+// expect-check: E0100
+fn ap(f: fn(i64) -> i64, v: i64) -> u8 { return f(v) }
+fn main() {
+    println("{ap(|x: i64| -> i64 { x * 2 }, 200)}")
+}

@@ -1,0 +1,8 @@
+// expect-check: E0100
+// G4 round 3: `unwrap_or` of a `Result<[i64], str>` with an integer default.
+use std::result::{Result, Err, unwrap_or}
+fn main() {
+    let r: Result<[i64], str> = Err("x")
+    let a: [i64] = unwrap_or(r, 4096)
+    println(a[0])
+}

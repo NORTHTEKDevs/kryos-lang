@@ -1,0 +1,9 @@
+// expect-out: B=[10, 20, 30, 40] junk=[111, 222, 333, 444]
+// G4 round 37: two `let mut` globals sharing one array (`let mut C = B`).
+let mut B: [i64] = [10, 20, 30, 40]
+let mut C: [i64] = B
+fn main() {
+    C = [9]
+    let junk = [111, 222, 333, 444]
+    println("B={B} junk={junk}")
+}

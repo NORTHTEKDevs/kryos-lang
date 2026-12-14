@@ -1,0 +1,8 @@
+// expect-out: 300
+// G4 round 9: a module-level closure named `range` was ignored by `for v in range(..)`.
+let range = |a: i64, b: i64| [100, 200]
+fn main() {
+    let mut t = 0
+    for v in range(0, 3) { t = t + v }
+    println(t)
+}

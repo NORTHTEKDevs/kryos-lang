@@ -1,0 +1,6 @@
+// expect-rc: 98
+// expect-err: not a live regex handle
+fn main() {
+    let r = regex_find_pos(4096, "abc", 0)
+    println("unreachable")
+}

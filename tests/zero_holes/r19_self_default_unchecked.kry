@@ -1,0 +1,18 @@
+// expect-check: E0110
+// G4 round 19: `Box { v: 5 }.me().sz()` with `len(self.v)` skipped the requirement walk (link failure only).
+trait Sz {
+    fn sz(self: Self) -> i64
+    fn me(self: Self) -> Self { return self }
+    fn go(self: Self) -> i64 { return self.me().sz() + 100 }
+}
+struct Box<T> { v: T }
+impl<T> Sz for Box<T> {
+    fn sz(self: Self) -> i64 { return len(self.v) }
+}
+struct Two<A, B> { a: A, b: B }
+impl<A, B> Sz for Two<A, B> {
+    fn sz(self: Self) -> i64 { return len(self.a) + len(self.b) }
+}
+fn main() {
+    println(Box { v: 5 }.me().sz())
+}

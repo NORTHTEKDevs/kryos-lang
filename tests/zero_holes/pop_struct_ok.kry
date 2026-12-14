@@ -1,0 +1,17 @@
+// expect-out: 2 | b | 1 | 0
+// G4 round 8 (pin): `pop` of a non-empty struct / tuple array still returns the last element.
+struct P {
+    x: i64,
+    name: str,
+}
+
+fn main() {
+    let mut a: [P] = [P { x: 1, name: "a" }, P { x: 2, name: "b" }]
+    let p: P = pop(a)
+    println(p.x)
+    println(p.name)
+    println(len(a))
+    let mut ts: [(i64, str)] = [(5, "t")]
+    let t = pop(ts)
+    println(len(ts))
+}

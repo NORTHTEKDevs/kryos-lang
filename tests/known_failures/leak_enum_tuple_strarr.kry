@@ -1,0 +1,24 @@
+// Measured 2026-12-12 on closeout/zero-holes 145b8360 (JIT = kryos run, CL = kryos build, LL = kryos build --release): JIT and CL: strings live +200 per 200 calls, 132 MB peak RSS at full size; LL flat.
+// EXPECTED: flat RSS over 2,000,000 iterations.
+// ACTUAL (LEDGER 14533, round P L2): an enum payload holding a tuple holding `[str]` leaks (codegen drop glue does not cover it).
+enum E {
+    A((i64, [str])),
+    B,
+}
+fn run(i: i64) -> i64 {
+    let e = E.A((i, ["s" + to_string(i)]))
+    let n = match e {
+        E.A(t) => t.0 + len(t.1),
+        E.B => 0,
+    }
+    return n
+}
+fn main() {
+    let mut i = 0
+    let mut tot = 0
+    while i < 2000000 {
+        tot = tot + run(i)
+        i = i + 1
+    }
+    println(tot)
+}

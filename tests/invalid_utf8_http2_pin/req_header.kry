@@ -1,0 +1,7 @@
+@capabilities(net, process)
+fn main() {
+    let url = env_get("PIN_URL")
+    let r = http2_request("GET", url, "", "")
+    println("len {len(r)}")
+    println(r)
+}

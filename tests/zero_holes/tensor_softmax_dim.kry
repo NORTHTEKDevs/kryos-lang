@@ -1,0 +1,8 @@
+// expect-rc: 98
+// expect-err: only the last dimension
+// G4 round 2: softmax ignored its dim argument, silently.
+use std::tensor::{tensor_from_data, tensor_softmax, tensor_get}
+fn main() {
+    let a = tensor_from_data([1.0, 2.0, 3.0, 4.0], [2, 2])
+    println(tensor_get(tensor_softmax(a, 0), 0))
+}

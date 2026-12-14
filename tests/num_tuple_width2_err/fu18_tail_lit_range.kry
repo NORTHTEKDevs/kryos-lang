@@ -1,0 +1,7 @@
+// expect: E0111
+// Follow-up 18: a literal branch beside an `if` tail of type u8 must fit u8.
+fn main() {
+    let b: u8 = 2
+    let z = if b > 1 { 300 } else { if b > 5 { 1 } else { b } }
+    println("{z}")
+}

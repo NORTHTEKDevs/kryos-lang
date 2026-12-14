@@ -1,0 +1,12 @@
+// expect-out: 3 | 2
+// G4 round 2 control: container builtins on generic parameters still accept real containers.
+fn n<T>(x: T) -> i64 {
+    return len(x)
+}
+fn k<T>(m: T) -> i64 {
+    return len(map_keys(m))
+}
+fn main() {
+    println(n([1, 2, 3]))
+    println(k({"a": 1, "b": 2}))
+}

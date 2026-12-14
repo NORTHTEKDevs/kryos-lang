@@ -1,0 +1,9 @@
+// expect-out: 3
+// G4-N1: an un-annotated lambda parameter bound to a map by the call was
+// lowered as an array indexed by the str pointer.
+fn main() {
+    let put = |m, k| { m[k] = 3 }
+    let mut mm = {"a": 1}
+    put(mm, "a")
+    println(mm["a"])
+}

@@ -1,0 +1,16 @@
+// expect-out: 1199998
+// G4 round 36: a module-level `let` table (now evaluated once and shared) read by two threads.
+let TABLE: [i64] = [1, 2, 3]
+fn rd() -> i64 {
+    let mut s = 0
+    for i in range(0, 100000) {
+        s = s + TABLE[i % 3] + len(TABLE) + 1
+    }
+    return s
+}
+fn main() {
+    let ch = chan()
+    spawn { send(ch, rd()) }
+    spawn { send(ch, rd()) }
+    println(recv(ch) + recv(ch))
+}

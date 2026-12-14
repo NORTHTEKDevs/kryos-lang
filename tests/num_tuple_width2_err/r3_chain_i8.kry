@@ -1,0 +1,5 @@
+fn main() {
+ let a: i8 = 1
+ let x: i8 = a + 1 + 200
+ println("{x}")
+}

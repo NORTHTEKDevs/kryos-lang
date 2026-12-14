@@ -1,0 +1,9 @@
+// expect-check: E0110
+// G4 round 34: an unknown `@budget` key was ignored (unlimited).
+@budget(dollars = 1.0)
+fn work() {
+    println("x")
+}
+fn main() {
+    work()
+}

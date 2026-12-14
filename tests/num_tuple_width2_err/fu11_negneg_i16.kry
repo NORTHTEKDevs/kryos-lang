@@ -1,0 +1,6 @@
+// expect: E0115
+// follow-up 11: negating MIN
+fn main() {
+    let a = -(-32768 as i16)
+    println("{a}")
+}

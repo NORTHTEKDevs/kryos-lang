@@ -1,0 +1,4 @@
+fn main() {
+ let y: i8 = (300).abs()
+ println("{y}")
+}

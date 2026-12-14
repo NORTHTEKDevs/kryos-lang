@@ -1,0 +1,10 @@
+// expect-check: E0110
+// G4 round 32: a named closure that pushes into its own parameter, passed an outer array.
+fn main() {
+    let xs: [i64] = [0]
+    let add = |a: [i64], v: i64| { push(a, v) }
+    parallel for i in range(0, 4) {
+        add(xs, i)
+    }
+    println(to_string(len(xs)))
+}

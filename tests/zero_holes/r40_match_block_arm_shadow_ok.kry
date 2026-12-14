@@ -1,0 +1,19 @@
+// expect-out: 5 | 3
+// G4 round 40: control: a block arm whose tail names a LOCAL that shadows a global is not
+// retained as the global (no leak, no double free).
+let mut g: [i64] = [1, 2, 3]
+fn main() {
+    let k = len(args())
+    let mut i = 0
+    let mut total = 0
+    while i < 5 {
+        let r = match k { 1 => {
+            let g: [i64] = [7]
+            g
+        }, _ => [0, 0] }
+        total = total + len(r)
+        i = i + 1
+    }
+    println(to_string(total))
+    println(to_string(len(g)))
+}

@@ -1,0 +1,24 @@
+// expect-out: 5 3 7
+// G4 round 15: (no-cascade) a bare impl still works for receivers its body supports.
+struct Bx<T> {
+    v: T
+}
+impl Bx {
+    fn n(self) -> i64 {
+        return len(self.v)
+    }
+}
+struct P {
+    x: i64
+}
+impl P {
+    fn get(self) -> i64 {
+        return self.x
+    }
+}
+fn main() {
+    let ok = Bx { v: "hello" }
+    let arr: Bx<[i64]> = Bx { v: [1, 2, 3] }
+    let p = P { x: 7 }
+    println(to_string(ok.n()) + " " + to_string(arr.n()) + " " + to_string(p.get()))
+}

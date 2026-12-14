@@ -1,0 +1,21 @@
+fn g<T>(x: T) -> T { return x }
+fn main() {
+    let lo: i64 = -9223372036854775808
+    let hi: i64 = 9223372036854775807
+    println("{lo} {hi}")
+    let a: u8 = 7
+    let m1: i64 = min(300, a)
+    let m2: i64 = max(a, 300)
+    let m3 = max(a, 300)
+    let m4 = min(300, a)
+    println("{m1} {m2} {m3} {m4}")
+    let n: u16 = min(300, a)
+    println("{n}")
+    let c = true
+    let x1: u8 = if c { 200 } else { 1 }
+    let x2: u8 = match a { 7 => 201, _ => 1 }
+    let x3: u8 = { 202 }
+    let x4: u8 = g(203)
+    let x5: i64 = g(300)
+    println("{x1} {x2} {x3} {x4} {x5}")
+}

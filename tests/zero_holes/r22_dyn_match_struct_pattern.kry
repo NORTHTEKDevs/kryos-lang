@@ -1,0 +1,10 @@
+// expect-check: E0100
+// G4 round 22: `match d { A { v } => len(v) }` on a `dyn Mk` holding a `B` read B's field as A's array.
+trait Mk { fn id(self: Self) -> i64 }
+struct A { v: [i64] }
+struct B { n: i64 }
+impl Mk for A { fn id(self: Self) -> i64 { return 100 + len(self.v) } }
+impl Mk for B { fn id(self: Self) -> i64 { return self.n } }
+fn m(d: dyn Mk, c: bool) -> i64 {
+    match d { A { v } => { return len(v) } } }
+fn main() { println(m(B { n: 5 }, true)) }

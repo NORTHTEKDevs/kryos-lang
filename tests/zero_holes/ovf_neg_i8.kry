@@ -1,0 +1,10 @@
+// expect-out: before
+// expect-rc: 98
+// expect-err: integer overflow
+fn id(x: i8) -> i8 { return x }
+fn main() {
+    let a = id(-128)
+    println("before")
+    let b = -a
+    println(b)
+}

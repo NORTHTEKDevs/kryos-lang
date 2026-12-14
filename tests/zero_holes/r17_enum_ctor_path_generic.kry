@@ -1,0 +1,9 @@
+// expect-out: 3.5 | abc!
+// G4 round 17: the same with the `W::One(x)` spelling.
+enum W<T> { One(T) }
+fn uw<T>(w: W<T>) -> T { match w { W.One(b) => return b } }
+fn main() {
+    let v = uw(W::One(2.5)) + 1.0
+    println(to_string(v))
+    println(uw(W::One("abc")) + "!")
+}
