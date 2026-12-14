@@ -27,11 +27,13 @@ blocks) at two loop counts, as `tests/ownership_matrix_gate.sh` does. When one
 is fixed, turn it into a `tests/zero_holes/` row or an ownership-matrix row and
 delete the file here.
 
-## Silent wrong values (1)
+## Silent wrong values (0)
 
-| File | Defect | Backends |
-|---|---|---|
-| `swv_map_alias.kry` | `let mut m2 = m` then `m2["k"] = v` writes through to `m`: map values are outside the value-copy rule (CLAUDE.md #23) | all |
+None. `swv_map_alias.kry` (1.4.0) was moved out in 1.4.1: a map shared by
+`let mut m2 = m` is the documented behaviour
+(`docs/19-language-reference.md` 7.2, "A `map` argument is shared the same
+way." and "Map values are not covered by the copy rule."), now pinned by
+`tests/zero_holes/swv_map_alias_shared.kry`.
 
 ## Leaks (17, plus one ownership-matrix row)
 

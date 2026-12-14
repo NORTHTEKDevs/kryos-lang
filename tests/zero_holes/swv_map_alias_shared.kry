@@ -1,0 +1,30 @@
+// expect-out: 99 | 99 | 5 | 100000
+// free-diag: 1
+// 1.4.1 ruling (by design): a map is shared, not copied, by `let mut m2 = m`
+// and when passed. docs/19-language-reference.md 7.2: "A `map` argument is
+// shared the same way." and "Map values are not covered by the copy rule."
+// This pins the documented sharing on JIT, CL and LL, and that dropping both
+// names frees the map once (free-diag).
+fn put(m: map<str, i64>) {
+    m["p"] = 5
+}
+
+fn main() {
+    let m: map<str, i64> = {"k": 1}
+    let mut m2 = m
+    m2["k"] = 99
+    println(m["k"])
+    println(m2["k"])
+    put(m)
+    println(m2["p"])
+    let mut n = 0
+    let mut i = 0
+    while i < 100000 {
+        let a: map<str, i64> = {"x": i}
+        let mut b = a
+        b["x"] = 1
+        n = n + a["x"]
+        i = i + 1
+    }
+    println(n)
+}

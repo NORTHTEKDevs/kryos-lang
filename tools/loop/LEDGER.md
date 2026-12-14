@@ -14813,3 +14813,5 @@ CI never runs on closeout/zero-holes pushes (ci.yml: push to master, pull_reques
 - Ruling: swv_map_alias is by design, not a known failure -- the language reference already states it: docs/19-language-reference.md:573-574 "A `map` argument is shared the same way." and :586-587 "`str` is immutable and shared. Map values are not covered by the copy rule." (also CLAUDE.md #23 and gotcha #11, a closure's by-key map write writes through). The repro moves to a zero_holes pin asserting the documented sharing (prints 99) and leaves tests/known_failures -- cost if wrong: if Kristian wants map value semantics, that is a language change (every map assignment becomes a copy), outside "language semantics stay the same".
 
 Gate b4g (Task 4g, uncommitted tree): 33 gates rc=0, zero_holes 1038 PASS 0 FAIL, cargo test rc=0, ALLDONE; docs gates re-run after the language-reference bullet rc=0.
+
+swv_map_alias (1.4.1, Dec 14): moved out of tests/known_failures as by design per the Ruling above (docs/19-language-reference.md:573-574 and :586-587). New pin tests/zero_holes/swv_map_alias_shared.kry (expect 99 | 99 | 5 | 100000, free-diag) PASS x3 backends; docs gates rc=0.

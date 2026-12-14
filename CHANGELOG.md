@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- `tests/known_failures/swv_map_alias.kry` is no longer listed as a defect:
+  a map shared by `let mut m2 = m` (a write through `m2` is seen through `m`)
+  is the behaviour the language reference documents (section 7.2, "Map
+  values are not covered by the copy rule."). It is pinned on all three
+  backends by `tests/zero_holes/swv_map_alias_shared.kry`.
+
 ### Fixed
 
 - A parameter a named function returns inside a struct, tuple, array or enum
