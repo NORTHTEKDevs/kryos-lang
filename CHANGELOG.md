@@ -22,6 +22,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the `0.0` entry, `contains` / `map_delete` find it and a literal
   `{0.0: 1, -0.0: 2}` has one entry. A NaN key still matches only a NaN with
   the same bits (`tests/zero_holes/swv_float_key_signed_zero.kry`).
+- A closure's own struct or tuple parameter that the closure writes is the
+  closure's copy, as a named function's is: on `kryos run` / `kryos build`
+  `|x: S| { x.n = 9 }` called directly or through a struct `fn` field changed
+  the caller's struct, and for a heap-bearing `@copy` struct LLVM released
+  the caller's array (a double free)
+  (`tests/zero_holes/swv_closure_struct_param.kry`,
+  `tests/zero_holes/swv_copy_closure_param_field.kry`).
 
 ## [1.4.0] - 2026-12-13 - PUBLIC PREVIEW
 

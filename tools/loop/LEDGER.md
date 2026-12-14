@@ -14757,3 +14757,11 @@ CI never runs on closeout/zero-holes pushes (ci.yml: push to master, pull_reques
 - Ruling: std::collections Set is not pinned; it keys by to_string and already maps -0 to 0.
 - Memory: the change allocates nothing. KRYOS_ALLOC_STATS counts arc/box only (allocs=0, not applicable to maps); KRYOS_FREE_DIAG hits=0 on CL and LL for the probe (1e5-iteration loop with a -0.0 key).
 - Gate b4: 33 gates rc=0, zero_holes 1031 PASS 0 FAIL, cargo test rc=0, ALLDONE.
+
+## 2026-12-14 1.4.1 Tasks 4a + 4c: a closure's own struct/tuple param it writes is its copy (swv)
+
+- Verifier round 1 F3/F4 (q7, r2). Root cause: `vcopy_param_entry_copies` skipped every `__`-prefixed frame, which covered lambdas (`__lambda_N`), so a closure's own struct/tuple parameter was never entry-copied. Writes went through to the caller on JIT/CL; on LLVM a reassigned heap field of a `@copy` param released the caller's array (KRYOS-FREE-DIAG double free).
+- RED: swv_copy_closure_param_field JIT/CL `1 | 9 | 4 | new-1 | 9 | 4 | 1 | 3 | 0`, LL right values + array DOUBLE-FREE; swv_closure_struct_param on 1.2.0 JIT `9 1 9 9 9 9 0`. GREEN x3 both pins after fix.
+- Ruling: lambdas follow the named-function entry-copy rule for their own params; captures (leading params lowered with `Span::DUMMY`) are the closure's state and are never copied -- the DUMMY span is how lowering already distinguishes them -- cost if wrong: a capture lowered with a real span would be copied per call (a value-semantics change visible only as an un-shared write to a captured struct; no memory unsafety).
+- Ruling: the 4c pin first asserted an isolated array-field write through a struct param; that contradicts the documented rule (array field writes through a struct param are visible to the caller). Removed that line from the pin rather than changing semantics.
+- Gate b4a: all gates rc=0, zero_holes 1033 PASS 0 FAIL, cargo test rc=0, ALLDONE.

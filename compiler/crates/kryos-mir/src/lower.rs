@@ -20926,11 +20926,19 @@ fn vcopy_param_entry_copies(
     mir_params: &[MirParam],
     body: &ast::Block,
 ) -> Option<ast::Block> {
-    if fn_name.starts_with("__") || ctx.async_fn_names.contains(fn_name) {
+    // A closure's OWN parameters follow the rule like a named function's
+    // (`|x: C| { x.a = .. }` wrote through to the caller on JIT / Cranelift and
+    // released the caller's array on LLVM). Its captures, passed as leading
+    // parameters with a DUMMY span, are its state and are never copied here.
+    let lambda = fn_name.starts_with("__lambda_");
+    if (fn_name.starts_with("__") && !lambda) || ctx.async_fn_names.contains(fn_name) {
         return None;
     }
     let mut lets = Vec::new();
     for (p, mp) in params.iter().zip(mir_params.iter()) {
+        if lambda && p.span == kryos_errors::Span::DUMMY {
+            continue;
+        }
         // A `@copy` struct parameter the body writes through is the body's own
         // copy too: `let mut p = p` is a deep copy of an `@copy` struct on
         // every backend. Without it a field store (`p.name = ..`) released the
