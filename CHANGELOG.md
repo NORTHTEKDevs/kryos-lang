@@ -44,6 +44,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   showed through the trait object on `kryos run` / `kryos build`, and a
   write to an array field showed on every backend
   (`tests/zero_holes/swv_dyn_coerce_arg_branch.kry`).
+- Documented: `std::collections` `Set.add` and `Dict.set` share the parent's
+  map like `push` shares a List's buffer. After `let b = a.add(2)` the parent
+  answers `contains(2)` true while its `len()` is unchanged, and `d.set(k, v)`
+  changes `d.get(k)`; keep using only the result (`s = s.add(v)`). The
+  threaded form is pinned (`tests/zero_holes/swv_set_dict_thread.kry`).
 
 ## [1.4.0] - 2026-12-13 - PUBLIC PREVIEW
 
