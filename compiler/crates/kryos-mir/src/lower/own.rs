@@ -56,6 +56,36 @@ pub(super) struct OwnState {
     /// the box needs the bound value, so it is made once the binding form
     /// has stored it (`box_bindings_since`).
     pending_boxes: Vec<LocalId>,
+    /// One entry per `match` being lowered: does its subject hold the
+    /// caller's storage (`match Some(p)`, `match (p, 1)`)? Its arms' pattern
+    /// bindings then carry the caller origin (Rule 4).
+    match_from_caller: Vec<bool>,
+}
+
+/// A `match` whose subject does (or does not) hold the caller's storage is
+/// about to be lowered.
+pub(super) fn enter_match(ctx: &mut LoweringContext, from_caller: bool) {
+    ctx.own.match_from_caller.push(from_caller);
+}
+
+pub(super) fn exit_match(ctx: &mut LoweringContext) {
+    ctx.own.match_from_caller.pop();
+}
+
+/// Rule 4 for a match arm's pattern bindings (allocated since local index
+/// `mark`): over a subject holding the caller's storage they carry its
+/// origin, so a value returned out of them is copied (1.4.1 verifier round 2,
+/// F3/F4).
+pub(super) fn caller_bindings_since(ctx: &mut LoweringContext, mark: usize) {
+    if ctx.own.match_from_caller.last() != Some(&true) {
+        return;
+    }
+    for i in mark.min(ctx.locals.len())..ctx.locals.len() {
+        let (id, ty, named) = (ctx.locals[i].id, ctx.locals[i].ty.clone(), ctx.locals[i].name.is_some());
+        if named && super::vcopy_ty(ctx, &ty) {
+            ctx.own.param_origin.insert(id.0);
+        }
+    }
 }
 
 /// How a closure sees a named binding of the current function, decided

@@ -44,6 +44,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   showed through the trait object on `kryos run` / `kryos build`, and a
   write to an array field showed on every backend
   (`tests/zero_holes/swv_dyn_coerce_arg_branch.kry`).
+- A parameter that reaches a function's return through a local is a copy, as
+  a directly returned one already was: coerced into a `dyn` (`let d: dyn T =
+  p`, an `if` value, a `dyn` argument, `self` as a `dyn`), wrapped in a
+  variant (`let o = Some(p)`, `match Some(p)`), or bound by a tuple
+  destructure or match pattern (`let (x, y) = (p, 1)`, `match (p, 1)`), a
+  later caller write showed through the returned value
+  (`tests/zero_holes/swv_param_via_local_return.kry`).
 - Documented: `std::collections` `Set.add` and `Dict.set` share the parent's
   map like `push` shares a List's buffer. After `let b = a.add(2)` the parent
   answers `contains(2)` true while its `len()` is unchanged, and `d.set(k, v)`

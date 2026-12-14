@@ -9945,7 +9945,21 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                         value: rvalue,
                     });
                 }
+                // Rule 4 for the pattern's bindings (as `for (a, b) in ..`): a
+                // binding out of a tuple holding the caller's storage (`let (x, y)
+                // = (p, 1)`) carries that origin, so `return x` is copied (1.4.1
+                // verifier round 2, F4). Asked before the bindings shadow the names.
+                let from_caller = value.as_ref().is_some_and(|v| vcopy_holds_from_caller(ctx, v));
+                let bind_mark = ctx.locals.len();
                 destructure_tuple_let(ctx, tmp, &mir_ty, elements, *mutable, owned_tuple);
+                if from_caller {
+                    for i in bind_mark..ctx.locals.len() {
+                        let (id, ty, named) = (ctx.locals[i].id, ctx.locals[i].ty.clone(), ctx.locals[i].name.is_some());
+                        if named && vcopy_ty(ctx, &ty) {
+                            own::set_param_origin(ctx, id);
+                        }
+                    }
+                }
                 // Every binding owns what it took (str/array/map element reads
                 // are retained), so a singly-owned tuple is released now;
                 // strip_escaping_tuple_drops turns this into a Nop when the
@@ -16091,6 +16105,7 @@ fn lower_match_sequential(
         // 3. Arm body. G4 R49-3: the pattern's `Box`-mode bindings get
         // their variable box first, as on the enum-arm path (R48-4).
         own::box_bindings_since(ctx, arm_locals_mark);
+        own::caller_bindings_since(ctx, arm_locals_mark);
         let arm_partial_before = ctx.partial_moved_locals.clone();
         let arm_mark = own::mark(ctx);
         let body_inst_mark = ctx.current_instructions.len();
@@ -16757,6 +16772,20 @@ fn enum_payloads_own_refs(ctx: &LoweringContext, ty: &MirType) -> bool {
 /// the WHOLE subject (`other => other` would alias what is released) or for a
 /// struct/tuple subject (their pattern bindings alias fields).
 fn lower_match(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::MatchArm]) -> Operand {
+    // An enum variant subject holding a parameter / global place (`match
+    // Some(p) { Some(x) => return x, .. }`) copies that component, as `let o =
+    // Some(p)` does: an enum value is outside the A20 return rule (1.4.1
+    // verifier round 2, F3). The copied components are calls, so the rewritten
+    // subject does not match again.
+    if !vcopy_is_place(ctx, subject)
+        && !ctx.cur_fn_name.starts_with(VCOPY_PREFIX)
+        && matches!(infer_expr_type(ctx, subject), MirType::Enum(_))
+        && vcopy_literal_holds_caller(ctx, subject)
+    {
+        if let Some(copied) = vcopy_ret_components(ctx, subject) {
+            return lower_match(ctx, &copied, arms);
+        }
+    }
     // Pattern bindings the value-copy rule copies (finish item A20 family,
     // see `vcopy_rewrite_stmt`).
     if !std::mem::take(&mut ctx.vcopy_arms_done) {
@@ -17067,7 +17096,10 @@ fn lower_match(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::Matc
 /// `lower_match_arms`, whose result slot every arm hands a reference of its
 /// own (ownership model: join_into_slot / finish_join).
 fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::MatchArm]) -> Operand {
+    let from_caller = vcopy_holds_from_caller(ctx, subject);
+    own::enter_match(ctx, from_caller);
     let result = lower_match_arms(ctx, subject, arms);
+    own::exit_match(ctx);
     if let Operand::Local(slot) = result {
         own::finish_join(ctx, slot);
     }
@@ -18125,6 +18157,7 @@ fn lower_match_arms(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast:
         }
 
         own::box_bindings_since(ctx, arm_scope_start);
+        own::caller_bindings_since(ctx, arm_scope_start);
         let arm_mark = own::mark(ctx);
         let arm_inst_mark = ctx.current_instructions.len();
         let arm_block_mark = ctx.next_block;
@@ -20977,6 +21010,26 @@ fn vcopy_rewrite_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> bool {
     if ctx.cur_fn_name.starts_with(VCOPY_PREFIX) || ctx.cur_fn_name.starts_with(PCOPY_PREFIX) {
         return false;
     }
+    // 1.4.1 verifier round 2 (F3): an enum binding is outside the A20 return
+    // rule (an enum value is not copied on return), so a variant holding a
+    // parameter / global place that is bound (`let o = Some(p)`, `let r:
+    // Result<S, str> = Ok(p)`) copies that component, as `return Some(p)`
+    // does: `return o` handed the caller its own struct.
+    if let ast::Stmt::Let { value: Some(v), pattern: None, .. } = stmt {
+        if !vcopy_is_place(ctx, v)
+            && matches!(infer_expr_type(ctx, v), MirType::Enum(_))
+            && vcopy_literal_holds_caller(ctx, v)
+        {
+            if let Some(nv) = vcopy_ret_components(ctx, v) {
+                let mut s = stmt.clone();
+                if let ast::Stmt::Let { value, .. } = &mut s {
+                    *value = Some(nv);
+                }
+                lower_stmt(ctx, &s);
+                return true;
+            }
+        }
+    }
     // G4 R48-2: in a closure, a literal / variant holding a capture or
     // parameter that is first bound (`let (p, q) = (xs, 1)`, `let w = [xs]`,
     // `w = [xs]`, `for v in [xs]`) copies that component, as a returned one
@@ -21059,7 +21112,25 @@ fn vcopy_rewrite_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> bool {
                     let struct_into_dyn = matches!(tty, MirType::DynTrait(_)) && matches!(vty, MirType::Struct(_));
                     !struct_into_dyn && vcopy_norm(&tty) != vcopy_norm(&vty)
                 });
+            // A `dyn` holder has no copy of its own at a later `return`, so a
+            // branch tail the caller holds (`let d: dyn T = if c { p } else
+            // { .. }`) is copied here instead of noted as an alias (1.4.1
+            // verifier round 2, F2).
             if indirect_shape && !annotated_other {
+                let vty = infer_expr_type(ctx, v);
+                let dyn_holder = matches!(vty, MirType::Struct(_))
+                    && ty.as_ref().is_some_and(|t| matches!(ctx.resolve_type(t), MirType::DynTrait(_)));
+                let mut tails = Vec::new();
+                if dyn_holder
+                    && vcopy_ty(ctx, &vty)
+                    && vcopy_branch_tails(v, &mut tails)
+                    && tails.iter().any(|t| vcopy_is_place(ctx, t) && vcopy_ret_from_caller(ctx, t))
+                {
+                    let value = vcopy_wrap_tails(ctx, v, &vty);
+                    let st = ast::Stmt::Let { name: name.clone(), mutable: *mutable, ty: ty.clone(), value: Some(value), pattern: None, span: *span };
+                    lower_stmt(ctx, &st);
+                    return true;
+                }
                 match vcopy_indirect_value(ctx, name, false, v) {
                     Some(Some(value)) => {
                         let st = ast::Stmt::Let { name: name.clone(), mutable: *mutable, ty: ty.clone(), value: Some(value), pattern: None, span: *span };
@@ -21536,6 +21607,17 @@ fn vcopy_ret_components_in(ctx: &mut LoweringContext, e: &ast::Expr, literals: b
     }
 }
 
+/// Is a struct `src` (of type `sty`) coerced into a `dyn` copied into the trait
+/// object? When it is written or global (A20, 1.4.1 Task 4d), and when it is a
+/// place the caller holds (a parameter, `self` or a closure capture): a trait
+/// object can be returned, and a `dyn` has no copy of its own at the return,
+/// so `let d: dyn T = p; return d` handed the caller its own struct (1.4.1
+/// verifier round 2, F1/F2).
+fn dyn_source_needs_copy(ctx: &LoweringContext, sty: &MirType, src: &ast::Expr) -> bool {
+    vcopy_ty(ctx, sty)
+        && (vcopy_needed(ctx, "", false, src) || (vcopy_is_place(ctx, src) && vcopy_ret_from_caller(ctx, src)))
+}
+
 /// Does returning `e` hand the caller a value it already holds: a place rooted
 /// at a parameter (a closure's capture included) or a mutable global, a
 /// `push` on such a place, or a block / `if` / `match` with such a tail?
@@ -21571,7 +21653,10 @@ fn vcopy_holds_from_caller(ctx: &LoweringContext, e: &ast::Expr) -> bool {
             elements.iter().any(|c| vcopy_holds_from_caller(ctx, c))
         }
         ast::Expr::StructLiteral { fields, .. } => fields.iter().any(|(_, c)| vcopy_holds_from_caller(ctx, c)),
-        _ => vcopy_ret_from_caller(ctx, e),
+        // An enum variant holding such a place (`let o = Some(p)`, `Ok(p)`):
+        // its binding carries the origin too, so `return o` is copied (1.4.1
+        // verifier round 2, F3).
+        _ => vcopy_ret_from_caller(ctx, e) || vcopy_literal_holds_caller(ctx, e),
     }
 }
 
@@ -22967,7 +23052,7 @@ fn coerce_to_dyn_if_needed(
             // A written or global source is copied into the trait object
             // (1.4.1 Task 4d): the value itself was already lowered, so the
             // copy is a call on that operand, not a re-evaluation.
-            let operand = if vcopy_ty(ctx, &sty) && vcopy_needed(ctx, "", false, source_expr) {
+            let operand = if dyn_source_needs_copy(ctx, &sty, source_expr) {
                 let helper = ensure_vcopy_helper(ctx, &vcopy_norm(&sty));
                 let copied = ctx.alloc_temp(sty.clone());
                 ctx.emit(Instruction::Assign { dest: copied, value: RValue::Call { func: helper, args: vec![operand] } });
@@ -24961,7 +25046,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     let dyn_copy = match param_types.as_ref().and_then(|p| p.get(i)) {
                         Some(MirType::DynTrait(_)) => {
                             let aty = infer_expr_type(ctx, a);
-                            (matches!(aty, MirType::Struct(_)) && vcopy_ty(ctx, &aty) && vcopy_needed(ctx, "", false, a))
+                            (matches!(aty, MirType::Struct(_)) && dyn_source_needs_copy(ctx, &aty, a))
                                 .then(|| vcopy_wrap(ctx, a.clone(), &aty))
                         }
                         _ => None,
