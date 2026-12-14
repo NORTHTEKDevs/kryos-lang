@@ -23329,6 +23329,13 @@ fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand
                 };
                 if owned {
                     ctx.own.owned_temps.insert(temp.0);
+                    // A tuple temp is released only where
+                    // strip_escaping_tuple_drops keeps its drop: mark it an
+                    // owned read like an overwritten tuple field, or a call
+                    // argument (`use_t(if c { tl } else { tl })`) leaked it.
+                    if matches!(ty, Some(MirType::Tuple(_))) {
+                        ctx.owned_tuple_old_reads.insert(temp.0);
+                    }
                 }
             }
             // A plain copy of a recorded owned temp (a block value, a join

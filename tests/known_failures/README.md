@@ -35,7 +35,7 @@ None. `swv_map_alias.kry` (1.4.0) was moved out in 1.4.1: a map shared by
 way." and "Map values are not covered by the copy rule."), now pinned by
 `tests/zero_holes/swv_map_alias_shared.kry`.
 
-## Leaks (17, plus one ownership-matrix row)
+## Leaks (17)
 
 | File | What is not released | Backends |
 |---|---|---|
@@ -56,7 +56,6 @@ way." and "Map values are not covered by the copy rule."), now pinned by
 | `leak_map_entry_field_store.kry` | the old value of a field store through a map entry into a struct / `Option` / tuple field | CL (JIT not measured) |
 | `leak_closure_struct_param_llvm.kry` | one arc block per call of a closure that takes a struct parameter | LL |
 | `leak_copy_struct_call.kry` | a `@copy` struct with a `str` field passed to a call (one string per call; one more when the callee writes the field) | CL, LL (JIT not measured) |
-| `tools/ownership_matrix/extra/oa_tuple_branch_arg.kry` | a tuple branch value read by a call argument (`use_t(if c { tl } else { tl })`); the one known-red row of `tests/ownership_matrix/EXPECTED_RED.txt` | all |
 
 ## Valid programs that fail to build, or fail loudly (7)
 

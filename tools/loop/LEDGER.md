@@ -14815,3 +14815,11 @@ CI never runs on closeout/zero-holes pushes (ci.yml: push to master, pull_reques
 Gate b4g (Task 4g, uncommitted tree): 33 gates rc=0, zero_holes 1038 PASS 0 FAIL, cargo test rc=0, ALLDONE; docs gates re-run after the language-reference bullet rc=0.
 
 swv_map_alias (1.4.1, Dec 14): moved out of tests/known_failures as by design per the Ruling above (docs/19-language-reference.md:573-574 and :586-587). New pin tests/zero_holes/swv_map_alias_shared.kry (expect 99 | 99 | 5 | 100000, free-diag) PASS x3 backends; docs gates rc=0.
+
+## 1.4.1 Task 5 - oa_tuple_branch_arg (tuple branch value passed to a call leaked)
+
+- Root cause: a tuple produced by an `if`/`match` arm (`use_t(if c { tl } else { tl })`) was a fresh owned branch temp, but tuple temps are only released where `strip_escaping_tuple_drops` keeps their drop, and that pass keeps a drop only for temps in `ctx.owned_tuple_old_reads`. The branch-join temp was never put in that set, so its drop was stripped and the tuple's heap payload leaked once per call.
+- Fix: `compiler/crates/kryos-mir/src/lower.rs` (fresh_branch owned slot, ~23330) inserts a Tuple-typed owned branch temp into `ctx.owned_tuple_old_reads`, the same treatment as an overwritten tuple field.
+- RED: `tests/ownership_matrix/EXPECTED_RED.txt` listed oa_tuple_branch_arg on JIT/CL/LL (leak leg); scratch repro m1: arr_new 800, freeCALL 600 (200 leaked).
+- GREEN: m1 arr_new 800 / arr_dealloc 800, 0 KRYOS-FREE-DIAG lines; `ownership_matrix_gate.sh oa_` PASS 3 rows x 3 legs, 0 known red; EXPECTED_RED.txt now holds only its header.
+- Gate b5: 33 gates rc=0 (matrix 226 rows x 3 legs, 0 known red), zero_holes 1039 PASS 0 FAIL, cargo test rc=0, ALLDONE.

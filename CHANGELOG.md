@@ -16,6 +16,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A tuple `if` / `match` value passed straight to a call
+  (`use_t(if c { tl } else { tl })`, or two fresh tuple literals) is
+  released after the call; it leaked one tuple per execution on every
+  backend. The ownership-matrix row `oa_tuple_branch_arg` is green and has
+  left `tests/ownership_matrix/EXPECTED_RED.txt` (now empty).
 - A parameter a named function returns inside a struct, tuple, array or enum
   literal (`fn mk(t) -> W { W { t: t } }`, `Some(t)`, `[t]`, an `if` /
   `match` branch, with or without `return`) is now a copy, as it already was
