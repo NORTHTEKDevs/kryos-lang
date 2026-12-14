@@ -14031,6 +14031,19 @@ impl TypeChecker {
                                     // (which owns them) is written in to this caller's.
                                     let (inst_params, inst_ret, _vm, cap_var_map) =
                                         self.inst_sig_at(sig, *span);
+                                    // `Self` in the trait's signature is the receiver's own
+                                    // type `T` here, not `dyn Trait` (the trait's signatures
+                                    // are resolved with `Self = dyn Trait`). Without this,
+                                    // `a.lt(b)` with `a, b: T` bound `T := dyn Trait` and the
+                                    // rigid-generic check rejected the body (same rule as the
+                                    // impl-signature check, `subst_dyn_named`).
+                                    let slots = self.trait_slots.get(&(trait_name.clone(), method.clone())).cloned();
+                                    let self_slot = |t: &Type, slot: Option<(bool, bool)>| -> Type {
+                                        match slot {
+                                            Some((true, false)) => subst_dyn_named(t, trait_name, &obj_ty),
+                                            _ => t.clone(),
+                                        }
+                                    };
                                     let expected_params: Vec<(String, Type)> = {
                                         let skip = usize::from(
                                             sig.params.first().map(|(n, _)| n.as_str())
@@ -14040,9 +14053,13 @@ impl TypeChecker {
                                             .iter()
                                             .zip(inst_params.iter())
                                             .skip(skip)
-                                            .map(|((n, _), t)| (n.clone(), t.clone()))
+                                            .enumerate()
+                                            .map(|(pi, ((n, _), t))| {
+                                                (n.clone(), self_slot(t, slots.as_ref().and_then(|s| s.0.get(pi).copied())))
+                                            })
                                             .collect()
                                     };
+                                    let call_ret = self_slot(&inst_ret, slots.as_ref().map(|s| s.1));
                                     if args.len() != expected_params.len() {
                                         self.error(
                                             format!(
@@ -14088,7 +14105,7 @@ impl TypeChecker {
                                         *span,
                                     );
                                     self.accumulate_caps(&bound_charge);
-                                    return inst_ret;
+                                    return call_ret;
                                 }
                             }
                         }

@@ -1,0 +1,32 @@
+// expect-out: true | false | 10 | 2 | 7
+// 1.4.0 CI (docs/learn/tour.md section 8): a generic body calling a bound trait
+// method whose parameter or return is `Self` (`a.lt(b)`, `a.mk()` with `a, b: T`)
+// was rejected, E0100 "T is used as dyn C": the trait signature resolves `Self` to
+// `dyn C` and the bound call unified `T` with it. `Self` there is the receiver type.
+trait C {
+    fn lt(self, o: Self) -> bool
+    fn mk(self) -> Self
+    fn val(self) -> i64
+}
+struct S { v: i64 }
+impl C for S {
+    fn lt(self, o: Self) -> bool { return self.v < o.v }
+    fn mk(self) -> Self { return S { v: self.v + 1 } }
+    fn val(self) -> i64 { return self.v }
+}
+fn less<T: C>(a: T, b: T) -> bool { return a.lt(b) }
+fn smallest<T: C>(xs: [T]) -> T {
+    let mut best = xs[0]
+    for x in xs {
+        if x.lt(best) { best = x }
+    }
+    return best
+}
+fn bump<T: C>(a: T) -> T { return a.mk() }
+fn main() {
+    println(to_string(less(S { v: 1 }, S { v: 2 })))
+    println(to_string(less(S { v: 3 }, S { v: 2 })))
+    println(to_string(smallest([S { v: 30 }, S { v: 10 }, S { v: 20 }]).v))
+    println(to_string(bump(S { v: 1 }).v))
+    println(to_string(bump(bump(S { v: 5 })).val()))
+}
