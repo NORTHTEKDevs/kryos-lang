@@ -37,6 +37,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   element. One heap-bearing `@copy` value stored twice (`[c, c]`, a `push`
   of the same value in a loop) had its fields released twice (a double free)
   (`tests/zero_holes/swv_copy_aggregate_alias.kry`).
+- A struct coerced into a `dyn` is the trait object's own copy at every site,
+  not only at `let d: dyn T = p`: passed to a `dyn` function or method
+  parameter, stored in a `dyn` field, returned as a `dyn`, or produced by an
+  `if` / `match` / block for a `dyn` binding, a later write to the struct
+  showed through the trait object on `kryos run` / `kryos build`, and a
+  write to an array field showed on every backend
+  (`tests/zero_holes/swv_dyn_coerce_arg_branch.kry`).
 
 ## [1.4.0] - 2026-12-13 - PUBLIC PREVIEW
 

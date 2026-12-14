@@ -21050,8 +21050,15 @@ fn vcopy_rewrite_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> bool {
                         matches!(t, ast::Expr::Identifier { .. } | ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. })
                     })
             };
+            // A struct value coerced into a `dyn` annotation copies its
+            // branch tails like an unannotated binding (1.4.1 Task 4d).
             let annotated_other = indirect_shape
-                && ty.as_ref().is_some_and(|t| vcopy_norm(&ctx.resolve_type(t)) != vcopy_norm(&infer_expr_type(ctx, v)));
+                && ty.as_ref().is_some_and(|t| {
+                    let tty = ctx.resolve_type(t);
+                    let vty = infer_expr_type(ctx, v);
+                    let struct_into_dyn = matches!(tty, MirType::DynTrait(_)) && matches!(vty, MirType::Struct(_));
+                    !struct_into_dyn && vcopy_norm(&tty) != vcopy_norm(&vty)
+                });
             if indirect_shape && !annotated_other {
                 match vcopy_indirect_value(ctx, name, false, v) {
                     Some(Some(value)) => {
@@ -22955,7 +22962,19 @@ fn coerce_to_dyn_if_needed(
     source_expr: &ast::Expr,
 ) -> Operand {
     if let MirType::DynTrait(ref trait_name) = target_ty {
-        if let MirType::Struct(ref concrete_type) = infer_expr_type(ctx, source_expr) {
+        let sty = infer_expr_type(ctx, source_expr);
+        if let MirType::Struct(ref concrete_type) = sty {
+            // A written or global source is copied into the trait object
+            // (1.4.1 Task 4d): the value itself was already lowered, so the
+            // copy is a call on that operand, not a re-evaluation.
+            let operand = if vcopy_ty(ctx, &sty) && vcopy_needed(ctx, "", false, source_expr) {
+                let helper = ensure_vcopy_helper(ctx, &vcopy_norm(&sty));
+                let copied = ctx.alloc_temp(sty.clone());
+                ctx.emit(Instruction::Assign { dest: copied, value: RValue::Call { func: helper, args: vec![operand] } });
+                Operand::Local(copied)
+            } else {
+                operand
+            };
             let tmp = ctx.alloc_temp(MirType::DynTrait(trait_name.clone()));
             let owns_data = dyn_owns_data(ctx, concrete_type);
             note_dyn_instance(ctx, concrete_type, trait_name);
@@ -24934,7 +24953,20 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 .iter()
                 .enumerate()
                 .map(|(i, a)| {
-                    let operand = lower_expr_to_operand(ctx, a);
+                    // A struct coerced into a `dyn` parameter is the trait
+                    // object's own copy when its source is written or global
+                    // (1.4.1 Task 4d, as `let d: dyn T = p`): on JIT / CL the
+                    // trait object shared the struct's box, and on every
+                    // backend its array fields.
+                    let dyn_copy = match param_types.as_ref().and_then(|p| p.get(i)) {
+                        Some(MirType::DynTrait(_)) => {
+                            let aty = infer_expr_type(ctx, a);
+                            (matches!(aty, MirType::Struct(_)) && vcopy_ty(ctx, &aty) && vcopy_needed(ctx, "", false, a))
+                                .then(|| vcopy_wrap(ctx, a.clone(), &aty))
+                        }
+                        _ => None,
+                    };
+                    let operand = lower_expr_to_operand(ctx, dyn_copy.as_ref().unwrap_or(a));
                     // `push(xs, if c { q } else { P { .. } })`: every branch
                     // hands the hidden slot a reference of its own, which the
                     // array takes over; sharing it too left the slot's
