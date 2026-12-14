@@ -1,0 +1,17 @@
+// expect-out: 5381 | 5863208 | 1653687373046440190 | ok
+// std::hash::djb2 is a wrapping hash; `h * 33 + c` trapped (1.4 decision 2) on any
+// string longer than ~12 chars. Values equal the 1.3 (wrapping) results.
+use std::hash::{djb2}
+fn main() {
+    println(to_string(djb2("")))
+    println(to_string(djb2("ab")))
+    println(to_string(djb2("the quick brown fox jumps over the lazy dog")))
+    let mut s = ""
+    let mut i = 0
+    while i < 500 {
+        s = s + "x"
+        i = i + 1
+    }
+    let h = djb2(s)
+    println("ok")
+}
