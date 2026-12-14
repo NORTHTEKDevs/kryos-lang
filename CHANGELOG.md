@@ -13,6 +13,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `match` branch, with or without `return`) is now a copy, as it already was
   for closures: a later caller write no longer shows through the returned
   value (`tests/zero_holes/swv_param_into_returned_literal.kry`).
+- A struct bound to a `dyn Trait` binding (`let d: dyn T = p`) is the trait
+  object's own copy when the struct is written later in the function: on
+  `kryos run` / `kryos build` a later `p.n = ..` or a closure's whole
+  reassignment `p = P { .. }` showed through `d`, while LLVM kept the old
+  value (`tests/zero_holes/swv_closure_struct_reassign.kry`).
 
 ## [1.4.0] - 2026-12-13 - PUBLIC PREVIEW
 

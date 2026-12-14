@@ -1,0 +1,72 @@
+// 1.4.1 swv: a whole reassignment `p = P { .. }` of a captured struct inside a closure rebinds the capture;
+// anything p was shared into earlier in the closure keeps the old value, on every backend.
+// (1.4.0: JIT and CL applied it in place, so a `dyn` value made from p saw the new value; LL kept the old one.)
+// expect-out: 1 1 | 1 1 1 1 1 1 | 1 | 1 1 | 1,10,11,12,13, | 1 | 0
+struct P { n: i64 }
+struct H { p: P }
+trait Show { fn show(self) -> i64 }
+impl Show for P { fn show(self) -> i64 { return self.n } }
+enum E { A(P), B }
+fn keep(p: P) -> H { return H { p: p } }
+fn mkf(p: P) -> fn() -> i64 { return || p.n }
+fn id<T>(x: T) -> T { return x }
+fn wrap(p: P) -> E { return E.A(p) }
+fn main() {
+    let mut p = P { n: 1 }
+    let f = || {
+        let mut m: map<str, P> = {}
+        m["k"] = p
+        let h = keep(p)
+        p = P { n: 2 }
+        return to_string(m["k"].n) + " " + to_string(h.p.n)
+    }
+    println(f())
+    let mut p2 = P { n: 1 }
+    let f2 = || {
+        let c = mkf(p2)
+        let d: dyn Show = p2
+        let i = id(p2)
+        let e = wrap(p2)
+        let (t0, t1) = (p2, 5)
+        let mut mm: map<str, P> = {}
+        mm["k"] = p2
+        p2 = P { n: 2 }
+        p2 = P { n: 3 }
+        let en = match e { E.A(x) => x.n, E.B => 0 }
+        return to_string(c()) + " " + to_string(d.show()) + " " + to_string(i.n) + " " + to_string(en) + " " + to_string(t0.n) + " " + to_string(mm["k"].n)
+    }
+    println(f2())
+    println(p2.n)
+    let mut p3 = P { n: 1 }
+    let f3 = || {
+        let d: dyn Show = p3
+        let d2: dyn Show = p3
+        p3 = P { n: 7 }
+        return to_string(d.show()) + " " + to_string(d2.show())
+    }
+    println(f3())
+    let mut q = P { n: 1 }
+    let g = || {
+        let mut out: [P] = []
+        for i in 0..5 {
+            push(out, q)
+            q = P { n: i + 10 }
+        }
+        let mut s = ""
+        for x in out { s = s + to_string(x.n) + "," }
+        return s
+    }
+    println(g())
+    println(q.n)
+    let mut r = P { n: 1 }
+    let mut bad = 0
+    let h = || {
+        for i in 0..100000 {
+            let d: dyn Show = r
+            r = P { n: i + 2 }
+            if d.show() != i + 1 { bad = bad + 1 }
+        }
+        return bad
+    }
+    println(h())
+}

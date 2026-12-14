@@ -21027,8 +21027,13 @@ fn vcopy_rewrite_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> bool {
             }
             // An annotation naming another type (`any`, a generic slot) keeps
             // the binding's own conversion rules.
+            // A struct coerced into a `dyn` slot is the trait object's own
+            // copy (1.4.1 swv: on JIT / CL `let d: dyn T = p` shared p's box,
+            // so a later `p.n = ..` showed through `d`; LLVM kept the old value).
             if let Some(t) = ty {
-                if vcopy_norm(&ctx.resolve_type(t)) != vcopy_norm(&vty) {
+                let tty = ctx.resolve_type(t);
+                let struct_into_dyn = matches!(tty, MirType::DynTrait(_)) && matches!(vty, MirType::Struct(_));
+                if !struct_into_dyn && vcopy_norm(&tty) != vcopy_norm(&vty) {
                     vcopy_note_alias(ctx, name, Some(v));
                     return false;
                 }
