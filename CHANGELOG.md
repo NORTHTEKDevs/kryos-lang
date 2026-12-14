@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-## [1.4.0] - PUBLIC PREVIEW (unreleased)
+## [1.4.0] - 2026-12-13 - PUBLIC PREVIEW
 
 **1.4.0 is a public preview, not a final release.** It closes every known
 memory-safety and capability hole on the v1.4 list and changes three language
@@ -205,6 +205,32 @@ Language rules that reject some valid-looking code on purpose (frame-local
 references, the `!` type, unsupported patterns, `Self` in `dyn`, `f32` outside
 scalar locals) are listed in the same README; capability design choices B5-B7
 are in docs/THREAT-MODEL.md section 4.5.
+
+#### Note for the kryos-oracle owner: 20 stale rows
+
+The external acceptance oracle (`kryos-oracle`, read-only for this release)
+reports 7104 of 7125 rows passing. 20 of the 21 failing rows encode 1.3
+behaviour that 1.4 changes on purpose. Each is identical on every backend and
+is a documented 1.4 rule, so the expectation needs updating (not excluding):
+
+- `inv/M6/shift2.kry` (1 row): over-wide shifts trap (decision 2).
+- `a23_two_impls_cross_relay` o00..o07 (8 rows): a struct parameter the callee
+  writes is the callee's own copy (CLAUDE.md #23, item A20).
+- `r4-select-spawn/w08_ctl` (1 row): a closure that rebinds its capture holds a
+  moved copy (CLAUDE.md #11).
+- `mem-shared-ownership/b06` (1 row): `for x in xs` iterates the array the loop
+  started with.
+- `swa-undeclared-payload-type/d13` (1 row): `to_array(r)` is typed `[T]`
+  (CLAUDE.md #13), so the program is now accepted.
+- `a21_spawn_store_fwd_ctl`, `d03_actor_show_before_store_ctl`,
+  `j06_actor_handler_cycle_global_ctl` (3 rows): a module-level `let mut`
+  shared across threads is `E0110` (CLAUDE.md #22).
+- `trait-default-body` `e04_ctl`, `a13_ctl`, `n13_ctl`, `n05_ctl`, `a20_ctl`
+  (5 rows): trait default-method rules (CLAUDE.md #17).
+
+The 21st row (`d07_actor_to_actor_forward_chain_ctl`) is the fail-closed
+precision limit listed above as `loud_deny_actor_forward.kry`. Details are in
+`tools/loop/LEDGER.md` (2026-12-12 close-out).
 
 ## [1.3.0] - 2026-11-03
 
