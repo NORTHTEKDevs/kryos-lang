@@ -69,6 +69,7 @@ fn make_msgs() -> [Message] {
 // ---------------------------------------------------------------------------
 
 @test
+@capabilities(net)
 fn test_two_turn_loop_populates_audit_trail() {
     let cfg = mock_cfg()
     let tools = make_tools()
@@ -123,6 +124,7 @@ fn one_shot_governed(cfg: LlmConfig, msgs: [Message], tools: [ToolDef]) -> str {
 }
 
 @test
+@capabilities(net)
 fn test_budget_exhausted_throws() {
     let cfg = mock_cfg()
     let tools = make_tools()
@@ -137,6 +139,7 @@ fn test_budget_exhausted_throws() {
 // ---------------------------------------------------------------------------
 
 @test
+@capabilities(net)
 fn test_strict_alignment_blocks_unregistered_tool() {
     let cfg = mock_cfg()
     // The LLM tools list contains calc so the request payload will include it,
@@ -167,6 +170,7 @@ fn test_strict_alignment_blocks_unregistered_tool() {
 // ---------------------------------------------------------------------------
 
 @test
+@capabilities(fs:read, io, net)
 fn test_agent_checkpoint_writes_file() {
     let cfg = mock_cfg()
     let tools = make_tools()
@@ -190,6 +194,7 @@ fn test_agent_checkpoint_writes_file() {
 // ---------------------------------------------------------------------------
 
 @test
+@capabilities(net)
 fn test_max_steps_halts_without_false_completion() {
     let cfg = mock_cfg()
     let tools = make_tools()

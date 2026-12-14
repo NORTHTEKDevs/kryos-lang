@@ -53,6 +53,7 @@ fn valid_doc() -> str {
 }
 
 @test
+@capabilities(compute)
 fn test_valid_parses_to_typed_struct() {
     match parse_config(valid_doc()) {
         Ok(cfg) => {
@@ -71,6 +72,7 @@ fn test_valid_parses_to_typed_struct() {
 }
 
 @test
+@capabilities(compute)
 fn test_malformed_collects_all_violations() {
     // host empty, port too big, log_level not in enum, max_connections too small,
     // debug wrong type, api_key empty -> SIX violations at once.
@@ -86,6 +88,7 @@ fn test_malformed_collects_all_violations() {
 }
 
 @test
+@capabilities(compute)
 fn test_missing_required_fields_all_reported() {
     // Only host present; the other five required fields are missing.
     let doc = "{{\"host\": \"localhost\"}}"
@@ -96,6 +99,7 @@ fn test_missing_required_fields_all_reported() {
 }
 
 @test
+@capabilities(compute)
 fn test_malformed_json_single_error() {
     let es = errs_of("{{not valid json")
     assert(len(es) == 1, "malformed JSON yields a single syntax error")
@@ -103,6 +107,7 @@ fn test_malformed_json_single_error() {
 }
 
 @test
+@capabilities(compute)
 fn test_non_object_top_level() {
     // A JSON array, not an object, at the top level.
     let es = errs_of("[1, 2, 3]")
@@ -111,6 +116,7 @@ fn test_non_object_top_level() {
 }
 
 @test
+@capabilities(compute)
 fn test_wrong_types_reported_not_panicked() {
     // port is a string, debug is a number -> type errors, no crash.
     let doc = "{{\"host\": \"h\", \"port\": \"8080\", \"log_level\": \"info\", \"max_connections\": 10, \"debug\": 1, \"api_key\": \"k\"}}"

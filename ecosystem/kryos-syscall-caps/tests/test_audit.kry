@@ -105,6 +105,7 @@ fn test_process_spawn_bucketing() {
 // 5. read_manifest round-trips a declared set written to disk. This is the one
 //    io-touching test; it writes its own sidecar in the CWD so it is portable.
 @test
+@capabilities(fs:write, io)
 fn test_read_manifest_roundtrip() {
     let path = "t_manifest.caps.json"
     file_write(path, "{{\"version\":1,\"declared\":[\"io\",\"net\"]}}")

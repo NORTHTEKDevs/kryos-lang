@@ -79,6 +79,7 @@ fn rt_align_up(size: i64, align: i64) -> i64 {
     return (size + mask) / align * align
 }
 
+@capabilities(ffi)
 fn rt_alloc(size: i64) -> i64 {
     let aligned = rt_align_up(size, PAGE_SIZE)
     let ptr = syscall6(SYS_MMAP, 0, aligned, PROT_READ + PROT_WRITE, MAP_PRIVATE + MAP_ANONYMOUS, -1, 0)
@@ -89,6 +90,7 @@ fn rt_alloc(size: i64) -> i64 {
     return ptr
 }
 
+@capabilities(ffi)
 fn rt_free(ptr: i64, size: i64) {
     let aligned = rt_align_up(size, PAGE_SIZE)
     syscall2(SYS_MUNMAP, ptr, aligned)
@@ -98,10 +100,12 @@ fn rt_free(ptr: i64, size: i64) {
 // Raw I/O
 // ===================================================================
 
+@capabilities(ffi)
 fn rt_write(fd: i64, buf: i64, count: i64) -> i64 {
     return syscall3(SYS_WRITE, fd, buf, count)
 }
 
+@capabilities(ffi)
 fn rt_read(fd: i64, buf: i64, count: i64) -> i64 {
     return syscall3(SYS_READ, fd, buf, count)
 }
@@ -120,14 +124,17 @@ fn rt_print_err(msg: str) {
 
 let BUF_HEADER_SIZE = 16    // 8 bytes cap + 8 bytes len
 
+@capabilities(ffi)
 fn rt_buf_cap(handle: i64) -> i64 {
     return mem_read_i64(handle)
 }
 
+@capabilities(ffi)
 fn rt_buf_len(handle: i64) -> i64 {
     return mem_read_i64(handle + 8)
 }
 
+@capabilities(ffi)
 fn rt_buf_set_len(handle: i64, new_len: i64) {
     mem_write_i64(handle + 8, new_len)
 }
@@ -136,6 +143,7 @@ fn rt_buf_data(handle: i64) -> i64 {
     return handle + BUF_HEADER_SIZE
 }
 
+@capabilities(ffi)
 fn rt_buf_grow(handle: i64, needed: i64) -> i64 {
     let cap = rt_buf_cap(handle)
     let len = rt_buf_len(handle)
@@ -161,6 +169,7 @@ fn rt_buf_grow(handle: i64, needed: i64) -> i64 {
 // Public buffer API (matches registered builtins)
 // ===================================================================
 
+@capabilities(ffi)
 fn buf_new(initial_cap: i64) -> i64 {
     let cap = initial_cap
     if cap < 64 {
@@ -172,6 +181,7 @@ fn buf_new(initial_cap: i64) -> i64 {
     return handle
 }
 
+@capabilities(ffi)
 fn buf_write_byte(handle: i64, byte_val: i64) {
     let h = rt_buf_grow(handle, 1)
     let len = rt_buf_len(h)
@@ -180,6 +190,7 @@ fn buf_write_byte(handle: i64, byte_val: i64) {
     rt_buf_set_len(h, len + 1)
 }
 
+@capabilities(ffi)
 fn buf_write_i16_le(handle: i64, val: i64) {
     let h = rt_buf_grow(handle, 2)
     let len = rt_buf_len(h)
@@ -189,6 +200,7 @@ fn buf_write_i16_le(handle: i64, val: i64) {
     rt_buf_set_len(h, len + 2)
 }
 
+@capabilities(ffi)
 fn buf_write_i32_le(handle: i64, val: i64) {
     let h = rt_buf_grow(handle, 4)
     let len = rt_buf_len(h)
@@ -205,6 +217,7 @@ fn buf_write_i64_le(handle: i64, val: i64) {
     buf_write_i32_le(handle, val / 4294967296)
 }
 
+@capabilities(ffi)
 fn buf_write_bytes(handle: i64, src_ptr: i64, count: i64) {
     let h = rt_buf_grow(handle, count)
     let len = rt_buf_len(h)
@@ -213,6 +226,7 @@ fn buf_write_bytes(handle: i64, src_ptr: i64, count: i64) {
     rt_buf_set_len(h, len + count)
 }
 
+@capabilities(ffi)
 fn buf_write_str(handle: i64, s: i64) {
     // s is a string pointer; get its length and data
     let slen = str_byte_len(s)
@@ -220,6 +234,7 @@ fn buf_write_str(handle: i64, s: i64) {
     buf_write_bytes(handle, sptr, slen)
 }
 
+@capabilities(ffi)
 fn buf_write_zeros(handle: i64, count: i64) {
     let h = rt_buf_grow(handle, count)
     let len = rt_buf_len(h)
@@ -234,16 +249,19 @@ fn buf_len(handle: i64) -> i64 {
     return rt_buf_len(handle)
 }
 
+@capabilities(ffi)
 fn buf_get_byte(handle: i64, offset: i64) -> i64 {
     let data = rt_buf_data(handle)
     return mem_read_byte(data + offset)
 }
 
+@capabilities(ffi)
 fn buf_set_byte(handle: i64, offset: i64, byte_val: i64) {
     let data = rt_buf_data(handle)
     mem_write_byte(data + offset, byte_val)
 }
 
+@capabilities(ffi)
 fn buf_patch_i32_le(handle: i64, offset: i64, val: i64) {
     let data = rt_buf_data(handle)
     mem_write_byte(data + offset, val % 256)
@@ -257,6 +275,7 @@ fn buf_patch_i64_le(handle: i64, offset: i64, val: i64) {
     buf_patch_i32_le(handle, offset + 4, val / 4294967296)
 }
 
+@capabilities(ffi)
 fn buf_write_to_file(handle: i64, path: i64) -> i64 {
     let len = rt_buf_len(handle)
     let data = rt_buf_data(handle)
@@ -288,6 +307,7 @@ fn buf_free(handle: i64) {
 // File I/O
 // ===================================================================
 
+@capabilities(ffi)
 fn file_read(path: str) -> str {
     let path_ptr = str_data_ptr(path)
     let path_len = str_byte_len(path)
@@ -333,6 +353,7 @@ fn file_read(path: str) -> str {
     return result
 }
 
+@capabilities(ffi)
 fn file_write(path: str, content: str) -> i64 {
     let path_ptr = str_data_ptr(path)
     let path_len = str_byte_len(path)
@@ -358,6 +379,7 @@ fn file_write(path: str, content: str) -> i64 {
 // Console I/O
 // ===================================================================
 
+@capabilities(ffi)
 fn println(msg: str) {
     let ptr = str_data_ptr(msg)
     let slen = str_byte_len(msg)
@@ -369,12 +391,14 @@ fn println(msg: str) {
     rt_free(nl_buf, 1)
 }
 
+@capabilities(ffi)
 fn print(msg: str) {
     let ptr = str_data_ptr(msg)
     let slen = str_byte_len(msg)
     rt_write(STDOUT, ptr, slen)
 }
 
+@capabilities(ffi)
 fn eprintln(msg: str) {
     let ptr = str_data_ptr(msg)
     let slen = str_byte_len(msg)
@@ -389,6 +413,7 @@ fn eprintln(msg: str) {
 // Process
 // ===================================================================
 
+@capabilities(ffi)
 fn exit(code: i64) {
     syscall1(SYS_EXIT_GROUP, code)
 }
@@ -408,6 +433,7 @@ fn args() -> [str] {
 // String operations
 // ===================================================================
 
+@capabilities(ffi)
 fn to_string(val: i64) -> str {
     if val == 0 {
         return "0"
@@ -436,6 +462,7 @@ fn to_string(val: i64) -> str {
     return result
 }
 
+@capabilities(ffi)
 fn parse_int(s: str) -> i64 {
     let ptr = str_data_ptr(s)
     let slen = str_byte_len(s)
@@ -465,6 +492,7 @@ fn parse_float(s: str) -> f64 {
     return float(ival)
 }
 
+@capabilities(ffi)
 fn char_code(s: str) -> i64 {
     let ptr = str_data_ptr(s)
     if str_byte_len(s) > 0 {
@@ -473,6 +501,7 @@ fn char_code(s: str) -> i64 {
     return 0
 }
 
+@capabilities(ffi)
 fn char_from(code: i64) -> str {
     let buf = rt_alloc(1)
     mem_write_byte(buf, code)
@@ -481,6 +510,7 @@ fn char_from(code: i64) -> str {
     return result
 }
 
+@capabilities(ffi)
 fn substr(s: str, start: i64, end_pos: i64) -> str {
     let ptr = str_data_ptr(s)
     let slen = str_byte_len(s)

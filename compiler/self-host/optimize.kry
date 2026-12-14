@@ -91,7 +91,7 @@ fn log2_int(n: i32) -> i32 {
         val = val / 2
         result = result + 1
     }
-    return result
+    return result as i32
 }
 
 
@@ -365,29 +365,29 @@ fn compute_predecessors(func: MirFunction) -> [[i32]] {
             if term.kind == TERM_GOTO {
                 let target_idx = find_block_index(func, term.goto_block)
                 if target_idx >= 0 {
-                    push(preds[target_idx], bi)
+                    push(preds[target_idx], bi as i32)
                 }
             }
             if term.kind == TERM_BRANCH {
                 let then_idx = find_block_index(func, term.then_block)
                 let else_idx = find_block_index(func, term.else_block)
                 if then_idx >= 0 {
-                    push(preds[then_idx], bi)
+                    push(preds[then_idx], bi as i32)
                 }
                 if else_idx >= 0 {
-                    push(preds[else_idx], bi)
+                    push(preds[else_idx], bi as i32)
                 }
             }
             if term.kind == TERM_SWITCH {
                 for si in range(0, len(term.switch_blocks)) {
                     let sw_idx = find_block_index(func, term.switch_blocks[si])
                     if sw_idx >= 0 {
-                        push(preds[sw_idx], bi)
+                        push(preds[sw_idx], bi as i32)
                     }
                 }
                 let def_idx = find_block_index(func, term.default_block)
                 if def_idx >= 0 {
-                    push(preds[def_idx], bi)
+                    push(preds[def_idx], bi as i32)
                 }
             }
             // TERM_RETURN and TERM_UNREACHABLE have no successors
@@ -400,7 +400,7 @@ fn compute_predecessors(func: MirFunction) -> [[i32]] {
 fn find_block_index(func: MirFunction, block_id: i32) -> i32 {
     for i in range(0, len(func.blocks)) {
         if func.blocks[i].id == block_id {
-            return i
+            return i as i32
         }
     }
     return -1
@@ -483,7 +483,7 @@ fn fold_int_binop(op: i32, lv: i32, rv: i32) -> [Operand] {
             result = result * base
             exp = exp - 1
         }
-        return [op_int(result)]
+        return [op_int(result as i32)]
     }
     return empty
 }
@@ -674,7 +674,7 @@ fn try_fold_unop(rv: RValue) -> [RValue] {
         if operand.const_kind == RV_CONST_INT {
             // ~n = -(n + 1) in two's complement
             let result = 0 - (operand.int_val + 1)
-            return [rv_const_int(result)]
+            return [rv_const_int(result as i32)]
         }
     }
 
@@ -1086,7 +1086,7 @@ fn opt_tail_call(func: MirFunction) {
                                         if rv.kind == RV_CALL {
                                             if rv.func_name == func_name {
                                                 // This is a tail-recursive call!
-                                                apply_tail_call_opt(func, bi, last_idx, rv)
+                                                apply_tail_call_opt(func, bi as i32, last_idx, rv)
                                             }
                                         }
                                     }
@@ -1104,7 +1104,7 @@ fn find_last_non_nop(block: BasicBlock) -> i32 {
     let mut idx = len(block.instructions) - 1
     while idx >= 0 {
         if block.instructions[idx].kind != INST_NOP {
-            return idx
+            return idx as i32
         }
         idx = idx - 1
     }
@@ -1189,7 +1189,7 @@ fn opt_inline(module: MirModule) {
     let mut func_indices: [i32] = []
     for fi in range(0, len(module.functions)) {
         push(func_names, module.functions[fi].name)
-        push(func_indices, fi)
+        push(func_indices, fi as i32)
     }
 
     // Process each function
@@ -1208,7 +1208,7 @@ fn opt_inline(module: MirModule) {
                             if callee_idx >= 0 {
                                 let callee = module.functions[callee_idx]
                                 if should_inline(callee, func.name) {
-                                    inline_call(func, bi, ii, callee, rv)
+                                    inline_call(func, bi as i32, ii as i32, callee, rv)
                                 }
                             }
                         }
@@ -1222,7 +1222,7 @@ fn opt_inline(module: MirModule) {
 fn find_func_index(names: [str], target: str) -> i32 {
     for i in range(0, len(names)) {
         if names[i] == target {
-            return i
+            return i as i32
         }
     }
     return -1

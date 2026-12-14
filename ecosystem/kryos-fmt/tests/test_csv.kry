@@ -12,6 +12,7 @@ use value
 use csv
 
 @test
+@capabilities(compute)
 fn test_parse_simple() {
     let rows = parse_csv("a,b,c\n1,2,3\n")
     assert(len(rows) == 2, "two rows")
@@ -20,6 +21,7 @@ fn test_parse_simple() {
 }
 
 @test
+@capabilities(compute)
 fn test_quoting_round_trip() {
     // A field with a comma and a quote must survive a serialize/parse round-trip.
     let fields: [str] = ["plain", "with,comma", "with \"quote\""]
@@ -31,6 +33,7 @@ fn test_quoting_round_trip() {
 }
 
 @test
+@capabilities(compute)
 fn test_embedded_newline() {
     let input = "name,note\n" + "Ada,\"line1\nline2\"\n"
     let rows = parse_csv(input)
@@ -39,6 +42,7 @@ fn test_embedded_newline() {
 }
 
 @test
+@capabilities(compute)
 fn test_records_bridge() {
     let input = "name,role\n" + "Ada,eng\n" + "Bob,ops\n"
     let v = parse_records(input)
@@ -51,6 +55,7 @@ fn test_records_bridge() {
 }
 
 @test
+@capabilities(compute)
 fn test_records_to_csv_round_trip() {
     let input = "name,role\n" + "Ada,eng\n" + "Bob,ops\n"
     let v = parse_records(input)
@@ -59,6 +64,7 @@ fn test_records_to_csv_round_trip() {
 }
 
 @test
+@capabilities(compute)
 fn test_to_csv_rows() {
     let r0 = CsvRow { fields: ["a", "b"] }
     let r1 = CsvRow { fields: ["1", "2"] }

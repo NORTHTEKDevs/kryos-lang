@@ -213,6 +213,7 @@ fn test_otlp_subtree_cost_in_export() {
 
 // DONE CRITERION: cap_tag sourced from a `kryos manifest --caps` sidecar.
 @test
+@capabilities(fs:write, io, process)
 fn test_cap_tag_from_manifest_sidecar() {
     // A manifest exactly as `kryos manifest --caps` emits it.
     let manifest = "{{ \"schema\": \"kryos-manifest-v1\", \"functions\": {{ "

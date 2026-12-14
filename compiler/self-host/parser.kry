@@ -131,7 +131,7 @@ fn parser_new(tokens: [Token]) -> Parser {
 fn p_peek(p: Parser) -> Token {
     let mut idx = p.pos
     if idx >= len(PARSER_TOKENS) {
-        idx = len(PARSER_TOKENS) - 1
+        idx = (len(PARSER_TOKENS) - 1) as i32
     }
     return PARSER_TOKENS[idx]
 }
@@ -158,7 +158,7 @@ fn p_peek_text(p: Parser) -> str {
 fn p_peek_nth(p: Parser, n: i32) -> i32 {
     let mut idx = p.pos + n
     if idx >= len(PARSER_TOKENS) {
-        idx = len(PARSER_TOKENS) - 1
+        idx = (len(PARSER_TOKENS) - 1) as i32
     }
     return PARSER_TOKENS[idx].kind
 }
@@ -372,21 +372,21 @@ fn parse_int_literal(text: str) -> i32 {
                 }
                 val = val * 16 + digit
             }
-            return val
+            return val as i32
         }
         if prefix == "0b" or prefix == "0B" {
             let mut val = 0
             for i in range(2, len(clean)) {
                 val = val * 2 + (char_code(clean[i]) - 48)
             }
-            return val
+            return val as i32
         }
         if prefix == "0o" or prefix == "0O" {
             let mut val = 0
             for i in range(2, len(clean)) {
                 val = val * 8 + (char_code(clean[i]) - 48)
             }
-            return val
+            return val as i32
         }
     }
     // Decimal
@@ -394,7 +394,7 @@ fn parse_int_literal(text: str) -> i32 {
     for i in range(0, len(clean)) {
         val = val * 10 + (char_code(clean[i]) - 48)
     }
-    return val
+    return val as i32
 }
 
 // -------------------------------------------------------------------
@@ -1295,7 +1295,7 @@ fn parse_expr_or_assign(p: Parser) -> ParseStmtResult {
         pp = vr.p
         let target: [Expr] = [er.expr]
         let value: [Expr] = [vr.expr]
-        let stmt: Stmt = make_assign_stmt(target, assign_op, value, start, p_peek_start(pp))
+        let stmt: Stmt = make_assign_stmt(target, assign_op as i32, value, start, p_peek_start(pp))
         return ParseStmtResult { p: pp, stmt: stmt, ok: true }
     }
 
@@ -2355,7 +2355,7 @@ fn parse_type(p: Parser) -> ParseTypeResult {
         pp = p_expect(pp, TK_RBRACKET)
         let ty = TypeExpr {
             kind: TYPE_ARRAY, name: "", type_args: [],
-            element_type: [er.ty], array_size: size, tuple_types: [],
+            element_type: [er.ty], array_size: size as i32, tuple_types: [],
             param_types: [], ret_type: [],
             inner_type: [], mutable: false,
             start: tok.start, end: p_peek_start(pp)

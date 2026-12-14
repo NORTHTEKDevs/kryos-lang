@@ -51,7 +51,7 @@ fn byte_to_line_col(source: str, off: i32) -> LineCol {
     let mut line_start = 0
     let mut n = off
     if n > len(source) {
-        n = len(source)
+        n = len(source) as i32
     }
     for i in range(0, n) {
         if char_code(source[i]) == 10 {
@@ -60,7 +60,7 @@ fn byte_to_line_col(source: str, off: i32) -> LineCol {
         }
     }
     let col = n - line_start + 1
-    return LineCol { line: line, col: col }
+    return LineCol { line: line as i32, col: col as i32 }
 }
 
 fn diag_is_all_digits(s: str, start: i32, end_pos: i32) -> bool {
@@ -81,7 +81,7 @@ fn diag_parse_offset(s: str, start: i32, end_pos: i32) -> i32 {
     for i in range(start, end_pos) {
         val = val * 10 + (char_code(s[i]) - 48)
     }
-    return val
+    return val as i32
 }
 
 fn diag_find_last_at(raw: str) -> i32 {
@@ -94,7 +94,7 @@ fn diag_find_last_at(raw: str) -> i32 {
         }
         i = i + 1
     }
-    return found
+    return found as i32
 }
 
 fn format_diag(filename: str, source: str, raw: str) -> str {
@@ -104,10 +104,10 @@ fn format_diag(filename: str, source: str, raw: str) -> str {
     }
     let digits_start = at_pos + 4
     let n = len(raw)
-    if not diag_is_all_digits(raw, digits_start, n) {
+    if not diag_is_all_digits(raw, digits_start as i32, n as i32) {
         return "  " + filename + ": " + raw
     }
-    let off = diag_parse_offset(raw, digits_start, n)
+    let off = diag_parse_offset(raw, digits_start as i32, n as i32)
     let lc = byte_to_line_col(source, off)
     let prefix = substr(raw, 0, at_pos)
     return "  " + filename + ":" + to_string(lc.line) + ":" + to_string(lc.col) + ": " + prefix

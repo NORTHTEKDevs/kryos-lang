@@ -198,7 +198,7 @@ fn link_find_symbol(symbols: [ResolvedSymbol], name: str) -> i32 {
     let mut i = 0
     while i < count {
         if symbols[i].name == name {
-            return i
+            return i as i32
         }
         i = i + 1
     }
@@ -215,7 +215,7 @@ fn link_find_input_symbol(symbols: [LinkerSymbol], name: str) -> i32 {
     let mut i = 0
     while i < count {
         if symbols[i].name == name {
-            return i
+            return i as i32
         }
         i = i + 1
     }
@@ -247,7 +247,7 @@ fn link_merge_sections(inputs: [LinkerInput]) -> LinkerMerged {
 
         // Record where this input's .text starts in the merged buffer
         let t_off = buf_len(text_buf)
-        push(text_off, t_off)
+        push(text_off, t_off as i32)
 
         // Copy .text data
         let t_len = buf_len(inp.text_data)
@@ -260,7 +260,7 @@ fn link_merge_sections(inputs: [LinkerInput]) -> LinkerMerged {
 
         // Record where this input's .data starts
         let d_off = buf_len(data_buf)
-        push(data_off, d_off)
+        push(data_off, d_off as i32)
 
         // Copy .data
         let d_len = buf_len(inp.data_data)
@@ -273,7 +273,7 @@ fn link_merge_sections(inputs: [LinkerInput]) -> LinkerMerged {
 
         // Record where this input's .rodata starts
         let r_off = buf_len(rodata_buf)
-        push(rodata_off, r_off)
+        push(rodata_off, r_off as i32)
 
         // Copy .rodata
         let r_len = buf_len(inp.rodata_data)
@@ -1232,7 +1232,7 @@ fn link_count_relocations(inputs: [LinkerInput]) -> i32 {
         total = total + len(inputs[i].relocations)
         i = i + 1
     }
-    return total
+    return total as i32
 }
 
 

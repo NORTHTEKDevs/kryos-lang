@@ -26,6 +26,7 @@ fn manifest_doc() -> str {
 }
 
 @test
+@capabilities(compute)
 fn test_round_trip_byte_stable() {
     let doc = manifest_doc()
     let parsed = parse_toml(doc)
@@ -34,6 +35,7 @@ fn test_round_trip_byte_stable() {
 }
 
 @test
+@capabilities(compute)
 fn test_parse_values() {
     let doc = manifest_doc()
     let t = parse_toml(doc)
@@ -47,6 +49,7 @@ fn test_parse_values() {
 }
 
 @test
+@capabilities(compute)
 fn test_scalar_types() {
     let doc = "[s]\n" +
         "i = 42\n" +
@@ -67,6 +70,7 @@ fn test_scalar_types() {
 }
 
 @test
+@capabilities(compute)
 fn test_float_emit() {
     // Emitting a float must not regress (and must not use to_string(f64)).
     let doc = "[s]\n" + "ratio = 1.5\n"
@@ -75,6 +79,7 @@ fn test_float_emit() {
 }
 
 @test
+@capabilities(compute)
 fn test_multi_element_array() {
     let doc = "[x]\n" + "list = [1, 2, 3]\n"
     let t = parse_toml(doc)
@@ -86,6 +91,7 @@ fn test_multi_element_array() {
 }
 
 @test
+@capabilities(compute)
 fn test_nested_dotted_table() {
     let doc = "[a.b]\n" + "y = 2\n"
     let t = parse_toml(doc)
@@ -96,6 +102,7 @@ fn test_nested_dotted_table() {
 }
 
 @test
+@capabilities(compute)
 fn test_toml_to_json_bridge() {
     let doc = manifest_doc()
     let t = parse_toml(doc)
@@ -104,6 +111,7 @@ fn test_toml_to_json_bridge() {
 }
 
 @test
+@capabilities(compute)
 fn test_reject_inline_table() {
     let mut threw = false
     try {

@@ -48,6 +48,7 @@ fn test_parse_set() {
 }
 
 @test
+@capabilities(fs:read)
 fn test_manifest_labels() {
     let caps: str = _fixture()
     // Pure exports are labelled compute-only ([]).
@@ -60,6 +61,7 @@ fn test_manifest_labels() {
 }
 
 @test
+@capabilities(fs:read)
 fn test_bind_policy() {
     let caps: str = _fixture()
 
