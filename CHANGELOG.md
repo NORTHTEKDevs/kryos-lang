@@ -51,6 +51,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   destructure or match pattern (`let (x, y) = (p, 1)`, `match (p, 1)`), a
   later caller write showed through the returned value
   (`tests/zero_holes/swv_param_via_local_return.kry`).
+- An `Option` / `Result` / user enum holding a struct, tuple or array that a
+  function returns out of a parameter (`fn pass(o: Option<S>) -> Option<S> {
+  return o }`, also through an `if` and as the implicit tail) is the caller's
+  own copy, as a struct is; a copied struct, tuple or array copies such an
+  enum inside it too (`W { o: Some(p) }`, `[Some(p)]`). Before, a later write
+  to the original showed through the returned value on every backend
+  (`tests/zero_holes/swv_enum_param_return.kry`).
 - Documented: `std::collections` `Set.add` and `Dict.set` share the parent's
   map like `push` shares a List's buffer. After `let b = a.add(2)` the parent
   answers `contains(2)` true while its `len()` is unchanged, and `d.set(k, v)`

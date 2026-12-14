@@ -583,6 +583,10 @@ cannot be observed. Precisely, on both backends:
   literal (`fn mk(t: (i64, [i64])) -> W { W { t: t } }`, `[t]`, `E.A(t)`,
   with or without `return`) is a copy: a later caller write to `t.1[0]`
   does not show through the returned value.
+- An `Option`, `Result` or enum holding a struct, tuple or array that a
+  callee returns out of a parameter (`fn pass(o: Option<S>) -> Option<S>
+  { return o }`) is a copy too, and so is such an enum held inside a
+  copied struct, tuple or array.
 - `str` is immutable and shared. Map values are not covered by the copy
   rule.
 

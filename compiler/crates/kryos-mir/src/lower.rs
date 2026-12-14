@@ -20114,6 +20114,46 @@ fn vcopy_norm(ty: &MirType) -> MirType {
     }
 }
 
+/// Does a user enum `n` hold (at any depth of its payloads) a value the A20
+/// rule copies: a struct, tuple or array? An `Option<i64>` / `Result<str, str>`
+/// does not, and is never copied.
+fn vcopy_enum_holds(ctx: &LoweringContext, n: &str) -> bool {
+    fn go(ctx: &LoweringContext, n: &str, seen: &mut HashSet<String>) -> bool {
+        if !seen.insert(n.to_string()) {
+            return false;
+        }
+        let Some(vars) = ctx.enum_defs.get(n) else { return false };
+        vars.iter().any(|v| {
+            v.fields.iter().any(|f| match f {
+                MirType::Enum(m) => go(ctx, m.as_str(), seen),
+                other => vcopy_ty(ctx, other),
+            })
+        })
+    }
+    go(ctx, n, &mut HashSet::new())
+}
+
+/// An enum the A20 rule copies when it is returned out of a parameter or
+/// held inside a copied value (1.4.1 Task 4g): one holding a struct, tuple
+/// or array. Enum values are otherwise shared (a plain enum read is not a
+/// copy).
+fn vcopy_enum_ty(ctx: &LoweringContext, ty: &MirType) -> bool {
+    matches!(ty, MirType::Enum(n) if !ctx.vcopy_snapshot && vcopy_enum_holds(ctx, n.as_str()))
+}
+
+/// `vcopy_wrap`, also copying an enum that holds a copied value: used for
+/// the components of a copy (a struct field, tuple element, array element or
+/// variant payload), so a copy never shares the caller's storage through an
+/// `Option` / `Result` / user-enum component.
+fn vcopy_wrap_deep(ctx: &mut LoweringContext, e: ast::Expr, ty: &MirType) -> ast::Expr {
+    if vcopy_enum_ty(ctx, ty) {
+        let span = e.span();
+        let name = ensure_vcopy_helper(ctx, &vcopy_norm(ty));
+        return ast::Expr::FnCall { callee: Box::new(ast::Expr::Identifier { name, span }), args: vec![e], span };
+    }
+    vcopy_wrap(ctx, e, ty)
+}
+
 /// `e` copied as a value of type `ty` (unchanged when `ty` is not copied).
 fn vcopy_wrap(ctx: &mut LoweringContext, e: ast::Expr, ty: &MirType) -> ast::Expr {
     if !vcopy_ty(ctx, ty) {
@@ -20158,7 +20198,7 @@ fn ensure_vcopy_helper(ctx: &mut LoweringContext, ty: &MirType) -> String {
             let fields = ctx.struct_defs.get(sn.as_str()).cloned().unwrap_or_default();
             let mut fs = Vec::new();
             for (fname, fty) in &fields {
-                let e = vcopy_wrap(ctx, proj(v, fname.clone()), fty);
+                let e = vcopy_wrap_deep(ctx, proj(v, fname.clone()), fty);
                 fs.push((fname.clone(), e));
             }
             ast::Expr::StructLiteral { name: sn.clone(), fields: fs, span }
@@ -20166,11 +20206,11 @@ fn ensure_vcopy_helper(ctx: &mut LoweringContext, ty: &MirType) -> String {
         MirType::Tuple(es) => {
             let mut elements = Vec::new();
             for (i, ety) in es.iter().enumerate() {
-                elements.push(vcopy_wrap(ctx, proj(v, i.to_string()), ety));
+                elements.push(vcopy_wrap_deep(ctx, proj(v, i.to_string()), ety));
             }
             ast::Expr::TupleLiteral { elements, span }
         }
-        MirType::Array(elem, _) if vcopy_ty(ctx, elem) => {
+        MirType::Array(elem, _) if vcopy_ty(ctx, elem) || vcopy_enum_ty(ctx, elem) => {
             let e = "__vc_e";
             stmts.push(ast::Stmt::Let {
                 name: o.to_string(),
@@ -20180,7 +20220,7 @@ fn ensure_vcopy_helper(ctx: &mut LoweringContext, ty: &MirType) -> String {
                 pattern: None,
                 span,
             });
-            let copy = vcopy_wrap(ctx, ident(e), elem);
+            let copy = vcopy_wrap_deep(ctx, ident(e), elem);
             let push = ast::Expr::FnCall { callee: Box::new(ident("push")), args: vec![ident(o), copy], span };
             stmts.push(ast::Stmt::For {
                 parallel: false,
@@ -20194,7 +20234,7 @@ fn ensure_vcopy_helper(ctx: &mut LoweringContext, ty: &MirType) -> String {
             });
             ident(o)
         }
-        MirType::Enum(en) if ctx.vcopy_snapshot => {
+        MirType::Enum(en) if ctx.vcopy_snapshot || vcopy_enum_holds(ctx, en.as_str()) => {
             // `match v { E::A(a0, a1) => E::A(copy(a0), copy(a1)), E::B => E::B }`
             let variants = ctx.enum_defs.get(en.as_str()).cloned().unwrap_or_default();
             let mut arms = Vec::new();
@@ -20214,7 +20254,7 @@ fn ensure_vcopy_helper(ctx: &mut LoweringContext, ty: &MirType) -> String {
                 } else {
                     let mut cargs = Vec::new();
                     for (b, fty) in binds.iter().zip(var.fields.iter()) {
-                        cargs.push(vcopy_wrap(ctx, ident(b), fty));
+                        cargs.push(vcopy_wrap_deep(ctx, ident(b), fty));
                     }
                     ast::Expr::StaticMethodCall { type_name: en.clone(), method: var.name.clone(), args: cargs, span }
                 };
@@ -21284,6 +21324,14 @@ fn vcopy_rewrite_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> bool {
                     let branchy = matches!(v, ast::Expr::Block { .. } | ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. });
                     let per_tail = if branchy { vcopy_ret_components_in(ctx, v, false) } else { None };
                     let value = per_tail.unwrap_or_else(|| vcopy_wrap(ctx, v.clone(), &vty));
+                    lower_stmt(ctx, &ast::Stmt::Return { value: Some(value), span: *span });
+                    return true;
+                }
+                // 1.4.1 Task 4g: an enum holding a struct / tuple / array
+                // returned out of a parameter (`fn pass(o: Option<S>) ->
+                // Option<S> { return o }`) is a copy like a struct would be.
+                if vcopy_enum_ty(ctx, &vty) {
+                    let value = vcopy_wrap_deep(ctx, v.clone(), &vty);
                     lower_stmt(ctx, &ast::Stmt::Return { value: Some(value), span: *span });
                     return true;
                 }
