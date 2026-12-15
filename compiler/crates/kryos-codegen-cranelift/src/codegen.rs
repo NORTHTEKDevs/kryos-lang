@@ -9835,13 +9835,26 @@ fn field_needs_typed_drop(t: &MirType) -> bool {
 /// predicate MIR's overwrite release uses) with an element
 /// `kryos_map_free_tuple_values`' flat kinds cannot release (they name str /
 /// array / map only; a closure was even given an array kind): released
-/// through `__kryos_mapval_tdrop_<T>`.
+/// through `__kryos_mapval_tdrop_<T>`. The flat kinds free an array / map
+/// element shallowly (its own strings leaked), and an all-scalar tuple has no
+/// kind at all (the tuple handle leaked), so only tuples of `str` beside
+/// scalars keep the flat path (1.4.1).
 fn map_tuple_value_needs_typed_drop(t: &MirType) -> bool {
-    kryos_mir::ir::tuple_array_elem_releasable(t)
-        && matches!(t, MirType::Tuple(es) if es.iter().any(|e| matches!(
-            e,
-            MirType::Struct(_) | MirType::Enum(_) | MirType::Tuple(_) | MirType::Function { .. }
-        )))
+    let MirType::Tuple(es) = t else { return false };
+    let flat = es.iter().any(|e| matches!(e, MirType::Str))
+        && es.iter().all(|e| {
+            !matches!(
+                e,
+                MirType::Array(_, _)
+                    | MirType::Map { .. }
+                    | MirType::Struct(_)
+                    | MirType::Enum(_)
+                    | MirType::Tuple(_)
+                    | MirType::Function { .. }
+                    | MirType::Shared(_)
+            )
+        });
+    kryos_mir::ir::tuple_array_elem_releasable(t) && !flat
 }
 
 fn mir_type_holds_heap(t: &MirType) -> bool {

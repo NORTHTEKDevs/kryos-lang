@@ -13097,15 +13097,17 @@ impl LlvmCodegen {
         };
         // A tuple value the tuple owns whole (`tuple_array_elem_releasable`, the
         // predicate MIR's overwrite release uses) holding an enum, struct,
-        // closure or nested tuple: the flat kinds cannot describe it, so it
-        // was left in the map (1.4.1). Released by a per-type helper.
+        // closure, `shared` value or nested tuple, a heap element beside a
+        // narrower-than-8-byte one (`(str, bool)`), an array / map element
+        // (the flat kinds free it shallowly, leaking its own strings) or only
+        // scalars (no kind at all, so the box itself leaked): the flat kinds
+        // cannot describe it, so it was left in the map (1.4.1). Released by
+        // a per-type helper.
         let value_drop_fn = value_drop_fn.or_else(|| match value {
             MirType::Tuple(tes)
-                if tuple_value_kinds.is_none()
-                    && kryos_mir::ir::tuple_array_elem_releasable(value)
-                    && tes.iter().any(|t| {
-                        matches!(t, MirType::Struct(_) | MirType::Enum(_) | MirType::Tuple(_) | MirType::Function { .. })
-                    }) =>
+                if kryos_mir::ir::tuple_array_elem_releasable(value)
+                    && (tuple_value_kinds.is_none()
+                        || tes.iter().any(|t| matches!(t, MirType::Array(_, _) | MirType::Map { .. }))) =>
             {
                 let name = kryos_mir::ir::mapval_tuple_drop_name(value);
                 if !self.mapval_tuple_drops.iter().any(|(n, _, _)| *n == name) {

@@ -1,0 +1,25 @@
+// Leak row (1.4.1): a map whose values are tuples with a heap element and a non-8-byte element
+// (`map<str, (str, bool)>`) leaked every value (arc box + str) when the map was dropped on LLVM:
+// the map free only knew all-8-byte tuple layouts. Cranelift was flat.
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut c = 0
+    let mut i = 0
+    while i < iters {
+        let mut m: map<str, (str, bool)> = {}
+        m["k" + to_string(i)] = ("v" + to_string(i), true)
+        m["j"] = ("w" + to_string(i), false)
+        m["j"] = ("x" + to_string(i), true)
+        let t = m["j"]
+        if t.1 {
+            c = c + len(m) + len(t.0)
+        }
+        i = i + 1
+    }
+    println(c > 0)
+    println(c)
+}

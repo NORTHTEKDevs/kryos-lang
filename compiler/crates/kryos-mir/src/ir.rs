@@ -144,8 +144,9 @@ pub fn tuple_array_elem_releasable(elem: &MirType) -> bool {
             // A shareable enum element (1.4.1): owned by the tuple like a
             // tuple local's, so a container's overwrite / drop releases it.
             MirType::Enum(n) => owned_enum_registered(n),
-            // A closure element: an arc the tuple owns (the literal retains it).
-            MirType::Function { .. } => true,
+            // A closure or `shared` element: an arc the tuple owns (the literal
+            // retains it).
+            MirType::Function { .. } | MirType::Shared(_) => true,
             _ => false,
         })
 }

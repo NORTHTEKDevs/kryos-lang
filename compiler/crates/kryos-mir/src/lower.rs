@@ -10117,10 +10117,13 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                 } else {
                     lower_expr_to_rvalue(ctx, expr)
                 };
+                // A nullary variant (`F.C`) is written like a field read but is
+                // a fresh value: sharing it left a Cranelift enum box with two
+                // owners and one drop (1.4.1 leak).
                 let reads_element = matches!(
                     expr,
                     ast::Expr::IndexAccess { .. } | ast::Expr::FieldAccess { .. }
-                );
+                ) && !is_variant_expr(ctx, expr);
                 // `let x = arr[i].inner` / `let x = a.inner` of a shareable
                 // struct: x takes its OWN owner and drops like any local. As
                 // a non-owning alias it dangled the moment the container slot
@@ -12045,19 +12048,14 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             // A tuple map value whose elements are each one
                             // 8-byte slot (the LLVM box layout the runtime
                             // walks): read the old handle before the store.
+                            // An array / map element is released shallowly by
+                            // the flat kinds (its own strings leaked on every
+                            // overwrite, 1.4.1), so such a tuple takes the
+                            // typed `DropIfNe` release below instead.
                             let tuple_kinds = match (&obj_ty, &val_ty) {
                                 (MirType::Map { .. }, MirType::Tuple(tes))
                                     if tes.len() <= 16
-                                        && tes.iter().all(|t| {
-                                            matches!(
-                                                t,
-                                                MirType::Str
-                                                    | MirType::Array(..)
-                                                    | MirType::Map { .. }
-                                                    | MirType::I64
-                                                    | MirType::F64
-                                            )
-                                        }) =>
+                                        && tes.iter().all(|t| matches!(t, MirType::Str | MirType::I64 | MirType::F64)) =>
                                 {
                                     let k = tes.iter().enumerate().fold(0i64, |acc, (i, t)| {
                                         let kd = match t {
@@ -31435,7 +31433,9 @@ fn retain_or_move_literal_element(ctx: &mut LoweringContext, e: &ast::Expr, op: 
     // `[items[0]]` / `(p.inner, 1)`: a struct/enum read out of a container or
     // a field is an unretained alias, so the slot shares it (the caller undoes
     // the read's partial-move mark -- the source keeps its own owner).
+    // (A nullary variant `F.C` is a fresh value, not a read.)
     if matches!(e, ast::Expr::IndexAccess { .. } | ast::Expr::FieldAccess { .. })
+        && !is_variant_expr(ctx, e)
         && (is_owned_value_ty(ctx, &ty))
     {
         emit_value_share(ctx, *id);
