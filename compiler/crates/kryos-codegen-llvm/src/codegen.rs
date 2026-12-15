@@ -6206,6 +6206,32 @@ impl LlvmCodegen {
                 // MIR names (see kryos-rt `kryos_tuple_box_release_if_ne`).
                 let box_release = "kryos_tuple_box_release_if_ne".to_string();
                 let fname = if fname == "kryos_tuple_handle_release_if_ne" { &box_release } else { fname };
+                // `wrapping_add/sub/mul` on a 64-bit type is the plain LLVM op
+                // (two's complement wraps the same signed or unsigned), not a
+                // runtime call: the explicit opt-out of the overflow trap must
+                // not be slower than the trap (fib with wrapping_add ran 4x
+                // slower than with `+`). Narrow widths keep the runtime helper.
+                if fname == "kryos_int_arith" && args.len() == 5 {
+                    if let (Operand::Constant(Constant::Int(k @ 0..=2)), Operand::Constant(Constant::Int(64))) =
+                        (&args[0], &args[3])
+                    {
+                        let op = ["add", "sub", "mul"][*k as usize];
+                        let a = self.operand_to_llvm(&args[1], func);
+                        let a_ty = self.operand_type(&args[1], func);
+                        let a = self.coerce_value(&a, &a_ty, "i64");
+                        let b = self.operand_to_llvm(&args[2], func);
+                        let b_ty = self.operand_type(&args[2], func);
+                        let b = self.coerce_value(&b, &b_ty, "i64");
+                        if is_mutable {
+                            let t = self.next_temp();
+                            self.emit_line(&format!("  {t} = {op} i64 {a}, {b}"));
+                            self.emit_line(&format!("  store i64 {t}, ptr %_{}.addr", dest.0));
+                        } else {
+                            self.emit_line(&format!("  %_{} = {op} i64 {a}, {b}", dest.0));
+                        }
+                        return Ok(());
+                    }
+                }
                 // `type_of` is resolved at COMPILE TIME from the argument's
                 // static MIR type, exactly like the Cranelift backend. It was
                 // routed to the runtime `kryos_builtin_type_of(i64)`, which only

@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- LLVM `fib(40)` (1.6x to 1.7x Rust's default release build since 1.4) was
+  re-measured. Rust with overflow checks on (`-C overflow-checks=on`) takes the
+  same time as Kryos (0.38-0.40s vs 0.38-0.40s). The gap is the cost of the 1.4
+  overflow trap, which stops LLVM's accumulator rewrite, and the trap stays.
+  The opt-out is faster now: on LLVM a 64-bit `wrapping_add` / `wrapping_sub` /
+  `wrapping_mul` is the plain instruction, not a runtime call. fib written with
+  them went from 1.7s to 0.25s, level with Rust. See `benchmarks/RESULTS.md`
+  and `tests/zero_holes/l141_wrapping64.kry`.
 - `tests/known_failures/swv_map_alias.kry` is no longer listed as a defect:
   a map shared by `let mut m2 = m` (a write through `m2` is seen through `m`)
   is the behaviour the language reference documents (section 7.2, "Map
