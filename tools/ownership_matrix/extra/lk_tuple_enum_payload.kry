@@ -1,0 +1,48 @@
+// Leak row (1.4.1, verifier finding 4): an enum payload holding a tuple with an enum element
+// leaks 1 box + 1 str per value on Cranelift (JIT + CL): kryos_tuple_release has no enum kind.
+// Covers construct-and-drop, a matched payload, and a recursive enum through the tuple.
+enum F {
+    B(str),
+    C,
+}
+enum E {
+    A((bool, F)),
+    N,
+}
+enum R {
+    A((bool, R)),
+    B(str),
+}
+fn flen(f: F) -> i64 {
+    return match f {
+        F.B(s) => len(s),
+        F.C => 0,
+    }
+}
+fn depth(r: R) -> i64 {
+    return match r {
+        R.A(t) => 1 + depth(t.1),
+        R.B(s) => len(s),
+    }
+}
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut i = 0
+    let mut acc = 0
+    while i < iters {
+        let x = E.A((true, F.B("x" + to_string(i))))
+        let y = E.A((true, F.B("y" + to_string(i))))
+        acc = acc + match y {
+            E.A(t) => flen(t.1),
+            E.N => 0,
+        }
+        let r = R.A((true, R.A((false, R.B("r" + to_string(i))))))
+        acc = acc + depth(r)
+        i = i + 1
+    }
+    println(acc)
+}

@@ -62,7 +62,11 @@ pub struct LlvmCodegen {
     /// now: a recursive enum reached again through its own tuple payload
     /// (`enum E { A((bool, E)), B }`) is left alone at the inner level (a
     /// leak, never a free) instead of recursing forever while emitting IR.
+    /// Deeper levels call the enum's `__kryos_mapval_drop_<E>` (1.4.1).
     tuple_enum_drop_stack: Vec<String>,
+    /// Tuple map-value drop helpers (`__kryos_mapval_tdrop_<T>`) a map free
+    /// referenced: (name, tuple type, emitted yet). Emitted with the footer.
+    mapval_tuple_drops: Vec<(String, MirType, bool)>,
     /// v1.4 decision 2: the trapping context of the integer `+ - * << >>`
     /// about to be emitted -- (result slot's (bits, unsigned), the operation's
     /// signedness by its wider operand, the left operand's own width). Set by
@@ -187,6 +191,7 @@ impl LlvmCodegen {
             string_constants: HashMap::new(),
             temp_counter: 0,
             tuple_enum_drop_stack: Vec::new(),
+            mapval_tuple_drops: Vec::new(),
             pending_arith: None,
             pending_neg_unsigned: None,
             string_counter: 0,
@@ -432,6 +437,7 @@ impl LlvmCodegen {
         self.emit_type_drop_helpers();
         self.emit_enum_dup_field_helpers();
         self.emit_arc_drop_helpers();
+        self.emit_mapval_tuple_drops();
 
         // Emit C-compatible main() wrapper if needed.
         if has_void_main {
@@ -628,6 +634,7 @@ impl LlvmCodegen {
         self.emit_type_drop_helpers();
         self.emit_enum_dup_field_helpers();
         self.emit_arc_drop_helpers();
+        self.emit_mapval_tuple_drops();
         if has_void_main {
             self.emit_main_wrapper();
         }
@@ -2932,6 +2939,47 @@ impl LlvmCodegen {
             self.emit_line(&format!("{merge_label}:"));
             self.emit_line(&format!("  br label %edup_ret_{name}"));
             self.emit_line(&format!("edup_ret_{name}:"));
+            self.emit_line("  ret void");
+            self.emit_line("}");
+            self.emit_blank();
+        }
+    }
+
+    /// The `__kryos_mapval_tdrop_<T>` helpers `emit_map_free` referenced: one
+    /// reference to a tuple map value (an arc box holding the inline tuple),
+    /// released like a replaced one (`DropIfNe` via_map): the last owner drops
+    /// the elements, then the box. A helper's body can reference another.
+    fn emit_mapval_tuple_drops(&mut self) {
+        let dummy = MirFunction {
+            name: String::new(),
+            params: Vec::new(),
+            ret_ty: MirType::I64,
+            blocks: Vec::new(),
+            locals: Vec::new(),
+            attributes: MirAttributes::default(),
+            source_file: None,
+            source_line: 0,
+        };
+        while let Some(i) = self.mapval_tuple_drops.iter().position(|(_, _, done)| !done) {
+            self.mapval_tuple_drops[i].2 = true;
+            let (name, ty) = (self.mapval_tuple_drops[i].0.clone(), self.mapval_tuple_drops[i].1.clone());
+            let MirType::Tuple(tes) = &ty else { continue };
+            let tty = self.sig_ty_to_llvm(&ty);
+            self.emit_line(&format!("define internal void @{name}(ptr %ptr) {{"));
+            self.emit_line("entry:");
+            self.emit_line("  %isnull = icmp eq ptr %ptr, null");
+            self.emit_line("  br i1 %isnull, label %done, label %body");
+            self.emit_line("body:");
+            self.emit_line("  %rc = call i64 @kryos_arc_ref_count(ptr %ptr)");
+            self.emit_line("  %last = icmp sle i64 %rc, 1");
+            self.emit_line("  br i1 %last, label %elems, label %rel");
+            self.emit_line("elems:");
+            self.emit_tuple_drop("%ptr", &tty, tes, &dummy);
+            self.emit_line("  br label %rel");
+            self.emit_line("rel:");
+            self.emit_line("  call void @kryos_arc_release(ptr %ptr)");
+            self.emit_line("  br label %done");
+            self.emit_line("done:");
             self.emit_line("  ret void");
             self.emit_line("}");
             self.emit_blank();
@@ -13047,6 +13095,26 @@ impl LlvmCodegen {
             }
             _ => None,
         };
+        // A tuple value the tuple owns whole (`tuple_array_elem_releasable`, the
+        // predicate MIR's overwrite release uses) holding an enum, struct,
+        // closure or nested tuple: the flat kinds cannot describe it, so it
+        // was left in the map (1.4.1). Released by a per-type helper.
+        let value_drop_fn = value_drop_fn.or_else(|| match value {
+            MirType::Tuple(tes)
+                if tuple_value_kinds.is_none()
+                    && kryos_mir::ir::tuple_array_elem_releasable(value)
+                    && tes.iter().any(|t| {
+                        matches!(t, MirType::Struct(_) | MirType::Enum(_) | MirType::Tuple(_) | MirType::Function { .. })
+                    }) =>
+            {
+                let name = kryos_mir::ir::mapval_tuple_drop_name(value);
+                if !self.mapval_tuple_drops.iter().any(|(n, _, _)| *n == name) {
+                    self.mapval_tuple_drops.push((name.clone(), value.clone(), false));
+                }
+                Some(name)
+            }
+            _ => None,
+        });
         if let Some(drop_fn) = value_drop_fn {
             self.emit_line(&format!(
                 "  call void @kryos_map_free_with(i64 {val}, i64 {key_kind}, ptr @{drop_fn})"
@@ -13092,7 +13160,9 @@ impl LlvmCodegen {
                     let (mk, mv) = (key.as_ref().clone(), value.as_ref().clone());
                     self.emit_map_free(&v, &mk, &mv);
                 }
-                MirType::Shared(_) if slot == "ptr" => {
+                // A closure element is an arc the tuple owns one reference to
+                // (1.4.1: it was never released).
+                MirType::Shared(_) | MirType::Function { .. } if slot == "ptr" => {
                     let v = self.next_temp();
                     self.emit_line(&format!("  {v} = load ptr, ptr {gep}"));
                     self.emit_line(&format!("  call void @kryos_arc_release(ptr {v})"));
@@ -13135,6 +13205,15 @@ impl LlvmCodegen {
                     self.emit_line(&format!("{l_done}:"));
                     self.tuple_enum_drop_stack.pop();
                 }
+                // The same boxed element of an enum already being dropped
+                // inline (`A((bool, E))` two levels deep): the out-of-line
+                // helper does the same release, recursing at run time.
+                MirType::Enum(n) if slot == "i64" && self.enum_defs.contains_key(n) => {
+                    let (v, p) = (self.next_temp(), self.next_temp());
+                    self.emit_line(&format!("  {v} = load i64, ptr {gep}"));
+                    self.emit_line(&format!("  {p} = inttoptr i64 {v} to ptr"));
+                    self.emit_line(&format!("  call void @__kryos_mapval_drop_{n}(ptr {p})"));
+                }
                 _ => {}
             }
         }
@@ -13167,7 +13246,7 @@ impl LlvmCodegen {
                     let t = self.next_temp();
                     self.emit_line(&format!("  {t} = call i64 @kryos_map_retain_opt(i64 {v})"));
                 }
-                MirType::Shared(_) if slot == "ptr" => {
+                MirType::Shared(_) | MirType::Function { .. } if slot == "ptr" => {
                     let v = self.next_temp();
                     self.emit_line(&format!("  {v} = load ptr, ptr {gep}"));
                     self.emit_line(&format!("  call void @kryos_arc_retain(ptr {v})"));

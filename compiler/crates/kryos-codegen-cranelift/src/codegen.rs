@@ -635,6 +635,7 @@ pub fn compile_module_with_options(
     let mut drop_wrappers: Vec<(FuncId, FuncId)> = Vec::new();
     let rec_drop_types = kryos_mir::ir::recursive_drop_types(&module.struct_defs, &module.enum_defs);
     let mut arc_drop_ids: Vec<(String, FuncId)> = Vec::new();
+    let mut map_tuple_drop_ids: Vec<(MirType, FuncId)> = Vec::new();
     {
         let call_conv = object_module.isa().default_call_conv();
         let has_heap_fields = |fields: &[(String, MirType)]| -> bool {
@@ -730,6 +731,34 @@ pub fn compile_module_with_options(
             let id = object_module.declare_function(&thunk_name, Linkage::Local, &sig)?;
             arc_drop_ids.push((name.clone(), id));
             func_ids.insert(thunk_name, id);
+        }
+        // A map whose tuple values hold an element the flat
+        // `kryos_map_free_tuple_values` kinds cannot name (an enum, a struct, a
+        // closure, ...): one typed value-drop helper per such tuple type, for
+        // `kryos_map_free_with` (1.4.1: those values leaked with the map).
+        let mut tys: Vec<MirType> = Vec::new();
+        for f in &module.functions {
+            f.locals.iter().for_each(|l| kryos_mir::ir::collect_map_tuple_values(&l.ty, &mut tys));
+        }
+        for fields in module.struct_defs.values() {
+            fields.iter().for_each(|(_, t)| kryos_mir::ir::collect_map_tuple_values(t, &mut tys));
+        }
+        for vs in module.enum_defs.values() {
+            vs.iter().for_each(|v| v.fields.iter().for_each(|t| kryos_mir::ir::collect_map_tuple_values(t, &mut tys)));
+        }
+        let mut named: Vec<(String, MirType)> = tys
+            .into_iter()
+            .filter(map_tuple_value_needs_typed_drop)
+            .map(|t| (kryos_mir::ir::mapval_tuple_drop_name(&t), t))
+            .collect();
+        named.sort_by(|a, b| a.0.cmp(&b.0));
+        named.dedup_by(|a, b| a.0 == b.0);
+        for (name, t) in named {
+            let mut sig = Signature::new(call_conv);
+            sig.params.push(AbiParam::new(types::I64)); // tuple handle
+            let id = object_module.declare_function(&name, Linkage::Local, &sig)?;
+            func_ids.insert(name, id);
+            map_tuple_drop_ids.push((t, id));
         }
     }
 
@@ -2671,6 +2700,50 @@ pub fn compile_module_with_options(
         let mut ctx = Context::for_function(cl_func);
         object_module
             .define_function(drop_id, &mut ctx)
+            .map_err(CodegenError::Module)?;
+    }
+
+    // Map tuple-value drop helpers: one reference to the tuple handle, released
+    // by the same typed tuple drop a tuple local gets.
+    for (tuple_ty, helper_id) in &map_tuple_drop_ids {
+        let mut sig = Signature::new(object_module.isa().default_call_conv());
+        sig.params.push(AbiParam::new(types::I64));
+        let mut cl_func = Function::with_name_signature(UserFuncName::user(0, helper_id.as_u32()), sig);
+        {
+            let mut builder = FunctionBuilder::new(&mut cl_func, &mut fb_ctx);
+            let entry = builder.create_block();
+            builder.append_block_params_for_function_params(entry);
+            builder.switch_to_block(entry);
+            let val = builder.block_params(entry)[0];
+            let helper_fn = dummy_helper_fn("mapval_tuple");
+            let mut tr = FuncTranslator {
+                mir_func: &helper_fn,
+                variables: HashMap::new(),
+                blocks: HashMap::new(),
+                func_refs: HashMap::new(),
+                func_ids: &func_ids,
+                string_counter: &mut global_str_counter,
+                string_constants: &mut global_string_constants,
+                struct_defs: &module.struct_defs,
+                enum_defs: &module.enum_defs,
+                borrow_slots: HashMap::new(),
+                mir_module_trait_methods: &module.trait_vtables,
+                next_is_mir_exc_check: false,
+                copy_structs: &module.copy_structs,
+                user_func_names: &user_func_names,
+                closure_needs_lock: &closure_needs_lock_set,
+                owned_copy_locals: HashSet::new(),
+                exc_exit_block: None,
+                exc_slots: HashMap::new(),
+            };
+            emit_drop_for_value(val, tuple_ty, &mut builder, &mut tr, &mut object_module)?;
+            builder.ins().return_(&[]);
+            builder.seal_all_blocks();
+            builder.finalize();
+        }
+        let mut ctx = Context::for_function(cl_func);
+        object_module
+            .define_function(*helper_id, &mut ctx)
             .map_err(CodegenError::Module)?;
     }
 
@@ -8965,6 +9038,12 @@ fn emit_drop_for_value<M: Module>(
                 }
                 _ => None,
             };
+            // A tuple value the flat kinds cannot describe: its typed helper.
+            let value_drop_fn = value_drop_fn.or_else(|| {
+                let name = kryos_mir::ir::mapval_tuple_drop_name(value);
+                (map_tuple_value_needs_typed_drop(value) && translator.func_ids.contains_key(&name))
+                    .then_some(name)
+            });
             if let Some(kinds) = tuple_value_kinds.filter(|_| value_drop_fn.is_none()) {
                 let free_ref =
                     ensure_func_ref_with_args("kryos_map_free_tuple_values", builder, translator, module, 4)?;
@@ -9277,6 +9356,22 @@ fn emit_drop_for_value<M: Module>(
                 let idx = builder.ins().iconst(types::I64, i as i64);
                 let c = builder.ins().call(get_ref, &[val, idx]);
                 let elem = builder.inst_results(c)[0];
+                // An enum / struct element goes through its named drop helper:
+                // a type whose payload or field holds this tuple type again
+                // (`A((bool, E))`) would re-enter this arm forever at codegen time.
+                let named = match ety {
+                    MirType::Enum(n) => Some(n),
+                    MirType::Struct(n) if !translator.copy_structs.contains(n) => Some(n),
+                    _ => None,
+                };
+                if let Some(n) = named {
+                    let dn = format!("__kryos_drop_{n}");
+                    if translator.func_ids.contains_key(&dn) {
+                        let r = ensure_func_ref(&dn, builder, translator, module)?;
+                        builder.ins().call(r, &[elem]);
+                        continue;
+                    }
+                }
                 emit_drop_for_value(elem, ety, builder, translator, module)?;
             }
             let free_ref =
@@ -9412,6 +9507,13 @@ fn emit_drop_for_value<M: Module>(
                             // the real data depth) instead of at Rust compile time.
                             // A tuple payload is a refcounted handle the variant owns
                             // one reference to (same release as the drop helper).
+                            // An element the flat kinds cannot name (an enum, a
+                            // struct, a closure, a nested tuple) takes the typed
+                            // tuple drop, as the `__kryos_drop_<T>` helper does.
+                            if field_needs_typed_drop(field_ty) {
+                                emit_drop_for_value(field_val, field_ty, builder, translator, module)?;
+                                continue;
+                            }
                             if let MirType::Tuple(tes) = *field_ty {
                                 let kv = builder.ins().iconst(types::I64, tuple_release_kinds(tes));
                                 let rel = ensure_void_func_ref(
@@ -9720,9 +9822,26 @@ fn field_needs_typed_drop(t: &MirType) -> bool {
         MirType::Array(e, _) => {
             ty_holds_tuple(e) && !kryos_mir::ir::tuple_array_elem_releasable(e)
                 || matches!(e.as_ref(), MirType::Array(i, _) if ty_holds_tuple(i))
+                // `kryos_array_free_tuples`' flat kinds name no struct / enum /
+                // closure / nested-tuple element: those tuples take the typed drop.
+                || matches!(e.as_ref(), MirType::Tuple(es)
+                    if es.iter().any(|x| matches!(x, MirType::Struct(_) | MirType::Enum(_) | MirType::Tuple(_) | MirType::Function { .. })))
         }
         _ => false,
     }
+}
+
+/// A map tuple value the tuple owns whole (`tuple_array_elem_releasable`, the
+/// predicate MIR's overwrite release uses) with an element
+/// `kryos_map_free_tuple_values`' flat kinds cannot release (they name str /
+/// array / map only; a closure was even given an array kind): released
+/// through `__kryos_mapval_tdrop_<T>`.
+fn map_tuple_value_needs_typed_drop(t: &MirType) -> bool {
+    kryos_mir::ir::tuple_array_elem_releasable(t)
+        && matches!(t, MirType::Tuple(es) if es.iter().any(|e| matches!(
+            e,
+            MirType::Struct(_) | MirType::Enum(_) | MirType::Tuple(_) | MirType::Function { .. }
+        )))
 }
 
 fn mir_type_holds_heap(t: &MirType) -> bool {

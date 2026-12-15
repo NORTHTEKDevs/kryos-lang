@@ -74,6 +74,39 @@ pub fn is_nothrow_copy_helper(name: &str) -> bool {
     name.starts_with("__kryos_vcopy_") || name.starts_with("__kryos_pcopy_")
 }
 
+/// The per-type helper a backend emits to release one tuple map value whose
+/// elements the runtime's flat tuple kinds cannot describe (an enum, a struct,
+/// a closure, a nested tuple), passed to `kryos_map_free_with`. Named by an
+/// FNV-1a hash of the type so every use of one tuple type shares one helper.
+pub fn mapval_tuple_drop_name(ty: &MirType) -> String {
+    let h = format!("{ty:?}")
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    format!("__kryos_mapval_tdrop_{h:016x}")
+}
+
+/// Every tuple type that is the value type of a map somewhere inside `ty`.
+pub fn collect_map_tuple_values(ty: &MirType, out: &mut Vec<MirType>) {
+    match ty {
+        MirType::Map { key, value } => {
+            if matches!(value.as_ref(), MirType::Tuple(_)) && !out.contains(value) {
+                out.push(value.as_ref().clone());
+            }
+            collect_map_tuple_values(key, out);
+            collect_map_tuple_values(value, out);
+        }
+        MirType::Array(e, _) | MirType::Shared(e) | MirType::Ptr(e) | MirType::Ref { inner: e, .. } => {
+            collect_map_tuple_values(e, out)
+        }
+        MirType::Tuple(es) => es.iter().for_each(|e| collect_map_tuple_values(e, out)),
+        MirType::Function { params, ret } => {
+            params.iter().for_each(|e| collect_map_tuple_values(e, out));
+            collect_map_tuple_values(ret, out);
+        }
+        _ => {}
+    }
+}
+
 /// `kryos_array_dup` element kind for an array of tuples. A tuple element is a
 /// refcounted KryosArray on Cranelift (the dup retains it like any array
 /// header, kind 1) but a `kryos_calloc` box on LLVM (an owner-count retain,
@@ -82,7 +115,8 @@ pub fn is_nothrow_copy_helper(name: &str) -> bool {
 pub const TUPLE_ELEM_DUP_KIND: i64 = 6;
 
 /// A tuple whose array-element release is sound on both backends: every
-/// element a scalar, `str`, array, map, an owned struct or such a tuple (what a tuple local's
+/// element a scalar, `str`, array, map, an owned struct or enum, a closure, or
+/// such a tuple (what a tuple local's
 /// Drop releases without any ownership context). An array of such tuples owns
 /// each element once: the literal / `push` stores one reference, a copy
 /// retains it (`TUPLE_ELEM_DUP_KIND`), the array's last drop releases it.
@@ -107,6 +141,11 @@ pub fn tuple_array_elem_releasable(elem: &MirType) -> bool {
             | MirType::Map { .. } => true,
             MirType::Tuple(_) => tuple_array_elem_releasable(e),
             MirType::Struct(n) => owned_struct_registered(n),
+            // A shareable enum element (1.4.1): owned by the tuple like a
+            // tuple local's, so a container's overwrite / drop releases it.
+            MirType::Enum(n) => owned_enum_registered(n),
+            // A closure element: an arc the tuple owns (the literal retains it).
+            MirType::Function { .. } => true,
             _ => false,
         })
 }
@@ -248,6 +287,30 @@ pub fn register_owned_structs(owned: &[String], not_owned: &[String]) {
 
 fn owned_struct_registered(name: &str) -> bool {
     OWNED_STRUCTS
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.contains(name)))
+        .unwrap_or(false)
+}
+
+/// The enum analog of `OWNED_STRUCTS` (lowering's `is_owned_enum_ty`).
+static OWNED_ENUMS: std::sync::RwLock<Option<std::collections::HashSet<String>>> =
+    std::sync::RwLock::new(None);
+
+pub fn register_owned_enums(owned: &[String], not_owned: &[String]) {
+    if let Ok(mut g) = OWNED_ENUMS.write() {
+        let set = g.get_or_insert_with(std::collections::HashSet::new);
+        for n in not_owned {
+            set.remove(n);
+        }
+        for n in owned {
+            set.insert(n.clone());
+        }
+    }
+}
+
+fn owned_enum_registered(name: &str) -> bool {
+    OWNED_ENUMS
         .read()
         .ok()
         .and_then(|g| g.as_ref().map(|s| s.contains(name)))

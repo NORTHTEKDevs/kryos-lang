@@ -1,0 +1,34 @@
+// Leak row (1.4.1, verifier finding 4, projection): a closure element projected out of an owned
+// tuple into a local (`let g = t.0`, `arr[0].0`, `w.t.0`) was retained twice (by the tuple
+// element read and again by the binding) and released once: its env (a captured str) leaked
+// per projection, on all backends.
+struct W {
+    t: (fn(i64) -> str, str),
+}
+fn mk(tag: str) -> (fn(i64) -> str, str) {
+    let pre = tag + "-"
+    return (|x: i64| pre + to_string(x), tag + "!")
+}
+@capabilities(all)
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < iters {
+        let t = mk("t")
+        let g = t.0
+        acc = acc + len(g(i))
+        let arr: [(fn(i64) -> str, str)] = [mk("a")]
+        let h = arr[0].0
+        acc = acc + len(h(i))
+        let w = W { t: mk("w") }
+        let k = w.t.0
+        acc = acc + len(k(i))
+        i = i + 1
+    }
+    println(acc)
+}

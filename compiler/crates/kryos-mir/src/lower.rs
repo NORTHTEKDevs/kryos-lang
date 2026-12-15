@@ -4798,10 +4798,13 @@ fn shareable_walk_v(ctx: &LoweringContext, name: &str, is_enum: bool, depth: u32
 /// without a lowering context. Recomputed only when the struct table grew
 /// (generic instantiations are added while functions lower).
 fn sync_owned_struct_registry(ctx: &mut LoweringContext) {
-    if ctx.owned_reg_len == ctx.struct_defs.len() {
+    // Shareable enums too (`is_owned_enum_ty`): a tuple element of one is
+    // owned by an array / map / field holding the tuple.
+    let key = ctx.struct_defs.len().wrapping_add(ctx.enum_defs.len().wrapping_shl(32));
+    if ctx.owned_reg_len == key {
         return;
     }
-    ctx.owned_reg_len = ctx.struct_defs.len();
+    ctx.owned_reg_len = key;
     let mut owned = Vec::new();
     let mut not_owned = Vec::new();
     for n in ctx.struct_defs.keys() {
@@ -4812,6 +4815,15 @@ fn sync_owned_struct_registry(ctx: &mut LoweringContext) {
         }
     }
     crate::ir::register_owned_structs(&owned, &not_owned);
+    let (mut owned_e, mut not_owned_e) = (Vec::new(), Vec::new());
+    for n in ctx.enum_defs.keys() {
+        if enum_is_shareable(ctx, n) {
+            owned_e.push(n.clone());
+        } else {
+            not_owned_e.push(n.clone());
+        }
+    }
+    crate::ir::register_owned_enums(&owned_e, &not_owned_e);
 }
 
 /// A non-`@copy`, shareable struct type: its values are borrowed by calls,
@@ -4836,8 +4848,9 @@ fn is_owned_enum_ty(ctx: &LoweringContext, ty: &MirType) -> bool {
 /// (Cranelift: a KryosArray of slots; LLVM: an inline aggregate with inline
 /// struct elements). A shareable enum element is owned too (1.4.1: a tuple
 /// holding one was never released; LLVM's inline enum element is released and
-/// shared like a struct's inline enum field). A closure element keeps the
-/// tuple unowned.
+/// shared like a struct's inline enum field). A closure element is owned too
+/// (1.4.1: the literal retains it, `own::consume_store`, and nothing released
+/// it): an arc every tuple drop releases and every tuple share retains.
 fn is_owned_tuple_ty(ctx: &LoweringContext, ty: &MirType) -> bool {
     let MirType::Tuple(es) = ty else { return false };
     es.iter().all(|e| match e {
@@ -4859,7 +4872,7 @@ fn is_owned_tuple_ty(ctx: &LoweringContext, ty: &MirType) -> bool {
         MirType::Tuple(_) => is_owned_tuple_ty(ctx, e),
         // A `shared` handle element: the literal took its own arc reference,
         // and every tuple drop (local, enum payload, struct field) releases it.
-        MirType::Shared(_) => true,
+        MirType::Shared(_) | MirType::Function { .. } => true,
         MirType::Enum(_) => is_owned_enum_ty(ctx, e),
         _ => is_owned_struct_ty(ctx, e),
     })
@@ -8020,8 +8033,9 @@ fn drop_unescaped_str_temps_window(
                     // `let (a, b) = ..` destructure).
                     RValue::Field { object, field } if mentions(object, id) => {
                         let ety = field.parse::<usize>().ok().and_then(|i| elem_tys.get(i));
+                        // A closure element too (`retain_for_ty`, 1.4.1).
                         let readable = ety.is_some_and(|t| {
-                            matches!(t, MirType::Str | MirType::Array(_, _) | MirType::Map { .. })
+                            matches!(t, MirType::Str | MirType::Array(_, _) | MirType::Map { .. } | MirType::Function { .. })
                                 || is_copy_type(ctx, t)
                         });
                         let dropped_here = ctx.current_instructions[inst_mark..]
@@ -8895,6 +8909,12 @@ fn fn_value_owned(ctx: &LoweringContext, e: &ast::Expr) -> bool {
 /// { arr[0] }` slot was owned on one path only; a literal consumer took the
 /// element without a reference and freed it twice). A map read is left out:
 /// a missing key reads a fresh default.
+/// `t.0` on a tuple value: a str / array / map / closure element read is
+/// retained by the FieldAccess lowering itself, so the reader already owns it.
+fn is_tuple_elem_read(ctx: &mut LoweringContext, e: &ast::Expr) -> bool {
+    matches!(e, ast::Expr::FieldAccess { object, .. } if matches!(infer_expr_type(ctx, object), MirType::Tuple(_)))
+}
+
 fn is_value_read(ctx: &LoweringContext, e: &ast::Expr) -> bool {
     if is_temp_read(ctx, e) {
         return true;
@@ -8941,15 +8961,17 @@ fn share_temp_read_tail(ctx: &mut LoweringContext, tail: &ast::Expr, result: Loc
     }
     if matches!(ty, MirType::Function { .. }) {
         // A closure FIELD: the struct drop releases it too (an element read
-        // `fs[i]` is retained by the read itself).
+        // `fs[i]`, or a tuple element `t.0`, is retained by the read itself).
         if !matches!(tail, ast::Expr::FieldAccess { .. }) {
             return;
         }
-        let sink = ctx.alloc_temp(MirType::I64);
-        ctx.emit(Instruction::Assign {
-            dest: sink,
-            value: RValue::Call { func: "kryos_fn_retain".to_string(), args: vec![Operand::Local(result)] },
-        });
+        if !is_tuple_elem_read(ctx, tail) {
+            let sink = ctx.alloc_temp(MirType::I64);
+            ctx.emit(Instruction::Assign {
+                dest: sink,
+                value: RValue::Call { func: "kryos_fn_retain".to_string(), args: vec![Operand::Local(result)] },
+            });
+        }
     } else if is_owned_value_ty(ctx, &ty) {
         emit_value_share(ctx, result);
     } else {
@@ -10176,7 +10198,13 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                     for id in added {
                         ctx.partial_moved_locals.remove(&id);
                     }
-                    ctx.pending_let_fn_retain = true;
+                    // A tuple element read (`let g = t.0`) is already retained
+                    // by the read itself (FieldAccess lowering, like a str
+                    // element): the binding owns that reference, and a second
+                    // retain leaked the closure every time (1.4.1).
+                    if !is_tuple_elem_read(ctx, expr) {
+                        ctx.pending_let_fn_retain = true;
+                    }
                 }
                 let mark_non_owning =
                     reads_element && !owns_element && !owns_heap_read && !owns_fn_read && !owns_fn_field;
@@ -11952,7 +11980,9 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             // releases function fields, so the array takes
                             // its own reference (applied in the array branch).
                             let fn_field_val = matches!(val_ty, MirType::Function { .. })
-                                && matches!(value, ast::Expr::FieldAccess { .. });
+                                && matches!(value, ast::Expr::FieldAccess { .. })
+                                // A tuple element read is retained by the read.
+                                && !is_tuple_elem_read(ctx, value);
                             // A closure the slot COPIES (a named one, a field
                             // read) takes its own reference; a fresh one (a
                             // call, a lambda, an element read, which the read
@@ -26336,8 +26366,11 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                             // A closure: the struct's drop releases a function
                             // field, so `H { f: f }` released f's env twice.
                             // (An array element read `fs[i]` is already
-                            // retained by the read itself.)
-                            MirType::Function { .. } if !matches!(e, ast::Expr::IndexAccess { .. }) => {
+                            // retained by the read itself, and so is a tuple
+                            // element read `t.0`.)
+                            MirType::Function { .. }
+                                if !matches!(e, ast::Expr::IndexAccess { .. }) && !is_tuple_elem_read(ctx, e) =>
+                            {
                                 Some("kryos_fn_retain")
                             }
                             _ => None,
