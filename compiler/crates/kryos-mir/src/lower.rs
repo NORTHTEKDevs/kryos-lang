@@ -345,6 +345,13 @@ pub struct LoweringContext {
     /// which the statement-end pass never reaches on that path (1.4.1 leak
     /// try_early_exit).
     stmt_frames: Vec<(u64, u32, usize, usize)>,
+    /// (fn_serial, local) of the statement temps released on an exit path
+    /// (`drop_enclosing_stmt_temps` before a nested `return`, the `abandoned`
+    /// drops on a try body's handler edge). Those drops run only on a path
+    /// that leaves the statement, so the statement-end join pass must not read
+    /// them as an escaping use -- it did, and then skipped the normal-path drop
+    /// (every successful `?` / non-throwing try statement leaked its temps).
+    exit_path_drops: HashSet<(u64, u32)>,
     /// Locals that borrow from another local (e.g., struct field access into a new
     /// struct). These must not be dropped because the source local owns the memory.
     borrowed_locals: HashSet<u32>,
@@ -724,6 +731,7 @@ impl LoweringContext {
             cur_fn_name: String::new(),
             fn_serial: 0,
             stmt_frames: Vec::new(),
+            exit_path_drops: HashSet::new(),
             borrowed_locals: HashSet::new(),
             current_ret_ty: MirType::Void,
             current_self_type: None,
@@ -1028,7 +1036,11 @@ impl LoweringContext {
                 if let Instruction::Assign { dest, .. } = &inst {
                     exclude.push(*dest);
                 }
-                enclosing_stmt_temps(self, t.frame_start, self.stmt_frames.len(), self.locals.len(), &exclude, Some(&inst))
+                let ab = enclosing_stmt_temps(self, t.frame_start, self.stmt_frames.len(), self.locals.len(), &exclude, Some(&inst));
+                for id in &ab {
+                    self.exit_path_drops.insert((self.fn_serial, id.0));
+                }
+                ab
             }
             None => Vec::new(),
         };
@@ -7258,12 +7270,19 @@ fn drop_join_block_temps(
     // sequence.
     let spine = window_spine_blocks(ctx, start);
     let mut confined: HashSet<u32> = HashSet::new();
+    let serial = ctx.fn_serial;
     for id in cand_ids {
         let sb = &ctx.blocks[start];
+        // An exit-path release (see `exit_path_drops`) runs only on a path that
+        // leaves the statement, never before this join: not an escaping use.
+        let exit_drop = |x: &Instruction| {
+            matches!(x, Instruction::Drop { local } if *local == id && ctx.exit_path_drops.contains(&(serial, id.0)))
+        };
         let elsewhere = sb.instructions[..inst_mark].iter().any(|x| instruction_mentions_local(x, id))
             || terminator_mentions_local(&sb.terminator, id)
             || ctx.blocks[start + 1..].iter().enumerate().any(|(k, b)| {
-                (!spine.contains(&(start + 1 + k)) && b.instructions.iter().any(|x| instruction_mentions_local(x, id)))
+                (!spine.contains(&(start + 1 + k))
+                    && b.instructions.iter().any(|x| instruction_mentions_local(x, id) && !exit_drop(x)))
                     || terminator_mentions_local(&b.terminator, id)
             });
         if !elsewhere {
@@ -7310,6 +7329,7 @@ fn drop_enclosing_stmt_temps(ctx: &mut LoweringContext, ret_locals_mark: usize, 
     let hi = ctx.stmt_frames.len() - 1;
     let exclude: Vec<LocalId> = returned.map(LocalId).into_iter().collect();
     for id in enclosing_stmt_temps(ctx, 0, hi, ret_locals_mark, &exclude, None) {
+        ctx.exit_path_drops.insert((ctx.fn_serial, id.0));
         ctx.emit(Instruction::Drop { local: id });
     }
 }
@@ -7365,6 +7385,8 @@ fn enclosing_stmt_temps(
             let fresh_def = start_insts[inst_mark..].iter().any(|i| {
                 matches!(i, Instruction::Assign { dest, value } if *dest == id && match value {
                     RValue::Array(_) | RValue::StringConcat(_) => true,
+                    // `p + "zz"` on strings: a fresh concatenation.
+                    RValue::BinOp { op: MirBinOp::Add, .. } => matches!(l.ty, MirType::Str),
                     RValue::Call { func, .. } => matches!(
                         func.as_str(),
                         "kryos_array_concat_owned" | "to_string" | "kryos_string_concat"
@@ -33126,14 +33148,23 @@ fn monomorphize_impl_fn(
     let saved_bindings =
         std::mem::replace(&mut ctx.active_generic_bindings, type_map.clone());
 
-    // Lower the specialized function.
-    let mir_func = lower_function(
+    // Lower the specialized function. An instantiation at the erased
+    // placeholder (`Bx__desc___i64`, reached only from the erased copy of a
+    // trait default method) whose body calls a method `T` does not have
+    // would reference an undefined symbol and fail the link of a valid
+    // program: it gets the same panicking stub as the erased copy (1.4.1,
+    // verifier round 1 finding 5). A real instantiation resolves every call.
+    let prev_unresolved = std::mem::take(&mut ctx.erased_unresolved_call);
+    let mut mir_func = lower_function(
         ctx,
         &mangled,
         &specialized_params,
         &specialized_ret_ty,
         &template_body,
     );
+    if std::mem::replace(&mut ctx.erased_unresolved_call, prev_unresolved) {
+        stub_erased_impl_copy(&mut mir_func);
+    }
 
     // Restore the caller's function AND impl state.
     ctx.active_generic_bindings = saved_bindings;

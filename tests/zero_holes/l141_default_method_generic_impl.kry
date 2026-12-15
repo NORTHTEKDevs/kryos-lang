@@ -1,0 +1,50 @@
+// expect-out: [A3][A3] | [B7] | [A3][A3][A3][A3]
+// 1.4.1 verifier finding 5: a default trait method on a generic impl used to fail to link
+// (unresolved external sh): the erased Bx__twice copy instantiated Bx__desc with T erased.
+trait Sh {
+    fn sh(self) -> str
+}
+
+trait Desc {
+    fn desc(self) -> str
+    fn twice(self) -> str {
+        return self.desc() + self.desc()
+    }
+}
+
+struct A {
+    n: i64,
+}
+
+impl Sh for A {
+    fn sh(self) -> str {
+        return "A" + to_string(self.n)
+    }
+}
+
+struct Bx<T> {
+    v: T,
+}
+
+impl<T: Sh> Desc for Bx<T> {
+    fn desc(self) -> str {
+        return "[" + self.v.sh() + "]"
+    }
+}
+
+struct B {
+    m: i64,
+}
+impl Sh for B {
+    fn sh(self) -> str {
+        return "B" + to_string(self.m)
+    }
+}
+fn main() {
+    let a = Bx { v: A { n: 3 } }
+    println(a.twice())
+    let b = Bx { v: B { m: 7 } }
+    println(b.desc())
+    let s = a.twice()
+    println(s + a.twice())
+}
