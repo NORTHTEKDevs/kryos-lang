@@ -4594,7 +4594,7 @@ impl TypeChecker {
                         generics: self_generics,
                     })
                 } else {
-                    None
+                    builtin_impl_target(target)
                 };
 
                 self.current_self_type = impl_target_ty.clone();
@@ -7012,7 +7012,11 @@ impl TypeChecker {
                         generics: body_self_generics,
                     })
                 } else {
-                    None
+                    // `impl Num for u8`: the body's `self` is a `u8` (1.4.1
+                    // verifier round 3: it was an unbound variable, so `self as
+                    // i64` was E0100, and a method named like a builtin (`len`)
+                    // was checked as that builtin with no `self` at all, E0102).
+                    builtin_impl_target(target)
                 };
 
                 self.current_self_type = target_ty.clone();
@@ -16404,6 +16408,17 @@ impl TypeChecker {
 }
 
 // ── Public API ───────────────────────────────────────────────────────
+
+/// The type `self` has in an impl for a builtin scalar or `str`
+/// (`impl Num for u8`); `None` for any other target name.
+fn builtin_impl_target(target: &str) -> Option<Type> {
+    match target {
+        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" | "bool" | "char" | "str" => {
+            Type::from_name(target)
+        }
+        _ => None,
+    }
+}
 
 /// Type-check a module, returning all diagnostics found.
 /// True when `ty` is a type whose un-annotated closure param we want to flow

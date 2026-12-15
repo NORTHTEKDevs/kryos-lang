@@ -80,6 +80,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `lk_shared_payload_owned_elems`, `lk_struct_tuple_shared_field` and
   `lk_tuple_shared_project` matrix rows and
   `tests/zero_holes/l141_generic_impl_builtin_recv.kry`.
+- A third review round found and fixed: a `shared` handle stored directly
+  as a map value or array element is released when `map_delete`, a map
+  overwrite or `pop` removes it (it leaked with its payload on every
+  backend); a generic enum built straight into a map, array element or
+  call argument (`m[k] = Ok(..)`, `m[k] = None`, `ilen(None)`) no longer
+  leaks its box on `kryos run` / `kryos build`; inside `impl Trait for u8`
+  (or any builtin scalar or `str`) `self` has that type, so `self as i64`
+  compiles and a method named like a builtin (`len`, `abs`) can use `self`
+  (calling such a method with method syntax on a builtin receiver is still
+  E0107, as documented). Pinned by `lk_shared_container_remove`,
+  `lk_generic_enum_store_arg`, `l141_impl_builtin_self_cast` and
+  `l141_impl_builtin_named_method_self`.
+- Hardening: the standard library's `TcpStream.read`, `TlsStream.read_chunk`,
+  `File.read` and `read_stdin` read at most 16 MiB per call, like the
+  builtin `tcp_recv` (each already read "up to `n` bytes"; `read_all` and
+  `BufReader` loop), and throw on a negative size instead of allocating a
+  caller-given buffer unchecked
+  (`tests/zero_holes/l141_stdlib_read_size_negative.kry`).
 - A parameter a named function returns inside a struct, tuple, array or enum
   literal (`fn mk(t) -> W { W { t: t } }`, `Some(t)`, `[t]`, an `if` /
   `match` branch, with or without `return`) is now a copy, as it already was

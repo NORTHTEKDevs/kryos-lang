@@ -57,9 +57,10 @@
 //! driver), so lowering's own tests keep seeing lowering's output.
 //!
 //! NOT covered (they keep leaking, safely): a handle held in a tuple (a tuple
-//! of handles is never released), a map slot overwritten by a second insert
-//! under the same key, a handle in an `@copy` struct, and values reached only
-//! through a `weak` reference.
+//! of handles is never released), a handle in an `@copy` struct, and values
+//! reached only through a `weak` reference. (A map slot overwritten by a second
+//! insert under the same key, or removed by `map_delete`, and an element
+//! removed by `pop`, are released since 1.4.1 verifier round 3.)
 
 use std::collections::{HashMap, HashSet};
 
@@ -750,11 +751,21 @@ fn inst_def(
     ids: &HashSet<u32>,
     callees: &Callees,
     fn_locals: &HashMap<u32, Sig>,
+    handle_arrays: &HashSet<u32>,
 ) -> Option<(u32, DefKind)> {
     match inst {
         Instruction::Assign { dest, value } if ids.contains(&dest.0) => {
             let k = match value {
                 RValue::ArcAlloc { .. } => DefKind::Owned,
+                // `pop(xs)` over an array of handles removes the element: the
+                // reference the array owned is handed to the result (it
+                // leaked when the result was retained as a read, 1.4.1
+                // verifier round 3).
+                RValue::Call { func, args }
+                    if is_handle_pop(func, args, handle_arrays, callees) =>
+                {
+                    DefKind::Owned
+                }
                 RValue::VtableCall { .. } => DefKind::Owned,
                 // A closure typed to return a handle returns an owned one; an
                 // erased one returns whatever it was given, unretained.
@@ -787,6 +798,23 @@ fn inst_def(
         }
         _ => None,
     }
+}
+
+/// The builtin `pop` of an array of `shared` handles (not a user function of
+/// that name).
+fn is_handle_pop(func: &str, args: &[Operand], handle_arrays: &HashSet<u32>, callees: &Callees) -> bool {
+    func == "pop"
+        && !callees.fns.contains_key("pop")
+        && args.len() == 1
+        && matches!(&args[0], Operand::Local(a) if handle_arrays.contains(&a.0))
+}
+
+fn handle_array_ids(func: &MirFunction) -> HashSet<u32> {
+    func.locals
+        .iter()
+        .filter(|l| matches!(&l.ty, MirType::Array(elem, _) if matches!(elem.as_ref(), MirType::Shared(_))))
+        .map(|l| l.id.0)
+        .collect()
 }
 
 fn is_exception_check(inst: &Instruction) -> bool {
@@ -824,7 +852,7 @@ pub fn own_shared_refs(
     for func in functions.iter_mut() {
         own_shared_refs_in(func, &callees);
         release_overwritten_fields(func, struct_defs);
-        release_overwritten_elements(func);
+        release_overwritten_elements(func, &callees);
     }
 }
 
@@ -888,24 +916,38 @@ fn json_sig_fixpoint(functions: &[MirFunction], callees: &mut Callees) {
 /// that holds one, overwrite the reference the slot owned (the stored value
 /// took its own by the ordinary rule): read the old value before the store and
 /// release it after. A slot that was never written reads as 0 and releases
-/// nothing.
-fn release_overwritten_elements(func: &mut MirFunction) {
+/// nothing. A map value of a `shared` type replaced by `m[k] = h` or removed by
+/// `map_delete(m, k)` is released the same way (both leaked, 1.4.1 verifier
+/// round 3), and so is the element a statement `pop(xs)` removes, whose result
+/// nobody holds.
+fn release_overwritten_elements(func: &mut MirFunction, callees: &Callees) {
     if func.attributes.is_async {
         return;
     }
     let mut next_local = func.locals.iter().map(|l| l.id.0).max().unwrap_or(0) + 1;
     let mut new_locals: Vec<MirLocal> = Vec::new();
-    let is_handle_array = |locals: &[MirLocal], id: LocalId| {
+    let handle_arrays = handle_array_ids(func);
+    let is_handle_array = |_: &[MirLocal], id: LocalId| handle_arrays.contains(&id.0);
+    let is_handle_map = |locals: &[MirLocal], id: LocalId| {
         locals.iter().any(|l| {
             l.id == id
-                && matches!(&l.ty, MirType::Array(elem, _) if matches!(elem.as_ref(), MirType::Shared(_)))
+                && matches!(&l.ty, MirType::Map { value, .. } if matches!(value.as_ref(), MirType::Shared(_)))
         })
     };
     let is_handle = |locals: &[MirLocal], op: &Operand| match op {
         Operand::Local(id) => locals.iter().any(|l| l.id == *id && matches!(l.ty, MirType::Shared(_))),
         _ => false,
     };
+    let is_void = |locals: &[MirLocal], id: LocalId| {
+        locals.iter().any(|l| l.id == id && matches!(l.ty, MirType::Void))
+    };
     for bi in 0..func.blocks.len() {
+        // A statement `pop(xs)` (its result lands in a `void` slot): the
+        // popped handle goes to a fresh slot that is released right after.
+        let void_pop = |inst: &Instruction| {
+            matches!(inst, Instruction::Assign { dest, value: RValue::Call { func: f, args } }
+                if is_void(&func.locals, *dest) && is_handle_pop(f, args, &handle_arrays, callees))
+        };
         // The call that reads the value the store is about to replace.
         let hit = |inst: &Instruction| -> Option<RValue> {
             match inst {
@@ -918,6 +960,22 @@ fn release_overwritten_elements(func: &mut MirFunction) {
                     }),
                     _ => None,
                 },
+                Instruction::Assign {
+                    value: RValue::Call { func: f, args }, ..
+                } if matches!(
+                    f.as_str(),
+                    "kryos_map_insert" | "kryos_map_insert_str" | "kryos_map_delete" | "kryos_map_delete_str"
+                ) && args.len() >= 2 =>
+                {
+                    match &args[0] {
+                        Operand::Local(m) if is_handle_map(&func.locals, *m) => Some(RValue::Call {
+                            func: if f.ends_with("_str") { "kryos_map_get_str" } else { "kryos_map_get" }
+                                .to_string(),
+                            args: vec![Operand::Local(*m), args[1].clone()],
+                        }),
+                        _ => None,
+                    }
+                }
                 Instruction::Assign {
                     value: RValue::Call { func: f, args }, ..
                 } if f == "kryos_global_set"
@@ -933,13 +991,28 @@ fn release_overwritten_elements(func: &mut MirFunction) {
                 _ => None,
             }
         };
-        if !func.blocks[bi].instructions.iter().any(|i| hit(i).is_some()) {
+        if !func.blocks[bi].instructions.iter().any(|i| hit(i).is_some() || void_pop(i)) {
             continue;
         }
         let old = std::mem::take(&mut func.blocks[bi].instructions);
         let mut out: Vec<Instruction> = Vec::with_capacity(old.len() + 4);
         for inst in old {
-            if let Some(read_old) = hit(&inst) {
+            if void_pop(&inst) {
+                let Instruction::Assign { value, .. } = inst else { unreachable!() };
+                let popped = LocalId(next_local);
+                let sink = LocalId(next_local + 1);
+                next_local += 2;
+                new_locals.push(MirLocal { id: popped, name: None, ty: MirType::I64, mutable: false });
+                new_locals.push(MirLocal { id: sink, name: None, ty: MirType::I64, mutable: false });
+                out.push(Instruction::Assign { dest: popped, value });
+                out.push(Instruction::Assign {
+                    dest: sink,
+                    value: RValue::Call {
+                        func: "kryos_fn_release_if_ne".to_string(),
+                        args: vec![Operand::Local(popped), Operand::Constant(Constant::Int(0))],
+                    },
+                });
+            } else if let Some(read_old) = hit(&inst) {
                 let old_el = LocalId(next_local);
                 let sink = LocalId(next_local + 1);
                 next_local += 2;
@@ -1066,6 +1139,7 @@ fn own_shared_refs_in(func: &mut MirFunction, callees: &Callees) {
     if func.attributes.is_async {
         return;
     }
+    let handle_arrays = handle_array_ids(func);
     // Locals holding a function value: what their call may do with a handle.
     let fn_locals: HashMap<u32, Sig> = func
         .locals
@@ -1104,7 +1178,7 @@ fn own_shared_refs_in(func: &mut MirFunction, callees: &Callees) {
     // A parameter that the body reassigns is outside the model.
     for b in &func.blocks {
         for inst in &b.instructions {
-            if let Some((d, _)) = inst_def(inst, &ids, callees, &fn_locals) {
+            if let Some((d, _)) = inst_def(inst, &ids, callees, &fn_locals, &handle_arrays) {
                 if param_ids.contains(&d) {
                     return;
                 }
@@ -1183,7 +1257,7 @@ fn own_shared_refs_in(func: &mut MirFunction, callees: &Callees) {
                     None => uses.entry(l).or_default().push((bi, At::Inst(ii), k)),
                 }
             }
-            if let Some((l, k)) = inst_def(inst, &ids, callees, &fn_locals) {
+            if let Some((l, k)) = inst_def(inst, &ids, callees, &fn_locals, &handle_arrays) {
                 defs.entry(l).or_default().push((bi, ii, k));
             }
         }

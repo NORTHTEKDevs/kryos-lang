@@ -76,8 +76,14 @@ impl TcpStream {
         if self.closed {
             throw "net error: read on closed stream"
         }
-        let buf = alloc(max_bytes)
-        let n = kryos_tcp_recv(self.fd, buf, max_bytes)
+        // Capped like the builtin `tcp_recv` (16 MiB per call): a stream read
+        // may return fewer bytes than asked anyway (1.4.1 verifier round 3).
+        if max_bytes < 0 {
+            throw "net error: read size must not be negative"
+        }
+        let size = if max_bytes > 16777216 { 16777216 } else { max_bytes }
+        let buf = alloc(size)
+        let n = kryos_tcp_recv(self.fd, buf, size)
         if n < 0 {
             throw "net error: read failed on " + self.host + ":" + to_string(self.port)
         }
@@ -253,8 +259,13 @@ impl TlsStream {
         if self.closed {
             throw "net error: read_chunk on closed TLS stream"
         }
-        let buf = alloc(max_bytes)
-        let n = kryos_tls_recv(self.fd, buf, max_bytes)
+        // Capped like the builtin `tls_recv` (16 MiB per call).
+        if max_bytes < 0 {
+            throw "net error: read size must not be negative"
+        }
+        let size = if max_bytes > 16777216 { 16777216 } else { max_bytes }
+        let buf = alloc(size)
+        let n = kryos_tls_recv(self.fd, buf, size)
         if n <= 0 {
             return ""
         }

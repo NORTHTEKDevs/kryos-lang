@@ -51,8 +51,14 @@ impl File {
         if self.closed {
             throw "io error: read on closed file " + self.path
         }
-        let buf = alloc(n)
-        let bytes_read = kryos_file_read(self.fd, buf, n)
+        // At most 16 MiB per call, like the builtin `tcp_recv`: a read may
+        // return fewer bytes than asked anyway (1.4.1 verifier round 3).
+        if n < 0 {
+            throw "io error: read size must not be negative"
+        }
+        let size = if n > 16777216 { 16777216 } else { n }
+        let buf = alloc(size)
+        let bytes_read = kryos_file_read(self.fd, buf, size)
         if bytes_read < 0 {
             throw "io error: read failed on " + self.path
         }
@@ -249,8 +255,13 @@ fn read_line() -> str {
 
 // Read up to `n` bytes from stdin.
 fn read_stdin(n: i64) -> str {
-    let buf = alloc(n)
-    let bytes_read = kryos_stdin_read(buf, n)
+    // At most 16 MiB per call (see `File.read`).
+    if n < 0 {
+        throw "io error: read size must not be negative"
+    }
+    let size = if n > 16777216 { 16777216 } else { n }
+    let buf = alloc(size)
+    let bytes_read = kryos_stdin_read(buf, size)
     if bytes_read < 0 {
         throw "io error: stdin read failed"
     }

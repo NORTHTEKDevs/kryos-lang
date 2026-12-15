@@ -8994,6 +8994,36 @@ fn share_temp_read_tail(ctx: &mut LoweringContext, tail: &ast::Expr, result: Loc
 
 /// Is `e` an enum variant spelled as a field access (`E.C`) -- a fresh value,
 /// not a read?
+/// A generic enum constructed right at a store or argument site (`m[k] =
+/// Ok(..)`, `a[0] = None`, `f(M.Z)`) is lowered into a temp typed as the
+/// generic enum (`Result`, `Option`, `M`), which no ownership rule treats as
+/// owned: the slot's instance type (`Result___str_str`) is. Typed generic, the
+/// container store took a Cranelift compensating retain nobody released and
+/// the call argument was never dropped (a box, and its payload, per store;
+/// 1.4.1 verifier round 3). Give the fresh temp the slot's instance type --
+/// what `let r: Result<str, str> = Ok(..)` already does -- so it is shared
+/// and dropped like a non-generic enum's.
+fn retype_fresh_generic_variant(ctx: &mut LoweringContext, op: &Operand, target: &MirType) {
+    let (Operand::Local(l), MirType::Enum(inst)) = (op, target) else { return };
+    let Some(MirType::Enum(base)) =
+        ctx.locals.iter().find(|x| x.id == *l && x.name.is_none()).map(|x| x.ty.clone())
+    else {
+        return;
+    };
+    if base == *inst || !(mono_base_name(ctx, inst) == base || inst.starts_with(&format!("{base}___"))) {
+        return;
+    }
+    let fresh = ctx.current_instructions.iter().rev().any(|i| {
+        matches!(i, Instruction::Assign { dest, value: RValue::EnumVariant { .. } } if dest == l)
+    });
+    if !fresh {
+        return;
+    }
+    if let Some(x) = ctx.locals.iter_mut().find(|x| x.id == *l) {
+        x.ty = target.clone();
+    }
+}
+
 fn is_variant_expr(ctx: &LoweringContext, e: &ast::Expr) -> bool {
     matches!(e, ast::Expr::FieldAccess { object, .. }
         if matches!(object.as_ref(), ast::Expr::Identifier { name, .. }
@@ -11987,6 +12017,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 },
                                 _ => val_ty.clone(),
                             };
+                            retype_fresh_generic_variant(ctx, &val_op, &val_ty);
                             // A closure FIELD read stored into an array
                             // element (`a[i] = mkh(k).f`): the struct drop
                             // releases function fields, so the array takes
@@ -25710,6 +25741,9 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                         _ => None,
                     };
                     let operand = lower_expr_to_operand(ctx, dyn_copy.as_ref().unwrap_or(a));
+                    if let Some(pty) = param_types.as_ref().and_then(|p| p.get(i)) {
+                        retype_fresh_generic_variant(ctx, &operand, pty);
+                    }
                     // `push(xs, if c { q } else { P { .. } })`: every branch
                     // hands the hidden slot a reference of its own, which the
                     // array takes over; sharing it too left the slot's
@@ -26211,6 +26245,9 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             let mut mir_args: Vec<Operand> = vec![obj];
             for (i, a) in args.iter().enumerate() {
                 let operand = lower_expr_to_operand(ctx, a);
+                if let Some(pty) = param_types.as_ref().and_then(|p| p.get(i)) {
+                    retype_fresh_generic_variant(ctx, &operand, pty);
+                }
                 let operand = match param_types.as_ref().and_then(|p| p.get(i)) {
                     Some(target_ty) => coerce_to_dyn_if_needed(ctx, operand, target_ty, a),
                     None => operand,

@@ -1,0 +1,79 @@
+// Leak row (1.4.1 verifier round 3 finding 2): a GENERIC enum value constructed directly at a
+// container store or call argument (`m["a"] = Ok("x" + t)`, overwrite, `Err(..)` then delete,
+// `a[0] = Err(..)`, user `M.J(..)` / `M.Z`, `m[i] = Ok(i)`, `Option.None` / `None`, `ilen(None)`,
+// `mlen(M.Z)`) leaked its box (+ payload) on Cranelift (JIT + CL): the temp was typed as the
+// generic enum, which no ownership rule owns. LLVM was flat.
+use std::option::{Option, Some, None}
+use std::result::{Result, Ok, Err}
+enum M<T> {
+    J(T),
+    Z,
+}
+fn mlen(o: M<str>) -> i64 {
+    match o {
+        M.J(s) => {
+            return len(s)
+        }
+        M.Z => {
+            return 0
+        }
+    }
+}
+fn ilen(o: Option<i64>) -> i64 {
+    match o {
+        Some(s) => {
+            return s
+        }
+        None => {
+            return 1
+        }
+    }
+}
+fn rl(r: Result<str, str>) -> i64 {
+    match r {
+        Ok(s) => {
+            return len(s)
+        }
+        Err(e) => {
+            return len(e) + 10
+        }
+    }
+}
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut c = 0
+    let mut i = 0
+    while i < iters {
+        let t = to_string(i % 10)
+        let mut m: map<str, Result<str, str>> = {}
+        m["a"] = Ok("x" + t)
+        m["a"] = Ok("y" + t)
+        m["b"] = Err("z" + t)
+        map_delete(m, "b")
+        c = c + len(m)
+        let mut ra: [Result<str, str>] = [Ok("x" + t)]
+        ra[0] = Err("y" + t)
+        c = c + rl(ra[0])
+        let mut mm: map<str, M<str>> = {}
+        mm["a"] = M.J("x" + t)
+        mm["b"] = M.Z
+        c = c + len(mm)
+        let mut mi: map<i64, Result<i64, str>> = {}
+        mi[i] = Ok(i)
+        let mut mo: map<str, Option<str>> = {}
+        mo["a"] = Option.None
+        mo["b"] = Some("s" + t)
+        mo["b"] = None
+        let mut mn: map<i64, Option<i64>> = {}
+        mn[i] = None
+        mn[i] = None
+        c = c + len(mi) + len(mo) + len(mn)
+        c = c + ilen(None) + mlen(M.Z) + mlen(M.J("ab")) + rl(Err("e" + t))
+        i = i + 1
+    }
+    println(c)
+}

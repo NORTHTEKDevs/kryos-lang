@@ -1,0 +1,10 @@
+// expect-check: E0100
+// 1.4.1 verifier round 3 finding 3 guard: binding `self` to the concrete type in an impl
+// for a builtin type (`impl Num for u8`) does not loosen the cast rule for a real generic
+// parameter -- `x as i64` with `x: T` is still judged at each call (`T = str` is E0100).
+fn f<T>(x: T) -> i64 {
+    return x as i64
+}
+fn main() {
+    println(f(3) + f("s"))
+}
