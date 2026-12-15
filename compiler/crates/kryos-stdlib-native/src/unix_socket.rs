@@ -182,7 +182,9 @@ pub extern "C" fn kryos_uds_send_ks(fd: i64, data_handle: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn kryos_uds_recv_ks(fd: i64, max_bytes: i64) -> i64 {
-    let cap = if max_bytes <= 0 { 4096 } else { max_bytes as usize };
+    // 1.4.1: capped like `kryos_tcp_recv_ks` (16 MiB per call).
+    const RECV_CEILING: usize = 16 << 20;
+    let cap = if max_bytes <= 0 { 4096 } else { (max_bytes as usize).min(RECV_CEILING) };
     let mut buf = vec![0u8; cap];
     let n = kryos_uds_recv(fd, buf.as_mut_ptr(), cap);
     let n = n.max(0) as usize;

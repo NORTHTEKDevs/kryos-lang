@@ -116,7 +116,23 @@ pub fn drop_overwritten_copies(module: &mut MirModule) {
     }
     let copy_structs = module.copy_structs.clone();
     let struct_defs = module.struct_defs.clone();
+    let borrows = copy_param_borrows(module, &copy_structs, &struct_defs);
     for func in module.functions.iter_mut() {
+        let mut calls: Vec<(String, usize)> = Vec::new();
+        for b in &func.blocks {
+            for inst in &b.instructions {
+                if let Instruction::Assign { value: RValue::Call { func: f, .. }, .. } = inst {
+                    if let Some(idxs) = borrows.get(f.as_str()) {
+                        for &i in idxs {
+                            if !calls.iter().any(|(n, j)| n == f && *j == i) {
+                                calls.push((f.clone(), i));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        func.attributes.copy_borrow_calls = calls;
         copy_stored_copies(func, &copy_structs);
         let res = analyze(func, &copy_structs, &struct_defs);
         // (block, instruction, local, insert?) back to front so earlier
@@ -138,6 +154,68 @@ pub fn drop_overwritten_copies(module: &mut MirModule) {
             }
         }
     }
+}
+
+/// For every function, the indices of its `@copy` struct parameters (scalar /
+/// `str` fields only) that it merely borrows: every mention of the parameter
+/// is a scalar or `str` field read (a `str` read takes its own reference) or a
+/// drop. Such a callee keeps nothing of the argument, so the caller's owned
+/// local stays the sole owner across the call.
+fn copy_param_borrows(
+    module: &MirModule,
+    copy_structs: &HashSet<String>,
+    struct_defs: &HashMap<String, Vec<(String, MirType)>>,
+) -> HashMap<String, Vec<usize>> {
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    for f in &module.functions {
+        *seen.entry(f.name.as_str()).or_default() += 1;
+    }
+    let mut out: HashMap<String, Vec<usize>> = HashMap::new();
+    for f in &module.functions {
+        if seen.get(f.name.as_str()) != Some(&1) || f.attributes.is_async {
+            continue;
+        }
+        let mut idxs = Vec::new();
+        for (pi, p) in f.params.iter().enumerate() {
+            let Some(MirType::Struct(sn)) = f.locals.iter().find(|l| l.id == p.local).map(|l| &l.ty) else {
+                continue;
+            };
+            let Some(fields) = struct_defs.get(sn.as_str()) else { continue };
+            if !copy_structs.contains(sn.as_str()) || !fields.iter().all(|(_, t)| scalar_or_str(t)) {
+                continue;
+            }
+            let pid = p.local;
+            let borrows = f.blocks.iter().all(|b| {
+                b.instructions.iter().all(|inst| {
+                    let (defs, uses) = inst_defs_uses(inst);
+                    if defs.contains(&pid) {
+                        return false;
+                    }
+                    if !uses.contains(&pid) {
+                        return true;
+                    }
+                    match inst {
+                        Instruction::Assign { value: RValue::Field { object: Operand::Local(o), .. }, .. } => {
+                            *o == pid && uses.iter().filter(|u| **u == pid).count() == 1
+                        }
+                        Instruction::Drop { local } => *local == pid,
+                        _ => false,
+                    }
+                }) && {
+                    let mut tu = std::collections::BTreeSet::new();
+                    terminator_uses(&b.terminator, &mut tu);
+                    !tu.contains(&pid)
+                }
+            });
+            if borrows {
+                idxs.push(pi);
+            }
+        }
+        if !idxs.is_empty() {
+            out.insert(f.name.clone(), idxs);
+        }
+    }
+    out
 }
 
 /// Calls that store an argument into a container.
@@ -364,6 +442,21 @@ fn analyze(
                             if str_or_scalar_field(n, field) {
                                 ok_use = Some(o.0);
                                 evs.push((o.0, Ev::Use));
+                            }
+                        }
+                    }
+                    // An argument of a callee that only reads its fields
+                    // (`copy_borrow_calls`): a borrow, like a field read.
+                    RValue::Call { func: f, args } => {
+                        for (i, a) in args.iter().enumerate() {
+                            if let Operand::Local(o) = a {
+                                if cands.contains_key(&o.0)
+                                    && ok_use.is_none()
+                                    && func.attributes.copy_borrow_calls.iter().any(|(n, j)| n == f && *j == i)
+                                {
+                                    ok_use = Some(o.0);
+                                    evs.push((o.0, Ev::Use));
+                                }
                             }
                         }
                     }

@@ -1612,6 +1612,9 @@ impl JitCompiler {
             kryos_rt::builtins::kryos_fn_release_if_ne as *const u8,
         );
         jit_builder.symbol("kryos_arc_set_drop", kryos_rt::arc::kryos_arc_set_drop as *const u8);
+        for (name, f) in kryos_rt::arc::ARC_PAYLOAD_DROPS {
+            jit_builder.symbol(*name, *f as *const u8);
+        }
         jit_builder.symbol("kryos_arr_to_ptr", kryos_rt::builtins::kryos_arr_to_ptr as *const u8);
         jit_builder.symbol("kryos_array_null_panic", kryos_rt::array::kryos_array_null_panic as *const u8);
         jit_builder.symbol("kryos_async_current_task", kryos_rt::future::kryos_async_current_task as *const u8);
@@ -2358,6 +2361,8 @@ fn declare_runtime_builtins<M: Module>(
     // declared the callee under its bare MIR name ("str_to_ptr") and
     // finalization aborted with "can't resolve symbol str_to_ptr".
     decl!("str_to_ptr", "kryos_str_to_ptr", sig(1));
+    decl!("str_data_ptr", "kryos_str_to_ptr", sig(1));
+    decl!("str_byte_len", "kryos_string_len", sig(1));
     decl!("alloc", "kryos_alloc_bytes", sig(1));
     decl!("handle_to_str", "kryos_handle_to_str", sig(1));
     decl!("buf_to_str", "kryos_buf_to_str", sig(2));

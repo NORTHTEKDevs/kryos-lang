@@ -1,4 +1,4 @@
-//! HTTP/2 client for Kryos — backed by reqwest's blocking client.
+//! HTTP/2 client for Kryos - backed by reqwest's blocking client.
 //!
 //! The client uses ALPN to negotiate HTTP/2 automatically, falling back to
 //! HTTP/1.1 when the server doesn't support h2. A single `OnceLock` client
@@ -27,10 +27,12 @@ fn get_client() -> &'static Client {
 /// `http_request` uses: invalid UTF-8 panics, it is never replaced with U+FFFD (`.text()`) or "" (`to_str()`).
 /// A transport failure while reading the body still reads as the documented empty string.
 #[cfg(feature = "http2")]
-fn body_text(resp: reqwest::blocking::Response) -> String {
-    match resp.bytes() {
-        Ok(b) => kryos_rt::string::utf8_or_panic(&b).to_owned(),
-        Err(_) => String::new(),
+fn body_text(mut resp: reqwest::blocking::Response) -> String {
+    // 1.4.1: the body is size-capped like the plain-TCP path (the client's
+    // own timeout bounds the time); past the cap it reads as a failure.
+    match crate::bindings::read_response_capped(&mut resp, None) {
+        Some(b) => kryos_rt::string::utf8_or_panic(&b).to_owned(),
+        None => String::new(),
     }
 }
 
@@ -171,7 +173,8 @@ pub fn https_request_wire(
     }
     head.push_str("\r\n");
 
-    let body_bytes = resp.bytes().ok()?;
+    let mut resp = resp;
+    let body_bytes = crate::bindings::read_response_capped(&mut resp, None)?;
     let mut out = head.into_bytes();
     out.extend_from_slice(&body_bytes);
     Some(out)

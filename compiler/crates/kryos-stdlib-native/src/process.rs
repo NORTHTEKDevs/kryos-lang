@@ -17,7 +17,7 @@ use std::process::Command;
 /// Reads the environment variable named by `key[0..key_len]` into `val_buf`.
 ///
 /// Returns the length of the value on success (may exceed `val_buf_len` if the
-/// buffer is too small — in that case, only `val_buf_len` bytes are written).
+/// buffer is too small - in that case, only `val_buf_len` bytes are written).
 /// Returns -1 if the variable is not found; a key holding invalid UTF-8 panics loudly (finish item A4).
 #[no_mangle]
 pub extern "C" fn kryos_env_get(
@@ -255,7 +255,11 @@ pub extern "C" fn kryos_dir_walk(
                 }
             }
             *count += 1;
-            if path.is_dir() {
+            // 1.4.1: descend only into a real directory. `path.is_dir()`
+            // followed symlinks (and Windows junctions), so a link back to an
+            // ancestor walked forever. A link is listed, not followed.
+            let real_dir = entry.file_type().is_ok_and(|ft| ft.is_dir() && !ft.is_symlink());
+            if real_dir {
                 walk_recursive(&path, out_array, max, count);
             }
         }

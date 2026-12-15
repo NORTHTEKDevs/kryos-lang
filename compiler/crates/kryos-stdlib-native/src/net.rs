@@ -265,10 +265,14 @@ pub extern "C" fn kryos_tcp_send_ks(fd: i64, data_handle: i64) -> i64 {
 /// Returns a new KryosString handle containing the received bytes.
 #[no_mangle]
 pub extern "C" fn kryos_tcp_recv_ks(fd: i64, max_bytes: i64) -> i64 {
+    // 1.4.1: one `recv` never returns more than 16 MiB, whatever the caller
+    // asks for (`tcp_recv(fd, 1 << 40)` allocated the whole amount up front).
+    // A stream read may return fewer bytes than asked anyway.
+    const RECV_CEILING: usize = 16 << 20;
     let buf_len = if max_bytes <= 0 {
         4096
     } else {
-        max_bytes as usize
+        (max_bytes as usize).min(RECV_CEILING)
     };
     let mut buf = vec![0u8; buf_len];
     let n = kryos_tcp_recv(fd, buf.as_mut_ptr(), buf_len);
@@ -319,7 +323,7 @@ pub(crate) fn take_tcp_stream(fd: i64) -> Option<TcpStream> {
     with_socket_table(|table| match table.map.remove(&fd) {
         Some(SocketEntry::Stream(s)) => Some(s),
         Some(other) => {
-            // Not a stream — put it back to avoid breaking the caller
+            // Not a stream - put it back to avoid breaking the caller
             table.map.insert(fd, other);
             None
         }

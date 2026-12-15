@@ -520,6 +520,11 @@ pub extern "C" fn kryos_map_delete_str(map: i64, key: i64) -> i64 {
                 entry.key as *const crate::string::KryosString,
                 key as *const crate::string::KryosString,
             ) {
+                // The map owns its str keys (kryos_map_insert_str stores its own
+                // copy; keys() hands out retained references): release the
+                // removed one. The value is released by the caller, which
+                // knows its type (1.4.1 leak map_delete).
+                crate::string::kryos_string_free(entry.key as *mut crate::string::KryosString);
                 (*entries.add(idx)).occupied = false;
                 (*header).len -= 1;
                 // Backward-shift for string-keyed entries.
@@ -960,7 +965,7 @@ fn map_free_releasing(map: i64, key_kind: i64, value_release: &dyn Fn(i64)) {
 /// array's element kind (see `kryos_map_free_typed`'s doc comment); only
 /// meaningful when `kind == 2`, ignored otherwise (the key call site always
 /// passes 0).
-unsafe fn free_entry_slot(handle: i64, kind: i64, elem_kind: i64) {
+pub(crate) unsafe fn free_entry_slot(handle: i64, kind: i64, elem_kind: i64) {
     match kind {
         1 => crate::string::kryos_string_free(handle as *mut crate::string::KryosString),
         2 => {

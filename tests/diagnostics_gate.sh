@@ -740,6 +740,32 @@ else
     echo "  FAIL: default-body walk leaked capability state and over-rejected (rc=$rc): $out" | head -3; fail=1
 fi
 
+# 1.4.1 (verifier L3): a closure's `return` that does not fit its declared
+# `-> dyn T` named the enclosing function (`function main declared to return`).
+cat > "$TMP/closure_dyn_ret.kry" <<'KRY'
+trait T {
+    fn v(self) -> i64
+}
+struct S { n: i64 }
+impl T for S {
+    fn v(self) -> i64 {
+        return self.n
+    }
+}
+fn main() {
+    let s3 = S { n: 3 }
+    let f = || -> dyn T { return s3 }
+    println(f().v())
+}
+KRY
+out="$("$K" check "$TMP/closure_dyn_ret.kry" 2>&1)"; rc=$?
+if [ $rc -ne 0 ] && grep -q "error\[E0100\]" <<<"$out" && grep -q "closure (in \`main\`)" <<<"$out" \
+    && ! grep -q "function \`main\` declared" <<<"$out"; then
+    echo "  ok   a closure's return mismatch names the closure, not main"
+else
+    echo "  FAIL: closure return mismatch message (rc=$rc): $(grep -m1 error <<<"$out")"; fail=1
+fi
+
 if [ $fail -eq 0 ]; then
     echo "diagnostics-gate: PASS"
 else

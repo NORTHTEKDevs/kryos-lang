@@ -1802,14 +1802,27 @@ impl TypeChecker {
         if let Err(mut diag) = self.unify_no_dyn(ret, ty, sp) {
             if let Some(ref fn_name) = self.current_function_name {
                 let (e, f) = (self.engine.resolve(ret), self.engine.resolve(ty));
-                diag = Diagnostic::error(format!(
-                    "function `{fn_name}` declared to return `{e}`, but body evaluates to `{f}`"
-                ))
-                .with_code(kryos_errors::codes::E0100)
-                .with_label(sp, format!("expected `{e}`, found `{f}`"));
+                diag = Diagnostic::error(Self::return_mismatch_msg(self.lambda_depth > 0, fn_name, &e, &f))
+                    .with_code(kryos_errors::codes::E0100)
+                    .with_label(sp, format!("expected `{e}`, found `{f}`"));
             }
             self.diagnostics.push(diag);
         }
+    }
+
+    /// The E0100 text for a returned value that does not fit the declared return type. Inside a
+    /// closure it names the closure, not the enclosing function (1.4.1: `|| -> dyn T { return s }`
+    /// in `main` said "function `main` declared to return `dyn T`").
+    fn return_mismatch_msg(in_closure: bool, fn_name: &str, expected: &Type, found: &Type) -> String {
+        if !in_closure {
+            return format!("function `{fn_name}` declared to return `{expected}`, but body evaluates to `{found}`");
+        }
+        let hint = if matches!(expected, Type::DynTrait { .. }) {
+            "; a closure's return value is not boxed into `dyn`: bind it first (`let d: dyn Trait = value`) and return that"
+        } else {
+            ""
+        };
+        format!("closure (in `{fn_name}`) declared to return `{expected}`, but it returns `{found}`{hint}")
     }
 
     /// The statements that yield a body's implicit value (see `fn_tail_stmts`):
@@ -3486,6 +3499,17 @@ impl TypeChecker {
 
     /// Type-check an entire module.
     pub fn check_module(&mut self, module: &Module) {
+        USER_DIVERGER_FNS.with(|c| {
+            let mut c = c.borrow_mut();
+            c.clear();
+            for d in &module.declarations {
+                if let Decl::Function { name, .. } = d {
+                    if matches!(name.as_str(), "panic" | "exit" | "abort") {
+                        c.insert(name.clone());
+                    }
+                }
+            }
+        });
         {
             let gl: Vec<(&str, &Expr)> = module
                 .declarations
@@ -8312,9 +8336,7 @@ impl TypeChecker {
                     if let Err(mut diag) = unified {
                         // Enhance error message with function context.
                         if let Some(ref fn_name) = self.current_function_name {
-                            let msg = format!(
-                                "function `{fn_name}` declared to return `{expected}`, but body evaluates to `{ret_ty}`"
-                            );
+                            let msg = Self::return_mismatch_msg(self.lambda_depth > 0, fn_name, &expected, &ret_ty);
                             diag = Diagnostic::error(msg)
                                 .with_code(kryos_errors::codes::E0100)
                                 .with_label(
@@ -8386,7 +8408,11 @@ impl TypeChecker {
                         if args.len() == 2
                             && matches!(callee.as_ref(), Expr::Identifier { name, .. } if name == "range"));
                 // Infer the iterable type and determine element type.
-                if matches!(iterable, Expr::RangeExpr { .. }) {
+                if matches!(iterable, Expr::RangeExpr { .. })
+                    || matches!(iterable, Expr::FnCall { callee, args, .. }
+                        if args.len() == 2
+                            && matches!(callee.as_ref(), Expr::Identifier { name, .. } if name == "range"))
+                {
                     self.for_range_spans.insert(iterable.span());
                 }
                 let raw_iter_ty = self.infer_expr(iterable);
@@ -12653,13 +12679,21 @@ impl TypeChecker {
                 // (`pr(Ok("a"))` binds `T = Result<str, _>`): the MIR instantiates
                 // the callee from the argument's type, which for a constructor
                 // with an open parameter it types as the payload-less stub.
+                // 1.4.1 (leak): a `Ok(..)` / `Err(..)` argument of any function, too. Its
+                // other parameter is open, so the MIR typed the temporary as the erased
+                // stub, which the temporary-drop pass cannot release (`pr(Ok(s))` leaked
+                // the boxed struct on every call).
                 else if let Expr::Identifier { name, .. } = callee.as_ref() {
-                    if self
+                    let generic = self
                         .env
                         .lookup_function(name)
-                        .is_some_and(|sig| !sig.generic_var_ids.is_empty())
-                    {
-                        for arg in args {
+                        .is_some_and(|sig| !sig.generic_var_ids.is_empty());
+                    let result_ctor = |a: &Expr| {
+                        matches!(a, Expr::FnCall { callee, .. }
+                            if matches!(callee.as_ref(), Expr::Identifier { name, .. } if name == "Ok" || name == "Err"))
+                    };
+                    if generic || args.iter().any(result_ctor) {
+                        for arg in args.iter().filter(|a| generic || result_ctor(a)) {
                             if call_shaped(arg) {
                                 if let Some((aty, in_generic)) =
                                     self.call_types.get(&arg.span()).cloned()
@@ -13334,6 +13368,26 @@ impl TypeChecker {
                             }
                             _ => {}
                         }
+                    }
+                }
+                // 1.4.1: the builtin `range(a, b)` exists only as a `for` loop header (the
+                // lowering turns it into a counter loop); used as a value it named a function
+                // no backend defines, so the program passed `check` and failed to link.
+                if let Expr::Identifier { name: cname, .. } = callee.as_ref() {
+                    if cname == "range"
+                        && !self.for_range_spans.contains(span)
+                        && self.env.lookup_var("range").is_none()
+                        && self
+                            .env
+                            .lookup_function("range")
+                            .is_some_and(|s| s.own_cap_var == self.builtin_cap_var)
+                    {
+                        self.error_with_code(
+                            "`range(a, b)` without an import is only allowed as the iterable of a `for` loop; for an array of the values add `use std::iter::{range}`"
+                                .to_string(),
+                            *span,
+                            kryos_errors::codes::E0110,
+                        );
                     }
                 }
                 // Extract callee name for attribute checks.
@@ -20338,7 +20392,9 @@ fn expr_diverges(expr: &Expr) -> bool {
         Expr::MatchExpr { arms, .. } => {
             !arms.is_empty() && arms.iter().all(|a| expr_diverges(&a.body))
         }
-        _ => false,
+        // 1.4.1: a `panic(..)` / `exit(..)` / `abort()` arm or branch never yields a value, like
+        // `throw`, so it no longer forces the join to `void`.
+        _ => is_diverging_builtin_call(expr),
     }
 }
 
@@ -20347,10 +20403,15 @@ fn is_diverging_builtin_call(expr: &Expr) -> bool {
     matches!(expr, Expr::FnCall { callee, .. }
         if matches!(&**callee, Expr::Identifier { name, span }
             if matches!(name.as_str(), "panic" | "exit" | "abort")
+                && !USER_DIVERGER_FNS.with(|c| c.borrow().contains(name.as_str()))
                 && !LOCAL_DIVERGER_CALLS.with(|c| c.borrow().contains(&(span.file_id, span.start)))))
 }
 
 thread_local! {
+    /// `panic` / `exit` / `abort` declared as functions by the program: a user function
+    /// shadows the builtin and returns, so its call does not diverge (1.4.1).
+    static USER_DIVERGER_FNS: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
     /// Callee spans of calls to `panic` / `exit` / `abort` that name a local or parameter (a
     /// function value that returns), recorded as they are inferred (ownership round J).
     static LOCAL_DIVERGER_CALLS: std::cell::RefCell<std::collections::HashSet<(u32, u32)>> =

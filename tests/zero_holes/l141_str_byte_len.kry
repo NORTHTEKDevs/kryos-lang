@@ -1,0 +1,8 @@
+// expect-out: 3 | true | 0
+// 1.4.1 loud_str_byte_len_link: the string-view intrinsics passed `check` and failed to link.
+@capabilities(ffi)
+fn main() {
+    println(str_byte_len("abc"))
+    println(str_data_ptr("xy") != 0)
+    println(str_byte_len(""))
+}

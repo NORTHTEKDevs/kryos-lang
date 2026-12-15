@@ -17,7 +17,7 @@ static TLS_COUNTER: AtomicI64 = AtomicI64::new(5000);
 static TLS_SERVER_CFG_COUNTER: AtomicI64 = AtomicI64::new(7000);
 
 // ---------------------------------------------------------------------------
-// TLS stream enum — holds either a client or a server stream
+// TLS stream enum - holds either a client or a server stream
 // ---------------------------------------------------------------------------
 
 enum TlsStream {
@@ -328,7 +328,7 @@ pub unsafe extern "C" fn kryos_tls_accept(client_fd: i64, config_handle: i64) ->
 // These allow tls_send and tls_recv to be used as compiler builtins.
 // ---------------------------------------------------------------------------
 
-/// `tls_send(fd: i64, data: str) -> i64` — KS wrapper.
+/// `tls_send(fd: i64, data: str) -> i64` - KS wrapper.
 #[no_mangle]
 pub unsafe extern "C" fn kryos_tls_send_ks(fd: i64, data_handle: i64) -> i64 {
     let (ptr, len) = handle_to_bytes_tls(data_handle);
@@ -338,10 +338,12 @@ pub unsafe extern "C" fn kryos_tls_send_ks(fd: i64, data_handle: i64) -> i64 {
     kryos_tls_send(fd, ptr, len)
 }
 
-/// `tls_recv(fd: i64, max_bytes: i64) -> str` — KS wrapper. Returns a KryosString handle.
+/// `tls_recv(fd: i64, max_bytes: i64) -> str` - KS wrapper. Returns a KryosString handle.
 #[no_mangle]
 pub unsafe extern "C" fn kryos_tls_recv_ks(fd: i64, max_bytes: i64) -> i64 {
-    let buf_len = if max_bytes <= 0 { 4096 } else { max_bytes as usize };
+    // 1.4.1: capped like `kryos_tcp_recv_ks` (16 MiB per call).
+    const RECV_CEILING: usize = 16 << 20;
+    let buf_len = if max_bytes <= 0 { 4096 } else { (max_bytes as usize).min(RECV_CEILING) };
     let mut buf = vec![0u8; buf_len];
     let n = kryos_tls_recv(fd, buf.as_mut_ptr(), buf_len);
     let n = n.max(0) as usize;
@@ -357,7 +359,7 @@ pub unsafe extern "C" fn kryos_tls_recv_ks(fd: i64, max_bytes: i64) -> i64 {
     kryos_rt::string::kryos_string_new(buf.as_ptr(), n as i64) as i64
 }
 
-/// `tls_close(fd: i64) -> i64` — KS wrapper.
+/// `tls_close(fd: i64) -> i64` - KS wrapper.
 #[no_mangle]
 pub unsafe extern "C" fn kryos_tls_close_ks(fd: i64) -> i64 {
     kryos_tls_close(fd) as i64

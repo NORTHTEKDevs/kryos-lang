@@ -121,7 +121,13 @@ fn tuple_release_kinds(tes: &[MirType]) -> i64 {
     tes.iter().take(16).enumerate().fold(0i64, |acc, (k, t)| {
         let kind = match t {
             MirType::Str => 1,
-            MirType::Array(_, _) => 2,
+            // An array of str / arrays / maps releases its elements too.
+            MirType::Array(e, _) => match e.as_ref() {
+                MirType::Str => 5,
+                MirType::Array(_, _) => 6,
+                MirType::Map { .. } => 7,
+                _ => 2,
+            },
             MirType::Map { .. } => 3,
             MirType::Shared(_) => 4,
             _ => 0,
@@ -1123,6 +1129,13 @@ pub fn compile_module_with_options(
             &sig_i64_i64,
         )?;
         func_ids.insert("str_to_ptr".to_string(), str_to_ptr_id);
+        func_ids.insert("str_data_ptr".to_string(), str_to_ptr_id);
+        let str_byte_len_id = object_module.declare_function(
+            "kryos_string_len",
+            Linkage::Import,
+            &sig_i64_i64,
+        )?;
+        func_ids.insert("str_byte_len".to_string(), str_byte_len_id);
 
         // arr_to_ptr(arr) -> i64  (identity on the array handle; same shape)
         let arr_to_ptr_id = object_module.declare_function(
@@ -6763,6 +6776,17 @@ fn translate_rvalue<M: Module>(
                     let thunk_addr = builder.ins().func_addr(types::I64, thunk_ref);
                     builder.ins().call(set_drop_ref, &[ptr, thunk_addr]);
                 }
+            } else if let Some(thunk) = inner_ty.as_ref().and_then(kryos_mir::ir::arc_payload_drop_fn).filter(|_| {
+                let dest_name = dest.and_then(|d| translator.mir_func.locals.iter().find(|l| l.id == d)).and_then(|l| l.name.as_deref());
+                dest.is_some() && !kryos_mir::ir::arc_alloc_is_capture_box(dest_name)
+            }) {
+                // A str / array / map / closure payload: the arc owns that
+                // handle and releases it with its last reference.
+                let set_drop_ref =
+                    ensure_func_ref_with_args("kryos_arc_set_drop", builder, translator, module, 2)?;
+                let thunk_ref = ensure_func_ref_with_args(thunk, builder, translator, module, 1)?;
+                let thunk_addr = builder.ins().func_addr(types::I64, thunk_ref);
+                builder.ins().call(set_drop_ref, &[ptr, thunk_addr]);
             }
             Ok(Some(ptr))
         }
@@ -6936,34 +6960,11 @@ fn translate_rvalue<M: Module>(
             // LLVM. Each MIR call site that needs the binding to survive
             // independently (lower_match's Ident-bind, `let`/reassignment
             // "share" rules, etc.) already retains explicitly where needed.
-            let payload_mir_ty = translator
-                .enum_defs
-                .get(enum_name.as_str())
-                .and_then(|variants| variants.get(*variant_idx as usize))
-                .and_then(|variant| variant.fields.get(*field_idx as usize))
-                .cloned();
-            #[allow(clippy::single_match)]
-            match payload_mir_ty {
-                // A `shared` payload read is an ALIAS (as on the LLVM backend): the
-                // shared-handle ownership pass retains it where the bind keeps it.
-                Some(MirType::Function { .. }) => {
-                    let retain_ref = ensure_func_ref_with_args(
-                        "kryos_arc_retain",
-                        builder,
-                        translator,
-                        module,
-                        1,
-                    )?;
-                    builder.ins().call(retain_ref, &[val]);
-                }
-                // Struct/Enum payloads are malloc'd and freed with free(), not
-                // ARC. We leave the pointer shared and rely on the destructure
-                // not explicitly dropping -- the enum's own Drop will free.
-                // Reading the same enum twice from the same variant works since
-                // we no longer zero the slot; nested mutation through both
-                // aliases would clash, but Kryos doesn't expose that.
-                _ => {}
-            }
+            // Every payload read is an ALIAS, as on the LLVM backend: the MIR
+            // retains where a binding keeps it. A function payload used to be
+            // retained here too, and nothing released that reference, so a
+            // closure bound by `E.F(f) => ..` leaked with its captures on both
+            // Cranelift backends (1.4.1, leak_closure_enum_payload).
             // Widen bools back to i64 for consistency with the rest of codegen.
             let val = if cl_ty == types::I8 {
                 builder.ins().uextend(types::I64, val)

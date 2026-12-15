@@ -1,0 +1,12 @@
+// expect-out: 
+// expect-rc: 101
+// expect-err: zero
+// 1.4.1: the diverging arm still panics when taken.
+fn main() {
+    let b: i64 = 0
+    let v = match b {
+        0 => panic("zero"),
+        _ => 7,
+    }
+    println(v)
+}

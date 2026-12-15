@@ -488,7 +488,7 @@ fn stringify_node_with_table(node: &JsonNode, out: &mut String, table: &NodeTabl
         JsonNode::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         JsonNode::Number(n) => {
             if !n.is_finite() {
-                // NaN/Infinity are not representable in JSON — emit null
+                // NaN/Infinity are not representable in JSON - emit null
                 // (matching JavaScript's JSON.stringify), not a bare token.
                 out.push_str("null");
             } else if n.fract() == 0.0 && *n >= i64::MIN as f64 && *n <= i64::MAX as f64 {
@@ -643,10 +643,13 @@ pub extern "C" fn kryos_json_object(keys_handle: i64, vals_handle: i64) -> i64 {
 /// is not a live node.
 fn retain_child(table: &NodeTable, h: i64) -> i64 {
     let v = table.valid_or_zero(h);
-    if v != 0 {
-        kryos_rt::arc::kryos_arc_retain(v as *mut u8);
+    // 1.4.1: a node whose count already reached zero on another thread is
+    // still registered until its drop takes the table lock; never revive it.
+    if v != 0 && kryos_rt::arc::arc_try_retain(v as *mut u8) {
+        v
+    } else {
+        0
     }
-    v
 }
 
 /// Create a JSON array from a Kryos array of i64 JsonNode handles.

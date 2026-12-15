@@ -1,0 +1,30 @@
+// Leak row (1.4.1): a Result temporary holding a struct, passed straight to a call
+// (`pr(Ok(s))`), leaked 1 arr and 2 box per call on the JIT. Found during Task 4g.
+use std::result::{Result, Ok, Err}
+
+struct S {
+    xs: [i64],
+    name: str,
+}
+
+fn pr(r: Result<S, str>) -> i64 {
+    match r {
+        Ok(s) => { return len(s.xs) },
+        Err(e) => { return 0 - 1 },
+    }
+}
+
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 { iters = parse_int(cli_args[len(cli_args) - 1]) }
+    let mut i = 0
+    let mut total = 0
+    while i < iters {
+        let s = S { xs: [1, 2, 3], name: "n" + to_string(i) }
+        total = total + pr(Ok(s))
+        i = i + 1
+    }
+    println(to_string(total))
+    println("done")
+}

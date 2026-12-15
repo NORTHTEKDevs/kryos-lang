@@ -1,0 +1,26 @@
+// expect-out: 7 | s | 4 | 5
+// 1.4.1 loud_panic_arm_typing: a `panic` / `exit` arm or branch diverges like `throw`.
+fn pick(b: i64) -> str {
+    let s = match b {
+        0 => panic("zero"),
+        _ => "s",
+    }
+    return s
+}
+fn main() {
+    let b: i64 = 1
+    let v = match b {
+        0 => panic("zero"),
+        1 => 7,
+        _ => b,
+    }
+    println(v)
+    println(pick(3))
+    let w = if b > 5 { panic("big") } else { 4 }
+    println(w)
+    let x = match b {
+        1 => { 5 },
+        _ => { exit(3) },
+    }
+    println(x)
+}

@@ -169,6 +169,71 @@ pub fn recursive_drop_types(
 static OWNED_STRUCTS: std::sync::RwLock<Option<std::collections::HashSet<String>>> =
     std::sync::RwLock::new(None);
 
+/// The kryos-rt drop thunk (`kryos_arc_drop_*`) a `shared` block registers when
+/// its 8-byte payload slot holds a heap handle of type `ty`; None when the
+/// payload is a scalar or is released another way (a struct / enum box has its
+/// own `__kryos_arc_drop_<T>`). Both codegens call it at `RValue::ArcAlloc`.
+/// A closure capture box (`__capbox_N` / `__capvar_N`) is an ArcAlloc too, but
+/// it holds the captured variable's value without owning it: no payload drop.
+pub fn arc_alloc_is_capture_box(dest_name: Option<&str>) -> bool {
+    dest_name.is_some_and(|n| n.starts_with("__capbox_") || n.starts_with("__capvar_"))
+}
+
+/// Every name `arc_payload_drop_fn` can return (the LLVM module declares them).
+pub const ARC_PAYLOAD_DROP_FNS: &[&str] = &[
+    "kryos_arc_drop_str",
+    "kryos_arc_drop_arc",
+    "kryos_arc_drop_arr",
+    "kryos_arc_drop_arr_str",
+    "kryos_arc_drop_arr_arr",
+    "kryos_arc_drop_arr_map",
+    "kryos_arc_drop_arr_arc",
+    "kryos_arc_drop_map_ii",
+    "kryos_arc_drop_map_is",
+    "kryos_arc_drop_map_ia",
+    "kryos_arc_drop_map_im",
+    "kryos_arc_drop_map_if",
+    "kryos_arc_drop_map_si",
+    "kryos_arc_drop_map_ss",
+    "kryos_arc_drop_map_sa",
+    "kryos_arc_drop_map_sm",
+    "kryos_arc_drop_map_sf",
+];
+
+pub fn arc_payload_drop_fn(ty: &MirType) -> Option<&'static str> {
+    let elem_kind = |t: &MirType| match t {
+        MirType::Str => 's',
+        MirType::Array(..) => 'a',
+        MirType::Map { .. } => 'm',
+        MirType::Function { .. } | MirType::Shared(_) | MirType::DynTrait(_) => 'f',
+        _ => 'i',
+    };
+    Some(match ty {
+        MirType::Str => "kryos_arc_drop_str",
+        MirType::Function { .. } | MirType::Shared(_) | MirType::DynTrait(_) => "kryos_arc_drop_arc",
+        MirType::Array(e, _) => match elem_kind(e) {
+            's' => "kryos_arc_drop_arr_str",
+            'a' => "kryos_arc_drop_arr_arr",
+            'm' => "kryos_arc_drop_arr_map",
+            'f' => "kryos_arc_drop_arr_arc",
+            _ => "kryos_arc_drop_arr",
+        },
+        MirType::Map { key, value } => match (matches!(**key, MirType::Str), elem_kind(value)) {
+            (false, 'i') => "kryos_arc_drop_map_ii",
+            (false, 's') => "kryos_arc_drop_map_is",
+            (false, 'a') => "kryos_arc_drop_map_ia",
+            (false, 'm') => "kryos_arc_drop_map_im",
+            (false, _) => "kryos_arc_drop_map_if",
+            (true, 'i') => "kryos_arc_drop_map_si",
+            (true, 's') => "kryos_arc_drop_map_ss",
+            (true, 'a') => "kryos_arc_drop_map_sa",
+            (true, 'm') => "kryos_arc_drop_map_sm",
+            (true, _) => "kryos_arc_drop_map_sf",
+        },
+        _ => return None,
+    })
+}
+
 pub fn register_owned_structs(owned: &[String], not_owned: &[String]) {
     if let Ok(mut g) = OWNED_STRUCTS.write() {
         let set = g.get_or_insert_with(std::collections::HashSet::new);
@@ -473,6 +538,12 @@ pub struct MirAttributes {
     /// (further up the call stack) later dropped it normally, one
     /// "kryos_free: double free ... ignored" per unwound stack frame.
     pub non_owned_locals: Vec<u32>,
+    /// (callee, argument index) pairs of calls in this function whose callee
+    /// only reads scalar / `str` fields of that `@copy` struct parameter
+    /// (set by `copy_own::drop_overwritten_copies`): passing an owned `@copy`
+    /// local there is a borrow, so the caller still frees it (1.4.1 leak
+    /// copy_struct_call).
+    pub copy_borrow_calls: Vec<(String, usize)>,
 }
 
 /// A single MIR function.

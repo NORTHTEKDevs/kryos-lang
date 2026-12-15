@@ -1,0 +1,21 @@
+// expect-out: 5
+// 1.4.1 loud_impl_bound_self_field_link: the bound method called on self.v through `dyn`.
+trait Sh {
+    fn sh(self) -> i64
+}
+struct P {
+    n: i64,
+}
+impl Sh for P {
+    fn sh(self) -> i64 { return self.n }
+}
+struct Box<T> {
+    v: T,
+}
+impl<T: Sh> Sh for Box<T> {
+    fn sh(self) -> i64 { return self.v.sh() + 1 }
+}
+fn main() {
+    let d: dyn Sh = Box { v: P { n: 4 } }
+    println(d.sh())
+}

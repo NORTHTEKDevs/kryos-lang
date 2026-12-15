@@ -60,7 +60,7 @@ fn plain_mode() -> bool {
 /// Header prepended to every ARC-managed allocation.
 #[repr(C)]
 pub struct ArcHeader {
-    /// Sentinel — must equal ARC_MAGIC. Checked by retain/release to avoid
+    /// Sentinel - must equal ARC_MAGIC. Checked by retain/release to avoid
     /// touching non-ARC memory (e.g. static fn pointers wrapped as closures).
     pub magic: u64,
     /// Current reference count (starts at 1).
@@ -246,6 +246,33 @@ pub extern "C" fn kryos_arc_retain(ptr: *mut u8) {
         }
         let header = header_from_ptr(ptr);
         (*header).ref_count.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Take one more reference to the arc block `ptr` only while its count is
+/// above zero; `false` when the last reference is already gone (its drop is
+/// running or about to). A registry that can see a block between the final
+/// release and the drop unregistering it (`std::json`'s node table) uses this
+/// instead of `kryos_arc_retain`, which would revive a dying block (1.4.1).
+pub fn arc_try_retain(ptr: *mut u8) -> bool {
+    if ptr.is_null() {
+        return false;
+    }
+    unsafe {
+        if !is_arc_ptr(ptr) {
+            return false;
+        }
+        let header = header_from_ptr(ptr);
+        let mut cur = (*header).ref_count.load(Ordering::Acquire);
+        loop {
+            if cur == 0 {
+                return false;
+            }
+            match (*header).ref_count.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(now) => cur = now,
+            }
+        }
     }
 }
 
@@ -439,6 +466,69 @@ pub extern "C" fn kryos_arc_set_drop(ptr: *mut u8, drop_fn: extern "C" fn(*mut u
     }
 }
 
+/// Drop thunks for a `shared` block whose payload is one heap handle (a str,
+/// array, map, closure or another arc) stored in its 8-byte slot: the last
+/// reference releases the payload too. Without them every `shared` str / array /
+/// map / closure leaked its payload (1.4.1 leak shared_nonstruct_payload). The
+/// codegens pick the thunk from the payload's MIR type
+/// (`kryos_mir::ir::arc_payload_drop_fn`). Kinds follow `free_entry_slot`:
+/// 1 str, 2 array (element kind second), 3 map (packed key/value kinds), 5 arc.
+macro_rules! arc_payload_drop {
+    ($name:ident, $kind:expr, $elem:expr) => {
+        #[no_mangle]
+        pub extern "C" fn $name(p: *mut u8) {
+            if p.is_null() {
+                return;
+            }
+            unsafe {
+                let h = std::ptr::read_unaligned(p as *const i64);
+                if h != 0 {
+                    crate::map::free_entry_slot(h, $kind, $elem);
+                }
+            }
+        }
+    };
+}
+arc_payload_drop!(kryos_arc_drop_str, 1, 0);
+arc_payload_drop!(kryos_arc_drop_arc, 5, 0);
+arc_payload_drop!(kryos_arc_drop_arr, 2, 0);
+arc_payload_drop!(kryos_arc_drop_arr_str, 2, 1);
+arc_payload_drop!(kryos_arc_drop_arr_arr, 2, 2);
+arc_payload_drop!(kryos_arc_drop_arr_map, 2, 3);
+arc_payload_drop!(kryos_arc_drop_arr_arc, 2, 5);
+// Maps: `(key kind << 4) | value kind`, as `free_entry_slot` unpacks for kind 3.
+arc_payload_drop!(kryos_arc_drop_map_ii, 3, 0x00);
+arc_payload_drop!(kryos_arc_drop_map_is, 3, 0x01);
+arc_payload_drop!(kryos_arc_drop_map_ia, 3, 0x02);
+arc_payload_drop!(kryos_arc_drop_map_im, 3, 0x03);
+arc_payload_drop!(kryos_arc_drop_map_if, 3, 0x05);
+arc_payload_drop!(kryos_arc_drop_map_si, 3, 0x10);
+arc_payload_drop!(kryos_arc_drop_map_ss, 3, 0x11);
+arc_payload_drop!(kryos_arc_drop_map_sa, 3, 0x12);
+arc_payload_drop!(kryos_arc_drop_map_sm, 3, 0x13);
+arc_payload_drop!(kryos_arc_drop_map_sf, 3, 0x15);
+
+/// Every payload drop thunk above, for the JIT's symbol table.
+pub const ARC_PAYLOAD_DROPS: &[(&str, extern "C" fn(*mut u8))] = &[
+    ("kryos_arc_drop_str", kryos_arc_drop_str),
+    ("kryos_arc_drop_arc", kryos_arc_drop_arc),
+    ("kryos_arc_drop_arr", kryos_arc_drop_arr),
+    ("kryos_arc_drop_arr_str", kryos_arc_drop_arr_str),
+    ("kryos_arc_drop_arr_arr", kryos_arc_drop_arr_arr),
+    ("kryos_arc_drop_arr_map", kryos_arc_drop_arr_map),
+    ("kryos_arc_drop_arr_arc", kryos_arc_drop_arr_arc),
+    ("kryos_arc_drop_map_ii", kryos_arc_drop_map_ii),
+    ("kryos_arc_drop_map_is", kryos_arc_drop_map_is),
+    ("kryos_arc_drop_map_ia", kryos_arc_drop_map_ia),
+    ("kryos_arc_drop_map_im", kryos_arc_drop_map_im),
+    ("kryos_arc_drop_map_if", kryos_arc_drop_map_if),
+    ("kryos_arc_drop_map_si", kryos_arc_drop_map_si),
+    ("kryos_arc_drop_map_ss", kryos_arc_drop_map_ss),
+    ("kryos_arc_drop_map_sa", kryos_arc_drop_map_sa),
+    ("kryos_arc_drop_map_sm", kryos_arc_drop_map_sm),
+    ("kryos_arc_drop_map_sf", kryos_arc_drop_map_sf),
+];
+
 /// Get the current reference count of an ARC-managed object.
 ///
 /// Primarily useful for debugging and testing.
@@ -453,5 +543,35 @@ pub extern "C" fn kryos_arc_ref_count(ptr: *mut u8) -> usize {
         }
         let header = header_from_ptr(ptr);
         (*header).ref_count.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod try_retain_tests {
+    use super::*;
+
+    #[test]
+    fn try_retain_takes_a_reference_while_live() {
+        let p = kryos_arc_alloc(16, 8);
+        assert!(arc_try_retain(p));
+        assert_eq!(kryos_arc_ref_count(p), 2);
+        kryos_arc_release(p);
+        kryos_arc_release(p);
+    }
+
+    #[test]
+    fn try_retain_refuses_a_block_whose_count_reached_zero() {
+        let p = kryos_arc_alloc(16, 8);
+        // The window between the last release and the drop: count 0, block not yet freed.
+        unsafe { (*header_from_ptr(p)).ref_count.store(0, Ordering::Release) };
+        assert!(!arc_try_retain(p));
+        assert_eq!(kryos_arc_ref_count(p), 0, "a dying block was revived");
+        unsafe { (*header_from_ptr(p)).ref_count.store(1, Ordering::Release) };
+        kryos_arc_release(p);
+    }
+
+    #[test]
+    fn try_retain_refuses_null() {
+        assert!(!arc_try_retain(std::ptr::null_mut()));
     }
 }

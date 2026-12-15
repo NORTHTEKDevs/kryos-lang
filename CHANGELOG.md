@@ -16,11 +16,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Five 1.4.0 leaks are fixed on all three backends: `*r = v` through a
+  `&mut str` / array / map reference releases the old value (and the
+  statement's own temporaries); a tuple bound by `let r = match t { q => q }`
+  is released; `let hh = m.o.h` no longer keeps all of `m` alive;
+  `map_delete` releases the removed key and value; and a `shared` / `weak`
+  str, array, map or closure releases its payload with its last reference.
+  The ownership-matrix gate now also counts arc and box blocks, and every
+  remaining `tests/known_failures/leak_*` repro is a matrix row
+  (`tools/ownership_matrix/extra/lk_*.kry`) with its red legs listed in
+  `tests/ownership_matrix/EXPECTED_RED.txt`; the five fixed rows left it.
+  Neighbouring shapes are pinned by
+  `tests/zero_holes/mem_leak_batch1_variants.kry`.
+- Six more 1.4.0 leaks are fixed on all three backends: a struct copied
+  into another literal through a closure or map field (`T { f: s.f }`) no
+  longer keeps `s` alive; one statement reading a map-of-struct entry twice
+  releases the first read; a named function passed as a function value
+  releases its environment block; a field store through a map entry
+  (`ms["k"].o = ..`) releases the old field value; an enum payload holding a
+  tuple holding `[str]` / `[[T]]` / `[map]` releases the elements; and a
+  `@copy` struct passed to a function that only reads its fields is released
+  by the caller. Their matrix rows left `EXPECTED_RED.txt` and their
+  `tests/known_failures/` repros are removed.
 - A tuple `if` / `match` value passed straight to a call
   (`use_t(if c { tl } else { tl })`, or two fresh tuple literals) is
   released after the call; it leaked one tuple per execution on every
   backend. The ownership-matrix row `oa_tuple_branch_arg` is green and has
-  left `tests/ownership_matrix/EXPECTED_RED.txt` (now empty).
+  left `tests/ownership_matrix/EXPECTED_RED.txt`.
 - A parameter a named function returns inside a struct, tuple, array or enum
   literal (`fn mk(t) -> W { W { t: t } }`, `Some(t)`, `[t]`, an `if` /
   `match` branch, with or without `return`) is now a copy, as it already was
@@ -76,6 +98,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   answers `contains(2)` true while its `len()` is unchanged, and `d.set(k, v)`
   changes `d.get(k)`; keep using only the result (`s = s.add(v)`). The
   threaded form is pinned (`tests/zero_holes/swv_set_dict_thread.kry`).
+- The last six 1.4.0 leaks are fixed on all three backends, and
+  `tests/ownership_matrix/EXPECTED_RED.txt` is empty: a statement's
+  temporaries on a `?` early return and in a `try` body that throws; the
+  inner share of a nested enum pattern (`Out.W(In.X(s))`); a tuple holding an
+  enum element (LLVM now releases and shares a tuple's boxed enum element); a
+  closure bound out of an enum payload on `kryos run` / `kryos build`; and one
+  arc block per call of a closure taking a struct parameter on `--release`.
+  Also fixed: `pr(Ok(s))`, a `Result` constructor passed straight to a call,
+  leaked its boxed payload on every backend.
+- A closure returned out of an enum payload binding (`H.F(f) => return f`)
+  printed a wrong value and released a freed closure on `--release`; the
+  binding now holds its own reference on every backend
+  (`tests/zero_holes/l141_closure_enum_payload.kry`).
+- Valid programs that failed to build: `match` on a struct with an array
+  field and only a `_` arm, a trait method returning a heap-bearing struct
+  called statically, and `let s: Self = self` in a trait default method
+  (`--release`); `impl<T: Sh> Sh for Box<T>` calling the bound's method on
+  `self.v` (link error on every backend; direct and `dyn` calls both work,
+  `tests/zero_holes/l141_impl_bound_*.kry`).
+- A `panic(..)` / `exit(..)` / `abort()` arm or branch never yields a value,
+  like `throw`: `match x { 0 => panic("zero"), n => n }` and
+  `let w = if c { panic("big") } else { 4 }` take the other arms' type instead
+  of failing with `E0100` (a user function named `panic` is not treated so).
+- `range(a, b)` used as a value without `use std::iter::{range}` is `E0110`
+  naming the import instead of a link error. `str_byte_len` and
+  `str_data_ptr` link on every backend and need `ffi` in user code (`E0505`).
+- A closure's return mismatch names the closure (`closure (in `main`)`)
+  instead of the enclosing function, with a hint when the declared type is a
+  `dyn` (a closure's return value is not boxed into `dyn`).
+- Hardening: `dir_walk` does not follow symlinks or junctions (a link loop
+  ended only at the path length limit); HTTP / HTTPS responses are capped at
+  256 MiB and the request's deadline; `recv` on TCP / TLS / unix sockets caps
+  its buffer at 16 MiB; `std::json` never revives a node whose last reference
+  is gone.
 
 ## [1.4.0] - 2026-12-13 - PUBLIC PREVIEW
 
