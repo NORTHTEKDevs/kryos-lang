@@ -240,7 +240,56 @@ pub const ARC_PAYLOAD_DROP_FNS: &[&str] = &[
     "kryos_arc_drop_map_sf",
 ];
 
+/// An element the flat `kryos_arc_drop_*` thunks release completely: a
+/// scalar, a str, or an arc (closure / `shared` / `dyn`). Any other element
+/// (a nested array or map, a tuple, a struct, an enum) owns memory those
+/// thunks never reach.
+fn arc_payload_flat_elem(t: &MirType) -> bool {
+    matches!(
+        t,
+        MirType::I8
+            | MirType::I16
+            | MirType::I32
+            | MirType::I64
+            | MirType::U8
+            | MirType::U16
+            | MirType::U32
+            | MirType::U64
+            | MirType::F32
+            | MirType::F64
+            | MirType::Bool
+            | MirType::Char
+            | MirType::Str
+            | MirType::Function { .. }
+            | MirType::Shared(_)
+            | MirType::DynTrait(_)
+    )
+}
+
+/// The backend-emitted typed drop (`__kryos_arc_tdrop_<hash>`) of a `shared`
+/// array / map payload whose elements own memory: it releases the payload
+/// handle the way a local of that type is dropped (1.4.1 verifier round 2:
+/// `shared([["a"]])`, `shared([(s, 1)])`, `shared([S {..}])`, `shared(m)` of a
+/// map of tuples / structs / arrays leaked the elements). Named by an FNV-1a
+/// hash of the type, like `mapval_tuple_drop_name`.
+pub fn arc_payload_typed_drop(ty: &MirType) -> Option<String> {
+    let typed = match ty {
+        MirType::Array(e, _) => !arc_payload_flat_elem(e),
+        MirType::Map { value, .. } => !arc_payload_flat_elem(value),
+        _ => false,
+    };
+    typed.then(|| {
+        let h = format!("{ty:?}")
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+        format!("__kryos_arc_tdrop_{h:016x}")
+    })
+}
+
 pub fn arc_payload_drop_fn(ty: &MirType) -> Option<&'static str> {
+    if arc_payload_typed_drop(ty).is_some() {
+        return None;
+    }
     let elem_kind = |t: &MirType| match t {
         MirType::Str => 's',
         MirType::Array(..) => 'a',

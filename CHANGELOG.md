@@ -51,6 +51,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   released after the call; it leaked one tuple per execution on every
   backend. The ownership-matrix row `oa_tuple_branch_arg` is green and has
   left `tests/ownership_matrix/EXPECTED_RED.txt`.
+- Leaks and a link failure found by the 1.4.1 adversarial review are fixed
+  on all three backends: a `try` block's success path released its
+  temporaries only on the error path; an `Err(..)` str temporary leaked; a
+  trait default method on a generic impl (`impl<T: Sh> Desc for Bx<T>`)
+  failed to link or called a stub; enum, closure and `shared` elements of a
+  tuple stored in a map, array, struct field or enum payload were never
+  released (nor was a closure read back out with `t.0`); a bare nullary
+  variant (`F.C`) leaked a box on `kryos build`; and a map whose values are
+  tuples holding `str` + scalars, arrays, maps or `shared` handles did not
+  release them when the map was freed or an entry was overwritten. Pinned
+  by the `lk_try_success_path`, `lk_tuple_*`, `lk_enum_nullary` and
+  `lk_map_tuple_*` ownership-matrix rows and
+  `tests/zero_holes/l141_default_method_generic_impl.kry`.
+- A second review round found and fixed more on all three backends:
+  `map_delete` now releases a removed tuple value; a `throw` releases the
+  temporaries of its message expression (`throw "b" + to_string(i)` leaked
+  one str per throw); a `shared` array or map whose elements own memory
+  (`shared([[str]])`, `shared([S])`, `shared(map<i64, S>)`, ..) releases
+  them with its last reference; a struct field holding a tuple with a
+  `shared` handle is released at scope end; `mk().1` on a temporary tuple
+  releases the temporary; and a generic impl whose method calls a trait
+  method on a builtin type parameter (`impl<T: Sh> Desc for Bx<T>` with
+  `impl Sh for i64`) runs instead of hitting an internal "not supported"
+  panic (a regression from the previous fix), and a generic function
+  calling such a method links on `kryos build`. Pinned by the
+  `lk_map_delete_tuple`, `lk_throw_msg_operand_temp`,
+  `lk_shared_payload_owned_elems`, `lk_struct_tuple_shared_field` and
+  `lk_tuple_shared_project` matrix rows and
+  `tests/zero_holes/l141_generic_impl_builtin_recv.kry`.
 - A parameter a named function returns inside a struct, tuple, array or enum
   literal (`fn mk(t) -> W { W { t: t } }`, `Some(t)`, `[t]`, an `if` /
   `match` branch, with or without `return`) is now a copy, as it already was

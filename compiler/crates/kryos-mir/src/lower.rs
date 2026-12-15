@@ -8033,10 +8033,19 @@ fn drop_unescaped_str_temps_window(
                     // `let (a, b) = ..` destructure).
                     RValue::Field { object, field } if mentions(object, id) => {
                         let ety = field.parse::<usize>().ok().and_then(|i| elem_tys.get(i));
-                        // A closure element too (`retain_for_ty`, 1.4.1).
+                        // A closure element too (`retain_for_ty`, 1.4.1), and
+                        // a `shared` one: `shared_own` retains every handle
+                        // read out of a field (`mk(i).1.v` leaked the whole
+                        // temp, 1.4.1 verifier round 2).
                         let readable = ety.is_some_and(|t| {
-                            matches!(t, MirType::Str | MirType::Array(_, _) | MirType::Map { .. } | MirType::Function { .. })
-                                || is_copy_type(ctx, t)
+                            matches!(
+                                t,
+                                MirType::Str
+                                    | MirType::Array(_, _)
+                                    | MirType::Map { .. }
+                                    | MirType::Function { .. }
+                                    | MirType::Shared(_)
+                            ) || is_copy_type(ctx, t)
                         });
                         let dropped_here = ctx.current_instructions[inst_mark..]
                             .iter()
@@ -12052,22 +12061,8 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             // the flat kinds (its own strings leaked on every
                             // overwrite, 1.4.1), so such a tuple takes the
                             // typed `DropIfNe` release below instead.
-                            let tuple_kinds = match (&obj_ty, &val_ty) {
-                                (MirType::Map { .. }, MirType::Tuple(tes))
-                                    if tes.len() <= 16
-                                        && tes.iter().all(|t| matches!(t, MirType::Str | MirType::I64 | MirType::F64)) =>
-                                {
-                                    let k = tes.iter().enumerate().fold(0i64, |acc, (i, t)| {
-                                        let kd = match t {
-                                            MirType::Str => 1,
-                                            MirType::Array(..) => 2,
-                                            MirType::Map { .. } => 3,
-                                            _ => 0,
-                                        };
-                                        acc | (kd << (i * 4))
-                                    });
-                                    if k != 0 { Some(k) } else { None }
-                                }
+                            let tuple_kinds = match &obj_ty {
+                                MirType::Map { .. } => map_tuple_flat_kinds(&val_ty),
                                 _ => None,
                             };
                             let (map_op_tuple, key_op_tuple) = if tuple_kinds.is_some() {
@@ -13499,6 +13494,9 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
             // throw site. A single-operand StringConcat reuses the backends'
             // type-aware to_string dispatch (the same path as `"{x}"`).
             let throw_ty = infer_expr_type(ctx, expr);
+            let (thr_inst_mark, thr_block_mark, thr_locals_mark) =
+                (ctx.current_instructions.len(), ctx.next_block, ctx.locals.len());
+            let thr_partial_before = ctx.partial_moved_locals.clone();
             let raw = lower_expr_to_operand(ctx, expr);
             let val = if throw_ty == MirType::Str {
                 raw
@@ -13553,6 +13551,15 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                 });
                 }
             }
+            // The message expression's own temporaries (the `to_string(i)` of
+            // `throw "b" + to_string(i)`): the statement-end temp drop never
+            // runs on a throw, so each one leaked per throw (1.4.1 verifier
+            // round 2). Released like a `return` expression's, the message
+            // itself excluded (the Err / the runtime copy owns it).
+            let msg_id = match &val {
+                Operand::Local(l) => Some(l.0),
+                _ => None,
+            };
             if let Some(ref target) = ctx.try_catch_target {
                 // Inside a try block: store Result::Err into the try/catch
                 // result local and jump to the tag-check block.
@@ -13572,6 +13579,14 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                         fields: vec![val],
                     },
                 });
+                drop_unescaped_str_temps(
+                    ctx,
+                    thr_inst_mark,
+                    thr_block_mark,
+                    thr_locals_mark,
+                    &thr_partial_before,
+                    msg_id,
+                );
                 for d in ctx.unwind_drop_list(scope_start, iter_start, None) {
                     ctx.emit_unwind_release(d, "throw-in-try-unwind");
                 }
@@ -13596,6 +13611,16 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                         args: vec![val.clone()],
                     },
                 });
+                drop_unescaped_str_temps(
+                    ctx,
+                    thr_inst_mark,
+                    thr_block_mark,
+                    thr_locals_mark,
+                    &thr_partial_before,
+                    msg_id,
+                );
+                // ... and those of the statements enclosing it, as a `return`.
+                drop_enclosing_stmt_temps(ctx, thr_locals_mark, msg_id);
                 // This `throw` leaves the function through the Return below, a
                 // path no codegen unwind check sees (that check only runs after
                 // a CALL that left an exception pending). So the throw releases,
@@ -19631,6 +19656,12 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
                     }
                 }
             }
+            // A builtin receiver's impl method (`i64__sh`, see builtin_recv_method).
+            if let Some(m) = builtin_recv_method(ctx, &obj_ty, method) {
+                if let Some(ret_ty) = ctx.func_ret_types.get(&m) {
+                    return ret_ty.clone();
+                }
+            }
             // Try mangled name first (TypeName__method), then bare method name.
             if let Some(type_name) = infer_type_name_with(ctx, object, obj_ty.clone()) {
                 // A generic INSTANCE method whose return type CONSTRUCTS a
@@ -25460,6 +25491,51 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                             MirType::Function { .. } => Some("kryos_fn_release_if_ne"),
                             t => release_if_ne_fn(t),
                         };
+                        // A tuple value: the same release an overwrite of the
+                        // slot uses (`m[k] = (..)` below) -- the flat kinds, or
+                        // the typed DropIfNe (`__kryos_mapval_tdrop_*` layout).
+                        // Every removed tuple leaked (1.4.1 verifier round 2).
+                        let flat = map_tuple_flat_kinds(&vty);
+                        let typed_tuple = flat.is_none()
+                            && matches!(vty, MirType::Tuple(_))
+                            && tuple_array_elem_releasable(&vty);
+                        if flat.is_some() || typed_tuple {
+                            let get_fn = if key_is_str { "kryos_map_get_str" } else { "kryos_map_get" };
+                            let old = ctx.alloc_temp(MirType::I64);
+                            ctx.emit(Instruction::Assign {
+                                dest: old,
+                                value: RValue::Call { func: get_fn.to_string(), args: mir_args.clone() },
+                            });
+                            let res = ctx.alloc_local(None, obj_ty.clone(), true);
+                            ctx.emit(Instruction::Assign {
+                                dest: res,
+                                value: RValue::Call { func: rt.to_string(), args: mir_args },
+                            });
+                            if let Some(kinds) = flat {
+                                let sink = ctx.alloc_temp(MirType::I64);
+                                ctx.emit(Instruction::Assign {
+                                    dest: sink,
+                                    value: RValue::Call {
+                                        func: "kryos_tuple_handle_release_if_ne".to_string(),
+                                        args: vec![
+                                            Operand::Local(old),
+                                            Operand::Constant(Constant::Int(0)),
+                                            Operand::Constant(Constant::Int(kinds)),
+                                        ],
+                                    },
+                                });
+                            } else {
+                                let retained_by_store = !is_owned_value_ty(ctx, &vty);
+                                ctx.emit(Instruction::DropIfNe {
+                                    old,
+                                    new: Operand::Constant(Constant::Int(0)),
+                                    ty: vty,
+                                    retained_by_store,
+                                    via_map: true,
+                                });
+                            }
+                            return RValue::Use(Operand::Local(res));
+                        }
                         if rel.is_some() || owned_box {
                             let get_fn = if key_is_str { "kryos_map_get_str" } else { "kryos_map_get" };
                             let old = ctx.alloc_local(None, if owned_box { MirType::I64 } else { vty.clone() }, true);
@@ -26108,7 +26184,14 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     })
                     .unwrap_or_else(|| method.clone())
             } else {
-                method.clone()
+                // A builtin receiver (`impl Sh for i64` reached through a
+                // generic bound, `self.v.sh()` at T = i64 / str): the checker
+                // only lets such a call through a type parameter, and its
+                // instantiation names the impl as `i64__sh`. Without this the
+                // call stayed a bare `sh` (link error, or the erased-copy stub
+                // panic of 48e59b8b on a real instantiation).
+                let oty = infer_expr_type(ctx, object);
+                builtin_recv_method(ctx, &oty, method).unwrap_or_else(|| method.clone())
             };
             if func_name == *method
                 && !ctx.current_impl_generics.is_empty()
@@ -26546,6 +26629,16 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                         .struct_defs
                         .get(sn.as_str())
                         .and_then(|fs| fs.iter().find(|(n, _)| n == field.as_str()).map(|(_, t)| t.clone())),
+                    // `h.t.1` of a struct's tuple field: a str / array / map /
+                    // closure / `shared` element read is retained (the reader
+                    // owns its reference), so `h.t`'s mark must not suppress
+                    // `h`'s drop either (1.4.1 verifier round 2: a tuple field
+                    // holding a `shared` handle leaked `h` whole).
+                    MirType::Tuple(es) => field
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|i| es.get(i).cloned())
+                        .map(|t| if matches!(t, MirType::Function { .. } | MirType::Shared(_)) { MirType::Str } else { t }),
                     _ => None,
                 };
                 matches!(root, ast::Expr::Identifier { .. })
@@ -33356,6 +33449,47 @@ fn substitute_type_expr(ty: &ast::TypeExpr, type_map: &HashMap<String, MirType>)
         ast::TypeExpr::DynTrait { .. } => ty.clone(),
         ast::TypeExpr::Inferred { .. } => ty.clone(),
     }
+}
+
+/// The `kryos_tuple_handle_release_if_ne` kinds of a tuple MAP value whose
+/// elements are each one flat 8-byte slot (str / i64 / f64, 4 bits per
+/// element), or None when the typed `DropIfNe` release must handle it.
+fn map_tuple_flat_kinds(vty: &MirType) -> Option<i64> {
+    let MirType::Tuple(tes) = vty else { return None };
+    if tes.len() > 16 || !tes.iter().all(|t| matches!(t, MirType::Str | MirType::I64 | MirType::F64)) {
+        return None;
+    }
+    let k = tes
+        .iter()
+        .enumerate()
+        .fold(0i64, |acc, (i, t)| acc | (i64::from(matches!(t, MirType::Str)) << (i * 4)));
+    (k != 0).then_some(k)
+}
+
+/// The impl method (`i64__sh`) of a builtin-typed receiver, if the program
+/// declares one. Method syntax reaches it only through a type parameter
+/// (`self.v.sh()` at T = i64); `infer_type_name` names only structs/enums.
+fn builtin_recv_method(ctx: &LoweringContext, oty: &MirType, method: &str) -> Option<String> {
+    let prim = matches!(
+        oty,
+        MirType::I8
+            | MirType::I16
+            | MirType::I32
+            | MirType::I64
+            | MirType::U8
+            | MirType::U16
+            | MirType::U32
+            | MirType::U64
+            | MirType::F32
+            | MirType::F64
+            | MirType::Bool
+            | MirType::Char
+            | MirType::Str
+    );
+    if !prim {
+        return None;
+    }
+    ctx.method_owners.get(&(mir_type_to_name(oty), method.to_string())).cloned()
 }
 
 /// Convert a MirType to a simple type name string for TypeExpr substitution.

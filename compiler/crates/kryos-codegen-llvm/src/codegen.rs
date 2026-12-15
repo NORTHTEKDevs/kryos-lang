@@ -2963,6 +2963,31 @@ impl LlvmCodegen {
         while let Some(i) = self.mapval_tuple_drops.iter().position(|(_, _, done)| !done) {
             self.mapval_tuple_drops[i].2 = true;
             let (name, ty) = (self.mapval_tuple_drops[i].0.clone(), self.mapval_tuple_drops[i].1.clone());
+            // A `shared` array / map payload's typed drop
+            // (`kryos_mir::ir::arc_payload_typed_drop`): run by the arc's last
+            // release, it drops the handle in the 8-byte slot the way a local
+            // of that type is dropped; the arc frees the block itself.
+            if let MirType::Shared(payload) = &ty {
+                self.emit_line(&format!("define internal void @{name}(ptr %ptr) {{"));
+                self.emit_line("entry:");
+                match payload.as_ref() {
+                    MirType::Array(e, _) => {
+                        self.emit_line("  %h = load ptr, ptr %ptr");
+                        let e = e.as_ref().clone();
+                        self.emit_array_drop("%h", &e, &dummy);
+                    }
+                    MirType::Map { key, value } => {
+                        self.emit_line("  %h = load i64, ptr %ptr");
+                        let (k, v) = (key.as_ref().clone(), value.as_ref().clone());
+                        self.emit_map_free("%h", &k, &v);
+                    }
+                    _ => {}
+                }
+                self.emit_line("  ret void");
+                self.emit_line("}");
+                self.emit_blank();
+                continue;
+            }
             let MirType::Tuple(tes) = &ty else { continue };
             let tty = self.sig_ty_to_llvm(&ty);
             self.emit_line(&format!("define internal void @{name}(ptr %ptr) {{"));
@@ -8884,7 +8909,19 @@ impl LlvmCodegen {
                     if let Operand::Local(inner_id) = inner {
                         let inner_mir = func.locals.iter().find(|l| l.id == *inner_id).map(|l| l.ty.clone());
                         let dest_name = func.locals.iter().find(|l| l.id == dest).and_then(|l| l.name.as_deref());
-                        if let Some(thunk) = inner_mir.as_ref().and_then(kryos_mir::ir::arc_payload_drop_fn) {
+                        let thunk = inner_mir.as_ref().and_then(|t| {
+                            kryos_mir::ir::arc_payload_drop_fn(t).map(str::to_string).or_else(|| {
+                                // An array / map payload whose elements own
+                                // memory: its typed drop helper (emitted with
+                                // the map tuple-value drops).
+                                let name = kryos_mir::ir::arc_payload_typed_drop(t)?;
+                                if !self.mapval_tuple_drops.iter().any(|(n, _, _)| *n == name) {
+                                    self.mapval_tuple_drops.push((name.clone(), MirType::Shared(Box::new(t.clone())), false));
+                                }
+                                Some(name)
+                            })
+                        });
+                        if let Some(thunk) = thunk {
                             if !kryos_mir::ir::arc_alloc_is_capture_box(dest_name) {
                                 self.emit_line(&format!(
                                     "  call void @kryos_arc_set_drop(ptr {target_name}, ptr @{thunk})"

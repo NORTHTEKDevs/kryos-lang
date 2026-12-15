@@ -1,0 +1,34 @@
+// Leak row (1.4.1 verifier round 2): `map_delete` on a map whose VALUE is a tuple leaked the
+// removed tuple on every backend (`(str, str)`, `(str, i64)` with an int key, `(R, str)` with an
+// enum element, and the `m = map_delete(m, k)` form). Overwrite and map free already released it.
+enum R {
+    B(str),
+    Z,
+}
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < iters {
+        let mut a: map<str, (str, str)> = {}
+        a["b"] = ("q" + to_string(i), "z" + to_string(i))
+        a["c"] = ("k", "v")
+        map_delete(a, "b")
+        map_delete(a, "nope")
+        let mut b: map<i64, (str, i64)> = {}
+        b[i] = ("q" + to_string(i), i)
+        b = map_delete(b, i)
+        let mut c: map<str, (R, str)> = {}
+        c["b"] = (R.B("q" + to_string(i)), "z" + to_string(i))
+        c["z"] = (R.Z, "z")
+        map_delete(c, "b")
+        map_delete(c, "z")
+        acc = acc + len(a) + len(b) + len(c)
+        i = i + 1
+    }
+    println(acc)
+}

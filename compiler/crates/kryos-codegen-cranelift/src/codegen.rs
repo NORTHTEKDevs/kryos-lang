@@ -636,6 +636,7 @@ pub fn compile_module_with_options(
     let rec_drop_types = kryos_mir::ir::recursive_drop_types(&module.struct_defs, &module.enum_defs);
     let mut arc_drop_ids: Vec<(String, FuncId)> = Vec::new();
     let mut map_tuple_drop_ids: Vec<(MirType, FuncId)> = Vec::new();
+    let mut arc_typed_drop_ids: Vec<(MirType, FuncId)> = Vec::new();
     {
         let call_conv = object_module.isa().default_call_conv();
         let has_heap_fields = |fields: &[(String, MirType)]| -> bool {
@@ -759,6 +760,33 @@ pub fn compile_module_with_options(
             let id = object_module.declare_function(&name, Linkage::Local, &sig)?;
             func_ids.insert(name, id);
             map_tuple_drop_ids.push((t, id));
+        }
+        // A `shared` array / map payload whose elements own memory
+        // (`kryos_mir::ir::arc_payload_typed_drop`): one typed drop per
+        // payload type an `arc_alloc` stores, registered as the arc's drop.
+        let mut payloads: Vec<(String, MirType)> = Vec::new();
+        for f in &module.functions {
+            for b in &f.blocks {
+                for inst in &b.instructions {
+                    let Instruction::Assign { value: RValue::ArcAlloc { inner: Operand::Local(id) }, .. } = inst else {
+                        continue;
+                    };
+                    let Some(t) = f.locals.iter().find(|l| l.id == *id).map(|l| &l.ty) else { continue };
+                    if let Some(name) = kryos_mir::ir::arc_payload_typed_drop(t) {
+                        if !payloads.iter().any(|(n, _)| *n == name) {
+                            payloads.push((name, t.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        payloads.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, t) in payloads {
+            let mut sig = Signature::new(call_conv);
+            sig.params.push(AbiParam::new(types::I64)); // arc user ptr
+            let id = object_module.declare_function(&name, Linkage::Local, &sig)?;
+            func_ids.insert(name, id);
+            arc_typed_drop_ids.push((t, id));
         }
     }
 
@@ -2737,6 +2765,51 @@ pub fn compile_module_with_options(
                 exc_slots: HashMap::new(),
             };
             emit_drop_for_value(val, tuple_ty, &mut builder, &mut tr, &mut object_module)?;
+            builder.ins().return_(&[]);
+            builder.seal_all_blocks();
+            builder.finalize();
+        }
+        let mut ctx = Context::for_function(cl_func);
+        object_module
+            .define_function(*helper_id, &mut ctx)
+            .map_err(CodegenError::Module)?;
+    }
+
+    // `shared` array / map payload typed drops: the handle in the arc's slot,
+    // released the way a local of that type is (the arc frees the block).
+    for (payload_ty, helper_id) in &arc_typed_drop_ids {
+        let mut sig = Signature::new(object_module.isa().default_call_conv());
+        sig.params.push(AbiParam::new(types::I64));
+        let mut cl_func = Function::with_name_signature(UserFuncName::user(0, helper_id.as_u32()), sig);
+        {
+            let mut builder = FunctionBuilder::new(&mut cl_func, &mut fb_ctx);
+            let entry = builder.create_block();
+            builder.append_block_params_for_function_params(entry);
+            builder.switch_to_block(entry);
+            let slot = builder.block_params(entry)[0];
+            let val = builder.ins().load(types::I64, MemFlags::new(), slot, 0);
+            let helper_fn = dummy_helper_fn("arc_payload");
+            let mut tr = FuncTranslator {
+                mir_func: &helper_fn,
+                variables: HashMap::new(),
+                blocks: HashMap::new(),
+                func_refs: HashMap::new(),
+                func_ids: &func_ids,
+                string_counter: &mut global_str_counter,
+                string_constants: &mut global_string_constants,
+                struct_defs: &module.struct_defs,
+                enum_defs: &module.enum_defs,
+                borrow_slots: HashMap::new(),
+                mir_module_trait_methods: &module.trait_vtables,
+                next_is_mir_exc_check: false,
+                copy_structs: &module.copy_structs,
+                user_func_names: &user_func_names,
+                closure_needs_lock: &closure_needs_lock_set,
+                owned_copy_locals: HashSet::new(),
+                exc_exit_block: None,
+                exc_slots: HashMap::new(),
+            };
+            emit_drop_for_value(val, payload_ty, &mut builder, &mut tr, &mut object_module)?;
             builder.ins().return_(&[]);
             builder.seal_all_blocks();
             builder.finalize();
@@ -6849,10 +6922,20 @@ fn translate_rvalue<M: Module>(
                     let thunk_addr = builder.ins().func_addr(types::I64, thunk_ref);
                     builder.ins().call(set_drop_ref, &[ptr, thunk_addr]);
                 }
-            } else if let Some(thunk) = inner_ty.as_ref().and_then(kryos_mir::ir::arc_payload_drop_fn).filter(|_| {
-                let dest_name = dest.and_then(|d| translator.mir_func.locals.iter().find(|l| l.id == d)).and_then(|l| l.name.as_deref());
-                dest.is_some() && !kryos_mir::ir::arc_alloc_is_capture_box(dest_name)
-            }) {
+            } else if let Some(thunk) = inner_ty
+                .as_ref()
+                .and_then(|t| {
+                    kryos_mir::ir::arc_payload_drop_fn(t)
+                        .map(str::to_string)
+                        // An array / map payload whose elements own memory.
+                        .or_else(|| kryos_mir::ir::arc_payload_typed_drop(t).filter(|n| translator.func_ids.contains_key(n)))
+                })
+                .filter(|_| {
+                    let dest_name = dest.and_then(|d| translator.mir_func.locals.iter().find(|l| l.id == d)).and_then(|l| l.name.as_deref());
+                    dest.is_some() && !kryos_mir::ir::arc_alloc_is_capture_box(dest_name)
+                })
+            {
+                let thunk = thunk.as_str();
                 // A str / array / map / closure payload: the arc owns that
                 // handle and releases it with its last reference.
                 let set_drop_ref =
