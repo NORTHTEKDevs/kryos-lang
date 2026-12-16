@@ -1,0 +1,82 @@
+// Leak row (1.4.1 verifier round 4 finding 3, residual of round 3 finding 2): Cranelift (JIT +
+// CL) leaked the box of a generic enum built right at an argument when the callee is GENERIC
+// (`glen(None)`, `glen(Option.None)`, `mlen(M.Z)` with `fn glen<T>(o: Option<T>)`), a generic
+// impl method (`b.has(None)` on `Bx<i64>`), or a function VALUE (`f(None)`, `f(Some("c" + t))`
+// with `f = |o: Option<str>| -> i64 {..}`). LLVM was flat. The constructor temp now takes the
+// instance's parameter type, and a typed function-value argument is borrowed like a named call's.
+use std::option::{Option, Some, None}
+enum M<T> {
+    J(T),
+    Z,
+}
+struct Bx<T> {
+    v: T,
+}
+impl<T> Bx<T> {
+    fn has(self, o: Option<T>) -> i64 {
+        match o {
+            Some(x) => {
+                return 1
+            }
+            None => {
+                return 0
+            }
+        }
+    }
+}
+fn glen<T>(o: Option<T>) -> i64 {
+    match o {
+        Some(x) => {
+            return 1
+        }
+        None => {
+            return 0
+        }
+    }
+}
+fn mlen<T>(o: M<T>) -> i64 {
+    match o {
+        M.J(x) => {
+            return 1
+        }
+        M.Z => {
+            return 0
+        }
+    }
+}
+fn olen(o: Option<str>) -> i64 {
+    match o {
+        Some(s) => {
+            return len(s)
+        }
+        None => {
+            return 0
+        }
+    }
+}
+@capabilities(all)
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < iters {
+        let t = to_string(i % 10)
+        acc = acc + glen(None) + glen(Option.None) + mlen(M.Z) + glen(Some(i)) + mlen(M.J("j" + t))
+        let b = Bx { v: 5 }
+        acc = acc + b.has(Some(i)) + b.has(None)
+        let bs = Bx { v: "q" + t }
+        acc = acc + bs.has(None) + bs.has(Some("r" + t))
+        let f = |o: Option<str>| -> i64 { return olen(o) }
+        acc = acc + f(None) + f(Some("c" + t))
+        let g = |o: Option<str>| -> i64 { return olen(o) + len(t) }
+        let gs = [g]
+        let h = gs[0]
+        acc = acc + h(None) + h(Some("d" + t))
+        i = i + 1
+    }
+    println(acc)
+}

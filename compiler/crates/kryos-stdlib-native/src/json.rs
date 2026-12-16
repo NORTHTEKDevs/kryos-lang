@@ -676,6 +676,12 @@ pub extern "C" fn kryos_json_array(items_handle: i64) -> i64 {
     }
 }
 
+/// A JSON string node that takes `s` itself (no copy): the HTTP client's
+/// response body and headers.
+pub(crate) fn json_string_owned(s: String) -> i64 {
+    alloc_node(JsonNode::Str(s))
+}
+
 /// Create a JSON string node from a KryosString handle.
 #[no_mangle]
 pub extern "C" fn kryos_json_string(str_handle: i64) -> i64 {
@@ -746,23 +752,22 @@ pub extern "C" fn kryos_json_get_index(arr_handle: i64, index: i64) -> i64 {
 /// Convert a JsonNode to a Kryos string handle (for strings, stringify for others).
 #[no_mangle]
 pub extern "C" fn kryos_json_to_str(node_handle: i64) -> i64 {
-    let mut bare_string: Option<String> = None;
+    // A string node is copied once, straight into the Kryos string (it was
+    // cloned first: a whole extra copy of an HTTP body, 1.4.1 verifier round 4).
+    let mut out: Option<i64> = None;
     with_node_table(|table| {
         if let Some(node) = table.get(node_handle) {
             match node {
-                JsonNode::Str(s) => bare_string = Some(s.clone()),
+                JsonNode::Str(s) => out = Some(string_to_ks(s)),
                 _ => {
                     let mut result = String::new();
                     stringify_node_with_table(node, &mut result, table);
-                    bare_string = Some(result);
+                    out = Some(string_to_ks(&result));
                 }
             }
         }
     });
-    match bare_string {
-        Some(s) => string_to_ks(&s),
-        None => 0,
-    }
+    out.unwrap_or(0)
 }
 
 /// Convert a JsonNode number to i64 (truncates).

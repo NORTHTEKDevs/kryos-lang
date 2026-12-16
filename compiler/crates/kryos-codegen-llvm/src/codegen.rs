@@ -11804,6 +11804,27 @@ impl LlvmCodegen {
                 self.emit_line(&format!("  {tmp} = bitcast double {value} to i64"));
                 self.track_type(&tmp, "i64");
             }
+            // f32 in a uniform i64 slot (a `_dyn` vtable thunk's parameter or
+            // return, a trait object's data word): its 32 bits, zero-extended,
+            // like `double`'s bitcast. Without these arms the value went into
+            // the IR untouched (`call @f32__wide(float %u0)` with an i64 %u0)
+            // and clang rejected any program with `impl Trait for f32`
+            // (1.4.1 verifier round 4).
+            ("i64", "float") if self.actual_type(value).is_some_and(|t| t == "float") => {
+                return value.to_string();
+            }
+            ("i64", "float") => {
+                let bits = self.next_temp();
+                self.emit_line(&format!("  {bits} = trunc i64 {value} to i32"));
+                self.emit_line(&format!("  {tmp} = bitcast i32 {bits} to float"));
+                self.track_type(&tmp, "float");
+            }
+            ("float", "i64") => {
+                let bits = self.next_temp();
+                self.emit_line(&format!("  {bits} = bitcast float {value} to i32"));
+                self.emit_line(&format!("  {tmp} = zext i32 {bits} to i64"));
+                self.track_type(&tmp, "i64");
+            }
             // Integer width changes - used by `fn -> i32` returns and i32
             // arithmetic that the rest of the codegen carries as i64.
             ("i64", "i32") => {

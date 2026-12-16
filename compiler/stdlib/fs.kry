@@ -124,6 +124,7 @@ fn read_file(path: str) -> str {
     while not done {
         let n = kryos_file_read(fd, buf, chunk_size)
         if n < 0 {
+            free_bytes(buf, chunk_size)
             kryos_file_close(fd)
             throw "fs error: read failed on: " + path
         }
@@ -133,6 +134,8 @@ fn read_file(path: str) -> str {
             result = result + buf_to_str(buf, n)
         }
     }
+    // buf_to_str copies; the chunk buffer is ours (1.4.1 verifier round 4).
+    free_bytes(buf, chunk_size)
     kryos_file_close(fd)
     return result
 }
@@ -236,6 +239,7 @@ fn list_dir(path: str) -> [str] {
     let out = alloc(max * 8)
     let count = kryos_dir_list(str_to_ptr(path), len(path), out, max)
     if count < 0 {
+        free_bytes(out, max * 8)
         throw "fs error: could not list directory: " + path
     }
     let mut result = []
@@ -246,6 +250,8 @@ fn list_dir(path: str) -> [str] {
         result = push(result, handle_to_str(handle))
         i = i + 1
     }
+    // Only the handle table: the strings it pointed at are in `result`.
+    free_bytes(out, max * 8)
     return result
 }
 
@@ -259,6 +265,7 @@ fn walk_dir(path: str) -> [str] {
     let out = alloc(max * 8)
     let count = kryos_dir_walk(str_to_ptr(path), len(path), out, max)
     if count < 0 {
+        free_bytes(out, max * 8)
         throw "fs error: could not walk directory: " + path
     }
     let mut result = []
@@ -269,6 +276,7 @@ fn walk_dir(path: str) -> [str] {
         result = push(result, handle_to_str(handle))
         i = i + 1
     }
+    free_bytes(out, max * 8)
     return result
 }
 

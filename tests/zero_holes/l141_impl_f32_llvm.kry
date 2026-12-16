@@ -1,0 +1,46 @@
+// expect-out: 2 | 7 | 42 | 1
+// 1.4.1 verifier round 4 finding 4: any `impl Trait for f32` failed the LLVM build
+// (`'%u0' defined with type 'i64' but expected 'float'`), even when the f32 impl is never
+// called: the `<method>_dyn` vtable thunk passed its uniform i64 argument to the f32 method
+// unconverted. JIT and Cranelift AOT were right. f64 was fine (bitcast arm).
+trait Num {
+    fn wide(self) -> i64
+    fn twice(self) -> i64 {
+        return self.wide() * 2
+    }
+}
+impl Num for f32 {
+    fn wide(self) -> i64 {
+        return self as i64
+    }
+}
+impl Num for i64 {
+    fn wide(self) -> i64 {
+        return self
+    }
+}
+trait Seven {
+    fn seven(self) -> i64
+}
+impl Seven for f32 {
+    fn seven(self) -> i64 {
+        return 7
+    }
+}
+fn w<T: Num>(x: T) -> i64 {
+    return x.wide()
+}
+fn sv<T: Seven>(x: T) -> i64 {
+    return x.seven()
+}
+fn tw<T: Num>(x: T) -> i64 {
+    return x.twice()
+}
+fn main() {
+    let f: f32 = 2.5
+    println(w(f))
+    println(sv(f))
+    println(tw(21))
+    let g: f32 = 1.75
+    println(tw(g) - w(g))
+}

@@ -273,7 +273,8 @@ fn parse_url(url: &str) -> (String, String, u16, String) {
     )
 }
 
-fn split_status_headers_body(buf: &[u8]) -> (i64, String, Vec<u8>) {
+/// Status, header text and the byte offset where the body starts.
+fn split_status_headers_body(buf: &[u8]) -> (i64, String, usize) {
     // Find end-of-headers.
     let hdr_end = buf
         .windows(4)
@@ -298,12 +299,7 @@ fn split_status_headers_body(buf: &[u8]) -> (i64, String, Vec<u8>) {
             headers.push('\n');
         }
     }
-    let body = if hdr_end <= buf.len() {
-        buf[hdr_end..].to_vec()
-    } else {
-        Vec::new()
-    };
-    (status, headers, body)
+    (status, headers, hdr_end.min(buf.len()))
 }
 
 fn build_request(method: &str, host: &str, path: &str, headers: &str, body: &str) -> Vec<u8> {
@@ -398,13 +394,25 @@ pub extern "C" fn kryos_http_request_ks(
         None => return crate::json::kryos_json_null(),
     };
 
-    let (status, hdrs, body_bytes) = split_status_headers_body(&buf);
-    let body_str = kryos_rt::string::utf8_or_panic(&body_bytes).to_owned();
+    // The body moves from the receive buffer into its JSON node: the bytes
+    // after the head are shifted down in place and validated, never copied.
+    // Before (1.4.1 verifier round 4) the body was copied three times (a
+    // `to_vec`, a `to_owned`, a Kryos string the JSON node copied again and
+    // nobody freed): ~5x the body at peak, plus a body-sized leak per call.
+    let (status, hdrs, body_at) = split_status_headers_body(&buf);
+    let mut body = buf;
+    body.drain(..body_at);
+    // The read loop's doubling left up to 2x the body reserved; a shrink is
+    // normally done in place by the allocator.
+    body.shrink_to_fit();
+    kryos_rt::string::utf8_or_panic(&body);
+    // SAFETY: validated as UTF-8 on the line above (it panics otherwise).
+    let body_str = unsafe { String::from_utf8_unchecked(body) };
 
     // Build JSON: { status: int, headers: str, body: str }
     let status_node = crate::json::kryos_json_number(status as f64);
-    let headers_node = crate::json::kryos_json_string(str_to_handle(&hdrs));
-    let body_node = crate::json::kryos_json_string(str_to_handle(&body_str));
+    let headers_node = crate::json::json_string_owned(hdrs);
+    let body_node = crate::json::json_string_owned(body_str);
 
     let keys_handle = build_str_array(&["status", "headers", "body"]);
     let vals_handle = build_i64_array(&[status_node, headers_node, body_node]);

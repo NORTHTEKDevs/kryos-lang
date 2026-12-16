@@ -1,0 +1,26 @@
+// Leak row (1.4.1 verifier round 4 finding 1): a USER function named `pop` that returns a
+// `shared` handle, called as a statement, leaked the handle + payload on all backends (round 3
+// released only the builtin `pop` of a handle array). `let p = pop(a)` is the control.
+struct Cell {
+    v: i64,
+}
+fn pop(a: [shared Cell]) -> shared Cell {
+    return a[0]
+}
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < iters {
+        let mut a: [shared Cell] = [shared(Cell { v: i }), shared(Cell { v: 2 })]
+        pop(a)
+        let p = pop(a)
+        acc = acc + p.v + len(a) + a[0].v
+        i = i + 1
+    }
+    println(acc)
+}

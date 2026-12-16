@@ -56,13 +56,22 @@ impl File {
         if n < 0 {
             throw "io error: read size must not be negative"
         }
+        // "Up to 0 bytes" is "" (the native reader rejects a 0-byte buffer).
+        if n == 0 {
+            return ""
+        }
         let size = if n > 16777216 { 16777216 } else { n }
         let buf = alloc(size)
         let bytes_read = kryos_file_read(self.fd, buf, size)
         if bytes_read < 0 {
+            free_bytes(buf, size)
             throw "io error: read failed on " + self.path
         }
-        return buf_to_str(buf, bytes_read)
+        // buf_to_str copies the bytes; the buffer is ours to free (it
+        // leaked, 1.4.1 verifier round 4).
+        let out = buf_to_str(buf, bytes_read)
+        free_bytes(buf, size)
+        return out
     }
 
     // Read the entire file contents as a string.
@@ -78,6 +87,7 @@ impl File {
         while not done {
             let n = kryos_file_read(self.fd, buf, chunk_size)
             if n < 0 {
+                free_bytes(buf, chunk_size)
                 throw "io error: read_all failed on " + self.path
             }
             if n == 0 {
@@ -86,6 +96,7 @@ impl File {
                 result = result + buf_to_str(buf, n)
             }
         }
+        free_bytes(buf, chunk_size)
         return result
     }
 
@@ -239,9 +250,11 @@ fn read_line() -> str {
     let buf = alloc(buf_size)
     let n = kryos_stdin_read(buf, buf_size)
     if n < 0 {
+        free_bytes(buf, buf_size)
         throw "io error: stdin read failed"
     }
     let raw = buf_to_str(buf, n)
+    free_bytes(buf, buf_size)
     // Strip trailing \r\n or \n
     let raw_len = len(raw)
     if raw_len > 0 and raw[raw_len - 1] == "\n" {
@@ -259,13 +272,20 @@ fn read_stdin(n: i64) -> str {
     if n < 0 {
         throw "io error: read size must not be negative"
     }
+    // "Up to 0 bytes" is "" (the native reader rejects a 0-byte buffer).
+    if n == 0 {
+        return ""
+    }
     let size = if n > 16777216 { 16777216 } else { n }
     let buf = alloc(size)
     let bytes_read = kryos_stdin_read(buf, size)
     if bytes_read < 0 {
+        free_bytes(buf, size)
         throw "io error: stdin read failed"
     }
-    return buf_to_str(buf, bytes_read)
+    let out = buf_to_str(buf, bytes_read)
+    free_bytes(buf, size)
+    return out
 }
 
 // --- Buffered I/O -----------------------------------------------------------

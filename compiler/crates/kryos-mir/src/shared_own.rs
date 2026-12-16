@@ -60,7 +60,9 @@
 //! of handles is never released), a handle in an `@copy` struct, and values
 //! reached only through a `weak` reference. (A map slot overwritten by a second
 //! insert under the same key, or removed by `map_delete`, and an element
-//! removed by `pop`, are released since 1.4.1 verifier round 3.)
+//! removed by `pop`, are released since 1.4.1 verifier round 3; the result of a
+//! function or closure typed to return a handle, called as a statement, since
+//! round 4.)
 
 use std::collections::{HashMap, HashSet};
 
@@ -941,12 +943,31 @@ fn release_overwritten_elements(func: &mut MirFunction, callees: &Callees) {
     let is_void = |locals: &[MirLocal], id: LocalId| {
         locals.iter().any(|l| l.id == id && matches!(l.ty, MirType::Void))
     };
+    let fn_locals: HashMap<u32, Sig> = func
+        .locals
+        .iter()
+        .filter_map(|l| match &l.ty {
+            MirType::Function { params, ret } => Some((l.id.0, Sig::of_function_type(params, ret))),
+            _ => None,
+        })
+        .collect();
     for bi in 0..func.blocks.len() {
-        // A statement `pop(xs)` (its result lands in a `void` slot): the
-        // popped handle goes to a fresh slot that is released right after.
-        let void_pop = |inst: &Instruction| {
-            matches!(inst, Instruction::Assign { dest, value: RValue::Call { func: f, args } }
-                if is_void(&func.locals, *dest) && is_handle_pop(f, args, &handle_arrays, callees))
+        // A statement whose value is an owned handle nobody holds (its result
+        // lands in a `void` slot): `pop(xs)` of a handle array, a call to a
+        // function or closure typed to return a handle (`mk(i)`, `f()`). The
+        // handle goes to a fresh slot that is released right after (they
+        // leaked, 1.4.1 verifier rounds 3 and 4).
+        let void_pop = |inst: &Instruction| match inst {
+            Instruction::Assign { dest, value: RValue::Call { func: f, args } } if is_void(&func.locals, *dest) => {
+                is_handle_pop(f, args, &handle_arrays, callees)
+                    || callees.fns.get(f.as_str()).is_some_and(|sig| sig.handle_ret)
+            }
+            Instruction::Assign { dest, value: RValue::CallIndirect { callee: Operand::Local(c), .. } }
+                if is_void(&func.locals, *dest) =>
+            {
+                fn_locals.get(&c.0).is_some_and(|sig| sig.handle_ret)
+            }
+            _ => false,
         };
         // The call that reads the value the store is about to replace.
         let hit = |inst: &Instruction| -> Option<RValue> {

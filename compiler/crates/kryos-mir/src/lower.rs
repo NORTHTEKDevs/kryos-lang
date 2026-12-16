@@ -876,6 +876,18 @@ impl LoweringContext {
             // Resolve `Self` to the current impl/trait target type.
             if name == "Self" {
                 if let Some(self_ty) = self.current_self_type.clone() {
+                    // An impl for a builtin scalar / str (`impl Inc for u8`):
+                    // `Self` is that type, as the checker's
+                    // `builtin_impl_target` has it. As `Struct("u8")` the LLVM
+                    // backend returned it through an sret aggregate `%u8`
+                    // that does not exist (1.4.1 verifier round 4).
+                    let builtin = lower_type_expr(&ast::TypeExpr::Simple {
+                        name: self_ty.clone(),
+                        span: kryos_errors::Span::DUMMY,
+                    });
+                    if !matches!(builtin, MirType::Struct(_)) {
+                        return builtin;
+                    }
                     // In a monomorphized method of a generic impl, `Self` is the
                     // instantiation (`Box___str`), not the erased base `Box`: a
                     // `let s: Self = self` built an ill-typed LLVM select (1.4.1).
@@ -8181,6 +8193,23 @@ fn drop_unescaped_str_temps_window(
                             continue;
                         }
                         if !ctx.user_fn_names.contains(func) || ctx.builtin_fn_names.contains(func) {
+                            continue 'cand;
+                        }
+                        continue;
+                    }
+                    // A call through a function value whose parameter is
+                    // typed as this enum borrows it like a named user fn (a
+                    // closure's parameters follow the same rule): `f(None)`,
+                    // `f(Some(..))` leaked the Cranelift box (1.4.1 verifier
+                    // round 4). An erased parameter type may keep the value.
+                    RValue::CallIndirect { callee: Operand::Local(c), args }
+                        if *c != id && args.iter().any(|a| mentions(a, id)) =>
+                    {
+                        let typed = ctx.locals.iter().find(|l| l.id == *c).is_some_and(|l| {
+                            matches!(&l.ty, MirType::Function { params, .. }
+                                if args.iter().enumerate().all(|(i, a)| !mentions(a, id) || params.get(i) == Some(&cand_ty)))
+                        });
+                        if !typed {
                             continue 'cand;
                         }
                         continue;
@@ -25960,9 +25989,16 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     let receiver_ty = MirType::Struct(tn.clone());
                     let obj = lower_expr_to_operand(ctx, object);
                     let mangled = monomorphize_impl_fn(ctx, &base, method, args, Some(&receiver_ty));
+                    // `b.has(None)` on a `Bx<i64>`: the constructor temp takes
+                    // the instance's parameter type (1.4.1 verifier round 4).
+                    let inst_param_tys = mono_param_tys(ctx, &mangled, true);
                     let mut mir_args: Vec<Operand> = vec![obj];
-                    for a in args {
-                        mir_args.push(lower_expr_to_operand(ctx, a));
+                    for (i, a) in args.iter().enumerate() {
+                        let operand = lower_expr_to_operand(ctx, a);
+                        if let Some(pty) = inst_param_tys.as_ref().and_then(|p| p.get(i)) {
+                            retype_fresh_generic_variant(ctx, &operand, pty);
+                        }
+                        mir_args.push(operand);
                     }
                     return RValue::Call {
                         func: mangled,
@@ -26479,7 +26515,21 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                         // name: self.name }` leaked both per construction.
                         // Maps are the one field type no backend copies or
                         // retains at construction, so they keep the retain.
+                        // A map FIELD read (`T { m: s.m }`) is already retained
+                        // by the read itself (both backends' `RValue::Field`
+                        // lowering): that reference moves into the literal,
+                        // nobody drops the unnamed read temp. Retaining again
+                        // leaked the map and everything in it (the entry copy
+                        // of a struct parameter, `__kryos_pcopy_S`, is such a
+                        // literal: `s.m[k] = v` in a callee leaked, 1.4.1
+                        // verifier round 4).
+                        let map_read_owned = matches!(ty, MirType::Map { .. })
+                            && matches!(&op, Operand::Local(l)
+                                if ctx.locals.iter().any(|x| x.id == *l && x.name.is_none())
+                                    && matches!(ctx.current_instructions.last(),
+                                        Some(Instruction::Assign { dest, value: RValue::Field { .. } }) if dest == l));
                         let retain_fn = match ty {
+                            MirType::Map { .. } if map_read_owned => None,
                             MirType::Map { .. } => Some("kryos_map_retain"),
                             // A closure: the struct's drop releases a function
                             // field, so `H { f: f }` released f's env twice.
@@ -26508,7 +26558,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                         // is not a move either: the literal takes its own
                         // reference below, so `s` must still be dropped
                         // (lk_fn_field_struct_copy leaked `s`).
-                        if target_owns_struct_field || retain_fn.is_some() {
+                        if target_owns_struct_field || retain_fn.is_some() || map_read_owned {
                             // Not a move: undo the partial-move mark this
                             // field read put on its source, so the source is
                             // still dropped (the literal holds its own owner).
@@ -29088,15 +29138,32 @@ fn lower_local_fn_value_call(ctx: &mut LoweringContext, name: &str, args: &[ast:
         .closure_local_ids
         .get(name)
         .is_some_and(|&lid| find_local_by_name(ctx, name).map(|l| l.0) != Some(lid));
+    // The function value's declared parameter types: a generic enum built
+    // right at the argument (`f(None)` with `f: fn(Option<str>) -> i64`)
+    // takes the parameter's instance type, as at a named call (1.4.1 verifier
+    // round 4: Cranelift leaked the box).
+    let fn_params: Option<Vec<MirType>> = find_local_by_name(ctx, name)
+        .and_then(|l| ctx.locals.iter().find(|x| x.id == l))
+        .and_then(|x| match &x.ty {
+            MirType::Function { params, .. } => Some(params.clone()),
+            _ => None,
+        });
+    let lower_arg = |ctx: &mut LoweringContext, i: usize, a: &ast::Expr| -> Operand {
+        let operand = lower_expr_to_operand(ctx, a);
+        if let Some(pty) = fn_params.as_ref().and_then(|p| p.get(i)) {
+            retype_fresh_generic_variant(ctx, &operand, pty);
+        }
+        operand
+    };
     if let Some((real_func, capture_ops)) = ctx.closure_locals.get(name).cloned().filter(|_| !shortcut_stale) {
         let mut mir_args: Vec<Operand> = capture_ops;
-        for a in args {
-            mir_args.push(lower_expr_to_operand(ctx, a));
+        for (i, a) in args.iter().enumerate() {
+            mir_args.push(lower_arg(ctx, i, a));
         }
         return RValue::Call { func: real_func, args: mir_args };
     }
     let callee_local = find_local_by_name(ctx, name).expect("internal: indirect call callee local not found");
-    let mir_args: Vec<Operand> = args.iter().map(|a| lower_expr_to_operand(ctx, a)).collect();
+    let mir_args: Vec<Operand> = args.iter().enumerate().map(|(i, a)| lower_arg(ctx, i, a)).collect();
     RValue::CallIndirect { callee: Operand::Local(callee_local), args: mir_args }
 }
 
@@ -32945,6 +33012,14 @@ fn infer_generic_fn_call_ret(
 /// vtable deref segfaulted on BOTH backends. A `dyn Trait` param type is
 /// concrete (it cannot depend on the generic type params), so the template's
 /// own annotations carry it directly.
+/// The parameter types of an already lowered monomorphized instance
+/// (`skip_self`: without the receiver), or None while it is still being
+/// lowered (a recursive instance).
+fn mono_param_tys(ctx: &LoweringContext, mangled: &str, skip_self: bool) -> Option<Vec<MirType>> {
+    let f = ctx.monomorphized_functions.iter().find(|f| f.name == mangled)?;
+    Some(f.params.iter().skip(usize::from(skip_self)).map(|p| p.ty.clone()).collect())
+}
+
 fn lower_generic_fn_call(
     ctx: &mut LoweringContext,
     func_name: &str,
@@ -32956,11 +33031,18 @@ fn lower_generic_fn_call(
         .get(func_name)
         .map(|t| t.params.iter().map(|p| p.ty.clone()).collect())
         .unwrap_or_default();
+    // The instance's own parameter types (`glen___i64(o: Option___i64)`): a
+    // generic enum constructed right at the argument (`glen(None)`) takes the
+    // instance type, as at a non-generic call (1.4.1 verifier round 4).
+    let inst_param_tys = mono_param_tys(ctx, &mangled, false);
     let mir_args: Vec<Operand> = args
         .iter()
         .enumerate()
         .map(|(i, a)| {
             let operand = lower_expr_to_operand(ctx, a);
+            if let Some(pty) = inst_param_tys.as_ref().and_then(|p| p.get(i)) {
+                retype_fresh_generic_variant(ctx, &operand, pty);
+            }
             if let Some(Some(ast::TypeExpr::DynTrait { trait_name, .. })) =
                 template_param_tys.get(i)
             {

@@ -1,0 +1,18 @@
+// expect-out: stdin0=0 | io error: read size must not be negative
+// 1.4.1 verifier round 4 finding 8: `read_stdin(0)` threw "stdin read failed" (and
+// `File.read(0)` "io error: read failed"): alloc(0) is a null buffer the native reader
+// rejects. The documented contract is "up to n bytes", so 0 bytes is "" without calling
+// the native reader; a negative size still throws.
+use std::io::{read_stdin}
+fn main() {
+    try {
+        println("stdin0=" + to_string(len(read_stdin(0))))
+    } catch e {
+        println("stdin0 threw: " + e)
+    }
+    try {
+        println("neg=" + to_string(len(read_stdin(-1))))
+    } catch e {
+        println(e)
+    }
+}

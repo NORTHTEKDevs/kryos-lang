@@ -24,6 +24,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Verifier round 4: a discarded `shared` result of a typed call is released;
+  a map field read in a struct literal is retained once; a generic enum
+  argument passed to a generic callee or through a typed function value is
+  a borrow; `Self` in an impl for a builtin type is that type; `f32`
+  arguments in an `i64` slot build on the LLVM backend; `File.read(0)` and
+  `read_stdin(0)` return `""` instead of throwing; `std::fs`/`std::io`/
+  `std::net` free their read buffers on every path; and an HTTP response
+  body is moved instead of copied (peak memory about 2x the body, was 5x).
 - Five 1.4.0 leaks are fixed on all three backends: `*r = v` through a
   `&mut str` / array / map reference releases the old value (and the
   statement's own temporaries); a tuple bound by `let r = match t { q => q }`

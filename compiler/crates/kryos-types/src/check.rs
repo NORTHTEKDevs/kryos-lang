@@ -6554,6 +6554,13 @@ impl TypeChecker {
                 let r = self.engine.resolve(&t);
                 if matches!(r, Type::Struct { .. } | Type::Tuple { .. }) {
                     concrete_type_to_type_expr(&r)
+                } else if let Type::Shared { inner } = &r {
+                    // 1.4.1 verifier round 4: a `shared` return (`|| pop(a)`,
+                    // `|| shared(..)`). With an i64 return the ownership pass
+                    // read the result as a borrow and retained it again
+                    // (leak); the typed form returns an owned reference.
+                    concrete_type_to_type_expr(inner)
+                        .map(|i| TypeExpr::Shared { inner: Box::new(i), span: Span::DUMMY })
                 } else if matches!(r, Type::Void) {
                     // G4 round 32: a closure that returns nothing (a bare
                     // `return`); MIR otherwise gave it an i64 return and the
