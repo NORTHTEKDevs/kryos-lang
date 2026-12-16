@@ -15016,3 +15016,35 @@ Agent gates: matrix 265x3 0 known red, l141_ 25x3, r43_ 12x3, no_double_free, me
 - Ruling: `@copy` map fields are owned by the struct -- cost if wrong: a double free, which no_double_free + diag probes show not happening.
 - Ruling: an index store releases the old occupant unconditionally when it took a reference -- cost if wrong: an over-release on same-handle store, ruled out by KRYOS_FREE_DIAG=0 on g4/g5/g6 probes.
 - Gate b20: batch gate rc=0 all rows (ownership matrix 269/269 x 3), zero_holes 1078 PASS 0 FAIL, cargo test rc=0, clippy rc=0, ALLDONE.
+
+## 2026-12-16 -- 1.4.1 verifier round 7 follow-up: @copy, enum-field push, borrowing builtins
+
+Findings (all leaks, no unsafety; RED on kryos_base.exe = round-6 build, all 3 legs; GREEN after):
+- @copy structs leaked whenever copy_own could not prove a sole owner (array field from a
+  non-copy field, copy from a field, return from a constructor, str field store, push of a
+  copy, [c0, c0], map field). Probe c5: up to str 2001 / box 2000 per 1000 iters.
+  Row: lk_copy_struct_shapes (7600), lk_copy_map_field (restored from parking).
+- push(xs, r.value) of an enum field leaked one share per push (is_fresh_struct_clone did not
+  accept __kryos_enum_index_clone). std::json::parse leaked its tree through this path.
+  Row: lk_enum_field_push (1400).
+- int(s), float(s), str_byte_len(s) leaked their str argument per call (not in
+  BORROWING_CALL_ARGS, so treated as consuming). std::json::parse leaked every number's text.
+  Row: lk_builtin_str_arg (21400).
+
+Rulings:
+- Ruling: @copy structs are lowered under the ordinary struct ownership model (ctx.copy_structs
+  is never populated); value semantics come from the A20 value-copy rule -- the experimental full
+  gate (b21x, every gate + zero_holes 1078/0 + cargo test) was green with identical outputs, and
+  the sole-owner-proof model leaked every unproven value -- cost if wrong: a @copy aliasing
+  difference not covered by gates (observable only as a write through one copy seen by another)
+  or a perf change from refcounting instead of by-value copy. The now-dead copy_structs machinery
+  is left in place for a follow-up removal (smaller diff this round).
+- Ruling: an enum index clone is a fresh value and moves into push like a struct clone -- same
+  contract as __kryos_struct_index_clone -- cost if wrong: double free on push of an enum field
+  (none seen: diag=0 on all probes, matrix green).
+- Ruling: int, float, str_byte_len only read their argument (BORROWING_CALL_ARGS) -- they parse
+  or measure and return a scalar -- cost if wrong: use-after-free if one ever retains its arg.
+- Ruling: str_to_ptr / arr_to_ptr / str_data_ptr stay consuming -- releasing the source would
+  leave the raw pointer dangling; a leak is the memory-safe choice -- cost if wrong: a bounded
+  leak per call in ffi-capable code only.
+- Gate b21 (post-fix): every gate rc=0, matrix 273/273 x3, zero_holes 1078 PASS 0 FAIL, cargo test rc=0, clippy rc=0.

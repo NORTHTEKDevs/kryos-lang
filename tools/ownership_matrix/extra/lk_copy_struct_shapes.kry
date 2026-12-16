@@ -1,0 +1,79 @@
+// Leak row (1.4.1 verifier round 7 prep): an `@copy` struct was freed only when a separate
+// analysis proved one local its sole owner; every other `@copy` value leaked (its box on
+// Cranelift, its heap fields everywhere): a value returned from a function, one stored twice
+// (`[c, c]`), one built from another struct's field (`CS { s: d.s }`), one with an array
+// field, one whose `str` field is reassigned, one copied from another `@copy`'s field, and
+// one pushed into an array. `std::json`'s `@copy` parser state leaked 68 boxes per parse.
+// `@copy` structs now follow the ordinary struct ownership model (value semantics come from
+// the value-copy rule, as for every struct); the copies below must stay independent.
+@copy
+struct CS {
+    s: str,
+    k: i64,
+}
+@copy
+struct CA {
+    xs: [i64],
+    k: i64,
+}
+@copy
+struct CM {
+    m: map<str, i64>,
+}
+struct DS {
+    s: str,
+    n: i64,
+}
+struct DA {
+    xs: [i64],
+}
+fn mk(t: str) -> CS {
+    let d = DS { s: "r" + t, n: 2 }
+    let c = CS { s: d.s, k: 3 }
+    return c
+}
+fn bump(c: CS) -> CS {
+    let mut x = c
+    x.s = x.s + "!"
+    return x
+}
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < iters {
+        let t = to_string(i % 10)
+        let da = DA { xs: [i, 2, 3] }
+        let ca = CA { xs: da.xs, k: 1 }
+        acc = acc + ca.k + len(da.xs) + len(ca.xs)
+        let c0 = CS { s: "y" + t, k: 1 }
+        let c1 = CS { s: c0.s, k: 2 }
+        acc = acc + c1.k + len(c0.s) + len(c1.s)
+        let c2 = mk(t)
+        acc = acc + len(c2.s)
+        let d = DS { s: "x" + t, n: 1 }
+        let mut c3 = CS { s: d.s, k: 1 }
+        c3.s = c3.s + "!"
+        acc = acc + len(c3.s) + len(d.s)
+        let c4 = bump(c3)
+        acc = acc + len(c4.s) + len(c3.s)
+        let mut mm: map<str, i64> = {}
+        mm["q" + t] = 1
+        let m0 = CM { m: mm }
+        let m1 = CM { m: m0.m }
+        acc = acc + len(m1.m) + len(m0.m)
+        let mut arr: [CS] = []
+        arr = push(arr, c1)
+        arr = push(arr, c1)
+        arr[0].s = "z"
+        acc = acc + len(arr) + len(arr[0].s) + len(arr[1].s) + len(c1.s)
+        let pair = [c0, c0]
+        acc = acc + len(pair)
+        i = i + 1
+    }
+    println(acc)
+}

@@ -1,0 +1,59 @@
+// Leak row (1.4.1 verifier round 6 finding 5): an `@copy` struct with a MAP field was never
+// released (copy_own accepted only scalar / `str` fields, so its drop was skipped): a local
+// leaked the map's keys (and on Cranelift the box), and one stored in an array leaked on LLVM.
+// The shapes below are also the double-free risks of releasing it: a copy (`let c2 = c`, a
+// deep copy that clones the map), an overwrite of a `let mut`, a literal built from another
+// struct's map field, a value declared in one branch, and an `@copy` value stored twice.
+@copy
+struct C {
+    m: map<str, i64>,
+    k: i64,
+}
+@copy
+struct CI {
+    m: map<i64, i64>,
+    k: i64,
+}
+struct D {
+    m: map<str, i64>,
+}
+fn fresh(t: str) -> map<str, i64> {
+    let mut mm: map<str, i64> = {}
+    mm["a" + t] = 1
+    return mm
+}
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < iters {
+        let t = to_string(i % 10)
+        let mm = fresh(t)
+        let c = C { m: mm, k: 1 }
+        acc = acc + c.k
+        let c2 = c
+        acc = acc + c2.k
+        let mut cm = C { m: fresh(t), k: 2 }
+        cm = C { m: fresh(t + "x"), k: 3 }
+        acc = acc + cm.k
+        let mut mi: map<i64, i64> = {}
+        mi[3] = 1
+        let ci = CI { m: mi, k: 1 }
+        acc = acc + ci.k
+        let d = D { m: fresh(t) }
+        let cd = C { m: d.m, k: 1 }
+        acc = acc + cd.k + len(d.m)
+        if i % 2 == 0 {
+            let cb = C { m: fresh(t), k: 1 }
+            acc = acc + cb.k
+        }
+        let arr = [c, c]
+        acc = acc + len(arr)
+        i = i + 1
+    }
+    println(acc)
+}

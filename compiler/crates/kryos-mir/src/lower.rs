@@ -2067,9 +2067,15 @@ pub fn lower_module_with_lambda_params(
                 if annotations.iter().any(|a| a.name == "opaque") {
                     ctx.opaque_structs.insert(name.clone());
                 }
-                if annotations.iter().any(|a| a.name == "copy") {
-                    ctx.copy_structs.insert(name.clone());
-                }
+                // `@copy` is deliberately NOT recorded in `ctx.copy_structs`
+                // (1.4.1 verifier round 7): a `@copy` struct is lowered under
+                // the ordinary struct ownership model. Its value semantics
+                // come from the A20 value-copy rule, which already gives every
+                // struct an independent copy wherever one is observable. The
+                // old special path freed a `@copy` value only when
+                // `copy_own::owned_copy_locals` proved a sole owner and leaked
+                // every other one (box on Cranelift, heap fields everywhere);
+                // the full gate suite and zero_holes ran green with it off.
             }
             ast::Decl::Enum {
                 name,
@@ -6565,7 +6571,17 @@ fn is_fresh_struct_clone(ctx: &LoweringContext, mut t: LocalId) -> bool {
             _ => None,
         });
         match def {
-            Some(RValue::Call { func, .. }) if func == "__kryos_struct_index_clone" => return true,
+            // An enum's deep copy owns its payload on every backend now
+            // (Cranelift `emit_enum_deep_copy` clones / retains each heap
+            // payload word, LLVM shares the payload into the copy), so it
+            // moves in like a struct copy: a share on top leaked one copy per
+            // `push(xs, r.value)` of an enum field (`std::json::parse` leaked
+            // its parsed tree, 1.4.1).
+            Some(RValue::Call { func, .. })
+                if func == "__kryos_struct_index_clone" || func == "__kryos_enum_index_clone" =>
+            {
+                return true
+            }
             Some(RValue::Use(Operand::Local(src))) => t = *src,
             _ => return false,
         }
@@ -6912,6 +6928,12 @@ const BORROWING_CALL_ARGS: &[&str] = &[
     // `a + b` on arrays retains every element for the result (ledger Z28).
     "kryos_array_concat_owned",
     "len",
+    // `int(s)` / `float(s)` parse their `str` argument and `str_byte_len`
+    // reads its length; none keeps it (they leaked it per call, e.g.
+    // `std::json::parse` leaked every number's text).
+    "int",
+    "float",
+    "str_byte_len",
     "to_string",
     "println",
     "print",

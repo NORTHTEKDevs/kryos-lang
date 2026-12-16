@@ -35,6 +35,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `raw` line for `alloc`/`free_bytes`, pinned by
   `tests/mem_raw_alloc_gate.sh`. `sha256_raw`, `sha512_raw` and
   `random_bytes` return a caller-owned buffer (documented).
+- Verifier round 7: `@copy` structs no longer leak. A `@copy` value was freed
+  only when the compiler could prove it had one owner (a copy taken from a
+  field, returned from a function, pushed, or stored in a map field leaked
+  its fields, and on Cranelift its box). `@copy` structs now follow the
+  ordinary struct ownership model; their value semantics are unchanged.
+  `push(xs, r.value)` of an enum field, and `int(s)` / `float(s)` /
+  `str_byte_len(s)`, no longer leak (each `std::json::parse` call leaked
+  its tree and every number's text). Pinned by ownership-matrix rows
+  `lk_copy_struct_shapes`, `lk_copy_map_field`, `lk_enum_field_push`,
+  `lk_builtin_str_arg`.
 - Verifier round 6: a user module that calls an undeclared private stdlib
   native (`kryos_*`) needs `ffi` like a hand-declared one (`E0506`; it
   needed only the native's own capability). `std::crypto::hmac_sha256`
