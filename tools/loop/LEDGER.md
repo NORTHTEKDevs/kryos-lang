@@ -15048,3 +15048,56 @@ Rulings:
   leave the raw pointer dangling; a leak is the memory-safe choice -- cost if wrong: a bounded
   leak per call in ffi-capable code only.
 - Gate b21 (post-fix): every gate rc=0, matrix 273/273 x3, zero_holes 1078 PASS 0 FAIL, cargo test rc=0, clippy rc=0.
+
+## 2026-12-16 verifier round 7, finding 7: spawn capture leaks + println(scalar) leak + >8-capture silent skip
+
+Findings (all RED before, GREEN after):
+- spawn block / direct spawn / coop_spawn block / coop_spawn(async call): every capture leaked
+  (wrapper borrowed its params and never released them; parent never released the MIR thread
+  snapshot; LLVM never freed the arc box of an aggregate capture; async fn bodies never released
+  owned params). Row lk_spawn_captures: RED on kryos_base.exe = leak on CL/JIT/LL; GREEN new.
+- println/print/eprintln of an int/float/bool leaked the formatted string (1 str per call, every
+  backend). Row lk_println_scalar: RED on base = leak CL/JIT/LL; GREEN new.
+- NEW (found while building the row, pre-existing): kryos-rt invoke_task only called arities 0..=8;
+  a spawn / coop_spawn body capturing 9+ values printed "[spawn warning] ... at most 8" and SKIPPED
+  the body (silent wrong behaviour; a channel waiting on it hung forever). RED evidence: the row
+  (10 captures) hung on both base and new binaries before the runtime fix, stderr showed the
+  warning. kryos_base.exe cannot show runtime RED (it links the freshly built kryos_rt libs), so the
+  zero_holes fixtures r141_spawn_many_captures (10 captures, spawn + coop) and
+  r141_spawn_too_many_captures (33 captures -> exit 101) are GREEN-only pins.
+
+Rulings:
+- Ruling: spawn wrappers (__spawn_N / __coopspawn_N) own their parameters like an async fn (no entry
+  share, released at fall-off/return/throw and on reassignment) - one ownership contract for every
+  thread entry - cost if wrong: a capture freed while the parent still uses it (guarded by the
+  thread getting its own copy/retain in codegen; probes sp1/sp2/sp3 diag 0).
+- Ruling: direct `spawn f(args)` whose args are all names/literals lowers through the block wrapper
+  (args evaluated at spawn, same values) - cost if wrong: none observable; a complex-expression
+  argument still uses the raw Spawn path (known residual, may leak; tracked for the next verifier).
+- Ruling: async fn bodies release owned params at fall-off - cost if wrong: double free on a
+  borrowed async arg (row + gate free-diag clean).
+- Ruling: Spawn counts as a borrow (not an escape) in strip_escaping_tuple_drops - the thread gets
+  its own reference.
+- Ruling: println(scalar) frees its formatted string after printing.
+- Ruling: spawned tasks support up to 32 captured values; 33+ is a fatal runtime error (exit 101,
+  message names the limit and the workaround). Not a compile error because MIR has no diagnostic
+  channel; fail-loud satisfies "no silent wrong values" - cost if wrong: a program with 33+ captures
+  dies at its spawn instead of at check time.
+- Gate b22 caught a regression from the wrapper owning its params: zero_holes spawn_map_snapshot
+  crashed (rc=139, all backends). Root cause: for a map capture MIR takes a deep thread snapshot,
+  then the backend took a second SHALLOW snapshot of it (kryos_map_snapshot), sharing the deep
+  one's struct/enum/tuple value boxes (struct values retained, enum/tuple values not owned at all);
+  once both maps were released, value fields were freed twice (LLVM printed a wrong value, CL
+  crashed). Hidden before only because neither map was ever freed (the leak).
+- Ruling: a map argument of a __spawn_ wrapper that is an unnamed temp (= the MIR deep snapshot) is
+  handed over with a retain (kryos_map_clone) instead of a second snapshot, on CL and LLVM - cost if
+  wrong: an unnamed temp map that is NOT exclusive would be shared with the thread (in a __spawn_
+  wrapper the only unnamed map args are the snapshots; named captures still take a real snapshot).
+- Ruling: LLVM __kryos_mapval_drop_<Struct|Enum> drop the fields/payload only on the box's last
+  reference (same rule the tuple map-value helper already had; CL's drop helpers already did this).
+- Row lk_spawn_map_values (map<str,T>/map<str,E>/map<str,(str,i64)>/map<str,[i64]> captured and
+  rewritten in the thread): RED on kryos_base.exe = leak CL/JIT/LL; GREEN new.
+- NEW finding 8 (pre-existing, not spawn): a map<str, [T]> value (array of heap-bearing structs)
+  leaks one struct box + its fields per map on every backend even when only constructed and read
+  (probe verify6/mv.kry mode 1: arr/str/box +1 per iteration, base identical). Next item.
+- Gate b23 (all of the above): ALLDONE, every gate rc=0, matrix 276x3, zero_holes 1080/0, cargo test rc=0, clippy rc=0. Commit feaf1682.
