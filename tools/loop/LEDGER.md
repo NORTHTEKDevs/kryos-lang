@@ -15155,3 +15155,42 @@ Round 8 (opus, HEAD 93c028e6) reported 8 findings: 2 regressions from ae997e29, 
   observable (the same values, one extra local each).
 - Gate b25: 34/34 rc=0 (matrix 278x3, zero_holes 1082/0, cargo test rc=0); clippy rc=0.
 - Commit 4be85400.
+
+## 1.4.1 verifier round 8 (2026-12-16) - batch B: findings 5-8
+
+- F5 (pre-existing leak): nested reads through a container map value (mm["a"]["p"],
+  am["k"][0]["p"], xs[0]["t"], mk()["a"]["p"]) leaked the intermediate reference. Fix: when the
+  final step is a map lookup and the intermediate is a map or array, the read is lowered as
+  `{ let __ix = <intermediate>; __ix[k] }`.
+  First attempt also rewrote element reads out of a map value (mw["w"][0]); gate b26 caught a
+  LLVM double free in lk_map_array_values (the element was a borrow of the released hidden local)
+  and a JIT index panic. Narrowed to final map lookups only.
+- F6 (pre-existing leak): `m[k] = []` / `a[i] = {}` into a slot of nested containers released
+  the old value one level deep. Fix: the empty literal takes the slot type; the codegen
+  overwrite drop (array_overwrite_elem_releasable) now covers struct, enum, map and nested
+  arrays of str/map.
+- F7 (pre-existing leak): `m = put(m, ..)` leaked the map when the user call returned its own
+  parameter (release_if_ne saw the same handle). Fix: a call result is owned (+1), so the old
+  value is released unconditionally (also in the try/catch exc-safe path).
+- F8 (pre-existing wrong value): println(c) with c: char printed the code point. Now prints the
+  character, like to_string(c) and "{c}".
+- RED->GREEN: r141_println_char, lk_map_overwrite_call (3200), lk_map_nested_temp_read (1980).
+  Verifier probes a2 (10 modes), a5 (7), a6 (5), am1 (5), b8 (7) and tmp1: balanced on 3
+  backends, diag 0.
+- Ruling: user-call reassignment releases the old value unconditionally -- a user call result is
+  always +1 (global_new_is_call_result), so the old handle's own reference must drop even when
+  the handle is unchanged -- cost if wrong: a double free on a call that returns a borrowed handle
+  (none known; every return path takes a reference).
+- Ruling: an empty literal stored into a typed slot takes the slot's element type -- `[]` has no
+  type of its own -- cost if wrong: none observable (same value, correct drop).
+- Ruling: nested map reads go through a hidden local only when the last step is a map lookup --
+  element reads out of a map value stay borrows -- cost if wrong: a leak on some nested shape
+  not yet probed (matrix rows would catch it as an imbalance, not memory corruption).
+- Ruling: println(char) prints the character -- the documented to_string(char) behavior; the
+  code-point output was a lowering gap -- cost if wrong: an output change for programs printing a
+  char directly. r29_spawn_block_narrow_scalars expected 120 for 'x'; updated to "x" (it pins the
+  spawn capture of a char, which still holds).
+- Gate b26: matrix FAIL lk_map_array_values LL (the over-broad F5 rewrite), zero_holes 1082/1
+  (r29 char print); both fixed.
+- Gate b27: 34/34 rc=0 (matrix 280x3, zero_holes 1083/0, cargo test rc=0); clippy rc=0; lint 0 findings.
+- Commit 4285fcde.
