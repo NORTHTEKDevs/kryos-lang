@@ -15128,3 +15128,30 @@ Rulings:
   smap modes 1-5 (spawn handover): all balanced, diag 0 on all three backends, outputs equal to
   the pre-fix values. smap mode 4's remaining 3 arr/iter is gone.
 - Gate b24: ALLDONE, every line rc=0 (matrix 277x3, zero_holes 1080 PASS 0 FAIL, cargo test rc=0, all capability/security gates PASS); clippy -D warnings rc=0. Commit ef099efb.
+
+## 1.4.1 verifier round 8 (2026-12-16) - batch A: findings 1-4
+
+Round 8 (opus, HEAD 93c028e6) reported 8 findings: 2 regressions from ae997e29, 6 pre-existing.
+- F1 (regression): a callee writing an array field of a @copy param (method self, fn param,
+  closure param) changed the caller's value on all 3 backends (baseline 1.4.0: independent).
+  Cause: @copy now on the ordinary struct model; the param entry copy used pcopy (array
+  fields shared). Fix: ctx.copy_value_structs (@copy names, value semantics only) and a deep
+  vcopy entry copy for a written @copy param.
+- F2 (regression + pre-existing for plain structs): a map literal value `{"x": e}` shared e
+  on JIT/CL (LL copied the struct but shared its array). Fix: MapLiteral is a literal under
+  the value-copy rule (vcopy_rewrite_expr, vcopy_stored_value).
+- F3 (pre-existing, memory safety): `spawn f(ch, E.X("s"))` read garbage on LLVM, segfault
+  in a loop (raw Spawn path). F4 (pre-existing): direct spawn with non-simple args leaked
+  them on all backends. Fix: every direct spawn binds non-simple args to fresh locals and
+  goes through the spawn wrapper.
+- RED->GREEN: r141_copy_value_independent, r141_spawn_enum_literal_arg, lk_spawn_complex_args.
+  Verifier probes c1 (12 modes), c3, b1 (12 modes), b2 (5 modes): balanced, diag 0, values
+  equal across backends.
+- Ruling: @copy value semantics are restored with a separate name set instead of re-enabling
+  copy_structs -- copy_structs drove the leaking sole-owner model -- cost if wrong: an extra
+  deep copy per written @copy param (perf only).
+- Ruling: complex spawn args are evaluated into locals at the spawn site, in order, before
+  the thread starts -- identical to the previous evaluation point -- cost if wrong: none
+  observable (the same values, one extra local each).
+- Gate b25: 34/34 rc=0 (matrix 278x3, zero_holes 1082/0, cargo test rc=0); clippy rc=0.
+- Commit 4be85400.
