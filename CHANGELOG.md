@@ -35,6 +35,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `raw` line for `alloc`/`free_bytes`, pinned by
   `tests/mem_raw_alloc_gate.sh`. `sha256_raw`, `sha512_raw` and
   `random_bytes` return a caller-owned buffer (documented).
+- Verifier round 8: a `@copy` struct is a value again where a callee writes it.
+  A method writing `self`, a function or a closure writing a `@copy` parameter's
+  array field (`self.xs[0] = v`, `c.xs = push(c.xs, v)`) changed the caller's
+  value in the 1.4.1 previews; the written parameter is now the callee's deep
+  copy, as in 1.4.0. A map literal's values (`{"x": e}`) are the literal's own
+  copies (later writes to `e` showed through on JIT / Cranelift, and LLVM
+  disagreed). Pinned by `tests/zero_holes/r141_copy_value_independent.kry`.
+- Verifier round 8, `spawn`: a direct `spawn f(..)` whose arguments are not all
+  names or literals (`a.b`, `xs[0]`, `mk(s)`, `m["k"]`, `E.X("s")`) no longer
+  leaks them, and on LLVM an enum-literal argument no longer arrives as a
+  garbage value (a crash when read in a loop). Pinned by `lk_spawn_complex_args`
+  and `tests/zero_holes/r141_spawn_enum_literal_arg.kry`.
 - Verifier round 7: a map whose values are arrays of structs, enums, tuples,
   closures, arrays or maps (`map<str, [T]>`, `map<str, [[str]]>`) no longer
   leaks its elements. The runtime freed such a value one level deep and could

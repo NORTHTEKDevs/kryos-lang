@@ -360,6 +360,10 @@ pub struct LoweringContext {
     current_ret_ty: MirType,
     /// Structs annotated with `@copy` - forwarded to `MirModule` for codegen.
     copy_structs: HashSet<String>,
+    /// Every struct annotated `@copy`, for value semantics only (1.4.1 round
+    /// 8): a written `@copy` parameter is the callee's DEEP copy, array
+    /// fields included. `copy_structs` stays empty (ordinary ownership).
+    copy_value_structs: HashSet<String>,
     /// `@opaque` stdlib handle structs: printed as `Name(<opaque>)`, never
     /// field by field (G4-V7: `println("{r}")` showed a Regex's raw handle).
     opaque_structs: HashSet<String>,
@@ -738,6 +742,7 @@ impl LoweringContext {
             current_impl_generics: Vec::new(),
             erased_unresolved_call: false,
             copy_structs: HashSet::new(),
+            copy_value_structs: HashSet::new(),
             opaque_structs: HashSet::new(),
             owned_reg_len: usize::MAX,
             hidden_locals: HashSet::new(),
@@ -2066,6 +2071,9 @@ pub fn lower_module_with_lambda_params(
                 }
                 if annotations.iter().any(|a| a.name == "opaque") {
                     ctx.opaque_structs.insert(name.clone());
+                }
+                if annotations.iter().any(|a| a.name == "copy") {
+                    ctx.copy_value_structs.insert(name.clone());
                 }
                 // `@copy` is deliberately NOT recorded in `ctx.copy_structs`
                 // (1.4.1 verifier round 7): a `@copy` struct is lowered under
@@ -15088,8 +15096,15 @@ fn lower_spawn(ctx: &mut LoweringContext, expr: &ast::Expr) {
             // spawn. Arguments that are names or literals evaluate the same
             // inside a wrapper (a capture is the value at the spawn), so the
             // call runs in a `spawn { f(a, b) }` wrapper, which owns them.
-            if !args.is_empty()
-                && args.iter().all(|a| {
+            //
+            // 1.4.1 round 8: any other argument (`a.b`, `xs[0]`, `mk(s)`,
+            // `E.X("hi")`) is first bound to a fresh local at the spawn site
+            // (same evaluation order, once each), so EVERY direct spawn takes
+            // the wrapper. The raw `Spawn` path leaked such arguments on every
+            // backend and on LLVM passed an enum literal as a garbage value
+            // (a crash when the payload was read).
+            if !args.is_empty() {
+                let simple = |a: &ast::Expr| {
                     matches!(
                         a,
                         ast::Expr::Identifier { .. }
@@ -15097,12 +15112,24 @@ fn lower_spawn(ctx: &mut LoweringContext, expr: &ast::Expr) {
                             | ast::Expr::StringLiteral { .. }
                             | ast::Expr::BoolLiteral { .. }
                     )
-                })
-            {
-                lower_spawn_block(
-                    ctx,
-                    &[ast::Stmt::Expr { expr: expr.clone(), span: kryos_errors::Span::DUMMY }],
-                );
+                };
+                let n = ctx.spawn_counter;
+                let span = kryos_errors::Span::DUMMY;
+                let mut call_args = Vec::with_capacity(args.len());
+                for (k, a) in args.iter().enumerate() {
+                    if simple(a) {
+                        call_args.push(a.clone());
+                        continue;
+                    }
+                    let name = format!("__spa_arg_{n}_{k}");
+                    lower_stmt(
+                        ctx,
+                        &ast::Stmt::Let { name: name.clone(), mutable: false, ty: None, value: Some(a.clone()), pattern: None, span },
+                    );
+                    call_args.push(ast::Expr::Identifier { name, span });
+                }
+                let call = ast::Expr::FnCall { callee: callee.clone(), args: call_args, span };
+                lower_spawn_block(ctx, &[ast::Stmt::Expr { expr: call, span }]);
                 return;
             }
             let mir_args: Vec<Operand> =
@@ -21716,10 +21743,16 @@ fn vcopy_param_entry_copies(
         // CALLER's old field: LLVM's by-value copy shares it (use after free,
         // double free), Cranelift aliases the caller's struct
         // (`tests/zero_holes/mem_copy_param_field_store.kry`).
+        // 1.4.1 round 8: `@copy` structs now use the ordinary ownership model,
+        // so the copy is an explicit DEEP value copy (array fields included);
+        // `pcopy_wrap` below keeps array fields shared, which is the ordinary
+        // struct rule, not `@copy`'s (`self.xs[0] = v` was seen by the caller).
         if ctx.write_roots.contains(&p.name)
-            && matches!(&mp.ty, MirType::Struct(n) if ctx.copy_structs.contains(n.as_str()))
+            && matches!(&mp.ty, MirType::Struct(n) if ctx.copy_value_structs.contains(n.as_str()))
+            && vcopy_ty(ctx, &mp.ty)
         {
-            let value = ast::Expr::Identifier { name: p.name.clone(), span: p.span };
+            let value = vcopy_wrap(ctx, ast::Expr::Identifier { name: p.name.clone(), span: p.span }, &mp.ty);
+            own::expect_param_copy(ctx, &p.name);
             lets.push(ast::Stmt::Let { name: p.name.clone(), mutable: true, ty: None, value: Some(value), pattern: None, span: p.span });
             continue;
         }
@@ -22744,6 +22777,12 @@ fn vcopy_stored_value(ctx: &mut LoweringContext, e: &ast::Expr, force: bool) -> 
             elements: elements.iter().map(|v| visit(ctx, v)).collect(),
             span: *span,
         },
+        // 1.4.1 round 8: a map literal's values are literal components too
+        // (`{"x": e}` then `e.k = 3` changed the map's value on JIT / Cranelift).
+        ast::Expr::MapLiteral { entries, span } => ast::Expr::MapLiteral {
+            entries: entries.iter().map(|(k, v)| (k.clone(), visit(ctx, v))).collect(),
+            span: *span,
+        },
         _ => return None,
     };
     changed.then_some(out)
@@ -22778,9 +22817,10 @@ fn vcopy_rewrite_expr(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast::E
         return None;
     }
     match e {
-        ast::Expr::StructLiteral { .. } | ast::Expr::TupleLiteral { .. } | ast::Expr::ArrayLiteral { .. } => {
-            vcopy_stored_value(ctx, e, false)
-        }
+        ast::Expr::StructLiteral { .. }
+        | ast::Expr::TupleLiteral { .. }
+        | ast::Expr::ArrayLiteral { .. }
+        | ast::Expr::MapLiteral { .. } => vcopy_stored_value(ctx, e, false),
         ast::Expr::FnCall { callee, args, span }
             if args.len() == 2
                 && matches!(callee.as_ref(), ast::Expr::Identifier { name, .. } if name == "push")

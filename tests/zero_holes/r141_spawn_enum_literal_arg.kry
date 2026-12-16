@@ -1,0 +1,29 @@
+// expect-out: 5 | 7 | 6
+// 1.4.1 verifier round 8: `spawn f(ch, E.X("hello"))` passed the enum literal through the
+// raw Spawn path; on LLVM the thread read a pointer-sized garbage value (and crashed when
+// it read the payload in a loop). Every direct spawn now binds such arguments first.
+enum E {
+    X(str),
+    Y(i64),
+}
+struct P {
+    s: str,
+}
+fn we(ch: i64, e: E) {
+    match e {
+        E.X(s) => { send(ch, len(s)) }
+        E.Y(v) => { send(ch, v) }
+    }
+}
+fn wp(ch: i64, p: P) {
+    send(ch, len(p.s))
+}
+fn main() {
+    let ch = chan()
+    spawn we(ch, E.X("hello"))
+    println(recv(ch))
+    spawn we(ch, E.Y(7))
+    println(recv(ch))
+    spawn wp(ch, P { s: "struct" })
+    println(recv(ch))
+}
