@@ -1912,12 +1912,13 @@ impl CapabilityChecker {
             "ed25519_generate_ks", "env_cwd", "env_home", "term_height",
             "term_raw_disable", "term_raw_enable", "term_width",
         ];
-        if !crate::model::raw_memory_gated() || !self.extern_fns.contains(name) {
+        if !crate::model::raw_memory_gated() || !self.is_extern_fn(name) {
             return false;
         }
         match name.strip_prefix("kryos_") {
             Some(stripped)
-                if !self.externs_with_params.contains(name)
+                if self.extern_fns.contains(name)
+                    && !self.externs_with_params.contains(name)
                     && ZERO_ARG_AUTHORITY_NATIVES.contains(&stripped) =>
             {
                 false
@@ -1942,7 +1943,7 @@ impl CapabilityChecker {
     /// `extern { fn kryos_process_exec_simple }` reached arbitrary process exec
     /// from a zero-capability `main` (deny-by-default bypass).
     fn required_capability_for_extern(&self, name: &str) -> Option<Capability> {
-        if !self.extern_fns.contains(name) {
+        if !self.is_extern_fn(name) {
             return None;
         }
         // G4-V1: a user extern that declares a raw-pointer parameter or return
@@ -1996,6 +1997,24 @@ impl CapabilityChecker {
             }
         }
         Some(cap)
+    }
+
+    /// Whether `name` is an extern native for gating purposes: declared in
+    /// this module's own `extern` block, or (user module only, raw-memory gate
+    /// on) a `kryos_*` name the module uses without declaring it. The second
+    /// case is a native that an imported stdlib module's PRIVATE `extern`
+    /// block put into the flat namespace (`use std::tensor::{tensor_zeros}`
+    /// made `kryos_tensor_zeros(4096, 1)` callable under `deny!(all)` and
+    /// dereference address 4096). Such a call is judged exactly like a native
+    /// the user declared with parameters: the native's own capability plus
+    /// `ffi`, never the stdlib's exemption. A user function or local of that
+    /// name is not a native.
+    fn is_extern_fn(&self, name: &str) -> bool {
+        self.extern_fns.contains(name)
+            || (crate::model::raw_memory_gated()
+                && name.starts_with("kryos_")
+                && !self.defined_fns.contains(name)
+                && !self.current_locals.contains(name))
     }
 
     /// Collect every extern-declared function name (recursing into nested
@@ -6987,7 +7006,7 @@ impl CapabilityChecker {
                         || self.actor_names.contains(&segments[0])
                         || self.enum_variant_names.contains(&segments[0])
                         || is_known_builtin_name(&segments[0])
-                        || self.extern_fns.contains(&segments[0]));
+                        || self.is_extern_fn(&segments[0]));
                 if !callee_is_named && segments.len() <= 1 {
                     acc = acc.union(&self.resolve_direct_invoke_caps(
                         callee,
@@ -8312,7 +8331,7 @@ impl CapabilityChecker {
                     || self.actor_names.contains(&segments[0])
                     || self.enum_variant_names.contains(&segments[0])
                     || is_known_builtin_name(&segments[0])
-                    || self.extern_fns.contains(&segments[0]));
+                    || self.is_extern_fn(&segments[0]));
         }
 
         // FAIL-CLOSED DEFAULT: everything above only enforces a call whose

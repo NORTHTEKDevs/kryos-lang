@@ -1,0 +1,52 @@
+// Leak row (1.4.1 verifier round 6 finding 6): a struct with a map field held two maps deep
+// (`map<str, map<str, S>>`) leaked its map on every backend: the runtime's packed map kinds
+// release an inner struct value as a bare box, so `S`'s own map (and its strings) stayed.
+// Covers enum and tuple values one map level down too, and three map levels.
+struct S {
+    m: map<str, str>,
+}
+enum E {
+    A(S),
+    B(i64),
+}
+fn mk(t: str) -> S {
+    let mut m: map<str, str> = {}
+    m["k"] = "v" + t
+    return S { m: m }
+}
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < iters {
+        let t = to_string(i % 10)
+        let mut mm: map<str, map<str, S>> = {}
+        let mut inner: map<str, S> = {}
+        inner["a"] = mk(t)
+        mm["x"] = inner
+        acc = acc + len(mm)
+        let mut me: map<str, map<str, E>> = {}
+        let mut ie: map<str, E> = {}
+        ie["a"] = E.A(mk(t))
+        me["x"] = ie
+        acc = acc + len(me)
+        let mut mt: map<str, map<str, (str, S)>> = {}
+        let mut it: map<str, (str, S)> = {}
+        it["a"] = ("p" + t, mk(t))
+        mt["x"] = it
+        acc = acc + len(mt)
+        let mut m3: map<str, map<str, map<str, S>>> = {}
+        let mut l2: map<str, map<str, S>> = {}
+        let mut l1: map<str, S> = {}
+        l1["a"] = mk(t)
+        l2["b"] = l1
+        m3["c"] = l2
+        acc = acc + len(m3)
+        i = i + 1
+    }
+    println(acc)
+}

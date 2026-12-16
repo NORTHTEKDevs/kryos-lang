@@ -1,0 +1,53 @@
+// Leak row (1.4.1 verifier round 6, found while fixing finding 4): an index store whose new
+// value is the handle the slot already holds (`buf[k] = src[a]` with both arrays holding one
+// string, `a[i] = a[i]`, `fs[1] = fs[1]`, `m["k"] = m["k"]`) took its reference to the value
+// and then skipped releasing the old occupant because the two pointers were equal, leaving one
+// reference behind per store (all backends). `std::iter::sort_by`'s merge buffer hit it on
+// every element.
+fn same(arr: [str]) -> i64 {
+    let mut src: [str] = []
+    let mut buf: [str] = []
+    push(src, arr[0])
+    push(buf, arr[0])
+    buf[0] = src[0]
+    return len(buf)
+}
+fn selfstore(arr: [str]) -> i64 {
+    let mut buf: [str] = []
+    push(buf, arr[0])
+    buf[0] = buf[0]
+    return len(buf)
+}
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < iters {
+        let t = to_string(i % 10)
+        let strs = ["b" + t, "a" + t]
+        acc = acc + same(strs) + selfstore(strs)
+        let mut m: map<str, str> = {}
+        m["k"] = "v" + t
+        m["k"] = m["k"]
+        acc = acc + len(m["k"])
+        let s = "w" + t
+        let f = |x: i64| x + len(s)
+        let mut fs = [f, f]
+        fs[1] = fs[1]
+        fs[0] = fs[1]
+        acc = acc + len(fs)
+        let mut xs: [str] = ["p" + t, "q" + t, "r" + t]
+        let mut k = 0
+        while k < 3 {
+            xs[k] = xs[2 - k]
+            k = k + 1
+        }
+        acc = acc + len(xs[0] + xs[1] + xs[2])
+        i = i + 1
+    }
+    println(acc)
+}

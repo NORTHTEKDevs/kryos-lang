@@ -242,42 +242,57 @@ fn uuid_v4() -> str {
 fn hmac_sha256(key: str, message: str) -> str {
     let block_size = 64
 
-    // If key is longer than block size, hash it first
-    let mut padded_key = key
-    if len(padded_key) > block_size {
-        padded_key = sha256(padded_key)
-    }
-
-    // Pad key to block_size with zeros. NOTE: `"\x00"` is NOT a valid Kryos
-    // escape (the syntax is `\x{NN}` braced, or `\0`); it passed through as the
-    // 4 literal chars `\`, `x`, `0`, `0`, so the pad loop overshot and the HMAC
-    // key was corrupted -> hmac_sha256 / JWT HS256 signatures did not match
-    // RFC 2104/7519. Use `char_from(0)` for a real NUL byte (matches the
-    // char_from usage just below).
-    while len(padded_key) < block_size {
-        padded_key = padded_key + char_from(0)
-    }
-
-    // Compute inner and outer pads
-    let mut inner_pad = ""
-    let mut outer_pad = ""
+    // The key block, as raw bytes (RFC 2104 works on bytes): the key's own
+    // UTF-8 bytes, or, for a key longer than the block, its RAW 32-byte
+    // SHA-256 digest (1.4.1 verifier round 6: this used the 64-char hex
+    // digest, so every key over 64 bytes gave a wrong MAC), zero-padded.
+    // Built in raw memory, not with `char_from`, which is byte-exact only
+    // below 0x80 while a digest byte can be anything.
+    let kb = alloc(block_size)
     let mut i = 0
     while i < block_size {
-        let key_byte = char_code(padded_key[i])
-        // XOR with 0x36 for inner pad, 0x5c for outer pad
-        let inner_byte = key_byte ^ 54   // 0x36
-        let outer_byte = key_byte ^ 92   // 0x5c
-        inner_pad = inner_pad + char_from(inner_byte)
-        outer_pad = outer_pad + char_from(outer_byte)
+        ptr_set_byte(kb, i, 0)
         i = i + 1
     }
+    if len(key) > block_size {
+        let h = sha256_raw(key)
+        i = 0
+        while i < 32 {
+            ptr_set_byte(kb, i, ptr_byte_at(h, i))
+            i = i + 1
+        }
+        free_bytes(h, 32)
+    } else {
+        let kp = str_to_ptr(key)
+        i = 0
+        while i < len(key) {
+            ptr_set_byte(kb, i, ptr_byte_at(kp, i))
+            i = i + 1
+        }
+    }
 
-    // HMAC = H(outer_pad || H(inner_pad || message)). The inner hash MUST be
-    // fed to the outer hash as its RAW 32 bytes -- the old code passed
-    // `sha256(...)` (the 64-char HEX string), so the outer hash digested the
-    // wrong input and HMAC-SHA256 never matched RFC 2104 / any reference.
+    // Inner and outer pads: key XOR 0x36 / 0x5c.
+    let ip = alloc(block_size)
+    let op = alloc(block_size)
+    i = 0
+    while i < block_size {
+        let b = ptr_byte_at(kb, i)
+        ptr_set_byte(ip, i, b ^ 54)
+        ptr_set_byte(op, i, b ^ 92)
+        i = i + 1
+    }
+    let inner_pad = buf_to_str(ip, block_size)
+    let outer_pad = buf_to_str(op, block_size)
+    free_bytes(kb, block_size)
+    free_bytes(ip, block_size)
+    free_bytes(op, block_size)
+
+    // HMAC = H(outer_pad || H(inner_pad || message)), the inner hash fed to
+    // the outer one as its RAW 32 bytes. `buf_to_str` copies, so the digest
+    // block is freed here (1.4.1: it leaked 32 bytes per call).
     let inner_raw = sha256_raw(inner_pad + message)
     let inner_bytes = buf_to_str(inner_raw, 32)
+    free_bytes(inner_raw, 32)
     return sha256(outer_pad + inner_bytes)
 }
 

@@ -755,7 +755,7 @@ pub fn compile_module_with_options(
         }
         let mut named: Vec<(String, MirType)> = tys
             .into_iter()
-            .filter(map_tuple_value_needs_typed_drop)
+            .filter(|t| map_tuple_value_needs_typed_drop(t) || kryos_mir::ir::map_value_map_needs_typed_drop(t))
             .map(|t| (kryos_mir::ir::mapval_tuple_drop_name(&t), t))
             .collect();
         named.sort_by(|a, b| a.0.cmp(&b.0));
@@ -9131,8 +9131,9 @@ fn emit_drop_for_value<M: Module>(
             // A tuple value the flat kinds cannot describe: its typed helper.
             let value_drop_fn = value_drop_fn.or_else(|| {
                 let name = kryos_mir::ir::mapval_tuple_drop_name(value);
-                (map_tuple_value_needs_typed_drop(value) && translator.func_ids.contains_key(&name))
-                    .then_some(name)
+                ((map_tuple_value_needs_typed_drop(value) || kryos_mir::ir::map_value_map_needs_typed_drop(value))
+                    && translator.func_ids.contains_key(&name))
+                .then_some(name)
             });
             if let Some(kinds) = tuple_value_kinds.filter(|_| value_drop_fn.is_none()) {
                 let free_ref =

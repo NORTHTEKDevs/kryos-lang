@@ -85,11 +85,30 @@ pub fn mapval_tuple_drop_name(ty: &MirType) -> String {
     format!("__kryos_mapval_tdrop_{h:016x}")
 }
 
-/// Every tuple type that is the value type of a map somewhere inside `ty`.
+/// A map value that is itself a map whose values need a per-type release
+/// (a struct, an enum or a tuple, also one more map level down). The
+/// runtime's packed map kinds name such a value only as "a box": freeing the
+/// outer map released each inner struct's box but not what it owns (a map of
+/// maps of structs with a map field leaked every inner map, 1.4.1 verifier
+/// round 6). Such a value is released through a per-type helper named by
+/// [`mapval_tuple_drop_name`] that drops it like a local of its type.
+pub fn map_value_map_needs_typed_drop(ty: &MirType) -> bool {
+    let MirType::Map { value, .. } = ty else { return false };
+    match value.as_ref() {
+        MirType::Struct(_) | MirType::Enum(_) | MirType::Tuple(_) => true,
+        inner @ MirType::Map { .. } => map_value_map_needs_typed_drop(inner),
+        _ => false,
+    }
+}
+
+/// Every tuple type that is the value type of a map somewhere inside `ty`,
+/// and every map-typed map value [`map_value_map_needs_typed_drop`] accepts.
 pub fn collect_map_tuple_values(ty: &MirType, out: &mut Vec<MirType>) {
     match ty {
         MirType::Map { key, value } => {
-            if matches!(value.as_ref(), MirType::Tuple(_)) && !out.contains(value) {
+            if (matches!(value.as_ref(), MirType::Tuple(_)) || map_value_map_needs_typed_drop(value))
+                && !out.contains(value)
+            {
                 out.push(value.as_ref().clone());
             }
             collect_map_tuple_values(key, out);

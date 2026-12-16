@@ -2992,6 +2992,20 @@ impl LlvmCodegen {
                 self.emit_blank();
                 continue;
             }
+            // A map-of-structs (or enums / tuples) map value
+            // (`kryos_mir::ir::map_value_map_needs_typed_drop`): released like
+            // a map local of its type, so each inner value gets its own drop.
+            if let MirType::Map { key, value } = &ty {
+                self.emit_line(&format!("define internal void @{name}(ptr %ptr) {{"));
+                self.emit_line("entry:");
+                self.emit_line("  %h = ptrtoint ptr %ptr to i64");
+                let (k, v) = (key.as_ref().clone(), value.as_ref().clone());
+                self.emit_map_free("%h", &k, &v);
+                self.emit_line("  ret void");
+                self.emit_line("}");
+                self.emit_blank();
+                continue;
+            }
             let MirType::Tuple(tes) = &ty else { continue };
             let tty = self.sig_ty_to_llvm(&ty);
             self.emit_line(&format!("define internal void @{name}(ptr %ptr) {{"));
@@ -13171,6 +13185,15 @@ impl LlvmCodegen {
                     && (tuple_value_kinds.is_none()
                         || tes.iter().any(|t| matches!(t, MirType::Array(_, _) | MirType::Map { .. }))) =>
             {
+                let name = kryos_mir::ir::mapval_tuple_drop_name(value);
+                if !self.mapval_tuple_drops.iter().any(|(n, _, _)| *n == name) {
+                    self.mapval_tuple_drops.push((name.clone(), value.clone(), false));
+                }
+                Some(name)
+            }
+            // A map value that is a map of structs / enums / tuples: the packed
+            // kinds free each inner value as a bare box (1.4.1 verifier round 6).
+            MirType::Map { .. } if kryos_mir::ir::map_value_map_needs_typed_drop(value) => {
                 let name = kryos_mir::ir::mapval_tuple_drop_name(value);
                 if !self.mapval_tuple_drops.iter().any(|(n, _, _)| *n == name) {
                     self.mapval_tuple_drops.push((name.clone(), value.clone(), false));

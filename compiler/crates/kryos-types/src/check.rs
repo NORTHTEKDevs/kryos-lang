@@ -177,6 +177,12 @@ pub struct TypeChecker {
     /// type the local (its own inference defaults an empty array's element to
     /// i64, which mis-types `X[i].field` / aggregate elements on AOT).
     resolved_let_types: std::collections::HashMap<Span, Type>,
+    /// The enclosing generic function's parameter names (with their type-variable ids) for a
+    /// `resolved_let_types` entry recorded inside a generic body: at export its element type is
+    /// still the body's rigid variable, named back to `T` here so the MIR can substitute each
+    /// instantiation (1.4.1 round 6: an untyped `let mut buf = []` in a generic fn was typed
+    /// `[i64]` and its `str` / struct elements leaked).
+    let_type_gnames: std::collections::HashMap<Span, Vec<(Vec<u32>, String)>>,
     /// Every OTHER unannotated, non-destructuring `let` that has an initializer,
     /// keyed by the Let span. Resolved at end-of-check; only the ones whose type
     /// is (or contains) a concrete `Result<T, E>` are exported (merged into the
@@ -1439,6 +1445,7 @@ impl TypeChecker {
             lambda_expected_types: std::collections::HashMap::new(),
             resolved_lambda_params: std::collections::HashMap::new(),
             resolved_let_types: std::collections::HashMap::new(),
+            let_type_gnames: std::collections::HashMap::new(),
             exported_expr_types: Vec::new(),
             ref_lets: Vec::new(),
             ref_assigns: Vec::new(),
@@ -11113,6 +11120,9 @@ impl TypeChecker {
         if let Some(prev) = self.resolved_let_types.insert(span, ty) {
             self.let_type_collisions.push((span, prev));
         }
+        if !self.current_generic_names.is_empty() {
+            self.let_type_gnames.insert(span, self.current_generic_names.clone());
+        }
     }
 
     /// Follow-ups 15 and 17: the integer type of a join (array elements, `if` branches, `match`
@@ -19817,7 +19827,21 @@ fn type_check_with_lambda_params_inner(
         .resolved_let_types
         .iter()
         .filter_map(|(span, ty)| {
-            let resolved = checker.engine.resolve(ty);
+            let mut resolved = checker.engine.resolve(ty);
+            if let Some(gnames) = checker.let_type_gnames.get(span) {
+                let roots: Vec<(u32, String)> = gnames
+                    .iter()
+                    .flat_map(|(ids, n)| {
+                        ids.iter()
+                            .filter_map(|id| match checker.engine.resolve(&Type::Var(*id)) {
+                                Type::Var(r) => Some((r, n.clone())),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                resolved = name_generic_vars(&resolved, &roots);
+            }
             concrete_type_to_type_expr(&resolved).map(|te| (*span, te))
         })
         .collect();

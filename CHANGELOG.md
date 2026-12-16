@@ -35,6 +35,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `raw` line for `alloc`/`free_bytes`, pinned by
   `tests/mem_raw_alloc_gate.sh`. `sha256_raw`, `sha512_raw` and
   `random_bytes` return a caller-owned buffer (documented).
+- Verifier round 6: a user module that calls an undeclared private stdlib
+  native (`kryos_*`) needs `ffi` like a hand-declared one (`E0506`; it
+  needed only the native's own capability). `std::crypto::hmac_sha256`
+  hashes the key's UTF-8 bytes and pre-hashes keys longer than 64 bytes as
+  RFC 2104 requires (long and non-ASCII keys gave wrong MACs) and frees its
+  raw blocks. An index store that writes back the handle already in the
+  slot (`a[i] = b[j]` with the same string, `fs[1] = fs[1]`, `m[k] = m[k]`)
+  no longer leaks a reference. An untyped `[]` local in a generic function
+  holds the instantiated element type (`sort_by` on strings leaked). A
+  struct held as a map value inside a map value is freed with it, and a
+  `@copy` struct's map field is owned by the struct.
 - Verifier round 5: on Cranelift (`kryos run`, `kryos build`) a struct or
   enum whose heap field is a map frees that map when it is released from an
   array element, a `shared` box, a map value or a containing struct (it

@@ -1,0 +1,9 @@
+// expect-check: E0506
+// 1.4.1 verifier round 6 finding 1: `kryos_file_read` from std::fs's private extern block
+// wrote to a caller-chosen address under `fs:read` alone. It needs `ffi` too.
+use std::fs::{read_file}
+@capabilities(fs:read)
+fn main() {
+    let x = kryos_file_read(0, 4096, 8)
+    println(x)
+}

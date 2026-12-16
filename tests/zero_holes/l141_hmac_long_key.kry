@@ -1,0 +1,30 @@
+// expect-out: ok
+// 1.4.1 verifier round 6 finding 2: hmac_sha256 hashed a key longer than the 64-byte block
+// into its 64-char HEX digest instead of the raw 32 bytes, so every long-key MAC (and JWT
+// HS256 with a long secret) was wrong. Reference values from Python's hmac/hashlib;
+// non-ASCII keys exercise pad bytes >= 0x80.
+use std::crypto::{hmac_sha256}
+use std::string::{repeat}
+
+fn check(got: str, want: str, label: str) -> i64 {
+    if got == want {
+        return 0
+    }
+    println("{label}: got {got}")
+    return 1
+}
+
+@capabilities(crypto)
+fn main() {
+    let mut bad = 0
+    bad = bad + check(hmac_sha256(repeat("k", 100), "msg"), "bd56a1782c2830e8abc6ed866a57a1230661e650b84c62f7ee3accc5fa5af491", "k100")
+    bad = bad + check(hmac_sha256(repeat("k", 64), "msg"), "d62ad25bb128e96ab6ef43464aaf2bb91b5b85f013381e9ba6be747e8d0911b2", "k64")
+    bad = bad + check(hmac_sha256(repeat("k", 65), "msg"), "c65585780e821bd312cfaa440c33cb28d6af6b323d4977ae83934834ce589e38", "k65")
+    bad = bad + check(hmac_sha256("key", "The quick brown fox jumps over the lazy dog"), "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8", "fox")
+    bad = bad + check(hmac_sha256(repeat("é", 10), "msg"), "91704d6bc1593d59442a2bdcf633e9ecdac0e09aceea3658d0ee1194ea584275", "e10")
+    bad = bad + check(hmac_sha256(repeat("é", 40), "msg"), "202b515782c0f589a4f6c687bbfa113fdf8815f5f9297ebae47d0924dbbd8c29", "e40")
+    bad = bad + check(hmac_sha256("", ""), "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad", "empty")
+    if bad == 0 {
+        println("ok")
+    }
+}

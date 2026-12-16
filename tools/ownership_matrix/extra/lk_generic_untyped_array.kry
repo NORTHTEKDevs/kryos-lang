@@ -1,0 +1,45 @@
+// Leak row (1.4.1 verifier round 6 finding 4): an unannotated `let mut buf = []` inside a
+// generic function took its element type from the checker as `[T]`, and MIR lowering did not
+// substitute the instantiation's binding into it, so the array was released as a plain integer
+// array and its `str` / struct elements leaked (all backends). `std::iter::sort_by` builds its
+// result that way and leaked one string per element per call. Also covers the returned array
+// (`return src`) not being freed twice.
+use std::iter::{sort_by}
+struct S {
+    name: str,
+}
+fn gen_untyped<T>(arr: [T]) -> i64 {
+    let mut buf = []
+    push(buf, arr[0])
+    return len(buf)
+}
+fn gen_returned<T>(arr: [T]) -> [T] {
+    let mut out = []
+    push(out, arr[0])
+    push(out, arr[0])
+    return out
+}
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < iters {
+        let t = to_string(i % 10)
+        let strs = ["b" + t, "a" + t, "c" + t]
+        acc = acc + gen_untyped(strs)
+        let ss = [S { name: "s" + t }]
+        acc = acc + gen_untyped(ss)
+        let back = gen_returned(strs)
+        acc = acc + len(back)
+        let sorted = sort_by(strs, |a: str, b: str| if a < b { -1 } elif a > b { 1 } else { 0 })
+        if sorted[0] == "a" + t {
+            acc = acc + 1
+        }
+        i = i + 1
+    }
+    println(acc)
+}

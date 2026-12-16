@@ -10073,7 +10073,17 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                 // (element type came from later `push`). Without this the MIR's
                 // own inference defaults the empty array's element to i64, which
                 // mis-types `X[i].field` / aggregate elements on AOT.
-                ctx.resolve_type(&te)
+                // In a monomorphized generic body the recorded type names the
+                // body's parameters (`[T]`); substitute the active bindings like
+                // an annotation, or `T` stays a placeholder and the array's
+                // elements are never released (1.4.1 verifier round 6: an
+                // untyped `let mut buf = []` in a generic fn, and so
+                // `std::iter::sort_by`, leaked one string per element).
+                if ctx.active_generic_bindings.is_empty() {
+                    ctx.resolve_type(&te)
+                } else {
+                    ctx.resolve_type(&substitute_type_expr(&te, &ctx.active_generic_bindings))
+                }
             } else if let Some(expr) = value {
                 // No explicit type annotation - infer from the initializer.
                 infer_expr_type(ctx, expr)
@@ -12219,6 +12229,19 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     emit_value_share(ctx, *vl);
                                 }
                             }
+                            // The store below takes its own reference to a local value
+                            // (the retain after the set). The replaced occupant must then
+                            // be released even when it is the same handle: `buf[k] = src[a]`
+                            // with both slots holding one string (a merge buffer, `a[i] =
+                            // a[i]`) left one reference behind per store under the
+                            // pointer-inequality guard (1.4.1 round 6: `std::iter::sort_by`
+                            // leaked one string per element per call).
+                            // A closure local always lands owned: a named one or a field
+                            // read is retained above, a call, lambda or element read is
+                            // already the slot's (`fs[1] = fs[1]` leaked one closure).
+                            let store_took_ref = matches!(val_op, Operand::Local(_))
+                                && (val_retain.or(fn_field_val.then_some("kryos_fn_retain")).is_some()
+                                    || matches!(val_ty, MirType::Function { .. }));
                             if matches!(obj_ty, MirType::Map { .. }) {
                                 let idx_ty = infer_expr_type(ctx, index);
                                 let insert_fn = if idx_ty == MirType::Str {
@@ -12268,16 +12291,23 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 }
                             }
                             // Release the REPLACED value (see the read above).
-                            // Guarded by pointer inequality, so storing the
-                            // same handle back is a no-op, and null-safe for a
-                            // key that had no previous value.
+                            // Null-safe for a key that had no previous value.
+                            // Guarded by pointer inequality only when the store
+                            // took no reference of its own; otherwise the
+                            // comparand is null so the old reference always
+                            // goes (see `store_took_ref`).
                             if let Some((rel, old_tmp)) = old_slot {
+                                let cmp = if store_took_ref {
+                                    Operand::Constant(Constant::Int(0))
+                                } else {
+                                    val_op_for_release
+                                };
                                 let sink = ctx.alloc_temp(MirType::I64);
                                 ctx.emit(Instruction::Assign {
                                     dest: sink,
                                     value: RValue::Call {
                                         func: rel.to_string(),
-                                        args: vec![Operand::Local(old_tmp), val_op_for_release],
+                                        args: vec![Operand::Local(old_tmp), cmp],
                                     },
                                 });
                             }

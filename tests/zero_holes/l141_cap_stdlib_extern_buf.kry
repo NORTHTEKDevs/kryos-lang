@@ -1,0 +1,11 @@
+// expect-check: E0506
+// 1.4.1 verifier round 6 finding 1: the StringBuilder natives of std::string's private
+// extern block were callable under deny!(all). Memory-safe (liveness-checked), but no
+// stdlib native is reachable from user code without `ffi`.
+use std::string::{string_builder}
+fn main() {
+    deny!(all) {
+        let x = kryos_buf_append_live(1, "x")
+        println(x)
+    }
+}

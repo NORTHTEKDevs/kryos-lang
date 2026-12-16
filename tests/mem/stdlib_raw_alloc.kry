@@ -3,7 +3,7 @@
 // tests/mem_raw_alloc_gate.sh requires `[alloc-stats] raw ... live=0`.
 // RAW_MODE=canary keeps one caller-owned `random_bytes` block, so the gate
 // proves the raw counter is not blind (live=1).
-use std::crypto::{sha256, sha512, random_hex, random_int, random_bool, uuid_v4, random_bytes}
+use std::crypto::{sha256, sha512, random_hex, random_int, random_bool, uuid_v4, random_bytes, hmac_sha256}
 use std::process::{env_get_or, env_has}
 use std::os::{home_dir}
 use std::db::{open_memory, execute, query, step, col_text, finalize, close}
@@ -26,6 +26,9 @@ fn main() {
         acc = acc + len(env_get_or("KRYOS_NO_SUCH_VAR_X", "d")) + len(env_get_or("PATH", "d"))
         acc = acc + (if env_has("PATH") { 1 } else { 0 }) + len(home_dir())
         acc = acc + len(format("x {0} y", ["z"]))
+        // hmac_sha256 leaked its 32-byte inner digest per call (round 6);
+        // a key over 64 bytes takes the hashed-key path.
+        acc = acc + len(hmac_sha256("key", "m")) + len(hmac_sha256(sha512("k"), "m"))
         let sb = string_builder()
         acc = acc + len(sb.append("q").build())
         let conn = open_memory()

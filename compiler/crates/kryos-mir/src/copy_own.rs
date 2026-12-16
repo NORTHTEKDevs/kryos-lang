@@ -72,6 +72,16 @@ fn scalar_or_str(t: &MirType) -> bool {
     )
 }
 
+/// A field kind an owned `@copy` local may hold: scalar, `str`, or a map
+/// (1.4.1 verifier round 6). A struct literal takes its own reference to a
+/// map field and `dest = src` clones it on both backends (Cranelift
+/// `emit_struct_deep_copy_inner`, LLVM `clone_struct_heap_fields`), so the
+/// sole owner may release it. The field itself is never read or stored through
+/// an owned local (such a use disqualifies it, see `classify`).
+fn owned_field(t: &MirType) -> bool {
+    scalar_or_str(t) || matches!(t, MirType::Map { .. })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ev {
     Def,
@@ -372,7 +382,7 @@ fn analyze(
                 && !non_owned.contains(&l.id.0)
                 && struct_defs
                     .get(n.as_str())
-                    .is_some_and(|fs| fs.iter().all(|(_, t)| scalar_or_str(t)))
+                    .is_some_and(|fs| fs.iter().all(|(_, t)| owned_field(t)))
             {
                 cands.insert(l.id.0, n.clone());
             }
