@@ -3074,12 +3074,21 @@ impl LlvmCodegen {
             // map-insert boxing); `kryos_map_free_with` releases each one
             // through this: the fields, then the box -- the same sequence a
             // map-slot overwrite (DropIfNe via_map) uses.
+            // 1.4.1: the fields go only with the box's LAST reference. A box
+            // shared by two maps (a `spawn` map snapshot retains its struct
+            // values) had its fields freed once per map.
             self.emit_line(&format!("define internal void @__kryos_mapval_drop_{name}(ptr %ptr) {{"));
             self.emit_line("entry:");
             self.emit_line("  %isnull = icmp eq ptr %ptr, null");
             self.emit_line("  br i1 %isnull, label %done, label %body");
             self.emit_line("body:");
+            self.emit_line("  %rc = call i64 @kryos_arc_ref_count(ptr %ptr)");
+            self.emit_line("  %last = icmp sle i64 %rc, 1");
+            self.emit_line("  br i1 %last, label %fields, label %rel");
+            self.emit_line("fields:");
             self.emit_line(&format!("  call void @{drop_name}(ptr %ptr)"));
+            self.emit_line("  br label %rel");
+            self.emit_line("rel:");
             self.emit_line("  call void @kryos_arc_release(ptr %ptr)");
             self.emit_line("  br label %done");
             self.emit_line("done:");
@@ -3107,7 +3116,13 @@ impl LlvmCodegen {
             self.emit_line("  %isnull = icmp eq ptr %ptr, null");
             self.emit_line("  br i1 %isnull, label %done, label %body");
             self.emit_line("body:");
+            self.emit_line("  %rc = call i64 @kryos_arc_ref_count(ptr %ptr)");
+            self.emit_line("  %last = icmp sle i64 %rc, 1");
+            self.emit_line("  br i1 %last, label %payload, label %rel");
+            self.emit_line("payload:");
             self.emit_enum_drop_payload("%ptr", &name, &dummy);
+            self.emit_line("  br label %rel");
+            self.emit_line("rel:");
             self.emit_line("  call void @kryos_arc_release(ptr %ptr)");
             self.emit_line("  br label %done");
             self.emit_line("done:");
@@ -4102,6 +4117,12 @@ impl LlvmCodegen {
                         p.local.0, p.local.0
                     ));
                 }
+                // A spawn wrapper's aggregate arrives in the arc box `Spawn`
+                // allocated for it; the value now lives in `%_N`, so the box
+                // is released here (1.4.1: one box leaked per capture).
+                if name.starts_with("__spawn_") || name.starts_with("__coopspawn_") {
+                    self.emit_line(&format!("  call void @kryos_arc_release(ptr %_{}_arg)", p.local.0));
+                }
             }
         }
         // Store parameter values into their allocas (non-aggregate params only).
@@ -4856,6 +4877,24 @@ impl LlvmCodegen {
                                 self.emit_line(&format!("  {ci} = ptrtoint ptr {cl} to i64"));
                                 ci
                             }
+                            // 1.4.1: an unnamed map argument of a spawn-block
+                            // wrapper is the thread snapshot MIR just made for
+                            // it (deep, owned by nobody else); the parent
+                            // releases its reference after the spawn, so the
+                            // thread takes one. A second, shallow snapshot here
+                            // shared the deep one's value boxes, which both maps
+                            // then freed.
+                            Some(MirType::Map { .. })
+                                if spawn_fn.starts_with("__spawn_")
+                                    && matches!(arg, Operand::Local(id) if func
+                                        .locals
+                                        .iter()
+                                        .any(|l| l.id == *id && l.name.is_none())) =>
+                            {
+                                let cl = self.next_temp();
+                                self.emit_line(&format!("  {cl} = call i64 @kryos_map_clone(i64 {val})"));
+                                cl
+                            }
                             Some(MirType::Map { key, value }) => {
                                 // A real SNAPSHOT, not kryos_map_clone (a
                                 // retain): a map shared with an OS thread
@@ -4929,6 +4968,23 @@ impl LlvmCodegen {
                                     "  {buf} = call ptr @kryos_arc_alloc(i64 {size_i64}, i64 8)"
                                 ));
                                 self.emit_line(&format!("  store {agg} {boxed_val}, ptr {buf}"));
+                                // A tuple / enum is copied by value: the box
+                                // shares every heap leaf with the spawning
+                                // frame's value, so each leaf gets one more
+                                // reference for the thread (released by the
+                                // wrapper's drop of the parameter), and the
+                                // frame releases its own (1.4.1).
+                                match t {
+                                    MirType::Tuple(elems) if agg.starts_with('{') => {
+                                        let elems = elems.clone();
+                                        self.emit_tuple_share(&buf, &agg, &elems);
+                                    }
+                                    MirType::Enum(n) if agg.starts_with('{') => {
+                                        let n = n.clone();
+                                        self.emit_enum_share_payload(&buf, &n);
+                                    }
+                                    _ => {}
+                                }
                                 let t2 = self.next_temp();
                                 self.emit_line(&format!("  {t2} = ptrtoint ptr {buf} to i64"));
                                 t2
@@ -6425,6 +6481,9 @@ impl LlvmCodegen {
                             "  {handle_ptr} = inttoptr i64 {handle_i64} to ptr"
                         ));
                         self.emit_line(&format!("  call void @{print_fn}(ptr {handle_ptr})"));
+                        // The formatted text is this call's own temporary
+                        // (1.4.1: `println(n)` leaked one string per call).
+                        self.emit_line(&format!("  call void @kryos_string_free(ptr {handle_ptr})"));
                     }
                 } else if fname == "__kryos_struct_index_clone" && args.len() == 1 {
                     // Synthetic marker MIR lowering inserts for `push(dest_arr,

@@ -35,6 +35,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `raw` line for `alloc`/`free_bytes`, pinned by
   `tests/mem_raw_alloc_gate.sh`. `sha256_raw`, `sha512_raw` and
   `random_bytes` return a caller-owned buffer (documented).
+- Verifier round 7, `spawn`: a thread no longer leaks what it captures. The
+  `__spawn_N` / `__coopspawn_N` wrapper now owns its parameters like an
+  `async fn` (released at its end, on `return` / `throw`, and on reassignment
+  inside the block), the parent releases the thread snapshot it took, LLVM
+  frees the box an aggregate capture travels in, and an `async fn` body
+  releases its parameters. A direct `spawn f(a, "lit")` with plain names or
+  literals goes through the same wrapper (arguments are still evaluated at the
+  spawn). A `spawn` or `coop_spawn` body capturing more than 8 values used to
+  be skipped at run time with only a stderr warning (the body never ran, and a
+  channel waiting on it hung); up to 32 now run, and more is a fatal error
+  (exit 101). `println(n)` / `print` / `eprintln` of a number or `bool` no
+  longer leak the formatted string. A captured map is handed to the thread
+  as the one deep copy the compiler makes (no second, shallow copy sharing
+  its struct / enum / tuple values), and an LLVM map value's fields are
+  freed only with its last reference. Pinned by `lk_spawn_captures`,
+  `lk_spawn_map_values`, `lk_println_scalar` and
+  `tests/zero_holes/r141_spawn_*`.
 - Verifier round 7: `@copy` structs no longer leak. A `@copy` value was freed
   only when the compiler could prove it had one owner (a copy taken from a
   field, returned from a function, pushed, or stored in a map field leaked

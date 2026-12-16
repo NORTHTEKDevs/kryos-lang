@@ -4437,6 +4437,24 @@ fn translate_instruction<M: Module>(
                             let c = builder.ins().call(f, &[val, k]);
                             builder.inst_results(c)[0]
                         }
+                        // 1.4.1: an unnamed map argument of a spawn-block
+                        // wrapper is the thread snapshot MIR just made for it
+                        // (deep, owned by nobody else); the parent releases its
+                        // reference after the spawn, so the thread takes one.
+                        // A second, shallow snapshot here shared the deep one's
+                        // value boxes, which both maps then freed.
+                        Some(MirType::Map { .. })
+                            if func.starts_with("__spawn_")
+                                && matches!(arg_op, Operand::Local(id) if translator
+                                    .mir_func
+                                    .locals
+                                    .iter()
+                                    .any(|l| l.id == *id && l.name.is_none())) =>
+                        {
+                            let f = ensure_func_ref_with_args("kryos_map_clone", builder, translator, module, 1)?;
+                            let c = builder.ins().call(f, &[val]);
+                            builder.inst_results(c)[0]
+                        }
                         Some(MirType::Map { key, value }) => {
                             // A real SNAPSHOT, not kryos_map_clone (which is a
                             // retain -- a SHARED handle). A map shared with an
@@ -4539,6 +4557,22 @@ fn translate_instruction<M: Module>(
                                 module,
                                 &mut visiting,
                             )?
+                        }
+                        // A tuple (a refcounted array handle; a thread
+                        // snapshot or a float box built for this spawn): the
+                        // thread takes its own reference, released by the
+                        // wrapper when it returns, so the spawning frame can
+                        // release its own (1.4.1).
+                        Some(MirType::Tuple(_)) => {
+                            let f = ensure_func_ref_with_args(
+                                "kryos_array_retain_opt",
+                                builder,
+                                translator,
+                                module,
+                                1,
+                            )?;
+                            builder.ins().call(f, &[val]);
+                            val
                         }
                         _ => val,
                     };
@@ -5331,6 +5365,11 @@ fn translate_rvalue<M: Module>(
                     let call = builder.ins().call(to_str_ref, &[val]);
                     let handle = builder.inst_results(call)[0];
                     builder.ins().call(print_ref, &[handle]);
+                    // The formatted text is this call's own temporary
+                    // (1.4.1: `println(n)` leaked one string per call).
+                    let free_ref =
+                        ensure_func_ref_with_args("kryos_string_free", builder, translator, module, 1)?;
+                    builder.ins().call(free_ref, &[handle]);
                 }
                 return Ok(None);
             }

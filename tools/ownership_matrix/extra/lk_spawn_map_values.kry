@@ -1,0 +1,48 @@
+// Leak / double-free row (1.4.1 verifier round 7, finding 7 follow-up): a `spawn` capturing a
+// map whose values are structs, enums or tuples. MIR hands the thread a deep snapshot of the
+// map; the backend then took a second, shallow snapshot that shared the deep one's value
+// boxes, so once both maps were released (the parent's after the spawn, the thread's at its
+// end) each value's fields were freed twice (wrong output on LLVM, a crash on Cranelift).
+struct T {
+    tags: [str],
+}
+enum E {
+    A(str),
+    B(i64),
+}
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < iters {
+        let s = to_string(i % 7)
+        let ch = chan()
+        let ms: map<str, T> = {"t": T { tags: ["a" + s] }}
+        let me: map<str, E> = {"e": E.A("x" + s)}
+        let mt: map<str, (str, i64)> = {"p": ("q" + s, 2)}
+        let m2: map<str, [i64]> = {"k": [1]}
+        spawn {
+            let mut t = ms["t"]
+            t.tags = push(t.tags, "b")
+            ms["t"] = t
+            let k = match me["e"] {
+                E.A(x) => len(x),
+                E.B(v) => v,
+            }
+            me["e"] = E.B(3)
+            let p = mt["p"]
+            mt["p"] = ("r", 1)
+            let mut a2 = m2["k"]
+            a2 = push(a2, 42)
+            m2["k"] = a2
+            send(ch, len(ms["t"].tags) + k + p.1 + len(p.0) + len(m2["k"]))
+        }
+        acc = acc + recv(ch) + len(ms["t"].tags) + len(m2["k"])
+        i = i + 1
+    }
+    println(acc)
+}

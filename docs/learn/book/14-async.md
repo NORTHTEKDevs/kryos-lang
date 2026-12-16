@@ -181,11 +181,13 @@ give you a handle to read a return value from later -- the same limitation
 a channel, or (for tests and debugging) the `coop_record`/`coop_order` log
 used above.
 
-**`coop_spawn` marshals up to 8 captured values into a task.** A closure
-over several locals works (`coop_spawn(|| { x + y + z })`), and both
-top-level task functions and zero/one/multi-capture closures are supported
--- but a closure capturing more than 8 outer values is past the tested
-surface.
+**A task carries up to 32 captured values.** A `spawn` or `coop_spawn`
+body over several locals works (`coop_spawn(|| { x + y + z })`), and both
+top-level task functions and zero/one/multi-capture closures are supported.
+A body capturing more than 32 outer values stops the program with
+`panic: a spawned task captures N values` (exit 101) when it is spawned;
+group the values in a struct or tuple. (Before 1.4.1, more than 8 captures
+silently skipped the body.)
 
 **Holding a shared mutating closure's lock across an `await`/`sleep` point
 can deadlock.** [Chapter 13](13-concurrency.md#spawn) covered the

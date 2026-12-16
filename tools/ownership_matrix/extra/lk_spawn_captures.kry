@@ -1,0 +1,90 @@
+// Leak row (1.4.1 verifier round 7, finding 7): every `spawn` leaked its captures. The
+// backend hands the thread its own copy of each capture (and a MIR thread snapshot of a
+// struct / tuple / array / map / enum was taken first), but the `__spawn_N` wrapper borrowed
+// its parameters like an ordinary function and never released them, the parent never
+// released the snapshot, and LLVM never freed the box an aggregate capture travels in. A
+// direct `spawn f(a, b)`, a capture reassigned inside the block, a `coop_spawn` block and a
+// `coop_spawn(task(..))` of an `async fn` (whose body never released the arguments its call
+// site retained) leaked the same way.
+use std::chan::{Channel, new_channel, send_val, receive}
+use std::option::{Option, Some, None}
+struct In {
+    xs: [str],
+    t: str,
+}
+struct P {
+    name: str,
+    inner: In,
+}
+enum E {
+    A(str),
+    B(i64),
+}
+fn work(done: Channel, s: str, xs: [str]) {
+    send_val(done, len(s) + len(xs))
+}
+// A cooperative task runs inside `coop_run` on this thread, so it must not block on a
+// channel the main body reads only afterwards.
+async fn task(s: str, xs: [str]) {
+    let n = len(s) + len(xs)
+}
+@capabilities(all)
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < iters {
+        let t = to_string(i % 10)
+        let done = new_channel()
+        let s = "s" + t
+        let a = ["a" + t, "b"]
+        let mut m: map<str, [str]> = {}
+        m["k" + t] = ["v" + t]
+        let p = P { name: "p" + t, inner: In { xs: ["x" + t, "y"], t: "i" + t } }
+        let e = E.A("e" + t)
+        let o = Some("o" + t)
+        let tp = ("t" + t, 2)
+        let f = 1.5 + 0.5
+        let k = "k" + t
+        let g = |x: i64| x + len(k)
+        spawn {
+            let n = match e {
+                E.A(x) => len(x),
+                E.B(v) => v,
+            }
+            let w = match o {
+                Some(v) => len(v),
+                None() => 0,
+            }
+            send_val(done, len(s) + len(a) + len(m) + len(p.inner.xs) + len(p.name) + n + w + tp.1 + (f as i64) + g(1))
+        }
+        acc = acc + receive(done)
+        spawn work(done, s, a)
+        acc = acc + receive(done)
+        let mut rs = "r" + t
+        let mut rp = P { name: "q" + t, inner: In { xs: [], t: "" } }
+        let mut rt = ("u" + t, 1)
+        let mut rg = |x: i64| x + len(k)
+        spawn {
+            rs = rs + "!"
+            rp.name = rp.name + "!"
+            rp = P { name: "z" + t, inner: In { xs: ["w"], t: "" } }
+            rt = ("v" + t, 3)
+            rg = |x: i64| x + 2
+            send_val(done, len(rs) + len(rp.name) + rt.1 + rg(1))
+        }
+        acc = acc + receive(done)
+        coop_spawn({
+            let n = len(s) + len(a)
+        })
+        coop_spawn(task(s, a))
+        coop_run()
+        acc = acc + 1
+        i = i + 1
+    }
+    println(acc)
+}

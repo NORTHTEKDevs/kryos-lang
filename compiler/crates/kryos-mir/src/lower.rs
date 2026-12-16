@@ -5515,7 +5515,22 @@ pub fn lower_function(
             // retained them for the future (consume_call_args).
             let async_owned = ctx.async_fn_names.contains(name)
                 && matches!(ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. });
-            if !owned_struct && !async_owned {
+            // A spawn block's wrapper is started only by `Spawn`, which hands
+            // the thread its own copy of (or reference to) every capture: the
+            // wrapper owns them like an async body owns its arguments -- no
+            // entry share, released at exit and when reassigned (1.4.1: every
+            // captured value leaked once per spawn). `dyn` and `shared`
+            // captures keep their own passes (dyn_own / shared_own).
+            let spawn_owned = is_spawn_wrapper_name(name)
+                && matches!(
+                    ty,
+                    MirType::Str
+                        | MirType::Array(_, _)
+                        | MirType::Map { .. }
+                        | MirType::Tuple(_)
+                        | MirType::Function { .. }
+                );
+            if !owned_struct && !async_owned && !spawn_owned {
                 ctx.param_locals.insert(local.0);
             }
             // A struct capture the lambda body mutates is owned by the closure
@@ -5560,8 +5575,9 @@ pub fn lower_function(
         None => body,
     };
     // An async body runs after its caller returned: the owner it uses was
-    // taken at the call site (see consume_call_args), not here.
-    if !ctx.async_fn_names.contains(name) {
+    // taken at the call site (see consume_call_args), not here. A spawn
+    // wrapper's owners were handed over by `Spawn` the same way.
+    if !ctx.async_fn_names.contains(name) && !is_spawn_wrapper_name(name) {
         for p in &mir_params {
             if matches!(p.ty, MirType::Struct(_) | MirType::Enum(_) | MirType::Tuple(_))
                 && !ctx.param_locals.contains(&p.local.0)
@@ -5584,6 +5600,29 @@ pub fn lower_function(
                         args: vec![Operand::Local(p.local)],
                     },
                 });
+                ctx.owned_param_locals.push(p.local);
+            }
+        }
+    } else {
+        // The owner an async body's (or spawn wrapper's) parameters hold was
+        // taken at the call site / by `Spawn`; the body is its last holder
+        // and releases it, also on a `throw` (1.4.1: every
+        // `coop_spawn(task(s, xs))` leaked its str / array / map / struct
+        // arguments).
+        for p in &mir_params {
+            if !ctx.param_locals.contains(&p.local.0)
+                && !ctx.borrowed_locals.contains(&p.local.0)
+                && matches!(
+                    p.ty,
+                    MirType::Str
+                        | MirType::Array(_, _)
+                        | MirType::Map { .. }
+                        | MirType::Struct(_)
+                        | MirType::Enum(_)
+                        | MirType::Tuple(_)
+                        | MirType::Function { .. }
+                )
+            {
                 ctx.owned_param_locals.push(p.local);
             }
         }
@@ -6008,8 +6047,11 @@ pub fn lower_function(
                     && !ctx.borrowed_locals.contains(&id.0)
                     && !ctx.dropped_locals.contains(&id.0)
                     && !ctx.partial_moved_locals.contains(&id.0)
-                    && !ctx.async_fn_names.contains(name)
                 {
+                    // An async body included (1.4.1): its call site took the
+                    // owner its params hold (consume_call_args), and an
+                    // explicit `return` already released them; falling off
+                    // the end leaked every str / array / map / struct one.
                     drop_tag(ctx, "fn-exit-owned-param");
                     ctx.emit(Instruction::Drop { local: id });
                 }
@@ -9904,6 +9946,12 @@ fn strip_escaping_tuple_drops(
                         unowned.insert(root(v.0));
                     }
                 }
+                continue;
+            }
+            // `Spawn` gives the thread its own reference to a tuple argument
+            // on both backends (a retain / a per-leaf share into the env box,
+            // released by the wrapper), so it only borrows the tuple here.
+            if matches!(inst, Instruction::Spawn { .. }) {
                 continue;
             }
             let (defs, uses) = crate::liveness::inst_defs_uses(inst);
@@ -15034,6 +15082,29 @@ fn lower_spawn(ctx: &mut LoweringContext, expr: &ast::Expr) {
                     return;
                 }
             };
+            // 1.4.1: a direct `spawn f(a, b)` handed `f` the thread's copies of
+            // its heap arguments, and `f` (an ordinary function, which borrows
+            // its parameters) never released them: one leak per argument per
+            // spawn. Arguments that are names or literals evaluate the same
+            // inside a wrapper (a capture is the value at the spawn), so the
+            // call runs in a `spawn { f(a, b) }` wrapper, which owns them.
+            if !args.is_empty()
+                && args.iter().all(|a| {
+                    matches!(
+                        a,
+                        ast::Expr::Identifier { .. }
+                            | ast::Expr::IntLiteral { .. }
+                            | ast::Expr::StringLiteral { .. }
+                            | ast::Expr::BoolLiteral { .. }
+                    )
+                })
+            {
+                lower_spawn_block(
+                    ctx,
+                    &[ast::Stmt::Expr { expr: expr.clone(), span: kryos_errors::Span::DUMMY }],
+                );
+                return;
+            }
             let mir_args: Vec<Operand> =
                 args.iter().map(|a| lower_expr_to_operand(ctx, a)).collect();
             // G4 round 29: the runtime calls a spawned function with every
@@ -15179,6 +15250,12 @@ fn lower_spawn_block_prefixed(ctx: &mut LoweringContext, stmts: &[ast::Stmt], pr
     // one) still shared its inner arrays: the parent's `nested[0][0] = v`
     // raced the thread, and replacing an inner element freed one it read.
     let deep = prefix != "__coopspawn_";
+    // Fresh temps built here only to hand a capture over (a float box, a
+    // thread snapshot). The backend's `Spawn` makes the thread its own
+    // reference to each argument (which the wrapper releases when it
+    // returns), so the parent releases these right after the `Spawn`
+    // (1.4.1: every spawn leaked them).
+    let mut handover_tmps: Vec<LocalId> = Vec::new();
     let capture_ops: Vec<Operand> = captures
         .iter()
         .map(|name| {
@@ -15205,13 +15282,19 @@ fn lower_spawn_block_prefixed(ctx: &mut LoweringContext, stmts: &[ast::Stmt], pr
                         dest: tmp,
                         value: RValue::Tuple(vec![v, Operand::Constant(Constant::Int(0))]),
                     });
+                    handover_tmps.push(tmp);
                     Operand::Local(tmp)
                 }
                 Some(t) if deep && snap_ty(ctx, &t) => {
                     let e = ast::Expr::Identifier { name: name.clone(), span: kryos_errors::Span::DUMMY };
                     let copied = snap_wrap(ctx, e, &t);
                     match lower_expr_to_operand(ctx, &copied) {
-                        Operand::Local(id) => Operand::Local(id),
+                        Operand::Local(id) => {
+                            if id != local && ctx.locals.iter().any(|l| l.id == id && l.name.is_none()) {
+                                handover_tmps.push(id);
+                            }
+                            Operand::Local(id)
+                        }
                         other => {
                             let tmp = ctx.alloc_temp(t.clone());
                             ctx.emit(Instruction::Assign { dest: tmp, value: RValue::Use(other) });
@@ -15309,6 +15392,16 @@ fn lower_spawn_block_prefixed(ctx: &mut LoweringContext, stmts: &[ast::Stmt], pr
         func: spawn_name,
         args: capture_ops,
     });
+    for t in handover_tmps {
+        ctx.emit(Instruction::Drop { local: t });
+    }
+}
+
+/// A spawn block's wrapper (`__spawn_N` / `__coopspawn_N`): started only by
+/// `Spawn`, which hands it the thread's own copy of every capture, so it owns
+/// its parameters (see `lower_function`).
+fn is_spawn_wrapper_name(name: &str) -> bool {
+    name.starts_with("__spawn_") || name.starts_with("__coopspawn_")
 }
 
 /// Lower `coop_spawn(taskExpr)` - register a cooperative task with the async

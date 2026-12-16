@@ -1,0 +1,23 @@
+// expect-out: 55 | 55
+// 1.4.1: a `spawn` / `coop_spawn` body that captures more than 8 values used to be skipped
+// at run time with only a stderr warning (the body never ran; a channel waiting on it hung).
+fn main() {
+    let a = 1
+    let b = 2
+    let c = 3
+    let d = 4
+    let e = 5
+    let f = 6
+    let g = 7
+    let h = 8
+    let i = 9
+    let j = 10
+    spawn {
+        println(a + b + c + d + e + f + g + h + i + j)
+    }
+    sleep(300)
+    coop_spawn({
+        println(a + b + c + d + e + f + g + h + i + j)
+    })
+    coop_run()
+}

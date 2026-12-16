@@ -1,0 +1,23 @@
+// Leak row (1.4.1 verifier round 7): `println(n)` / `print(n)` / `eprintln(n)` of an integer,
+// float or bool formatted the value into a fresh string and never released it, one string per
+// call on every backend (`println(to_string(n))` was balanced).
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut i = 0
+    let mut total = 0
+    while i < iters {
+        if i % 50 == 0 {
+            println(i)
+            println(i > 10)
+            println(1.5)
+            eprintln(i)
+        }
+        total = total + i
+        i = i + 1
+    }
+    println(total)
+}

@@ -69,6 +69,57 @@ pub extern "C" fn kryos_spawn(fn_ptr: i64, args_ptr: *const i64, arg_count: i64)
 /// The coop path previously threaded only ONE argument, so a task capturing
 /// 2+ variables computed garbage for the rest (backlog #114).
 pub(crate) fn invoke_task(fn_ptr: usize, args: &[i64]) {
+    // 1.4.1: a task with 9+ captured arguments used to print a warning and
+    // SKIP the body entirely (a spawn block reading nine outer variables
+    // silently never ran, and a channel waiting on it hung). Arities up to
+    // MAX_TASK_ARGS are called directly; anything larger is a fatal error,
+    // never a silent skip.
+    macro_rules! call_n {
+        (@ty $i:tt) => { i64 };
+        ($($i:tt)*) => {{
+            let f: extern "C" fn($(call_n!(@ty $i)),*) -> i64 = std::mem::transmute(fn_ptr);
+            f($(args[$i]),*);
+        }};
+    }
+    if args.len() > 8 {
+        unsafe {
+            match args.len() {
+                9 => call_n!(0 1 2 3 4 5 6 7 8),
+                10 => call_n!(0 1 2 3 4 5 6 7 8 9),
+                11 => call_n!(0 1 2 3 4 5 6 7 8 9 10),
+                12 => call_n!(0 1 2 3 4 5 6 7 8 9 10 11),
+                13 => call_n!(0 1 2 3 4 5 6 7 8 9 10 11 12),
+                14 => call_n!(0 1 2 3 4 5 6 7 8 9 10 11 12 13),
+                15 => call_n!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14),
+                16 => call_n!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15),
+                17 => call_n!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16),
+                18 => call_n!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17),
+                19 => call_n!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18),
+                20 => call_n!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19),
+                21 => call_n!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20),
+                22 => call_n!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21),
+                23 => call_n!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22),
+                24 => call_n!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23),
+                25 => call_n!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24),
+                26 => call_n!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25),
+                27 => call_n!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26),
+                28 => call_n!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27),
+                29 => call_n!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28),
+                30 => call_n!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29),
+                31 => call_n!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30),
+                32 => call_n!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31),
+                n => {
+                    eprintln!(
+                        "panic: a spawned task captures {} values; at most 32 are supported \
+                         (group them in a struct or tuple)",
+                        n
+                    );
+                    std::process::exit(101);
+                }
+            }
+        }
+        return;
+    }
     unsafe {
         match args.len() {
             0 => {
@@ -110,13 +161,7 @@ pub(crate) fn invoke_task(fn_ptr: usize, args: &[i64]) {
                     std::mem::transmute(fn_ptr);
                 f(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]);
             }
-            _ => {
-                eprintln!(
-                    "[spawn warning] function has {} arguments; \
-                               spawned functions support at most 8 arguments directly",
-                    args.len()
-                );
-            }
+            _ => unreachable!("arities above 8 are dispatched above"),
         }
     }
 }
