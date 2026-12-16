@@ -15101,3 +15101,30 @@ Rulings:
   leaks one struct box + its fields per map on every backend even when only constructed and read
   (probe verify6/mv.kry mode 1: arr/str/box +1 per iteration, base identical). Next item.
 - Gate b23 (all of the above): ALLDONE, every gate rc=0, matrix 276x3, zero_holes 1080/0, cargo test rc=0, clippy rc=0. Commit feaf1682.
+
+## 1.4.1 verifier round 7c - finding 8: array map values that own memory (2026-12-16)
+
+- Finding 8 (pre-existing in 1.4.0, every backend): a map value that is an array of structs,
+  enums, tuples, closures, arrays or maps leaked its elements when the map was freed. Probe
+  verify6/mv2.kry at N=300: map<str,[T]> (T has a [str] field) +1 arr +1 str +1 box per map;
+  map<str,[U]> (all-scalar struct) +1 box; map<str,[[str]]> +1 str. map<str,[str]> and a plain
+  [[T]] local were clean.
+- Root cause: kryos_map_free_typed describes an array value by one element kind and
+  kryos_array_free_typed walks one level only; it has no drop for struct elements (decrement
+  only) and frees a nested array untyped.
+- Fix: kryos_mir::ir::map_value_map_needs_typed_drop also accepts an array value whose element
+  is a struct / enum / tuple / closure / shared / array / map (and a map whose value is such an
+  array). Such a value is released through the existing __kryos_mapval_tdrop_<hash> helper via
+  kryos_map_free_with; Cranelift's helper body is the generic local drop, LLVM gets an Array
+  branch calling emit_array_drop. [str] and scalar-element arrays keep the flat runtime path.
+- Ruling: route deep array map values through the per-type helper instead of teaching the
+  runtime more kinds -- the helper reuses the array-local drop that is already balanced and
+  diag-clean for every element type; a runtime kind cannot name a struct's drop. Cost if wrong:
+  an extra indirect call per such map value on free (no semantic change).
+- Row lk_map_array_values (map<str,[T]>, [U], [[str]], [E], [(str,i64)], map of map<str,[T]>,
+  overwrite of an array value, passing the map to a fn): RED on the pre-fix binary = leak
+  CL/JIT/LL (value 2200 correct); GREEN after the rebuild.
+- Probes after fix: mv2 modes 1/3/5/7, mv modes 1-5 (read, bind, copy+push+store, spawn, fn),
+  smap modes 1-5 (spawn handover): all balanced, diag 0 on all three backends, outputs equal to
+  the pre-fix values. smap mode 4's remaining 3 arr/iter is gone.
+- Gate b24: ALLDONE, every line rc=0 (matrix 277x3, zero_holes 1080 PASS 0 FAIL, cargo test rc=0, all capability/security gates PASS); clippy -D warnings rc=0. Commit ef099efb.
