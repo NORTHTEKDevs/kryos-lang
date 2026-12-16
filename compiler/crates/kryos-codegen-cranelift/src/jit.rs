@@ -1447,6 +1447,14 @@ impl JitCompiler {
             kryos_rt::builtins::kryos_buf_take_str as *const u8,
         );
         jit_builder.symbol(
+            "kryos_buf_append_live",
+            kryos_rt::builtins::kryos_buf_append_live as *const u8,
+        );
+        jit_builder.symbol(
+            "kryos_buf_len_live",
+            kryos_rt::builtins::kryos_buf_len_live as *const u8,
+        );
+        jit_builder.symbol(
             "kryos_builtin_exit",
             kryos_rt::builtins::kryos_builtin_exit as *const u8,
         );

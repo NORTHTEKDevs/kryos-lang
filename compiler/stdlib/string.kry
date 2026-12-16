@@ -518,8 +518,12 @@ struct StringBuilder {
     buf: i64
 }
 
+// The live check and the write / read happen in ONE native call under the
+// buffer's lock, so an `append` or `len` racing a `build()` on another thread
+// is a no-op / `0`, never a write to a freed buffer or a panic.
 extern {
-    fn kryos_buf_is_live(h: i64) -> i64
+    fn kryos_buf_append_live(h: i64, s: str) -> i64
+    fn kryos_buf_len_live(h: i64) -> i64
     fn kryos_buf_take_str(h: i64) -> i64
 }
 
@@ -530,27 +534,21 @@ fn string_builder() -> StringBuilder {
 impl StringBuilder {
     /// Append a string chunk. Returns self for chaining.
     fn append(self: StringBuilder, s: str) -> StringBuilder {
-        if kryos_buf_is_live(self.buf) == 1 {
-            buf_write_str(self.buf, s)
-        }
+        let _w = kryos_buf_append_live(self.buf, s)
         return self
     }
 
     /// Append a chunk followed by a newline. Returns self for chaining.
     fn append_line(self: StringBuilder, s: str) -> StringBuilder {
-        if kryos_buf_is_live(self.buf) == 1 {
-            buf_write_str(self.buf, s)
-            buf_write_str(self.buf, "\n")
+        if kryos_buf_append_live(self.buf, s) == 1 {
+            let _w = kryos_buf_append_live(self.buf, "\n")
         }
         return self
     }
 
     /// Current byte length of the accumulated content.
     fn len(self: StringBuilder) -> i64 {
-        if kryos_buf_is_live(self.buf) == 0 {
-            return 0
-        }
-        return buf_len(self.buf)
+        return kryos_buf_len_live(self.buf)
     }
 
     /// Materialize the accumulated string and free the builder's buffer.

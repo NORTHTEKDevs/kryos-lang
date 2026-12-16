@@ -651,6 +651,11 @@ pub fn compile_module_with_options(
                         | MirType::Shared(_)
                         | MirType::DynTrait(_)
                         | MirType::Tuple(_)
+                        // A map field needs the helper too: without one an
+                        // array element / `shared` box / map value of the
+                        // struct was freed with a bare `kryos_free` and the
+                        // map leaked (1.4.1 verifier round 5).
+                        | MirType::Map { .. }
                 )
             })
         };
@@ -688,6 +693,7 @@ pub fn compile_module_with_options(
                             | MirType::Enum(_)
                             | MirType::Shared(_)
                             | MirType::Tuple(_)
+                            | MirType::Map { .. }
                     )
                 })
             });
@@ -2585,6 +2591,7 @@ pub fn compile_module_with_options(
                                     | MirType::Enum(_)
                                     | MirType::Shared(_)
                                     | MirType::Tuple(_)
+                                    | MirType::Map { .. }
                             )
                         })
                         .collect();
@@ -9899,6 +9906,12 @@ fn emit_exception_cleanup_drops<M: Module>(
 /// type-directed drop a local's scope end uses.
 fn field_needs_typed_drop(t: &MirType) -> bool {
     match t {
+        // A map field / payload: the bare `kryos_map_free` frees the entries
+        // buffer only, so every heap key and value leaked whenever the owner
+        // was released through `__kryos_drop_<T>` (an array element, a
+        // `shared` box, a map value); `emit_drop_for_value` frees by kind
+        // (1.4.1 verifier round 5).
+        MirType::Map { .. } => true,
         MirType::Tuple(es) => es.iter().any(|e| {
             !matches!(e, MirType::Str | MirType::Map { .. }) && mir_type_holds_heap(e)
         }),

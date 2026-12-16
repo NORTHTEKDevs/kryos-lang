@@ -1,0 +1,43 @@
+// expect-out: ok
+// 1.4.1 verifier round 5 finding 3: a StringBuilder appended to from a spawned thread while main
+// calls build() panicked ("is not a live buffer handle"): append checked liveness and wrote in two
+// separate native calls, and build() freed the buffer in between. An append or len after (or
+// racing) build is a no-op / 0, never a panic; build returns a prefix of what was appended.
+use std::string::{string_builder}
+use std::chan::{new_channel, send_val, receive}
+
+fn main() {
+    let mut r = 0
+    let mut bad = 0
+    while r < 40 {
+        let sb = string_builder()
+        let done = new_channel()
+        spawn {
+            let mut k = 0
+            while k < 2000 {
+                sb.append("ab")
+                let _l = sb.len()
+                k = k + 1
+            }
+            send_val(done, 1)
+        }
+        let mut w = 0
+        while sb.len() < 200 and w < 50000000 {
+            w = w + 1
+        }
+        let out = sb.build()
+        let _z = receive(done)
+        if len(out) % 2 != 0 {
+            bad = bad + 1
+        }
+        if sb.len() != 0 or len(sb.build()) != 0 {
+            bad = bad + 1
+        }
+        r = r + 1
+    }
+    if bad == 0 {
+        println("ok")
+    } else {
+        println("bad {bad}")
+    }
+}

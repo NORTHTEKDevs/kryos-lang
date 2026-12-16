@@ -5205,6 +5205,9 @@ impl TypeChecker {
         "kryos_ffi_cstr",
         "kryos_ffi_strlen",
         "kryos_ffi_string_from_ptr",
+        // Takes a KryosString handle (like `kryos_buf_write_str`), used by
+        // `std::string`'s StringBuilder; user code calling it needs `ffi`.
+        "kryos_buf_append_live",
     ];
 
     /// A type an `extern` signature may use to describe a raw C-ABI-

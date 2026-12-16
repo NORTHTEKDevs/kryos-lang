@@ -1299,6 +1299,11 @@ fn resolve_imports_inner(
                     if !rename_map.is_empty() {
                         rename_idents_in_decl(&mut decl, &rename_map);
                     }
+                    // A struct / impl import marks its stdlib file too: with
+                    // only `use std::string::{StringBuilder}` no function of
+                    // the module was pushed, the file stayed unmarked, and its
+                    // `@opaque` structs were forgeable (1.4.1 verifier round 5).
+                    mark_stdlib_decl(&decl, from_stdlib);
                     resolved_decls.push(decl);
                 }
             }

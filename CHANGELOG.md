@@ -35,6 +35,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `raw` line for `alloc`/`free_bytes`, pinned by
   `tests/mem_raw_alloc_gate.sh`. `sha256_raw`, `sha512_raw` and
   `random_bytes` return a caller-owned buffer (documented).
+- Verifier round 5: on Cranelift (`kryos run`, `kryos build`) a struct or
+  enum whose heap field is a map frees that map when it is released from an
+  array element, a `shared` box, a map value or a containing struct (it
+  leaked the map's keys and values). Importing only a type from a stdlib
+  module (`use std::db::{Connection}`) keeps its `@opaque` check, so a forged
+  literal is `E0505`. `StringBuilder.append` / `len` racing `build()` on
+  another thread no longer panics; the late call is a no-op.
 - Verifier round 4: a discarded `shared` result of a typed call is released;
   a map field read in a struct literal is retained once; a generic enum
   argument passed to a generic callee or through a typed function value is
