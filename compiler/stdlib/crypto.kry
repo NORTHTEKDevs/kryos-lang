@@ -55,9 +55,12 @@ fn sha256(data: str) -> str {
     let out = alloc(32)
     let result = kryos_sha256(str_to_ptr(data), len(data), out)
     if result < 0 {
+        free_bytes(out, 32)
         throw "crypto error: sha256 computation failed"
     }
-    return _bytes_to_hex(out, 32)
+    let hex = _bytes_to_hex(out, 32)
+    free_bytes(out, 32)
+    return hex
 }
 
 // --- SHA-512 ----------------------------------------------------------------
@@ -79,14 +82,19 @@ fn sha512(data: str) -> str {
     let out = alloc(64)
     let result = kryos_sha512(str_to_ptr(data), len(data), out)
     if result < 0 {
+        free_bytes(out, 64)
         throw "crypto error: sha512 computation failed"
     }
-    return _bytes_to_hex(out, 64)
+    let hex = _bytes_to_hex(out, 64)
+    free_bytes(out, 64)
+    return hex
 }
 
 // --- Random bytes -----------------------------------------------------------
 
-// Generate `n` bytes of cryptographically secure random data.
+// Generate `n` bytes of cryptographically secure random data. The returned
+// block belongs to the caller: release it with `free_bytes(p, n)` (like
+// `sha256_raw` / `sha512_raw`, whose 32 / 64 bytes are the caller's too).
 @capabilities(crypto)
 fn random_bytes(n: i64) -> i64 {
     if n <= 0 {
@@ -95,6 +103,7 @@ fn random_bytes(n: i64) -> i64 {
     let buf = alloc(n)
     let result = kryos_random_bytes(buf, n)
     if result < 0 {
+        free_bytes(buf, n)
         throw "crypto error: random_bytes generation failed"
     }
     return buf
@@ -104,7 +113,9 @@ fn random_bytes(n: i64) -> i64 {
 @capabilities(crypto)
 fn random_hex(n: i64) -> str {
     let buf = random_bytes(n)
-    return _bytes_to_hex(buf, n)
+    let hex = _bytes_to_hex(buf, n)
+    free_bytes(buf, n)
+    return hex
 }
 
 // --- Random integers --------------------------------------------------------
@@ -128,6 +139,7 @@ fn random_int(min: i64, max: i64) -> i64 {
     let buf = alloc(8)
     let result = kryos_random_bytes(buf, 8)
     if result < 0 {
+        free_bytes(buf, 8)
         throw "crypto error: random_int byte generation failed"
     }
 
@@ -140,6 +152,7 @@ fn random_int(min: i64, max: i64) -> i64 {
         value = wrapping_add(wrapping_mul(value, 256), byte)
         i = i + 1
     }
+    free_bytes(buf, 8)
 
     let mut offset: u64 = value
     if span != 18446744073709551615 {
@@ -153,10 +166,12 @@ fn random_int(min: i64, max: i64) -> i64 {
 fn random_bool() -> bool {
     let buf = alloc(1)
     let result = kryos_random_bytes(buf, 1)
+    let byte = ptr_byte_at(buf, 0)
+    free_bytes(buf, 1)
     if result < 0 {
         throw "crypto error: random_bool generation failed"
     }
-    return ptr_byte_at(buf, 0) % 2 == 0
+    return byte % 2 == 0
 }
 
 // Choose a random element from an array.
@@ -195,6 +210,7 @@ fn uuid_v4() -> str {
     let buf = alloc(16)
     let result = kryos_random_bytes(buf, 16)
     if result < 0 {
+        free_bytes(buf, 16)
         throw "crypto error: uuid_v4 generation failed"
     }
 
@@ -210,6 +226,7 @@ fn uuid_v4() -> str {
 
     // Format as 8-4-4-4-12 hex string
     let hex = _bytes_to_hex(buf, 16)
+    free_bytes(buf, 16)
     return substr(hex, 0, 8) + "-" +
            substr(hex, 8, 12) + "-" +
            substr(hex, 12, 16) + "-" +

@@ -28,18 +28,25 @@ fn env_get(key: str) -> str {
     let buf = alloc(buf_size)
     let val_len = kryos_env_get(str_to_ptr(key), len(key), buf, buf_size)
     if val_len < 0 {
+        free_bytes(buf, buf_size)
         throw "process error: environment variable not found: " + key
     }
     if val_len <= buf_size {
-        return buf_to_str(buf, val_len)
+        let out = buf_to_str(buf, val_len)
+        free_bytes(buf, buf_size)
+        return out
     }
+    free_bytes(buf, buf_size)
     // Value is larger than our buffer -- retry with exact size
     let big_buf = alloc(val_len)
     let retry_len = kryos_env_get(str_to_ptr(key), len(key), big_buf, val_len)
     if retry_len < 0 {
+        free_bytes(big_buf, val_len)
         throw "process error: environment variable read failed: " + key
     }
-    return buf_to_str(big_buf, retry_len)
+    let out = buf_to_str(big_buf, retry_len)
+    free_bytes(big_buf, val_len)
+    return out
 }
 
 // Get an environment variable with a default fallback.
@@ -49,17 +56,24 @@ fn env_get_or(key: str, default: str) -> str {
     let buf = alloc(buf_size)
     let val_len = kryos_env_get(str_to_ptr(key), len(key), buf, buf_size)
     if val_len < 0 {
+        free_bytes(buf, buf_size)
         return default
     }
     if val_len <= buf_size {
-        return buf_to_str(buf, val_len)
+        let out = buf_to_str(buf, val_len)
+        free_bytes(buf, buf_size)
+        return out
     }
+    free_bytes(buf, buf_size)
     let big_buf = alloc(val_len)
     let retry_len = kryos_env_get(str_to_ptr(key), len(key), big_buf, val_len)
     if retry_len < 0 {
+        free_bytes(big_buf, val_len)
         return default
     }
-    return buf_to_str(big_buf, retry_len)
+    let out = buf_to_str(big_buf, retry_len)
+    free_bytes(big_buf, val_len)
+    return out
 }
 
 // Check if an environment variable is set.
@@ -67,6 +81,7 @@ fn env_get_or(key: str, default: str) -> str {
 fn env_has(key: str) -> bool {
     let buf = alloc(1)
     let val_len = kryos_env_get(str_to_ptr(key), len(key), buf, 1)
+    free_bytes(buf, 1)
     return val_len >= 0
 }
 

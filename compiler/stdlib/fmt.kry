@@ -111,7 +111,9 @@ fn _replace_all(s: str, old: str, new: str) -> str {
             i = i + 1
         }
     }
-    return buf_to_str(buf, out_len)
+    let out = buf_to_str(buf, out_len)
+    free_bytes(buf, out_len)
+    return out
 }
 
 // --- Padding and alignment ---------------------------------------------------

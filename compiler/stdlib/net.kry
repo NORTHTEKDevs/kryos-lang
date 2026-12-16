@@ -81,6 +81,11 @@ impl TcpStream {
         if max_bytes < 0 {
             throw "net error: read size must not be negative"
         }
+        // "Up to 0 bytes" is "", like `File.read(0)` (the native receive
+        // rejects a 0-byte buffer as a failed read).
+        if max_bytes == 0 {
+            return ""
+        }
         let size = if max_bytes > 16777216 { 16777216 } else { max_bytes }
         let buf = alloc(size)
         let n = kryos_tcp_recv(self.fd, buf, size)
@@ -270,6 +275,9 @@ impl TlsStream {
         // Capped like the builtin `tls_recv` (16 MiB per call).
         if max_bytes < 0 {
             throw "net error: read size must not be negative"
+        }
+        if max_bytes == 0 {
+            return ""
         }
         let size = if max_bytes > 16777216 { 16777216 } else { max_bytes }
         let buf = alloc(size)

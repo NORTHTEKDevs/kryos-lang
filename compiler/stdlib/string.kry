@@ -509,64 +509,55 @@ fn format(template: str, args: [str]) -> str {
 
 @opaque
 struct StringBuilder {
-    // A heap CELL (8 bytes) holding the actual KryosBuf handle -- one level of
-    // indirection so `build()` can null the SHARED handle. Struct methods take
-    // `self` by value, so writing `self.buf = 0` would not reach the caller's
-    // builder; writing THROUGH the shared cell pointer does. This makes a
-    // second `build()` a safe no-op (it sees the nulled handle and returns "")
-    // instead of a use-after-free of the already-freed buffer (which
-    // segfaulted). The buffer itself is still freed on the first build; only
-    // the 8-byte cell is not reclaimed (Kryos has no auto-drop for structs) --
-    // a small, bounded leak per builder, traded for eliminating the segfault.
-    cell: i64
+    // The runtime buffer handle itself. Buffer handles are never-reused IDs
+    // checked against the runtime's live set, so after `build()` freed the
+    // buffer every copy of the builder sees it gone (`kryos_buf_is_live` is
+    // 0) and a second `build()` returns "" instead of touching freed memory.
+    // (Until 1.4.1 this was an 8-byte `alloc` cell holding the handle, which
+    // was never freed: one leaked block per builder.)
+    buf: i64
+}
+
+extern {
+    fn kryos_buf_is_live(h: i64) -> i64
+    fn kryos_buf_take_str(h: i64) -> i64
 }
 
 fn string_builder() -> StringBuilder {
-    let c = alloc(8)
-    ptr_write_i64(c, 0, buf_new(0))
-    return StringBuilder { cell: c }
+    return StringBuilder { buf: buf_new(0) }
 }
 
 impl StringBuilder {
     /// Append a string chunk. Returns self for chaining.
     fn append(self: StringBuilder, s: str) -> StringBuilder {
-        let b = ptr_read_i64(self.cell, 0)
-        if b != 0 {
-            buf_write_str(b, s)
+        if kryos_buf_is_live(self.buf) == 1 {
+            buf_write_str(self.buf, s)
         }
         return self
     }
 
     /// Append a chunk followed by a newline. Returns self for chaining.
     fn append_line(self: StringBuilder, s: str) -> StringBuilder {
-        let b = ptr_read_i64(self.cell, 0)
-        if b != 0 {
-            buf_write_str(b, s)
-            buf_write_str(b, "\n")
+        if kryos_buf_is_live(self.buf) == 1 {
+            buf_write_str(self.buf, s)
+            buf_write_str(self.buf, "\n")
         }
         return self
     }
 
     /// Current byte length of the accumulated content.
     fn len(self: StringBuilder) -> i64 {
-        let b = ptr_read_i64(self.cell, 0)
-        if b == 0 {
+        if kryos_buf_is_live(self.buf) == 0 {
             return 0
         }
-        return buf_len(b)
+        return buf_len(self.buf)
     }
 
     /// Materialize the accumulated string and free the builder's buffer.
     /// Idempotent: a second call safely returns "" (the builder is empty
     /// after the first build), rather than a use-after-free.
     fn build(self: StringBuilder) -> str {
-        let b = ptr_read_i64(self.cell, 0)
-        if b == 0 {
-            return ""
-        }
-        let out = buf_str(b)
-        buf_free(b)
-        ptr_write_i64(self.cell, 0, 0)
-        return out
+        // A fresh string handle (`""` when the buffer is already gone).
+        return handle_to_str(kryos_buf_take_str(self.buf))
     }
 }

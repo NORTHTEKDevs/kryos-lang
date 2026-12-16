@@ -1565,6 +1565,41 @@ pub unsafe extern "C" fn kryos_buf_free(handle: i64) {
     });
 }
 
+/// `1` when `handle` is a live buffer, `0` otherwise (null, freed, forged).
+/// Never panics: `std::string`'s `StringBuilder` holds its buffer handle
+/// directly and asks this before an `append` after `build()` (a no-op).
+#[no_mangle]
+pub unsafe extern "C" fn kryos_buf_is_live(handle: i64) -> i64 {
+    (handle != 0 && LIVE_BUFS.is_live(handle as usize)) as i64
+}
+
+/// The buffer's contents as a string, then the buffer freed. A handle that
+/// is not live gives `""` (a second `StringBuilder.build()`). Copy and free
+/// hold the buffer's lock, so a racing `take` cannot free it mid-copy.
+#[no_mangle]
+pub unsafe extern "C" fn kryos_buf_take_str(handle: i64) -> i64 {
+    let empty = || crate::string::kryos_string_new(std::ptr::null(), 0) as i64;
+    if handle == 0 {
+        return empty();
+    }
+    let Some(pin) = LIVE_BUFS.try_pin::<KryosBuf>(handle as usize) else {
+        return empty();
+    };
+    let out = {
+        let _guard = BUF_LOCKS[(handle as usize) % BUF_LOCKS.len()]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::string::kryos_string_new(pin.data.as_ptr(), pin.data.len() as i64) as i64
+    };
+    // Mark it freed while still pinned: the destructor runs when the pin
+    // drops. A racing take that already freed it makes this a no-op.
+    LIVE_BUFS.try_free(handle as usize, |addr| unsafe {
+        drop(Box::from_raw(addr as *mut KryosBuf));
+    });
+    drop(pin);
+    out
+}
+
 // ── Process control ───────────────────────────────────────────────
 
 #[no_mangle]
@@ -2161,6 +2196,9 @@ pub unsafe extern "C" fn kryos_alloc_bytes(size: i64) -> i64 {
     if !p.is_null() && ffi_bounds_on() {
         ffi_blocks().lock().unwrap_or_else(|e| e.into_inner()).insert(p as usize, size as usize);
     }
+    if !p.is_null() {
+        crate::allocstats::note_raw_alloc();
+    }
     p as i64
 }
 
@@ -2182,6 +2220,7 @@ pub unsafe extern "C" fn kryos_free_bytes(ptr: i64, size: i64) {
             }
         }
     }
+    crate::allocstats::note_raw_free();
     std::alloc::dealloc(ptr as *mut u8, layout);
 }
 

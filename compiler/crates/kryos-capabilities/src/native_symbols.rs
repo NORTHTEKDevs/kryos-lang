@@ -352,7 +352,8 @@ pub const AMBIENT_NATIVES: &[&str] = &[
     "tuple_handle_release_if_ne", "tuple_release",
     // buffers (buf_*), base64 and hex codecs
     "b64url_to_hex_ks", "base64_decode", "base64_decode_ks", "base64_encode", "base64_encode_ks",
-    "buf_contents_to_str", "buf_free", "buf_get_byte", "buf_len", "buf_new", "buf_patch_i32_le",
+    "buf_contents_to_str", "buf_free", "buf_get_byte", "buf_is_live", "buf_len", "buf_new",
+    "buf_patch_i32_le", "buf_take_str",
     "buf_patch_i64_le", "buf_set_byte", "buf_to_str", "buf_write_byte", "buf_write_bytes",
     "buf_write_i16_le", "buf_write_i32_le", "buf_write_i64_le", "buf_write_str", "buf_write_zeros",
     "hex_to_b64url_ks",

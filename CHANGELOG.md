@@ -24,6 +24,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- The stdlib frees its raw scratch buffers on every path: `std::crypto`
+  (`sha256`, `sha512`, `random_hex`, `random_int`, `random_bool`,
+  `uuid_v4`), `std::process` (`env_get`, `env_get_or`, `env_has`), the
+  `std::os` environment reads, `db.col_text`, `std::fmt` replace and
+  `term.read_key` (10 calls each left 180 raw buffers live; now 0).
+  `StringBuilder` holds its runtime buffer handle directly (no 8-byte cell
+  per builder); `build()` still empties it. `TcpStream.read(0)` and
+  `TlsStream.read_chunk(0)` return `""`. `KRYOS_ALLOC_STATS=1` reports a
+  `raw` line for `alloc`/`free_bytes`, pinned by
+  `tests/mem_raw_alloc_gate.sh`. `sha256_raw`, `sha512_raw` and
+  `random_bytes` return a caller-owned buffer (documented).
 - Verifier round 4: a discarded `shared` result of a typed call is released;
   a map field read in a struct literal is retained once; a generic enum
   argument passed to a generic callee or through a typed function value is

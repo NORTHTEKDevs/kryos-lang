@@ -22,13 +22,13 @@ fn _env_or_empty(key: str) -> str {
     let buf_size = 4096
     let buf = alloc(buf_size)
     let val_len = kryos_env_get(str_to_ptr(key), len(key), buf, buf_size)
-    if val_len < 0 {
+    if val_len < 0 or val_len > buf_size {
+        free_bytes(buf, buf_size)
         return ""
     }
-    if val_len <= buf_size {
-        return buf_to_str(buf, val_len)
-    }
-    return ""
+    let out = buf_to_str(buf, val_len)
+    free_bytes(buf, buf_size)
+    return out
 }
 
 @capabilities(fs:read)

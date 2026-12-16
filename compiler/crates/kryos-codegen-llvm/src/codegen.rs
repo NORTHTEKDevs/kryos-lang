@@ -1299,6 +1299,8 @@ impl LlvmCodegen {
         self.emit_line("declare void @kryos_async_wake(i64)");
         self.emit_line("declare void @kryos_async_yield_now()");
         self.emit_line("declare void @kryos_buf_free(i64)");
+        self.emit_line("declare i64 @kryos_buf_is_live(i64)");
+        self.emit_line("declare i64 @kryos_buf_take_str(i64)");
         self.emit_line("declare i64 @kryos_buf_get_byte(i64, i64)");
         self.emit_line("declare i64 @kryos_buf_len(i64)");
         self.emit_line("declare i64 @kryos_buf_contents_to_str(i64)");

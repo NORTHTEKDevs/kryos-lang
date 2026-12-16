@@ -245,9 +245,12 @@ fn col_text(cursor: Cursor, col: i32) -> str {
     let buf = alloc(n)
     let written = kryos_db_col_text_copy(cursor.handle, col, buf, n)
     if written < 0 {
+        free_bytes(buf, n)
         return ""
     }
-    return buf_to_str(buf, written)
+    let out = buf_to_str(buf, written)
+    free_bytes(buf, n)
+    return out
 }
 
 // Free a cursor and release its memory.

@@ -58,7 +58,7 @@ mismatch, which named the enclosing function instead of the closure
 | File | Behaviour | Why it stays |
 |---|---|---|
 | `loud_deep_recursive_eq.kry` | structural `==` / `to_string` of a 1,000,000-deep recursive enum stops at the stack guard (rc 253; fine at 100,000) | fail-closed and documented (`kryos explain E0401`); making it iterative changes no result a program can rely on, only the depth limit |
-| `loud_deny_actor_forward.kry` | inside `deny!(..)`, a function value forwarded through two actor messages to a helper that calls it is charged `all` (`E0507`) | fail-closed precision limit of the capability checker; accepting it would weaken a capability check (the attack twin forwarding a `file_read` closure must stay rejected) |
+| `loud_deny_actor_forward.kry` | inside `deny!(..)`, a function value forwarded through two actor messages to a helper that calls it is charged `all` (`E0507`) when both actors' handlers share a name | fail-closed precision limit of the capability checker: it keys actor handlers by bare name, so same-named handlers of different actors share one callback-slot entry. The merge only over-charges (pinned by `tests/zero_holes/l141_cap_same_name_handler_{a,b}.kry`); with distinct handler names the forward is accepted and its `file_read` twin rejected (`l141_cap_actor_forward_distinct{,_attack}.kry`). Workaround: distinct handler names. Qualifying every per-name table of the checker by actor is a refactor of the capability checker, not a 1.4.1 fix |
 
 ## Hardening (1.4.1)
 

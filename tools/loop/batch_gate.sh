@@ -16,7 +16,7 @@ unset KRYOS_FREE_DIAG
 rec() { echo "$1 rc=$2 $3" >> "$O/summary.txt"; }
 
 for g in tests/ownership_matrix_gate.sh tests/type_soundness.sh tests/no_double_free.sh tests/mem_balance_gate.sh \
-  tests/mem_enum_array_push_gate.sh tests/minilisp_gate.sh tests/mem_leakmode_unwind_gate.sh tests/value_copy_leak_pin.sh \
+  tests/mem_raw_alloc_gate.sh tests/mem_enum_array_push_gate.sh tests/minilisp_gate.sh tests/mem_leakmode_unwind_gate.sh tests/value_copy_leak_pin.sh \
   tests/fmt_deep_leak_pin.sh tests/security_gate.sh tools/loop/escape_status.sh tests/bypass_gate.sh \
   tests/authority_surface_gate.sh tests/inferred_soundness.sh tests/capability_matrix_gate.sh tests/diagnostics_gate.sh \
   tests/postgres_types_pin.sh tests/invalid_utf8_postgres_pin.sh tests/decl_order_gate.sh tests/concurrency_smoke.sh \

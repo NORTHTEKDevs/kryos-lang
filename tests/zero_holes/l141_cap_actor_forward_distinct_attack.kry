@@ -1,0 +1,35 @@
+// expect-check: E0110
+// 1.4.1 attack twin of l141_cap_actor_forward_distinct: forwarding a `file_read` function
+// value through the same two actors inside `deny!(fs:read)` stays rejected.
+fn rd() -> str {
+    return file_read("x")
+}
+fn safe() -> str {
+    return "safe"
+}
+actor A1 {
+    n: i64
+
+    fn fwd(self, b: B1, f: fn() -> str) {
+        b.go(f)
+    }
+}
+actor B1 {
+    n: i64
+
+    fn go(self, f: fn() -> str) {
+        println("via: " + via(f))
+    }
+}
+@capabilities(fs:read)
+fn main() {
+    let a = A1()
+    let b = B1()
+    deny!(fs:read) {
+        a.fwd(b, rd)
+        sleep(200)
+    }
+}
+fn via(f: fn() -> str) -> str {
+    return f()
+}
