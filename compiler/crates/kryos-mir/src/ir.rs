@@ -411,10 +411,16 @@ fn owned_enum_registered(name: &str) -> bool {
 /// of the array retains every element). The untyped `kryos_array_release_if_ne`
 /// frees only the header and buffer, so `xs = []` over `[Struct]` leaked every
 /// element box (LEDGER item A10).
+///
+/// 1.4.1 round 8: also an array of arrays of `str` / maps, and an array of
+/// maps (`[[str]]`, `[map<str, str>]`): the kind-based release frees one
+/// level, so the inner strings / map entries leaked on `m[k] = []`.
 pub fn array_overwrite_elem_releasable(elem: &MirType) -> bool {
     match elem {
-        MirType::Struct(_) | MirType::Enum(_) => true,
-        MirType::Array(inner, _) => array_overwrite_elem_releasable(inner),
+        MirType::Struct(_) | MirType::Enum(_) | MirType::Map { .. } => true,
+        MirType::Array(inner, _) => {
+            matches!(inner.as_ref(), MirType::Str | MirType::Map { .. }) || array_overwrite_elem_releasable(inner)
+        }
         _ => tuple_array_elem_releasable(elem),
     }
 }

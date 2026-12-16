@@ -47,6 +47,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   leaks them, and on LLVM an enum-literal argument no longer arrives as a
   garbage value (a crash when read in a loop). Pinned by `lk_spawn_complex_args`
   and `tests/zero_holes/r141_spawn_enum_literal_arg.kry`.
+- Verifier round 8, maps: a lookup through a map value that is itself a map or
+  array (`mm["a"]["p"]`, `am["k"][0]["p"]`, `xs[0]["t"]`, `mk()["a"]["p"]`) no
+  longer leaks the inner value; storing `[]` or `{}` into a slot of nested
+  containers (`[[str]]`, `[map<str, str>]`) releases the whole old value, not
+  just its first level; and `m = put(m, ..)` with a function that returns its
+  own map parameter no longer leaks the map. Pinned by `lk_map_overwrite_call`
+  and `lk_map_nested_temp_read`.
+- Verifier round 8: `println(c)` with `c: char` prints the character, like
+  `to_string(c)` (it printed the code point). Pinned by
+  `tests/zero_holes/r141_println_char.kry`.
 - Verifier round 7: a map whose values are arrays of structs, enums, tuples,
   closures, arrays or maps (`map<str, [T]>`, `map<str, [[str]]>`) no longer
   leaks its elements. The runtime freed such a value one level deep and could

@@ -1,0 +1,80 @@
+// Leak row (1.4.1 verifier round 8, findings 5-7):
+// - `m = put(m, k, v)` with a user function that stores into its map parameter and
+//   returns it: the reassignment released the old value only when the handle changed,
+//   but a user call returns its own reference (one whole map per call leaked);
+// - `m["o"] = []` / `m["o"] = {}`: the replaced value was released untyped (its
+//   elements leaked), its type was taken from the empty right-hand side;
+// - `mm["a"]["p"]` (a read through a map value that is itself a map or array): the
+//   intermediate container's read reference was never released.
+struct T {
+    tags: [str],
+    n: i64,
+}
+struct P {
+    name: str,
+    n: i64,
+}
+fn put<V>(m: map<str, V>, k: str, v: V) -> map<str, V> {
+    m[k] = v
+    return m
+}
+fn put_s(m: map<str, str>, k: str, v: str) -> map<str, str> {
+    m[k] = v
+    return m
+}
+fn grow(xs: [str], s: str) -> [str] {
+    let mut ys = push(xs, s)
+    return ys
+}
+fn run(s: str) -> i64 {
+    let mut acc = 0
+    let mut q: map<str, str> = {}
+    q = put_s(q, "k", "a" + s)
+    acc = acc + len(q)
+    let mut m: map<str, [T]> = {}
+    m = put(m, "k", [T { tags: ["t" + s], n: 1 }])
+    acc = acc + len(m)
+    let mut xs: [str] = []
+    xs = grow(xs, "g" + s)
+    acc = acc + len(xs)
+    let mut e1: map<str, [str]> = {"o": ["a" + s]}
+    e1["o"] = []
+    acc = acc + len(e1)
+    let mut e2: map<str, map<str, str>> = {"o": {"k": "a" + s}}
+    e2["o"] = {}
+    acc = acc + len(e2)
+    let mut e3: map<str, [T]> = {"o": [T { tags: ["u" + s], n: 2 }]}
+    e3["o"] = []
+    acc = acc + len(e3)
+    let mut e4: map<str, [[str]]> = {"o": [["v" + s]]}
+    e4["o"] = []
+    acc = acc + len(e4)
+    let mut e5: map<str, [map<str, str>]> = {"o": [{"k": "w" + s}]}
+    e5["o"] = []
+    acc = acc + len(e5)
+    let mut mm: map<str, map<str, P>> = {}
+    let mut inner: map<str, P> = {}
+    inner["p"] = P { name: "p" + s, n: 3 }
+    mm["a"] = inner
+    let r = mm["a"]["p"]
+    acc = acc + r.n + len(mm["a"]["p"].name)
+    let mut am: map<str, [map<str, P>]> = {}
+    am["k"] = [inner]
+    let r2 = am["k"][0]["p"]
+    acc = acc + r2.n
+    return acc
+}
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < iters {
+        acc = acc + run(to_string(i % 10))
+        i = i + 1
+    }
+    println(acc)
+}

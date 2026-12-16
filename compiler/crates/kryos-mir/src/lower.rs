@@ -11634,6 +11634,9 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 }
                                 let ty = dest_ty.clone().unwrap_or(MirType::I64);
                                 let tmp = ctx.alloc_temp(ty);
+                                // A user call's result is its own reference
+                                // (see the non-try path below).
+                                let new_owns_call_ref = global_new_is_call_result(ctx, &rvalue);
                                 ctx.emit(Instruction::Assign {
                                     dest: tmp,
                                     value: rvalue,
@@ -11644,14 +11647,16 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 if let (Some(f), Some(old)) = (release_fn, old_snapshot) {
                                     drop_tag(ctx, "reassign-release-exc-safe");
                                     let sink = ctx.alloc_temp(MirType::I64);
+                                    let new_arg = if new_owns_call_ref {
+                                        Operand::Constant(Constant::Int(0))
+                                    } else {
+                                        Operand::Local(tmp)
+                                    };
                                     ctx.emit(Instruction::Assign {
                                         dest: sink,
                                         value: RValue::Call {
                                             func: f.to_string(),
-                                            args: vec![
-                                                Operand::Local(old),
-                                                Operand::Local(tmp),
-                                            ],
+                                            args: vec![Operand::Local(old), new_arg],
                                         },
                                     });
                                 } else if let (Some(struct_name), Some(old)) =
@@ -11816,6 +11821,11 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 }
                                 ctx.emit(Instruction::Drop { local: dest });
                             }
+                            // 1.4.1 round 8: a user call's result is its own
+                            // reference (`q = put(q, k, v)` hands back `q`
+                            // retained), so the old value goes even when the
+                            // handle is unchanged, as for a global.
+                            let new_owns_call_ref = global_new_is_call_result(ctx, &rvalue);
                             ctx.emit(Instruction::Assign {
                                 dest,
                                 value: rvalue,
@@ -11873,7 +11883,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                         && own::slot_fact(ctx, &Operand::Local(s)) == Some(true)
                                         && own::is_owned_temp(ctx, &Operand::Local(s))
                                 });
-                                let new_arg = if owned_slot {
+                                let new_arg = if owned_slot || new_owns_call_ref {
                                     Operand::Constant(Constant::Int(0))
                                 } else {
                                     Operand::Local(dest)
@@ -12133,6 +12143,23 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     _ => val_ty.clone(),
                                 },
                                 _ => val_ty.clone(),
+                            };
+                            // 1.4.1 round 8: an empty literal (`m[k] = []`,
+                            // `m[k] = {}`) carries no element type, so the
+                            // replaced value was released untyped (its elements
+                            // leaked): the slot's own type describes it.
+                            let val_ty = match (value, &obj_ty) {
+                                (ast::Expr::ArrayLiteral { elements, .. }, MirType::Array(elem, _) | MirType::Map { value: elem, .. })
+                                    if elements.is_empty() && matches!(elem.as_ref(), MirType::Array(..)) =>
+                                {
+                                    (**elem).clone()
+                                }
+                                (ast::Expr::MapLiteral { entries, .. }, MirType::Array(elem, _) | MirType::Map { value: elem, .. })
+                                    if entries.is_empty() && matches!(elem.as_ref(), MirType::Map { .. }) =>
+                                {
+                                    (**elem).clone()
+                                }
+                                _ => val_ty,
                             };
                             retype_fresh_generic_variant(ctx, &val_op, &val_ty);
                             // A closure FIELD read stored into an array
@@ -25343,6 +25370,9 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     MirType::Enum(_) => true,
                     // G4 round 28: a `dyn` printed its box address.
                     MirType::DynTrait(_) => true,
+                    // 1.4.1 round 8: a `char` printed its code point
+                    // (`println('x')` showed `120`), unlike `to_string`.
+                    MirType::Char => true,
                     _ => false,
                 }
             {
@@ -27039,8 +27069,46 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             }
         }
 
-        ast::Expr::IndexAccess { object, index, .. } => {
+        ast::Expr::IndexAccess { object, index, span } => {
             let obj_ty = infer_expr_type(ctx, object);
+            // 1.4.1 round 8: a read through a map value that is itself a
+            // container (`mm["a"]["p"]`, `am["k"][0]`): the inner read takes its
+            // own reference, which nothing released. Bind it to a local so the
+            // ordinary `let` / block rules own and release it.
+            // An array element that is a map (`xs[0]["t"]`) is read the same way.
+            // Only a final map lookup is rewritten: an element read out of a map
+            // value (`mw["w"][0]`) is a borrow of the hidden local, which the
+            // block would release before the caller uses it.
+            if let ast::Expr::IndexAccess { object: inner_obj, .. } = object.as_ref() {
+                let inner_ty = infer_expr_type(ctx, inner_obj);
+                if matches!(obj_ty, MirType::Map { .. })
+                    && matches!(inner_ty, MirType::Map { .. } | MirType::Array(..))
+                {
+                    let name = format!("__ix_{}", ctx.locals.len());
+                    let s = *span;
+                    // The binding's own nodes get a span no source expression
+                    // has (types are exported by span).
+                    let syn = kryos_errors::Span::new(0, u32::MAX - 11, u32::MAX - 10);
+                    let block = ast::Expr::Block {
+                        block: ast::Block {
+                            stmts: vec![
+                                ast::Stmt::Let { name: name.clone(), mutable: false, ty: None, value: Some((**object).clone()), pattern: None, span: syn },
+                                ast::Stmt::Expr {
+                                    expr: ast::Expr::IndexAccess {
+                                        object: Box::new(ast::Expr::Identifier { name, span: syn }),
+                                        index: index.clone(),
+                                        span: s,
+                                    },
+                                    span: s,
+                                },
+                            ],
+                            span: s,
+                        },
+                        span: s,
+                    };
+                    return lower_expr_to_rvalue(ctx, &block);
+                }
+            }
             let obj = lower_expr_to_operand(ctx, object);
             let idx = lower_expr_to_operand(ctx, index);
 
