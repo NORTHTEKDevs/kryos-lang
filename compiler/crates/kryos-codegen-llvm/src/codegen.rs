@@ -2992,6 +2992,18 @@ impl LlvmCodegen {
                 self.emit_blank();
                 continue;
             }
+            // An array map value whose elements own memory (same predicate):
+            // released like an array local of its type, each element dropped.
+            if let MirType::Array(e, _) = &ty {
+                self.emit_line(&format!("define internal void @{name}(ptr %ptr) {{"));
+                self.emit_line("entry:");
+                let e = e.as_ref().clone();
+                self.emit_array_drop("%ptr", &e, &dummy);
+                self.emit_line("  ret void");
+                self.emit_line("}");
+                self.emit_blank();
+                continue;
+            }
             // A map-of-structs (or enums / tuples) map value
             // (`kryos_mir::ir::map_value_map_needs_typed_drop`): released like
             // a map local of its type, so each inner value gets its own drop.
@@ -13252,7 +13264,7 @@ impl LlvmCodegen {
             }
             // A map value that is a map of structs / enums / tuples: the packed
             // kinds free each inner value as a bare box (1.4.1 verifier round 6).
-            MirType::Map { .. } if kryos_mir::ir::map_value_map_needs_typed_drop(value) => {
+            MirType::Map { .. } | MirType::Array(_, _) if kryos_mir::ir::map_value_map_needs_typed_drop(value) => {
                 let name = kryos_mir::ir::mapval_tuple_drop_name(value);
                 if !self.mapval_tuple_drops.iter().any(|(n, _, _)| *n == name) {
                     self.mapval_tuple_drops.push((name.clone(), value.clone(), false));

@@ -35,6 +35,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `raw` line for `alloc`/`free_bytes`, pinned by
   `tests/mem_raw_alloc_gate.sh`. `sha256_raw`, `sha512_raw` and
   `random_bytes` return a caller-owned buffer (documented).
+- Verifier round 7: a map whose values are arrays of structs, enums, tuples,
+  closures, arrays or maps (`map<str, [T]>`, `map<str, [[str]]>`) no longer
+  leaks its elements. The runtime freed such a value one level deep and could
+  not run a struct's drop; it is now released through a per-type helper that
+  drops it like an array local of its type, on every backend. Pinned by
+  `lk_map_array_values`.
 - Verifier round 7, `spawn`: a thread no longer leaks what it captures. The
   `__spawn_N` / `__coopspawn_N` wrapper now owns its parameters like an
   `async fn` (released at its end, on `return` / `throw`, and on reassignment

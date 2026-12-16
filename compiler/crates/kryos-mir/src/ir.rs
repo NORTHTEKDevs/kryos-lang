@@ -92,11 +92,29 @@ pub fn mapval_tuple_drop_name(ty: &MirType) -> String {
 /// maps of structs with a map field leaked every inner map, 1.4.1 verifier
 /// round 6). Such a value is released through a per-type helper named by
 /// [`mapval_tuple_drop_name`] that drops it like a local of its type.
+///
+/// An ARRAY map value whose elements own memory beyond a flat `str` (a
+/// struct, an enum, a tuple, a closure, a nested array or map) takes the same
+/// helper: the runtime's array kinds free one level only and cannot run a
+/// struct's drop, so `map<str, [T]>` leaked every element box and its fields
+/// and `map<str, [[str]]>` every inner string (1.4.1 verifier round 7).
 pub fn map_value_map_needs_typed_drop(ty: &MirType) -> bool {
-    let MirType::Map { value, .. } = ty else { return false };
-    match value.as_ref() {
-        MirType::Struct(_) | MirType::Enum(_) | MirType::Tuple(_) => true,
-        inner @ MirType::Map { .. } => map_value_map_needs_typed_drop(inner),
+    match ty {
+        MirType::Map { value, .. } => match value.as_ref() {
+            MirType::Struct(_) | MirType::Enum(_) | MirType::Tuple(_) => true,
+            inner @ (MirType::Map { .. } | MirType::Array(_, _)) => map_value_map_needs_typed_drop(inner),
+            _ => false,
+        },
+        MirType::Array(e, _) => matches!(
+            e.as_ref(),
+            MirType::Struct(_)
+                | MirType::Enum(_)
+                | MirType::Tuple(_)
+                | MirType::Function { .. }
+                | MirType::Shared(_)
+                | MirType::Array(_, _)
+                | MirType::Map { .. }
+        ),
         _ => false,
     }
 }
