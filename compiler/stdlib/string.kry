@@ -511,8 +511,9 @@ fn format(template: str, args: [str]) -> str {
 struct StringBuilder {
     // The runtime buffer handle itself. Buffer handles are never-reused IDs
     // checked against the runtime's live set, so after `build()` freed the
-    // buffer every copy of the builder sees it gone (`kryos_buf_is_live` is
-    // 0) and a second `build()` returns "" instead of touching freed memory.
+    // buffer every copy of the builder sees it gone (the `*_live` natives
+    // below find no live buffer) and a second `build()` returns "" instead of
+    // touching freed memory.
     // (Until 1.4.1 this was an 8-byte `alloc` cell holding the handle, which
     // was never freed: one leaked block per builder.)
     buf: i64

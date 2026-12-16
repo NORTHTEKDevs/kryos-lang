@@ -68,7 +68,7 @@ let also_red = red   // copied, not moved
 println(red.r)       // still valid
 ```
 
-Only use `@copy` on structs whose fields are all Copy types. The compiler does not verify this -- misuse results in ARC over-counting.
+A `@copy` struct may hold heap fields (`str`, arrays, maps, other structs). Each copy behaves as an independent value: a write through one copy is never seen by another, and every copy's fields are released with it. Since 1.4.1 the compiler shares the fields of a copy that nothing writes (that sharing is not observable).
 
 ---
 
