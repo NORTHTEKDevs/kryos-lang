@@ -68,6 +68,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   run` and debug builds) no longer leak. Pinned by `lk_to_string_str`,
   `lk_shared_field_read`, `lk_struct_map_field_read` and
   `lk_elem_overwrite_tuple_capture`.
+- Verifier round 10: a struct read out of a call result's element or map value
+  and assigned to an existing variable or a global (`q = mk(s)["p"].q`,
+  `q = mka(s)[0].q`) keeps its value. A round-9 preview freed it with the
+  temporary (wrong values on release builds, a double free on `kryos run`), and
+  1.4.0 had the same fault for the array form. An `elif` condition that builds a
+  heap value (`elif q.ys[1] != "z"`, `elif len(mk(s)) > 0`) no longer leaks it on
+  every evaluation. Pinned by `lk_assign_field_of_temp_index` and
+  `lk_elif_cond_temps`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.

@@ -5226,8 +5226,21 @@ fn retain_struct_heap_fields(ctx: &mut LoweringContext, holder: LocalId, struct_
 /// its own owner, so `y` takes one too. The caller removes the partial-move
 /// mark the read left on its source.
 fn assign_rhs_owns_read(ctx: &mut LoweringContext, value: &ast::Expr, dest_ty: &MirType) -> bool {
+    // 1.4.1 round 10: a field read through an element or map value of a
+    // temporary (`q = mko(s)["p"].q`, `q = mka(s)[0].q`) borrows from a
+    // container the statement releases, so the slot takes its own reference
+    // (as `let q = ..` does); as a move it dangled.
+    fn through_index(e: &ast::Expr) -> bool {
+        match e {
+            ast::Expr::IndexAccess { .. } => true,
+            ast::Expr::FieldAccess { object, .. } => through_index(object),
+            _ => false,
+        }
+    }
     match value {
-        ast::Expr::FieldAccess { object, .. } => rooted_at_local(ctx, object) || is_owned_tuple_ty(ctx, dest_ty),
+        ast::Expr::FieldAccess { object, .. } => {
+            rooted_at_local(ctx, object) || is_owned_tuple_ty(ctx, dest_ty) || through_index(object)
+        }
         ast::Expr::IndexAccess { object, .. } => {
             let obj_ty = infer_expr_type(ctx, object);
             (is_owned_tuple_ty(ctx, dest_ty)
@@ -14221,7 +14234,26 @@ fn lower_if(
     if !elif_clauses.is_empty() {
         // First elif becomes the else-block, further elifs chain.
         for (i, (elif_cond, elif_body)) in elif_clauses.iter().enumerate() {
+            // 1.4.1 round 10: an elif condition's heap temporaries are released
+            // before its branch, like the first condition's (`elif q.ys[1] != "z"`
+            // leaked the retained field and element on every evaluation).
+            let elif_inst_mark = ctx.current_instructions.len();
+            let elif_block_mark = ctx.next_block;
+            let elif_locals_mark = ctx.locals.len();
+            let elif_partial_moved = ctx.partial_moved_locals.clone();
             let elif_cond_op = lower_expr_to_operand(ctx, elif_cond);
+            let elif_escaping = match &elif_cond_op {
+                Operand::Local(id) => Some(id.0),
+                _ => None,
+            };
+            drop_unescaped_str_temps(
+                ctx,
+                elif_inst_mark,
+                elif_block_mark,
+                elif_locals_mark,
+                &elif_partial_moved,
+                elif_escaping,
+            );
             let elif_then_bb = ctx.alloc_block();
             let elif_else_bb = if i + 1 < elif_clauses.len() || else_block.is_some() {
                 ctx.alloc_block()

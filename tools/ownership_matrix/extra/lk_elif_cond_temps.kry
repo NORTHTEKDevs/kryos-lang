@@ -1,0 +1,75 @@
+// Leak row (1.4.1 verifier round 10): an `elif` condition's heap temporaries
+// (`elif q.ys[1] != "z"`, `elif len(mk(s)) > 0`, `elif s + "x" == t`) were never
+// released; only the first `if` condition's were.
+struct Q {
+    t: str,
+    ys: [str],
+}
+fn mk(s: str) -> [str] {
+    return ["a" + s, "b" + s]
+}
+fn c1(q: Q) -> i64 {
+    if len(q.ys) != 2 {
+        return 1
+    } elif q.ys[1] != "z" {
+        return 2
+    }
+    return 0
+}
+fn run(mode: i64, s: str) -> i64 {
+    let q = Q { t: "t" + s, ys: ["y" + s, "z"] }
+    let mut acc = 0
+    if mode == 1 {
+        acc = acc + c1(q)
+    } elif mode == 2 {
+        if len(s) > 5 {
+            acc = acc + 100
+        } elif len(mk(s)) == 2 {
+            acc = acc + 1
+        }
+    } elif mode == 3 {
+        if s == "zz" {
+            acc = acc + 100
+        } elif s + "x" == "0x" {
+            acc = acc + 1
+        } elif "{s}y" == "1y" {
+            acc = acc + 2
+        } else {
+            acc = acc + 3
+        }
+    } elif mode == 4 {
+        let mut k = 0
+        while k < 2 {
+            if k == 5 {
+                acc = acc + 100
+            } elif q.t + s != "" {
+                acc = acc + 1
+            }
+            k = k + 1
+        }
+    } elif mode == 5 {
+        if len(q.ys) == 0 {
+            acc = acc + 100
+        } elif len(q.ys[0] + q.t) > 0 {
+            acc = acc + 1
+        }
+    }
+    return acc
+}
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        let mut m = 1
+        while m <= 5 {
+            acc = acc + run(m, s)
+            m = m + 1
+        }
+        i = i + 1
+    }
+    println(acc)
+}
