@@ -15586,3 +15586,63 @@ DropIfNe is never chosen. Pinned by the existing fixture (RED in b36, GREEN afte
 tests/no_double_free.sh (clean).
 Commit: 319ba36e fix(1.4.1): round 12 - match index chains, fn-variant pins, actor state let, ? temps
 
+
+## 1.4.1 verifier round 13 (2026-12-17)
+
+Verifier round 13 (opus, probes in scratchpad/verify13) found no use-after-free, double free,
+wrong value, backend divergence or capability bypass, and reported six leak classes, all also
+present in the round-6 base build. All six are fixed (lower.rs, ir.rs), each pinned by a matrix
+row RED before / GREEN after on JIT, Cranelift and LLVM:
+
+1. Reassigning a local with the same element / field / map value (`out = xs[0]` twice) kept one
+   reference per assignment: the read retains, the old value was released only when the handle
+   changed. Fix: an owned element / struct-field read, or a map read the MIR retained, counts as a
+   reference of its own (old value released unconditionally, `new = 0`). Row
+   lk_reassign_same_read.
+2. A parameter entry copy (`__kryos_pcopy_H`) of a struct with a nested struct field AND a closure
+   field leaked the whole caller struct per call: the nested `__kryos_pcopy_C(v.c)` read marked the
+   source partly moved. Fix: the pcopy helper call restores the partial-move marks like the vcopy
+   one. Row lk_pcopy_nested_fn_field.
+3. Early exits out of a match on a call with a temporary argument leaked the temporary: in a later
+   arm (an earlier arm's exit-path drop counted as an escaping use), for a generic callee's first
+   caller (the instance lowered mid-function bumped fn_serial, so no frame matched), when the
+   argument went through `to_upper` / a user call, and on `break`, `continue` and `throw`. Fixes:
+   exit-path drops count as borrow-only in `enclosing_stmt_temps`; fn_serial comes from a
+   monotonic counter and is restored by `restore_function_state`; user calls (generic instances
+   included) and the string builtins are fresh defs; `break` / `continue` release the temps of the
+   statements inside the loop; `throw` releases every enclosing frame (it pushes none) and, in a
+   `try`, the frames since the try. Row lk_match_call_temp_exit.
+4. `let (a, b) = w.t` set `pending_let_share` on a path that never consumed it; it fired on the
+   next `let`, even in a later function, sharing a call result nobody released. Fix: the Let arm
+   clears both one-shot flags on entry. Row lk_let_share_carryover.
+5. `throw xs[0]` / `throw c.t` (an owned read) was retained again for the catch: one string per
+   throw. Fix: an owned element / field read is a fresh message. Row lk_throw_owned_read.
+6. Overwriting an array of closures (`fs = []`, `GF = []`) freed the buffer, not the closures, when
+   nothing else held the array: 3 closures per call in the row (it grows; the verifier saw only the
+   bounded global case). Fix: `array_overwrite_elem_releasable` includes function elements, so the
+   overwrite takes the backends' type-directed drop. Row lk_fn_array_overwrite.
+
+Ruling: owned reads (element / struct field / retained map value) are references of their own for
+reassignment and throw - follows own::rvalue_own, the producer table both backends implement -
+cost if wrong: a read that is NOT retained on some backend would be released once too often (use
+after free); every matrix row, zero_holes and no_double_free stay green, and the producer table is
+the documented contract.
+Ruling: restore the outer fn_serial after a nested lowering (instead of leaving the outer frames
+dead) - serials stay unique through the monotonic counter, so exit_path_drops entries never collide
+- cost if wrong: an outer body's frames match again after a nested lowering, so a stale frame could
+release a temp twice; the frames' block ids and local marks are the outer function's own (restored
+with them), and the full gate is green.
+Ruling: `break` / `continue` / `throw` release enclosing statement temps with the same
+definition / borrow-only rules as `return` (frames inside the loop / try only) - cost if wrong: a
+temp still used after the loop or catch would be freed early; frames outside the loop or try are
+excluded by construction.
+Ruling: the string builtins `to_upper` / `to_lower` / `trim` / `replace` / `substr` and user calls
+are fresh defs for the early-exit scan - cost if wrong: a builtin returning a borrowed handle would
+be released on the exit path; these builtins return new strings on both backends.
+
+Verification: rows lk_reassign_same_read, lk_pcopy_nested_fn_field, lk_match_call_temp_exit,
+lk_let_share_carryover, lk_throw_owned_read, lk_fn_array_overwrite RED before / GREEN after (3
+legs); all 93 lk_ rows green; verifier probes t3 (1-12), t6, t7 (1-8), t19 (21, 22), t20 (7, 8),
+t21 (2-4), u1-u6 flat at N=100/1000 with correct values; clippy -D warnings rc=0; lint 0 findings.
+Commit: 16e05168 fix(1.4.1): round 13 - same-value reassign, pcopy nested, exit temps, fn arrays
+
