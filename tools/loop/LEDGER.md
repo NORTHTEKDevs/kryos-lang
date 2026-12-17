@@ -15194,3 +15194,41 @@ Round 8 (opus, HEAD 93c028e6) reported 8 findings: 2 regressions from ae997e29, 
   (r29 char print); both fixed.
 - Gate b27: 34/34 rc=0 (matrix 280x3, zero_holes 1083/0, cargo test rc=0); clippy rc=0; lint 0 findings.
 - Commit 4285fcde.
+
+## 1.4.1 verifier round 9 (2026-12-16) - NOT CLEAN; batch A: finding 1
+
+Round 9 (opus, after 4285fcde) reported 1 regression and 5 pre-existing leaks.
+- F1 (regression from 4285fcde, memory safety): a struct / enum value read through a nested
+  map held only by a call result (mkp(s)["a"]["p"], match mke(s)["a"]["e"], mka(s)[0]["p"])
+  borrowed from the hidden `__ix` local, the inner map's only owner, freed at the block end:
+  wrong values, index panic rc=98, str double free, all 3 backends. KRYOS_FREE_DIAG hides it
+  (freed blocks are not reused), so the diag pass could not catch it; my own temp-root probe
+  used only str values (retained, safe).
+- CORRECTION of the round-8 ruling "nested map reads go through a hidden local ... cost if
+  wrong: a leak ... not memory corruption": that cost statement was false (it was a UAF).
+- Attempt 1 (bind the value to its own `__iv` local): values correct, but one struct leaked
+  per read even with named roots (a block's tail value is a borrow to its consumer, so
+  `__iv`'s reference was never dropped). Reverted.
+- Fix: the `__ix` rewrite applies to struct / enum / tuple values only when the chain root is a
+  named variable and the key is a literal or a name; str / array / map / closure values keep
+  it. drop_join_block_temps accepts a borrowing map lookup (kryos_map_get*, kryos_map_has*)
+  of a statement temp in a branch block, which closes the 1.4.0 leak of the temp-root
+  struct read (its missing-key default branch looked the map up).
+- RED->GREEN: r141_nested_temp_struct_read (values), lk_map_temp_struct_read (5400).
+  Verifier repros t1 t4 t5 t10 t11 t15 correct with diag OFF on 3 backends; probes n1 (12),
+  n2 (13), n3 (8), w1 (12), am1, tmp1, a2, a5, a6, b8: balanced, diag 0 (72 diag passes),
+  except the pre-existing w1 modes 3/8/11 (round-9 findings 3-5, open).
+- Ruling: a struct value read out of a temporary's nested map keeps the 1.4.0 lowering and the
+  inner map is released at the statement's join -- the release follows every use in the
+  statement, and a consumer that keeps the value takes its own reference (verified by t1/t10
+  with diag off) -- cost if wrong: a use-after-free for a consumer that keeps a struct borrow
+  past the statement without retaining (none found in the sweep).
+- Ruling: a key that is not a literal or a name excludes the struct-value rewrite -- a key
+  expression could reassign the root and leave `__ix` the only owner -- cost if wrong: the
+  1.4.0 inner-map leak for such keys (the join release above usually covers it).
+- Gate b28: 34/34 rc=0 (matrix 281x3, zero_holes 1084/0, cargo test rc=0); clippy rc=0;
+  lint 0 findings.
+- Open from round 9 (pre-existing in 1.4.0 and round 6): F2 `let x = sh.xs` from a shared
+  struct; F3 `H { m: a[0] }` with a: [map]; F4 `a[0] = ("", [])` on [(str,[str])]; F5 closure
+  capture + `a[0] = {..}` on JIT/CL; F6 `to_string(t)` / "{t}" of a str.
+- Commit b82a774e.
