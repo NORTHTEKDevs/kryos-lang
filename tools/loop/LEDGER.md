@@ -15388,3 +15388,56 @@ and one older use-after-free (finding 2). Consecutive clean rounds: 0.
   (`.first()`, `.tl()`) and plain fns (`chk`) with diag 0, and every ownership row passes.
 - Results: gate b32 34/34 rc=0 ALLDONE; clippy -D warnings rc=0; lint lower.rs + llvm codegen.rs 0 findings.
 - Commit ed52b6cc (pushed).
+
+## 1.4.1 verifier round 11, batch A (2026-12-17)
+
+Fixed (each RED on the round-6 base build, GREEN on 3 legs, diag 0):
+- Finding 1: a store through a `shared` handle reached by a field or a map
+  value (`sh.sub.inn.t = v`) derefs the handle (`old_place_operand`). Row
+  lk_shared_nested_store_via_field.
+- Finding 5: actor messages leaked every heap argument. Send site shares only
+  owned value types; str / array / map / closure / shared are copied or
+  retained by ActorSend codegen. Arrays are `kryos_array_dup`'d (the shallow
+  clone shared elements: UAF after the sender's write). Handlers own their
+  Tuple / Function / Shared params (`MirAttributes::actor_handler`, exact
+  mangled-name match); LLVM dispatch releases its per-argument byval boxes
+  (`actor_dispatch`). Row lk_actor_message_args.
+- Self-send hang (found by probe c7): inside a handler `self` is the state
+  pointer; `self.m(..)` sent to it as an id and the message vanished, the
+  sender hung. New runtime `kryos_actor_id_of_state` (state ptr -> id map
+  filled at spawn; a stateless actor falls back to the thread's actor id),
+  ambient in native_symbols, JIT-registered. Row lk_actor_self_send.
+- Actor state overwrite leaks: closure fields release the old closure;
+  `shared` fields release via shared_own's overwritten-field pass; struct /
+  enum / tuple fields release the old value with the global-overwrite
+  `DropIfNe`; LLVM state boxes are `kryos_calloc` (were arc boxes never
+  freed). A non-fresh RHS is stored as a snapshot deep copy so no alias of
+  the old value dangles. Rows lk_actor_state_overwrite, lk_actor_state_alias.
+- Statement temps reading actor state leaked (window pass aborted on
+  ActorStateLoad / ActorStateStore); both now allowed, the store value is an
+  escape.
+- LLVM: calling a closure held in actor state (`self.f(i)`) emitted
+  `extractvalue i64` (invalid IR); now lowered through ActorStateLoad.
+- RACE: `retain_elements` (kryos_array_dup) bumped str/array/map refcounts with
+  a plain `+= 1`. Across threads (a dup'd message) it lost updates against the
+  other thread's atomic decrements: str dealloc counts varied run to run
+  (792..802 of 804), i.e. strings freed while referenced or never freed.
+  Now `fetch_add`. Pinned (probabilistically) by lk_actor_state_overwrite
+  mode 2, which failed the 200-vs-400 leak check before the fix.
+
+Ruling: a handler owns its Tuple / Function / Shared message params -- the
+dispatch is the only caller (self-sends go through ActorSend) -- cost if wrong:
+a direct call of a handler would double-release those params.
+Ruling: ActorSend borrows str / array / map / closure temps because both
+backends' ActorSend codegen makes the message's own copy or reference -- cost
+if wrong: a leak of one temp per send (never a UAF).
+Ruling: an actor state store of a struct / enum / tuple from a non-fresh RHS
+is a deep snapshot copy -- costs one copy per such store; the alternative
+(alias + release) is a UAF for `let q = self.p; self.p = ..; q.t`.
+Ruling: `kryos_actor_id_of_state(0)` returns the CURRENT thread's actor id for
+a stateless actor -- cost if wrong: a closure capturing a stateless actor's
+`self`, run on another actor's thread, would send to that other actor
+(stateful actors are exact via the state map).
+Still open from round 11: findings 2, 3, 4, 6, 7, 8, 9 (all pre-existing).
+Commit: b9cb314b (gate b33 34/34, clippy rc=0, lint 0 HIGH)
+
