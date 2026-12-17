@@ -4983,6 +4983,15 @@ fn own_named_value(
     }
 }
 
+/// The value type a `shared` handle holds (`sh.f` reads a field of it), or
+/// the type itself.
+fn deref_shared_ty(t: MirType) -> MirType {
+    match t {
+        MirType::Shared(inner) => *inner,
+        t => t,
+    }
+}
+
 fn lower_shared_deref_owned(ctx: &mut LoweringContext, inner: &ast::Expr) -> Option<Operand> {
     // Ownership round T (MS-2): `*r` of a `&T` reference is the same copy out
     // of a place the reference does not own (`let t = *r` became a second owner
@@ -10344,7 +10353,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                         expr,
                         ast::Expr::FieldAccess { object, .. }
                             if !matches!(
-                                infer_expr_type(ctx, object),
+                                deref_shared_ty(infer_expr_type(ctx, object)),
                                 MirType::Struct(_) | MirType::Tuple(_)
                             )
                     );
@@ -11835,7 +11844,10 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             // reference (`q = put(q, k, v)` hands back `q`
                             // retained), so the old value goes even when the
                             // handle is unchanged, as for a global.
-                            let new_owns_call_ref = global_new_is_call_result(ctx, &rvalue);
+                            // A string concatenation is its own reference too:
+                            // a one-part `"{u}"` is `u`'s handle retained (round 9).
+                            let new_owns_call_ref = global_new_is_call_result(ctx, &rvalue)
+                                || matches!(rvalue, RValue::StringConcat(_));
                             ctx.emit(Instruction::Assign {
                                 dest,
                                 value: rvalue,
@@ -12166,6 +12178,20 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 }
                                 (ast::Expr::MapLiteral { entries, .. }, MirType::Array(elem, _) | MirType::Map { value: elem, .. })
                                     if entries.is_empty() && matches!(elem.as_ref(), MirType::Map { .. }) =>
+                                {
+                                    (**elem).clone()
+                                }
+                                // Round 9: the same for an empty literal inside a
+                                // tuple literal (`a[0] = ("", [])` on `[(str, [str])]`):
+                                // typed `[i64]`, the replaced tuple's array was
+                                // released untyped and its strings leaked.
+                                (ast::Expr::TupleLiteral { elements, .. }, MirType::Array(elem, _) | MirType::Map { value: elem, .. })
+                                    if matches!(elem.as_ref(), MirType::Tuple(ts) if ts.len() == elements.len())
+                                        && elements.iter().any(|e| match e {
+                                            ast::Expr::ArrayLiteral { elements, .. } => elements.is_empty(),
+                                            ast::Expr::MapLiteral { entries, .. } => entries.is_empty(),
+                                            _ => false,
+                                        }) =>
                                 {
                                     (**elem).clone()
                                 }
@@ -25485,14 +25511,29 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 if matches!(aty, MirType::Str) {
                     let s = lower_expr_to_operand(ctx, &args[0]);
                     if let Operand::Local(_) = &s {
-                        let sink = ctx.alloc_temp(MirType::I64);
-                        ctx.emit(Instruction::Assign {
-                            dest: sink,
-                            value: RValue::Call {
-                                func: "kryos_string_retain_opt".to_string(),
-                                args: vec![s.clone()],
-                            },
-                        });
+                        // The retained reference is the result's own, held in an
+                        // unnamed temp retained after its definition (an owned
+                        // retained read, `own::local_own`). As `Use(name)` every
+                        // consumer took a second reference (1.4.1 round 9: `let u
+                        // = to_string(t)` leaked a string per call).
+                        // An owned temp argument (`to_string(m["k"])`, a retained
+                        // read) hands its own reference over instead.
+                        let take_over = own::is_owned_temp(ctx, &s);
+                        let res = ctx.alloc_temp(MirType::Str);
+                        ctx.emit(Instruction::Assign { dest: res, value: RValue::Use(s) });
+                        if !take_over {
+                            let sink = ctx.alloc_temp(MirType::I64);
+                            ctx.emit(Instruction::Assign {
+                                dest: sink,
+                                value: RValue::Call {
+                                    func: "kryos_string_retain_opt".to_string(),
+                                    args: vec![Operand::Local(res)],
+                                },
+                            });
+                        }
+                        own::note_own(ctx, res, own::Own::Owned);
+                        ctx.own.owned_temps.insert(res.0);
+                        return RValue::Use(Operand::Local(res));
                     }
                     return RValue::Use(s);
                 }
@@ -26748,11 +26789,16 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                         // of a struct parameter, `__kryos_pcopy_S`, is such a
                         // literal: `s.m[k] = v` in a callee leaked, 1.4.1
                         // verifier round 4).
+                        // An array element read (`H { m: a[0] }`) and a retained
+                        // map value read (`H { m: mm["k"] }`) are owned the same
+                        // way (1.4.1 round 9: the element form leaked the map).
                         let map_read_owned = matches!(ty, MirType::Map { .. })
-                            && matches!(&op, Operand::Local(l)
+                            && (matches!(&op, Operand::Local(l)
                                 if ctx.locals.iter().any(|x| x.id == *l && x.name.is_none())
                                     && matches!(ctx.current_instructions.last(),
-                                        Some(Instruction::Assign { dest, value: RValue::Field { .. } }) if dest == l));
+                                        Some(Instruction::Assign { dest, value: RValue::Field { .. } | RValue::Index { .. } })
+                                            if dest == l))
+                                || own::is_owned_temp(ctx, &op));
                         let retain_fn = match ty {
                             MirType::Map { .. } if map_read_owned => None,
                             MirType::Map { .. } => Some("kryos_map_retain"),

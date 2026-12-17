@@ -2281,7 +2281,12 @@ pub fn compile_module_with_options(
                 for (i, cap_ty) in cap_types.iter().enumerate() {
                     let offset = ((i + 1) * 8) as i32;
                     if let Some(ct) = cap_ty {
-                        if ty_holds_tuple(ct) {
+                        // An array of maps (at any row depth) goes through the
+                        // scope-end drop too: the element-free paths below free
+                        // each map untyped, and once the capture holds a map's
+                        // last reference (`a[0] = {..}` after the closure was
+                        // made) its str keys and values leaked (1.4.1 round 9).
+                        if ty_holds_tuple(ct) || array_holds_map(ct) {
                             let val = builder.ins().load(types::I64, MemFlags::new(), env_ptr, offset);
                             emit_drop_for_value(val, ct, &mut builder, &mut dropper_tr, &mut object_module)?;
                             continue;
@@ -10037,6 +10042,14 @@ fn ty_holds_tuple(t: &MirType) -> bool {
 /// drop function for an array whose element is itself an array, or None when
 /// the element is not one or ends in something the chain cannot release (a
 /// tuple), which keeps the one-level release.
+/// `[map<..>]`, `[[map<..>]]`, ...: an array whose leaf elements are maps.
+fn array_holds_map(t: &MirType) -> bool {
+    match t {
+        MirType::Array(e, _) => matches!(e.as_ref(), MirType::Map { .. }) || array_holds_map(e),
+        _ => false,
+    }
+}
+
 fn array_free_chain(
     elem: &MirType,
     func_ids: &HashMap<String, FuncId>,

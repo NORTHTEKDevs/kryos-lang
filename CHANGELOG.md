@@ -60,6 +60,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   inner map before the value was used (wrong values, a panic, a double free);
   1.4.0 leaked it. Pinned by `lk_map_temp_struct_read` and
   `tests/zero_holes/r141_nested_temp_struct_read.kry`.
+- Verifier round 9, leaks: `to_string(t)` on a `str` (bound, returned, stored or
+  reassigned as `u = "{u}"`), `let x = sh.xs` from a `shared` struct, a struct
+  literal field taken from an element or map value (`H { m: a[0] }`), an
+  element overwrite with an empty literal inside a tuple (`a[0] = ("", [])`),
+  and an element overwrite of an array of maps a closure has captured (`kryos
+  run` and debug builds) no longer leak. Pinned by `lk_to_string_str`,
+  `lk_shared_field_read`, `lk_struct_map_field_read` and
+  `lk_elem_overwrite_tuple_capture`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.

@@ -1,0 +1,56 @@
+// Leak row (1.4.1 verifier round 9, finding 6): to_string(t) / "{t}" of a str
+// took a second reference nobody released (let, reassignment, inline, field,
+// push, map literal, map value argument, return).
+struct W {
+    s: str,
+}
+fn ret(t: str) -> str {
+    return to_string(t)
+}
+fn run(mode: i64, s: str) -> i64 {
+    let mut acc = 0
+    let t = "ab" + s
+    if mode == 1 {
+        let mut u = "ab" + s
+        u = to_string(u)
+        acc = acc + len(u)
+    } elif mode == 2 {
+        let mut u = "ab" + s
+        u = "{u}"
+        acc = acc + len(u)
+    } elif mode == 3 {
+        let u = to_string(t)
+        acc = acc + len(u)
+    } elif mode == 4 {
+        acc = acc + len(to_string(t)) + len("{t}")
+    } elif mode == 5 {
+        let w = W { s: to_string(t) }
+        let mut xs: [str] = []
+        xs = push(xs, to_string(t))
+        acc = acc + len(w.s) + len(xs[0])
+    } elif mode == 6 {
+        acc = acc + len(ret(t)) + len(to_string("lit"))
+    } elif mode == 7 {
+        let m: map<str, str> = {"k": to_string(t)}
+        let v = to_string(m["k"])
+        acc = acc + len(v)
+    }
+    return acc + len(t)
+}
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        let mut m = 1
+        while m <= 7 {
+            acc = acc + run(m, s)
+            m = m + 1
+        }
+        i = i + 1
+    }
+    println(acc)
+}

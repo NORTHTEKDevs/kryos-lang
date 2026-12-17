@@ -1,0 +1,64 @@
+// Leak row (1.4.1 verifier round 9, finding 3): a map stored into a struct literal
+// field from an array element or a map value (`H { m: a[0] }`, `H { m: mm["a"] }`)
+// was retained twice; the map stays shared (mode 6 writes through it).
+struct H {
+    m: map<str, str>,
+    xs: [str],
+}
+struct G {
+    m: map<str, str>,
+}
+fn mkm(s: str) -> map<str, str> {
+    return {"k": "v" + s}
+}
+fn run(mode: i64, s: str) -> i64 {
+    let mut acc = 0
+    if mode == 1 {
+        let a: [map<str, str>] = [{"k": "v" + s}]
+        let h = H { m: a[0], xs: [] }
+        acc = acc + len(h.m["k"])
+    } elif mode == 2 {
+        let mut a: [map<str, str>] = [{"k": "v" + s}]
+        let h = H { m: a[0], xs: [] }
+        a[0] = {"q": "w"}
+        acc = acc + len(h.m) + len(h.m["k"])
+    } elif mode == 3 {
+        let mm: map<str, map<str, str>> = {"a": {"k": "v" + s}}
+        let h = H { m: mm["a"], xs: ["x" + s] }
+        acc = acc + len(h.m["k"]) + len(h.xs[0])
+    } elif mode == 4 {
+        let g = G { m: mkm(s) }
+        let a: [map<str, str>] = [g.m]
+        let h = H { m: a[0], xs: [] }
+        acc = acc + len(h.m["k"]) + len(g.m["k"])
+    } elif mode == 5 {
+        let a: [map<str, str>] = [{"k": "v" + s}]
+        let mut hs: [H] = []
+        hs = push(hs, H { m: a[0], xs: [] })
+        hs = push(hs, H { m: a[0], xs: [] })
+        acc = acc + len(hs[1].m["k"])
+    } elif mode == 6 {
+        let mut a: [map<str, str>] = [{"k": "v" + s}]
+        let mut h = H { m: a[0], xs: [] }
+        h.m["k"] = "changed"
+        acc = acc + len(a[0]["k"]) + len(h.m["k"])
+    }
+    return acc
+}
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        let mut m = 1
+        while m <= 6 {
+            acc = acc + run(m, s)
+            m = m + 1
+        }
+        i = i + 1
+    }
+    println(acc)
+}
