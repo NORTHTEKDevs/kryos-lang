@@ -15232,3 +15232,51 @@ Round 9 (opus, after 4285fcde) reported 1 regression and 5 pre-existing leaks.
   struct; F3 `H { m: a[0] }` with a: [map]; F4 `a[0] = ("", [])` on [(str,[str])]; F5 closure
   capture + `a[0] = {..}` on JIT/CL; F6 `to_string(t)` / "{t}" of a str.
 - Commit b82a774e.
+
+## 1.4.1 verifier round 9 (2026-12-16) - batch B: findings 2-6 (pre-existing leaks)
+
+- F6 `to_string(t)` / `"{t}"` of a str leaked (bound, returned, stored, pushed, reassigned
+  `u = "{u}"`). Fix (lower.rs): `to_string` of a str local yields an owned temp (retained
+  unless the argument is itself an owned temp, which it takes over); a StringConcat
+  reassignment counts as a call-result reassignment, so the old value is released.
+  Attempt (a), skipping the retain for named locals, double-freed `return to_string(param)`;
+  reverted.
+- F2 `let x = sh.xs` from a `shared` struct leaked: the let's owns-heap-read check did not
+  look through `Shared(..)`. Fix: `deref_shared_ty` before the Struct|Tuple match.
+- F3 `H { m: a[0] }` / `H { m: mm["a"] }` with map elements: the struct literal retained an
+  already-retained element/map read a second time. Fix: `map_read_owned` also accepts an
+  `RValue::Index` last instruction and owned temps. Mode-6 map sharing kept (values equal RED).
+- F4 `a[0] = ("", [])` on [(str, [str])]: the empty `[]` typed the tuple `(str, [i64;0])`, so
+  the replaced tuple's array was released untyped and its strings leaked. Fix: a tuple
+  literal containing an empty array/map literal takes the slot's tuple type (extends the
+  round-8 empty-literal rule).
+- F5 element overwrite of a `[map<..>]` captured by a closure (JIT/CL only): the closure env
+  dropper freed captured map elements untyped (kryos_map_free); once the overwrite left the
+  env holding the old map's last reference, its keys and values leaked. Fix (cranelift
+  codegen.rs): an array-of-maps capture (any row depth) is dropped through
+  emit_drop_for_value, the typed scope-end path.
+- RED->GREEN rows: lk_to_string_str (10200), lk_shared_field_read (2000),
+  lk_struct_map_field_read (5800), lk_elem_overwrite_tuple_capture (4800; RED on the
+  round-6 build: 2 str/iter every mode).
+- Sweep (diag ON + OFF value check, 3 backends, all modes): n1 n2 n3 w1 w2 am1 tmp1 a2 a5 a6
+  b8 f6b sh1 f3b o4 t1 t4 t5 t10 t11 t15 - all balanced, diag 0, values agree.
+- Ruling: `to_string` of a str is an owned temp (a fresh reference) - cost if wrong: one
+  extra retain/release pair per call (a leak only if some consumer borrows it without the
+  statement-end drop; none found in the sweep).
+- Ruling: a StringConcat reassignment releases the old value unconditionally (a one-part
+  `"{u}"` is u's handle retained, so release-after-store is balanced) - cost if wrong: a
+  double free of `u` (diag-checked: 0 on f6b/o4 all modes).
+- Ruling: a field read through a `shared` struct owns its retained reference - cost if
+  wrong: a leak per read (diag-checked balanced on sh1).
+- Ruling: an element / map-value map placed in a struct literal is not retained a second
+  time - cost if wrong: a use-after-free when the literal outlives the container (f3b mode 6
+  keeps the container sharing and is balanced with diag OFF values unchanged).
+- Ruling: an empty literal inside a tuple literal stored to a typed slot takes the slot's
+  tuple type - cost if wrong: none observable (the type checker already unified them).
+- Ruling: a closure env's array-of-maps capture uses the typed scope-end drop - cost if
+  wrong: an over-release if the env shared its array with another owner (the env always
+  holds a kryos_array_dup copy, and the drop's sole-owner guard skips elements when rc>1).
+- Results: gate b29 34/34 rc=0 (ALLDONE), clippy -D warnings rc=0, code-vibecode-lint 0 findings
+  on lower.rs, cranelift codegen.rs and the 4 new rows. Commit 168c0cf7, pushed.
+- Verifier round 9 was not clean; consecutive clean rounds = 0. Next: round 10.
+
