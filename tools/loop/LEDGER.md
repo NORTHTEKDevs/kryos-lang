@@ -15349,3 +15349,42 @@ and one older use-after-free (finding 2). Consecutive clean rounds: 0.
 - Results: gate b31 34/34 rc=0 ALLDONE; clippy -D warnings rc=0; lint lower.rs + cranelift
   codegen.rs 0 findings.
 - Commit ad9532e0 (pushed).
+
+## 1.4.1 verifier round 10 - batch B2 (2026-12-16)
+
+- F6: an element / map-value store whose value holds an empty literal BELOW its top level
+  (`a[0] = (("", []), 2)`, `("", [[]])`, `Some([])` into `[Option<[str]>]` or a map value,
+  `E.A([])`, `E.B({})`) typed the literal `[i64]`, so the replaced value was released untyped
+  (RED on base: 1 str/iter leaked, modes 1/3/5/7, all backends). Fix: the store's value takes
+  the slot's element type when the element is a Tuple/Enum and the value holds an empty
+  literal anywhere (`holds_empty_literal`, replaces round 9's top-level-TupleLiteral arm).
+- F10 (NEW, LLVM only, pre-existing): `__kryos_drop_<E>` for an enum with a tuple payload
+  (`Option<(str, [str])>`, a user enum `A((str, [str]))`) held in an array / map / struct
+  skipped the tuple payload (leaked the tuple, its strings, arrays and boxes). Fix: the enum drop
+  helper handles a Tuple payload exactly like the inline enum drop (shared check, then
+  emit_tuple_drop + free).
+- F7: a field chain of depth >= 2 rooted at a call's result (`mkr(s).p.q.t`,
+  `mkm(s)["a"]["p"].q.ys[1]`, `len(mkp(s).q.t)`, `mkr(s).p.q.first()`, an `if`/`match` arm
+  `mkr(s).p.q`) leaked the whole root every evaluation (RED on base: r7 modes 1,4,5,6,9,11,12,
+  1 arr + 6 str + 3 box per iter). Cause: the statement-end temp pass refused to drop a struct
+  temp once a struct-typed field was read out of it (the read is an unretained alias). Fix:
+  `struct_alias_lent_only` - the alias lends when it is an unnamed temp whose every use in the
+  window is a share (anywhere), a vcopy / struct_index_clone, a borrowing builtin or user fn
+  argument, a further non-struct field read, or a further struct field read that is itself
+  lent only (recursive, depth cap 16; an enum field read of the alias, a Drop of it, or any
+  other instruction kind refuses). The earlier partial-mark (temp_root_chain) attempt had no
+  effect and was removed.
+- Rows (RED before, GREEN now x 3 legs): lk_empty_literal_nested_slot, lk_enum_tuple_payload_drop,
+  lk_temp_root_field_chain (r7 modes 1-12, expect 2000). Probes verify10/f6.kry, f6b/f6c.kry,
+  f7.kry (7 modes), r7.kry (12 modes): balanced, KRYOS_FREE_DIAG 0, values correct on JIT/CL/LL.
+- Ruling: empty-literal slot typing is limited to Tuple/Enum element slots (array/map elements
+  that are plain arrays keep the old typing) - cost if wrong: a leak on some other nested
+  shape, never a free.
+- Ruling: F10 mirrors the inline enum drop path rather than a new drop scheme - cost if wrong:
+  any defect of the inline path is shared by the helper (both pinned by rows).
+- Ruling: a user function or method argument counts as a lend of a struct alias (a struct param
+  takes its own reference at entry, per the 1.4.1 ownership contract) - cost if wrong: a
+  use-after-free when a callee keeps an argument without retaining it; probed with methods
+  (`.first()`, `.tl()`) and plain fns (`chk`) with diag 0, and every ownership row passes.
+- Results: gate b32 34/34 rc=0 ALLDONE; clippy -D warnings rc=0; lint lower.rs + llvm codegen.rs 0 findings.
+- Commit ed52b6cc (pushed).
