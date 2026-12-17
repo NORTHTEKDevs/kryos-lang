@@ -15280,3 +15280,35 @@ Round 9 (opus, after 4285fcde) reported 1 regression and 5 pre-existing leaks.
   on lower.rs, cranelift codegen.rs and the 4 new rows. Commit 168c0cf7, pushed.
 - Verifier round 9 was not clean; consecutive clean rounds = 0. Next: round 10.
 
+
+## 1.4.1 verifier round 10 - batch A (2026-12-16)
+
+Round 10 (opus verifier, brief scratchpad/v10/brief.md) was NOT clean: 1 regression from
+b82a774e (use-after-free / double free / silent wrong value on LLVM) plus older leaks (findings 3-7)
+and one older use-after-free (finding 2). Consecutive clean rounds: 0.
+
+- F1 (regression, b82a774e): `q = mko(s)["p"].q` (a struct read out of a call result's map value,
+  assigned to an EXISTING local or a global) moved the field out of the temporary map, and
+  b82a774e's join release then freed that map: JIT/CL double free, LLVM printed "" / 0 with rc=0.
+  Fix: `assign_rhs_owns_read` (lower.rs) treats a field read whose object passes through an index
+  (`<temp>[k].f`, `<temp>[i].f`) as owning its read: the slot takes its own reference, as
+  `let q = ..` already did.
+- F2 (older, same family): `q = mka(s)[0].q` - fixed by the same rule.
+- F8 (older, found while pinning F1): an `elif` condition's heap temporaries were never released
+  (`elif q.ys[1] != "z"`, `elif len(mk(s)) > 0`, `elif s + "x" == t`): one leak per evaluation
+  on all backends. Only the first `if` condition ran `drop_unescaped_str_temps`. Fix: `lower_if`
+  runs the same cleanup on each elif condition before its branch.
+- RED->GREEN rows: lk_assign_field_of_temp_index (RED: double free + index panic JIT/LL; GREEN
+  1 row x 3 legs), lk_elif_cond_temps (RED: leak on JIT/CL/LL; GREEN). Probes verify10/r8.kry
+  (modes 1,5,6,8,9,10,12 balanced, diag 0, values right on 3 backends), e1.kry, e2.kry (elif in
+  `if` expressions and match arms: balanced, diag 0).
+- Ruling: a field read through an index of a temporary takes its own reference even where the
+  temporary might not be released (a window with a cycle keeps the old two-block release) - cost
+  if wrong: one leaked struct per such assignment, never a free (leak preferred to use-after-free).
+- Ruling: r8 mode 11 (`q = ..` inside a closure that mutates q) reads the outer `q` unchanged:
+  the documented by-move capture of a mutated variable, identical on all backends; not a finding
+  - cost if wrong: none for memory (balanced); it is language semantics, unchanged.
+- Findings 3-7 (older leaks: same-handle reassignment of globals/fields, shared struct field
+  overwrite, shared struct with [map] field on JIT/CL, empty literals in nested tuple/Option
+  slots, temp-root struct chain reads) are batch B.
+- Results: gate b30 34/34 rc=0 ALLDONE; clippy -D warnings rc=0; lint lower.rs 0 findings. Commit fd98da33 (pushed).
