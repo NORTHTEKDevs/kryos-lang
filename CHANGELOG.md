@@ -99,6 +99,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `if` / `match` arm `mkr(s).p.q`) releases that result; it leaked whole on every
   evaluation. Pinned by `lk_empty_literal_nested_slot`,
   `lk_enum_tuple_payload_drop` and `lk_temp_root_field_chain`.
+- Verifier round 11, actors: a handler that sends a message to its own actor
+  (`self.relay(..)`) delivers it. The message used to be dropped silently and a
+  sender waiting on the reply hung forever. Actor messages release their
+  arguments: every str, array, map, closure, `shared`, enum, tuple, `Option` or
+  struct argument used to leak. An array message is the handler's own copy: a
+  later write by the sender freed the elements the handler was reading. Copying
+  an array of strings, arrays or maps updates the element reference counts
+  atomically; under threads a plain update lost counts, leaving a string either
+  freed while in use or never freed. A handler that overwrites a closure,
+  `shared`, struct, enum or tuple state field releases the old value; it leaked
+  one per message, and release builds also leaked the box of every aggregate
+  store. Storing a field's value into another field (`self.q = self.p`) makes
+  an independent copy. A statement that reads actor state (`if self.last !=
+  "s{i}"`) releases its temporaries. On release builds, calling a closure held
+  in actor state (`self.f(i)`) compiles; it was invalid IR. Pinned by
+  `lk_actor_message_args`, `lk_actor_self_send`, `lk_actor_state_overwrite`
+  and `lk_actor_state_alias`.
+- Verifier round 11: a store through a `shared` handle reached by a field or a
+  map value (`sh.sub.inn.t = v`, `ms["a"].inn.t = v`) writes the shared value.
+  It crashed or wrote a copy. Pinned by `lk_shared_nested_store_via_field`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.

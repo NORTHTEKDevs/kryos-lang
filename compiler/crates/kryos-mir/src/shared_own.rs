@@ -1077,6 +1077,14 @@ fn release_overwritten_fields(
     for bi in 0..func.blocks.len() {
         let mut hits: Vec<(usize, LocalId, String, MirType)> = Vec::new();
         for (ii, inst) in func.blocks[bi].instructions.iter().enumerate() {
+            // 1.4.1 round 11: an actor handler replacing a `shared` state field
+            // (`self.h = h`) never released the handle the state held.
+            if let Instruction::ActorStateStore { value: Operand::Local(v), .. } = inst {
+                if let Some(fty @ MirType::Shared(_)) = local_ty(&func.locals, *v) {
+                    hits.push((ii, *v, String::new(), fty));
+                }
+                continue;
+            }
             let Instruction::StoreField { object: Operand::Local(o), field, .. } = inst else {
                 continue;
             };
@@ -1098,10 +1106,18 @@ fn release_overwritten_fields(
                 let tmp = LocalId(next_local);
                 next_local += 1;
                 new_locals.push(MirLocal { id: tmp, name: None, ty: fty.clone(), mutable: false });
-                out.push(Instruction::Assign {
-                    dest: tmp,
-                    value: RValue::Field { object: Operand::Local(*o), field: field.clone() },
-                });
+                if let Instruction::ActorStateStore { state_ptr, field_offset, .. } = &inst {
+                    out.push(Instruction::ActorStateLoad {
+                        dest: tmp,
+                        state_ptr: *state_ptr,
+                        field_offset: *field_offset,
+                    });
+                } else {
+                    out.push(Instruction::Assign {
+                        dest: tmp,
+                        value: RValue::Field { object: Operand::Local(*o), field: field.clone() },
+                    });
+                }
                 out.push(inst);
                 out.push(Instruction::ArcRelease { ptr: tmp });
             } else {
@@ -1315,8 +1331,10 @@ fn own_shared_refs_in(func: &mut MirFunction, callees: &Callees) {
             }
             // A spawn block's wrapper is only ever started by `Spawn`, which
             // retained every handle argument for the thread: that reference is
-            // released when the wrapper returns.
-            if spawn_wrapper {
+            // released when the wrapper returns. An actor handler likewise
+            // owns the reference `ActorSend` took for its message (1.4.1
+            // round 11, finding 5).
+            if spawn_wrapper || func.attributes.actor_handler {
                 exit_release.push(l);
             }
             continue;

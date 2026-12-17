@@ -1,0 +1,102 @@
+// 1.4.1 round 11: an overwritten struct / enum / tuple state field is
+// released, so every alias of the old value must hold its own copy: a
+// `let` of the field, another field (`self.q = self.p`), an array element,
+// a literal component, an enum payload, a branch value.
+use std::chan::{Channel, new_channel, send_val, receive}
+struct In { xs: [str], t: str }
+struct Out { inn: In, tag: str }
+enum E { A(str), B([str]), C(In) }
+
+actor St {
+    p: In
+    q: In
+    o: Out
+    e: E
+    t: (str, [str])
+    keep: [In]
+    fn m1(self, i: i64, reply: Channel) {
+        // read the old value, overwrite, use the read
+        let old = self.p
+        self.p = In { xs: ["n{i}"], t: "p{i}" }
+        send_val(reply, len(old.t) + len(self.p.t))
+    }
+    fn m2(self, i: i64, reply: Channel) {
+        // two fields from one value, then overwrite one
+        self.q = self.p
+        self.p = In { xs: ["z"], t: "zz{i}" }
+        send_val(reply, len(self.q.t) + len(self.q.xs))
+    }
+    fn m3(self, x: In, i: i64, reply: Channel) {
+        // store a param, then the sender's value changes; keep a copy in an array
+        self.p = x
+        self.keep = push(self.keep, self.p)
+        if len(self.keep) > 3 { self.keep = [] }
+        self.p = In { xs: [], t: "r{i}" }
+        let mut n = 0
+        for k in self.keep { n = n + len(k.t) }
+        send_val(reply, n)
+    }
+    fn m4(self, e: E, i: i64, reply: Channel) {
+        let before = self.e
+        self.e = e
+        let n = match before {
+            E.A(s) => len(s),
+            E.B(xs) => len(xs),
+            E.C(v) => len(v.t),
+        }
+        send_val(reply, n)
+    }
+    fn m5(self, i: i64, reply: Channel) {
+        self.o = Out { inn: self.p, tag: "o{i}" }
+        self.o.inn.t = "changed{i}"
+        self.p = In { xs: ["a"], t: "pp" }
+        self.t = ("x{i}", self.p.xs)
+        self.t = (self.t.0, ["y"])
+        send_val(reply, len(self.o.inn.t) + len(self.p.t) + len(self.t.0))
+    }
+    fn m6(self, i: i64, reply: Channel) {
+        self.e = if i % 2 == 0 { E.A("a{i}") } else { E.C(self.p) }
+        self.p = In { xs: ["k"], t: "kk{i}" }
+        let n = match self.e {
+            E.A(s) => len(s),
+            E.B(xs) => len(xs),
+            E.C(v) => len(v.t),
+        }
+        send_val(reply, n)
+    }
+}
+
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let k = St()
+    let r = new_channel()
+    let mut acc = 0
+    let mut i = 0
+    let mut mode = 1
+    while mode <= 6 {
+    i = 0
+    while i < n {
+        if mode == 1 {
+            k.m1(i, r)
+        } elif mode == 2 {
+            k.m2(i, r)
+        } elif mode == 3 {
+            let mut x = In { xs: ["a{i}"], t: "x{i}" }
+            k.m3(x, i, r)
+            x.t = "gone"
+        } elif mode == 4 {
+            let e = if i % 3 == 0 { E.A("e{i}") } elif i % 3 == 1 { E.B(["b", "c"]) } else { E.C(In { xs: [], t: "cc{i}" }) }
+            k.m4(e, i, r)
+        } elif mode == 5 {
+            k.m5(i, r)
+        } else {
+            k.m6(i, r)
+        }
+        acc = acc + receive(r)
+        i = i + 1
+    }
+        mode = mode + 1
+    }
+    println(to_string(acc))
+}

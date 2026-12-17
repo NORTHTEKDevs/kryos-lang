@@ -502,8 +502,12 @@ unsafe fn retain_elements(result: *mut KryosArray, elem_kind: i64) {
         }
         if elem_kind == 1 {
             // ref_count lives at byte offset 24 in String/Array/Map headers.
+            // Atomic: a dup'd actor message shares these elements with the
+            // sender's thread, whose releases are atomic decrements; a plain
+            // `+= 1` lost updates under that race (1.4.1 round 11: a str
+            // freed while still referenced, or never freed).
             let rc = (elem as *mut u8).add(24) as *mut i64;
-            *rc += 1;
+            AtomicI64::from_ptr(rc).fetch_add(1, Ordering::Relaxed);
         } else if elem_kind == 2 {
             crate::arc::kryos_arc_retain(elem as *mut u8);
         } else if elem_kind == 4 {

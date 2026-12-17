@@ -694,6 +694,15 @@ pub struct MirAttributes {
     /// (further up the call stack) later dropped it normally, one
     /// "kryos_free: double free ... ignored" per unwound stack frame.
     pub non_owned_locals: Vec<u32>,
+    /// Set only on a compiler-generated actor `__dispatch` loop. Its aggregate
+    /// arguments arrive as the mailbox boxes `ActorSend` allocated for them
+    /// (LLVM): the handler copies each by `byval`, so the dispatch call
+    /// releases the box afterwards (1.4.1 round 11, finding 5).
+    pub actor_dispatch: bool,
+    /// Set on an actor message handler (`Actor__handler`): every heap
+    /// argument is the message's own (its snapshot copy, or a reference
+    /// `ActorSend` codegen took), so the handler releases it on return.
+    pub actor_handler: bool,
     /// (callee, argument index) pairs of calls in this function whose callee
     /// only reads scalar / `str` fields of that `@copy` struct parameter
     /// (set by `copy_own::drop_overwritten_copies`): passing an owned `@copy`

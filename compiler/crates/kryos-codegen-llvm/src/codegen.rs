@@ -1258,6 +1258,7 @@ impl LlvmCodegen {
         // Generator: tests/parity/gen_decls.py. Regenerate when adding new
         // runtime exports.
         self.emit_line("; Auto-generated runtime symbol declarations (M3 Class A')");
+        self.emit_line("declare i64 @kryos_actor_id_of_state(i64)");
         self.emit_line("declare i32 @kryos_actor_lock(i64)");
         self.emit_line("declare i32 @kryos_actor_recv(ptr, i64)");
         self.emit_line("declare i64 @kryos_actor_recv_timeout_i64(i64)");
@@ -5194,10 +5195,14 @@ impl LlvmCodegen {
                             ));
                             (cloned, true)
                         }
-                        Some(MirType::Array(_, _)) => {
+                        // 1.4.1 round 11 (finding 5): the message's array takes
+                        // its own reference to every element, so the sender may
+                        // release its snapshot (a shallow clone shared them).
+                        Some(MirType::Array(elem, _)) => {
                             let cloned = self.next_temp();
+                            let kind = array_dup_kind(elem.as_ref());
                             self.emit_line(&format!(
-                                "  {cloned} = call ptr @kryos_array_clone(ptr {val})"
+                                "  {cloned} = call ptr @kryos_array_dup(ptr {val}, i64 {kind})"
                             ));
                             (cloned, true)
                         }
@@ -5360,9 +5365,13 @@ impl LlvmCodegen {
                         self.emit_line(&format!(
                             "  {size_i64} = ptrtoint ptr {size_ptr} to i64"
                         ));
+                        // A `kryos_calloc` box, like a global's: an owned
+                        // struct / enum / tuple slot's overwrite releases the
+                        // old box through the same `DropIfNe` (1.4.1 round 11;
+                        // the arc box was never freed, one per store).
                         let buf = self.next_temp();
                         self.emit_line(&format!(
-                            "  {buf} = call ptr @kryos_arc_alloc(i64 {size_i64}, i64 8)"
+                            "  {buf} = call ptr @kryos_calloc(i64 1, i64 {size_i64})"
                         ));
                         self.emit_line(&format!("  store {agg} {val}, ptr {buf}"));
                         let t = self.next_temp();
@@ -5775,6 +5784,9 @@ impl LlvmCodegen {
         func: &MirFunction,
     ) {
         let mut arg_parts: Vec<String> = Vec::new();
+        // Mailbox boxes of an actor dispatch call (see
+        // `MirAttributes::actor_dispatch`), released after the call.
+        let mut mailbox_boxes: Vec<String> = Vec::new();
 
         // Allocate sret buffer if returning aggregate.
         let sret_buf = if let Some(ref agg) = ret_agg {
@@ -5847,6 +5859,9 @@ impl LlvmCodegen {
                         t
                     };
                     arg_parts.push(format!("ptr byval({agg_ty}) {p}"));
+                    if func.attributes.actor_dispatch {
+                        mailbox_boxes.push(p);
+                    }
                 }
             } else {
                 let expected_ty = callee_param_types
@@ -5854,6 +5869,17 @@ impl LlvmCodegen {
                     .and_then(|pts| pts.get(i))
                     .cloned()
                     .unwrap_or_else(|| actual_ty.clone());
+                if func.attributes.actor_dispatch && actual_ty == "i64" && expected_ty.starts_with('{') {
+                    // A by-value enum message argument: load it out of the
+                    // mailbox box `ActorSend` allocated, then release the box.
+                    let p = self.next_temp();
+                    self.emit_line(&format!("  {p} = inttoptr i64 {val} to ptr"));
+                    let v = self.next_temp();
+                    self.emit_line(&format!("  {v} = load {expected_ty}, ptr {p}"));
+                    arg_parts.push(format!("{expected_ty} {v}"));
+                    mailbox_boxes.push(p);
+                    continue;
+                }
                 let coerced = self.coerce_value(&val, &actual_ty, &expected_ty);
                 arg_parts.push(format!("{expected_ty} {coerced}"));
             }
@@ -5966,6 +5992,9 @@ impl LlvmCodegen {
                 "  %_{} = call {dest_ty} @{fname}({arg_list})",
                 dest.0
             ));
+        }
+        for b in &mailbox_boxes {
+            self.emit_line(&format!("  call void @kryos_arc_release(ptr {b})"));
         }
     }
 

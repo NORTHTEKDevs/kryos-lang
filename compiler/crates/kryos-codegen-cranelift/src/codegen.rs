@@ -4751,15 +4751,19 @@ fn translate_instruction<M: Module>(
                         let c = builder.ins().call(f, &[val, k]);
                         builder.inst_results(c)[0]
                     }
-                    Some(MirType::Array(_, _)) => {
+                    // 1.4.1 round 11 (finding 5): the message's array takes
+                    // its own reference to every element, so the sender may
+                    // release its snapshot (a shallow clone shared them).
+                    Some(MirType::Array(elem, _)) => {
                         let f = ensure_func_ref_with_args(
-                            "kryos_array_clone",
+                            "kryos_array_dup",
                             builder,
                             translator,
                             module,
-                            1,
+                            2,
                         )?;
-                        let c = builder.ins().call(f, &[val]);
+                        let k = builder.ins().iconst(types::I64, array_dup_kind(elem));
+                        let c = builder.ins().call(f, &[val, k]);
                         builder.inst_results(c)[0]
                     }
                     Some(MirType::Map { .. }) => {

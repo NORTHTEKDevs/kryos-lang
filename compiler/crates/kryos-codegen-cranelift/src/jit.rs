@@ -1609,6 +1609,7 @@ impl JitCompiler {
         // Generated from the runtime sources rather than hand-listed, and
         // pinned by tests/jit_symbols_gate.sh so the gap cannot silently regrow.
         // ------------------------------------------------------------------
+        jit_builder.symbol("kryos_actor_id_of_state", kryos_rt::actor::kryos_actor_id_of_state as *const u8);
         jit_builder.symbol("kryos_actor_lock", kryos_rt::actor::kryos_actor_lock as *const u8);
         jit_builder.symbol("kryos_actor_recv", kryos_rt::actor::kryos_actor_recv as *const u8);
         jit_builder.symbol("kryos_actor_recv_timeout_i64", kryos_rt::actor::kryos_actor_recv_timeout_i64 as *const u8);

@@ -3052,13 +3052,9 @@ pub fn lower_module_with_lambda_params(
                         handler.params.iter().filter(|p| p.name != "self").cloned(),
                     );
                     ctx.current_actor = Some(name.clone());
-                    functions.push(lower_function(
-                        &mut ctx,
-                        &mangled,
-                        &all_params,
-                        &handler.ret_ty,
-                        &handler.body,
-                    ));
+                    let mut hf = lower_function(&mut ctx, &mangled, &all_params, &handler.ret_ty, &handler.body);
+                    hf.attributes.actor_handler = true;
+                    functions.push(hf);
                     ctx.current_actor = None;
                 }
             }
@@ -5561,6 +5557,15 @@ pub fn lower_function(
             // retained them for the future (consume_call_args).
             let async_owned = ctx.async_fn_names.contains(name)
                 && matches!(ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. });
+            // 1.4.1 round 11 (finding 5): an actor handler also owns a tuple
+            // (the send's snapshot copy), a closure and a `shared` handle (a
+            // reference `ActorSend` codegen took for the message).
+            let message_owned = ctx.current_actor.as_ref().is_some_and(|a| {
+                ctx.actor_defs
+                    .get(a)
+                    .is_some_and(|hs| hs.iter().any(|(h, _)| *name == format!("{a}__{h}")))
+            }) && p.name != "self"
+                && matches!(ty, MirType::Tuple(_) | MirType::Function { .. } | MirType::Shared(_));
             // A spawn block's wrapper is started only by `Spawn`, which hands
             // the thread its own copy of (or reference to) every capture: the
             // wrapper owns them like an async body owns its arguments -- no
@@ -5576,7 +5581,7 @@ pub fn lower_function(
                         | MirType::Tuple(_)
                         | MirType::Function { .. }
                 );
-            if !owned_struct && !async_owned && !spawn_owned {
+            if !owned_struct && !async_owned && !spawn_owned && !message_owned {
                 ctx.param_locals.insert(local.0);
             }
             // A struct capture the lambda body mutates is owned by the closure
@@ -7951,6 +7956,18 @@ fn drop_unescaped_str_temps_window(
             // handle, never one of the candidate temps below).
             | Instruction::ArcRetain { .. }
             | Instruction::ArcRelease { .. }
+            // An actor message (the per-candidate walk below decides which of
+            // its arguments the send only borrows).
+            | Instruction::ActorSend { .. }
+            // 1.4.1 round 11: a read of actor state (`self.last != "s{i}"` in a
+            // handler) aborted the pass and leaked every temp of the statement.
+            // The load's dest is a borrowed slot read: the walk below never
+            // treats it as owned (it is not an `Assign`), so it is never dropped.
+            | Instruction::ActorStateLoad { .. }
+            // A state store moves its value into the slot (the walk below
+            // treats that value as the escape it is); the temps that built it
+            // are cleaned like a field store's.
+            | Instruction::ActorStateStore { .. }
             | Instruction::Nop
             | Instruction::DebugLine(_) => {}
             _ => return,
@@ -8021,6 +8038,13 @@ fn drop_unescaped_str_temps_window(
                     }
                     continue;
                 }
+                // The value stored into actor state moves into the slot.
+                Instruction::ActorStateStore { value, .. } => {
+                    if mentions(value, id) {
+                        continue 'cand;
+                    }
+                    continue;
+                }
                 // The value stored through a reference moves into the place.
                 Instruction::StoreDeref { ptr, value } => {
                     if mentions(ptr, id) || mentions(value, id) {
@@ -8031,6 +8055,22 @@ fn drop_unescaped_str_temps_window(
                 // A struct temp stored into a container slot is moved there.
                 Instruction::DropIfNe { new, .. } => {
                     if mentions(new, id) {
+                        continue 'cand;
+                    }
+                    continue;
+                }
+                // 1.4.1 round 11 (finding 5): `ActorSend` codegen gives the
+                // message its own copy of a str / array / map and its own
+                // reference to a closure (both backends), so the send only
+                // borrows such a temp. A struct / enum / tuple argument is
+                // the message's own value: it escapes.
+                Instruction::ActorSend { args, .. } => {
+                    if args.iter().any(|a| mentions(a, id))
+                        && !matches!(
+                            cand_ty,
+                            MirType::Str | MirType::Array(_, _) | MirType::Map { .. } | MirType::Function { .. }
+                        )
+                    {
                         continue 'cand;
                     }
                     continue;
@@ -11260,7 +11300,12 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                         // its RHS is a fresh call result with no other owner,
                         // so no retain/release was needed and it "happened" to
                         // persist correctly.
-                        let release_fn = release_if_ne_fn(&field_ty);
+                        // 1.4.1 round 11: a replaced closure held by the state
+                        // was never released (one per `self.f = g` message).
+                        let release_fn = release_if_ne_fn(&field_ty).or(match field_ty {
+                            MirType::Function { .. } => Some("kryos_fn_release_if_ne"),
+                            _ => None,
+                        });
                         let old_snapshot = release_fn.map(|_| {
                             let old = ctx.alloc_temp(field_ty.clone());
                             ctx.emit(Instruction::ActorStateLoad {
@@ -11270,7 +11315,45 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             });
                             old
                         });
-                        let rvalue = lower_expr_to_rvalue(ctx, value);
+                        let mut rvalue = lower_expr_to_rvalue(ctx, value);
+                        // 1.4.1 round 11: a struct / enum / tuple state field
+                        // owns its value, like a global's slot: the old value is
+                        // released at the overwrite (below), so the new one must
+                        // be the slot's alone. A fresh value (a literal, a
+                        // variant, a call's result, an owned join slot) moves
+                        // in; any other (a named local, a parameter, a read of a
+                        // place or of another state field) is stored as a deep
+                        // copy and its source keeps its own owner. Before, the
+                        // old value was never released (one per message) and
+                        // `self.q = self.p` made two fields share one box.
+                        let owned_state = is_owned_value_ty(ctx, &field_ty);
+                        if owned_state {
+                            let fresh = match &rvalue {
+                                RValue::Struct { .. } | RValue::Tuple(_) | RValue::EnumVariant { .. } => true,
+                                RValue::CallIndirect { .. } => true,
+                                RValue::Call { func, .. } => {
+                                    (ctx.user_fn_names.contains(func.as_str())
+                                        && !ctx.builtin_fn_names.contains(func.as_str()))
+                                        || func == "__kryos_struct_index_clone"
+                                        || func == "__kryos_enum_index_clone"
+                                }
+                                RValue::Use(Operand::Local(src)) => {
+                                    global_use_is_fresh(ctx, *src)
+                                        || (own::slot_fact(ctx, &Operand::Local(*src)) == Some(true)
+                                            && own::is_owned_temp(ctx, &Operand::Local(*src)))
+                                }
+                                _ => false,
+                            };
+                            if !fresh {
+                                let src = ctx.alloc_temp(field_ty.clone());
+                                ctx.emit(Instruction::Assign { dest: src, value: rvalue });
+                                let was = ctx.vcopy_snapshot;
+                                ctx.vcopy_snapshot = true;
+                                let helper = ensure_vcopy_helper(ctx, &vcopy_norm(&field_ty));
+                                ctx.vcopy_snapshot = was;
+                                rvalue = RValue::Call { func: helper, args: vec![Operand::Local(src)] };
+                            }
+                        }
                         // Mirror the plain-local-reassignment rule: retain only
                         // when the RHS reduces to a bare reference to an
                         // existing local (so the actor state becomes a second
@@ -11298,11 +11381,31 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             dest: val,
                             value: rvalue,
                         });
+                        // The old value's raw handle (the slot's box: a
+                        // `kryos_calloc` box per store on LLVM, the value's own
+                        // box on Cranelift), released below by the same guarded
+                        // type-directed drop a global overwrite uses.
+                        let old_owned = owned_state.then(|| {
+                            let old = ctx.alloc_temp(MirType::I64);
+                            ctx.emit(Instruction::ActorStateLoad { dest: old, state_ptr, field_offset });
+                            old
+                        });
                         ctx.emit(Instruction::ActorStateStore {
                             state_ptr,
                             field_offset,
                             value: Operand::Local(val),
                         });
+                        if let Some(old) = old_owned {
+                            drop_tag(ctx, "actor-state-overwrite-owned");
+                            // The new value is fresh or a copy: never the old box.
+                            ctx.emit(Instruction::DropIfNe {
+                                old,
+                                new: Operand::Constant(Constant::Int(0)),
+                                ty: field_ty.clone(),
+                                retained_by_store: false,
+                                via_map: false,
+                            });
+                        }
                         if let Some(rf) = retain_src {
                             let sink = ctx.alloc_temp(MirType::I64);
                             ctx.emit(Instruction::Assign {
@@ -11314,12 +11417,20 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             });
                         }
                         if let (Some(rel), Some(old)) = (release_fn, old_snapshot) {
+                            // A retained new value holds a reference of its own
+                            // even when it is the old handle (`self.f = self.f`),
+                            // so the old one is released unconditionally.
+                            let new_arg = if retain_src.is_some() {
+                                Operand::Constant(Constant::Int(0))
+                            } else {
+                                Operand::Local(val)
+                            };
                             let sink = ctx.alloc_temp(MirType::I64);
                             ctx.emit(Instruction::Assign {
                                 dest: sink,
                                 value: RValue::Call {
                                     func: rel.to_string(),
-                                    args: vec![Operand::Local(old), Operand::Local(val)],
+                                    args: vec![Operand::Local(old), new_arg],
                                 },
                             });
                         }
@@ -23794,7 +23905,16 @@ fn old_place_operand(ctx: &mut LoweringContext, object: &ast::Expr) -> Operand {
             Operand::Local(t)
         }
         ast::Expr::FieldAccess { object: inner, field, .. } => {
-            let base = old_place_operand(ctx, inner);
+            let mut base = old_place_operand(ctx, inner);
+            // 1.4.1 round 11 (finding 1): a `shared` struct reached through a
+            // field (`sh.sub.inn.t = v`): read the field out of its payload.
+            if let MirType::Shared(payload_ty) = infer_expr_type(ctx, inner) {
+                if !matches!(inner.as_ref(), ast::Expr::Identifier { .. }) {
+                    let t = ctx.alloc_temp(*payload_ty);
+                    ctx.emit(Instruction::Assign { dest: t, value: RValue::Deref { operand: base } });
+                    base = Operand::Local(t);
+                }
+            }
             let fty = infer_expr_type(ctx, object);
             let t = ctx.alloc_temp(fty);
             ctx.emit(Instruction::Assign { dest: t, value: RValue::Field { object: base, field: field.clone() } });
@@ -25913,14 +26033,17 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                                 } else {
                                     1
                                 };
+                                // A `kryos_calloc` box: the box an overwrite of an
+                                // owned state field releases (1.4.1 round 11).
                                 let tmp = ctx.alloc_temp(MirType::I64);
                                 ctx.emit(Instruction::Assign {
                                     dest: tmp,
                                     value: RValue::Call {
-                                        func: "kryos_arc_alloc_i64".into(),
-                                        args: vec![Operand::Constant(Constant::Int(
-                                            (words as i64) * 8,
-                                        ))],
+                                        func: "kryos_calloc".into(),
+                                        args: vec![
+                                            Operand::Constant(Constant::Int(1)),
+                                            Operand::Constant(Constant::Int((words as i64) * 8)),
+                                        ],
                                     },
                                 });
                                 Operand::Local(tmp)
@@ -26535,7 +26658,24 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     if let Some((idx, _)) =
                         handlers.iter().enumerate().find(|(_, (h, _))| h == method)
                     {
-                        let obj = lower_expr_to_operand(ctx, object);
+                        let mut obj = lower_expr_to_operand(ctx, object);
+                        // 1.4.1 round 11: inside a handler `self` is the actor's
+                        // STATE pointer, not its id. `self.m(..)` sent to that
+                        // number found no actor and the message was dropped
+                        // (a self-relay hung its sender).
+                        if matches!(object.as_ref(), ast::Expr::Identifier { name, .. } if name == "self")
+                            && ctx.current_actor.as_deref() == Some(tn.as_str())
+                        {
+                            let id = ctx.alloc_temp(MirType::I64);
+                            ctx.emit(Instruction::Assign {
+                                dest: id,
+                                value: RValue::Call {
+                                    func: "kryos_actor_id_of_state".into(),
+                                    args: vec![obj],
+                                },
+                            });
+                            obj = Operand::Local(id);
+                        }
                         // Ensure actor is in a local for ActorSend.
                         let actor_local = match obj {
                             Operand::Local(id) => id,
@@ -26560,30 +26700,32 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                                 lower_expr_to_operand(ctx, &copied)
                             })
                             .collect();
+                        // 1.4.1 round 11 (finding 5): a snapshot copy is a
+                        // fresh value only the message holds; sharing it as
+                        // well left one reference no one released (every
+                        // message leaked its struct arguments).
+                        let fresh_copy = |ctx: &LoweringContext, id: LocalId| {
+                            ctx.current_instructions.iter().rev().any(|i| {
+                                matches!(i, Instruction::Assign { dest, value: RValue::Call { func, .. } }
+                                    if *dest == id && func.starts_with(VCOPY_PREFIX))
+                            })
+                        };
                         // The handler runs after this frame may have dropped
                         // its arguments (`a.take(s)` then `s` dropped: the
                         // JIT handler segfaulted). Give the message its own
-                        // owner of every heap argument; the handler owns it.
+                        // owner of every struct / enum / tuple argument; the
+                        // handler owns it. A str / array / map / closure /
+                        // `shared` argument gets its own copy or reference in
+                        // `ActorSend` codegen itself (both backends), so a
+                        // retain here was a second owner nobody released.
                         for a in &send_args {
                             if let Operand::Local(id) = a {
+                                if fresh_copy(ctx, *id) {
+                                    continue;
+                                }
                                 let ty = ctx.locals.iter().find(|l| l.id == *id).map(|l| l.ty.clone());
-                                match ty {
-                                    Some(t) if is_owned_value_ty(ctx, &t) => {
-                                        emit_value_share(ctx, *id)
-                                    }
-                                    Some(t) => {
-                                        if let Some(rf) = retain_for_ty(&t) {
-                                            let sink = ctx.alloc_temp(MirType::I64);
-                                            ctx.emit(Instruction::Assign {
-                                                dest: sink,
-                                                value: RValue::Call {
-                                                    func: rf.to_string(),
-                                                    args: vec![Operand::Local(*id)],
-                                                },
-                                            });
-                                        }
-                                    }
-                                    None => {}
+                                if ty.is_some_and(|t| is_owned_value_ty(ctx, &t)) {
+                                    emit_value_share(ctx, *id)
                                 }
                             }
                         }
@@ -26643,6 +26785,20 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     .and_then(|fields| fields.iter().find(|(n, _)| n == method))
                     .map(|(_, ty)| matches!(ty, MirType::Function { .. }))
                     .unwrap_or(false);
+                // 1.4.1 round 11: a closure in an actor's STATE (`self.f(i)` in
+                // a handler) is read with the state load an actor field read
+                // uses; a struct field read of the erased actor handle was
+                // invalid LLVM IR (`extractvalue i64`).
+                if is_fn_field && ctx.actor_defs.contains_key(tn.as_str()) {
+                    let callee_expr = ast::Expr::FieldAccess {
+                        object: object.clone(),
+                        field: method.clone(),
+                        span: object.span(),
+                    };
+                    let callee = lower_expr_to_operand(ctx, &callee_expr);
+                    let mir_args: Vec<Operand> = args.iter().map(|a| lower_expr_to_operand(ctx, a)).collect();
+                    return RValue::CallIndirect { callee, args: mir_args };
+                }
                 if is_fn_field {
                     let obj_val = lower_expr_to_operand(ctx, object);
                     // Load the closure (Function) from the struct field.
@@ -31040,7 +31196,7 @@ fn generate_actor_dispatch(actor_name: &str, handlers: &[(String, usize)]) -> Mi
         ret_ty: MirType::Void,
         blocks,
         locals,
-        attributes: MirAttributes::default(),
+        attributes: MirAttributes { actor_dispatch: true, ..MirAttributes::default() },
         source_file: None,
         source_line: 0,
     }

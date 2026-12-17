@@ -304,7 +304,7 @@ pub const USER_EXTERN_AMBIENT_NATIVES: &[&str] = &[
 
 pub const AMBIENT_NATIVES: &[&str] = &[
     // in-process concurrency (actors, channels, coop executor, futures, spawn, mutex)
-    "actor_lock", "actor_lock_i64", "actor_recv", "actor_recv_i64", "actor_recv_timeout_i64",
+    "actor_id_of_state", "actor_lock", "actor_lock_i64", "actor_recv", "actor_recv_i64", "actor_recv_timeout_i64",
     "actor_report_exception", "actor_send", "actor_send_i64", "actor_spawn", "actor_spawn_i64",
     "actor_unlock", "actor_unlock_i64", "actor_wait_all", "async_block_on", "async_current_task",
     "async_park_current", "async_run", "async_set_result", "async_spawn", "async_spawn_task",
