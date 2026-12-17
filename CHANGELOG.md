@@ -76,6 +76,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   heap value (`elif q.ys[1] != "z"`, `elif len(mk(s)) > 0`) no longer leaks it on
   every evaluation. Pinned by `lk_assign_field_of_temp_index` and
   `lk_elif_cond_temps`.
+- Verifier round 10, batch B: a nested field store through a `shared` handle
+  (`sh.inn.t = v`, `sh.mid.inn = v`, `o.sh.inn.t = v`, `hs[0].inn.t = v`) writes
+  the field; it wrote into the handle's header instead (a crash on `kryos run`
+  and debug builds, a wrong value and a leaked handle on release builds).
+  Overwriting a struct field of a `shared` struct (`sh.inn = In { .. }`) releases
+  the old value. A reassignment whose new value is the old string with a
+  reference of its own (`G = "{G}"`, `u = v` after `let v = to_string(u)`,
+  `w.s = to_string(w.s)`, `w.s = "{w.s}"`, `w.s = t.0`) releases the old
+  reference. On `kryos run` and debug builds an array of maps held by a `shared`
+  struct, a struct array element, a map value or an enum payload releases the
+  maps' keys and values. Pinned by `lk_shared_nested_field_store`,
+  `lk_shared_field_overwrite`, `lk_same_handle_reassign` and
+  `lk_drop_helper_array_of_maps`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.

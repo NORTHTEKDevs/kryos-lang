@@ -11429,6 +11429,15 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 // allocation, so every element of `G` silently
                                 // aliased the LAST value pushed (found writing this
                                 // fix's own regression test).
+                                // 1.4.1 round 10 (finding 3): a string concatenation
+                                // (`G = "{G}"` is G's handle retained), a user call's
+                                // result, or a retained local (`G = t` with
+                                // `t = to_string(G)`) carries a reference of its own
+                                // even when it is the old handle, so the old one is
+                                // released unconditionally below.
+                                let new_has_own_ref = matches!(rvalue, RValue::StringConcat(_))
+                                    || global_new_is_call_result(ctx, &rvalue)
+                                    || retain_src.is_some();
                                 let val = ctx.alloc_temp(global_ty.clone());
                                 match &rvalue {
                                     RValue::Call { func, args } => {
@@ -11511,7 +11520,9 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 }
                                 if let (Some(rel), Some(old)) = (release_fn, old_snapshot) {
                                     let new_arg = match retain_for_ty(&global_ty) {
-                                        Some(_) if owned_slot_src => Operand::Constant(Constant::Int(0)),
+                                        Some(_) if owned_slot_src || new_has_own_ref => {
+                                            Operand::Constant(Constant::Int(0))
+                                        }
                                         Some(rf) if held_self_push && retain_src.is_none() => {
                                             let sink = ctx.alloc_temp(MirType::I64);
                                             ctx.emit(Instruction::Assign {
@@ -11918,7 +11929,11 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                         && own::slot_fact(ctx, &Operand::Local(s)) == Some(true)
                                         && own::is_owned_temp(ctx, &Operand::Local(s))
                                 });
-                                let new_arg = if owned_slot || new_owns_call_ref {
+                                // 1.4.1 round 10 (finding 3): a retained local
+                                // (`u = v` with `v = to_string(u)`) is the old
+                                // handle with a reference of its own: the old one
+                                // goes unconditionally.
+                                let new_arg = if owned_slot || new_owns_call_ref || retain_container_src.is_some() {
                                     Operand::Constant(Constant::Int(0))
                                 } else {
                                     Operand::Local(dest)
@@ -12839,6 +12854,11 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                         _ => false,
                                     }
                                 }
+                                // 1.4.1 round 10 (finding 4): a `shared` struct's
+                                // payload is owned by its arc (`sh.inn = In {..}`
+                                // leaked every replaced value).
+                                ast::Expr::Deref { inner, .. } => matches!(infer_expr_type(ctx, inner),
+                                    MirType::Shared(ref t) if matches!(**t, MirType::Struct(_))),
                                 _ => false,
                             };
                             // A releasable tuple field is owned by its struct like a
@@ -12914,6 +12934,52 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             // so the field takes its own reference (a temp is
                             // moved in). Without it `m.name = replacement`
                             // freed the string twice on both backends.
+                            // 1.4.1 round 10 (finding 3): a new value carrying a
+                            // reference of its own (a concatenation: `w.s =
+                            // "{w.s}"` is w.s retained; a call's string result:
+                            // `w.s = to_string(w.s)`; a user call's result; a
+                            // named local retained below) may be the old handle,
+                            // so the old one is released unconditionally.
+                            // `to_string(w.s)` of a str lowers to a copy of the
+                            // field read, which the backends retain: follow the
+                            // copies back to the defining value.
+                            let str_value_owns_ref = |ctx: &LoweringContext, op: &Operand| {
+                                let Operand::Local(mut t) = *op else { return false };
+                                for _ in 0..8 {
+                                    if !ctx.locals.iter().any(|l| l.id == t && l.name.is_none()) {
+                                        return false;
+                                    }
+                                    // A read the lowering retained explicitly
+                                    // (a tuple element: `w.s = t.0`).
+                                    if matches!(field_ty, MirType::Str)
+                                        && ctx.current_instructions.iter().any(|i| matches!(i,
+                                            Instruction::Assign { value: RValue::Call { func, args }, .. }
+                                                if func == "kryos_string_retain_opt"
+                                                    && matches!(args.as_slice(), [Operand::Local(a)] if *a == t)))
+                                    {
+                                        return true;
+                                    }
+                                    let def = ctx.current_instructions.iter().rev().find_map(|i| match i {
+                                        Instruction::Assign { dest, value } if *dest == t => Some(value),
+                                        _ => None,
+                                    });
+                                    match def {
+                                        Some(RValue::Use(Operand::Local(next))) => t = *next,
+                                        Some(RValue::StringConcat(_)) => return true,
+                                        Some(RValue::Call { .. }) => return matches!(field_ty, MirType::Str),
+                                        // Only a struct field read is retained
+                                        // (a raw tuple element read is not).
+                                        Some(RValue::Field { object: Operand::Local(o), .. }) => {
+                                            return matches!(field_ty, MirType::Str)
+                                                && ctx.locals.iter().any(|l| l.id == *o && matches!(l.ty, MirType::Struct(..)))
+                                        }
+                                        _ => return false,
+                                    }
+                                }
+                                false
+                            };
+                            let mut new_owns_ref = global_new_is_call_result(ctx, &RValue::Use(val_op.clone()))
+                                || str_value_owns_ref(ctx, &val_op);
                             if let Operand::Local(vl) = &val_op {
                                 let named_ty = ctx
                                     .locals
@@ -12921,6 +12987,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     .find(|l| l.id == *vl && (l.name.is_some() || val_is_global_ident))
                                     .map(|l| l.ty.clone());
                                 if let Some(rf) = named_ty.as_ref().and_then(retain_for_ty) {
+                                    new_owns_ref = true;
                                     let sink = ctx.alloc_temp(MirType::I64);
                                     ctx.emit(Instruction::Assign {
                                         dest: sink,
@@ -13001,6 +13068,11 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 // Any OTHER live holder of that value retained
                                 // when it read it, so it keeps its own count and
                                 // survives -- covered by the alias oracle.
+                                let new_arg = if new_owns_ref {
+                                    Operand::Constant(Constant::Int(0))
+                                } else {
+                                    val_op.clone()
+                                };
                                 for _ in 0..2 {
                                     let sink = ctx.alloc_temp(MirType::I64);
                                     ctx.emit(Instruction::Assign {
@@ -13009,7 +13081,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                             func: rel.to_string(),
                                             args: vec![
                                                 Operand::Local(old_tmp),
-                                                val_op.clone(),
+                                                new_arg.clone(),
                                             ],
                                         },
                                     });
@@ -23598,12 +23670,22 @@ fn a20_reroot(e: &ast::Expr, depth: usize, root: &ast::Expr) -> ast::Expr {
 /// `ms["k"].s = "x" + to_string(k)` the to_string temp). Other places lower as
 /// before.
 fn old_place_operand(ctx: &mut LoweringContext, object: &ast::Expr) -> Operand {
+    fn shared_struct(t: &MirType) -> bool {
+        matches!(t, MirType::Shared(p) if matches!(**p, MirType::Struct(_)))
+    }
     fn on_map_entry(ctx: &mut LoweringContext, e: &ast::Expr) -> bool {
         match e {
             ast::Expr::IndexAccess { object: coll, .. } => matches!(infer_expr_type(ctx, coll), MirType::Map { .. }),
             ast::Expr::FieldAccess { object: inner, .. } => {
-                matches!(infer_expr_type(ctx, inner), MirType::Struct(_)) && on_map_entry(ctx, inner)
+                let it = infer_expr_type(ctx, inner);
+                (matches!(it, MirType::Struct(_)) || shared_struct(&it)) && on_map_entry(ctx, inner)
             }
+            // 1.4.1 round 10 (findings 4, 9): the payload of a `shared`
+            // struct (`*sh`, or `sh` as the parent of a nested field), read
+            // raw like the field-store writeback reads it (lowering the `*h`
+            // operand takes a payload share nothing drops).
+            ast::Expr::Deref { inner, .. } => shared_struct(&infer_expr_type(ctx, inner)),
+            ast::Expr::Identifier { .. } => shared_struct(&infer_expr_type(ctx, e)),
             _ => false,
         }
     }
@@ -23611,6 +23693,19 @@ fn old_place_operand(ctx: &mut LoweringContext, object: &ast::Expr) -> Operand {
         return lower_expr_to_operand(ctx, object);
     }
     match object {
+        ast::Expr::Deref { .. } | ast::Expr::Identifier { .. } => {
+            let handle_expr: &ast::Expr = match object {
+                ast::Expr::Deref { inner, .. } => inner,
+                _ => object,
+            };
+            let MirType::Shared(payload_ty) = infer_expr_type(ctx, handle_expr) else {
+                return lower_expr_to_operand(ctx, object);
+            };
+            let handle = lower_expr_to_operand(ctx, handle_expr);
+            let t = ctx.alloc_temp(*payload_ty);
+            ctx.emit(Instruction::Assign { dest: t, value: RValue::Deref { operand: handle } });
+            Operand::Local(t)
+        }
         ast::Expr::IndexAccess { object: coll, index, .. } => {
             let MirType::Map { value, .. } = infer_expr_type(ctx, coll) else {
                 return lower_expr_to_operand(ctx, object);
@@ -23645,12 +23740,69 @@ fn lower_nested_field_assign(
     field: &str,
     value: Operand,
 ) {
+    // 1.4.1 round 10 (finding 9): a `shared` handle reached through a field
+    // or an element (`o.sh.inn.t = v`, `hs[0].inn.t = v` reach here as
+    // `<handle>.inn = <updated copy>`): write through the handle, as the
+    // identifier and `Deref` cases do. A plain StoreField wrote into the arc
+    // header (Cranelift segfault, LLVM wrong value).
+    if !matches!(object, ast::Expr::Identifier { .. } | ast::Expr::Deref { .. }) {
+        if let MirType::Shared(payload_ty) = infer_expr_type(ctx, object) {
+            if matches!(*payload_ty, MirType::Struct(_)) {
+                let before = ctx.partial_moved_locals.clone();
+                let handle = lower_expr_to_operand(ctx, object);
+                ctx.partial_moved_locals = before;
+                let tmp = ctx.alloc_local(None, *payload_ty, true);
+                ctx.emit(Instruction::Assign {
+                    dest: tmp,
+                    value: RValue::Deref { operand: handle.clone() },
+                });
+                ctx.emit(Instruction::StoreField {
+                    object: Operand::Local(tmp),
+                    field: field.to_string(),
+                    value,
+                });
+                ctx.emit(Instruction::StoreDeref {
+                    ptr: handle,
+                    value: Operand::Local(tmp),
+                });
+                return;
+            }
+        }
+    }
     match object {
         // Base case: `local_var.field = value`. Locals store through directly;
         // anything else (mutable module-level global, const) falls back to the
         // operand lowering this arm always used.
         ast::Expr::Identifier { name, .. } => {
+            // 1.4.1 round 10 (finding 9): the parent of a nested store
+            // through a `shared` handle (`sh.inn.t = v` reaches here as
+            // `sh.inn = <updated copy>`) is the handle itself: write through
+            // it like the `Deref` arm below. A plain StoreField wrote into
+            // the arc header (Cranelift segfault, LLVM wrong value).
             if let Some(obj_local) = find_local_by_name(ctx, name) {
+                if let Some(MirType::Shared(payload_ty)) = ctx
+                    .locals
+                    .iter()
+                    .find(|l| l.id == obj_local)
+                    .map(|l| l.ty.clone())
+                    .filter(|t| matches!(t, MirType::Shared(p) if matches!(**p, MirType::Struct(_))))
+                {
+                    let tmp = ctx.alloc_local(None, *payload_ty, true);
+                    ctx.emit(Instruction::Assign {
+                        dest: tmp,
+                        value: RValue::Deref { operand: Operand::Local(obj_local) },
+                    });
+                    ctx.emit(Instruction::StoreField {
+                        object: Operand::Local(tmp),
+                        field: field.to_string(),
+                        value,
+                    });
+                    ctx.emit(Instruction::StoreDeref {
+                        ptr: Operand::Local(obj_local),
+                        value: Operand::Local(tmp),
+                    });
+                    return;
+                }
                 ctx.emit(Instruction::StoreField {
                     object: Operand::Local(obj_local),
                     field: field.to_string(),

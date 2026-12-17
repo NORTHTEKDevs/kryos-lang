@@ -9961,7 +9961,12 @@ fn field_needs_typed_drop(t: &MirType) -> bool {
             !matches!(e, MirType::Str | MirType::Map { .. }) && mir_type_holds_heap(e)
         }),
         MirType::Array(e, _) => {
-            ty_holds_tuple(e) && !kryos_mir::ir::tuple_array_elem_releasable(e)
+            // `[map<..>]` (any row depth): the untyped element free releases
+            // each map's entries buffer only, leaking its keys and values
+            // (1.4.1 verifier round 10, finding 5: a `shared` struct's
+            // `[map]` field).
+            array_holds_map(t)
+                || ty_holds_tuple(e) && !kryos_mir::ir::tuple_array_elem_releasable(e)
                 || matches!(e.as_ref(), MirType::Array(i, _) if ty_holds_tuple(i))
                 // `kryos_array_free_tuples`' flat kinds name no struct / enum /
                 // closure / nested-tuple element: those tuples take the typed drop.
