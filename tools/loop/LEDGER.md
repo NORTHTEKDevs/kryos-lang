@@ -15441,3 +15441,71 @@ a stateless actor -- cost if wrong: a closure capturing a stateless actor's
 Still open from round 11: findings 2, 3, 4, 6, 7, 8, 9 (all pre-existing).
 Commit: b9cb314b (gate b33 34/34, clippy rc=0, lint 0 HIGH)
 
+
+## 1.4.1 verifier round 11, batch B (2026-12-17)
+
+Fixed (each row RED on the round-6 base build or the pre-fix build, GREEN on
+3 legs, diag 0):
+- Finding 7: a tuple held by a global read (`g.0` through the statement's
+  hold slot) leaked: the hold's `slot = 0` init counted as an escape in
+  `strip_escaping_tuple_drops`, which turned the hold's Drop into a nop. A
+  constant (null placeholder) assignment is no longer an escape. Row
+  lk_tuple_global_read.
+- Finding 6: storing into a container element whose type came from an empty
+  literal (`[[]]`, slot typed `[[i64;0];1]`) released the old element with the
+  literal's type and missed its strings. New `value_ty_has_slot_holes`: when
+  the value's type has holes the slot's declared type fills, the store uses
+  the slot's element type. Row lk_nested_empty_literal_slot.
+- Finding 9 (wider than reported, one level leaked too): a field store through
+  an array element (`a[0].q = mkq()`, `a[0].p.q = ..`) never released the
+  replaced value. `old_place_operand` reads an array element raw
+  (`kryos_array_get`) and `root_owned` walks the index/field chain to its base
+  (an owned local, or a mutable global). Row lk_struct_field_store_via_element.
+- Finding 8: a str field store whose value is a join slot that holds its own
+  reference on every branch (`p.t = if c { a + b } else { c + d }`) released
+  conditionally and leaked; `own::slot_fact` now makes it unconditional, and an
+  index read (retained by the read) is owned too. Row lk_str_field_same_handle.
+- Finding 2 / 3: a struct field alias of a call result (`mkp(s).q`) kept the
+  whole call result alive when the alias was stored into a global, a struct
+  literal, a container slot two levels down, coerced to an owning `dyn`, or
+  used as an enum payload. `struct_alias_lent_only` accepts a struct literal
+  field (retained), an owning MakeTraitObject, and instructions that do not
+  touch the alias (the store's DropIfNe); a global assignment of a Field
+  rvalue shares; an enum payload that is a temporary's struct field is shared
+  (`suppress_enum_field_arg_drops`). Rows lk_call_root_field_store,
+  lk_call_root_depth2_store, lk_dyn_field_read_root.
+- Finding 4: call-rooted chains through @copy / enum / Option fields leaked the
+  whole call result: `let c = mkr(s).p.c`, `let e = mkr(s).p.e`,
+  `etxt(mkr(s).p.e)`, `let o = mkr(s).p.o`, `match mkr(s).p.e { .. }`.
+  `struct_alias_lent_only` now accepts enum aliases and a NAMED alias the
+  `let` shared; a `match` on a field chain off a call binds the call result to
+  a hidden owned local (`__mroot_N`, released at fall-through like
+  `__msubj`, with the scope on an exit), which also fixes an arm that
+  `return`s (found while fixing: it leaked the whole call result, also on the
+  base build). Rows lk_call_chain_field_kinds, lk_call_root_match_exit.
+
+Ruling: a value whose type has holes (an empty literal's `[i64;0]`) is
+released with the slot's declared element type -- the slot type is what the
+value is coerced to on store -- cost if wrong: a release typed wider than the
+value would walk fields that are not there (would show as a crash in
+lk_nested_empty_literal_slot / zero_holes, both green).
+Ruling: a str field store releases the old value unconditionally when the new
+value is a join slot every branch gave its own reference (`own::slot_fact`)
+-- cost if wrong: a branch that aliased the old value would free it
+(use-after-free); slot_fact only answers Some(true) for slots every branch
+filled with an owned reference.
+Ruling: an owning MakeTraitObject (owns_data) and a non-@copy struct literal
+retain a struct field alias, so they only lend the call result -- cost if
+wrong: the dyn / literal would read a freed struct (diag would show it; the
+rows and zero_holes are clean).
+Ruling: a match subject that is a field chain off a call is lowered as
+`let __mroot = <call>; match __mroot.<chain>` -- the same code the
+user-written form takes -- cost if wrong: the call result lives until the
+match's fall-through instead of the statement's end (no observable change;
+match results own their references by the join rule).
+Ruling: `match_pin_lent_only` accepts the `__match_subj_` pin only when every
+use of it in the function is a tag read or a payload read whose binding is
+copy-typed or retained / shared -- cost if wrong: a payload read without its
+own reference outliving the root (diag-clean on every probe).
+
+Commit: 2cd3a834 (gate b35 34/34 rc=0, docs gates rc=0 after CHANGELOG)
