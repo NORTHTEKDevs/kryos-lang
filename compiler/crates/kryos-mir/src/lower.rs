@@ -5297,6 +5297,52 @@ fn holds_empty_literal(e: &ast::Expr) -> bool {
     }
 }
 
+/// 1.4.1 round 11 (finding 6): is `val` (a stored value's inferred type) the
+/// container slot's type `slot` with inference holes? A hole is an `i64`
+/// where the slot holds a heap value (what an empty literal at any depth
+/// infers: `[[]]` is `[[i64]]`, `{"a": []}` is `map<str, [i64]>`, also as an
+/// `if` / `match` value), or another instance of the slot's generic struct /
+/// enum. `Some(true)`: holes found, the slot's type describes the value (the
+/// replaced element is released by it; typed by the value, its inner strings
+/// leaked). `Some(false)`: same type. `None`: not the slot's shape.
+fn value_ty_has_slot_holes(ctx: &LoweringContext, val: &MirType, slot: &MirType) -> Option<bool> {
+    if val == slot {
+        return Some(false);
+    }
+    let heap = |t: &MirType| {
+        matches!(
+            t,
+            MirType::Str
+                | MirType::Array(..)
+                | MirType::Map { .. }
+                | MirType::Tuple(_)
+                | MirType::Struct(_)
+                | MirType::Enum(_)
+        )
+    };
+    match (val, slot) {
+        (MirType::I64, s) if heap(s) => Some(true),
+        (MirType::Array(v, _), MirType::Array(s, _)) => value_ty_has_slot_holes(ctx, v, s),
+        (MirType::Map { key: vk, value: vv }, MirType::Map { key: sk, value: sv }) => {
+            let k = value_ty_has_slot_holes(ctx, vk, sk)?;
+            Some(value_ty_has_slot_holes(ctx, vv, sv)? || k)
+        }
+        (MirType::Tuple(vs), MirType::Tuple(ss)) if vs.len() == ss.len() => {
+            let mut hole = false;
+            for (v, s) in vs.iter().zip(ss) {
+                hole |= value_ty_has_slot_holes(ctx, v, s)?;
+            }
+            Some(hole)
+        }
+        (MirType::Struct(v), MirType::Struct(s)) | (MirType::Enum(v), MirType::Enum(s))
+            if mono_base_name(ctx, v) == mono_base_name(ctx, s) && v.contains("___") && s.contains("___") =>
+        {
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
 /// Is the value stored into an owned global a user function's / closure's
 /// result (directly, or through an unnamed temp)? Its reference is its own and
 /// may be the box the slot already holds (the callee returned its argument).
@@ -7807,9 +7853,58 @@ fn drop_branch_block_temps(
 /// the window is a share (its own owner), a further read of a non-struct
 /// field (retained by the read), or a further struct/enum field read that is
 /// itself lent only (`mkr(s).p.name`, `len(mkp(s).q.t)`).
-fn struct_alias_lent_only(ctx: &LoweringContext, insts: &[Instruction], dest: LocalId, depth: u32) -> bool {
-    let Some(MirType::Struct(sn)) = ctx.locals.iter().find(|l| l.id == dest && l.name.is_none()).map(|l| &l.ty) else {
+/// A match pins its enum scrutinee in a borrowed temp (`pin = src`) and reads
+/// it in the arm blocks, which a statement window does not see. The pin only
+/// lends `src` when every use of it, in any block, is a tag read or a payload
+/// read whose binding is copy-typed or takes its own reference (the arm's
+/// `kryos_string_retain_opt` / share of the bound payload).
+fn match_pin_lent_only(ctx: &LoweringContext, pin: LocalId) -> bool {
+    let all: Vec<&[Instruction]> = ctx
+        .blocks
+        .iter()
+        .map(|b| b.instructions.as_slice())
+        .chain(std::iter::once(ctx.current_instructions.as_slice()))
+        .collect();
+    if ctx.blocks.iter().any(|b| terminator_mentions_local(&b.terminator, pin)) {
         return false;
+    }
+    let is_pin = |op: &Operand| matches!(op, Operand::Local(l) if *l == pin);
+    all.iter().all(|insts| {
+        insts.iter().all(|i| {
+            if !instruction_mentions_local(i, pin) {
+                return true;
+            }
+            match i {
+                Instruction::Assign { dest, .. } if *dest == pin => true,
+                Instruction::Assign { value: RValue::EnumTag { operand }, .. } => is_pin(operand),
+                Instruction::Assign { dest: p, value: RValue::EnumPayload { operand, .. } } if is_pin(operand) => {
+                    let pty = ctx.locals.iter().find(|l| l.id == *p).map(|l| l.ty.clone());
+                    pty.is_some_and(|t| is_copy_type(ctx, &t))
+                        || insts.iter().any(|j| {
+                            matches!(j, Instruction::Assign { value: RValue::Call { func, args }, .. }
+                                if args.len() == 1
+                                    && matches!(&args[0], Operand::Local(a) if a == p)
+                                    && (func == STRUCT_SHARE_FN || func.ends_with("_retain_opt")))
+                        })
+                }
+                _ => false,
+            }
+        })
+    })
+}
+
+fn struct_alias_lent_only(ctx: &LoweringContext, insts: &[Instruction], dest: LocalId, depth: u32) -> bool {
+    // 1.4.1 round 11 (finding 4): an enum alias (`etxt(mkr(s).p.e)`) lends
+    // like a struct one, and a NAMED alias the `let` shared (`let c =
+    // mkr(s).p.c`, `let o = mkr(s).p.o`) owns its own reference; rejecting
+    // both kept and leaked the whole call result.
+    let Some(dl) = ctx.locals.iter().find(|l| l.id == dest) else {
+        return false;
+    };
+    let sn = match &dl.ty {
+        MirType::Struct(sn) => Some(sn.clone()),
+        t @ MirType::Enum(_) if is_owned_enum_ty(ctx, t) => None,
+        _ => return false,
     };
     if depth > 16 {
         return false;
@@ -7822,6 +7917,10 @@ fn struct_alias_lent_only(ctx: &LoweringContext, insts: &[Instruction], dest: Lo
     }) {
         return true;
     }
+    if dl.name.is_some() {
+        return false;
+    }
+    let owned_struct = sn.as_ref().is_some_and(|n| is_owned_struct_ty(ctx, &MirType::Struct(n.clone())));
     insts.iter().all(|i| match i {
         Instruction::Assign { dest: d2, value } => {
             if *d2 == dest {
@@ -7837,22 +7936,56 @@ fn struct_alias_lent_only(ctx: &LoweringContext, insts: &[Instruction], dest: Lo
                         || (ctx.user_fn_names.contains(func) && !ctx.builtin_fn_names.contains(func))
                 }
                 RValue::Field { object, field } if is_dest(object) => {
-                    let fty = ctx
-                        .struct_defs
-                        .get(sn.as_str())
+                    let fty = sn
+                        .as_ref()
+                        .and_then(|sn| ctx.struct_defs.get(sn.as_str()))
                         .and_then(|fs| fs.iter().find(|(n, _)| n == field).map(|(_, t)| t));
                     match fty {
-                        Some(MirType::Struct(_)) => struct_alias_lent_only(ctx, insts, *d2, depth + 1),
-                        Some(MirType::Enum(_)) | None => false,
+                        Some(MirType::Struct(_)) | Some(MirType::Enum(_)) => {
+                            struct_alias_lent_only(ctx, insts, *d2, depth + 1)
+                        }
+                        None => false,
                         Some(_) => true,
                     }
+                }
+                // 1.4.1 round 11 (finding 2): a non-@copy struct literal takes
+                // its own owner of a shareable struct field (Cranelift
+                // kryos_struct_retain, LLVM emit_struct_share), the same rule
+                // the candidate walk applies (`H { q: mkp(s).q }` leaked the
+                // whole call result and the field it shared).
+                RValue::Struct { name, fields } if fields.iter().any(|(_, op)| is_dest(op)) => {
+                    !ctx.copy_structs.contains(name.as_str()) && owned_struct
+                }
+                // 1.4.1 round 11 (finding 3): a trait object that owns its data
+                // retains the struct box and releases it from its own drop hook
+                // (both backends), so coercing the alias to `dyn` only lends it
+                // (`dynt(mkp(s).q)`, `dynt(r.p.q)` leaked the root whole).
+                RValue::MakeTraitObject { value, owns_data, .. } if is_dest(value) => {
+                    *owns_data && owned_struct
+                }
+                // 1.4.1 round 11 (finding 4): `match mkr(s).p.e { .. }` pins
+                // the alias; the pin's arm reads take their own references.
+                RValue::Use(op) if is_dest(op) => {
+                    sn.is_none()
+                        && ctx.borrowed_locals.contains(&d2.0)
+                        && ctx.locals.iter().any(|l| {
+                            l.id == *d2 && l.name.as_deref().is_some_and(|n| n.starts_with("__match_subj_"))
+                        })
+                        && match_pin_lent_only(ctx, *d2)
                 }
                 other => !rvalue_mentions_local(other, dest),
             }
         }
         Instruction::Drop { local } => *local != dest,
         Instruction::Nop | Instruction::DebugLine(_) => true,
-        _ => false,
+        // 1.4.1 round 11 (finding 2): an instruction that does not touch the
+        // alias does not lend it (the container store's `DropIfNe` of
+        // `a[0] = mkr(s).p.q`); rejecting every one kept and leaked the whole
+        // call result whenever the stored field sat two levels down.
+        other => {
+            let (defs, uses) = crate::liveness::inst_defs_uses(other);
+            !defs.iter().chain(uses.iter()).any(|l| *l == dest)
+        }
     })
 }
 
@@ -9924,11 +10057,18 @@ fn strip_escaping_tuple_drops(
                     continue;
                 }
                 Instruction::Assign { dest, value } => {
+                    // A constant is the null placeholder (a global hold's slot
+                    // starts at 0, round 11 finding 7): it aliases nothing, so
+                    // it is no escape. As one it stripped the hold's release
+                    // and every statement reading a tuple global leaked it.
                     if tuples.contains(&dest.0)
                         && !kept_old_reads.contains(&dest.0)
                         && !matches!(
                             value,
-                            RValue::Tuple(_) | RValue::Call { .. } | RValue::CallIndirect { .. }
+                            RValue::Tuple(_)
+                                | RValue::Call { .. }
+                                | RValue::CallIndirect { .. }
+                                | RValue::Use(Operand::Constant(_))
                         )
                         && !matches!(value, RValue::Use(Operand::Local(p)) if fresh_moved.contains(&p.0))
                     {
@@ -11572,7 +11712,13 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                         // any other bare read of an existing value (a map
                                         // element, a named local) is the same alias.
                                         || matches!(&rvalue, RValue::Use(Operand::Local(src))
-                                            if !global_use_is_fresh(ctx, *src)));
+                                            if !global_use_is_fresh(ctx, *src))
+                                        // 1.4.1 round 11 (finding 2): a field read
+                                        // lowered in place (`GQ = mkp(s).q`) is an
+                                        // alias into its struct; moved in, the call
+                                        // result it came from could not be released
+                                        // and leaked whole on every store.
+                                        || matches!(&rvalue, RValue::Field { .. }));
                                 // A call's result always carries a reference of its own,
                                 // but it may be the very value the slot already holds (a
                                 // callee that returns its argument: `G = id(G)`), so the
@@ -12407,6 +12553,15 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 {
                                     (**elem).clone()
                                 }
+                                // Round 11 (finding 6): any value whose type is
+                                // the slot's with inference holes (`a[0] = [[]]`
+                                // on `[[[str]]]`, `m[k] = {"a": []}`, an `if`
+                                // value `Some([])`, `Bx { v: [] }`).
+                                (_, MirType::Array(elem, _) | MirType::Map { value: elem, .. })
+                                    if value_ty_has_slot_holes(ctx, &val_ty, elem) == Some(true) =>
+                                {
+                                    (**elem).clone()
+                                }
                                 _ => val_ty,
                             };
                             retype_fresh_generic_variant(ctx, &val_op, &val_ty);
@@ -13027,14 +13182,26 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 // value, read raw by `old_place_operand`, so
                                 // the replaced field value is released like a
                                 // local struct's (1.4.1 leak map_entry_field_store).
+                                // 1.4.1 round 11 (finding 9): an array element
+                                // too, and a chain of index / field accesses
+                                // (`a[0][0].q`, `mm["a"]["p"].q`, `s.items[0].q`,
+                                // `G[0].q`) down to a binding this function owns
+                                // or a mutable global: the element's box owns
+                                // its field (the replaced value leaked).
                                 ast::Expr::IndexAccess { object: coll, .. }
-                                    if matches!(infer_expr_type(ctx, coll), MirType::Map { .. }) =>
+                                    if matches!(infer_expr_type(ctx, coll), MirType::Map { .. } | MirType::Array(..)) =>
                                 {
-                                    match coll.as_ref() {
-                                        ast::Expr::Identifier { name, .. } => find_local_by_name(ctx, name)
-                                            .is_some_and(|l| {
-                                                !ctx.borrowed_locals.contains(&l.0) && !ctx.param_locals.contains(&l.0)
-                                            }),
+                                    let mut base = coll.as_ref();
+                                    while let ast::Expr::IndexAccess { object: o, .. }
+                                    | ast::Expr::FieldAccess { object: o, .. } = base
+                                    {
+                                        base = o.as_ref();
+                                    }
+                                    match base {
+                                        ast::Expr::Identifier { name, .. } => match find_local_by_name(ctx, name) {
+                                            Some(l) => !ctx.borrowed_locals.contains(&l.0) && !ctx.param_locals.contains(&l.0),
+                                            None => ctx.mutable_globals.contains_key(name.as_str()),
+                                        },
                                         _ => false,
                                     }
                                 }
@@ -13143,11 +13310,24 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     {
                                         return true;
                                     }
+                                    // 1.4.1 round 11 (finding 8): a join slot
+                                    // (`w.s = if c { w.s } else { "x" }`, a
+                                    // `match`) the ownership model records as
+                                    // owned took a reference of its own in every
+                                    // branch; the same-handle store kept both.
+                                    if matches!(field_ty, MirType::Str)
+                                        && own::slot_fact(ctx, &Operand::Local(t)) == Some(true)
+                                    {
+                                        return true;
+                                    }
                                     let def = ctx.current_instructions.iter().rev().find_map(|i| match i {
                                         Instruction::Assign { dest, value } if *dest == t => Some(value),
                                         _ => None,
                                     });
                                     match def {
+                                        // An element read takes its own reference
+                                        // (`w.s = xs[0]` with `xs = [w.s]`).
+                                        Some(RValue::Index { .. }) => return matches!(field_ty, MirType::Str),
                                         Some(RValue::Use(Operand::Local(next))) => t = *next,
                                         Some(RValue::StringConcat(_)) => return true,
                                         Some(RValue::Call { .. }) => return matches!(field_ty, MirType::Str),
@@ -17868,6 +18048,40 @@ fn lower_match(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::Matc
             }
         }
     }
+    // 1.4.1 round 11 (finding 4): a field chain off a call (`match mkr(s).p.o
+    // { .. }`) only borrows the call result, which nothing released on an arm
+    // that leaves the match (`Some(i) => { return i.t }` leaked it whole). The
+    // call result is bound like `let q = mkr(s)` and the match runs on `q.p.o`:
+    // an exit releases it with the scope's locals, the fall-through here (the
+    // same rule as `__msubj` above).
+    if let Some(base) = call_field_chain_base(subject) {
+        let bty = infer_expr_type(ctx, base);
+        if !is_copy_type(ctx, &bty) && is_owned_value_ty(ctx, &bty) && !is_variant_expr(ctx, subject) {
+            let mr = format!("__mroot_{}", ctx.locals.len());
+            let bspan = base.span();
+            let let_span = ast::Span { start: bspan.start, end: bspan.start, ..bspan };
+            lower_stmt(
+                ctx,
+                &ast::Stmt::Let {
+                    name: mr.clone(),
+                    mutable: false,
+                    ty: None,
+                    value: Some(base.clone()),
+                    pattern: None,
+                    span: let_span,
+                },
+            );
+            if let Some(root) = find_local_by_name(ctx, &mr) {
+                let rooted = replace_chain_base(subject, &ast::Expr::Identifier { name: mr, span: bspan });
+                let result = lower_match(ctx, &rooted, arms);
+                drop_tag(ctx, "match-subject-temp");
+                ctx.emit(Instruction::Drop { local: root });
+                ctx.dropped_locals.insert(root.0);
+                ctx.hidden_locals.insert(root.0);
+                return result;
+            }
+        }
+    }
     let fresh = matches!(
         subject,
         ast::Expr::FnCall { .. } | ast::Expr::MethodCall { .. } | ast::Expr::StaticMethodCall { .. }
@@ -18108,6 +18322,29 @@ fn lower_match(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::Matc
         }
     }
     lower_match_inner(ctx, subject, arms)
+}
+
+/// The call at the base of a field chain (`mkr(s)` of `mkr(s).p.e`), if any.
+fn call_field_chain_base(e: &ast::Expr) -> Option<&ast::Expr> {
+    let ast::Expr::FieldAccess { object, .. } = e else { return None };
+    let mut cur: &ast::Expr = object;
+    while let ast::Expr::FieldAccess { object, .. } = cur {
+        cur = object;
+    }
+    matches!(cur, ast::Expr::FnCall { .. } | ast::Expr::MethodCall { .. } | ast::Expr::StaticMethodCall { .. })
+        .then_some(cur)
+}
+
+/// `e`'s field chain with its base replaced by `base`.
+fn replace_chain_base(e: &ast::Expr, base: &ast::Expr) -> ast::Expr {
+    match e {
+        ast::Expr::FieldAccess { object, field, span } => ast::Expr::FieldAccess {
+            object: Box::new(replace_chain_base(object, base)),
+            field: field.clone(),
+            span: *span,
+        },
+        _ => base.clone(),
+    }
 }
 
 /// `lower_match_arms`, whose result slot every arm hands a reference of its
@@ -23859,7 +24096,11 @@ fn old_place_operand(ctx: &mut LoweringContext, object: &ast::Expr) -> Operand {
     }
     fn on_map_entry(ctx: &mut LoweringContext, e: &ast::Expr) -> bool {
         match e {
-            ast::Expr::IndexAccess { object: coll, .. } => matches!(infer_expr_type(ctx, coll), MirType::Map { .. }),
+            // 1.4.1 round 11 (finding 9): an array element too (`a[0].q = v`,
+            // `a[0][0].q = v`): the raw box the store writes into.
+            ast::Expr::IndexAccess { object: coll, .. } => {
+                matches!(infer_expr_type(ctx, coll), MirType::Map { .. } | MirType::Array(..))
+            }
             ast::Expr::FieldAccess { object: inner, .. } => {
                 let it = infer_expr_type(ctx, inner);
                 (matches!(it, MirType::Struct(_)) || shared_struct(&it)) && on_map_entry(ctx, inner)
@@ -23891,12 +24132,16 @@ fn old_place_operand(ctx: &mut LoweringContext, object: &ast::Expr) -> Operand {
             Operand::Local(t)
         }
         ast::Expr::IndexAccess { object: coll, index, .. } => {
-            let MirType::Map { value, .. } = infer_expr_type(ctx, coll) else {
-                return lower_expr_to_operand(ctx, object);
+            let (value, get_fn) = match infer_expr_type(ctx, coll) {
+                MirType::Map { value, .. } => {
+                    let f = if infer_expr_type(ctx, index) == MirType::Str { "kryos_map_get_str" } else { "kryos_map_get" };
+                    (value, f)
+                }
+                MirType::Array(elem, _) => (elem, "kryos_array_get"),
+                _ => return lower_expr_to_operand(ctx, object),
             };
             let map_op = lower_expr_to_operand(ctx, coll);
             let key_op = lower_expr_to_operand(ctx, index);
-            let get_fn = if infer_expr_type(ctx, index) == MirType::Str { "kryos_map_get_str" } else { "kryos_map_get" };
             let t = ctx.alloc_temp(*value);
             ctx.emit(Instruction::Assign {
                 dest: t,
@@ -30161,6 +30406,17 @@ fn suppress_enum_field_arg_drops(
         } else if rooted && is_owned_value_ty(ctx, &lty) {
             rooted_shares.push(*l);
         } else if (matches!(a, ast::Expr::FieldAccess { .. }) && !rooted || map_tuple) && is_owned_tuple_ty(ctx, &lty) {
+            emit_value_share(ctx, *l);
+        } else if matches!(a, ast::Expr::FieldAccess { .. })
+            && !rooted
+            && !is_variant_expr(ctx, a)
+            && is_owned_struct_ty(ctx, &lty)
+        {
+            // 1.4.1 round 11 (finding 2): a struct field of a temporary
+            // (`Some(mkp(s).q)`) takes its own owner; the share is what lets
+            // the statement-end pass release the temporary
+            // (`struct_alias_lent_only`). Moved in unshared, the whole call
+            // result leaked.
             emit_value_share(ctx, *l);
         } else if !is_copy_type(ctx, &lty) {
             moved_read = true;

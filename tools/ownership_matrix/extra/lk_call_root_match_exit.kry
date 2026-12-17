@@ -1,0 +1,107 @@
+// 1.4.1 round 11 finding 4: a match on a field chain off a call result,
+// with an arm that returns (the call result leaked whole) and a payload
+// bound as the match value.
+use std::option::{Option, Some, None}
+struct In {
+    t: str,
+    xs: [str],
+}
+@copy
+struct Cp {
+    t: str,
+    n: i64,
+}
+enum E {
+    A(str),
+    B(In),
+}
+struct P {
+    sh: shared In,
+    c: Cp,
+    e: E,
+    m: map<str, In>,
+    f: fn() -> str,
+    o: Option<In>,
+}
+struct R {
+    p: P,
+}
+fn chk(a: str, b: str) -> i64 {
+    if a == b {
+        return 0
+    }
+    return 1000000
+}
+fn mkr(s: str) -> R {
+    let k = "f" + s
+    return R { p: P { sh: shared(In { t: "h" + s, xs: ["x" + s] }), c: Cp { t: "c" + s, n: 1 }, e: E.B(In { t: "e" + s, xs: ["ex" + s] }), m: {"k": In { t: "m" + s, xs: ["mx" + s] }}, f: || k + "!", o: Some(In { t: "o" + s, xs: [] }) } }
+}
+fn junk() -> i64 {
+    let a = mkr("ZZZZZZ")
+    let b = mkr("WWWWWW")
+    return chk(a.p.sh.t, "hZZZZZZ") + chk(b.p.c.t, "cWWWWWW")
+}
+fn etxt(e: E) -> str {
+    match e {
+        E.A(x) => return x,
+        E.B(i) => return i.t + i.xs[0],
+    }
+}
+fn pick(s: str) -> In {
+    let r = match mkr(s).p.e {
+        E.A(x) => In { t: x, xs: [] },
+        E.B(i) => i,
+    }
+    return r
+}
+fn early(s: str) -> str {
+    match mkr(s).p.o {
+        Some(i) => {
+            return i.t + "!"
+        }
+        None() => {
+            return "n"
+        }
+    }
+    return "z"
+}
+fn early_n(s: str) -> i64 {
+    match mkr(s).p.c.n {
+        1 => {
+            return len(mkr(s).p.c.t)
+        }
+        _ => {
+            return 100
+        }
+    }
+    return 1000
+}
+fn run(mode: i64, s: str) -> i64 {
+    let mut acc = 0
+    if mode == 1 {
+        let r = pick(s)
+        acc = acc + chk(r.t, "e" + s) + chk(r.xs[0], "ex" + s) + len(r.t)
+    } elif mode == 2 {
+        let t = early(s)
+        acc = acc + chk(t, "o" + s + "!") + len(t)
+    } elif mode == 3 {
+        acc = acc + early_n(s)
+    }
+    return acc
+}
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut mode = 1
+    while mode <= 3 {
+        let mut i = 0
+        while i < n {
+            acc = acc + run(mode, to_string(i % 7))
+            i = i + 1
+        }
+        mode = mode + 1
+    }
+    println(to_string(acc))
+}

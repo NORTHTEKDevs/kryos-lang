@@ -1,0 +1,70 @@
+// 1.4.1 round 11 (finding 8): a str field re-stored with its own handle
+// through a value that took a reference of its own (an `if` / `match`
+// branch, an element read) kept both references: the release of the old
+// value was skipped as "same handle" (one string per store).
+struct W {
+    s: str,
+}
+fn chk(a: str, b: str) -> i64 {
+    if a == b {
+        return 1
+    }
+    return 1000000
+}
+fn run(mode: i64, s: str) -> i64 {
+    let base = "ab" + s
+    if mode == 1 {
+        let mut w = W { s: "ab" + s }
+        w.s = if len(s) > 0 { w.s } else { "x" }
+        return chk(w.s, base)
+    } elif mode == 2 {
+        let mut w = W { s: "ab" + s }
+        w.s = match len(s) {
+            1 => w.s,
+            _ => "y",
+        }
+        return chk(w.s, base)
+    } elif mode == 3 {
+        let mut w = W { s: "ab" + s }
+        w.s = [w.s][0]
+        return chk(w.s, base)
+    } elif mode == 4 {
+        let mut w = W { s: "ab" + s }
+        let xs = [w.s, "q"]
+        w.s = xs[0]
+        return chk(w.s, base) + chk(xs[0], base)
+    } elif mode == 5 {
+        // mixed join: a branch stores a named local
+        let mut w = W { s: "ab" + s }
+        let t = "cd" + s
+        w.s = if len(s) > 5 { t } else { w.s }
+        return chk(w.s, base) + chk(t, "cd" + s)
+    } elif mode == 6 {
+        // the branch that is not the same handle
+        let mut w = W { s: "ab" + s }
+        let xs = ["ef" + s]
+        w.s = if len(s) > 5 { w.s } else { xs[0] }
+        return chk(w.s, "ef" + s) + chk(xs[0], "ef" + s)
+    } elif mode == 7 {
+        // the literal the field already holds
+        let mut w = W { s: "x" }
+        w.s = if len(s) > 5 { w.s } else { "x" }
+        return chk(w.s, "x")
+    }
+    return 0
+}
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut mode = 1
+    while mode <= 7 {
+        let mut i = 0
+        while i < n {
+            acc = acc + run(mode, to_string(i % 7))
+            i = i + 1
+        }
+        mode = mode + 1
+    }
+    println(to_string(acc))
+}

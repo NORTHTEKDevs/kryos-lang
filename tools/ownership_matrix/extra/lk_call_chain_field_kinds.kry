@@ -1,0 +1,118 @@
+// 1.4.1 round 11 (finding 4): a `shared`, @copy, enum, map, closure or
+// Option field read off a call chain (`mkr(s).p.e`), bound, passed or
+// matched on: the call result leaked whole on every read. `junk()` reuses
+// freed memory, so a premature free shows as a wrong value.
+use std::option::{Option, Some, None}
+struct In {
+    t: str,
+    xs: [str],
+}
+@copy
+struct Cp {
+    t: str,
+    n: i64,
+}
+enum E {
+    A(str),
+    B(In),
+}
+struct P {
+    sh: shared In,
+    c: Cp,
+    e: E,
+    m: map<str, In>,
+    f: fn() -> str,
+    o: Option<In>,
+}
+struct R {
+    p: P,
+}
+fn chk(a: str, b: str) -> i64 {
+    if a == b {
+        return 0
+    }
+    return 1000000
+}
+fn mkr(s: str) -> R {
+    let k = "f" + s
+    return R { p: P { sh: shared(In { t: "h" + s, xs: ["x" + s] }), c: Cp { t: "c" + s, n: 1 }, e: E.B(In { t: "e" + s, xs: ["ex" + s] }), m: {"k": In { t: "m" + s, xs: ["mx" + s] }}, f: || k + "!", o: Some(In { t: "o" + s, xs: [] }) } }
+}
+fn junk() -> i64 {
+    let a = mkr("ZZZZZZ")
+    let b = mkr("WWWWWW")
+    return chk(a.p.sh.t, "hZZZZZZ") + chk(b.p.c.t, "cWWWWWW")
+}
+fn etxt(e: E) -> str {
+    match e {
+        E.A(x) => return x,
+        E.B(i) => return i.t + i.xs[0],
+    }
+}
+fn run(mode: i64, s: str) -> i64 {
+    let mut acc = 0
+    if mode == 1 {
+        let h = mkr(s).p.sh
+        acc = acc + junk()
+        acc = acc + chk(h.t, "h" + s) + chk(h.xs[0], "x" + s)
+    } elif mode == 2 {
+        let t = mkr(s).p.sh.t
+        let n = len(mkr(s).p.sh.xs)
+        acc = acc + junk() + chk(t, "h" + s) + n
+    } elif mode == 3 {
+        let c = mkr(s).p.c
+        let t = mkr(s).p.c.t
+        acc = acc + junk() + chk(c.t, "c" + s) + chk(t, "c" + s)
+    } elif mode == 4 {
+        let e = mkr(s).p.e
+        let t = etxt(mkr(s).p.e)
+        acc = acc + junk() + chk(etxt(e), "e" + s + "ex" + s) + chk(t, "e" + s + "ex" + s)
+    } elif mode == 5 {
+        let i = mkr(s).p.m["k"]
+        let t = mkr(s).p.m["k"].t
+        acc = acc + junk() + chk(i.xs[0], "mx" + s) + chk(t, "m" + s)
+    } elif mode == 6 {
+        let f = mkr(s).p.f
+        acc = acc + junk() + chk(f(), "f" + s + "!")
+    } elif mode == 7 {
+        let o = mkr(s).p.o
+        acc = acc + junk()
+        match o {
+            Some(i) => {
+                acc = acc + chk(i.t, "o" + s)
+            }
+            None() => {
+                acc = acc + 5000000
+            }
+        }
+    } elif mode == 8 {
+        match mkr(s).p.e {
+            E.A(x) => {
+                acc = acc + 5000000
+            }
+            E.B(i) => {
+                acc = acc + junk() + chk(i.t, "e" + s) + chk(i.xs[0], "ex" + s)
+            }
+        }
+    } elif mode == 9 {
+        let mut h = mkr("o").p.sh
+        h = mkr(s).p.sh
+        acc = acc + junk() + chk(h.t, "h" + s)
+    }
+    return acc
+}
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut mode = 1
+    while mode <= 9 {
+        let mut i = 0
+        while i < n {
+            acc = acc + run(mode, to_string(i % 7))
+            i = i + 1
+        }
+        mode = mode + 1
+    }
+    println(to_string(acc))
+}

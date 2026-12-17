@@ -119,6 +119,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Verifier round 11: a store through a `shared` handle reached by a field or a
   map value (`sh.sub.inn.t = v`, `ms["a"].inn.t = v`) writes the shared value.
   It crashed or wrote a copy. Pinned by `lk_shared_nested_store_via_field`.
+- Verifier round 11: a field chain rooted at a call's result releases that
+  result when the field it reads is stored into a global, a struct literal or a
+  container slot (`g = mkp(s).q`, `H { q: mkp(s).q }`, `a[0] = mkr(s).p.q`),
+  coerced to a `dyn`, used as an enum payload (`Some(mkp(s).q)`), bound from a
+  `@copy`, enum or `Option` field (`let c = mkr(s).p.c`, `let o = mkr(s).p.o`),
+  passed to a function (`etxt(mkr(s).p.e)`) or matched on (`match mkr(s).p.e {
+  .. }`, also when an arm returns). Each leaked the whole call result. A field
+  store through an array element (`a[0].q = mkq()`) releases the replaced
+  value. A `str` field store whose value comes from an `if` / `match` releases
+  the old string on every path. A container element whose type came from an
+  empty literal (`[[]]`) is released with all of its strings when overwritten.
+  A tuple read through a global (`g.0`) is released after the statement.
+  Pinned by `lk_call_root_field_store`, `lk_call_root_depth2_store`,
+  `lk_dyn_field_read_root`, `lk_call_chain_field_kinds`,
+  `lk_call_root_match_exit`, `lk_struct_field_store_via_element`,
+  `lk_str_field_same_handle`, `lk_nested_empty_literal_slot` and
+  `lk_tuple_global_read`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.
