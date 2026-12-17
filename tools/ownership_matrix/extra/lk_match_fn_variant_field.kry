@@ -1,0 +1,84 @@
+// 1.4.1 verifier round 12: a match on an enum field whose enum has a closure
+// variant (`match r.p.f`, `match mkr(s).p.f`) leaked the whole struct on
+// every path: the subject was not pinned, so the arm value was taken as an
+// alias of the struct and the struct was never released. The closure payload
+// is also returned, stored and called after the struct is gone.
+enum F {
+    S(str),
+    L(fn() -> str),
+}
+
+struct P {
+    f: F,
+    t: str,
+}
+
+struct R {
+    p: P,
+}
+
+fn mkr(s: str, lam: bool) -> R {
+    if lam {
+        let k = "k" + s
+        return R { p: P { f: F.L(|| k + "!"), t: "t" + s } }
+    }
+    return R { p: P { f: F.S("s" + s), t: "t" + s } }
+}
+
+fn val(s: str, lam: bool) -> str {
+    let r = mkr(s, lam)
+    let v = match r.p.f {
+        F.S(x) => x,
+        F.L(g) => g(),
+    }
+    return v
+}
+
+fn early(s: str, lam: bool) -> str {
+    match mkr(s, lam).p.f {
+        F.S(x) => {
+            return x
+        }
+        F.L(g) => {
+            return g()
+        }
+    }
+    return "z"
+}
+
+fn take_fn(s: str) -> fn() -> str {
+    let r = mkr(s, true)
+    match r.p.f {
+        F.L(g) => {
+            return g
+        }
+        F.S(x) => {
+            return || x
+        }
+    }
+    return || "z"
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut kept: [fn() -> str] = []
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        let lam = i % 2 == 0
+        acc = acc + len(val(s, lam)) + len(early(s, lam))
+        let g = take_fn(s)
+        if i < 3 {
+            kept = push(kept, g)
+        }
+        acc = acc + len(g())
+        i = i + 1
+    }
+    for g in kept {
+        acc = acc + len(g())
+    }
+    println(to_string(acc))
+}

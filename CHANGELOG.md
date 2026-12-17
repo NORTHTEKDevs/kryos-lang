@@ -136,6 +136,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `lk_call_root_match_exit`, `lk_struct_field_store_via_element`,
   `lk_str_field_same_handle`, `lk_nested_empty_literal_slot` and
   `lk_tuple_global_read`.
+- Verifier round 12: on release builds, a `throw` inside an arm of a match on
+  an enum field of a one-field struct (`let p = mkp(s); match p.o { .. }`,
+  `match mkp(s).p.o { .. }`) compiles; it was invalid IR. A match whose
+  subject goes through an index (`match r.es[0]`, `match mkr(s).es[0]`,
+  `match mks(s)[0].p.o`, `if let .. = mkr(s).es[0]`) releases what it read
+  when an arm returns. A match on an enum field whose enum has a closure
+  variant releases the struct. In an actor handler, `let old = self.s` on a
+  `str`, array or map state field releases its reference. The `Err` exit of
+  `?` releases a temporary argument of the failing call (`fails("o" + s)?`,
+  `fails(i.t + "!")?`). Pinned by `lk_call_root_match_throw`,
+  `lk_call_root_index_match_exit`, `lk_match_fn_variant_field`,
+  `lk_actor_state_str_let` and `lk_try_exit_call_arg`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.

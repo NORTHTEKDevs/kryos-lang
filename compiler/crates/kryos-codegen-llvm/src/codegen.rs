@@ -8654,7 +8654,7 @@ impl LlvmCodegen {
                     } else if let Some(name) = dest_ty.strip_prefix('%') {
                         self.struct_defs.get(name).and_then(|fs| {
                             if fs.len() == 1 {
-                                fs.first().map(|(_, t)| mir_type_to_llvm(t))
+                                fs.first().map(|(_, t)| self.sig_ty_to_llvm(t))
                             } else {
                                 None
                             }
@@ -12193,11 +12193,14 @@ impl LlvmCodegen {
                     self.emit_line(&format!("  {tmp} = load {to}, ptr {src}"));
                     self.track_type(&tmp, to);
                 } else {
+                    // The field's type as the struct declares it
+                    // (emit_struct_type_decls uses sig_ty_to_llvm): an enum
+                    // field is `{ i64, i64 }` there, not `i64` (1.4.1 round 12).
                     let f0ty = if let Some(name) = to.strip_prefix('%') {
                         self.struct_defs
                             .get(name)
                             .and_then(|fields| fields.first())
-                            .map(|(_, t)| mir_type_to_llvm(t))
+                            .map(|(_, t)| self.sig_ty_to_llvm(t))
                             .unwrap_or_else(|| "i64".to_string())
                     } else {
                         "i64".to_string()

@@ -1,0 +1,81 @@
+// 1.4.1 verifier round 12: the `Err` exit of `?` leaked a temporary argument
+// of the failing user call (`fails("o" + s)?`, `fails(i.t + "!")?` in a match
+// arm), one string per exit; the fall-through path released it. Also a user
+// call with a temporary argument inside a `try` whose callee throws.
+use std::option::{Option, Some, None}
+
+struct In {
+    t: str,
+}
+
+fn fails(t: str) -> Result<str, str> {
+    return Err("E" + t)
+}
+
+fn passes(t: str) -> Result<str, str> {
+    return Ok("P" + t)
+}
+
+fn boom(t: str) -> str {
+    throw "B" + t
+}
+
+fn q_concat(s: str) -> Result<str, str> {
+    let v = fails("o" + s)?
+    return Ok(v)
+}
+
+fn q_ok(s: str) -> Result<str, str> {
+    let v = passes("o" + s)?
+    return Ok(v)
+}
+
+fn q_arm(s: str) -> Result<str, str> {
+    let o = Some(In { t: "i" + s })
+    match o {
+        Some(i) => {
+            let v = fails(i.t + "!")?
+            return Ok(v)
+        }
+        None() => {
+            return Ok("n")
+        }
+    }
+    return Ok("z")
+}
+
+fn t_catch(s: str) -> str {
+    try {
+        let r = boom("c" + s)
+        return r
+    } catch (e) {
+        return e
+    }
+    return "z"
+}
+
+fn len_of(r: Result<str, str>) -> i64 {
+    match r {
+        Ok(v) => {
+            return len(v)
+        }
+        Err(e) => {
+            return len(e)
+        }
+    }
+    return 0
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        acc = acc + len_of(q_concat(s)) + len_of(q_ok(s)) + len_of(q_arm(s)) + len(t_catch(s))
+        i = i + 1
+    }
+    println(to_string(acc))
+}

@@ -7587,10 +7587,38 @@ fn enclosing_stmt_temps(
                         func.as_str(),
                         "kryos_array_concat_owned" | "to_string" | "kryos_string_concat"
                     ),
+                    // A struct field read of a str / array / map: both backends
+                    // retain it (own::rvalue_own), and the fall-through drops it
+                    // (`fails(i.t + "!")?`'s `i.t`, 1.4.1 round 12).
+                    RValue::Field { object: Operand::Local(o), .. } => {
+                        ctx.locals.iter().any(|x| x.id == *o && matches!(x.ty, MirType::Struct(_)))
+                    }
                     _ => false,
                 })
             });
             if !fresh_def {
+                continue;
+            }
+            // A field store's own old-value read (`_4 = x.a` before
+            // `store_field(x.a = ..)`) is released by the store's
+            // `release_if_ne` pair (its FIRST argument): never a temp to drop.
+            let field_def = start_insts[inst_mark..].iter().any(|i| {
+                matches!(i, Instruction::Assign { dest, value: RValue::Field { .. } } if *dest == id)
+            });
+            let store_old = |i: &Instruction| match i {
+                Instruction::DropIfNe { old, .. } => *old == id,
+                Instruction::Assign { value: RValue::Call { func, args }, .. } if func.ends_with("_release_if_ne") => {
+                    matches!(args.first(), Some(Operand::Local(l)) if *l == id)
+                }
+                _ => false,
+            };
+            if field_def
+                && start_insts
+                    .iter()
+                    .chain(later_blocks.iter().flat_map(|b| b.instructions.iter()))
+                    .chain(if si.is_some() { ctx.current_instructions.iter() } else { [].iter() })
+                    .any(store_old)
+            {
                 continue;
             }
             let borrow_only = |i: &Instruction| -> bool {
@@ -7599,7 +7627,15 @@ fn enclosing_stmt_temps(
                 }
                 match i {
                     Instruction::Assign { dest, value } if *dest != id => match value {
-                        RValue::Call { func, .. } => BORROWING_CALL_ARGS.contains(&func.as_str()),
+                        // A user function only borrows a str / array / map
+                        // argument (the caller frees it; the statement-end pass
+                        // releases it right after the call), so the `Err` exit
+                        // of `fails("o" + s)?` releases it too (1.4.1 round 12).
+                        RValue::Call { func, .. } => {
+                            BORROWING_CALL_ARGS.contains(&func.as_str())
+                                || (ctx.user_fn_names.contains(func.as_str())
+                                    && !ctx.builtin_fn_names.contains(func.as_str()))
+                        }
                         RValue::BinOp { .. } => true,
                         _ => false,
                     },
@@ -10610,19 +10646,29 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                 // the binding owns a reference. As a non-owning alias it never
                 // released it -- one leaked string per such `let`. Tuple
                 // element reads are retained the same way.
+                // An actor handler's `self.s` is an ActorStateLoad, a raw
+                // borrow of the state that the binding below retains
+                // (retain_shared_container): the binding owns that reference
+                // like a struct field read's. As a non-owning alias it was
+                // never released, one leaked state string per `let old =
+                // self.s` message (1.4.1 verifier round 12).
+                let actor_state_read = ctx.current_actor.is_some()
+                    && matches!(expr, ast::Expr::FieldAccess { object, .. }
+                        if matches!(object.as_ref(), ast::Expr::Identifier { name, .. } if name == "self"));
                 let owns_heap_read = reads_element
                     && matches!(
                         mir_ty,
                         MirType::Str | MirType::Array(..) | MirType::Map { .. } | MirType::DynTrait(_)
                     )
-                    && !matches!(
-                        expr,
-                        ast::Expr::FieldAccess { object, .. }
-                            if !matches!(
-                                deref_shared_ty(infer_expr_type(ctx, object)),
-                                MirType::Struct(_) | MirType::Tuple(_)
-                            )
-                    );
+                    && (actor_state_read
+                        || !matches!(
+                            expr,
+                            ast::Expr::FieldAccess { object, .. }
+                                if !matches!(
+                                    deref_shared_ty(infer_expr_type(ctx, object)),
+                                    MirType::Struct(_) | MirType::Tuple(_)
+                                )
+                        ));
                 // `let f = fs[i]` of a closure: both backends retain an array
                 // element read of a function value.
                 let owns_fn_read = matches!(mir_ty, MirType::Function { .. })
@@ -17934,8 +17980,9 @@ fn infer_one_arm_type(
 /// True when every payload of every variant of the enum `ty` either is a
 /// scalar or gets its OWN reference at a match payload bind (str/array/map,
 /// an owned struct/enum, a `shared` handle -- the shared-handle pass retains
-/// an alias): a bind of any other payload is a bare alias of the subject, so
-/// the subject must outlive the arm.
+/// an alias, a closure -- the bind takes `kryos_fn_retain`, 1.4.1 round 12):
+/// a bind of any other payload is a bare alias of the subject, so the subject
+/// must outlive the arm.
 fn enum_payloads_own_refs(ctx: &LoweringContext, ty: &MirType) -> bool {
     let MirType::Enum(name) = ty else { return false };
     let Some(variants) = ctx.enum_defs.get(name.as_str()) else { return false };
@@ -17948,6 +17995,7 @@ fn enum_payloads_own_refs(ctx: &LoweringContext, ty: &MirType) -> bool {
                         | MirType::Array(_, _)
                         | MirType::Map { .. }
                         | MirType::Shared(_)
+                        | MirType::Function { .. }
                         | MirType::I8
                         | MirType::I16
                         | MirType::U16
@@ -18078,6 +18126,60 @@ fn lower_match(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::Matc
                 ctx.emit(Instruction::Drop { local: root });
                 ctx.dropped_locals.insert(root.0);
                 ctx.hidden_locals.insert(root.0);
+                return result;
+            }
+        }
+    }
+    // 1.4.1 round 12 (finding 2): a chain that goes through an index
+    // (`match r.es[0]`, `match q[0].p.o`, `match mks(s)[0].p.o`) reads its
+    // object (`r.es`, `q[0].p`) into a temp that takes its own reference; the
+    // statement-end pass releases it on fall-through, but an arm that leaves
+    // the match (`return`) leaked it and everything it holds. The object is
+    // bound like `let es = r.es` and the match runs on `es[0]`, the form that
+    // is already balanced on every path.
+    if let ast::Expr::FieldAccess { object, .. } | ast::Expr::IndexAccess { object, .. } = subject {
+        let mut chain_has_index = matches!(subject, ast::Expr::IndexAccess { .. });
+        let mut cur: &ast::Expr = object;
+        while let ast::Expr::FieldAccess { object: o, .. } | ast::Expr::IndexAccess { object: o, .. } = cur {
+            chain_has_index |= matches!(cur, ast::Expr::IndexAccess { .. });
+            cur = o;
+        }
+        let oty = infer_expr_type(ctx, object);
+        if chain_has_index
+            && !matches!(object.as_ref(), ast::Expr::Identifier { .. })
+            && !is_copy_type(ctx, &oty)
+            && !is_variant_expr(ctx, subject)
+        {
+            let mo = format!("__mobj_{}", ctx.locals.len());
+            let ospan = object.span();
+            let let_span = ast::Span { start: ospan.start, end: ospan.start, ..ospan };
+            lower_stmt(
+                ctx,
+                &ast::Stmt::Let {
+                    name: mo.clone(),
+                    mutable: false,
+                    ty: None,
+                    value: Some(object.as_ref().clone()),
+                    pattern: None,
+                    span: let_span,
+                },
+            );
+            if let Some(obj) = find_local_by_name(ctx, &mo) {
+                let ident = Box::new(ast::Expr::Identifier { name: mo, span: ospan });
+                let rebased = match subject {
+                    ast::Expr::FieldAccess { field, span, .. } => {
+                        ast::Expr::FieldAccess { object: ident, field: field.clone(), span: *span }
+                    }
+                    ast::Expr::IndexAccess { index, span, .. } => {
+                        ast::Expr::IndexAccess { object: ident, index: index.clone(), span: *span }
+                    }
+                    _ => unreachable!(),
+                };
+                let result = lower_match(ctx, &rebased, arms);
+                drop_tag(ctx, "match-subject-temp");
+                ctx.emit(Instruction::Drop { local: obj });
+                ctx.dropped_locals.insert(obj.0);
+                ctx.hidden_locals.insert(obj.0);
                 return result;
             }
         }
@@ -18324,23 +18426,32 @@ fn lower_match(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::Matc
     lower_match_inner(ctx, subject, arms)
 }
 
-/// The call at the base of a field chain (`mkr(s)` of `mkr(s).p.e`), if any.
+/// The call at the base of a field / index chain (`mkr(s)` of `mkr(s).p.e`,
+/// `mkr(s).es[0]`, `mks(s)[0].p.o`), if any. Only the object side of an
+/// index is walked: the index expression itself is left in place.
 fn call_field_chain_base(e: &ast::Expr) -> Option<&ast::Expr> {
-    let ast::Expr::FieldAccess { object, .. } = e else { return None };
+    let (ast::Expr::FieldAccess { object, .. } | ast::Expr::IndexAccess { object, .. }) = e else {
+        return None;
+    };
     let mut cur: &ast::Expr = object;
-    while let ast::Expr::FieldAccess { object, .. } = cur {
+    while let ast::Expr::FieldAccess { object, .. } | ast::Expr::IndexAccess { object, .. } = cur {
         cur = object;
     }
     matches!(cur, ast::Expr::FnCall { .. } | ast::Expr::MethodCall { .. } | ast::Expr::StaticMethodCall { .. })
         .then_some(cur)
 }
 
-/// `e`'s field chain with its base replaced by `base`.
+/// `e`'s field / index chain with its base replaced by `base`.
 fn replace_chain_base(e: &ast::Expr, base: &ast::Expr) -> ast::Expr {
     match e {
         ast::Expr::FieldAccess { object, field, span } => ast::Expr::FieldAccess {
             object: Box::new(replace_chain_base(object, base)),
             field: field.clone(),
+            span: *span,
+        },
+        ast::Expr::IndexAccess { object, index, span } => ast::Expr::IndexAccess {
+            object: Box::new(replace_chain_base(object, base)),
+            index: index.clone(),
             span: *span,
         },
         _ => base.clone(),
