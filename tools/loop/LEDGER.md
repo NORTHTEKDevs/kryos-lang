@@ -15312,3 +15312,40 @@ and one older use-after-free (finding 2). Consecutive clean rounds: 0.
   overwrite, shared struct with [map] field on JIT/CL, empty literals in nested tuple/Option
   slots, temp-root struct chain reads) are batch B.
 - Results: gate b30 34/34 rc=0 ALLDONE; clippy -D warnings rc=0; lint lower.rs 0 findings. Commit fd98da33 (pushed).
+
+## 1.4.1 verifier round 10 - batch B1 (2026-12-16)
+
+- F9 (NEW, memory safety, pre-existing on the round-6 base too): a nested store through a
+  `shared` handle (`sh.inn.t = v`, `sh.mid.inn = v`, `o.sh.inn.t = v`, `hs[0].inn.t = v`)
+  reached `lower_nested_field_assign`'s base case with the handle itself and stored into the arc
+  header: JIT/CL SIGSEGV, LLVM wrong value (chk failed) + one leaked arc per store. Fix: the
+  handle (identifier, or any field / element expression of `shared` struct type) gets the
+  deref / StoreField / StoreDeref writeback the `(*h).f = v` arm already used.
+- F4: `sh.inn = In {..}` on a `shared` struct released nothing (1 array + 2 str + 1 box per store).
+  Fix: root_owned counts a `shared` payload as owned by its arc; old_place_operand reads the old
+  value raw through the handle (a `*h` operand would take a payload share nothing drops).
+- F3: a reassignment whose new value carries its own reference but may be the old handle kept
+  both references (pointer guard skipped the release). Fix on all three paths: global (`G =
+  "{G}"`, `G = t` after `t = to_string(G)`), local (`u = v` after `v = to_string(u)`, any
+  retained container source), field store (`w.s = to_string(w.s)`, `w.s = "{w.s}"`,
+  `w.s = t.0`: concatenation, call result, retained struct-field read, explicitly retained tuple
+  element read) -> the old reference is released unconditionally.
+- F5 (Cranelift/JIT): a `[map]` (any row depth) released through a `__kryos_drop_<T>` helper freed
+  only the entries buffers. Wider than reported: `shared` struct, struct-array element, map value,
+  enum payload all leaked 2 str per map. Fix: `field_needs_typed_drop` routes `[map]` through
+  `emit_drop_for_value`.
+- Rows (RED before on the pre-fix or base build, GREEN now x 3 legs): lk_shared_nested_field_store
+  (RED: segfault JIT/CL, wrong value LL), lk_shared_field_overwrite, lk_same_handle_reassign,
+  lk_drop_helper_array_of_maps. Probes verify10/f3e.kry (9 edge modes incl. `w.s = w.s`,
+  `w.s = w2.s`, alias `let w2 = w`, `ws[0].s = ..`, trim), f4.kry, f9.kry (closure capture,
+  param handle), f5.kry: all balanced, diag 0, values correct on JIT/CL/LL.
+- Ruling: a field-store value read out of a struct field (RValue::Field on a struct) counts as
+  carrying its own reference (the backends retain a struct field read; a raw tuple element read
+  counts only when the lowering retained it explicitly) - cost if wrong: an over-release of a
+  string on a same-handle store; probed (`w.s = w.s`, `w.s = t.0`, nested) with KRYOS_FREE_DIAG 0.
+- Ruling: a builtin call's `str` result is treated as an owned reference (no builtin hands back a
+  borrowed string) - cost if wrong: a use-after-free on `w.s = <that builtin>(w.s)`; probed
+  to_string / trim with diag 0.
+- Results: gate b31 34/34 rc=0 ALLDONE; clippy -D warnings rc=0; lint lower.rs + cranelift
+  codegen.rs 0 findings.
+- Commit ad9532e0 (pushed).
