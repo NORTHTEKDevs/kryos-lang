@@ -148,6 +148,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `fails(i.t + "!")?`). Pinned by `lk_call_root_match_throw`,
   `lk_call_root_index_match_exit`, `lk_match_fn_variant_field`,
   `lk_actor_state_str_let` and `lk_try_exit_call_arg`.
+- Verifier round 13: reassigning a local with the same element, field or map
+  value (`out = xs[0]` twice) releases its previous reference. A struct
+  parameter with a nested struct field and a closure field, copied at entry,
+  releases the caller's struct. An exit out of a match on a call with a
+  temporary argument releases the temporary in every arm, for a generic
+  callee, through `to_upper` or a user call, and on `break`, `continue` and
+  `throw`. A `let (a, b) = w.t` no longer adds a reference to the next `let`.
+  `throw xs[0]` / `throw c.t` release the value. Overwriting an array of
+  closures (`fs = []`) releases the closures. Pinned by
+  `lk_reassign_same_read`, `lk_pcopy_nested_fn_field`,
+  `lk_match_call_temp_exit`, `lk_let_share_carryover`,
+  `lk_throw_owned_read` and `lk_fn_array_overwrite`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.

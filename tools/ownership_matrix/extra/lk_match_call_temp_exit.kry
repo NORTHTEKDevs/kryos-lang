@@ -1,0 +1,118 @@
+// 1.4.1 verifier round 13: an exit out of a match on a call with a temporary
+// argument (`match serr("q" + s) { .. Err(v) => { return v } }`) leaked the
+// temporary when the exit was not the first arm, when the callee was a
+// generic instance, when the argument went through `to_upper` or another
+// user call, and on `break` / `continue` / `throw` out of an arm.
+use std::option::{Option, Some, None}
+
+fn serr(v: str) -> Result<str, str> {
+    return Err(v)
+}
+
+fn olen(v: str) -> Option<i64> {
+    return Some(len(v))
+}
+
+fn gerr<T>(v: T) -> Result<T, T> {
+    return Err(v)
+}
+
+fn up(v: str) -> str {
+    return v + "u"
+}
+
+fn second_arm(s: str) -> str {
+    match serr("q" + s) {
+        Ok(v) => { return v }
+        Err(v) => { return v }
+    }
+    return ""
+}
+
+fn generic_arm(s: str) -> str {
+    match gerr("g" + s) {
+        Ok(v) => { return v }
+        Err(v) => { return v }
+    }
+    return ""
+}
+
+fn upper_arg(s: str) -> i64 {
+    match olen(to_upper("q" + s)) {
+        Some(n) => { return n }
+        None() => { return 0 }
+    }
+    return 0
+}
+
+fn user_arg(s: str) -> i64 {
+    match olen(up("q" + s)) {
+        Some(n) => { return n }
+        None() => { return 0 }
+    }
+    return 0
+}
+
+fn brk(s: str) -> i64 {
+    let mut r = 0
+    let mut k = 0
+    while k < 3 {
+        match olen("q" + s) {
+            Some(n) => {
+                r = r + n
+                if k == 1 { break }
+            }
+            None() => { r = 0 }
+        }
+        k = k + 1
+    }
+    return r
+}
+
+fn cont(s: str) -> i64 {
+    let mut r = 0
+    let mut k = 0
+    while k < 3 {
+        k = k + 1
+        match olen("q" + s) {
+            Some(n) => {
+                r = r + n
+                continue
+            }
+            None() => { r = 0 }
+        }
+    }
+    return r
+}
+
+fn thr_in(s: str) -> i64 {
+    match olen("q" + s) {
+        Some(n) => { throw "t" + s }
+        None() => { return 0 }
+    }
+    return 0
+}
+
+fn thr(s: str) -> i64 {
+    try {
+        return thr_in(s)
+    } catch (e) {
+        return len(e)
+    }
+    return 0
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        acc = acc + len(second_arm(s)) + len(generic_arm(s)) + upper_arg(s) + user_arg(s)
+        acc = acc + brk(s) + cont(s) + thr(s)
+        i = i + 1
+    }
+    println(to_string(acc))
+}

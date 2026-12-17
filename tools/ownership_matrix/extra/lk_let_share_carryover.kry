@@ -1,0 +1,56 @@
+// 1.4.1 verifier round 13: `let (a, b) = w.t` (a tuple field destructured)
+// requested a share for its binding on a path that never made one; the
+// request fired on the NEXT `let` lowered -- here in a later function --
+// sharing a struct a call returned, which nobody released (one struct per
+// call). Function order decided whether a program leaked.
+struct WT {
+    t: (str, i64),
+}
+
+struct W1 {
+    s: str,
+    xs: [str],
+}
+
+fn mkt(s: str) -> WT {
+    return WT { t: ("t" + s, 3) }
+}
+
+fn mk1(s: str) -> W1 {
+    return W1 { s: "w" + s, xs: ["x" + s] }
+}
+
+fn destructure(s: str) -> str {
+    let w = mkt(s)
+    let (a, b) = w.t
+    return a + to_string(b)
+}
+
+fn bind_call(s: str) -> i64 {
+    let w = mk1(s)
+    return len(w.s) + len(w.xs[0])
+}
+
+fn bind_call_try(s: str) -> i64 {
+    try {
+        let w = mk1(s)
+        return len(w.s)
+    } catch (e) {
+        return len(e)
+    }
+    return 0
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        acc = acc + len(destructure(s)) + bind_call(s) + bind_call_try(s)
+        i = i + 1
+    }
+    println(to_string(acc))
+}

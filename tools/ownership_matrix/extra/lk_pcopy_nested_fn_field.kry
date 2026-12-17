@@ -1,0 +1,51 @@
+// 1.4.1 verifier round 13: a struct parameter with a nested struct field AND
+// a closure field, copied at entry because the callee writes it (or passes it
+// to a call through a function value), leaked the whole caller struct per
+// call: the entry copy's nested-field copy marked the source partly moved, so
+// the copy never released it.
+struct Cn {
+    t: str,
+    xs: [str],
+}
+
+struct Hold {
+    c: Cn,
+    t: str,
+    f: fn(str) -> str,
+}
+
+struct HoldN {
+    c: Cn,
+    f: fn(Cn) -> str,
+}
+
+fn write_field(h: Hold) -> i64 {
+    h.t = "z"
+    let f = h.f
+    return len(h.c.t) + len(h.t) + len(f(h.c.xs[0]))
+}
+
+fn call_field(h: HoldN) -> str {
+    let f = h.f
+    return f(h.c)
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        let h = Hold { c: Cn { t: "c" + s, xs: ["x" + s] }, t: "t" + s, f: |q: str| -> str { return q + "!" } }
+        acc = acc + write_field(h) + len(h.t)
+        let g = HoldN { c: Cn { t: "d" + s, xs: ["y" + s] }, f: |q: Cn| -> str {
+            q.t = q.t + "h"
+            return q.t + q.xs[0]
+        } }
+        acc = acc + len(call_field(g)) + len(g.c.t)
+        i = i + 1
+    }
+    println(to_string(acc))
+}

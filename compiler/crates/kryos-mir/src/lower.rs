@@ -338,6 +338,12 @@ pub struct LoweringContext {
     /// read by a `return` of the same function body (a lambda lowered in the
     /// middle of a statement gets its own serial).
     fn_serial: u64,
+    /// The last serial handed out: every function gets a fresh one, and a
+    /// nested lowering (a generic instance or helper lowered mid-function)
+    /// restores the outer serial afterwards (`FunctionState`), so the outer
+    /// body's frames keep matching (1.4.1 round 13: the first caller of a
+    /// generic lost every early-exit release after the instance was lowered).
+    fn_serial_next: u64,
     /// Flat statements (`let`, assignment, expression, `return`) being lowered,
     /// outermost first: (fn_serial, start block id, inst mark, locals mark).
     /// A `return` nested in such a statement's expression (the `Err` arm of a
@@ -734,6 +740,7 @@ impl LoweringContext {
             param_locals: HashSet::new(),
             cur_fn_name: String::new(),
             fn_serial: 0,
+            fn_serial_next: 0,
             stmt_frames: Vec::new(),
             exit_path_drops: HashSet::new(),
             borrowed_locals: HashSet::new(),
@@ -1392,6 +1399,7 @@ impl LoweringContext {
             vcopy_cur_stmt: self.vcopy_cur_stmt.take(),
             concat_assign_target: self.concat_assign_target.take(),
             vcopy_alias: std::mem::take(&mut self.vcopy_alias),
+            fn_serial: self.fn_serial,
         }
     }
 
@@ -1434,11 +1442,13 @@ impl LoweringContext {
         self.vcopy_cur_stmt = state.vcopy_cur_stmt;
         self.concat_assign_target = state.concat_assign_target;
         self.vcopy_alias = state.vcopy_alias;
+        self.fn_serial = state.fn_serial;
     }
 }
 
 /// Saved per-function lowering state (used during monomorphization).
 struct FunctionState {
+    fn_serial: u64,
     borrowed_locals: std::collections::HashSet<u32>,
     global_load_temps: std::collections::HashSet<u32>,
     own: own::OwnState,
@@ -5547,9 +5557,10 @@ pub fn lower_function(
         ctx.closure_local_ids.clear();
     }
     ctx.cur_fn_name = name.to_string();
-    // Never restored: after a nested lowering the outer body's frames simply
-    // stop matching (fewer early-exit drops, never a wrong one).
-    ctx.fn_serial += 1;
+    // A fresh serial per body; a nested lowering's caller restores its own
+    // through `restore_function_state`.
+    ctx.fn_serial_next += 1;
+    ctx.fn_serial = ctx.fn_serial_next;
     let param_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
     ctx.write_roots = collect_write_roots_in(&param_names, &body.stmts);
     ctx.closure_capw = LOCAL_FN_CAPW.with(|p| std::mem::take(&mut *p.borrow_mut()));
@@ -7530,6 +7541,42 @@ fn drop_enclosing_stmt_temps(ctx: &mut LoweringContext, ret_locals_mark: usize, 
     }
 }
 
+/// Is `func` a user (or stdlib `.kry`) function, a generic instance
+/// (`gerr___str`) included? Its parameters are borrows.
+fn is_user_fn(ctx: &LoweringContext, func: &str) -> bool {
+    let base = func.split("___").next().unwrap_or(func);
+    (ctx.user_fn_names.contains(func) || ctx.user_fn_names.contains(base))
+        && !ctx.builtin_fn_names.contains(func)
+        && !ctx.builtin_fn_names.contains(base)
+}
+
+/// 1.4.1 round 13: the temps of the statement frames `stmt_frames[lo..]`
+/// that a `throw` leaves (it pushes no frame of its own), `msg` excluded.
+fn drop_throw_enclosing_stmt_temps(ctx: &mut LoweringContext, lo: usize, locals_mark: usize, msg: Option<u32>) {
+    let hi = ctx.stmt_frames.len();
+    let exclude: Vec<LocalId> = msg.map(LocalId).into_iter().collect();
+    for id in enclosing_stmt_temps(ctx, lo, hi, locals_mark, &exclude, None) {
+        ctx.exit_path_drops.insert((ctx.fn_serial, id.0));
+        ctx.emit(Instruction::Drop { local: id });
+    }
+}
+
+/// 1.4.1 round 13: `break` / `continue` leaves the statements inside the loop
+/// that enclose it (`match olen("q" + s) { Some(n) => { break } .. }`): their
+/// fresh temps are released as a `return` releases them
+/// (`drop_enclosing_stmt_temps`). Statements around the loop are not left.
+fn drop_loop_enclosing_stmt_temps(ctx: &mut LoweringContext) {
+    let Some(&scope_start) = ctx.loop_scope_starts.last() else { return };
+    let serial = ctx.fn_serial;
+    let hi = ctx.stmt_frames.len();
+    let Some(lo) = ctx.stmt_frames.iter().position(|f| f.0 == serial && f.3 >= scope_start) else { return };
+    let mark = ctx.locals.len();
+    for id in enclosing_stmt_temps(ctx, lo, hi, mark, &[], None) {
+        ctx.exit_path_drops.insert((serial, id.0));
+        ctx.emit(Instruction::Drop { local: id });
+    }
+}
+
 /// The temps `drop_enclosing_stmt_temps` describes, for the statement frames
 /// `stmt_frames[lo..hi]` and the locals below `ret_locals_mark`. `extra` is an
 /// instruction about to be emitted (a call inside a `try` body whose handler
@@ -7583,10 +7630,22 @@ fn enclosing_stmt_temps(
                     RValue::Array(_) | RValue::StringConcat(_) => true,
                     // `p + "zz"` on strings: a fresh concatenation.
                     RValue::BinOp { op: MirBinOp::Add, .. } => matches!(l.ty, MirType::Str),
-                    RValue::Call { func, .. } => matches!(
-                        func.as_str(),
-                        "kryos_array_concat_owned" | "to_string" | "kryos_string_concat"
-                    ),
+                    // A user function's result is its own reference, and so are
+                    // the string builtins' (`olen(to_upper("q" + s))`, 1.4.1
+                    // round 13).
+                    RValue::Call { func, .. } => {
+                        matches!(
+                            func.as_str(),
+                            "kryos_array_concat_owned"
+                                | "to_string"
+                                | "kryos_string_concat"
+                                | "to_upper"
+                                | "to_lower"
+                                | "trim"
+                                | "replace"
+                                | "substr"
+                        ) || is_user_fn(ctx, func)
+                    }
                     // A struct field read of a str / array / map: both backends
                     // retain it (own::rvalue_own), and the fall-through drops it
                     // (`fails(i.t + "!")?`'s `i.t`, 1.4.1 round 12).
@@ -7626,16 +7685,18 @@ fn enclosing_stmt_temps(
                     return true;
                 }
                 match i {
+                    // Another exit's release of this temp (an earlier match arm
+                    // that returned) runs only on that path (1.4.1 round 13:
+                    // the second arm of `match serr("q" + s)` leaked it).
+                    Instruction::Drop { local } if *local == id && ctx.exit_path_drops.contains(&(serial, id.0)) => {
+                        true
+                    }
                     Instruction::Assign { dest, value } if *dest != id => match value {
                         // A user function only borrows a str / array / map
                         // argument (the caller frees it; the statement-end pass
                         // releases it right after the call), so the `Err` exit
                         // of `fails("o" + s)?` releases it too (1.4.1 round 12).
-                        RValue::Call { func, .. } => {
-                            BORROWING_CALL_ARGS.contains(&func.as_str())
-                                || (ctx.user_fn_names.contains(func.as_str())
-                                    && !ctx.builtin_fn_names.contains(func.as_str()))
-                        }
+                        RValue::Call { func, .. } => BORROWING_CALL_ARGS.contains(&func.as_str()) || is_user_fn(ctx, func),
                         RValue::BinOp { .. } => true,
                         _ => false,
                     },
@@ -10434,6 +10495,13 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
             span: let_span,
             ..
         } => {
+            // 1.4.1 round 13: the one-shot share / retain requests belong to
+            // THIS binding. A `let (a, b) = w.t` sets one on a path that never
+            // reaches the binding site, and it fired on the next `let` -- even
+            // in a later function (`let w = thr2(k, s)` shared a call result
+            // nobody released, one struct per call).
+            ctx.pending_let_share = false;
+            ctx.pending_let_fn_retain = false;
             // LEDGER item 6: an immutable `let x: any = <str>` takes the `str`
             // type the checker proved and recorded (`resolved_let_types`) for its
             // slot instead of the erased i64: `any` carries no tag, so an i64 slot
@@ -12246,8 +12314,24 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             // handle is unchanged, as for a global.
                             // A string concatenation is its own reference too:
                             // a one-part `"{u}"` is `u`'s handle retained (round 9).
+                            // 1.4.1 round 13: an element / struct-field read
+                            // (`out = xs[0]`, `out = i.t`) and a map read the MIR
+                            // retained (`out = m["k"]`) are references of their
+                            // own too: reading the same handle again kept one
+                            // reference per assignment.
+                            let new_owns_read = dest_ty.as_ref().is_some_and(|t| {
+                                matches!(rvalue, RValue::Field { .. } | RValue::Index { .. })
+                                    && matches!(own::rvalue_own(ctx, &rvalue, t), own::Own::Owned)
+                            }) || matches!(&rvalue, RValue::Use(Operand::Local(s))
+                                if *s != dest
+                                    && ctx.locals.iter().any(|l| l.id == *s && l.name.is_none())
+                                    && ctx.current_instructions.iter().any(|i| matches!(i,
+                                        Instruction::Assign { value: RValue::Call { func, args }, .. }
+                                            if func.ends_with("_retain_opt")
+                                                && matches!(args.as_slice(), [Operand::Local(x)] if x == s))));
                             let new_owns_call_ref = global_new_is_call_result(ctx, &rvalue)
-                                || matches!(rvalue, RValue::StringConcat(_));
+                                || matches!(rvalue, RValue::StringConcat(_))
+                                || new_owns_read;
                             ctx.emit(Instruction::Assign {
                                 dest,
                                 value: rvalue,
@@ -14083,6 +14167,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
 
         ast::Stmt::Break { .. } => {
             if let Some(&exit) = ctx.loop_exits.last() {
+                drop_loop_enclosing_stmt_temps(ctx);
                 drop_loop_exit_locals(ctx, "break-stmt-scope-end");
                 let next = ctx.alloc_block();
                 ctx.finish_block(Terminator::Goto(exit), next);
@@ -14091,6 +14176,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
 
         ast::Stmt::Continue { .. } => {
             if let Some(&header) = ctx.loop_headers.last() {
+                drop_loop_enclosing_stmt_temps(ctx);
                 drop_loop_exit_locals(ctx, "continue-stmt-scope-end");
                 let next = ctx.alloc_block();
                 ctx.finish_block(Terminator::Goto(header), next);
@@ -14252,7 +14338,13 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     _ => false,
                                 },
                                 _ => false,
-                            })
+                            }
+                            // An element / struct-field read retained its value
+                            // for this throw (`throw xs[0]`, `throw c.t`, 1.4.1
+                            // round 13: the extra retain below leaked it).
+                            || ctx.current_instructions.iter().rev().any(|i| matches!(i,
+                                Instruction::Assign { dest, value: rv @ (RValue::Field { .. } | RValue::Index { .. }) }
+                                    if dest == l && matches!(own::rvalue_own(ctx, rv, &MirType::Str), own::Own::Owned))))
                 }
                 _ => false,
             };
@@ -14293,6 +14385,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                 let check_block = target.check_block;
                 let (scope_start, iter_start) = (target.scope_start, target.iter_start);
                 let hold_start = target.hold_start;
+                let frame_start = target.frame_start;
                 // This throw leaves the try body for the catch block, a path
                 // the success-path scope drops never reach: the Err takes the
                 // thrown value (a local's own reference is separate from the
@@ -14313,6 +14406,9 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                     &thr_partial_before,
                     msg_id,
                 );
+                // The try-body statements enclosing the throw are left too
+                // (1.4.1 round 13); the ones around the `try` are not.
+                drop_throw_enclosing_stmt_temps(ctx, frame_start, thr_locals_mark, msg_id);
                 for d in ctx.unwind_drop_list(scope_start, iter_start, None) {
                     ctx.emit_unwind_release(d, "throw-in-try-unwind");
                 }
@@ -14346,7 +14442,10 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                     msg_id,
                 );
                 // ... and those of the statements enclosing it, as a `return`.
-                drop_enclosing_stmt_temps(ctx, thr_locals_mark, msg_id);
+                // A `throw` pushes no statement frame of its own, so every
+                // frame encloses it (1.4.1 round 13: `len - 1` skipped the
+                // innermost one, `match olen("q" + s) { .. => { throw .. } }`).
+                drop_throw_enclosing_stmt_temps(ctx, 0, thr_locals_mark, msg_id);
                 // This `throw` leaves the function through the Return below, a
                 // path no codegen unwind check sees (that check only runs after
                 // a CALL that left an exception pending). So the throw releases,
@@ -25556,7 +25655,14 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
     // `literal_element_is_user_call`).
     if let ast::Expr::FnCall { callee, args, .. } = expr {
         if let ast::Expr::Identifier { name, .. } = callee.as_ref() {
-            if name.starts_with(VCOPY_PREFIX) && args.len() == 1 && pure_field_root(&args[0]).is_some() {
+            // The parameter entry copy `__kryos_pcopy_<T>(v.c)` reads the same
+            // way: in `__kryos_pcopy_H` of a struct with a nested struct and a
+            // closure field the mark dropped the source's release, one whole
+            // struct per call (1.4.1 round 13).
+            if (name.starts_with(VCOPY_PREFIX) || name.starts_with(PCOPY_PREFIX))
+                && args.len() == 1
+                && pure_field_root(&args[0]).is_some()
+            {
                 let saved = ctx.partial_moved_locals.clone();
                 let a = lower_expr_to_operand(ctx, &args[0]);
                 ctx.partial_moved_locals = saved;
