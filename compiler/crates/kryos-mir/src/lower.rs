@@ -7375,11 +7375,21 @@ fn drop_join_block_temps(
         let exit_drop = |x: &Instruction| {
             matches!(x, Instruction::Drop { local } if *local == id && ctx.exit_path_drops.contains(&(serial, id.0)))
         };
+        // 1.4.1 round 9: a map lookup in a branch (the `got` arm of a struct
+        // value read, `mk()["a"]["p"]`) only borrows the map; the release at
+        // the join still follows it on every path.
+        let branch_lookup = |x: &Instruction| {
+            matches!(x, Instruction::Assign { dest, value: RValue::Call { func, args } }
+                if *dest != id
+                    && (is_map_get_fn(func) || func == "kryos_map_has" || func == "kryos_map_has_str")
+                    && matches!(args.first(), Some(Operand::Local(l)) if *l == id)
+                    && !args[1..].iter().any(|a| matches!(a, Operand::Local(l) if *l == id)))
+        };
         let elsewhere = sb.instructions[..inst_mark].iter().any(|x| instruction_mentions_local(x, id))
             || terminator_mentions_local(&sb.terminator, id)
             || ctx.blocks[start + 1..].iter().enumerate().any(|(k, b)| {
                 (!spine.contains(&(start + 1 + k))
-                    && b.instructions.iter().any(|x| instruction_mentions_local(x, id) && !exit_drop(x)))
+                    && b.instructions.iter().any(|x| instruction_mentions_local(x, id) && !exit_drop(x) && !branch_lookup(x)))
                     || terminator_mentions_local(&b.terminator, id)
             });
         if !elsewhere {
@@ -27079,10 +27089,31 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             // Only a final map lookup is rewritten: an element read out of a map
             // value (`mw["w"][0]`) is a borrow of the hidden local, which the
             // block would release before the caller uses it.
+            // A str / array / map / closure value is retained by the read, so it
+            // outlives the block. A struct / enum / tuple value is a borrow of the
+            // inner map: it is read this way only when a named variable still
+            // holds that map after the block (and the key cannot reassign it).
+            // Through a temporary (`mk()["a"]["p"]`) `__ix` would be the map's
+            // only owner and the block would free the value before its use
+            // (verifier round 9).
             if let ast::Expr::IndexAccess { object: inner_obj, .. } = object.as_ref() {
                 let inner_ty = infer_expr_type(ctx, inner_obj);
+                let borrowed_value = matches!(
+                    &obj_ty,
+                    MirType::Map { value, .. } if matches!(**value, MirType::Struct(_) | MirType::Enum(_) | MirType::Tuple(_))
+                );
+                let mut root: &ast::Expr = inner_obj;
+                while let ast::Expr::IndexAccess { object: o, .. } | ast::Expr::FieldAccess { object: o, .. } = root {
+                    root = o;
+                }
+                let held_by_name = matches!(root, ast::Expr::Identifier { .. })
+                    && matches!(
+                        index.as_ref(),
+                        ast::Expr::IntLiteral { .. } | ast::Expr::StringLiteral { .. } | ast::Expr::Identifier { .. }
+                    );
                 if matches!(obj_ty, MirType::Map { .. })
                     && matches!(inner_ty, MirType::Map { .. } | MirType::Array(..))
+                    && (!borrowed_value || held_by_name)
                 {
                     let name = format!("__ix_{}", ctx.locals.len());
                     let s = *span;

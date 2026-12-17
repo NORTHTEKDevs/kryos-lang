@@ -54,6 +54,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   just its first level; and `m = put(m, ..)` with a function that returns its
   own map parameter no longer leaks the map. Pinned by `lk_map_overwrite_call`
   and `lk_map_nested_temp_read`.
+- Verifier round 9: a struct or enum value read through a nested map held only
+  by a call result (`mk()["a"]["p"]`, `match mk()["a"]["e"]`, `mka()[0]["p"]`)
+  is valid and the inner map is released once. A round-8 preview freed the
+  inner map before the value was used (wrong values, a panic, a double free);
+  1.4.0 leaked it. Pinned by `lk_map_temp_struct_read` and
+  `tests/zero_holes/r141_nested_temp_struct_read.kry`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.
