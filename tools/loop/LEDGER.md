@@ -15509,3 +15509,80 @@ copy-typed or retained / shared -- cost if wrong: a payload read without its
 own reference outliving the root (diag-clean on every probe).
 
 Commit: 2cd3a834 (gate b35 34/34 rc=0, docs gates rc=0 after CHANGELOG)
+
+## 2026-12-17 - 1.4.1 verifier round 12 (not clean: 1 regression + 4 pre-existing leaks), all fixed
+
+Verifier round 12 (independent adversarial agent, brief scratchpad/v12/brief.md) attacked
+2cd3a834 and b9cb314b. No use-after-free, double free, wrong value or capability bypass;
+KRYOS_FREE_DIAG 0 everywhere. Five findings, each pinned RED (current build, before the
+fix) -> GREEN on JIT / Cranelift AOT / LLVM:
+
+1. REGRESSION (from 2cd3a834, underlying bug pre-existing): LLVM rejected `throw` inside an
+   arm of `match mkr(s).p.o` / `let p = mkp(s); match p.o` ("insertvalue operand and field
+   disagree"). The unwind clear `p = 0` of a single-field struct whose field is an enum went
+   through the i64 -> aggregate coercion, which typed the field with mir_type_to_llvm (`i64`)
+   while the struct is declared with sig_ty_to_llvm (`{ i64, i64 }`). Both coercion sites now
+   use sig_ty_to_llvm. Row: lk_call_root_match_throw (RED: LL build).
+2. A match on a chain through an index (`match mkr(s).es[0]`, `match mks(s)[0].p.o`,
+   `if let .. = mkr(s).es[0]`, `match d.make(s)[0].p.o`) leaked the whole result when an arm
+   returned; also `let r = mkr(s); match r.es[0] { .. return .. }`. The object read
+   (`r.es`) took its own reference that only the statement-end pass released. Now
+   call_field_chain_base / replace_chain_base walk index steps, and a chain through an index
+   binds its object to a hidden `let __mobj_N` (released after the match, by the return
+   path otherwise). Row: lk_call_root_index_match_exit (RED: leak x3).
+3. A match on an enum field whose enum has a closure variant (`enum F { S(str), L(fn() -> str) }`)
+   leaked the whole struct on every path: enum_payloads_own_refs rejected Function payloads,
+   so no __match_subj pin was made and the arm value was traced as an alias of the struct.
+   Function added (the payload bind already takes kryos_fn_retain). Row:
+   lk_match_fn_variant_field (RED: leak x3), including a closure payload returned and kept
+   past the struct's release.
+4. In an actor handler, `let old = self.s` (str / array / map state field) retained the
+   ActorStateLoad borrow but marked the binding non-owning: one leaked reference per
+   message. owns_heap_read now counts an actor-state field read. Row:
+   lk_actor_state_str_let (RED: leak x3).
+5. The Err exit of `?` leaked a temporary argument of the failing call (`fails("o" + s)?`,
+   `fails(i.t + "!")?`). enclosing_stmt_temps now counts a call to a user function as a
+   borrowing use and a struct field read of a str / array / map as a fresh definition (both
+   are what the statement-end pass already releases on the fall-through path). Row:
+   lk_try_exit_call_arg (RED: leak x3).
+
+Ruling: LLVM single-field-struct i64 -> aggregate coercion types the field with sig_ty_to_llvm
+(the declared struct layout) - the two helpers differ only for enum and unresolved-generic
+types, so only those coercions change - cost if wrong: a different IR mismatch in a
+single-field struct holding an enum or erased generic (loud compile failure, not a silent
+value).
+Ruling: a match subject that is a chain through an index binds its object with a hidden
+`let` (the user-written `let es = r.es; match es[0]` shape) - the binding follows the value
+copy rule, so an object that is written in the function or is a mutable global is deep-copied
+first - cost if wrong: an extra copy per such match (time, not correctness); pure field chains
+are unchanged.
+Ruling: a closure payload counts as an own-reference bind for match pinning - binds take
+kryos_fn_retain (MIR inspected) and the row returns / stores the payload past the root's
+release with diag 0 - cost if wrong: a closure payload bind without a retain would be released
+with the pinned subject (use-after-free on call).
+Ruling: `let x = self.<field>` in an actor handler owns its reference like a struct field
+read - the let path retains the state-load borrow (retain_shared_container / vcopy) - cost if
+wrong: a shape where no retain is emitted would double-release the state value (diag would
+show it; the row covers str, array and map fields with and without overwrite).
+Ruling: on an early exit, a temp passed to a user function is released like after the
+call (parameters are borrows; the caller frees str / array / map arguments) and a struct
+field read of a str / array / map counts as owned (both backends retain it) - same guards as
+before (single definition in the statement's start block, only borrowing uses, no
+terminator use) - cost if wrong: a callee that kept an argument without its own retain would
+be left holding a freed value; that would already break on the fall-through path, which
+releases the same temp.
+
+Verification: 5 new rows RED before / GREEN after on 3 legs; verifier probes p1 m9, p2
+m1-5,8, p3 m1-6,10, p4b m12-13, p11a, p11c, p13 m1-4, pa1 m6-7, pa2 m2-6, pa3 m9: flat
+counts and diag 0 on JIT / CL / LL; clippy -D warnings rc=0; lint 0 findings.
+
+Gate b36 caught a regression from fix 5: the Field arm of the early-exit temp scan also
+chose a field store's own old-value read (`_4 = x.a` before `store_field(x.a = ..)`), which
+the store's release_if_ne pair already frees (BORROWING_CALL_ARGS lists release_if_ne as a
+borrow), so a closure writing a @copy param field and then returning double-freed the old
+array (zero_holes swv_copy_closure_param_field x3, no_double_free 11 programs). Fixed: a
+Field-defined temp that is the FIRST argument of a *_release_if_ne call or the old side of a
+DropIfNe is never chosen. Pinned by the existing fixture (RED in b36, GREEN after) and
+tests/no_double_free.sh (clean).
+Commit: 319ba36e fix(1.4.1): round 12 - match index chains, fn-variant pins, actor state let, ? temps
+
