@@ -1,0 +1,144 @@
+// 1.4.1 verifier round 10 finding 7: a field chain two or more levels deep rooted at a
+// call's result (`mkr(s).p.q.t`, `mkm(s)["a"]["p"].q.ys[1]`, `mkr(s).p.q.first()`, an
+// `if` / `match` arm `mkr(s).p.q`) never released the call's result: the intermediate
+// struct read is an unretained alias, so the statement-end pass kept the root alive.
+// An alias that is only read through, shared, copied or lent to a call now lends.
+// area 2: temp-root nested reads, value check with diag off
+struct Q {
+    t: str,
+    ys: [str],
+    m: map<str, str>,
+}
+struct P {
+    q: Q,
+    name: str,
+}
+struct R {
+    p: P,
+}
+impl Q {
+    fn tl(self) -> i64 {
+        return len(self.t)
+    }
+    fn first(self) -> str {
+        return self.ys[0]
+    }
+}
+fn chk(a: str, b: str) -> i64 {
+    if a == b {
+        return 0
+    }
+    return 1000000
+}
+fn mkq(s: str) -> Q {
+    return Q { t: "t" + s, ys: ["y" + s, "z" + s], m: {"k": "v" + s} }
+}
+fn mkr(s: str) -> R {
+    return R { p: P { q: mkq(s), name: "n" + s } }
+}
+fn mkm(s: str) -> map<str, map<str, P>> {
+    return {"a": {"p": P { q: mkq(s), name: "n" + s }}}
+}
+fn mka(s: str) -> [map<str, P>] {
+    return [{"p": P { q: mkq(s), name: "n" + s }}]
+}
+fn mkrs(s: str) -> [R] {
+    return [mkr(s)]
+}
+fn key(s: str) -> str {
+    return "p"
+}
+fn retq(s: str) -> Q {
+    return mkm(s)["a"]["p"].q
+}
+fn retys(s: str) -> [str] {
+    return mkr(s).p.q.ys
+}
+fn run(mode: i64, s: str) -> i64 {
+    let mut acc = 0
+    if mode == 1 {
+        let t = mkr(s).p.q.t
+        let ys = mkr(s).p.q.ys
+        let m = mkr(s).p.q.m
+        acc = acc + chk(t, "t" + s) + chk(ys[1], "z" + s) + chk(m["k"], "v" + s)
+    } elif mode == 2 {
+        let q = mkm(s)["a"]["p"].q
+        let t = mkm(s)["a"]["p"].q.t
+        let y = mkm(s)["a"]["p"].q.ys[1]
+        acc = acc + chk(q.t, "t" + s) + chk(q.ys[0], "y" + s) + chk(t, "t" + s) + chk(y, "z" + s)
+    } elif mode == 3 {
+        let q = mka(s)[0]["p"].q
+        let v = mka(s)[0]["p"].q.m["k"]
+        let n = mkrs(s)[0].p.name
+        acc = acc + chk(q.m["k"], "v" + s) + chk(v, "v" + s) + chk(n, "n" + s)
+    } elif mode == 4 {
+        let a = mkm(s)["a"]["p"].q.tl()
+        let b = mkr(s).p.q.first()
+        let c = mka(s)[0]["p"].q.first()
+        acc = acc + a + chk(b, "y" + s) + chk(c, "y" + s)
+    } elif mode == 5 {
+        let q = retq(s)
+        let ys = retys(s)
+        acc = acc + chk(q.t, "t" + s) + chk(ys[1], "z" + s)
+    } elif mode == 6 {
+        let f = || mkm(s)["a"]["p"].q
+        let g = || mkr(s).p.q.ys
+        let q = f()
+        acc = acc + chk(q.ys[1], "z" + s) + chk(g()[0], "y" + s)
+    } elif mode == 7 {
+        let mut qs: [Q] = []
+        qs = push(qs, mkm(s)["a"]["p"].q)
+        qs = push(qs, mka(s)[0]["p"].q)
+        let mut mm: map<str, Q> = {}
+        mm["x"] = mkm(s)["a"][key(s)].q
+        let r = R { p: mkm(s)["a"]["p"] }
+        acc = acc + chk(qs[0].t, "t" + s) + chk(qs[1].ys[1], "z" + s) + chk(mm["x"].m["k"], "v" + s) + chk(r.p.q.t, "t" + s)
+    } elif mode == 8 {
+        let p = mkm(s)["a"][key(s)]
+        let q = mka(s)[len(s) - 1]["p"].q
+        acc = acc + chk(p.q.t, "t" + s) + chk(q.ys[0], "y" + s)
+    } elif mode == 9 {
+        let x = match len(s) {
+            1 => mkm(s)["a"]["p"].q,
+            _ => mkq("zz"),
+        }
+        let y = if len(s) == 1 { mkr(s).p.q } else { mkq("zz") }
+        acc = acc + chk(x.t, "t" + s) + chk(y.ys[1], "z" + s)
+    } elif mode == 10 {
+        let mut q = mkq("o")
+        q = mkm(s)["a"]["p"].q
+        q.t = q.t + "!"
+        acc = acc + chk(q.t, "t" + s + "!") + chk(q.ys[1], "z" + s)
+    } elif mode == 11 {
+        let t = "{mkm(s)["a"]["p"].q.t}"
+        let u = mkm(s)["a"]["p"].q.t + mkr(s).p.q.ys[0]
+        acc = acc + chk(t, "t" + s) + chk(u, "t" + s + "y" + s)
+    } elif mode == 12 {
+        let mut n = 0
+        for y in mkr(s).p.q.ys {
+            n = n + len(y)
+        }
+        for y in mkm(s)["a"]["p"].q.ys {
+            n = n + len(y)
+        }
+        acc = acc + n
+    }
+    return acc
+}
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        let mut m = 1
+        while m <= 12 {
+            acc = acc + run(m, s)
+            m = m + 1
+        }
+        i = i + 1
+    }
+    println(acc)
+}

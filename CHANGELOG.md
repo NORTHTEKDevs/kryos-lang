@@ -89,6 +89,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   maps' keys and values. Pinned by `lk_shared_nested_field_store`,
   `lk_shared_field_overwrite`, `lk_same_handle_reassign` and
   `lk_drop_helper_array_of_maps`.
+- Verifier round 10, batch B2: an element or map-value store whose value holds an
+  empty literal below its top level (`a[0] = (("", []), 2)`, `Some([])` into
+  `[Option<[str]>]`, `E.A([])`) releases the value it replaces. On release
+  builds an enum with a tuple payload (`Option<(str, [str])>`, a user enum
+  `A((str, [str]))`) held in an array, map or struct releases the tuple and its
+  contents. A field chain two or more levels deep rooted at a call's result
+  (`mkr(s).p.q.t`, `mkm(s)["a"]["p"].q.ys[1]`, `mkr(s).p.q.first()`, an
+  `if` / `match` arm `mkr(s).p.q`) releases that result; it leaked whole on every
+  evaluation. Pinned by `lk_empty_literal_nested_slot`,
+  `lk_enum_tuple_payload_drop` and `lk_temp_root_field_chain`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.

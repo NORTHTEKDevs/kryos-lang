@@ -5285,6 +5285,22 @@ fn global_use_is_fresh(ctx: &LoweringContext, src: LocalId) -> bool {
     false
 }
 
+/// Does the expression hold an empty array / map literal (which carries no
+/// element type) anywhere inside a tuple, array or map literal or a call's
+/// arguments (an enum constructor: `Some([])`, `E.A([])`)? The store then
+/// takes its type from the slot (1.4.1 round 10, finding 6).
+fn holds_empty_literal(e: &ast::Expr) -> bool {
+    match e {
+        ast::Expr::ArrayLiteral { elements, .. } => elements.is_empty() || elements.iter().any(holds_empty_literal),
+        ast::Expr::MapLiteral { entries, .. } => entries.is_empty() || entries.iter().any(|(_, v)| holds_empty_literal(v)),
+        ast::Expr::TupleLiteral { elements, .. } => elements.iter().any(holds_empty_literal),
+        ast::Expr::FnCall { args, .. }
+        | ast::Expr::MethodCall { args, .. }
+        | ast::Expr::StaticMethodCall { args, .. } => args.iter().any(holds_empty_literal),
+        _ => false,
+    }
+}
+
 /// Is the value stored into an owned global a user function's / closure's
 /// result (directly, or through an unnamed temp)? Its reference is its own and
 /// may be the box the slot already holds (the callee returned its argument).
@@ -7780,6 +7796,61 @@ fn drop_branch_block_temps(
     }
 }
 
+/// A struct/enum field read `dest = src.f` is an alias into `src` with no
+/// reference of its own. It only LENDS `src` (so `src` may still be released
+/// at the statement's end) when `dest` is an unnamed temp whose every use in
+/// the window is a share (its own owner), a further read of a non-struct
+/// field (retained by the read), or a further struct/enum field read that is
+/// itself lent only (`mkr(s).p.name`, `len(mkp(s).q.t)`).
+fn struct_alias_lent_only(ctx: &LoweringContext, insts: &[Instruction], dest: LocalId, depth: u32) -> bool {
+    let Some(MirType::Struct(sn)) = ctx.locals.iter().find(|l| l.id == dest && l.name.is_none()).map(|l| &l.ty) else {
+        return false;
+    };
+    if depth > 16 {
+        return false;
+    }
+    let is_dest = |op: &Operand| matches!(op, Operand::Local(l) if *l == dest);
+    // A share anywhere in the window gives the consumer its own owner.
+    if insts.iter().any(|i| {
+        matches!(i, Instruction::Assign { value: RValue::Call { func, args }, .. }
+            if func == STRUCT_SHARE_FN && args.len() == 1 && is_dest(&args[0]))
+    }) {
+        return true;
+    }
+    insts.iter().all(|i| match i {
+        Instruction::Assign { dest: d2, value } => {
+            if *d2 == dest {
+                return true;
+            }
+            match value {
+                // A user function or method borrows its arguments (a struct
+                // parameter takes its own reference at entry).
+                RValue::Call { func, args } if args.iter().any(is_dest) => {
+                    func.starts_with(VCOPY_PREFIX)
+                        || func == "__kryos_struct_index_clone"
+                        || BORROWING_CALL_ARGS.contains(&func.as_str())
+                        || (ctx.user_fn_names.contains(func) && !ctx.builtin_fn_names.contains(func))
+                }
+                RValue::Field { object, field } if is_dest(object) => {
+                    let fty = ctx
+                        .struct_defs
+                        .get(sn.as_str())
+                        .and_then(|fs| fs.iter().find(|(n, _)| n == field).map(|(_, t)| t));
+                    match fty {
+                        Some(MirType::Struct(_)) => struct_alias_lent_only(ctx, insts, *d2, depth + 1),
+                        Some(MirType::Enum(_)) | None => false,
+                        Some(_) => true,
+                    }
+                }
+                other => !rvalue_mentions_local(other, dest),
+            }
+        }
+        Instruction::Drop { local } => *local != dest,
+        Instruction::Nop | Instruction::DebugLine(_) => true,
+        _ => false,
+    })
+}
+
 fn drop_unescaped_str_temps_window(
     ctx: &mut LoweringContext,
     inst_mark: usize,
@@ -8532,7 +8603,9 @@ fn drop_unescaped_str_temps_window(
                                 matches!(i, Instruction::Assign { value: RValue::Call { func: f2, args: a2 }, .. }
                                     if f2 == STRUCT_SHARE_FN && a2.len() == 1 && mentions(&a2[0], *dest))
                             });
-                            if !shared {
+                            if !shared
+                                && !struct_alias_lent_only(ctx, &ctx.current_instructions[inst_mark..], *dest, 0)
+                            {
                                 continue 'cand;
                             }
                             true
@@ -12213,13 +12286,13 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 // tuple literal (`a[0] = ("", [])` on `[(str, [str])]`):
                                 // typed `[i64]`, the replaced tuple's array was
                                 // released untyped and its strings leaked.
-                                (ast::Expr::TupleLiteral { elements, .. }, MirType::Array(elem, _) | MirType::Map { value: elem, .. })
-                                    if matches!(elem.as_ref(), MirType::Tuple(ts) if ts.len() == elements.len())
-                                        && elements.iter().any(|e| match e {
-                                            ast::Expr::ArrayLiteral { elements, .. } => elements.is_empty(),
-                                            ast::Expr::MapLiteral { entries, .. } => entries.is_empty(),
-                                            _ => false,
-                                        }) =>
+                                // Round 10 (finding 6): at any depth of a tuple /
+                                // array / map literal or a constructor argument
+                                // (`(("", []), 2)`, `("", [[]])`, `Some([])` into
+                                // `[Option<[str]>]` or a map value).
+                                (_, MirType::Array(elem, _) | MirType::Map { value: elem, .. })
+                                    if matches!(elem.as_ref(), MirType::Tuple(_) | MirType::Enum(_))
+                                        && holds_empty_literal(value) =>
                                 {
                                     (**elem).clone()
                                 }

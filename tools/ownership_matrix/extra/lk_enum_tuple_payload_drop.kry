@@ -1,0 +1,78 @@
+// 1.4.1 verifier round 10 finding 10 (release builds): an enum with a tuple payload dropped
+// through its `__kryos_drop_<E>` helper (an array element `[Option<(str, [str])>]`, `[T]` with
+// `T.P((str, [str]))`) never released the tuple, its leaves or the enum box. Struct-field,
+// map-value and `shared` holders are pinned alongside.
+use std::option::{Option, Some, None}
+struct W {
+    o: Option<(str, [str])>,
+}
+enum T {
+    P((str, [str])),
+    Z(i64),
+}
+fn run(mode: i64, s: str) -> i64 {
+    if mode == 1 {
+        let a: [Option<(str, [str])>] = [Some(("v" + s, ["x" + s]))]
+        return len(a)
+    } elif mode == 2 {
+        let o: Option<(str, [str])> = Some(("v" + s, ["x" + s]))
+        match o {
+            Some(t) => return len(t.1),
+            None() => return 0,
+        }
+    } elif mode == 3 {
+        let mut a: [Option<(str, [str])>] = [None()]
+        a[0] = Some(("v" + s, ["x" + s]))
+        return len(a)
+    } elif mode == 4 {
+        let a: [Option<(str, [str])>] = [Some(("v" + s, ["x" + s]))]
+        match a[0] {
+            Some(t) => return len(t.1),
+            None() => return 0,
+        }
+    } elif mode == 5 {
+        let a: [Option<(str, i64)>] = [Some(("v" + s, 1))]
+        return len(a)
+    } elif mode == 6 {
+        let mut a: [Option<(str, [str])>] = [Some(("v" + s, ["x" + s]))]
+        a[0] = None()
+        return len(a)
+    }
+    if mode == 7 {
+        let ws: [W] = [W { o: Some(("v" + s, ["x" + s])) }]
+        return len(ws)
+    } elif mode == 8 {
+        let m: map<str, Option<(str, [str])>> = {"k": Some(("v" + s, ["x" + s]))}
+        return len(m)
+    } elif mode == 9 {
+        let ts: [T] = [T.P(("v" + s, ["x" + s])), T.Z(1)]
+        match ts[0] {
+            T.P(p) => return len(p.1),
+            T.Z(_) => return 1000000,
+        }
+    } elif mode == 10 {
+        let sw: shared W = shared(W { o: Some(("v" + s, ["x" + s])) })
+        match sw.o {
+            Some(t) => return len(t.1),
+            None() => return 1000000,
+        }
+    }
+    return 0
+}
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        let mut m = 1
+        while m <= 10 {
+            acc = acc + run(m, s)
+            m = m + 1
+        }
+        i = i + 1
+    }
+    println(acc)
+}

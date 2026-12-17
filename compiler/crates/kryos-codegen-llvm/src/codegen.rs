@@ -2589,6 +2589,9 @@ impl LlvmCodegen {
 
         // Enum drop helpers.
         for (name, variants) in &enum_defs {
+            // A tuple payload counts (1.4.1 round 10, finding 10): an array
+            // element or field `Option<(str, [str])>` dropped through this
+            // helper leaked the tuple, its leaves and the enum box.
             let has_droppable = variants.iter().any(|v| {
                 v.fields.iter().any(|f| {
                     matches!(
@@ -2599,6 +2602,7 @@ impl LlvmCodegen {
                             | MirType::Function { .. }
                             | MirType::Enum(_)
                             | MirType::Shared(_)
+                            | MirType::Tuple(_)
                             | MirType::Map { .. }
                     )
                 })
@@ -2701,6 +2705,7 @@ impl LlvmCodegen {
                                 | MirType::Function { .. }
                                 | MirType::Enum(_)
                                 | MirType::Shared(_)
+                                | MirType::Tuple(_)
                                 | MirType::Map { .. }
                         )
                     })
@@ -2775,6 +2780,39 @@ impl LlvmCodegen {
                         MirType::Enum(_) if defer_fi == Some(*fi) => {
                             self.emit_line(&format!("  {fval} = load ptr, ptr {fgep}"));
                             self.emit_line(&format!("  store ptr {fval}, ptr %edrop_slot_{uid}"));
+                        }
+                        // A tuple payload box: the last owner releases its
+                        // leaves and frees it (as emit_enum_drop_inner does).
+                        MirType::Tuple(ref tes) => {
+                            let tty = self.sig_ty_to_llvm(fty);
+                            if tty.starts_with('{') {
+                                let tes = tes.clone();
+                                self.emit_line(&format!("  {fval} = load ptr, ptr {fgep}"));
+                                let sh = self.next_temp();
+                                let is_sh = self.next_temp();
+                                let tu = self.temp_counter;
+                                self.temp_counter += 1;
+                                let own = format!("etup_own_{tu}");
+                                let end = format!("etup_end_{tu}");
+                                self.emit_line(&format!("  {sh} = call i64 @kryos_struct_release_shared(ptr {fval})"));
+                                self.emit_line(&format!("  {is_sh} = icmp ne i64 {sh}, 0"));
+                                self.emit_line(&format!("  br i1 {is_sh}, label %{end}, label %{own}"));
+                                self.emit_line(&format!("{own}:"));
+                                let dummy = MirFunction {
+                                    name: String::new(),
+                                    params: Vec::new(),
+                                    ret_ty: MirType::I64,
+                                    blocks: Vec::new(),
+                                    locals: Vec::new(),
+                                    attributes: MirAttributes::default(),
+                                    source_file: None,
+                                    source_line: 0,
+                                };
+                                self.emit_tuple_drop(&fval, &tty, &tes, &dummy);
+                                self.emit_line(&format!("  call void @kryos_free(ptr {fval})"));
+                                self.emit_line(&format!("  br label %{end}"));
+                                self.emit_line(&format!("{end}:"));
+                            }
                         }
                         MirType::Struct(ref n) | MirType::Enum(ref n)
                             // Skip a nested field whose type is an UNRESOLVED
