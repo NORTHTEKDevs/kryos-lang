@@ -16114,3 +16114,30 @@ Not probed by the verifier (same naming scheme, now covered by claim_helper_name
 Gate b47: 34 rc=0 + ALLDONE (zero_holes 1108 PASS 0 FAIL, cargo test rc=0); docs gates 3/3 rc=0; clippy rc=0; lint 0 findings.
 Commit: 7a56806c
 
+
+## Verifier round 22 (2026-12-18)
+
+Verifier: opus, brief verify22/brief.md, against HEAD 2ef23df5. Not clean: 1 finding.
+
+Finding 1 (MEDIUM, pre-existing: kryos_base identical; all 3 backends): leak in `==` on a
+recursive struct/enum/tuple type when the program's first `==` on it is on the container
+(`[Rk] == [Rk]`). Every later `==` on the type (array or value) leaked its nested arrays;
+values correct. Probes k3 (struct), k4 (enum, tuple), control k5 (element first: flat).
+Cause: the struct/tuple/container/enum eq helpers registered func_ret_types/user_fn_names
+only after lowering their body, so a mutually recursive helper still being built was an
+unknown callee and the field reads passed to it got no drop.
+Fix: lower.rs, the four eq helpers register before lowering (fmt helper already did).
+
+Pins: tools/ownership_matrix/extra/os_eq_ctr_first_{struct,enum,tuple}.kry (+ .expect
+400/200/600). RED on round-21 build: leak on 9/9 legs. GREEN: matrix rows 3x3 PASS; k3, k4
+(4 modes), k5 flat at N=100 on JIT/CL/LL, free-diag 0.
+Clean areas per verifier: LLVM kryos_array_get unbox (nested stores, compound +=, loops,
+closures, @copy, f64/i32/Option/tuple/map one-field structs, aliasing self-assign), helper
+names (E0509 reserved prefixes, forced _cN collisions h2/h4), generic instance names g1,
+capabilities (eq helpers call no user methods).
+Ruling: pinned in the ownership matrix, not zero_holes - zero_holes has no leak check.
+Cost if wrong: none for coverage (the matrix runs in every batch gate).
+Clippy rc=0; lint 0 findings.
+Gate b48: 34 rc=0 + ALLDONE; docs gates 3/3 rc=0; clippy rc=0; lint lower.rs 0 findings.
+Commit: 8db67e74 (pushed).
+
