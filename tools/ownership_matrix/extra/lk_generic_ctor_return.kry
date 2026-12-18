@@ -1,0 +1,66 @@
+// 1.4.1 verifier round 15: `return L2.new()` in a specialized method of a
+// generic impl (`fn clear(self) -> L2<T>`) built the erased `L2___i64` and
+// returned it as an `L2___str`; LLVM leaked its array on every `clear`
+// (`std::collections` `List` / `Set` / `Stack` / `Queue` / `Deque` /
+// `Dict` `.clear()`).
+use std::collections::{List, Set, Stack, Queue, Deque, Dict}
+
+struct L2<T> {
+    data: [T],
+    length: i64
+}
+
+impl<T> L2<T> {
+    fn new() -> L2<T> {
+        let d: [T] = []
+        return L2 { data: d, length: 0 }
+    }
+    fn clear(self: L2<T>) -> L2<T> {
+        return L2.new()
+    }
+}
+
+fn mk_str() -> L2<str> {
+    return L2.new()
+}
+
+fn r_l2(s: str) -> i64 {
+    let mut l: L2<str> = L2.new()
+    l = l.clear()
+    let mut f: L2<fn(str) -> str> = L2.new()
+    f = f.clear()
+    let m = mk_str()
+    return l.length + f.length + m.length + 1
+}
+
+fn r_std(s: str) -> i64 {
+    let mut a: List<fn(str) -> str> = List.new()
+    a = a.push(|x: str| -> str { return x + s })
+    a = a.clear()
+    let mut b: Set<str> = Set.new()
+    b = b.add("b" + s)
+    b = b.clear()
+    let mut c: Stack<str> = Stack.new()
+    c = c.clear()
+    let mut d: Queue<str> = Queue.new()
+    d = d.clear()
+    let mut e: Deque<str> = Deque.new()
+    e = e.clear()
+    let mut g: Dict<str, i64> = Dict.new()
+    g = g.clear()
+    return a.len() + b.len() + 1
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        acc = acc + r_l2(s) + r_std(s)
+        i = i + 1
+    }
+    println(to_string(acc))
+}

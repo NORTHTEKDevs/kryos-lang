@@ -5487,6 +5487,16 @@ fn assign_per_branch(target: &ast::Expr, value: &ast::Expr) -> Option<ast::Stmt>
 
 /// The pointer-inequality-guarded release function for a directly-owned
 /// container type. Mirrors `retain_for_ty` for the release side.
+/// 1.4.1 round 15: a closure read out of a struct field (`h.f`, `mk(i).f`)
+/// stored into a slot that owns its value: the read is a borrow (the struct
+/// releases its function fields), so the slot takes its own reference.
+fn fn_field_read(ctx: &mut LoweringContext, value: &ast::Expr, ty: &MirType) -> bool {
+    matches!(ty, MirType::Function { .. })
+        && matches!(value, ast::Expr::FieldAccess { .. })
+        && !is_variant_expr(ctx, value)
+        && !is_tuple_elem_read(ctx, value)
+}
+
 fn release_if_ne_fn(ty: &MirType) -> Option<&'static str> {
     match ty {
         MirType::Str => Some("kryos_string_release_if_ne"),
@@ -6119,7 +6129,7 @@ pub fn lower_function(
             // drop. Excluding it leaked the whole struct per call. Not in a
             // generic impl, whose type parameters are erased to i64 slots
             // that can hold a boxed aggregate.
-            let scalar_field = is_copy_type(ctx, &tail_ty) && ctx.current_impl_generics.is_empty();
+            let scalar_field = is_copy_type(ctx, &tail_ty) && !erased_field_may_be_generic(ctx, expr);
             let source_struct_local_id = if tail_owns || tail_share || scalar_field {
                 None
             } else if let ast::Expr::FieldAccess { object, .. } = expr {
@@ -7632,20 +7642,34 @@ fn enclosing_stmt_temps(
             Some(i) => &ctx.blocks[i + 1..],
             None => &[],
         };
+        // 1.4.1 round 15: a temp defined after a call's exception check
+        // (`thrower(id(s) + id(s))` in a `try`: the second `id` is in the next
+        // block) is fresh too, when its block lies on every path from the
+        // statement's start to here (never one branch's only).
+        // An empty spine (a cycle, or the current block not reached) adds
+        // nothing, not even the current block. Computed only when a temp is
+        // not defined in the start block.
+        let mut spine_insts: Option<Vec<&Instruction>> = None;
         for l in &ctx.locals[locals_mark..ret_locals_mark] {
             let id = l.id;
+            // 1.4.1 round 15: a struct a user call returned (`match
+            // olen(gn(mkp(s)))`) is the statement's own temp too.
+            let struct_temp = is_owned_struct_ty(ctx, &l.ty);
             if l.name.is_some()
                 || l.mutable
                 || returned == Some(id.0)
                 || exclude.contains(&id)
                 || chosen.contains(&id)
-                || !matches!(l.ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. })
+                || !(struct_temp || matches!(l.ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. }))
             {
                 continue;
             }
             let is_def = |i: &Instruction| matches!(i, Instruction::Assign { dest, .. } if *dest == id);
-            let fresh_def = start_insts[inst_mark..].iter().any(|i| {
+            let fresh = |i: &Instruction| {
                 matches!(i, Instruction::Assign { dest, value } if *dest == id && match value {
+                    RValue::Call { func, .. } if struct_temp => is_user_fn(ctx, func),
+                    RValue::CallIndirect { .. } if struct_temp => true,
+                    _ if struct_temp => false,
                     RValue::Array(_) | RValue::StringConcat(_) => true,
                     // `p + "zz"` on strings: a fresh concatenation.
                     RValue::BinOp { op: MirBinOp::Add, .. } => matches!(l.ty, MirType::Str),
@@ -7676,7 +7700,24 @@ fn enclosing_stmt_temps(
                     }
                     _ => false,
                 })
-            });
+            };
+            let mut fresh_def = start_insts[inst_mark..].iter().any(fresh);
+            if !fresh_def {
+                if let Some(s) = si {
+                    let sp = spine_insts.get_or_insert_with(|| {
+                        let spine = window_spine_blocks(ctx, s);
+                        if spine.is_empty() {
+                            return Vec::new();
+                        }
+                        spine
+                            .iter()
+                            .flat_map(|&b| ctx.blocks[b].instructions.iter())
+                            .chain(ctx.current_instructions.iter())
+                            .collect()
+                    });
+                    fresh_def = sp.iter().any(|i| fresh(i));
+                }
+            }
             if !fresh_def {
                 continue;
             }
@@ -7723,6 +7764,14 @@ fn enclosing_stmt_temps(
                         // but not its callee operand (`f` itself is not a temp here).
                         RValue::CallIndirect { args, .. } => args.iter().any(|a| matches!(a, Operand::Local(l) if *l == id)),
                         RValue::BinOp { .. } => true,
+                        // A field read of a struct temp (`g(mkp(s).xs)`) takes its
+                        // own reference (own::rvalue_own), except a closure or
+                        // `dyn` field, which only borrows from the struct.
+                        RValue::Field { object: Operand::Local(o), .. } if *o == id => ctx
+                            .locals
+                            .iter()
+                            .find(|x| x.id == *dest)
+                            .is_some_and(|x| !matches!(x.ty, MirType::Function { .. } | MirType::DynTrait(_))),
                         _ => false,
                     },
                     _ => false,
@@ -11651,6 +11700,13 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                         // slot's own reference, as for a global.
                         let read_owned = retain_for_ty(&field_ty).is_some()
                             && assign_new_owns_read(ctx, &rvalue, None, &field_ty);
+                        // 1.4.1 round 15: `self.f = self.h.f` / `self.f =
+                        // mk(i).f`: the closure field read takes its own
+                        // reference, as `f = h.f` does for a local; stored
+                        // borrowed, the struct's drop freed it under the state.
+                        if fn_field_read(ctx, value, &field_ty) {
+                            retain_src = Some("kryos_fn_retain");
+                        }
                         if let RValue::Use(Operand::Local(src)) = &rvalue {
                             let src_ty = ctx
                                 .locals
@@ -11808,7 +11864,12 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                         return;
                                     }
                                 }
-                                let release_fn = release_if_ne_fn(&global_ty);
+                                // 1.4.1 round 15: a closure global owns its value
+                                // too; a replaced closure was never released.
+                                let release_fn = release_if_ne_fn(&global_ty).or(match global_ty {
+                                    MirType::Function { .. } => Some("kryos_fn_release_if_ne"),
+                                    _ => None,
+                                });
                                 // Detect the self-referential push-chain shape
                                 // `G = push(G, x)` at the AST level, before lowering
                                 // erases the identifier. Its first argument is a bare
@@ -11882,6 +11943,17 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 let read_owned = retain_for_ty(&global_ty).is_some()
                                     && assign_new_owns_read(ctx, &rvalue, None, &global_ty);
                                 let mut retain_src: Option<&'static str> = None;
+                                // 1.4.1 round 15: `GF = h.f` / `GF = mk(i).f`: the
+                                // closure field read takes its own reference, as
+                                // for a local; the struct keeps its drop.
+                                if fn_field_read(ctx, value, &global_ty) {
+                                    retain_src = Some("kryos_fn_retain");
+                                    let added: Vec<u32> =
+                                        ctx.partial_moved_locals.difference(&partial_before_rhs).copied().collect();
+                                    for id in added {
+                                        ctx.partial_moved_locals.remove(&id);
+                                    }
+                                }
                                 // Ownership round R (leak L-1, global form): an owned
                                 // join slot (`G = if c { push(G, s) } else { G }`)
                                 // moves its own reference into the global: no retain,
@@ -13837,10 +13909,35 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
             let ret_block_mark = ctx.next_block;
             let ret_locals_mark = ctx.locals.len();
             let ret_partial_moved_before = ctx.partial_moved_locals.clone();
+            // 1.4.1 round 15: `return List.new()` binds the ctor's type
+            // parameters from the declared return type, as an annotated `let`
+            // does: in `List__clear___str` it built a `List___i64` and returned
+            // it as a `List___str` (LLVM leaked the array of every `clear`).
+            let saved_let_expected = ctx.pending_let_expected.take();
+            // Only when the declared return type is an instance of the ctor's
+            // own type (`-> L2<T>` for `L2.new()`).
+            let is_inst = |n: &str, b: &str| n == b || n.starts_with(&format!("{b}___"));
+            let bare_ctor: Option<String> = value
+                .as_ref()
+                .and_then(|e| bare_generic_ctor_type(ctx, e))
+                .filter(|b| matches!(&ret_ty, MirType::Struct(r) if is_inst(r, b)));
+            if bare_ctor.is_some() {
+                ctx.pending_let_expected = Some(ret_ty.clone());
+            }
             let mut operand = value.as_ref().map(|e| {
                 let op = lower_expr_to_operand(ctx, e);
                 coerce_to_dyn_if_needed(ctx, op, &ret_ty, e)
             });
+            ctx.pending_let_expected = saved_let_expected;
+            // The call's result temp was typed from the erased instance
+            // (`L2___i64`); it is the declared return type's value.
+            if let (Some(b), Some(Operand::Local(id))) = (&bare_ctor, &operand) {
+                if let Some(l) = ctx.locals.iter_mut().find(|l| l.id == *id && l.name.is_none()) {
+                    if matches!(&l.ty, MirType::Struct(n) if is_inst(n, b)) {
+                        l.ty = ret_ty.clone();
+                    }
+                }
+            }
             // A closure field read: the struct drop releases function
             // fields, so the returned closure takes its own reference -- here,
             // before the drops below release the struct -- and the source
@@ -14081,7 +14178,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                 || ret_field_share
                 || ret_fn_field
                 || (ret_field_ty.as_ref().is_some_and(|t| is_copy_type(ctx, t))
-                    && ctx.current_impl_generics.is_empty())
+                    && !value.as_ref().is_some_and(|v| erased_field_may_be_generic(ctx, v)))
             {
                 None
             } else if let Some(ast::Expr::FieldAccess { object, .. }) = value.as_ref() {
@@ -32383,6 +32480,55 @@ fn mono_mangled_name(ctx: &LoweringContext, base: &str, concrete_types: &[MirTyp
 /// another); only fall back to the ambiguous naive split for a name that
 /// matches nothing registered (should not happen for a real monomorphized
 /// name, but keeps this total).
+/// 1.4.1 round 15: a no-argument associated fn of a generic impl
+/// (`List.new()`, `List::new()`), whose type parameters only an expected type
+/// can bind.
+fn bare_generic_ctor_type(ctx: &LoweringContext, e: &ast::Expr) -> Option<String> {
+    let (ty, method, args) = match e {
+        ast::Expr::MethodCall { object, method, args, .. } => match object.as_ref() {
+            ast::Expr::Identifier { name, .. } if visible_local(ctx, name).is_none() => (name, method, args),
+            _ => return None,
+        },
+        ast::Expr::StaticMethodCall { type_name, method, args, .. } => (type_name, method, args),
+        _ => return None,
+    };
+    (args.is_empty()
+        && ctx
+            .generic_impl_fn_templates
+            .get(&(ty.clone(), method.clone()))
+            .is_some_and(|t| !t.has_self))
+    .then(|| ty.clone())
+}
+
+/// 1.4.1 round 15: in a generic impl's erased copy, a field read
+/// (`self.length`) may be an erased `T` slot holding a boxed value, so a
+/// scalar-typed read there was treated as moving out of its struct and the
+/// struct was never dropped (`Set.len()` leaked the whole set per call). Only
+/// a field whose DECLARED type in the generic template mentions a type
+/// parameter (or one that cannot be resolved) keeps that treatment.
+fn erased_field_may_be_generic(ctx: &LoweringContext, expr: &ast::Expr) -> bool {
+    if ctx.current_impl_generics.is_empty() {
+        return false;
+    }
+    let ast::Expr::FieldAccess { object, field, .. } = expr else {
+        return true;
+    };
+    let ast::Expr::Identifier { name, .. } = object.as_ref() else {
+        return true;
+    };
+    let Some(MirType::Struct(sn)) = visible_local(ctx, name).map(|l| l.ty.clone()) else {
+        return true;
+    };
+    let base = mono_base_name(ctx, &sn);
+    let Some(tpl) = ctx.generic_struct_templates.get(&base) else {
+        return true;
+    };
+    tpl.fields
+        .iter()
+        .find(|f| f.name == *field)
+        .is_none_or(|f| tpl.generic_params.iter().any(|g| type_expr_mentions_param(&f.ty, g)))
+}
+
 fn mono_base_name(ctx: &LoweringContext, name: &str) -> String {
     // Prefix+separator matches must be checked BEFORE any "name is itself a
     // registered struct" exact-match shortcut: a monomorphized instance

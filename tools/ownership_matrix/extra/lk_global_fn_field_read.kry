@@ -1,0 +1,83 @@
+// 1.4.1 verifier round 15: a global closure assigned from a struct field
+// (`GF = mk(s).f`, `GF = GH.f`, `GF = hs[0].f`) took no reference of its own,
+// so freeing the struct left the global calling a freed closure; a global
+// closure assigned from an element or a local (`GF = fs[0]`, `GF = g`) never
+// released the closure it replaced.
+struct H {
+    f: fn(str) -> str,
+    t: str,
+}
+
+struct W {
+    h: H,
+}
+
+let mut GF: fn(str) -> str = |x: str| -> str { return x + "0" }
+let mut GH: H = H { f: |x: str| -> str { return x }, t: "" }
+let mut GW: W = W { h: H { f: |x: str| -> str { return x }, t: "" } }
+
+fn mk(s: str) -> H {
+    let tag = "x" + s
+    return H { f: |x: str| -> str { return x + tag }, t: "t" + s }
+}
+
+fn w_temp(s: str) -> str {
+    GF = mk(s).f
+    return GF("a")
+}
+
+fn w_global_root(s: str) -> str {
+    GH = mk(s)
+    GF = GH.f
+    GH = mk("z")
+    return GF("b")
+}
+
+fn w_elem_root(s: str) {
+    let hs = [mk(s)]
+    GF = hs[0].f
+}
+
+fn w_nested_temp(s: str) -> str {
+    GF = W { h: mk(s) }.h.f
+    return GF("d")
+}
+
+fn w_nested_global(s: str) -> str {
+    GW = W { h: mk(s) }
+    GF = GW.h.f
+    GW = W { h: mk("y") }
+    return GF("e")
+}
+
+fn w_fn_elem(s: str) -> str {
+    let fs = [mk(s).f]
+    GF = fs[0]
+    GF = fs[0]
+    return GF("f")
+}
+
+fn w_local(s: str) -> str {
+    let g = mk(s).f
+    GF = g
+    GF = g
+    return GF("g")
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        acc = acc + len(w_temp(s)) + len(w_global_root(s))
+        w_elem_root(s)
+        acc = acc + len(GF("c"))
+        acc = acc + len(w_nested_temp(s)) + len(w_nested_global(s))
+        acc = acc + len(w_fn_elem(s)) + len(w_local(s))
+        i = i + 1
+    }
+    println(to_string(acc) + " " + GF("h"))
+}

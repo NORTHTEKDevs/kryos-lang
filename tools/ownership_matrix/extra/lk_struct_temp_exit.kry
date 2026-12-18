@@ -1,0 +1,73 @@
+// 1.4.1 verifier round 15: a struct returned by a user call and used as a
+// temporary argument in a statement that is left early (a `match` whose arms
+// return) was not released on that exit: `match olen(gn(mkp(s)))` leaked a
+// whole `P` per call.
+use std::option::{Option, Some, None}
+
+struct P {
+    t: str,
+    xs: [str],
+}
+
+fn olen(s: str) -> Option<i64> {
+    if len(s) > 1 {
+        return Some(len(s))
+    }
+    return None()
+}
+
+fn mkp(s: str) -> P {
+    return P { t: s, xs: [s + "x"] }
+}
+
+fn gn(p: P) -> str {
+    return p.t
+}
+
+fn m_named(s: str) -> i64 {
+    match olen(gn(mkp(s + "a"))) {
+        Some(n) => { return n }
+        None() => { return 0 }
+    }
+}
+
+fn m_closure(s: str) -> i64 {
+    let g = |p: P| -> str { return p.t }
+    match olen(g(mkp(s + "a"))) {
+        Some(n) => { return n }
+        None() => { return 0 }
+    }
+}
+
+fn m_field(s: str) -> i64 {
+    let g = |xs: [str]| -> str { return xs[0] }
+    match olen(g(mkp(s).xs)) {
+        Some(n) => { return n }
+        None() => { return 0 }
+    }
+}
+
+fn m_loop(s: str) -> i64 {
+    let mut i = 0
+    while i < 3 {
+        match olen(gn(mkp(s + "b"))) {
+            Some(n) => { break }
+            None() => { i = i + 1 }
+        }
+    }
+    return i + 1
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        acc = acc + m_named(s) + m_closure(s) + m_field(s) + m_loop(s)
+        i = i + 1
+    }
+    println(to_string(acc))
+}

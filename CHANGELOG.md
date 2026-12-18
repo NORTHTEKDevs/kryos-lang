@@ -171,6 +171,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `lk_closure_nested_field_arg`, `lk_closure_temp_exit`,
   `lk_try_tail_match_exit`, `lk_reassign_same_fn_field`,
   `lk_global_same_read` and `lk_actor_state_same_read`.
+- Verifier round 15: a global or actor-state closure assigned from a struct
+  field (`GF = mk(s).f`, `GF = GH.f`, `self.f = self.h.f`) takes its own
+  reference; before, freeing the struct left the global calling a freed
+  closure. A closure global releases the closure it replaces (`GF = fs[0]`,
+  `GF = g`). A method of a generic impl that returns a scalar field
+  (`Set.len()`, `List.len()`) releases its receiver, so the `std::collections`
+  types no longer leak. A struct returned by a call and used as a temporary in
+  a statement that is left early (`match olen(gn(mkp(s)))` with returning
+  arms) is released. Inside `try`, every call result in the argument of a
+  throwing call (`thrower(id(s) + id(s))`) is released. `return L2.new()` in a
+  generic impl builds the declared return type's instance (`clear()` leaked
+  an array per call on LLVM). Pinned by `lk_global_fn_field_read`,
+  `lk_actor_state_fn_field`, `lk_generic_method_scalar_field`,
+  `lk_struct_temp_exit`, `lk_try_concat_calls_throw` and
+  `lk_generic_ctor_return`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.

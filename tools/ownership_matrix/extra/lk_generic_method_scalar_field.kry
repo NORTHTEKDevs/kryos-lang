@@ -1,0 +1,66 @@
+// 1.4.1 verifier round 15: a method of a generic impl lowered as the erased
+// shared copy (`fn len(self: S<T>) -> i64 { return self.length }`) took its
+// entry reference to `self` and never dropped it, because a scalar field read
+// there was treated as moving out of `self`: every `Set.len()`, `List.len()`
+// or `st.size()` call leaked the receiver.
+use std::collections::{List, Set}
+
+struct GS<T> {
+    items: [T],
+    length: i64
+}
+
+impl<T> GS<T> {
+    fn size(self: GS<T>) -> i64 {
+        return self.length
+    }
+    fn tail_size(self: GS<T>) -> i64 {
+        self.length
+    }
+    fn first_len(self: GS<T>) -> i64 {
+        return len(self.items)
+    }
+}
+
+fn r_ret(s: str) -> i64 {
+    let st: GS<str> = GS { items: ["a" + s], length: 1 }
+    return st.size()
+}
+
+fn r_tail(s: str) -> i64 {
+    let st: GS<str> = GS { items: ["b" + s], length: 2 }
+    let n = st.tail_size()
+    return n
+}
+
+fn r_items(s: str) -> i64 {
+    let st: GS<str> = GS { items: ["c" + s], length: 3 }
+    return st.first_len()
+}
+
+fn r_set(s: str) -> i64 {
+    let mut st: Set<str> = Set.new()
+    st = st.add("d" + s)
+    st = st.add("e" + s)
+    return st.len()
+}
+
+fn r_list(s: str) -> i64 {
+    let mut l: List<str> = List.new()
+    l = l.push("f" + s)
+    return l.len()
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        acc = acc + r_ret(s) + r_tail(s) + r_items(s) + r_set(s) + r_list(s)
+        i = i + 1
+    }
+    println(to_string(acc))
+}

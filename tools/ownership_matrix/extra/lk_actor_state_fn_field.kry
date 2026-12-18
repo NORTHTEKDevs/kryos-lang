@@ -1,0 +1,50 @@
+// 1.4.1 verifier round 15: an actor closure state field assigned from a
+// struct field (`self.f = self.h.f`, `self.f = mk(i).f`) took no reference of
+// its own: the struct's drop freed the closure under the state, and the next
+// overwrite released it again.
+use std::chan::{Channel, new_channel, send_val, receive}
+
+struct H {
+    f: fn(str) -> str,
+    t: str,
+}
+
+fn mk(s: str) -> H {
+    let tag = "x" + s
+    return H { f: |x: str| -> str { return x + tag }, t: "t" + s }
+}
+
+actor St {
+    h: H
+    f: fn(str) -> str
+    fn clo(self, i: i64, reply: Channel) {
+        self.h = mk("{i}")
+        self.f = self.h.f
+        self.f = self.h.f
+        self.h = mk("qq")
+        send_val(reply, 1)
+    }
+    fn clotemp(self, i: i64, reply: Channel) {
+        self.f = mk("{i}").f
+        send_val(reply, 2)
+    }
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let st = St()
+    let ch = new_channel()
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let k = i % 7
+        st.clo(k, ch)
+        acc = acc + receive(ch)
+        st.clotemp(k, ch)
+        acc = acc + receive(ch)
+        i = i + 1
+    }
+    println(to_string(acc))
+}
