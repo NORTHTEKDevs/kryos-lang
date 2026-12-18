@@ -16089,3 +16089,28 @@ Ruling: user fn named like an instance with a `_cN` suffix (probe g3: `fn Bx__rd
 Gate b46: 34 rc=0 + ALLDONE (zero_holes 1104 PASS 0 FAIL, cargo test rc=0); docs gates 3/3 rc=0.
 Commit: cfddc5e5
 
+
+## 1.4.1 verifier round 21 (2026-12-18)
+
+Verifier: opus, brief and report in scratchpad verify21/. Not clean: 2 findings.
+
+Finding 1 (HIGH, regression from 2cd3a834 round 11, LLVM only): a field store into an array element of a one-field struct (`b[0].s = b[0].s + "z"`) freed the element. `old_place_operand` reads the element with a raw `kryos_array_get`; the LLVM runtime-call coercion rebuilt a one-field struct BY VALUE with the element pointer as its field (`insertvalue %Xq undef, ptr`), so the old-field release freed the element box. v4: empty line at N=1, UTF-8 panic at N=10; v6/v3: SIGSEGV, LL diag DOUBLE-FREE. JIT and CL were right; kryos_base LL was right.
+Fix: kryos-codegen-llvm codegen.rs, the runtime-call coercion unboxes `kryos_array_get` with an aggregate dest like `kryos_map_get` (inttoptr + load), matching the `RValue::Index` element read.
+
+Finding 2 (HIGH, pre-existing; kryos_base identical): synthesized helper names were not injective. Each helper was named from the type's Display with non-alphanumerics turned into `_` and reused by name, so `(X_Y, Z)`/`(X, Y_Z)` shared `__kryos_eq_tuple_2_X_Y_Z` (wrong `==` on JIT/CL, JIT/CL vs LL divergence, out-of-bounds read), the struct `tuple_2_str_str` shared the `(str, str)` tuple helper, and `[X__Y]`/`(X, Y)` shared `__kryos_fmt__X__Y_` and `__kryos_vcopy__X__Y_` (SIGSEGV, stack overflow, LLVM build failure).
+Fix: kryos-mir lower.rs, `claim_helper_name(ctx, kind, key, readable)` plus `LoweringContext.helper_name_of` (identity `kind \u{1} Display` -> name). It returns the existing name for a known identity; a new identity whose readable name is already a helper, a user fn or a generic instance gets `_c1`, `_c2`, ... It is used by every helper site: eq (struct, enum), eqt (tuple), eqc (container), fmt, default, vcopy, vsnap, pcopy, popne. `nt_conv_fn` (narrow, in coerce_sinks) keeps its own `seen` map (identity `A \u{1} B` -> name) with the same rule, seeded with the program's function names.
+
+Pins (tests/zero_holes), RED on the round-20 binary, then GREEN on 3 backends:
+- l141_arr_elem_field_store.kry: RED LL rc=139; GREEN `a9z+q9+a9+w9z/7`.
+- l141_helper_name_tuple_eq.kry: RED JIT/CL `false true true true`; GREEN `false true false true`.
+- l141_helper_name_struct_vs_tuple.kry: RED JIT/CL `true true`; GREEN `true false`.
+- l141_helper_name_fmt_vcopy.kry: RED JIT/CL rc=139, LL build failure (`'%t90' defined with type 'ptr' but expected '{ %X, %Y }'`); GREEN.
+Probes on the new binary: v4, v6 and v3 (rb21, N=1/10) are flat on arr/str/arc/box/raw with diag 0 on all 3 backends; e2 gives `true false` on all 3 (kryos_base still rc=139). The l141_mono_name pins still pass (9 fixtures x 3). clippy -D warnings rc=0; lint 0 findings.
+
+Ruling: helper names use a registry with a `_cN` step-aside, the same pattern as round 19, rather than an escaping scheme. It is injective by construction, existing names stay the same unless they collide, and the only name parsers (VCOPY_PREFIX / PCOPY_PREFIX / `__kryos_popne_` prefix checks) still match. Cost if wrong: a helper created outside `claim_helper_name` could still collide; all 10 creation sites were converted (grep `synthesized_eq_helpers.insert` leaves only the one inside claim_helper_name).
+Ruling: the narrow-helper change is hardening by the same mechanism, without its own pin. A collision needs a struct-to-struct narrowing whose sanitized names meet across `_to_`, and I found no quick reachable program. Cost if wrong: none for correctness; the change only renames on collision.
+Ruling: the double `kryos_string_release_if_ne` in the field-store MIR noted by the verifier is left alone. Counts balance on every backend after the fix (rb21 flat, diag 0), and the pin covers it. Cost if wrong: a leak or double free there would show in the matrix/zero_holes gates.
+Not probed by the verifier (same naming scheme, now covered by claim_helper_name): eq_ctr, default, pcopy and narrow collisions.
+Gate b47: 34 rc=0 + ALLDONE (zero_holes 1108 PASS 0 FAIL, cargo test rc=0); docs gates 3/3 rc=0; clippy rc=0; lint 0 findings.
+Commit: 7a56806c
+
