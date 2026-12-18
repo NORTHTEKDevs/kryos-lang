@@ -15646,3 +15646,64 @@ legs); all 93 lk_ rows green; verifier probes t3 (1-12), t6, t7 (1-8), t19 (21, 
 t21 (2-4), u1-u6 flat at N=100/1000 with correct values; clippy -D warnings rc=0; lint 0 findings.
 Commit: 16e05168 fix(1.4.1): round 13 - same-value reassign, pcopy nested, exit temps, fn arrays
 
+
+## 1.4.1 verifier round 14 (2026-12-17)
+
+Verifier (one opus subagent, brief scratchpad/v14/brief.md, probes scratchpad/verify14)
+attacked the round-13 commit 16e05168: same-value reassign, pcopy, identity user fns on
+exits, nested loops, fn_serial, nested lets, throw of owned reads, array overwrite,
+StringBuilder, spawn args, closures capturing arrays of maps, capability checks (c1-c10
+all denied). No use-after-free, double free, wrong value, backend divergence or
+capability bypass. Six leak classes, all pre-existing (same or worse on the round-6 base
+build). Round 14 is NOT clean; the clean-round count stays at 0.
+
+Findings and fixes (compiler/crates/kryos-mir/src/lower.rs):
+1. `f(w.h.c)` with `f` a closure left `w` partially moved, never dropped (whole struct
+   per call on Cranelift/JIT). `struct_alias_lent_only` now treats a CallIndirect
+   argument (not the callee) as lent, like a user fn argument.
+2. `match olen(f(s + "p")) { Some(n) => { return n } .. }` with a local closure: the
+   closure result and its temp argument leaked (2 str per call). `enclosing_stmt_temps`:
+   a CallIndirect result is a fresh def; a CallIndirect ARGUMENT use is borrow-only.
+3. A `match` ending a `try` body: `lower_try_catch` lowered the tail expression with no
+   statement frame, so a throw/return in its arms released nothing. The tail Expr now
+   pushes a frame like `lower_stmt`.
+4. `f = h.f` twice (closure local): the read is retained (kryos_fn_retain) but the old
+   closure was released through fn_release_if_ne(old, new). Now released unconditionally
+   when the closure field read was retained.
+5. Actor `self.out = self.xs[0]` twice: same rule for the actor state path
+   (`assign_new_owns_read` -> release with new = 0, no second retain of an already
+   retained map read).
+6. Global `GS = xs[0]` twice, `GS = mm["k"]`: same. New finding while fixing: a SINGLE
+   `GS = mm["k"]` leaked one str per store (retain_opt by the map read plus retain_src).
+   New helper `assign_new_owns_read` shared by the local, global and actor-state paths.
+
+Rulings:
+- Ruling: a closure's struct argument is lent (round-14 #1) -- closure parameters
+  follow the named-function contract (the callee takes its own reference at entry);
+  probes s1.kry modes 1/2/4/5 (closure stores q in a global, returns it, wraps it,
+  returns a field of it) are correct with diag 0 on 3 backends -- cost if wrong: a
+  closure path that keeps its struct parameter WITHOUT an entry reference would become
+  a use-after-free after the caller drops the root; the pinned row lk_closure_nested_field_arg
+  and the zero_holes/no_double_free gates are the guard.
+- Ruling: a CallIndirect argument is borrow-only in `enclosing_stmt_temps` (#2) -- same
+  contract; the callee operand itself is excluded -- cost if wrong: a closure that
+  RETURNS its str argument used as an exit temp would be released twice; probes
+  a3/a13 identity shapes (named) are clean, the closure identity shape is covered by
+  the same rule as named fns (results are their own reference).
+- Ruling: RED for the six new rows is shown on the round-6 base build (kryos_base)
+  rather than on 16e05168 -- the 16e05168 binary was rebuilt away before the rows were
+  written; the verifier measured the same leak on both for every finding -- cost if
+  wrong: a row could be GREEN on 16e05168 for an unrelated reason; each row's shape is
+  the verifier's reproducer.
+
+Rows (each FAIL x3 on kryos_base, PASS x3 on head): lk_closure_nested_field_arg (2000),
+lk_closure_temp_exit (3000), lk_try_tail_match_exit (1200), lk_reassign_same_fn_field
+(3800), lk_global_same_read (2000 o3), lk_actor_state_same_read (1600).
+
+Verification: verifier reproducers a2c 1-7, a5b 1-5, a5c 1-4, a1b 1-2, a11 1/5/7, a12
+1/5, plus g5 1-6, t3 1-4, s1 1-5: flat N=100 vs N=1000 on JIT/CL/LL, diag 0. clippy
+-D warnings rc=0; vibecode-lint lower.rs 0 findings. Gate b39: see below.
+Gate b39: 34 rc=0 + ALLDONE; docs gates (narrow_int, stability_stale, status) rc=0.
+Commit: 59ec5d9a fix(1.4.1): round 14 - closure args/temps, try tail frame, same-read reassign
+Clean-round count: 0 (round 14 had findings). Next: verifier round 15.
+
