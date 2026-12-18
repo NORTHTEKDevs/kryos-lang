@@ -16060,3 +16060,32 @@ instead of name by name.
 Gate b45: 34 rc=0 + ALLDONE (zero_holes 1099 PASS 0 FAIL, cargo test rc=0); docs gates 3/3 rc=0.
 Commit: 4c13ed11
 
+
+## 1.4.1 verifier round 20 (2026-12-18) - instance bases from the registry, not the name
+
+Verifier round 20 (opus, report scratchpad/verify20/report.md) on 4c13ed11: NOT clean. Three findings, all pre-existing (kryos_base identical), all the round-19 class (two instances meet at one name) through paths 4c13ed11 did not cover. Reproduced here before fixing (t8 READ:TOPSECRET1, w3 READ:TOPSECRET/7, v3 "Bx:p2/2").
+1. CRITICAL: the round-19 method key used the readable base `{target}__{method}`: `Bx__q<T>.rd` and `Bx<T>.q__rd` share it, so one body served both (pure `b.q__rd()` ran a file_read, also across modules inside deny!; different layouts SIGSEGV).
+2. CRITICAL: `mono_base_name` took the longest registered type followed by `___`. `Bx<(i64, i64)>` is `Bx____i64__i64_`, so with a generic `Bx_` declared the method resolved to `Bx_.rd` (pure caller inside deny!(fs:read) read a file; different layouts SIGSEGV).
+3. HIGH: `ensure_dyn_instance_vtables` (and the Cranelift/LLVM vtable fallbacks) split at the first `___`: a `dyn Show` from `Bx_<i64>` (`Bx____i64`) called `Bx`'s show. Display (`to_string`, `<...>` placeholders, opaque check) used the same split and named a `Bx_` value `Bx`.
+
+Fix (lower.rs, both codegens):
+- `mono_mangled_name` takes a separate identity base; methods use `{target}\u{2}{method}`.
+- New `registered_mono_base` / `mono_base_of` / `is_mono_instance_of`: the base of an instance name comes from the round-19 registry; only names it never built fall back to the old text rules. `mono_base_name`, `ensure_dyn_instance_vtables`, `is_user_fn`, `nt_base` (CoerceEnv now carries the registry), the display helpers and every `starts_with("{base}___")` instance test (enum join, bare-ctor return, `prefer_template_instance`, ret-hint) use it.
+- Codegen vtable fallback: every generic base the name can be read as is a candidate; more than one is a compile error (UnsupportedOperation), never a guess.
+- A new instance name also steps aside (`_cN`) from any user fn / method name (`Bx___rd` is `Bx_.rd`): the generic-fn-at-struct-`rd` program (probe g1) built with a duplicate-definition error and now runs.
+
+Pins (RED on 4c13ed11 binary, GREEN after, 3 backends each):
+- tests/zero_holes/l141_mono_name_method_split_cap.kry (RED: rc=98 file_read panic in Bx__q__rd___i64 from the pure call) -> pure:p1
+- tests/zero_holes/l141_mono_name_method_split_both.kry (RED: SIGSEGV after q:q5) -> q:q5 | b:p1 | q:r7 | b:s9
+- tests/zero_holes/l141_mono_name_tuple_base_cap.kry (RED: rc=98 file_read in Bx___rd) -> pure:secret.txt/7
+- tests/zero_holes/l141_mono_name_dyn_base.kry (RED: "Bx:p2/2", printed "Bx { ... }") -> Bx_:p2/2+Bx:q/2 | Bx_ { path: "z", v: 1 }
+- tests/zero_holes/l141_mono_name_user_fn_name.kry (RED: Duplicate definition Bx___rd) -> pure:1
+run_gate.sh l141_mono_name: 9 fixtures x 3 PASS; matrix lk_mono_name_multiarg PASS. Verifier probes t8 t4 w2 w3 w4 v3 all correct now.
+clippy -D warnings rc=0; lint (lower.rs + both codegen.rs) 0 findings.
+
+Ruling: registry-backed base recovery, not a name-format change or reserving `_`-edged type names - the registry already holds the exact identity, so every reader becomes exact without changing a symbol or rejecting a legal program - cost if wrong: a name built outside `mono_mangled_name` still falls back to the old text rule (none found; the codegen fallback now errors on ambiguity instead of guessing).
+Ruling: codegen vtable fallback errors on more than one candidate base - fail closed; lowering registers every generic dyn instance first, so it should not be reached - cost if wrong: a legal program fails to build loudly.
+Ruling: user fn named like an instance with a `_cN` suffix (probe g3: `fn Bx__rd___i64_c1` beside generic fn `Bx__rd<T>`) runs correctly on JIT/CL; the LLVM build fails loudly (`'%_2' defined with type 'ptr' but expected 'i64'`), identically on kryos_base - pre-existing, loud, not a silent value or capability bug; left out of scope - cost if wrong: such a program does not build on LLVM.
+Gate b46: 34 rc=0 + ALLDONE (zero_holes 1104 PASS 0 FAIL, cargo test rc=0); docs gates 3/3 rc=0.
+Commit: cfddc5e5
+
