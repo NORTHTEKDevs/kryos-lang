@@ -1,0 +1,33 @@
+// expect-out: false true false true
+// 1.4.1 verifier round 21: the tuple `==` helper was named from its element
+// types with every non-alphanumeric character turned into `_`, so
+// `(X_Y, Z)` and `(X, Y_Z)` both got `__kryos_eq_tuple_2_X_Y_Z` and the second
+// comparison ran the first one's body: a wrong `==` (JIT, Cranelift) and a
+// read past the end of the one-field `X`.
+struct X_Y { a: i64, b: i64 }
+struct Z { c: i64 }
+struct X { a: i64 }
+struct Y_Z { b: i64, c: i64 }
+fn first(i: i64) -> bool {
+    let p = (X_Y { a: i, b: 2 }, Z { c: 3 })
+    let q = (X_Y { a: i, b: 2 }, Z { c: 4 })
+    return p == q
+}
+fn first_t(i: i64) -> bool {
+    let p = (X_Y { a: i, b: 2 }, Z { c: 3 })
+    let q = (X_Y { a: i, b: 2 }, Z { c: 3 })
+    return p == q
+}
+fn second(i: i64) -> bool {
+    let p = (X { a: i }, Y_Z { b: 2, c: 3 })
+    let q = (X { a: i }, Y_Z { b: 2, c: 99 })
+    return p == q
+}
+fn second_t(i: i64) -> bool {
+    let p = (X { a: i }, Y_Z { b: 2, c: 3 })
+    let q = (X { a: i }, Y_Z { b: 2, c: 3 })
+    return p == q
+}
+fn main() {
+    println(to_string(first(1)) + " " + to_string(first_t(1)) + " " + to_string(second(1)) + " " + to_string(second_t(1)))
+}

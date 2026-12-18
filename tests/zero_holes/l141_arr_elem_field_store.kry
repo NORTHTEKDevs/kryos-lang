@@ -1,0 +1,34 @@
+// expect-out: a9z+q9+a9+w9z/7
+// 1.4.1 verifier round 21: a field store into an array element
+// (`b[0].s = b[0].s + "z"`) reads the old field through a raw
+// `kryos_array_get`. On LLVM a one-field struct element was rebuilt by value
+// with the element POINTER as its field, so releasing the "old field" freed
+// the element box: an empty line, a UTF-8 panic, SIGSEGV or a double free.
+// Cranelift and the JIT were right.
+struct Xq { s: str }
+struct Wq { s: str, n: i64 }
+fn self_read(i: i64) -> str {
+    let mut b = [Xq { s: "a" + to_string(i) }]
+    b[0].s = b[0].s + "z"
+    return b[0].s
+}
+fn keep_old(i: i64) -> str {
+    let mut b = [Xq { s: "a" + to_string(i) }]
+    let old = b[0].s
+    b[0].s = "q" + to_string(i)
+    return b[0].s + "+" + old
+}
+fn two_fields(i: i64) -> str {
+    let mut b = [Wq { s: "w" + to_string(i), n: 7 }]
+    b[0].s = b[0].s + "z"
+    return b[0].s + "/" + to_string(b[0].n)
+}
+fn main() {
+    let mut r = ""
+    let mut i = 0
+    while i < 10 {
+        r = self_read(i) + "+" + keep_old(i) + "+" + two_fields(i)
+        i = i + 1
+    }
+    println(r)
+}

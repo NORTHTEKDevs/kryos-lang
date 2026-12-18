@@ -255,6 +255,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   name equals a user function or method (`Bx___rd` is `Bx_.rd`) now gets its
   own name instead of a duplicate-definition error. Pinned by
   `tests/zero_holes/l141_mono_name_*.kry`.
+- Verifier round 21: each compiler-made helper (`==`, `to_string`, value
+  copy, map default, narrowing and the rest) now has its own name per type.
+  The names were built from the type's text with punctuation turned into `_`,
+  so `(X_Y, Z)` and `(X, Y_Z)`, `[X__Y]` and `(X, Y)`, or a struct named
+  `tuple_2_str_str` and the tuple `(str, str)` shared one helper: `==` gave
+  the wrong answer, printing or copying crashed, or the release build failed.
+  Separately, on the release (LLVM) backend a field store into an element of
+  an array of one-field structs (`b[0].s = b[0].s + "z"`) freed the element,
+  printing an empty or garbled string, crashing, or freeing it twice. Pinned
+  by `tests/zero_holes/l141_helper_name_*.kry` and
+  `tests/zero_holes/l141_arr_elem_field_store.kry`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.

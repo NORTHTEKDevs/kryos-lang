@@ -8278,9 +8278,15 @@ impl LlvmCodegen {
                                 // unbox even a SINGLE-field aggregate dest --
                                 // generic coercion's single-field arm would
                                 // rebuild it BY VALUE from the box handle.
+                                // Round 21: an array element is boxed the same
+                                // way (the `RValue::Index` read unboxes it), and
+                                // the field-store old-value read calls
+                                // `kryos_array_get` directly: a one-field struct
+                                // was rebuilt with the element pointer as its
+                                // field, so the field release freed the box.
                                 let coerced = if matches!(
                                     runtime_fname,
-                                    "kryos_map_get" | "kryos_map_get_str"
+                                    "kryos_map_get" | "kryos_map_get_str" | "kryos_array_get"
                                 ) && (dest_ty.starts_with('{')
                                     || dest_ty.starts_with('%'))
                                 {

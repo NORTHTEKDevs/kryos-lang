@@ -158,6 +158,12 @@ pub struct LoweringContext {
     /// `__kryos_drop_<Type>` per-type helper the codegen backends already
     /// generate for destructors.
     synthesized_eq_helpers: HashSet<String>,
+    /// Round 21: helper identity (`kind \u{1} type`) -> helper name. A helper's
+    /// readable name sanitizes its type's Display, which is not injective
+    /// (`(X_Y, Z)` and `(X, Y_Z)`, or a struct named `tuple_2_str_str`); a
+    /// different identity whose readable name is taken gets `_c1`, `_c2`, ...
+    /// (see `claim_helper_name`).
+    helper_name_of: HashMap<String, String>,
     /// Building a spawn / actor-message snapshot: maps are copied too.
     vcopy_snapshot: bool,
     /// Names written THROUGH in the function being lowered (see
@@ -704,6 +710,7 @@ impl LoweringContext {
             mono_depth: 0,
             mono_chain: Vec::new(),
             synthesized_eq_helpers: HashSet::new(),
+            helper_name_of: HashMap::new(),
             vcopy_snapshot: false,
             write_roots: HashSet::new(),
             vcopy_suppress: false,
@@ -3313,7 +3320,7 @@ fn nt_conv_field(
     locals: &mut Vec<MirLocal>,
     insts: &mut Vec<Instruction>,
     generated: &mut Vec<MirFunction>,
-    seen: &mut HashSet<String>,
+    seen: &mut HashMap<String, String>,
 ) -> LocalId {
     let fresh = |locals: &mut Vec<MirLocal>, ty: &MirType| {
         let id = LocalId(locals.len() as u32);
@@ -3368,14 +3375,27 @@ fn nt_new_fn(
 /// the source signedness). `canonicalize_tuple_int_slots` then re-extends each
 /// tuple element into its 64-bit slot by the TARGET's signedness, so the slot
 /// holds the value in range of its declared width. Returns a fresh value.
-fn nt_conv_fn(env: &CoerceEnv, a: &MirType, b: &MirType, generated: &mut Vec<MirFunction>, seen: &mut HashSet<String>) -> String {
+fn nt_conv_fn(env: &CoerceEnv, a: &MirType, b: &MirType, generated: &mut Vec<MirFunction>, seen: &mut HashMap<String, String>) -> String {
     let mangle = |t: &MirType| -> String {
         format!("{t}").chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect()
     };
-    let name = format!("__kryos_narrow_{}_to_{}", mangle(a), mangle(b));
-    if !seen.insert(name.clone()) {
-        return name;
+    // Round 21: `seen` maps the conversion's identity (`A \u{1} B`) to its
+    // helper name. The readable name is not injective (struct `X` to `Y_to_Z`
+    // and `X_to_Y` to `Z` both read `X_to_Y_to_Z`), so a different identity
+    // whose readable name is taken (by another helper or by a program
+    // function, seeded by `coerce_sinks`) gets `_c1`, `_c2`, ...
+    let id = format!("{a}\u{1}{b}");
+    if let Some(name) = seen.get(&id) {
+        return name.clone();
     }
+    let readable = format!("__kryos_narrow_{}_to_{}", mangle(a), mangle(b));
+    let mut name = readable.clone();
+    let mut n = 1;
+    while seen.values().any(|v| *v == name) {
+        name = format!("{readable}_c{n}");
+        n += 1;
+    }
+    seen.insert(id, name.clone());
     let mut locals = vec![MirLocal { id: LocalId(0), name: Some("__nt_v".to_string()), ty: a.clone(), mutable: false }];
     match (a, b) {
         (MirType::Tuple(ae), MirType::Tuple(be)) => {
@@ -3761,7 +3781,7 @@ fn coerce_operand(
     slot: &Slot,
     in_tuple: bool,
     generated: &mut Vec<MirFunction>,
-    seen: &mut HashSet<String>,
+    seen: &mut HashMap<String, String>,
 ) {
     let Operand::Local(src) = *op else { return };
     let Some(a) = nt_local_ty(locals, op) else { return };
@@ -3859,7 +3879,8 @@ fn coerce_sinks(
         .collect();
     let env = CoerceEnv { sigs: &sigs, struct_defs, enum_defs, mono_keys };
     let mut generated: Vec<MirFunction> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    // Program functions are seeded so a helper name never shadows one.
+    let mut seen: HashMap<String, String> = functions.iter().map(|f| (format!("\u{0}fn\u{1}{}", f.name), f.name.clone())).collect();
 
     for f in functions.iter_mut() {
         let ret_ty = f.ret_ty.clone();
@@ -21933,6 +21954,29 @@ fn vcopy_wrap(ctx: &mut LoweringContext, e: ast::Expr, ty: &MirType) -> ast::Exp
     ast::Expr::FnCall { callee: Box::new(ast::Expr::Identifier { name, span }), args: vec![e], span }
 }
 
+/// Round 21: the name of the synthesized helper with identity `kind` + `key`
+/// (the type's Display), and whether it is new. A helper's readable name
+/// sanitizes the Display, which is not injective, so a DIFFERENT identity whose
+/// readable name is already a helper, a user fn or a generic instance gets
+/// `_c1`, `_c2`, ... instead of silently sharing the other type's body. A new
+/// name is registered before the caller builds the body (a recursive type
+/// calls its own helper).
+fn claim_helper_name(ctx: &mut LoweringContext, kind: &str, key: &str, readable: String) -> (String, bool) {
+    let id = format!("{kind}\u{1}{key}");
+    if let Some(name) = ctx.helper_name_of.get(&id) {
+        return (name.clone(), false);
+    }
+    let mut name = readable.clone();
+    let mut n = 1;
+    while ctx.synthesized_eq_helpers.contains(&name) || ctx.user_fn_names.contains(&name) || ctx.mono_key_of.contains_key(&name) {
+        name = format!("{readable}_c{n}");
+        n += 1;
+    }
+    ctx.helper_name_of.insert(id, name.clone());
+    ctx.synthesized_eq_helpers.insert(name.clone());
+    (name, true)
+}
+
 /// The `__kryos_vcopy_<T>(v: T) -> T` deep copy of `ty`, synthesized on first
 /// use: a struct / tuple is rebuilt from its (copied) fields, an array of
 /// copied values is rebuilt element by element, any other array is dup'd by
@@ -21942,17 +21986,17 @@ fn ensure_vcopy_helper(ctx: &mut LoweringContext, ty: &MirType) -> String {
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
         .collect();
-    let name = if ctx.vcopy_snapshot {
-        format!("{VCOPY_PREFIX}snap_{mangle}")
+    let (kind, readable) = if ctx.vcopy_snapshot {
+        ("vsnap", format!("{VCOPY_PREFIX}snap_{mangle}"))
     } else {
-        format!("{VCOPY_PREFIX}{mangle}")
+        ("vcopy", format!("{VCOPY_PREFIX}{mangle}"))
     };
-    if ctx.synthesized_eq_helpers.contains(&name) {
-        return name;
-    }
     // Registered before the body is built: a recursive type (`struct T { kids:
     // [T] }`) calls its own helper.
-    ctx.synthesized_eq_helpers.insert(name.clone());
+    let (name, fresh) = claim_helper_name(ctx, kind, &format!("{ty}"), readable);
+    if !fresh {
+        return name;
+    }
     ctx.func_ret_types.insert(name.clone(), ty.clone());
     ctx.user_fn_names.insert(name.clone());
     let span = kryos_errors::Span::DUMMY;
@@ -22092,11 +22136,10 @@ fn ensure_pop_nonempty_helper(ctx: &mut LoweringContext, arr_ty: &MirType) -> St
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
         .collect();
-    let name = format!("__kryos_popne_{mangle}");
-    if ctx.synthesized_eq_helpers.contains(&name) {
+    let (name, fresh) = claim_helper_name(ctx, "popne", &format!("{arr_ty}"), format!("__kryos_popne_{mangle}"));
+    if !fresh {
         return name;
     }
-    ctx.synthesized_eq_helpers.insert(name.clone());
     let elem_ty = match arr_ty {
         MirType::Array(e, _) => e.as_ref().clone(),
         other => other.clone(),
@@ -22176,11 +22219,10 @@ fn ensure_pcopy_helper(ctx: &mut LoweringContext, ty: &MirType) -> String {
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
         .collect();
-    let name = format!("{PCOPY_PREFIX}{mangle}");
-    if ctx.synthesized_eq_helpers.contains(&name) {
+    let (name, fresh) = claim_helper_name(ctx, "pcopy", &format!("{ty}"), format!("{PCOPY_PREFIX}{mangle}"));
+    if !fresh {
         return name;
     }
-    ctx.synthesized_eq_helpers.insert(name.clone());
     ctx.func_ret_types.insert(name.clone(), ty.clone());
     ctx.user_fn_names.insert(name.clone());
     let span = kryos_errors::Span::DUMMY;
@@ -33584,8 +33626,8 @@ fn monomorphize_enum(ctx: &mut LoweringContext, enum_name: &str, type_args: &[Mi
 /// Ensure a `__kryos_eq_<StructName>(a, b) -> bool` helper exists for
 /// `struct_name`, synthesizing it on first use. Returns the helper's name.
 fn ensure_struct_eq_helper(ctx: &mut LoweringContext, struct_name: &str) -> String {
-    let helper_name = format!("__kryos_eq_{struct_name}");
-    if ctx.synthesized_eq_helpers.contains(&helper_name) {
+    let (helper_name, fresh) = claim_helper_name(ctx, "eq", struct_name, format!("__kryos_eq_{struct_name}"));
+    if !fresh {
         return helper_name;
     }
     // Insert before building the body: a field that is itself (recursively)
@@ -33593,7 +33635,6 @@ fn ensure_struct_eq_helper(ctx: &mut LoweringContext, struct_name: &str) -> Stri
     // structs are value types (no indirection), so this cannot happen in
     // practice, but the guard is cheap and matches the monomorphization
     // placeholder-before-recursing pattern used elsewhere in this file.
-    ctx.synthesized_eq_helpers.insert(helper_name.clone());
 
     let span = kryos_errors::Span::DUMMY;
     let fields = ctx.struct_defs.get(struct_name).cloned().unwrap_or_default();
@@ -33686,11 +33727,10 @@ fn ensure_tuple_eq_helper(ctx: &mut LoweringContext, elems: &[MirType]) -> Strin
         })
         .collect::<Vec<_>>()
         .join("_");
-    let helper_name = format!("__kryos_eq_tuple_{}_{}", elems.len(), mangle);
-    if ctx.synthesized_eq_helpers.contains(&helper_name) {
+    let (helper_name, fresh) = claim_helper_name(ctx, "eqt", &elems.iter().map(|e| format!("{e}")).collect::<Vec<_>>().join("\u{1}"), format!("__kryos_eq_tuple_{}_{}", elems.len(), mangle));
+    if !fresh {
         return helper_name;
     }
-    ctx.synthesized_eq_helpers.insert(helper_name.clone());
 
     let span = kryos_errors::Span::DUMMY;
     let tuple_ty = ast::TypeExpr::Tuple {
@@ -33954,11 +33994,10 @@ fn ensure_container_eq_helper(ctx: &mut LoweringContext, ty: &MirType) -> String
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
         .collect();
-    let helper_name = format!("__kryos_eq_ctr_{mangle}");
-    if ctx.synthesized_eq_helpers.contains(&helper_name) {
+    let (helper_name, fresh) = claim_helper_name(ctx, "eqc", &format!("{ty}"), format!("__kryos_eq_ctr_{mangle}"));
+    if !fresh {
         return helper_name;
     }
-    ctx.synthesized_eq_helpers.insert(helper_name.clone());
 
     let span = kryos_errors::Span::DUMMY;
     let id = |n: &str| ast::Expr::Identifier { name: n.to_string(), span };
@@ -34093,11 +34132,10 @@ fn ensure_fmt_helper(ctx: &mut LoweringContext, ty: &MirType) -> Option<String> 
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
         .collect();
-    let helper_name = format!("__kryos_fmt_{mangle}");
-    if ctx.synthesized_eq_helpers.contains(&helper_name) {
+    let (helper_name, fresh) = claim_helper_name(ctx, "fmt", &format!("{ty}"), format!("__kryos_fmt_{mangle}"));
+    if !fresh {
         return Some(helper_name);
     }
-    ctx.synthesized_eq_helpers.insert(helper_name.clone());
 
     let span = kryos_errors::Span::DUMMY;
     let id = |n: &str| ast::Expr::Identifier { name: n.to_string(), span };
@@ -34393,11 +34431,10 @@ fn ensure_default_helper(ctx: &mut LoweringContext, ty: &MirType) -> Option<Stri
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
         .collect();
-    let helper_name = format!("__kryos_default_{mangle}");
-    if ctx.synthesized_eq_helpers.contains(&helper_name) {
+    let (helper_name, fresh) = claim_helper_name(ctx, "default", &format!("{ty}"), format!("__kryos_default_{mangle}"));
+    if !fresh {
         return Some(helper_name);
     }
-    ctx.synthesized_eq_helpers.insert(helper_name.clone());
     let span = kryos_errors::Span::DUMMY;
     let ret_ty = Some(mir_type_to_type_expr_spanned(ty, span));
     let body = ast::Block {
@@ -34414,11 +34451,10 @@ fn ensure_default_helper(ctx: &mut LoweringContext, ty: &MirType) -> Option<Stri
 }
 
 fn ensure_enum_eq_helper(ctx: &mut LoweringContext, enum_name: &str) -> String {
-    let helper_name = format!("__kryos_eq_{enum_name}");
-    if ctx.synthesized_eq_helpers.contains(&helper_name) {
+    let (helper_name, fresh) = claim_helper_name(ctx, "eq", enum_name, format!("__kryos_eq_{enum_name}"));
+    if !fresh {
         return helper_name;
     }
-    ctx.synthesized_eq_helpers.insert(helper_name.clone());
 
     let span = kryos_errors::Span::DUMMY;
     let variants = ctx.enum_defs.get(enum_name).cloned().unwrap_or_default();
