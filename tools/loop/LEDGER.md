@@ -15958,3 +15958,61 @@ Gate b43: 34 rc=0 + ALLDONE (zero_holes 1092 PASS 0 FAIL, cargo test rc=0); docs
 Note: 2b8b976c had moved l141_cap_actor_same_name_forward.kry without its rewritten expect-out header (committed pin asserted nothing); restored in 3a5df5a3.
 Commit: 3a5df5a3
 
+
+## 1.4.1 verifier round 18 (2026-12-18) - reserved `___` type names, alias scalar getter leak
+
+Verifier round 18 (opus, report scratchpad/verify18/report.md) against be84863b. NOT clean:
+1. CRITICAL (security, pre-existing, kryos_base same): a user type named like a generic instance
+   (`struct Bx___i64` beside `struct Bx<T>`) was lowered as that instance. `c.rd()` on the user type ran
+   the generic `Bx<T>.rd` (file_read) while the capability checker charged the user's pure `rd`:
+   `@capabilities()` fn and `deny!(fs:read)` both printed the secret file on JIT/CL/LL. Reproduced
+   independently (cap1: check rc=0, run prints READ:TOPSECRET twice).
+2. HIGH (same root cause): the same collision silently ran the wrong method (m2: user method never
+   called) or SIGSEGV'd on all backends (m4: generic getter read an i64 field as a str). 3a5df5a3 changed
+   which body wins (per-type getters now take the mono name).
+3. MEDIUM (leak, regression of 3a5df5a3): a generic getter of a field declared through a scalar alias
+   (`type Id = i64`, `id: Id`) leaked the whole receiver per call on JIT and CL: declared_scalar_type
+   matched literal scalar names only.
+Clean: every round-17 getter shape (aliases, Option/tuple/enum/map/In<T>, trait/dyn/generic-fn calls,
+closures, actors, temporaries, containers), and all plain() capability attacks.
+
+Cause (1, 2): the `Base___Args` instance naming is recovered by splitting at `___` in MIR lowering and
+both codegens (~15 sites); a user type name containing `___` is indistinguishable from an instance.
+Probed: a non-generic base (`Foo` + `Foo___i64`) dispatches correctly; a user fn named like a generic-fn
+instance (`g___i64`) fails loudly (Duplicate definition) - so only type names were silent.
+
+Fix:
+- kryos-types reserved_name_diagnostics: a struct/enum/trait/actor/type-alias name containing `___` is
+  E0509 ("reserved -- `___` in a type name belongs to the compiler's names for generic instances").
+  Runs on parsed user modules (root + non-stdlib imports), so `kryos check`, run, build and LSP reject it.
+  `kryos explain E0509` documents it.
+- kryos-mir erased_field_may_be_generic: a field whose declared type is an alias of a scalar MirType
+  counts as scalar (alias_of_scalar), unless the alias name is one of the template's own type parameters
+  (`type T = i64` beside `struct Bx<T>`: `v: T` stays the parameter).
+
+Pins:
+- tests/zero_holes/l141_reserved_mono_type_name_cap.kry (expect-check E0509; RED before: check rc=0)
+- tests/zero_holes/l141_reserved_mono_type_name_kinds.kry (enum form; RED before: check rc=0)
+- tools/ownership_matrix/extra/lk_generic_alias_scalar_getter.kry + .expect 2000 (RED before: CL leak,
+  JIT leak; GREEN after on 3 legs)
+- tests/zero_holes/l141_generic_alias_shadow_param.kry (expect-out; guards the type-parameter exclusion;
+  written with the fix, not observed RED - the shape was never broken, it pins that the alias rule does
+  not over-apply)
+
+Verification: l141_ zero_holes 49 fixtures x 3 backends PASS; matrix rows lk_generic_alias_scalar_getter
+and lk_generic_heap_field_getter PASS x 3 legs; verifier probes cap1/cap2/cap3/m2/m4 now E0509, control
+cap3c still E0507; p2 modes 1/5/6 at N=30/300 balanced on JIT/CL/LL, diag 0, values unchanged.
+Clippy -D warnings rc=0; lint 0 findings on lower.rs, check.rs, explain.rs.
+
+Ruling: reserve `___` in user TYPE names (E0509) rather than change the instance-name mangling - the
+`___` split is used at ~15 sites across MIR and both backends, so a new separator is a cross-compiler
+rewrite with its own miscompile risk; no corpus program declares such a type (grep: only a comment) -
+cost if wrong: a program with a type named with `___` must rename it (a compile error, never a wrong run).
+Ruling: functions and globals with `___` stay legal - their collisions fail loudly (Duplicate definition)
+- cost if wrong: a silent function-name collision not yet found would stay open; the verifier and my
+probes found only the loud form.
+Ruling: the alias rule excludes aliases shadowed by the template's type parameters - cost if wrong: such a
+getter keeps the conservative no-drop path (a leak, never a use-after-free).
+Gate b44: 34 rc=0 + ALLDONE (zero_holes 1095 PASS 0 FAIL, cargo test rc=0); docs gates 3/3 rc=0.
+Commit: 7a5cb8ea
+
