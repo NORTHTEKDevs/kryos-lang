@@ -14062,6 +14062,20 @@ impl TypeChecker {
                 let obj_ty = self.infer_expr(object);
                 self.note_any_operand(&obj_ty, *span, &format!("the receiver of `.{method}()`"));
                 let obj_ty = self.engine.resolve(&obj_ty);
+                // 1.4.1: the receiver's struct / actor, so the capability check can
+                // tell same-named actor handlers apart (actor_qualify.rs).
+                self.builtin_sugar.note_receiver(
+                    SugarKey {
+                        decl: self.cur_decl_addr,
+                        span: *span,
+                        method: method.clone(),
+                        nargs: args.len(),
+                    },
+                    match &obj_ty {
+                        Type::Struct { name, .. } => Some(name.clone()),
+                        _ => None,
+                    },
+                );
 
                 // Builtin method sugar: `xs.len()` on a builtin receiver is the call
                 // `len(xs)` of the global builtin (builtin_methods.rs). Only a
@@ -16818,12 +16832,44 @@ pub fn type_check_elaborated(
     std::collections::HashMap<Span, Vec<Option<TypeExpr>>>,
     std::collections::HashMap<Span, TypeExpr>,
 ) {
+    let (d, lp, lt, _) = type_check_elaborated_receivers(module);
+    (d, lp, lt)
+}
+
+/// [`type_check_elaborated`], plus each method call's resolved receiver, for
+/// [`crate::actor_qualify::check_capabilities_qualified`]. Every pipeline that
+/// runs the capability check on the module it type-checked should use this
+/// pair, so same-named actor handlers are charged separately.
+pub fn type_check_elaborated_receivers(
+    module: &mut Module,
+) -> (
+    Vec<Diagnostic>,
+    std::collections::HashMap<Span, Vec<Option<TypeExpr>>>,
+    std::collections::HashMap<Span, TypeExpr>,
+    crate::actor_qualify::MethodReceivers,
+) {
     pad_impl_generics(module);
     let (mut diagnostics, lambda_params, let_types, sugar) = type_check_full(module);
     write_back_param_types(module, &let_types);
     diagnostics.extend(generic_trait_diags(module));
     diagnostics.extend(crate::builtin_methods::elaborate_builtin_methods(module, &sugar));
-    (diagnostics, lambda_params, let_types)
+    // Declaration addresses are stable from the check to here (nothing above
+    // adds or removes a declaration); key the receivers by index instead.
+    let index: std::collections::HashMap<usize, usize> = module
+        .declarations
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d as *const Decl as usize, i))
+        .collect();
+    let receivers = sugar
+        .receivers()
+        .iter()
+        .filter_map(|(k, v)| {
+            let i = *index.get(&k.decl)?;
+            Some(((i, k.span, k.method.clone(), k.nargs), v.clone()))
+        })
+        .collect();
+    (diagnostics, lambda_params, let_types, receivers)
 }
 
 /// G4 round 28: give each unannotated parameter of a named function or method

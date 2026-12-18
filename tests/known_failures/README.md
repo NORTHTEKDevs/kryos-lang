@@ -1,9 +1,9 @@
 # Known failures (Kryos 1.4.1)
 
 This directory held a minimal repro for every defect still open in the 1.4.0
-public preview. 1.4.1 fixed all of them; the two files left here are
-**by-design** behaviours, kept as runnable documentation with the reason they
-stay. Each file starts with the result measured on the three backends: JIT
+public preview. 1.4.1 fixed all of them; the file left here is a
+**by-design** behaviour, kept as runnable documentation with the reason it
+stays. Each file starts with the result measured on the three backends: JIT
 (`kryos run`), CL (`kryos build`, Cranelift AOT) and LL
 (`kryos build --release`, LLVM AOT). The ledger lines quoted in the headers are
 in [../../tools/loop/LEDGER.md](../../tools/loop/LEDGER.md).
@@ -53,12 +53,20 @@ heap-bearing struct called statically, and the `|| -> dyn T { .. }` return
 mismatch, which named the enclosing function instead of the closure
 (`tests/diagnostics_gate.sh`).
 
-## By design (2 files here)
+## By design (1 file here)
 
 | File | Behaviour | Why it stays |
 |---|---|---|
 | `loud_deep_recursive_eq.kry` | structural `==` / `to_string` of a 1,000,000-deep recursive enum stops at the stack guard (rc 253; fine at 100,000) | fail-closed and documented (`kryos explain E0401`); making it iterative changes no result a program can rely on, only the depth limit |
-| `loud_deny_actor_forward.kry` | inside `deny!(..)`, a function value forwarded through two actor messages to a helper that calls it is charged `all` (`E0507`) when both actors' handlers share a name | fail-closed precision limit of the capability checker: it keys actor handlers by bare name, so same-named handlers of different actors share one callback-slot entry. The merge only over-charges (pinned by `tests/zero_holes/l141_cap_same_name_handler_{a,b}.kry`); with distinct handler names the forward is accepted and its `file_read` twin rejected (`l141_cap_actor_forward_distinct{,_attack}.kry`). Workaround: distinct handler names. Qualifying every per-name table of the checker by actor is a refactor of the capability checker, not a 1.4.1 fix |
+
+`loud_deny_actor_forward.kry` (1.4.0: a function value forwarded through two
+same-named actor handlers inside `deny!(..)` was charged `all`) is fixed in
+1.4.1: the capability checker charges each actor's handler separately, using
+the receiver types the type checker resolved. It is now
+`tests/zero_holes/l141_cap_actor_same_name_forward.kry`; its attack twins
+(`l141_cap_actor_same_name_{forward,field,reverse}_attack.kry`,
+`l141_cap_actor_struct_same_name{,_attack}.kry`) keep a `file_read` value
+forwarded through the same names rejected.
 
 ## Hardening (1.4.1)
 

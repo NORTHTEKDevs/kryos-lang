@@ -202,6 +202,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   temporaries. Pinned by `lk_actor_state_fn_join`,
   `lk_global_fn_param_store`, `lk_match_call_struct`, `lk_enum_temp_exit`,
   `lk_generic_scalar_getter` and `lk_tail_nested_return`.
+- Two actors with a handler of the same name are charged separately by the
+  capability checker (it keyed handlers by bare name, so a function value
+  forwarded through `A1.go` into `B1.go` inside `deny!(..)` was charged `all`;
+  1.4.0 known failure `loud_deny_actor_forward`). The checker runs on a copy
+  of the module whose same-named handlers, and the calls the type checker
+  resolved to them, are qualified per actor; a name with any call whose
+  receiver did not resolve keeps the old over-charging entry. Diagnostics
+  name the handler `Actor.handler`. Pinned by
+  `tests/zero_holes/l141_cap_actor_same_name_forward.kry` and
+  `l141_cap_actor_struct_same_name.kry`; a `file_read` value forwarded
+  through the same names stays rejected
+  (`l141_cap_actor_same_name_{forward,field,reverse}_attack.kry`,
+  `l141_cap_actor_struct_same_name_attack.kry`).
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.

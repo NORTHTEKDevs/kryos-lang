@@ -154,9 +154,29 @@ pub struct BuiltinMethodSugar {
     /// Constant arguments of a generic parameter the checker decided as u64 (keyed by
     /// declaration and span): each is converted `as u64`, so the call is instantiated at u64.
     u64_casts: HashSet<(usize, Span)>,
+    /// The struct / actor each method call's receiver resolved to (`None` when
+    /// it did not, or differed between two checks of the call), keyed like a
+    /// sugar site. Read by `actor_qualify`.
+    receivers: std::collections::HashMap<SugarKey, Option<String>>,
 }
 
 impl BuiltinMethodSugar {
+    pub(crate) fn note_receiver(&mut self, key: SugarKey, ty: Option<String>) {
+        match self.receivers.get(&key) {
+            None => {
+                self.receivers.insert(key, ty);
+            }
+            Some(prev) if *prev != ty => {
+                self.receivers.insert(key, None);
+            }
+            Some(_) => {}
+        }
+    }
+
+    pub(crate) fn receivers(&self) -> &std::collections::HashMap<SugarKey, Option<String>> {
+        &self.receivers
+    }
+
     /// How many call sites were accepted as sugar.
     pub fn len(&self) -> usize {
         self.sites.len()
@@ -361,7 +381,7 @@ pub(crate) fn callee_span(call: Span) -> Span {
 
 type Visit<'a> = &'a mut dyn FnMut(usize, &mut Expr);
 
-fn walk_module(module: &mut Module, f: Visit) {
+pub(crate) fn walk_module(module: &mut Module, f: Visit) {
     for decl in module.declarations.iter_mut() {
         let key = decl as *const Decl as usize;
         walk_decl(decl, key, f);

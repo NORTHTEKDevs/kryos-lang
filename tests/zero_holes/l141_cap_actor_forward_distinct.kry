@@ -1,6 +1,6 @@
 // expect-out: via: safe
-// 1.4.1 control for tests/known_failures/loud_deny_actor_forward.kry: the same two-actor
-// forward with distinct handler names is accepted and runs (the documented workaround).
+// 1.4.1 control for l141_cap_actor_same_name_forward.kry: the same two-actor forward
+// with distinct handler names is accepted and runs.
 fn safe() -> str {
     return "safe"
 }

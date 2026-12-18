@@ -7,13 +7,13 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
-use kryos_capabilities::{check_capabilities, check_capabilities_mode, CapabilityMode};
+use kryos_capabilities::CapabilityMode;
 use kryos_errors::{Diagnostic, SourceMap};
 use kryos_lexer::Lexer;
 use kryos_mir::MirModule;
 use kryos_ownership::analyze_ownership;
 use kryos_parser::{parse, parse_with_diagnostics};
-use kryos_types::type_check_elaborated;
+use kryos_types::{check_capabilities_qualified, type_check_elaborated_receivers};
 
 use crate::build_cache::{self, CacheContext, CacheKey};
 use crate::config::{BuildConfig, BuildMode, OutputType};
@@ -634,7 +634,7 @@ fn compile_module_impl(
     //    The elaborating entry point also rewrites the builtin method calls it
     //    accepted (`xs.len()` as `len(xs)`) into the ordinary calls they mean, so
     //    ownership, capabilities and MIR below see exactly the global spelling.
-    let (type_diags, lambda_param_types, let_types) = type_check_elaborated(&mut module);
+    let (type_diags, lambda_param_types, let_types, receivers) = type_check_elaborated_receivers(&mut module);
     let has_type_errors = type_diags.iter().any(|d| d.is_error());
     diagnostics.extend(type_diags);
 
@@ -665,7 +665,7 @@ fn compile_module_impl(
     } else {
         config.capability_mode
     };
-    let cap_diags = check_capabilities_mode(&module, cap_mode);
+    let cap_diags = check_capabilities_qualified(&module, &receivers, cap_mode);
     let has_cap_errors = cap_diags.iter().any(|d| d.is_error());
     diagnostics.extend(cap_diags);
 
@@ -1464,7 +1464,9 @@ pub fn check_file(path: &Path) -> (Vec<Diagnostic>, SourceMap) {
     kryos_ast::strip_cfg(&mut module, &kryos_ast::CfgContext::for_host(false));
 
     // Type check (and elaborate builtin method calls: see compile_module_impl)
-    diagnostics.extend(type_check_elaborated(&mut module).0);
+    let receivers = type_check_elaborated_receivers(&mut module);
+    diagnostics.extend(receivers.0);
+    let receivers = receivers.3;
 
     // Ownership
     let ownership = analyze_ownership(&module);
@@ -1472,7 +1474,7 @@ pub fn check_file(path: &Path) -> (Vec<Diagnostic>, SourceMap) {
 
     // Capabilities (non-strict by default; the strict-mode entry point is
     // `check_file_with_options` which carries the flag).
-    diagnostics.extend(check_capabilities(&module, false));
+    diagnostics.extend(check_capabilities_qualified(&module, &receivers, CapabilityMode::Permissive));
 
     (diagnostics, source_map)
 }
@@ -1566,7 +1568,9 @@ pub fn check_file_with_options_full(
     kryos_ast::strip_cfg(&mut module, &kryos_ast::CfgContext::for_host(false));
 
     // Type check (and elaborate builtin method calls: see compile_module_impl)
-    diagnostics.extend(type_check_elaborated(&mut module).0);
+    let receivers = type_check_elaborated_receivers(&mut module);
+    diagnostics.extend(receivers.0);
+    let receivers = receivers.3;
 
     // Ownership (skip for self-host bootstrap)
     if !skip_ownership {
@@ -1575,7 +1579,7 @@ pub fn check_file_with_options_full(
     }
 
     // Capabilities in the selected mode (permissive / inferred / strict).
-    diagnostics.extend(check_capabilities_mode(&module, cap_mode));
+    diagnostics.extend(check_capabilities_qualified(&module, &receivers, cap_mode));
 
     (diagnostics, source_map)
 }
@@ -1608,7 +1612,9 @@ pub fn check_source(source: &str, file_name: &str) -> (Vec<Diagnostic>, SourceMa
     kryos_ast::strip_cfg(&mut module, &kryos_ast::CfgContext::for_host(false));
 
     // Type check (and elaborate builtin method calls: see compile_module_impl)
-    diagnostics.extend(type_check_elaborated(&mut module).0);
+    let receivers = type_check_elaborated_receivers(&mut module);
+    diagnostics.extend(receivers.0);
+    let receivers = receivers.3;
 
     // Ownership
     let ownership = analyze_ownership(&module);
@@ -1616,7 +1622,7 @@ pub fn check_source(source: &str, file_name: &str) -> (Vec<Diagnostic>, SourceMa
 
     // Capabilities (non-strict by default - string-input check has no CLI
     // surface for the flag; use the file/project entry points to opt in).
-    diagnostics.extend(check_capabilities(&module, false));
+    diagnostics.extend(check_capabilities_qualified(&module, &receivers, CapabilityMode::Permissive));
 
     (diagnostics, source_map)
 }

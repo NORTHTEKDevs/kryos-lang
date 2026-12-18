@@ -1,9 +1,7 @@
 // expect-check: E0507
-// 1.4.1: the capability checker keys actor handlers by bare name, so P.go and Q.go
-// share one entry (the reason tests/known_failures/loud_deny_actor_forward.kry is
-// over-charged). This pins that the merge never UNDER-charges: a `file_read`
-// function value handed to the handler that calls it, inside `deny!(fs:read)`,
-// stays rejected whichever same-named handler is declared first.
+// 1.4.1: P.go and Q.go share a name; the capability checker charges them per actor
+// (actor_qualify.rs). A `file_read` function value handed to the handler that calls it,
+// inside `deny!(fs:read)`, stays rejected whichever same-named handler is declared first.
 fn rd() -> str {
     return file_read("secret.txt")
 }

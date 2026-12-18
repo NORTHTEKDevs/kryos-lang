@@ -1,0 +1,34 @@
+// expect-check: E0507
+// The `file_read` value is bound before the block, so only the call charge can reject it.
+// 1.4.1: an actor handler and a struct method with the same name are told apart by
+// receiver. The struct's `go` calls its argument, the actor's does not; handing the
+// struct method `file_read` inside `deny!(fs:read)` is rejected.
+fn rd() -> str {
+    return file_read("x")
+}
+struct S {
+    n: i64
+}
+impl S {
+    fn go(self, f: fn() -> str) {
+        println(f())
+    }
+}
+actor A1 {
+    n: i64
+
+    fn go(self, f: fn() -> str) {
+        println("a")
+    }
+}
+@capabilities(fs:read)
+fn main() {
+    let a = A1()
+    let s = S { n: 1 }
+    let g: fn() -> str = rd
+    deny!(fs:read) {
+        a.go(g)
+        s.go(g)
+        sleep(200)
+    }
+}
