@@ -15838,3 +15838,57 @@ GREEN, RED on kryos_base. clippy -D warnings rc=0; vibecode-lint lower.rs 0 find
 Gate b41: 34 rc=0 + ALLDONE; docs gates rc=0.
 Commit: 9c5ea102
 
+
+### 2026-12-17 - known_failures: loud_deny_actor_forward fixed (actor-qualified handlers)
+
+Cause: the capability checker keys fn/method/handler facts (fn_params, hot_params,
+callback slots, fn_capabilities, ...) by bare name, so A1.go and B1.go shared one entry;
+B1.go's callback slot was applied to A1.go's actor argument (no traceable authority) and
+the capability-free forward inside `deny!(fs:read)` was charged `all`.
+
+Fix (kryos-types/src/actor_qualify.rs, check.rs, builtin_methods.rs; pipeline.rs and
+kryos-lsp diagnostics.rs call sites):
+- The type checker records, for every MethodCall, the struct/actor its receiver resolved
+  to (keyed by declaration, span, method, argument count; None when unresolved or when two
+  checks of the same call disagree).
+- `type_check_elaborated_receivers` returns that table (declaration index keyed);
+  `check_capabilities_qualified` runs the capability checker on a CLONE of the module in
+  which every actor handler name declared more than once (handlers, impl/trait methods,
+  free functions) is renamed per actor (`__kact_A1__go`), together with every method call
+  the type checker resolved to that actor. The real module and MIR are untouched.
+- All-or-nothing per name: if any MethodCall naming it did not resolve to a concrete
+  struct/actor (or resolved to an actor without that handler), or a static call on an
+  actor uses it, the name is not renamed and the old merged (over-charging) entry stays.
+  Names with `__` are never qualified. Diagnostics are demangled to `Actor.handler`.
+- All four pipeline entry points (compile, check_file, check_file_with_options,
+  check_source) and the LSP use the qualified check, so `check`, `run`, `build` and the
+  editor agree.
+
+Pins (tests/zero_holes, 3 backends):
+- l141_cap_actor_same_name_forward (moved from known_failures; expect-out `via: safe`):
+  RED before (E0507 `all`), GREEN now.
+- l141_cap_actor_struct_same_name (actor handler vs struct method named alike, slot
+  misalignment shape): RED on kryos_base (E0507 `all`), GREEN now.
+- Attack twins, the `file_read` value bound BEFORE the deny! block so only the call
+  charge can reject it: l141_cap_actor_same_name_{forward,field,reverse}_attack,
+  l141_cap_actor_struct_same_name_attack - each rejected with `call to `X.go` requires
+  capabilities [fs:read]` (E0507) plus the deny! E0110. Existing pins
+  l141_cap_same_name_handler_{a,b} and l141_cap_actor_forward_distinct{,_attack} still pass.
+- Unit tests: actor_qualify::tests (demangle, `__` names never qualified).
+
+Ruling: qualify only names declared more than once; a single-declaration handler name
+already has a private entry - cost if wrong: none for capability soundness (the merged
+path is the pre-1.4.1 behaviour).
+Ruling: any unresolved receiver disables the rename for that name (fail-closed: the old
+over-charge returns, never an under-charge) - cost if wrong: a program mixing a generic
+or `dyn` receiver call with a same-named actor handler is still over-charged (precision,
+not soundness).
+Ruling: the capability check runs on a clone rather than mutating the module - cost if
+wrong: one module clone per compile that has a shared handler name (only then).
+
+known_failures now holds README.md and loud_deep_recursive_eq.kry (by design, see README).
+Verification: l141_cap gate 14 fixtures x 3 backends PASS; cargo test -p kryos-types
+-p kryos-capabilities -p kryos-lsp rc=0; clippy -D warnings rc=0; vibecode-lint 0 findings.
+Gate b42: 34 rc=0 + ALLDONE (zero_holes 1090 PASS 0 FAIL, cargo test rc=0); docs gates rc=0.
+Commit: 2b8b976c
+
