@@ -1,0 +1,59 @@
+// 1.4.1 verifier round 17: a generic method returning a field of concrete heap
+// type (`-> str`, `-> [str]`, `-> map<..>`, `-> P`) went through the erased
+// copy, which returned the field unretained and dropped (JIT) or kept
+// (leaked) the receiver; on LLVM the value was freed or zeroed.
+struct P {
+    name: str,
+}
+
+struct Bx<T> {
+    v: T,
+    tag: str,
+    xs: [str],
+    m: map<str, i64>,
+    p: P,
+}
+
+impl<T> Bx<T> {
+    fn tg(self) -> str {
+        return self.tag
+    }
+    fn first(self) -> [str] {
+        return self.xs
+    }
+    fn mp(self) -> map<str, i64> {
+        return self.m
+    }
+    fn pp(self) -> P {
+        return self.p
+    }
+    fn tail_tag(self) -> str {
+        self.tag
+    }
+}
+
+fn mk(s: str) -> Bx<i64> {
+    let mut m: map<str, i64> = {}
+    m["k"] = 4
+    return Bx { v: 1, tag: "t" + s, xs: ["a" + s], m: m, p: P { name: "P" + s } }
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        let b = mk(s)
+        acc = acc + len(b.tg())
+        acc = acc + len(mk(s).first())
+        acc = acc + mk(s).mp()["k"]
+        let p = b.pp()
+        acc = acc + len(p.name)
+        acc = acc + len(mk(s).tail_tag())
+        i = i + 1
+    }
+    println(to_string(acc))
+}

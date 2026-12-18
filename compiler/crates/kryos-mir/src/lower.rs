@@ -2340,10 +2340,21 @@ pub fn lower_module_with_lambda_params(
                         // (wrong value). The bare passthrough getters the self-
                         // host leans on (`get`/`len` = a single `return
                         // self.f`) are EXCLUDED and keep the erased fast path.
+                        // 1.4.1 round 17: a bare passthrough of a field whose
+                        // type is concrete and not a scalar (`-> str`, `-> [str]`,
+                        // `-> P`) must not take the erased copy either: there the
+                        // field is an i64 slot, so it was returned unretained (a
+                        // use-after-free once the caller dropped the receiver) or,
+                        // for a struct, zeroed on LLVM.
+                        let concrete_heap_ret = ret_ty.as_ref().is_some_and(|t| {
+                            !declared_scalar_type(t)
+                                && !impl_generic_names.iter().any(|gp| type_expr_mentions_param(t, gp))
+                        });
                         let body_operates_on_self = has_self
-                            && body
-                                .as_ref()
-                                .is_some_and(generic_instance_method_needs_body_monomorph);
+                            && body.as_ref().is_some_and(|b| {
+                                generic_instance_method_needs_body_monomorph(b)
+                                    || (concrete_heap_ret && is_single_bare_self_passthrough(b))
+                            });
                         let is_ctor_instance_method = has_self
                             && (instance_ret_needs_monomorphization(ret_ty, &impl_generic_names)
                                 || has_generic_value_param
@@ -32607,10 +32618,25 @@ fn erased_field_may_be_generic(ctx: &LoweringContext, expr: &ast::Expr) -> bool 
     let Some(tpl) = ctx.generic_struct_templates.get(&base) else {
         return true;
     };
+    // 1.4.1 round 17: the erased struct types every field as an i64 slot, so a
+    // `str` / array / map / struct field also reads as a "scalar" here. Only a
+    // field DECLARED as a scalar may let the receiver drop; any other field
+    // still points into `self` (dropping it was a use-after-free).
     tpl.fields
         .iter()
         .find(|f| f.name == *field)
-        .is_none_or(|f| tpl.generic_params.iter().any(|g| type_expr_mentions_param(&f.ty, g)))
+        .is_none_or(|f| !declared_scalar_type(&f.ty))
+}
+
+fn declared_scalar_type(ty: &ast::TypeExpr) -> bool {
+    matches!(
+        ty,
+        ast::TypeExpr::Simple { name, .. } if matches!(
+            name.as_str(),
+            "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64"
+                | "isize" | "usize" | "f32" | "f64" | "bool" | "char"
+        )
+    )
 }
 
 fn mono_base_name(ctx: &LoweringContext, name: &str) -> String {

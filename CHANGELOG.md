@@ -215,6 +215,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   through the same names stays rejected
   (`l141_cap_actor_same_name_{forward,field,reverse}_attack.kry`,
   `l141_cap_actor_struct_same_name_attack.kry`).
+  Handler and actor names with a leading or trailing `_` are not qualified
+  (`A._go` and `A_.go` both read `A___go` and were merged).
+- Verifier round 17: a generic method returning a `self` field of concrete
+  heap type (`fn tg(self) -> str { return self.tag }` in `impl<T> Bx<T>`, also
+  `-> [str]`, `-> map<..>`, `-> P`) used the type-erased copy, where the field
+  is an i64 slot: it was returned unretained (freed with the receiver: empty
+  strings, wrong values; round 15 made the JIT drop the receiver too) or, for
+  a struct on LLVM, zeroed. Such getters are now compiled per receiver type.
+  Pinned by `tests/zero_holes/l141_generic_heap_field_getter.kry` and the
+  ownership-matrix row `lk_generic_heap_field_getter`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.

@@ -1,0 +1,57 @@
+// Check-level fixture (tests/driver.rs). 1.4.1 verifier round 17: actor `A`
+// with handler `_go` and actor `A_` with handler `go` both qualified to
+// `__kact_A___go`, so the capability checker merged them and rejected these
+// capability-free calls (naming the wrong handler). Names with a leading or
+// trailing `_` are no longer qualified. The program cannot be BUILT: MIR
+// mangles both handlers to `A___go` too, a loud duplicate-definition error
+// that predates 1.4.1 (see the ledger).
+fn safe() -> str {
+    return "safe"
+}
+
+actor A {
+    n: i64
+
+    fn _go(self, s: str, f: fn() -> str) {
+        self.n = len(s + f())
+    }
+}
+
+actor C {
+    n: i64
+
+    fn _go(self, s: str, f: fn() -> str) {
+        self.n = len(s)
+    }
+}
+
+actor D {
+    n: i64
+
+    fn go(self, f: fn() -> str, s: str) {
+        self.n = len(s)
+    }
+}
+
+actor A_ {
+    n: i64
+
+    fn go(self, f: fn() -> str, s: str) {
+        self.n = len(s)
+    }
+}
+
+@capabilities(fs:read)
+fn main() {
+    let a = A()
+    let c = C()
+    let d = D()
+    let a2 = A_()
+    deny!(fs:read) {
+        c._go("c", safe)
+        d.go(safe, "d")
+        a2.go(safe, "a2")
+        a._go("a", safe)
+    }
+    println("ok")
+}

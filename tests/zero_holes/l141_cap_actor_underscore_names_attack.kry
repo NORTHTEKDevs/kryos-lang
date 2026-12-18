@@ -1,0 +1,45 @@
+// expect-check: E0507
+// The `file_read` value is bound before the block, so only the call charge can reject it.
+// Control for l141_cap_actor_underscore_names.kry: with the underscore names
+// left unqualified, a handler that calls its fn argument is still charged.
+fn rd() -> str {
+    return file_read("secret.txt")
+}
+
+actor A {
+    n: i64
+
+    fn _go(self, s: str, f: fn() -> str) {
+        self.n = len(s)
+    }
+}
+
+actor A_ {
+    n: i64
+
+    fn go(self, f: fn() -> str, s: str) {
+        self.n = len(s + f())
+    }
+}
+
+actor D {
+    n: i64
+
+    fn go(self, f: fn() -> str, s: str) {
+        self.n = len(s)
+    }
+}
+
+@capabilities(fs:read)
+fn main() {
+    let a = A()
+    let a2 = A_()
+    let d = D()
+    let g: fn() -> str = rd
+    deny!(fs:read) {
+        a._go("a", || "x")
+        d.go(|| "y", "d")
+        a2.go(g, "a2")
+    }
+    println("ok")
+}

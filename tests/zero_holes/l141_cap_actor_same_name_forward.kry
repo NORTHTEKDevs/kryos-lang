@@ -1,7 +1,10 @@
-// Measured 2026-12-12 on closeout/zero-holes (JIT = kryos run, CL = kryos build, LL = kryos build --release): rejected: E0507 (the `deny!` block is charged `all`).
-// EXPECTED: prints `via: safe` (the forwarded function value `safe` needs no capability).
-// ACTUAL (finish row cap:residual-ae044fb8/r4/d07_actor_to_actor_forward_chain_ctl, LEDGER 1.4.0 close-out triage): inside `deny!(fs:read)`, the call is charged `all`.
-// CAUSE (re-measured 1.4.1): the capability checker keys actor handlers by their bare name, so A1.go and B1.go share one entry and B1.go's callback slot 0 is applied to A1.go's argument 0 (the actor `b`), which has no traceable authority. With distinct handler names the same forward is accepted (tests/zero_holes/l141_cap_actor_forward_distinct.kry) and its `file_read` twin rejected (..._attack.kry). The merge only over-charges (l141_cap_same_name_handler_a/b pin that it never under-charges). Fail-closed precision limit, not a hole; workaround: give the handlers distinct names.
+// expect-out: via: safe
+// 1.4.1 (was tests/known_failures/loud_deny_actor_forward.kry): two actors with a handler
+// of the same name are charged separately. The capability checker used to key handlers by
+// bare name, so A1.go and B1.go shared one entry and this forward of a capability-free
+// function value inside `deny!(fs:read)` was charged `all`. The handlers are now qualified
+// per actor from the type checker's receiver types; the `file_read` twin stays rejected
+// (l141_cap_actor_same_name_forward_attack.kry).
 fn safe() -> str {
     return "safe"
 }

@@ -92,9 +92,16 @@ pub fn check_capabilities_qualified(
 }
 
 /// Usable as a qualified-name component: no `__` (the demangler splits on the
-/// first one) and not already qualified.
+/// first one), no leading or trailing `_`, and not already qualified. The `_`
+/// edges matter: actor `A` with handler `_go` and actor `A_` with handler `go`
+/// both read `A___go`, which merged the two handlers (verifier round 17).
+/// With neither edge an underscore, `{actor}__{handler}` splits one way only.
 fn plain(name: &str) -> bool {
-    !name.contains("__") && !name.starts_with(QUALIFIED_PREFIX)
+    !name.is_empty()
+        && !name.contains("__")
+        && !name.starts_with('_')
+        && !name.ends_with('_')
+        && !name.starts_with(QUALIFIED_PREFIX)
 }
 
 /// The actor-qualified copy of `module`, or `None` when no handler name
@@ -215,5 +222,14 @@ mod tests {
         assert!(plain("go"));
         assert!(!plain("a__b"));
         assert!(!plain("__kact_A__go"));
+    }
+
+    #[test]
+    fn underscore_edges_are_never_qualified() {
+        assert_eq!(qualified_handler_name("A", "_go"), qualified_handler_name("A_", "go"));
+        assert!(!plain("_go"));
+        assert!(!plain("A_"));
+        assert!(!plain(""));
+        assert!(plain("a_b"));
     }
 }

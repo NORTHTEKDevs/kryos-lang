@@ -1,0 +1,72 @@
+// expect-out: tag-1 | tag-2 | a3 | 7 | P3 | tag-9 | ok
+// 1.4.1 verifier round 17: in a generic impl, a method returning a field whose
+// declared type does not mention T but is a heap type (str, array, map, struct)
+// dropped `self` while the returned value still pointed into it (use-after-free,
+// empty strings on every backend). Only a scalar field may drop the receiver.
+struct P {
+    name: str,
+}
+
+struct Bx<T> {
+    v: T,
+    tag: str,
+    xs: [str],
+    m: map<str, i64>,
+    p: P,
+}
+
+impl<T> Bx<T> {
+    fn tg(self) -> str {
+        return self.tag
+    }
+    fn first(self) -> [str] {
+        return self.xs
+    }
+    fn mp(self) -> map<str, i64> {
+        return self.m
+    }
+    fn pp(self) -> P {
+        return self.p
+    }
+    fn tail_tag(self) -> str {
+        self.tag
+    }
+}
+
+fn mk(i: i64) -> Bx<i64> {
+    let mut m: map<str, i64> = {}
+    m["k"] = i + 4
+    return Bx { v: i, tag: "tag-" + to_string(i), xs: ["a" + to_string(i)], m: m, p: P { name: "P" + to_string(i) } }
+}
+
+fn show(i: i64) -> str {
+    let b = mk(i)
+    return b.tg()
+}
+
+fn main() {
+    let x = show(1)
+    let y = show(2)
+    println(x)
+    println(y)
+    let a = mk(3).first()
+    println(a[0])
+    let m = mk(3).mp()
+    println(to_string(m["k"]))
+    let p = mk(3).pp()
+    println(p.name)
+    let t = mk(9).tail_tag()
+    println(t)
+    let mut i = 0
+    let mut ok = true
+    while i < 200 {
+        let s = mk(i).tg()
+        if s != "tag-" + to_string(i) {
+            ok = false
+        }
+        i = i + 1
+    }
+    if ok {
+        println("ok")
+    }
+}
