@@ -236,6 +236,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (`type Id = i64`, `id: Id`) leaked its receiver on every call (JIT and
   Cranelift); pinned by the ownership-matrix row `lk_generic_alias_scalar_getter`
   and `l141_generic_alias_shadow_param.kry`.
+- Verifier round 19: two different generic instances no longer share a
+  compiled name. A generic free function named `Bx__rd<T>` and the method
+  `rd` of `impl<T> Bx<T>`, both used at `i64`, compiled to one function: the
+  pure method call ran the free function's body (a file read the capability
+  checker never charged) or crashed. `P<X_Y, Z>` and `P<X, Y_Z>` (and
+  `Result<User_Rec, Ec>` beside `Result<User, Rec_Ec>`) shared one layout:
+  str fields printed as addresses, crashed, or leaked. Pinned by
+  `tests/zero_holes/l141_mono_name_*.kry` and the ownership-matrix row
+  `lk_mono_name_multiarg`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.

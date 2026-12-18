@@ -1,0 +1,31 @@
+// expect-out: pure:p | free:5 | pure:q | free:7
+// 1.4.1 verifier round 19: the method instance `Bx<i64>.rd` and the generic
+// free fn `Bx__rd<i64>` must stay two functions in either lowering order
+// (before, the second call ran the first body: a wrong value, or a SIGSEGV
+// when the method body read `self.path` out of the integer 5).
+struct Bx<T> {
+    v: T,
+    path: str,
+}
+
+impl<T> Bx<T> {
+    fn rd(self) -> str {
+        return "pure:" + self.path
+    }
+}
+
+fn Bx__rd<T>(x: T) -> str {
+    return "free:" + to_string(x)
+}
+
+fn meth(p: str) -> str {
+    let b = Bx { v: 1, path: p }
+    return b.rd()
+}
+
+fn main() {
+    println(meth("p"))
+    println(Bx__rd(5))
+    println(meth("q"))
+    println(Bx__rd(7))
+}

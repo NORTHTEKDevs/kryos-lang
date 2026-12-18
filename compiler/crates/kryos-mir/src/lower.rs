@@ -117,6 +117,9 @@ pub struct LoweringContext {
     /// Mangled monomorphized struct/enum name -> the generic template it
     /// instantiates (`W____i32__i32_` -> `W`); see `merge_tuple_width_instances`.
     mono_base: HashMap<String, String>,
+    /// 1.4.1 round 19: full instance identity -> its mangled name, and back (see `mono_mangled_name`).
+    mono_name_of: HashMap<String, String>,
+    mono_key_of: HashMap<String, String>,
     /// (base struct, method) -> (impl generic names, self-param TypeExpr,
     /// return TypeExpr). Lets a generic method's return be resolved to the
     /// receiver's CONCRETE type at an inference site: bind the impl generics
@@ -692,6 +695,8 @@ impl LoweringContext {
             generic_struct_templates: HashMap::new(),
             mono_instance_args: HashMap::new(),
             mono_base: HashMap::new(),
+            mono_name_of: HashMap::new(),
+            mono_key_of: HashMap::new(),
             impl_method_generic_info: HashMap::new(),
             generic_enum_templates: HashMap::new(),
             monomorphized: HashMap::new(),
@@ -32512,7 +32517,38 @@ fn exit_mono_frame(ctx: &mut LoweringContext) {
 
 /// Produce a mangled name for a monomorphized specialization.
 /// e.g., `id` with `[I64]` → `id___i64`.
-fn mono_mangled_name(ctx: &LoweringContext, base: &str, concrete_types: &[MirType]) -> String {
+///
+/// 1.4.1 verifier round 19: the readable name is not injective. Arguments are
+/// sanitized and joined with `_`, so `P<X_Y, Z>` and `P<X, Y_Z>` both read
+/// `P___X_Y_Z`, and a generic free fn `Bx__rd<T>` at i64 reads like the method
+/// instance `Bx__rd___i64`. The second instantiation silently reused the first
+/// one's body or layout (a file-reading body ran where the checker charged a
+/// pure method; str fields printed as addresses; SIGSEGV). Every instance is
+/// now registered under its full identity (namespace, base, unsanitized type
+/// arguments); a different identity reaching a taken name gets a fresh `_cN`
+/// suffix. `kind` is 't' for struct/enum instances, 'f' for free functions
+/// and 'm' for impl methods (`Bx__rd` names both a method and a free fn).
+fn mono_mangled_name(ctx: &mut LoweringContext, kind: char, base: &str, concrete_types: &[MirType]) -> String {
+    let readable = mono_readable_name(ctx, base, concrete_types);
+    let key = std::iter::once(format!("{kind}\u{1}{base}"))
+        .chain(concrete_types.iter().map(|t| format!("{t}")))
+        .collect::<Vec<_>>()
+        .join("\u{1}");
+    if let Some(name) = ctx.mono_name_of.get(&key) {
+        return name.clone();
+    }
+    let mut name = readable.clone();
+    let mut n = 1;
+    while ctx.mono_key_of.contains_key(&name) {
+        name = format!("{readable}_c{n}");
+        n += 1;
+    }
+    ctx.mono_key_of.insert(name.clone(), key.clone());
+    ctx.mono_name_of.insert(key, name.clone());
+    name
+}
+
+fn mono_readable_name(ctx: &LoweringContext, base: &str, concrete_types: &[MirType]) -> String {
     // Resource-DoS guard (LEDGER item 19): reject an over-large concrete
     // type BEFORE paying the cost of formatting it (see the module-level
     // comment above this function for the full rationale).
@@ -33259,7 +33295,7 @@ fn monomorphize_struct(
         .iter()
         .map(|gp| type_map.get(gp).cloned().unwrap_or(MirType::I64))
         .collect();
-    let mangled = mono_mangled_name(ctx, struct_name, &concrete_ordered);
+    let mangled = mono_mangled_name(ctx, 't', struct_name, &concrete_ordered);
     ctx.mono_instance_args
         .entry(mangled.clone())
         .or_insert_with(|| concrete_ordered.clone());
@@ -33401,7 +33437,7 @@ fn monomorphize_enum(ctx: &mut LoweringContext, enum_name: &str, type_args: &[Mi
         .iter()
         .map(|gp| type_map.get(gp).cloned().unwrap_or(MirType::I64))
         .collect();
-    let mangled = mono_mangled_name(ctx, enum_name, &concrete_ordered);
+    let mangled = mono_mangled_name(ctx, 't', enum_name, &concrete_ordered);
     // Mirror monomorphize_struct: register this instance's concrete type args
     // so extract_type_bindings can recover a generic fn's type param from an
     // argument whose static type is this monomorphized enum (e.g. binding V
@@ -34659,7 +34695,7 @@ fn monomorphize(ctx: &mut LoweringContext, func_name: &str, args: &[ast::Expr]) 
         .iter()
         .map(|gp| type_map.get(gp).cloned().unwrap_or(MirType::I64))
         .collect();
-    let mangled = mono_mangled_name(ctx, func_name, &concrete_ordered);
+    let mangled = mono_mangled_name(ctx, 'f', func_name, &concrete_ordered);
 
     // If already monomorphized, just return the name.
     if ctx.monomorphized.contains_key(&mangled) {
@@ -34875,7 +34911,7 @@ fn monomorphize_impl_fn(
         .map(|gp| type_map.get(gp).cloned().unwrap_or(MirType::I64))
         .collect();
     let base_mangled = format!("{target}__{method}");
-    let mangled = mono_mangled_name(ctx, &base_mangled, &concrete_ordered);
+    let mangled = mono_mangled_name(ctx, 'm', &base_mangled, &concrete_ordered);
 
     // If already monomorphized, just return the name.
     if ctx.monomorphized.contains_key(&mangled) {

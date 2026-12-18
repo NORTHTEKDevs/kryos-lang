@@ -1,0 +1,36 @@
+// 1.4.1 verifier round 19: `P<X_Y, Z>` (str fields) and `P<X, Y_Z>`
+// (integer fields) shared the instance name `P___X_Y_Z`; the integer one
+// reused the heap one's drop glue and leaked 3 boxes per iteration.
+struct X_Y { s: str, w: str }
+struct Z { b: str }
+struct X { n: i64, m: i64 }
+struct Y_Z { c: i64 }
+
+struct P<T, U> {
+    t: T,
+    u: U,
+}
+
+fn mk_a(i: i64) -> i64 {
+    let a = P { t: X_Y { s: "s" + to_string(i), w: "w" }, u: Z { b: "zz" } }
+    return len(a.t.s) + len(a.u.b)
+}
+
+fn mk_b(i: i64) -> i64 {
+    let b = P { t: X { n: i, m: 1000 + i }, u: Y_Z { c: 7 } }
+    return b.t.n + b.t.m + b.u.c
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        acc = acc + mk_a(i)
+        acc = acc + mk_b(i)
+        i = i + 1
+    }
+    println(to_string(acc))
+}

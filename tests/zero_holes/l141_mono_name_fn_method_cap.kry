@@ -1,0 +1,36 @@
+// expect-out: pure:p
+// 1.4.1 verifier round 19: a generic free fn named `Bx__rd<T>` instantiated
+// at i64 got the instance name `Bx__rd___i64`, the same name as the method
+// instance of `impl<T> Bx<T> { fn rd }`. Whichever was lowered first won, so
+// the pure `b.rd()` ran the file-reading free fn while the capability
+// checker charged the pure method (a bypass). `first` is never called.
+struct Bx<T> {
+    v: T,
+    path: str,
+}
+
+impl<T> Bx<T> {
+    fn rd(self) -> str {
+        return "pure:" + self.path
+    }
+}
+
+fn Bx__rd<T>(x: T) -> str {
+    return "READ:" + file_read("l141_mono_name_no_such_file.txt")
+}
+
+@capabilities(fs:read)
+fn first() -> str {
+    return Bx__rd(5)
+}
+
+@capabilities()
+fn leak() -> str {
+    let b = Bx { v: 1, path: "p" }
+    return b.rd()
+}
+
+@capabilities(fs:read)
+fn main() {
+    println(leak())
+}
