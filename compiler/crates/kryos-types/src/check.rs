@@ -114,6 +114,21 @@ pub fn reserved_name_diagnostics(module: &Module) -> Vec<Diagnostic> {
                 .with_label(span, "here")
                 .with_code(kryos_errors::codes::E0509),
             );
+        } else if what != "function" && what != "global" && name.contains("___") {
+            // 1.4.1 verifier round 18: the compiler names a generic type's
+            // instance `Base___Args` (`Bx___i64`) and the lowering and both
+            // backends recover the base by splitting at `___`. A user type of
+            // that name was lowered as the instance: `c.rd()` on a user
+            // `Bx___i64` ran the generic `Bx<T>.rd` (a file read the
+            // capability checker charged to the user's pure method), or a
+            // getter read the wrong field and crashed.
+            diags.push(
+                Diagnostic::error(format!(
+                    "{what} name `{name}` is reserved -- `___` in a type name belongs to the compiler's names for generic instances (rename it; see `kryos explain E0509`)"
+                ))
+                .with_label(span, "here")
+                .with_code(kryos_errors::codes::E0509),
+            );
         }
     }
     diags

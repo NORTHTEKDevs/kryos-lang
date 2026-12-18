@@ -1,0 +1,38 @@
+// expect-check: E0509
+// 1.4.1 verifier round 18: a user type named like a generic type's compiled
+// instance (`Bx___i64` next to `struct Bx<T>`) was lowered as that instance.
+// The capability checker charged `c.rd()` to the pure user method while the
+// program ran the generic `Bx<T>.rd` (a file read) inside `deny!(fs:read)`.
+// Type names containing `___` belong to the compiler's instance naming and
+// are reserved (E0509).
+struct Bx<T> {
+    v: T,
+    path: str,
+}
+
+impl<T> Bx<T> {
+    fn rd(self) -> str {
+        return "READ:" + file_read(self.path)
+    }
+}
+
+struct Bx___i64 {
+    v: i64,
+    path: str,
+}
+
+impl Bx___i64 {
+    fn rd(self) -> str {
+        return "pure:" + self.path
+    }
+}
+
+@capabilities(fs:read)
+fn main() {
+    let b = Bx { v: 1, path: "secret.txt" }
+    println(b.rd())
+    deny!(fs:read) {
+        let c = Bx___i64 { v: 2, path: "secret.txt" }
+        println(c.rd())
+    }
+}

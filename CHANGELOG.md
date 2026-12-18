@@ -225,6 +225,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   a struct on LLVM, zeroed. Such getters are now compiled per receiver type.
   Pinned by `tests/zero_holes/l141_generic_heap_field_getter.kry` and the
   ownership-matrix row `lk_generic_heap_field_getter`.
+- Verifier round 18: a type name containing `___` is reserved (`E0509`). The
+  compiler names a generic type's instances `Base___Args`, and a user type of
+  such a name (`struct Bx___i64` beside `struct Bx<T>`) was compiled as that
+  instance: a method call on it ran the generic type's method instead of the
+  user's (inside `deny!(fs:read)` the capability checker charged the user's
+  pure method while the program read a file), or read the wrong field and
+  crashed. Pinned by `tests/zero_holes/l141_reserved_mono_type_name_{cap,kinds}.kry`.
+  Also: a generic getter of a field declared through a scalar alias
+  (`type Id = i64`, `id: Id`) leaked its receiver on every call (JIT and
+  Cranelift); pinned by the ownership-matrix row `lk_generic_alias_scalar_getter`
+  and `l141_generic_alias_shadow_param.kry`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.

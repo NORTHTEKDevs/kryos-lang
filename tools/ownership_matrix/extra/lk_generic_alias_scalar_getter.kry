@@ -1,0 +1,51 @@
+// 1.4.1 verifier round 18: in a generic impl, a getter of a field whose
+// declared type is an ALIAS of a scalar (`type Id = i64`, `id: Id`) leaked
+// its whole receiver per call: only literal scalar names counted as scalar,
+// so the field was treated as a possibly erased `T` slot and the receiver
+// was never dropped.
+type Id = i64
+type Flag = bool
+type Name = str
+
+struct Bx<T> {
+    v: T,
+    id: Id,
+    fl: Flag,
+    nm: Name,
+    xs: [str],
+}
+
+impl<T> Bx<T> {
+    fn idv(self) -> i64 {
+        return self.id
+    }
+    fn idt(self) -> Id {
+        self.id
+    }
+    fn flag(self) -> Flag {
+        return self.fl
+    }
+    fn name(self) -> Name {
+        return self.nm
+    }
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        let b: Bx<i64> = Bx { v: 5, id: 3, fl: true, nm: "n" + s, xs: ["x" + s] }
+        acc = acc + b.idv() + b.idt()
+        if b.flag() { acc = acc + 1 }
+        acc = acc + len(b.name())
+        let q: Bx<str> = Bx { v: "v" + s, id: 1, fl: false, nm: "m", xs: ["y" + s] }
+        acc = acc + q.idv()
+        if q.flag() { acc = acc + 100 }
+        i = i + 1
+    }
+    println(to_string(acc))
+}

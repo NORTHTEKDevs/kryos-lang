@@ -32625,7 +32625,27 @@ fn erased_field_may_be_generic(ctx: &LoweringContext, expr: &ast::Expr) -> bool 
     tpl.fields
         .iter()
         .find(|f| f.name == *field)
-        .is_none_or(|f| !declared_scalar_type(&f.ty))
+        .is_none_or(|f| {
+            !declared_scalar_type(&f.ty)
+                && !(alias_of_scalar(ctx, &f.ty)
+                    && !tpl.generic_params.iter().any(|gp| type_expr_mentions_param(&f.ty, gp)))
+        })
+}
+
+/// 1.4.1 round 18: `type Id = i64` then `id: Id` is a scalar field too (it
+/// was left "may be generic" and the receiver leaked on every getter call).
+fn alias_of_scalar(ctx: &LoweringContext, ty: &ast::TypeExpr) -> bool {
+    let ast::TypeExpr::Simple { name, .. } = ty else {
+        return false;
+    };
+    matches!(
+        ctx.type_aliases.get(name),
+        Some(
+            MirType::I8 | MirType::I16 | MirType::I32 | MirType::I64
+                | MirType::U8 | MirType::U16 | MirType::U32 | MirType::U64
+                | MirType::F32 | MirType::F64 | MirType::Bool | MirType::Char
+        )
+    )
 }
 
 fn declared_scalar_type(ty: &ast::TypeExpr) -> bool {
