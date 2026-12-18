@@ -1,0 +1,42 @@
+// expect-out: pure:secret.txt/7
+// 1.4.1 verifier round 20: `Bx<(i64, i64)>` is named `Bx____i64__i64_` (the
+// tuple's `(` becomes `_`), and the base was recovered as the LONGEST
+// registered type name followed by `___`: the generic `Bx_`, which is never
+// constructed. The pure `b.rd()` inside `deny!(fs:read)` ran `Bx_`'s
+// file-reading `rd` (a capability bypass). Instance bases now come from the
+// instance registry.
+struct Bx<T> {
+    path: str,
+    v: T,
+}
+
+struct Bx_<T> {
+    path: str,
+    v: T,
+}
+
+impl<T> Bx<T> {
+    fn rd(self) -> str {
+        return "pure:" + self.path
+    }
+}
+
+impl<T> Bx_<T> {
+    @capabilities(fs:read)
+    fn rd(self) -> str {
+        return "READ:" + file_read("l141_mono_name_no_such_file.txt")
+    }
+}
+
+@capabilities()
+fn leak() -> str {
+    let b = Bx { path: "secret.txt", v: (3, 4) }
+    return b.rd() + "/" + to_string(b.v.0 + b.v.1)
+}
+
+@capabilities(fs:read)
+fn main() {
+    deny!(fs:read) {
+        println(leak())
+    }
+}

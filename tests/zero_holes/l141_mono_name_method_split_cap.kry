@@ -1,0 +1,47 @@
+// expect-out: pure:p1
+// 1.4.1 verifier round 20: a method instance was registered under the
+// readable base `{type}__{method}`, which is the same text for `Bx__q<T>.rd`
+// and `Bx<T>.q__rd`. Both instances at i64 got one name and one body, so the
+// pure `b.q__rd()` ran the file-reading `rd` while the capability checker
+// charged the pure method (a bypass). `first` is never called.
+struct Bx__q<T> {
+    v: T,
+    path: str,
+}
+
+struct Bx<T> {
+    v: T,
+    path: str,
+}
+
+impl<T> Bx__q<T> {
+    @capabilities(fs:read)
+    fn rd(self) -> str {
+        return "READ:" + file_read("l141_mono_name_no_such_file.txt") + to_string(self.v)
+    }
+}
+
+impl<T> Bx<T> {
+    fn q__rd(self) -> str {
+        return "pure:" + self.path + to_string(self.v)
+    }
+}
+
+@capabilities(fs:read)
+fn first() -> str {
+    let r = Bx__q { v: 5, path: "q" }
+    return r.rd()
+}
+
+@capabilities()
+fn leak() -> str {
+    let b = Bx { v: 1, path: "p" }
+    return b.q__rd()
+}
+
+@capabilities(fs:read)
+fn main() {
+    deny!(fs:read) {
+        println(leak())
+    }
+}

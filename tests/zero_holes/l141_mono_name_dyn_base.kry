@@ -1,0 +1,52 @@
+// expect-out: Bx_:p2/2+Bx:q/2 | Bx_ { path: "z", v: 1 }
+// 1.4.1 verifier round 20: the `dyn` vtable of a generic instance was found
+// by splitting its name at the first `___`, so `Bx____i64` (`Bx_<i64>`) read
+// as `Bx` and a `dyn Show` built from a `Bx_` called `Bx`'s `show`. Printing
+// a `Bx_` value named it `Bx` the same way.
+trait Show {
+    fn show(self) -> str
+}
+
+struct Bx<T> {
+    path: str,
+    v: T,
+}
+
+struct Bx_<T> {
+    path: str,
+    v: T,
+}
+
+impl<T> Show for Bx<T> {
+    fn show(self) -> str {
+        return "Bx:" + self.path + "/" + to_string(self.v)
+    }
+}
+
+impl<T> Show for Bx_<T> {
+    fn show(self) -> str {
+        return "Bx_:" + self.path + "/" + to_string(self.v)
+    }
+}
+
+fn other(i: i64) -> str {
+    let d: dyn Show = Bx { path: "q", v: i }
+    return d.show()
+}
+
+fn one(i: i64) -> str {
+    let d: dyn Show = Bx_ { path: "p" + to_string(i), v: i }
+    return d.show()
+}
+
+fn main() {
+    let mut last = ""
+    let mut i = 0
+    while i < 3 {
+        last = one(i) + "+" + other(i)
+        i = i + 1
+    }
+    println(last)
+    let z = Bx_ { path: "z", v: 1 }
+    println(to_string(z))
+}

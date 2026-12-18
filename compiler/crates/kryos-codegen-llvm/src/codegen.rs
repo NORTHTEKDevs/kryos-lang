@@ -9985,12 +9985,25 @@ impl LlvmCodegen {
                 // Wrap<T>` registers once under the generic base. Retry under the
                 // demangled base so the fat-pointer function slots are
                 // initialized (else an uninitialized fn pointer -> SIGSEGV).
+                // 1.4.1 round 20: not `split("___")` (`Bx____i64` is `Bx_<i64>`,
+                // not `Bx`); more than one candidate base is a compile error.
                 if method_names.is_empty() {
-                    if let Some(base) = concrete_type.split("___").next() {
-                        if base != concrete_type {
+                    let bases: Vec<String> = self
+                        .trait_vtables
+                        .keys()
+                        .filter(|(b, t)| t == trait_name && concrete_type.starts_with(&format!("{b}___")))
+                        .map(|(b, _)| b.clone())
+                        .collect();
+                    if bases.len() > 1 {
+                        return Err(CodegenError::UnsupportedOperation(format!(
+                            "no vtable for `{concrete_type}` as `dyn {trait_name}`, and its name reads as an instance of more than one generic type"
+                        )));
+                    }
+                    if let Some(base) = bases.first() {
+                        {
                             method_names = self
                                 .trait_vtables
-                                .get(&(base.to_string(), trait_name.clone()))
+                                .get(&(base.clone(), trait_name.clone()))
                                 .cloned()
                                 .unwrap_or_default();
                         }

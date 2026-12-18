@@ -7618,12 +7618,26 @@ fn translate_rvalue<M: Module>(
             // method list, the fat pointer's function slot was left as
             // uninitialized malloc memory, and the vtable call jumped through
             // garbage -> SIGSEGV. Retry under the demangled base name.
+            // 1.4.1 round 20: not `split("___")` (`Bx____i64` is `Bx_<i64>`,
+            // not `Bx`); every generic base the name can be read as is a
+            // candidate, and more than one is a compile error, never a guess.
             if method_names.is_empty() {
-                if let Some(base) = concrete_type.split("___").next() {
-                    if base != concrete_type {
+                let bases: Vec<&String> = translator
+                    .mir_module_trait_methods
+                    .keys()
+                    .filter(|(b, t)| t == trait_name && concrete_type.starts_with(&format!("{b}___")))
+                    .map(|(b, _)| b)
+                    .collect();
+                if bases.len() > 1 {
+                    return Err(CodegenError::UnsupportedOperation(format!(
+                        "no vtable for `{concrete_type}` as `dyn {trait_name}`, and its name reads as an instance of more than one generic type"
+                    )));
+                }
+                if let Some(base) = bases.first() {
+                    {
                         method_names = translator
                             .mir_module_trait_methods
-                            .get(&(base.to_string(), trait_name.clone()))
+                            .get(&((*base).clone(), trait_name.clone()))
                             .cloned()
                             .unwrap_or_default();
                     }

@@ -3146,7 +3146,7 @@ pub fn lower_module_with_lambda_params(
     // the driver on the finished module.)
     widen_unsigned_map_keys(&mut functions);
     widen_unsigned_int_args(&mut functions);
-    coerce_sinks(&mut functions, &ctx.struct_defs, &ctx.enum_defs);
+    coerce_sinks(&mut functions, &ctx.struct_defs, &ctx.enum_defs, &ctx.mono_key_of);
     canonicalize_tuple_int_slots(&mut functions, &mut ctx.struct_defs, &mut ctx.enum_defs);
     merge_tuple_width_instances(
         &mut functions,
@@ -3250,8 +3250,8 @@ fn nt_plain_tuple(t: &MirType) -> bool {
     }
 }
 
-fn nt_base(name: &str) -> &str {
-    name.split("___").next().unwrap_or(name)
+fn nt_base(env: &CoerceEnv, name: &str) -> String {
+    mono_base_of(env.mono_keys, name)
 }
 
 /// The field types of a struct, or of every variant of an enum, when `t` is an
@@ -3281,7 +3281,7 @@ fn nt_needs(env: &CoerceEnv, a: &MirType, b: &MirType) -> bool {
             ae.iter().zip(be.iter()).any(|(x, y)| nt_field_needs(env, x, y))
         }
         (MirType::Struct(an), MirType::Struct(bn)) | (MirType::Enum(an), MirType::Enum(bn))
-            if an != bn && nt_base(an) == nt_base(bn) =>
+            if an != bn && nt_base(env, an) == nt_base(env, bn) =>
         {
             match (nt_plain_fields(env, a), nt_plain_fields(env, b)) {
                 (Some(af), Some(bf)) if af.len() == bf.len() => af
@@ -3529,6 +3529,7 @@ struct CoerceEnv<'a> {
     sigs: &'a HashMap<String, (Vec<MirType>, MirType)>,
     struct_defs: &'a HashMap<String, Vec<(String, MirType)>>,
     enum_defs: &'a HashMap<String, Vec<EnumVariantDef>>,
+    mono_keys: &'a HashMap<String, String>,
 }
 
 fn nt_is_share_of(inst: &Instruction, src: LocalId) -> bool {
@@ -3552,7 +3553,7 @@ fn nt_is_fresh_aggregate(v: &RValue) -> bool {
 fn nt_literal_struct<'a>(env: &'a CoerceEnv, declared: Option<&'a MirType>, own: &'a str, nfields: usize) -> &'a str {
     match declared {
         Some(MirType::Struct(dn))
-            if nt_base(dn) == nt_base(own) && env.struct_defs.get(dn.as_str()).is_some_and(|d| d.len() == nfields) =>
+            if nt_base(env, dn) == nt_base(env, own) && env.struct_defs.get(dn.as_str()).is_some_and(|d| d.len() == nfields) =>
         {
             dn.as_str()
         }
@@ -3563,7 +3564,7 @@ fn nt_literal_struct<'a>(env: &'a CoerceEnv, declared: Option<&'a MirType>, own:
 fn nt_literal_enum<'a>(env: &'a CoerceEnv, declared: Option<&'a MirType>, own: &'a str, variant_idx: u32, nfields: usize) -> &'a str {
     match declared {
         Some(MirType::Enum(dn))
-            if nt_base(dn) == nt_base(own)
+            if nt_base(env, dn) == nt_base(env, own)
                 && env
                     .enum_defs
                 .get(dn.as_str())
@@ -3850,12 +3851,13 @@ fn coerce_sinks(
     functions: &mut Vec<MirFunction>,
     struct_defs: &HashMap<String, Vec<(String, MirType)>>,
     enum_defs: &HashMap<String, Vec<EnumVariantDef>>,
+    mono_keys: &HashMap<String, String>,
 ) {
     let sigs: HashMap<String, (Vec<MirType>, MirType)> = functions
         .iter()
         .map(|f| (f.name.clone(), (f.params.iter().map(|p| p.ty.clone()).collect(), f.ret_ty.clone())))
         .collect();
-    let env = CoerceEnv { sigs: &sigs, struct_defs, enum_defs };
+    let env = CoerceEnv { sigs: &sigs, struct_defs, enum_defs, mono_keys };
     let mut generated: Vec<MirFunction> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
@@ -7640,7 +7642,8 @@ fn drop_enclosing_stmt_temps(ctx: &mut LoweringContext, ret_locals_mark: usize, 
 /// Is `func` a user (or stdlib `.kry`) function, a generic instance
 /// (`gerr___str`) included? Its parameters are borrows.
 fn is_user_fn(ctx: &LoweringContext, func: &str) -> bool {
-    let base = func.split("___").next().unwrap_or(func);
+    let base = mono_base_of(&ctx.mono_key_of, func);
+    let base = base.as_str();
     (ctx.user_fn_names.contains(func) || ctx.user_fn_names.contains(base))
         && !ctx.builtin_fn_names.contains(func)
         && !ctx.builtin_fn_names.contains(base)
@@ -9633,7 +9636,7 @@ fn retype_fresh_generic_variant(ctx: &mut LoweringContext, op: &Operand, target:
     else {
         return;
     };
-    if base == *inst || !(mono_base_name(ctx, inst) == base || inst.starts_with(&format!("{base}___"))) {
+    if base == *inst || !is_mono_instance_of(ctx, inst, &base) {
         return;
     }
     let fresh = ctx.current_instructions.iter().rev().any(|i| {
@@ -12852,7 +12855,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     // `Option___Result` is registered too) it answers
                                     // `Option___Result`, not `Option`: also accept the plain
                                     // generic-name prefix.
-                                    MirType::Enum(e) if e != v && (mono_base_name(ctx, e) == *v || e.starts_with(&format!("{v}___"))) => (**elem).clone(),
+                                    MirType::Enum(e) if e != v && is_mono_instance_of(ctx, e, v) => (**elem).clone(),
                                     _ => val_ty.clone(),
                                 },
                                 _ => val_ty.clone(),
@@ -14000,11 +14003,11 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
             let saved_let_expected = ctx.pending_let_expected.take();
             // Only when the declared return type is an instance of the ctor's
             // own type (`-> L2<T>` for `L2.new()`).
-            let is_inst = |n: &str, b: &str| n == b || n.starts_with(&format!("{b}___"));
+            let is_inst = |keys: &HashMap<String, String>, n: &str, b: &str| n == b || mono_instance_in(keys, n, b);
             let bare_ctor: Option<String> = value
                 .as_ref()
                 .and_then(|e| bare_generic_ctor_type(ctx, e))
-                .filter(|b| matches!(&ret_ty, MirType::Struct(r) if is_inst(r, b)));
+                .filter(|b| matches!(&ret_ty, MirType::Struct(r) if is_inst(&ctx.mono_key_of, r, b)));
             if bare_ctor.is_some() {
                 ctx.pending_let_expected = Some(ret_ty.clone());
             }
@@ -14016,8 +14019,9 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
             // The call's result temp was typed from the erased instance
             // (`L2___i64`); it is the declared return type's value.
             if let (Some(b), Some(Operand::Local(id))) = (&bare_ctor, &operand) {
+                let keys = &ctx.mono_key_of;
                 if let Some(l) = ctx.locals.iter_mut().find(|l| l.id == *id && l.name.is_none()) {
-                    if matches!(&l.ty, MirType::Struct(n) if is_inst(n, b)) {
+                    if matches!(&l.ty, MirType::Struct(n) if is_inst(keys, n, b)) {
                         l.ty = ret_ty.clone();
                     }
                 }
@@ -18185,9 +18189,8 @@ fn overlay_arm_bindings(ctx: &mut LoweringContext, ty: &MirType, pat: &ast::Patt
 fn prefer_template_instance(ctx: &LoweringContext, first: MirType, other: MirType) -> MirType {
     if let (MirType::Enum(f), MirType::Enum(o)) = (&first, &other) {
         if ctx.generic_enum_templates.contains_key(f.as_str())
-            && o.len() > f.len() + 3
-            && o.starts_with(f.as_str())
-            && o[f.len()..].starts_with("___")
+            && o != f
+            && is_mono_instance_of(ctx, o, f)
             && ctx.mono_instance_args.contains_key(o.as_str())
         {
             return other;
@@ -24932,9 +24935,9 @@ fn ensure_dyn_instance_vtables(ctx: &mut LoweringContext) {
         if !done.insert((concrete.clone(), trait_name.clone())) {
             continue;
         }
-        let Some(base) = concrete.split("___").next().map(str::to_string) else {
-            continue;
-        };
+        // 1.4.1 round 20: not `split("___")`: `Bx____i64` is `Bx_<i64>`, and
+        // the split gave `Bx`, so a `dyn` built from a `Bx_` called `Bx`'s methods.
+        let base = mono_base_name(ctx, &concrete);
         if base == concrete || !ctx.generic_trait_impls.contains(&(base.clone(), trait_name.clone())) {
             continue;
         }
@@ -26630,7 +26633,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     return RValue::Call { func: helper, args: vec![v] };
                 }
                 let placeholder = match &aty {
-                    MirType::Struct(n) | MirType::Enum(n) => Some(format!("<{}>", n.split("___").next().unwrap_or(n))),
+                    MirType::Struct(n) | MirType::Enum(n) => Some(format!("<{}>", mono_base_name(ctx, n))),
                     MirType::Array(..) => Some("<array>".to_string()),
                     MirType::Tuple(_) => Some("<tuple>".to_string()),
                     MirType::Map { .. } => Some("<map>".to_string()),
@@ -32528,9 +32531,16 @@ fn exit_mono_frame(ctx: &mut LoweringContext) {
 /// arguments); a different identity reaching a taken name gets a fresh `_cN`
 /// suffix. `kind` is 't' for struct/enum instances, 'f' for free functions
 /// and 'm' for impl methods (`Bx__rd` names both a method and a free fn).
-fn mono_mangled_name(ctx: &mut LoweringContext, kind: char, base: &str, concrete_types: &[MirType]) -> String {
+///
+/// 1.4.1 round 20: `key_base` is the identity's base, kept apart from the
+/// readable one: a method's is `{target}\u{2}{method}`, since the readable
+/// `{target}__{method}` is the same for `Bx__q<T>.rd` and `Bx<T>.q__rd`. Every
+/// reader that needs an instance's base asks `registered_mono_base` instead of
+/// splitting the name (`Bx____i64` is `Bx_<i64>`, and `Bx<(i64, i64)>` reads
+/// `Bx____i64__i64_`: no split or prefix rule tells those apart).
+fn mono_mangled_name(ctx: &mut LoweringContext, kind: char, base: &str, key_base: &str, concrete_types: &[MirType]) -> String {
     let readable = mono_readable_name(ctx, base, concrete_types);
-    let key = std::iter::once(format!("{kind}\u{1}{base}"))
+    let key = std::iter::once(format!("{kind}\u{1}{key_base}"))
         .chain(concrete_types.iter().map(|t| format!("{t}")))
         .collect::<Vec<_>>()
         .join("\u{1}");
@@ -32539,7 +32549,9 @@ fn mono_mangled_name(ctx: &mut LoweringContext, kind: char, base: &str, concrete
     }
     let mut name = readable.clone();
     let mut n = 1;
-    while ctx.mono_key_of.contains_key(&name) {
+    // A user function or method (`Bx___rd` is `Bx_.rd`, `f___i64_c1` is a
+    // legal fn name) keeps its name; the instance moves aside.
+    while ctx.mono_key_of.contains_key(&name) || ctx.user_fn_names.contains(&name) {
         name = format!("{readable}_c{n}");
         n += 1;
     }
@@ -32695,7 +32707,37 @@ fn declared_scalar_type(ty: &ast::TypeExpr) -> bool {
     )
 }
 
+/// 1.4.1 round 20: the readable base `mono_mangled_name` registered `name`
+/// under (`Bx_` for `Bx____i64`, `Bx__q__rd` for a method instance), or `None`
+/// for a name it never built.
+fn registered_mono_base(keys: &HashMap<String, String>, name: &str) -> Option<String> {
+    let key = keys.get(name)?;
+    key.split('\u{1}').nth(1).map(|b| b.replace('\u{2}', "__"))
+}
+
+/// The base of an instance name: the registered one, else (a name not built
+/// by `mono_mangled_name`) the text before the first `___`.
+fn mono_base_of(keys: &HashMap<String, String>, name: &str) -> String {
+    registered_mono_base(keys, name).unwrap_or_else(|| name.split("___").next().unwrap_or(name).to_string())
+}
+
+/// Is `name` an instance of the generic `base`? Exact for registered names;
+/// a name not built by `mono_mangled_name` keeps the historical prefix test.
+fn is_mono_instance_of(ctx: &LoweringContext, name: &str, base: &str) -> bool {
+    mono_instance_in(&ctx.mono_key_of, name, base)
+}
+
+fn mono_instance_in(keys: &HashMap<String, String>, name: &str, base: &str) -> bool {
+    match registered_mono_base(keys, name) {
+        Some(b) => b == base,
+        None => name.starts_with(&format!("{base}___")),
+    }
+}
+
 fn mono_base_name(ctx: &LoweringContext, name: &str) -> String {
+    if let Some(b) = registered_mono_base(&ctx.mono_key_of, name) {
+        return b;
+    }
     // Prefix+separator matches must be checked BEFORE any "name is itself a
     // registered struct" exact-match shortcut: a monomorphized instance
     // (`Box____str`) is ALSO inserted into `struct_defs` under its own full
@@ -32751,7 +32793,7 @@ fn resolve_struct_literal_name(
     // already failed to bind that param, so it changes nothing for the
     // (already-working) cases where field inference succeeds.
     let ret_hint: Option<Vec<MirType>> = if let MirType::Struct(ref ret_name) = ctx.current_ret_ty {
-        if ret_name.starts_with(&format!("{name}___")) {
+        if is_mono_instance_of(ctx, ret_name, name) {
             ctx.mono_instance_args.get(ret_name).cloned()
         } else {
             None
@@ -33295,7 +33337,7 @@ fn monomorphize_struct(
         .iter()
         .map(|gp| type_map.get(gp).cloned().unwrap_or(MirType::I64))
         .collect();
-    let mangled = mono_mangled_name(ctx, 't', struct_name, &concrete_ordered);
+    let mangled = mono_mangled_name(ctx, 't', struct_name, struct_name, &concrete_ordered);
     ctx.mono_instance_args
         .entry(mangled.clone())
         .or_insert_with(|| concrete_ordered.clone());
@@ -33437,7 +33479,7 @@ fn monomorphize_enum(ctx: &mut LoweringContext, enum_name: &str, type_args: &[Mi
         .iter()
         .map(|gp| type_map.get(gp).cloned().unwrap_or(MirType::I64))
         .collect();
-    let mangled = mono_mangled_name(ctx, 't', enum_name, &concrete_ordered);
+    let mangled = mono_mangled_name(ctx, 't', enum_name, enum_name, &concrete_ordered);
     // Mirror monomorphize_struct: register this instance's concrete type args
     // so extract_type_bindings can recover a generic fn's type param from an
     // argument whose static type is this monomorphized enum (e.g. binding V
@@ -34192,13 +34234,13 @@ fn ensure_fmt_helper(ctx: &mut LoweringContext, ty: &MirType) -> Option<String> 
             }
             vec![ret(add(acc, lit(")")))]
         }
-        MirType::Struct(n) if ctx.opaque_structs.contains(n.split("___").next().unwrap_or(n)) => {
-            let shown = n.split("___").next().unwrap_or(n);
+        MirType::Struct(n) if ctx.opaque_structs.contains(mono_base_name(ctx, n).as_str()) => {
+            let shown = mono_base_name(ctx, n);
             vec![ret(lit(&format!("{shown}(<opaque>)")))]
         }
         MirType::Struct(n) => {
             let fields = ctx.struct_defs.get(n).cloned().unwrap_or_default();
-            let shown = n.split("___").next().unwrap_or(n).to_string();
+            let shown = mono_base_name(ctx, n);
             let mut acc = lit(&format!("{shown} {{"));
             for (i, (fname, fty)) in fields.iter().enumerate() {
                 let sep = if i > 0 { ", " } else { " " };
@@ -34695,7 +34737,7 @@ fn monomorphize(ctx: &mut LoweringContext, func_name: &str, args: &[ast::Expr]) 
         .iter()
         .map(|gp| type_map.get(gp).cloned().unwrap_or(MirType::I64))
         .collect();
-    let mangled = mono_mangled_name(ctx, 'f', func_name, &concrete_ordered);
+    let mangled = mono_mangled_name(ctx, 'f', func_name, func_name, &concrete_ordered);
 
     // If already monomorphized, just return the name.
     if ctx.monomorphized.contains_key(&mangled) {
@@ -34911,7 +34953,7 @@ fn monomorphize_impl_fn(
         .map(|gp| type_map.get(gp).cloned().unwrap_or(MirType::I64))
         .collect();
     let base_mangled = format!("{target}__{method}");
-    let mangled = mono_mangled_name(ctx, 'm', &base_mangled, &concrete_ordered);
+    let mangled = mono_mangled_name(ctx, 'm', &base_mangled, &format!("{target}\u{2}{method}"), &concrete_ordered);
 
     // If already monomorphized, just return the name.
     if ctx.monomorphized.contains_key(&mangled) {

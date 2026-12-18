@@ -245,6 +245,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   str fields printed as addresses, crashed, or leaked. Pinned by
   `tests/zero_holes/l141_mono_name_*.kry` and the ownership-matrix row
   `lk_mono_name_multiarg`.
+- Verifier round 20: the compiler no longer recovers a generic instance's
+  base type by splitting its compiled name, which misread names whose types
+  end or start in `_`. `Bx__q<T>.rd` and `Bx<T>.q__rd` compiled to one method;
+  a method of `Bx<(i64, i64)>` resolved to the never-built generic `Bx_`; a
+  `dyn` made from a `Bx_<i64>` called `Bx`'s methods, and printing it named it
+  `Bx`. Each ran another type's body (two of them a file read inside
+  `deny!(fs:read)` from a pure function) or crashed. A generic instance whose
+  name equals a user function or method (`Bx___rd` is `Bx_.rd`) now gets its
+  own name instead of a duplicate-definition error. Pinned by
+  `tests/zero_holes/l141_mono_name_*.kry`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.

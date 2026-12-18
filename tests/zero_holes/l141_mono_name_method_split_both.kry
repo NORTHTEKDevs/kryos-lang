@@ -1,0 +1,37 @@
+// expect-out: q:q5 | b:p1 | q:r7 | b:s9
+// 1.4.1 verifier round 20: `Bx__q<T>.rd` and `Bx<T>.q__rd` share the readable
+// method base `Bx__q__rd`; each call must still run its own body, with its
+// own struct layout, in either creation order.
+struct Bx__q<T> {
+    path: str,
+    v: T,
+}
+
+struct Bx<T> {
+    v: T,
+    n: i64,
+    path: str,
+}
+
+impl<T> Bx__q<T> {
+    fn rd(self) -> str {
+        return "q:" + self.path + to_string(self.v)
+    }
+}
+
+impl<T> Bx<T> {
+    fn q__rd(self) -> str {
+        return "b:" + self.path + to_string(self.v)
+    }
+}
+
+fn main() {
+    let a = Bx__q { path: "q", v: 5 }
+    let b = Bx { v: 1, n: 0, path: "p" }
+    println(a.rd())
+    println(b.q__rd())
+    let c = Bx__q { path: "r", v: 7 }
+    let d = Bx { v: 9, n: 2, path: "s" }
+    println(c.rd())
+    println(d.q__rd())
+}
