@@ -15774,3 +15774,67 @@ lower.rs 0 findings.
 Gate b40: 34 rc=0 + ALLDONE; docs gates rc=0.
 Commit: adaeac53
 
+
+## 1.4.1 verifier round 16 (2026-12-17)
+
+Verifier (opus, brief scratchpad/v16/brief.md, probes scratchpad/verify16) on adaeac53:
+no use-after-free, double free, wrong value, backend divergence or capability bypass.
+Six leak classes, all flat across N=100 vs N=1000 on JIT/CL/LL. Clean count stays 0.
+
+Findings and fixes (compiler/crates/kryos-mir/src/lower.rs):
+1. Actor `let h = mk(..)` then `self.f = h.f` leaked the struct per message (new in
+   adaeac53: the actor branch of fn_field_read did not undo the partial move its read
+   recorded; the global branch did). Fix: same undo in the actor branch.
+2. Actor `self.f = if c { mk(i).f } else { mk("o").f }` leaked one closure per message:
+   the owned join slot was retained again. Fix: owned_slot_src rule (as for globals)
+   in the actor branch, read_owned set so the old value is released unconditionally.
+3. Closure globals: `fn setg(f) { GF = f }`, closure capture `GF = f`, local `g = f`
+   from a parameter: keep_closures_passed_to_escaping_params counted the copy
+   `_1 = _0` as an escape, so callers never dropped their closure. Fix: a copy that
+   is `kryos_fn_retain`ed before redefinition in the same block is not an escape.
+   `GF = mf["k"]` / `GF = t.0`: the read temp is retained right after the read and the
+   store retained again. Fix: assign_new_owns_read accepts a Function temp defined by
+   a map read or tuple-element Field and immediately `kryos_fn_retain`ed.
+4. `match mkp(s) { P { t, xs } => .. }` leaked the struct (pre-existing): a struct call
+   subject is now bound by the `let __msubj` path, like a named subject.
+5. Enum call results used as temps in a statement left early (pre-existing):
+   enclosing_stmt_temps treats owned enums like owned structs (user callees borrow them).
+6. Generic getter returning a `T` field at scalar T leaked the receiver (pre-existing;
+   round-15 ruling kept it): erased_field_may_be_generic now returns false for a
+   monomorphized receiver (`self: Bx___i64` in `Bx__get___i64`): its field and return
+   types are concrete; only the erased copy (`self: Bx`) can serve a heap T.
+7. Found while re-running the probes (t1 modes 1/4): a function whose body ends in a
+   value expression lowered that tail with no statement frame, so a `return` nested in
+   it could not release the tail's temps. Fix: a stmt frame around the function-body
+   tail, as round 14 did for the try-body tail.
+
+Rows (each RED on kryos_base: leak on JIT and CL; GREEN now): lk_actor_state_fn_join,
+lk_global_fn_param_store, lk_match_call_struct, lk_enum_temp_exit,
+lk_generic_scalar_getter, lk_tail_nested_return.
+
+Rulings:
+- Ruling: escape analysis accepts a retained copy of a fn parameter only when the
+  kryos_fn_retain of that copy appears in the same block before the copy is redefined
+  - the store paths emit exactly that shape; anything else keeps the old fail-safe
+  (leak, never a dangling env) - cost if wrong: a copy whose retain is consumed by a
+  different sink than the one that keeps it would let the caller drop a closure still
+  held (UAF); mitigated by the block-local window and probes f3 1-11, q1 1-4 diag 0.
+- Ruling: the map/tuple-read "already owned" rule requires the retain to be the very
+  next instruction after the read - cost if wrong: a leak stays (never a double free,
+  because a missed match keeps the second retain).
+- Ruling: monomorphized generic receivers are trusted to carry concrete field types -
+  cost if wrong: a scalar-typed but heap-valued field in a mono copy would be read
+  after its receiver drop (UAF); struct_defs of a mono instance holds the substituted
+  types, and the str instantiations (g2 modes 4/6, std::collections) stay diag 0.
+- Ruling: the function-body tail frame applies only to exit paths (the fall-through is
+  unchanged) - cost if wrong: an exit inside the tail could release a temp the exit
+  still uses; enclosing_stmt_temps keeps its borrow-only/single-def filters and the
+  returned value is excluded.
+
+Verification: verifier probes a1-a4, f1-f3, t1-t3, e1, g1-g3, c1, s1 and q1-q4 on
+JIT/CL/LL, flat at N=100 vs N=1000, diag 0, values equal to kryos_base where it
+compiles (g1 mode 13 is the probe's own uncaught exception, same on base). New rows
+GREEN, RED on kryos_base. clippy -D warnings rc=0; vibecode-lint lower.rs 0 findings.
+Gate b41: 34 rc=0 + ALLDONE; docs gates rc=0.
+Commit: 9c5ea102
+
