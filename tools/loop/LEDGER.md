@@ -16016,3 +16016,47 @@ getter keeps the conservative no-drop path (a leak, never a use-after-free).
 Gate b44: 34 rc=0 + ALLDONE (zero_holes 1095 PASS 0 FAIL, cargo test rc=0); docs gates 3/3 rc=0.
 Commit: 7a5cb8ea
 
+
+## 2026-12-18 - 1.4.1 verifier round 19 (NOT clean: 1 CRITICAL, 1 HIGH, both pre-existing)
+
+Findings (verifier report scratchpad/verify19/report.md, reproduced here before the fix):
+1. CRITICAL capability bypass: a generic free fn `Bx__rd<T>` used at i64 got the instance name
+   `Bx__rd___i64`, the same as the method instance of `impl<T> Bx<T> { fn rd }`. Whichever lowered
+   first won silently: the pure `b.rd()` ran the free fn's file_read (check rc=0, READ:TOPSECRET on
+   JIT/CL/LL, also across modules and inside deny!(fs:read)); the other order SIGSEGV'd.
+2. HIGH wrong value / memory safety: `mono_mangled_name` joined sanitized type arguments with `_`, so
+   `P<X_Y, Z>` and `P<X, Y_Z>` (and `Result<User_Rec, Ec>` / `Result<User, Rec_Ec>`) both became
+   `P___X_Y_Z`; the second reused the first's layout and drop glue (str fields printed as addresses,
+   SIGSEGV, 3 boxes leaked per iteration, LLVM clang type error).
+The round-18 E0509 rule closed only the `___`-in-a-type-name road into the instance namespace.
+
+Fix (lower.rs `mono_mangled_name`): every instance is registered under its full identity (namespace
+'t' struct/enum, 'f' free fn, 'm' impl method; base; unsanitized type-argument Display strings).
+A different identity that reaches an already-taken readable name gets a fresh `_cN` suffix. Equal
+identities still share one instance, so every name that was not colliding is unchanged.
+
+Pins (all RED on 7a5cb8ea for the reported reason, GREEN after):
+- tests/zero_holes/l141_mono_name_fn_method_cap.kry (was: file_read panic from the pure method)
+- tests/zero_holes/l141_mono_name_fn_method_both.kry (was: SIGSEGV after `pure:p`)
+- tests/zero_holes/l141_mono_name_multiarg_result.kry (was: addresses printed)
+- tests/zero_holes/l141_mono_name_multiarg_layout.kry (was: SIGSEGV JIT/CL, LL build failure)
+- matrix row lk_mono_name_multiarg (was: JIT/CL leak, LL build failure)
+Verifier probes after the fix: cap11/cap12 print `pure:p`; cap10 prints `pure:p` then the free fn's
+own (legitimately capped) read; a1 prints `pp`; n1 (non-generic method vs fn) stays a loud
+Duplicate definition; n2 runs the method.
+clippy -D warnings rc=0; lint lower.rs 0 findings.
+
+Ruling: make the instance names injective with a registry and a `_cN` suffix instead of changing
+the readable format (length-prefixing every argument) - non-colliding names, diagnostics and the
+~15 `split("___")` sites stay as they are - cost if wrong: an instance name built outside
+`mono_mangled_name` would bypass the registry (grep found no other `___` name construction).
+Ruling: free functions and impl methods are separate namespaces in the key - cost if wrong: an
+over-split identity compiles one function twice (extra code), never runs a wrong body.
+Ruling: the identity uses the type arguments' Display strings - cost if wrong: two distinct types
+that print identically would still share an instance (none known; that is the pre-round-19
+behaviour for that case, not a new hole).
+Ruling: no new reservation of `__` in function names - the collision is closed at the source
+instead of name by name.
+Gate b45: 34 rc=0 + ALLDONE (zero_holes 1099 PASS 0 FAIL, cargo test rc=0); docs gates 3/3 rc=0.
+Commit: 4c13ed11
+
