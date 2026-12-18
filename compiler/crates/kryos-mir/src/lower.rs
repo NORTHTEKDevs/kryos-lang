@@ -4483,11 +4483,33 @@ fn keep_closures_passed_to_escaping_params(functions: &mut [MirFunction]) {
                 }
                 let id = p.local;
                 let is_id = |op: &Operand| matches!(op, Operand::Local(l) if *l == id);
+                // 1.4.1 round 16: a copy of the parameter that takes its own
+                // reference before it is redefined in the same block (`GF =
+                // f` lowers to `_1 = _0`, the store, `kryos_fn_retain(_1)`)
+                // does not let the caller's reference escape.
+                let retained_copy = |insts: &[Instruction], j: usize, a: LocalId| {
+                    for later in &insts[j + 1..] {
+                        if let Instruction::Assign { dest, value } = later {
+                            if matches!(value, RValue::Call { func, args }
+                                if func == "kryos_fn_retain"
+                                    && matches!(args.as_slice(), [Operand::Local(x)] if *x == a))
+                            {
+                                return true;
+                            }
+                            if *dest == a {
+                                return false;
+                            }
+                        }
+                    }
+                    false
+                };
                 let mut escapes = false;
                 'scan: for b in &f.blocks {
-                    for inst in &b.instructions {
+                    for (j, inst) in b.instructions.iter().enumerate() {
                         match inst {
                             Instruction::Drop { .. } | Instruction::DropIfNe { .. } => {}
+                            Instruction::Assign { dest, value: RValue::Use(Operand::Local(s)) }
+                                if *s == id && *dest != id && retained_copy(&b.instructions, j, *dest) => {}
                             Instruction::Assign { value: RValue::CallIndirect { callee, args }, .. } => {
                                 if args.iter().any(is_id) {
                                     escapes = true;
@@ -5363,13 +5385,35 @@ fn assign_new_owns_read(ctx: &LoweringContext, rvalue: &RValue, dest: Option<Loc
     if matches!(rvalue, RValue::Field { .. } | RValue::Index { .. }) {
         return matches!(own::rvalue_own(ctx, rvalue, ty), own::Own::Owned);
     }
-    matches!(rvalue, RValue::Use(Operand::Local(s))
-        if Some(*s) != dest
-            && ctx.locals.iter().any(|l| l.id == *s && l.name.is_none())
-            && ctx.current_instructions.iter().any(|i| matches!(i,
-                Instruction::Assign { value: RValue::Call { func, args }, .. }
-                    if func.ends_with("_retain_opt")
-                        && matches!(args.as_slice(), [Operand::Local(x)] if x == s))))
+    let RValue::Use(Operand::Local(s)) = rvalue else { return false };
+    if Some(*s) == dest || !ctx.locals.iter().any(|l| l.id == *s && l.name.is_none()) {
+        return false;
+    }
+    let is_retain_of_s = |i: &Instruction, want: &dyn Fn(&str) -> bool| {
+        matches!(i, Instruction::Assign { value: RValue::Call { func, args }, .. }
+            if want(func) && matches!(args.as_slice(), [Operand::Local(x)] if x == s))
+    };
+    if ctx.current_instructions.iter().any(|i| is_retain_of_s(i, &|f| f.ends_with("_retain_opt"))) {
+        return true;
+    }
+    // 1.4.1 round 16: a closure read out of a map (`GF = mf["k"]`) or a tuple
+    // (`GF = t.0`) is retained right after the read; that reference is the
+    // slot's.
+    let is_tuple = |o: &Operand| {
+        matches!(o, Operand::Local(x)
+            if ctx.locals.iter().any(|l| l.id == *x && matches!(l.ty, MirType::Tuple(_))))
+    };
+    matches!(ty, MirType::Function { .. })
+        && ctx.current_instructions.windows(2).any(|w| {
+            let read = match &w[0] {
+                Instruction::Assign { dest: d, value: RValue::Call { func, .. } } => {
+                    d == s && func.starts_with("kryos_map_get")
+                }
+                Instruction::Assign { dest: d, value: RValue::Field { object, .. } } => d == s && is_tuple(object),
+                _ => false,
+            };
+            read && is_retain_of_s(&w[1], &|f| f == "kryos_fn_retain")
+        })
 }
 
 /// Is the value stored into an owned global a user function's / closure's
@@ -6039,7 +6083,14 @@ pub fn lower_function(
         }
         // Lower the tail expression and capture its result.
         if let ast::Stmt::Expr { expr, .. } = &last[0] {
+            // 1.4.1 round 16: the tail is a statement too: a `return` inside it
+            // (`match olen(gn(mkp(s))) { Some(n) => { match q { P { t, xs } =>
+            // { return t } } } .. }`) releases its temps through this frame, as
+            // for a `try` body's tail.
+            let frames_len = ctx.stmt_frames.len();
+            ctx.stmt_frames.push((ctx.fn_serial, ctx.current_block.0, ctx.current_instructions.len(), ctx.locals.len()));
             let mut tail_val = lower_expr_to_operand(ctx, expr);
+            ctx.stmt_frames.truncate(frames_len);
             // Ownership round J (MS-1 backstop): a value-returning body whose tail has no value
             // (a call that returns nothing) fails loud instead of handing the caller an
             // uninitialized result; after a real `panic` / `exit` it is never reached.
@@ -7654,7 +7705,9 @@ fn enclosing_stmt_temps(
             let id = l.id;
             // 1.4.1 round 15: a struct a user call returned (`match
             // olen(gn(mkp(s)))`) is the statement's own temp too.
-            let struct_temp = is_owned_struct_ty(ctx, &l.ty);
+            // Round 16: an enum a user call returned (`olen(ename(mke(s)))`)
+            // too; a user callee borrows it like a struct.
+            let struct_temp = is_owned_struct_ty(ctx, &l.ty) || is_owned_enum_ty(ctx, &l.ty);
             if l.name.is_some()
                 || l.mutable
                 || returned == Some(id.0)
@@ -11647,6 +11700,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             });
                             old
                         });
+                        let partial_before_rhs = ctx.partial_moved_locals.clone();
                         let mut rvalue = lower_expr_to_rvalue(ctx, value);
                         // 1.4.1 round 11: a struct / enum / tuple state field
                         // owns its value, like a global's slot: the old value is
@@ -11698,7 +11752,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                         // 1.4.1 round 14: an element read (`self.out =
                         // self.xs[0]`) or a map read the MIR retained is the
                         // slot's own reference, as for a global.
-                        let read_owned = retain_for_ty(&field_ty).is_some()
+                        let mut read_owned = retain_for_ty(&field_ty).is_some()
                             && assign_new_owns_read(ctx, &rvalue, None, &field_ty);
                         // 1.4.1 round 15: `self.f = self.h.f` / `self.f =
                         // mk(i).f`: the closure field read takes its own
@@ -11706,6 +11760,14 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                         // borrowed, the struct's drop freed it under the state.
                         if fn_field_read(ctx, value, &field_ty) {
                             retain_src = Some("kryos_fn_retain");
+                            // 1.4.1 round 16: the struct the field came from
+                            // keeps its drop (it was recorded partially moved
+                            // and leaked whole on every message).
+                            let added: Vec<u32> =
+                                ctx.partial_moved_locals.difference(&partial_before_rhs).copied().collect();
+                            for id in added {
+                                ctx.partial_moved_locals.remove(&id);
+                            }
                         }
                         if let RValue::Use(Operand::Local(src)) = &rvalue {
                             let src_ty = ctx
@@ -11714,7 +11776,13 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 .find(|l| l.id == *src)
                                 .map(|l| l.ty.clone())
                                 .unwrap_or(MirType::I64);
-                            if read_owned && retain_for_ty(&src_ty).is_some() {
+                            // 1.4.1 round 16: an owned join slot (`self.f = if c
+                            // { mk(i).f } else { .. }`) moves its own reference
+                            // in, as for a global.
+                            let owned_slot_src = own::slot_fact(ctx, &Operand::Local(*src)) == Some(true)
+                                && own::is_owned_temp(ctx, &Operand::Local(*src));
+                            if (read_owned || owned_slot_src) && retain_for_ty(&src_ty).is_some() {
+                                read_owned = true;
                             } else if let Some(rf) = retain_for_ty(&src_ty) {
                                 retain_src = Some(rf);
                             } else if !is_copy_type(ctx, &src_ty) {
@@ -18305,7 +18373,17 @@ fn lower_match(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::Matc
     // so every arm tests and binds that value whatever the guards do to `s`.
     let guarded_name = matches!(subject, ast::Expr::Identifier { name, .. } if !name.starts_with("__msubj_"))
         && arms.iter().any(|a| a.guard.is_some());
+    // 1.4.1 round 16: a struct returned by a call (`match mkp(s) { P { t, xs }
+    // => .. }`) is bound the same way; the call path below covers only str /
+    // array / map / enum / tuple subjects, and the struct leaked whole.
+    let call_struct = matches!(
+        subject,
+        ast::Expr::FnCall { .. } | ast::Expr::MethodCall { .. } | ast::Expr::StaticMethodCall { .. }
+    ) && !is_variant_expr(ctx, subject)
+        && matches!(infer_expr_type(ctx, subject), MirType::Struct(ref n)
+            if !ctx.copy_structs.contains(n.as_str()) && struct_is_shareable(ctx, n));
     if guarded_name
+        || call_struct
         || !matches!(
             subject,
             ast::Expr::Identifier { .. }
@@ -32520,6 +32598,12 @@ fn erased_field_may_be_generic(ctx: &LoweringContext, expr: &ast::Expr) -> bool 
         return true;
     };
     let base = mono_base_name(ctx, &sn);
+    // 1.4.1 round 16: a monomorphized copy (`self: Bx___i64` in
+    // `Bx__get___i64`) has concrete field and return types; only the erased
+    // copy (`self: Bx`) can serve a heap `T`.
+    if sn != base && ctx.struct_defs.contains_key(sn.as_str()) {
+        return false;
+    }
     let Some(tpl) = ctx.generic_struct_templates.get(&base) else {
         return true;
     };

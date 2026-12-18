@@ -1,0 +1,53 @@
+// 1.4.1 verifier round 16: a closure global assigned from a parameter
+// (`fn setg(f) { GF = f }`, also a closure's captured value) or a local
+// reassigned from one counted the parameter as escaping, so the caller never
+// released its closure; one assigned from a map or tuple read (`GF =
+// mf["k"]`, `GF = t.0`) took a second reference. One closure leaked per store.
+let mut GF: fn(str) -> str = |x: str| -> str { return x + "0" }
+
+fn mkf(s: str) -> fn(str) -> str {
+    let tag = "x" + s
+    return |x: str| -> str { return x + tag }
+}
+
+fn setg(f: fn(str) -> str) {
+    GF = f
+}
+
+fn setl(f: fn(str) -> str) -> i64 {
+    let mut g = |x: str| -> str { return x }
+    g = f
+    return len(g("q"))
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        setg(mkf(s))
+        acc = acc + len(GF("a"))
+        let f = mkf(s + "n")
+        setg(f)
+        acc = acc + len(GF("b"))
+        let mut mf: map<str, fn(str) -> str> = {}
+        mf["k"] = mkf(s)
+        GF = mf["k"]
+        acc = acc + len(GF("c"))
+        let t = (mkf(s), 2)
+        GF = t.0
+        acc = acc + len(GF("d"))
+        let h = mkf(s)
+        let g = |x: str| -> str {
+            GF = h
+            return x
+        }
+        acc = acc + len(g("y")) + len(GF("e"))
+        acc = acc + setl(mkf(s))
+        i = i + 1
+    }
+    println(to_string(acc) + " " + GF("z"))
+}

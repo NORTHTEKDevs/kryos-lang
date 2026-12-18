@@ -186,6 +186,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `lk_actor_state_fn_field`, `lk_generic_method_scalar_field`,
   `lk_struct_temp_exit`, `lk_try_concat_calls_throw` and
   `lk_generic_ctor_return`.
+- Verifier round 16: an actor closure state field assigned from a field of
+  a local struct (`let h = mk(..)` then `self.f = h.f`) no longer leaks the
+  struct, and one assigned from an `if` joining closure reads no longer leaks
+  a closure per message. A closure global assigned from a parameter (`fn
+  setg(f) { GF = f }`, also through a closure's capture) or a local
+  reassigned from one no longer keeps the caller from releasing its closure,
+  and one assigned from a map or tuple read (`GF = mf["k"]`, `GF = t.0`) no
+  longer takes a second reference. A struct returned by a call and matched
+  with a struct pattern (`match mkp(s) { P { t, xs } => .. }`) is released.
+  An enum returned by a call and used as a temporary in a statement left
+  early is released, as a struct already was. A generic method returning a
+  `T` field releases its receiver when `T` is a scalar (`Bx<i64>.get()`). A
+  `return` nested in a function's tail expression releases the tail's
+  temporaries. Pinned by `lk_actor_state_fn_join`,
+  `lk_global_fn_param_store`, `lk_match_call_struct`, `lk_enum_temp_exit`,
+  `lk_generic_scalar_getter` and `lk_tail_nested_return`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.
