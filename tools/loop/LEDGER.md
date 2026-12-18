@@ -15892,3 +15892,69 @@ Verification: l141_cap gate 14 fixtures x 3 backends PASS; cargo test -p kryos-t
 Gate b42: 34 rc=0 + ALLDONE (zero_holes 1090 PASS 0 FAIL, cargo test rc=0); docs gates rc=0.
 Commit: 2b8b976c
 
+
+## 1.4.1 verifier round 17 (2026-12-18)
+
+Verifier (opus, $S/verify17/report.md) attacked 2b8b976c (actor handler
+qualification) and 9c5ea102 (round 16 MIR). Findings:
+
+1. CRITICAL, fixed: a generic impl method returning a self field of concrete
+   heap type (`impl<T> Bx<T> { fn tg(self) -> str { return self.tag } }`, also
+   [str], map, struct) returned freed memory: empty strings / `0 [0 []` /
+   index-out-of-bounds on all three backends, 61 bad frees under diag.
+   Cause, two layers: (a) round 15's erased_field_may_be_generic treated any
+   field whose declared type does not mention T as scalar, because the erased
+   struct stub types EVERY field as i64; the erased copy then dropped `self`
+   while returning an unretained alias of its field. (b) Pre-existing (base is
+   wrong on LLVM too): a bare `return self.f` getter in a generic impl always
+   used the erased copy, so a heap field was returned without a retain, and a
+   struct field was returned as zeroinitializer on LLVM (wrong value).
+   Fix: erased_field_may_be_generic only lets the receiver drop for a field
+   DECLARED as a scalar (declared_scalar_type); a bare self-field passthrough
+   whose declared return type is concrete and not a scalar is monomorphized
+   per receiver (concrete_heap_ret), so the copy has real field types.
+   Pins: tests/zero_holes/l141_generic_heap_field_getter.kry (RED on HEAD:
+   index-out-of-bounds panic; base LLVM also RED), ownership-matrix row
+   lk_generic_heap_field_getter (RED on base: box live=1400, arrays leaked;
+   GREEN: box 1800/1800, str/arr balanced). Verifier probes g2 modes 1-6 x 3
+   backends x N=100/1000: balance 0, diag 0, values match base where base was
+   right; g1/g4 correct on JIT and LLVM.
+2. LOW, fixed (regression of 2b8b976c, failed closed): actor `A` handler `_go`
+   and actor `A_` handler `go` both qualified to `__kact_A___go`; the checker
+   merged them and rejected capability-free calls naming the wrong handler.
+   Fix: plain() also refuses names that are empty or start/end with `_`, so
+   `{actor}__{handler}` splits one way only. Pins: kryos-types unit test
+   underscore_edges_are_never_qualified; kryos-driver tests
+   check_actor_underscore_handler_names_are_not_merged (RED on the pre-fix
+   binary: `call to A._go requires capabilities [all]`) and
+   check_actor_underscore_handler_attack_is_rejected; zero_holes
+   l141_cap_actor_underscore_names_attack.kry (E0507, a file_read value
+   forwarded through A_.go stays rejected).
+3. LOW, pre-existing, not fixed: the same names collide in MIR mangling
+   (`{type}__{method}` gives A___go twice): build fails with a duplicate
+   definition on Cranelift and LLVM. Loud, never runs wrong code.
+   Ruling: leave the `{type}__{method}` mangling scheme alone in 1.4.1 - it is
+   used by every impl, actor and dyn dispatch site (lower.rs, kryos-ownership)
+   and changing it is a broad ABI-level edit for a loud compile failure on
+   names with `_` edges - cost if wrong: a program with such names cannot be
+   built (it never compiles silently wrong); users rename one of them.
+
+Ruling: the positive underscore-names pin is a check-level driver test, not a
+zero_holes run fixture, because finding 3 stops it from building - cost if
+wrong: none for the capability property (check_source runs the same
+check_capabilities_qualified path as kryos check/run); only the codegen
+collision stays unpinned, by the ruling above.
+Ruling: a bare passthrough getter returning a concrete non-scalar type now
+gets a monomorphized copy per receiver instead of the erased fast path -
+cost if wrong: more generated functions (one per instantiation of such a
+getter); compile time only, the comment on
+generic_instance_method_needs_body_monomorph states monomorphizing is always
+sound inside a generic impl.
+
+Verification: l141_generic_heap PASS x3 backends; l141_cap PASS; matrix row
+PASS x3 legs; cargo test -p kryos-types actor_qualify 3 passed; kryos-driver
+check_actor_underscore 2 passed; clippy -D warnings rc=0; vibecode-lint 0.
+Gate b43: 34 rc=0 + ALLDONE (zero_holes 1092 PASS 0 FAIL, cargo test rc=0); docs gates rc=0.
+Note: 2b8b976c had moved l141_cap_actor_same_name_forward.kry without its rewritten expect-out header (committed pin asserted nothing); restored in 3a5df5a3.
+Commit: 3a5df5a3
+
