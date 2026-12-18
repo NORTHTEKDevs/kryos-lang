@@ -266,6 +266,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   printing an empty or garbled string, crashing, or freeing it twice. Pinned
   by `tests/zero_holes/l141_helper_name_*.kry` and
   `tests/zero_holes/l141_arr_elem_field_store.kry`.
+- Verifier round 22: `==` on a recursive struct, enum or tuple type
+  (`struct Rk { v: str, kids: [Rk] }`) no longer leaks when the program's
+  first `==` on it compares arrays (`[Rk] == [Rk]`). From then on every `==`
+  on that type leaked the nested arrays it read, on all three backends; the
+  result was right. Pinned by the ownership-matrix rows
+  `tools/ownership_matrix/extra/os_eq_ctr_first_*.kry`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.

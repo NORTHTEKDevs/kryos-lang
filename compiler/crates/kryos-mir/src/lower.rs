@@ -33696,14 +33696,16 @@ fn ensure_struct_eq_helper(ctx: &mut LoweringContext, struct_name: &str) -> Stri
         span,
     });
 
+    // Round 22: registered BEFORE the body is lowered, like the fmt helper.
+    // A recursive type's helpers call each other; one still being built was
+    // an unknown callee, so the field reads passed to it were never dropped.
+    ctx.func_ret_types.insert(helper_name.clone(), MirType::Bool);
+    ctx.user_fn_names.insert(helper_name.clone());
     let saved = ctx.save_function_state();
     let hidden = hide_shadows(ctx);
     let mir_func = lower_function(ctx, &helper_name, &params, &ret_ty, &body);
     restore_shadows(ctx, hidden);
     ctx.restore_function_state(saved);
-    ctx.func_ret_types
-        .insert(helper_name.clone(), MirType::Bool);
-    ctx.user_fn_names.insert(helper_name.clone());
     ctx.monomorphized_functions.push(mir_func);
 
     helper_name
@@ -33790,14 +33792,16 @@ fn ensure_tuple_eq_helper(ctx: &mut LoweringContext, elems: &[MirType]) -> Strin
         span,
     });
 
+    // Round 22: registered BEFORE the body is lowered, like the fmt helper.
+    // A recursive type's helpers call each other; one still being built was
+    // an unknown callee, so the field reads passed to it were never dropped.
+    ctx.func_ret_types.insert(helper_name.clone(), MirType::Bool);
+    ctx.user_fn_names.insert(helper_name.clone());
     let saved = ctx.save_function_state();
     let hidden = hide_shadows(ctx);
     let mir_func = lower_function(ctx, &helper_name, &params, &ret_ty, &body);
     restore_shadows(ctx, hidden);
     ctx.restore_function_state(saved);
-    ctx.func_ret_types
-        .insert(helper_name.clone(), MirType::Bool);
-    ctx.user_fn_names.insert(helper_name.clone());
     ctx.monomorphized_functions.push(mir_func);
 
     helper_name
@@ -34100,13 +34104,16 @@ fn ensure_container_eq_helper(ctx: &mut LoweringContext, ty: &MirType) -> String
     let ret_ty = Some(ast::TypeExpr::Simple { name: "bool".to_string(), span });
     let body = ast::Block { stmts, span };
 
+    // Round 22: registered BEFORE the body is lowered, like the fmt helper.
+    // A recursive type's helpers call each other; one still being built was
+    // an unknown callee, so the field reads passed to it were never dropped.
+    ctx.func_ret_types.insert(helper_name.clone(), MirType::Bool);
+    ctx.user_fn_names.insert(helper_name.clone());
     let saved = ctx.save_function_state();
     let hidden = hide_shadows(ctx);
     let mir_func = lower_function(ctx, &helper_name, &params, &ret_ty, &body);
     restore_shadows(ctx, hidden);
     ctx.restore_function_state(saved);
-    ctx.func_ret_types.insert(helper_name.clone(), MirType::Bool);
-    ctx.user_fn_names.insert(helper_name.clone());
     ctx.monomorphized_functions.push(mir_func);
 
     helper_name
@@ -34605,14 +34612,16 @@ fn ensure_enum_eq_helper(ctx: &mut LoweringContext, enum_name: &str) -> String {
         span,
     });
 
+    // Round 22: registered BEFORE the body is lowered, like the fmt helper.
+    // A recursive type's helpers call each other; one still being built was
+    // an unknown callee, so the field reads passed to it were never dropped.
+    ctx.func_ret_types.insert(helper_name.clone(), MirType::Bool);
+    ctx.user_fn_names.insert(helper_name.clone());
     let saved = ctx.save_function_state();
     let hidden = hide_shadows(ctx);
     let mir_func = lower_function(ctx, &helper_name, &params, &ret_ty, &body);
     restore_shadows(ctx, hidden);
     ctx.restore_function_state(saved);
-    ctx.func_ret_types
-        .insert(helper_name.clone(), MirType::Bool);
-    ctx.user_fn_names.insert(helper_name.clone());
     ctx.monomorphized_functions.push(mir_func);
 
     helper_name
