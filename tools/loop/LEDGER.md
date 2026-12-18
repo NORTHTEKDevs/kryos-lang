@@ -15707,3 +15707,70 @@ Gate b39: 34 rc=0 + ALLDONE; docs gates (narrow_int, stability_stale, status) rc
 Commit: 59ec5d9a fix(1.4.1): round 14 - closure args/temps, try tail frame, same-read reassign
 Clean-round count: 0 (round 14 had findings). Next: verifier round 15.
 
+
+## 1.4.1 verifier round 15 (2026-12-17)
+
+Verifier (opus, brief scratchpad/v15/brief.md, probes scratchpad/verify15) on HEAD 3587a9b5.
+Findings (all reproduced independently before fixing):
+1. CRITICAL use-after-free: a global closure assigned from a struct field (`GF = mk("1").f`,
+   `GF = GH.f` then `GH = mk("2")`, `GF = hs[0].f`, `GF = mkw("1").h.f`) took no reference;
+   freeing the struct left `GF` calling a freed closure (wrong value, RETAIN-AFTER-FREE). Mostly
+   pre-existing (base same); `GF = mkw("1").h.f` new in the range.
+2. CRITICAL release-after-free: actor `self.f = self.h.f` / `self.f = mk(i).f` (diag 61 on all
+   backends; base leaked instead). Round-14 unconditional release + unretained field read.
+3. Leak: a closure global never released the closure it replaced (`GF = fs[0]`, `GF = g`).
+4. Leak: a struct call result used as a temp in a statement left early (`match olen(gn(mkp(s)))`
+   with returning arms) was never released.
+5. Leak: inside `try`, `thrower(id(s) + id(s))` kept the second `id` result.
+6. Leak: every `std::collections` method returning a scalar field (`Set.len()`) leaked the receiver.
+7. Leak (LLVM only): `List.clear()` / `L2.clear()` with `return L2.new()` leaked an array per call.
+
+Fixes (compiler/crates/kryos-mir/src/lower.rs):
+- fn_field_read(): global and actor-state assignment of a closure read from a struct field
+  retains it (as the local path `f = h.f` already did) and releases the old value
+  unconditionally; the global path clears the partial move the read recorded.
+- Closure globals get kryos_fn_release_if_ne as their reassignment release.
+- erased_field_may_be_generic(): in a generic impl's erased copy, a scalar field read only
+  counts as moving out of the struct when the field's DECLARED type mentions a type parameter
+  (or cannot be resolved); `return self.length` now drops `self` (finding 6). Used by both the
+  function-tail and the `return` paths.
+- enclosing_stmt_temps: an owned struct temp from a user call or closure call is a statement
+  temp; a non-closure, non-dyn field read of it counts as a borrow (finding 4). A temp defined
+  in a block on every path from the statement start to the current point (window_spine_blocks,
+  computed lazily) is fresh too (finding 5); an empty spine adds nothing.
+- `return X.new()` (a no-argument generic associated fn whose type is the declared return
+  type's base) binds its type parameters from the return type through pending_let_expected and
+  types the result temp as the return type (finding 7).
+
+Rows (RED then GREEN on JIT/CL/LL): lk_global_fn_field_read (4200 hx3), lk_actor_state_fn_field
+(600), lk_generic_method_scalar_field (1400), lk_struct_temp_exit (1400), lk_try_concat_calls_throw
+(734), lk_generic_ctor_return (400). RED: the first two on the round-14 head (value + double-free
++ leak / double-free), the next two on kryos_base (leak x3), the last two on the build before
+their fix (leak x3 / LL leak).
+
+Rulings (cost if wrong):
+- Ruling: a closure read from a struct field into a global or actor slot is retained, exactly as
+  for a local. Cost if wrong: one leaked closure per such assignment (never a free).
+- Ruling: a closure global owns its value and releases the old one on reassignment. Cost if
+  wrong: a double free if some path stores a closure into a global without a reference of its
+  own; probed: global-to-global copy, self-assign, named fn, literal, call result, field, element,
+  local (g2.kry modes 1-6, flat, diag 0 on all backends).
+- Ruling: in a generic impl's erased copy, a scalar field whose declared type has no type
+  parameter does not move out of `self`. Cost if wrong: none for memory safety (the entry share is
+  balanced by the drop); unresolvable shapes keep the old leak-not-free behaviour.
+- Ruling: struct call-result temps join the early-exit temp set only with user/closure-call
+  definitions and borrow-only uses (user-call arguments, closure arguments, non-closure field
+  reads). Cost if wrong: a double free on an early exit if a field read of a struct temp did not
+  take its own reference (own::rvalue_own says it does for non-function fields).
+- Ruling: a temp defined in a block every path passes through counts as fresh. Cost if wrong:
+  compile time (spine computed lazily, only when a candidate is not defined in the start block).
+- Ruling: `return X.new()` binds X's type parameters from the declared return type when that type
+  is an instance of X. Cost if wrong: a different (still well-typed) instantiation of X.
+
+Verification: verifier reproducers u1 1-5, u2 4-6, p4 1-7, p6 1-6, p2 1-8, p8 1-5, p9 1-10,
+p10 1-4 flat N=100 vs N=1000 on JIT/CL/LL with correct values and diag 0; probes g2 1-6,
+set1-5, lc/lc2, th, m2. All lk_ matrix rows PASS. clippy -D warnings rc=0; vibecode-lint
+lower.rs 0 findings.
+Gate b40: 34 rc=0 + ALLDONE; docs gates rc=0.
+Commit: adaeac53
+
