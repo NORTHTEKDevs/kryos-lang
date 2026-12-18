@@ -1,0 +1,56 @@
+// 1.4.1 verifier round 14: reassigning a closure local from the SAME struct
+// field twice (`f = h.f` then `f = h.f`) kept one closure reference per
+// assignment: the read is retained and the old closure was released only when
+// the handle changed.
+struct H {
+    f: fn(str) -> str,
+    t: str,
+}
+
+fn mk(s: str) -> H {
+    let tag = "x" + s
+    return H { f: |x: str| -> str { return x + tag }, t: "t" + s }
+}
+
+fn w_field(s: str) -> str {
+    let h = mk(s)
+    let mut f = |x: str| -> str { return x }
+    f = h.f
+    f = h.f
+    return f("a")
+}
+
+fn w_elem_field(s: str) -> str {
+    let hs = [mk(s), mk(s + "1")]
+    let mut f = |x: str| -> str { return x }
+    f = hs[1].f
+    f = hs[1].f
+    return f("b")
+}
+
+fn w_loop(s: str) -> i64 {
+    let h = mk(s)
+    let mut f = |x: str| -> str { return x }
+    let mut k = 0
+    let mut n = 0
+    while k < 4 {
+        f = h.f
+        n = n + len(f("c"))
+        k = k + 1
+    }
+    return n
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        acc = acc + len(w_field(s)) + len(w_elem_field(s)) + w_loop(s)
+        i = i + 1
+    }
+    println(to_string(acc))
+}

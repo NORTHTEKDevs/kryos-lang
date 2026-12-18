@@ -160,6 +160,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `lk_reassign_same_read`, `lk_pcopy_nested_fn_field`,
   `lk_match_call_temp_exit`, `lk_let_share_carryover`,
   `lk_throw_owned_read` and `lk_fn_array_overwrite`.
+- Verifier round 14: a closure called with a nested struct field (`f(w.h.c)`)
+  releases `w`. An exit out of a match on a local closure's result
+  (`match olen(f(s + "p"))`) releases the result and its temporary argument.
+  A `match` that ends a `try` body releases its temporaries when an arm
+  throws or returns. Reassigning a closure local, a global `str` or an actor
+  `str` state field from the same field, element or map read twice releases
+  the previous reference, and a global or actor `str` assigned from a map read
+  (`GS = mm["k"]`) is no longer retained twice. Pinned by
+  `lk_closure_nested_field_arg`, `lk_closure_temp_exit`,
+  `lk_try_tail_match_exit`, `lk_reassign_same_fn_field`,
+  `lk_global_same_read` and `lk_actor_state_same_read`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.

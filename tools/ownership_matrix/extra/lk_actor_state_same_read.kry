@@ -1,0 +1,65 @@
+// 1.4.1 verifier round 14: in an actor handler, a str state field assigned
+// from the SAME element read twice (`self.out = self.xs[0]`) kept one
+// reference per message; a map read was retained twice.
+use std::chan::{Channel, new_channel, send_val, receive}
+
+struct It {
+    t: str,
+}
+
+actor St {
+    its: [It]
+    xs: [str]
+    out: str
+    fn put(self, i: i64, reply: Channel) {
+        self.its = [It { t: "t{i}" }]
+        self.xs = ["x{i}"]
+        send_val(reply, 0)
+    }
+    fn elem(self, i: i64, reply: Channel) {
+        self.out = self.xs[0]
+        self.out = self.xs[0]
+        send_val(reply, len(self.out))
+    }
+    fn field(self, i: i64, reply: Channel) {
+        self.out = self.its[0].t
+        self.out = self.its[0].t
+        send_val(reply, len(self.out))
+    }
+    fn local(self, i: i64, reply: Channel) {
+        let ys = ["y{i}"]
+        self.out = ys[0]
+        self.out = ys[0]
+        send_val(reply, len(self.out))
+    }
+    fn mapped(self, i: i64, reply: Channel) {
+        let mm = {"k": "m{i}"}
+        self.out = mm["k"]
+        self.out = mm["k"]
+        send_val(reply, len(self.out))
+    }
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let st = St()
+    let ch = new_channel()
+    st.put(3, ch)
+    let mut acc = receive(ch)
+    let mut i = 0
+    while i < n {
+        let k = i % 7
+        st.elem(k, ch)
+        acc = acc + receive(ch)
+        st.field(k, ch)
+        acc = acc + receive(ch)
+        st.local(k, ch)
+        acc = acc + receive(ch)
+        st.mapped(k, ch)
+        acc = acc + receive(ch)
+        i = i + 1
+    }
+    println(to_string(acc))
+}

@@ -5353,6 +5353,25 @@ fn value_ty_has_slot_holes(ctx: &LoweringContext, val: &MirType, slot: &MirType)
     }
 }
 
+/// 1.4.1 round 13/14: is the new value of a reassignment a reference of its
+/// own that may be the very handle the slot already holds? An element /
+/// struct-field read the producer table calls owned (`out = xs[0]`,
+/// `out = i.t`), or an unnamed temp the MIR retained (`out = m["k"]`).
+/// Reading the same handle again kept one reference per assignment when the
+/// old value was released only if the handle changed.
+fn assign_new_owns_read(ctx: &LoweringContext, rvalue: &RValue, dest: Option<LocalId>, ty: &MirType) -> bool {
+    if matches!(rvalue, RValue::Field { .. } | RValue::Index { .. }) {
+        return matches!(own::rvalue_own(ctx, rvalue, ty), own::Own::Owned);
+    }
+    matches!(rvalue, RValue::Use(Operand::Local(s))
+        if Some(*s) != dest
+            && ctx.locals.iter().any(|l| l.id == *s && l.name.is_none())
+            && ctx.current_instructions.iter().any(|i| matches!(i,
+                Instruction::Assign { value: RValue::Call { func, args }, .. }
+                    if func.ends_with("_retain_opt")
+                        && matches!(args.as_slice(), [Operand::Local(x)] if x == s))))
+}
+
 /// Is the value stored into an owned global a user function's / closure's
 /// result (directly, or through an unnamed temp)? Its reference is its own and
 /// may be the box the slot already holds (the callee returned its argument).
@@ -7646,6 +7665,9 @@ fn enclosing_stmt_temps(
                                 | "substr"
                         ) || is_user_fn(ctx, func)
                     }
+                    // A closure's result is its own reference too
+                    // (`match olen(f(s + "p"))`, 1.4.1 round 14).
+                    RValue::CallIndirect { .. } => true,
                     // A struct field read of a str / array / map: both backends
                     // retain it (own::rvalue_own), and the fall-through drops it
                     // (`fails(i.t + "!")?`'s `i.t`, 1.4.1 round 12).
@@ -7697,6 +7719,9 @@ fn enclosing_stmt_temps(
                         // releases it right after the call), so the `Err` exit
                         // of `fails("o" + s)?` releases it too (1.4.1 round 12).
                         RValue::Call { func, .. } => BORROWING_CALL_ARGS.contains(&func.as_str()) || is_user_fn(ctx, func),
+                        // A closure's parameters are borrows too (1.4.1 round 14),
+                        // but not its callee operand (`f` itself is not a temp here).
+                        RValue::CallIndirect { args, .. } => args.iter().any(|a| matches!(a, Operand::Local(l) if *l == id)),
                         RValue::BinOp { .. } => true,
                         _ => false,
                     },
@@ -8032,6 +8057,10 @@ fn struct_alias_lent_only(ctx: &LoweringContext, insts: &[Instruction], dest: Lo
                         || BORROWING_CALL_ARGS.contains(&func.as_str())
                         || (ctx.user_fn_names.contains(func) && !ctx.builtin_fn_names.contains(func))
                 }
+                // 1.4.1 round 14: a closure borrows its arguments like a named
+                // function (its struct parameter takes its own reference at
+                // entry); `f(w.h.c)` leaked `w` whole on Cranelift.
+                RValue::CallIndirect { callee, args } if args.iter().any(is_dest) && !is_dest(callee) => true,
                 RValue::Field { object, field } if is_dest(object) => {
                     let fty = sn
                         .as_ref()
@@ -11617,6 +11646,11 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                         // frees it. A fresh rvalue (call, literal, binop, ...)
                         // needs neither -- it has no other owner.
                         let mut retain_src: Option<&'static str> = None;
+                        // 1.4.1 round 14: an element read (`self.out =
+                        // self.xs[0]`) or a map read the MIR retained is the
+                        // slot's own reference, as for a global.
+                        let read_owned = retain_for_ty(&field_ty).is_some()
+                            && assign_new_owns_read(ctx, &rvalue, None, &field_ty);
                         if let RValue::Use(Operand::Local(src)) = &rvalue {
                             let src_ty = ctx
                                 .locals
@@ -11624,7 +11658,8 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 .find(|l| l.id == *src)
                                 .map(|l| l.ty.clone())
                                 .unwrap_or(MirType::I64);
-                            if let Some(rf) = retain_for_ty(&src_ty) {
+                            if read_owned && retain_for_ty(&src_ty).is_some() {
+                            } else if let Some(rf) = retain_for_ty(&src_ty) {
                                 retain_src = Some(rf);
                             } else if !is_copy_type(ctx, &src_ty) {
                                 ctx.dropped_locals.insert(src.0);
@@ -11674,7 +11709,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             // A retained new value holds a reference of its own
                             // even when it is the old handle (`self.f = self.f`),
                             // so the old one is released unconditionally.
-                            let new_arg = if retain_src.is_some() {
+                            let new_arg = if retain_src.is_some() || read_owned {
                                 Operand::Constant(Constant::Int(0))
                             } else {
                                 Operand::Local(val)
@@ -11840,6 +11875,12 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 // shared alias; the pointer-inequality guard would skip
                                 // it and leave the extra reference behind.
                                 let new_owns_call_ref = owned_global && global_new_is_call_result(ctx, &rvalue);
+                                // 1.4.1 round 14: an element read (`G = xs[0]`) or a
+                                // map read the MIR already retained (`G = m["k"]`)
+                                // is the slot's reference: no second retain, and the
+                                // old value goes even when the handle is unchanged.
+                                let read_owned = retain_for_ty(&global_ty).is_some()
+                                    && assign_new_owns_read(ctx, &rvalue, None, &global_ty);
                                 let mut retain_src: Option<&'static str> = None;
                                 // Ownership round R (leak L-1, global form): an owned
                                 // join slot (`G = if c { push(G, s) } else { G }`)
@@ -11855,7 +11896,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                         .find(|l| l.id == *src)
                                         .map(|l| l.ty.clone())
                                         .unwrap_or(MirType::I64);
-                                    if owned_slot_src && retain_for_ty(&src_ty).is_some() {
+                                    if (owned_slot_src || read_owned) && retain_for_ty(&src_ty).is_some() {
                                     } else if let Some(rf) = retain_for_ty(&src_ty) {
                                         retain_src = Some(rf);
                                     } else if !is_copy_type(ctx, &src_ty) && !share_global_new {
@@ -11881,7 +11922,8 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 // released unconditionally below.
                                 let new_has_own_ref = matches!(rvalue, RValue::StringConcat(_))
                                     || global_new_is_call_result(ctx, &rvalue)
-                                    || retain_src.is_some();
+                                    || retain_src.is_some()
+                                    || read_owned;
                                 let val = ctx.alloc_temp(global_ty.clone());
                                 match &rvalue {
                                     RValue::Call { func, args } => {
@@ -12319,16 +12361,9 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             // retained (`out = m["k"]`) are references of their
                             // own too: reading the same handle again kept one
                             // reference per assignment.
-                            let new_owns_read = dest_ty.as_ref().is_some_and(|t| {
-                                matches!(rvalue, RValue::Field { .. } | RValue::Index { .. })
-                                    && matches!(own::rvalue_own(ctx, &rvalue, t), own::Own::Owned)
-                            }) || matches!(&rvalue, RValue::Use(Operand::Local(s))
-                                if *s != dest
-                                    && ctx.locals.iter().any(|l| l.id == *s && l.name.is_none())
-                                    && ctx.current_instructions.iter().any(|i| matches!(i,
-                                        Instruction::Assign { value: RValue::Call { func, args }, .. }
-                                            if func.ends_with("_retain_opt")
-                                                && matches!(args.as_slice(), [Operand::Local(x)] if x == s))));
+                            let new_owns_read = dest_ty
+                                .as_ref()
+                                .is_some_and(|t| assign_new_owns_read(ctx, &rvalue, Some(dest), t));
                             let new_owns_call_ref = global_new_is_call_result(ctx, &rvalue)
                                 || matches!(rvalue, RValue::StringConcat(_))
                                 || new_owns_read;
@@ -12393,7 +12428,19 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 // (`u = v` with `v = to_string(u)`) is the old
                                 // handle with a reference of its own: the old one
                                 // goes unconditionally.
-                                let new_arg = if owned_slot || new_owns_call_ref || retain_container_src.is_some() {
+                                // 1.4.1 round 14: `f = h.f` retained the closure
+                                // read above; reading the same closure again kept
+                                // one reference per assignment.
+                                let fn_field_retained = matches!(dest_ty, Some(MirType::Function { .. }))
+                                    && matches!(value, ast::Expr::FieldAccess { .. })
+                                    && !is_variant_expr(ctx, value)
+                                    && retain_container_src.is_none()
+                                    && param_src.is_none();
+                                let new_arg = if owned_slot
+                                    || new_owns_call_ref
+                                    || retain_container_src.is_some()
+                                    || fn_field_retained
+                                {
                                     Operand::Constant(Constant::Int(0))
                                 } else {
                                     Operand::Local(dest)
@@ -16279,7 +16326,14 @@ fn lower_try_catch(
         if i == try_block.stmts.len() - 1 {
             // Wrap last expression in Result::Ok.
             if let ast::Stmt::Expr { expr, .. } = stmt {
+                // 1.4.1 round 14: the tail is a statement too: an exit inside
+                // it (`match olen(id(p.t)) { Some(n) => { throw "n" } .. }`)
+                // releases its temps through this frame, as for any other
+                // statement (`lower_stmt`).
+                let frames_len = ctx.stmt_frames.len();
+                ctx.stmt_frames.push((ctx.fn_serial, ctx.current_block.0, ctx.current_instructions.len(), ctx.locals.len()));
                 let val = lower_expr_to_operand(ctx, expr);
+                ctx.stmt_frames.truncate(frames_len);
                 if let Operand::Local(l) = &val {
                     tail_local = Some(*l);
                 }
