@@ -16207,3 +16207,103 @@ Clean-round count: restarts (round 25 had findings).
 Gate b51: 34 rc=0 + ALLDONE (zero_holes 1108 PASS 0 FAIL, cargo test rc=0); docs gates 3/3 rc=0; clippy rc=0; lint 0 findings.
 Commit: 9f61a704 (pushed)
 
+
+## Verifier round 26 (closeout/ownership-1.4.1, base e71c8f2a)
+
+Verifier (opus, fresh context) found 7 issues; none introduced by round 25
+(kryos_base, the round-6 build, matches or is worse on each). Report:
+scratchpad/verify26/report.md. FREE_DIAG 0 everywhere; no capability bypass.
+
+Findings and fixes:
+1. HIGH crash: field store through a missing map entry wrote through null when
+   the entry is a map field of another missing entry (`m["a"].m["i"].s = 4`,
+   computed keys, actor `self.mm[..][..].m[k].w += "q"`) or the entry's struct
+   holds a fn field (`hm["a"].n = 3`, no default existed).
+   Fix: the default fill is recursive (`fill_missing_map_entries`, outer entry
+   first); `default_value_expr` gives a fn type a default that panics with the
+   message a call through the null fn of a missing-key read already gives.
+2. HIGH crash + wrong value: the "" of a missing `map<_, str>` read is a null
+   handle; as a map key it hashed to 0 (missed the "" entry) and
+   `kryos_map_insert_str` dereferenced it. Fix (runtime): null hashes as "" and
+   inserts as a fresh "" key.
+3. HIGH silent wrong value: an op= through a map read re-evaluated its indices
+   on the write-back (`m["a"].xs[nx()].s += 1` read xs[0], wrote xs[1];
+   `m["a"].ns[nx()] += 1`; `w +=` three times; plain `m[f()] += v` ran `f`
+   twice). Fix: `hoist_map_field_store_key` binds every computed index once
+   for any op= place with a map read on its path (keys in order, then value).
+4. HIGH wrong value + backend divergence + leak: `*r = <struct from a named
+   place>` through `&mut P` shared the source (JIT/CL whole struct, LL arrays:
+   777 / 277 vs 203) and leaked the replaced struct per store. Fix: such a
+   value (struct / tuple / array read from a named place) is stored as its own
+   copy (A20 rule; the place's owner may write it later), and the old struct /
+   enum / tuple value is read before the store and dropped after.
+5. MEDIUM leak: overwriting a `shared` field of a map / array entry struct
+   (`hm[k].h = sh`) never released the old handle: the store writes through
+   the getter's `*S`, which `shared_own::release_overwritten_fields` skipped.
+   Fix: for a `*S` object produced by kryos_map_get(_str) / kryos_array_get in
+   the same block, the getter is repeated into an `S` local, the old handle
+   read from it and released after the store.
+6. MEDIUM leak: `m[k] = if c { p } else { m["a"] }` shared the named arm into
+   a slot nothing dropped (the map-read arm was borrowed). Fix: a map read is
+   a value read for join ownership (`is_value_read`); a missing key's default
+   has its statement holder (round 23), so the share is balanced.
+7. LOW: `@capabilities(all)` demanded for a call through a closure read from a
+   map entry's field: the documented fail-closed rule. Not changed.
+
+Rulings:
+- Ruling: finding 7 stands -- narrowing it would weaken a capability check
+  (forbidden by the standing instructions) -- cost if wrong: callers of such
+  closures declare broader capabilities than they need.
+- Ruling: a fn-typed field's default is a function that panics ("call through
+  a null function value", exit 101 like `panic`) -- a missing-key READ already
+  yields a null fn that panics with that text (exit 98), so only the exit code
+  of calling a default fn differs -- cost if wrong: a program calling the
+  default fn of a filled entry exits 101 instead of 98.
+- Ruling: op= keeps key-then-value order (`m[f()] += v` logs "kv", as
+  `xs[g()] = v` and `m[f()] = v` already do); `=` stores keep their existing
+  orders (round 24's value-first rule for map field stores is unchanged) --
+  cost if wrong: a program relying on the double key call of `op=` sees one.
+- Ruling: `*r = <named place>` copies struct / tuple / array values always
+  (the holder belongs to another function, so "written in this function"
+  cannot be decided locally) -- cost if wrong: one extra deep copy per such
+  store where nothing writes afterwards.
+- Ruling: a null `str` key hashes as "" (FNV offset basis) -- every other
+  runtime path already treats null as "" -- cost if wrong: none known; map
+  keys stored are never null (insert copies).
+- Ruling: RED evidence for findings 1-3 is the pre-fix runs of the verifier's
+  programs on this binary (sa2/sb rc=139, d5 `5 5 0 false true`, h6 `10 11
+  C=2`) and kryos_base on the new fixtures (crash / `10 11 C=2` then panic);
+  for 4-6 the new matrix rows were run on the build with fixes 1-3 only
+  (407200 vs 162800 and arr growing; arc live 800 -> 1600; arr 200 -> 400).
+
+Pins:
+- tests/zero_holes/map_missing_str_default_key.kry (finding 2)
+- tests/zero_holes/map_field_store_missing_outer.kry (finding 1)
+- tests/zero_holes/map_compound_index_once.kry (finding 3)
+- tools/ownership_matrix/extra/os_store_deref_struct_copy (finding 4)
+- tools/ownership_matrix/extra/os_map_entry_shared_field_store (finding 5)
+- tools/ownership_matrix/extra/os_join_map_read_arm (finding 6)
+- tools/ownership_matrix/extra/os_actor_join_map_read_arm (finding 6, actor)
+
+Follow-ups found while verifying:
+- Finding 5, array elements: `hs[0].h = sh` reaches the store through
+  `RValue::Index` (not a getter call), so the first fix still leaked one
+  handle per store. The reread now also covers an `Index`-defined `*S` local.
+- Finding 6, actors: in an actor handler `self.m["a"]` was not a named place
+  (`named_place_ty` did not resolve `self` to the actor's state struct), so
+  the join stayed unowned (box 8 -> 26 at N 12/48 on the previous build).
+  `named_place_ty` now resolves `self` inside an actor. The new actor row is
+  flat on 3 backends (OUT 1796 / 3596).
+- The one remaining growth in the sweep (a1 mode 10, str 10 -> 11) was
+  checked at N=96/384 and N=100/400: identical `{arr 10 str 11} {arc 2}
+  {box 7}`, i.e. actor state content, not a leak.
+- Ruling: the actor row's RED evidence is the x1/x4 measurement on the build
+  before the actor fix, not a run of that exact file -- cost if wrong: the row
+  might not detect a regression of the actor form (it is flat at 200 vs 400
+  either way, and the gate compares exactly that).
+
+Checks: os_ matrix 21 rows x 3 legs PASS; clippy -D warnings rc=0; lint
+0 findings on the 4 changed sources; full gate b52 34 rc=0 + ALLDONE; docs gates (narrow_int, stability_stale, status) rc=0.
+
+Clean-round count: restarts (round 26 had findings).
+Commit: 4397e010 (pushed)
