@@ -16307,3 +16307,81 @@ Checks: os_ matrix 21 rows x 3 legs PASS; clippy -D warnings rc=0; lint
 
 Clean-round count: restarts (round 26 had findings).
 Commit: 4397e010 (pushed)
+
+## Verifier round 27 (closeout/ownership-1.4.1, base ec7ef3c7)
+
+Verifier (opus, fresh context) found 5 issues, all pre-existing (kryos_base,
+the round-6 build, behaves the same or crashes). Report:
+scratchpad/verify27/report.md. All reproduced here before fixing.
+
+Findings and fixes:
+1. CRITICAL security: `fn wr(r: &mut P, v: i64) { r.n = v }` stored v over
+   the caller's struct handle (Cranelift "StoreField on unknown struct type --
+   storing at offset 0"): `p` became a forged pointer, and `p.n` read
+   KUSER_SHARED_DATA with no capability (JIT / CL); LL dropped it.
+   `(*r).n = 42` wrote through on JIT / CL, was lost on LL, and leaked a share.
+   Fix (checker): a field / element store whose place goes through a
+   reference (`r.f = v`, `(*r).f = v`, `(*r)[i] = v`, `r.xs[0] = v`, op=) is
+   E0110 with a message showing `let mut c = *r` / `c.f = v` / `*r = c`.
+   `(*h).f = v` through a `shared` handle stays legal.
+1b. Found while fixing 1 (CRITICAL memory safety, pre-existing): after any
+   function containing `(*r).n` was lowered, a LATER function reading a heap
+   field through a reference (`len(r.s)`, `r.xs[1]`) dropped its `*r` alias:
+   double free of the caller's struct (15-30 FREE_DIAG lines, caller's array
+   emptied). Cause: `owned_deref_temps` (local ids) was missing from
+   `reset()` and from the saved function state; local ids restart at 0 per
+   function. Same class as the borrowed_locals fix. Checked: no other
+   id-keyed ctx set is missing from reset().
+2. MEDIUM leak: `*r = (..)` through `&mut (P, P)` left the old-value drop a
+   nop (strip_escaping_tuple_drops took the old read for an alias), and a
+   tuple local whose `&mut` was taken anywhere (even on a branch never run)
+   was never released. Fix: the old read is registered in
+   owned_tuple_old_reads; `AddrOf` is not an escape (a reference is frame
+   bound by the spec).
+3. MEDIUM crash: `G["a"].n = dela()` with `dela` removing "a" segfaulted
+   (fill, then value, then a null getter result).
+4. LOW wrong value: `m["a"].n = len(m)` stored 1 (the fill ran before the
+   value) while `m[id("a")].n = len(m)` stored 0.
+   Fix for 3 and 4: in a field store the missing-entry fill runs after the
+   value is evaluated (value before place, the existing rule).
+5. LOW crash: a never-set `shared` field of an actor's zero-initialized
+   state segfaulted on read or write (`self.h.v`, `self.p.h.v = 4`).
+   Fix: shared_own's final step `guard_null_shared_derefs` passes the handle
+   to the new runtime `kryos_shared_check` before every Deref / StoreDeref
+   of a `shared` local; null panics ("read or write through a shared value
+   that was never set", rc 98) like a null fn call. Classified ambient in
+   native_symbols (it only compares its argument with 0).
+
+Rulings:
+- Ruling: field / element stores through a reference are rejected rather
+  than given write-through meaning -- the spec defines `*r` as an
+  independent copy and already rejects `&mut p.f`; adding write-through would
+  be a language change -- cost if wrong: a program that relied on the
+  JIT / CL write-through must copy out and store back (`*r = c`).
+- Ruling: reads through a reference (`r.f`) stay legal; they were correct
+  once the deref-temp set is reset (flat counts, diag 0, 3 backends) --
+  cost if wrong: none known.
+- Ruling: an unset `shared` in actor state panics instead of reading a
+  default -- the zero-initialized-state rule is documented; a panic is the
+  existing behavior for the analogous null fn field -- cost if wrong: such a
+  program must assign the field before use (it crashed before).
+- Ruling: one runtime call per `shared` deref -- cost if wrong: a small
+  slowdown on shared-heavy loops.
+
+Pins:
+- tests/zero_holes/ref_field_store_direct.kry, ref_field_store_deref.kry,
+  ref_elem_store_deref.kry, ref_field_store_nested.kry (finding 1, E0110)
+- tests/zero_holes/ref_field_read_heap.kry (finding 1b, free-diag)
+- tests/zero_holes/map_field_store_value_first.kry (findings 3, 4)
+- tests/zero_holes/actor_unset_shared_read.kry, actor_unset_shared_write.kry
+  (finding 5)
+- tools/ownership_matrix/extra/os_store_deref_tuple (finding 2)
+RED evidence: store fixtures accepted by the pre-fix build (`r.n = v` printed
+a forged value with the codegen warning); read pin 15 FREE_DIAG lines; tuple
+row arr 900 -> 1800, box 600 -> 1200 (JIT) at N 200 -> 400; value-first pin
+`simple 1 ... nested simple 11 ... G2 1` then a crash; actor pins rc 139.
+
+Checks: vibecode-lint 0 findings on the changed files; clippy -D warnings rc=0; cargo test --workspace 1198 passed 0 failed; gate b53 caught a regression from the fill-after-value change (lk_map_entry_field_store and lk_struct_field_store_via_element leaked: the fresh-value scans missed the block before the fill), fixed in the same commit; gate b54 34/34 rc=0 + ALLDONE; ownership matrix 358 rows x 3 PASS; docs gates 3/3 rc=0
+
+Clean-round count: restarts (round 27 had findings).
+Commit: 5c641c7a (pushed)
