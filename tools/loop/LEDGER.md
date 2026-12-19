@@ -16514,3 +16514,59 @@ Checks:
 - gate b56: 34/34 rc=0 + ALLDONE (zero_holes 1126 PASS, 0 FAIL)
 
 Commit: 64a75ac6 (pushed). Clean-round count is still 0; round 30 is next.
+
+## Verifier round 30 (closeout/ownership-1.4.1, base 5d0d5cc0)
+
+Round 30 had 3 findings. Finding 1 was a regression introduced by round 29
+(64a75ac6). Findings 2 and 3 were pre-existing; kryos_base behaves the
+same. All 3 are fixed in 9f4847fe.
+
+1. CRITICAL (double free, regression from 64a75ac6): a break or continue
+   inside a borrowing statement (`match f(&p.xs) { .. => break }`) freed
+   `p.xs` twice. drop_loop_exit_locals dropped the hidden `__borrow_N`, and
+   the loop statement's flush_hidden_borrows dropped it again on the exit
+   path.
+   Fix: drop_loop_exit_locals zeroes a `__borrow_` local after dropping it,
+   as the flush already does.
+2. MEDIUM leak: `*r = g` followed by `return g`, a struct literal holding
+   `g`, a closure capturing `g`, or a store on a branch leaked `g`. The
+   round-29 StoreDeref exemption in keep_closures_passed_to_escaping_params
+   was too narrow: it let one retained reference cover only the store.
+   Fix: the escape scan counts references the callee took of the parameter
+   itself. kryos_fn_retain adds one. Each other use (a store, a literal, a
+   return) spends one; a use with none left is an escape. push and a drop of
+   the parameter consume one. A closure literal counts as self-retaining,
+   because every backend retains the function values a closure captures.
+   Ruling: the callee-retain counting rule above replaces the round-29
+   StoreDeref special case. Cost if wrong: a use the scan counts as covered
+   when it is not would keep the caller's drop and leave a dangling env.
+   Today every value is correct and KRYOS_FREE_DIAG reports 0 on the
+   verifier's probes and on the new matrix row.
+   Ruling: closure literals count as self-retaining captures (Cranelift and
+   LLVM both emit kryos_arc_retain for captured fn values). Cost if wrong:
+   the same dangling-env risk on a backend that stops retaining.
+3. MEDIUM leak: `let u = *r; return u.0` (and the tail form) leaked `u` on
+   every call. The return lowering treated the copied tuple field as moved
+   out of its source struct, so the source lost its drop.
+   Fix: when the return copied the tuple (emit_tuple_clone), the source
+   keeps its drop.
+
+RED -> GREEN:
+- zero_holes pin borrow_field_break_continue (break and continue through
+  match, for, nested loops and while-let): RED on 64a75ac6 (double free).
+  Now right values on all 3 backends, flat counts, FREE_DIAG 0.
+- Matrix rows os_ref_closure_store_escape (11400) and
+  os_ref_tuple_deref_field_ret (2000): leaked str/arc and arr/str at N=50
+  and N=400 on base; flat now.
+- Verifier probes df2/df3/df4/a1/cf/tp/tr: every mode returns the right
+  values with diag 0 and flat counts.
+
+Checks:
+- lint: 0 findings on lower.rs
+- docs gates: 3/3 rc=0
+- clippy -D warnings: rc=0
+- matrix prefix os_ref: 7 rows x 3 legs PASS
+- gate b57: 34/34 rc=0 + ALLDONE (zero_holes 1127 PASS, 0 FAIL; cargo test
+  1198 passed, 0 failed)
+
+Commit: 9f4847fe (pushed). Clean-round count is still 0; round 31 is next.
