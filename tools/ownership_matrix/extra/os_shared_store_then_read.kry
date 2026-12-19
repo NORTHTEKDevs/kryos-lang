@@ -1,0 +1,36 @@
+// Verifier round 25 (leak): a field store through a `map<_, shared S>` entry
+// (`sm["a"].c = 3`, `o.sm[k].c = 3`) writes through the shared value, and the
+// temp-drop pass read that write as mentioning every local, so the NEXT
+// statement's field read (`len(sm["a"].w)`) was never released.
+struct Sh { c: i64, w: str }
+struct O { sm: map<str, shared Sh> }
+
+fn one(i: i64) -> i64 {
+    let mut sm: map<str, shared Sh> = {}
+    sm["a"] = shared(Sh { c: 1, w: "s" + to_string(i) })
+    sm["a"].c = 3
+    let n = sm["a"].c
+    let k = "a"
+    let mut o = O { sm: {} }
+    o.sm["a"] = shared(Sh { c: 4, w: "o" + to_string(i) })
+    o.sm[k].c = 3
+    o.sm[k].c = 5
+    let m = o.sm[k].c
+    sm["a"].c = 2
+    return n + m + len(sm["a"].w) + len(o.sm[k].w)
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut t = 0
+    let mut n = 0
+    while n < it {
+        t = t + one(n % 7)
+        n = n + 1
+    }
+    println(t)
+}

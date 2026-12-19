@@ -8079,6 +8079,14 @@ fn instruction_mentions_local(inst: &Instruction, id: LocalId) -> bool {
         | Instruction::ArcRelease { ptr: local } => *local == id,
         Instruction::DropIfNe { old, new, .. } => *old == id || m(new),
         Instruction::StoreField { object, value, .. } => m(object) || m(value),
+        // Round 25: these read as "mentions every local", so one write
+        // through a `shared` value (`sm[k].c = 3`) or to actor state in a
+        // statement's start block kept the NEXT statement's temps out of the
+        // join cleanup (`len(sm[k].w)` leaked its field read).
+        Instruction::StoreDeref { ptr, value } => m(ptr) || m(value),
+        Instruction::ActorSend { actor, args, .. } => *actor == id || args.iter().any(m),
+        Instruction::ActorStateLoad { dest, state_ptr, .. } => *dest == id || *state_ptr == id,
+        Instruction::ActorStateStore { state_ptr, value, .. } => *state_ptr == id || m(value),
         Instruction::Nop | Instruction::DebugLine(_) => false,
         _ => true,
     }
@@ -25526,34 +25534,48 @@ fn simple_map_key(e: &ast::Expr) -> bool {
     matches!(e, ast::Expr::Identifier { .. } | ast::Expr::StringLiteral { .. } | ast::Expr::IntLiteral { .. })
 }
 
-/// A map named by a variable or a field path of one (`m`, `o.m`, `o.p.m`).
+/// A map at a place that may be read again with no side effect: a variable,
+/// a field path, or an element / entry with a simple index (`m`, `o.m`,
+/// `os[0].m`, `mm[k]`, `mm["o"]`; round 25: the last three wrote through a
+/// null entry on a missing key).
 fn map_place_coll(e: &ast::Expr) -> bool {
     match e {
         ast::Expr::Identifier { .. } => true,
         ast::Expr::FieldAccess { object, .. } => map_place_coll(object),
+        ast::Expr::IndexAccess { object, index, .. } => simple_map_key(index) && map_place_coll(object),
         _ => false,
     }
 }
 
-/// `target` with the key of its root map read replaced by `key`.
-fn with_map_key(e: &ast::Expr, key: &ast::Expr) -> ast::Expr {
+/// The place `e` with every computed index bound, in evaluation order (the
+/// inner one first), to a `let __kry_mk_k{n}_{j}` pushed onto `lets`; None
+/// when the place does not start at a variable.
+fn bind_place_indices(e: &ast::Expr, n: u32, lets: &mut Vec<(String, ast::Expr)>) -> Option<ast::Expr> {
     match e {
-        ast::Expr::FieldAccess { object, field, span } => ast::Expr::FieldAccess {
-            object: Box::new(with_map_key(object, key)),
+        ast::Expr::Identifier { .. } => Some(e.clone()),
+        ast::Expr::FieldAccess { object, field, span } => Some(ast::Expr::FieldAccess {
+            object: Box::new(bind_place_indices(object, n, lets)?),
             field: field.clone(),
             span: *span,
-        },
-        ast::Expr::IndexAccess { object, span, .. } => ast::Expr::IndexAccess {
-            object: object.clone(),
-            index: Box::new(key.clone()),
-            span: *span,
-        },
-        other => other.clone(),
+        }),
+        ast::Expr::IndexAccess { object, index, span } => {
+            let object = bind_place_indices(object, n, lets)?;
+            let index = if simple_map_key(index) {
+                (**index).clone()
+            } else {
+                let name = format!("__kry_mk_k{n}_{}", lets.len());
+                lets.push((name.clone(), (**index).clone()));
+                ast::Expr::Identifier { name, span: *span }
+            };
+            Some(ast::Expr::IndexAccess { object: Box::new(object), index: Box::new(index), span: *span })
+        }
+        _ => None,
     }
 }
 
-/// `m[key].f (op)= v` with a computed key (round 24): the statements
-/// `let v' = v  let k' = key  m[k'].f = v'` (`op=` keeps `v` in place), or
+/// `m[key].f (op)= v` with a computed index on the place (round 24; round 25:
+/// any index on the path, `mm[a][b].f`, `os[i + 1].m[k].f`): the statements
+/// `let v' = v  let k' = key ..  m[k'].f = v'` (`op=` keeps `v` in place), or
 /// None when the target is not a field store through a map read.
 fn hoist_map_field_store_key(
     ctx: &mut LoweringContext,
@@ -25567,11 +25589,13 @@ fn hoist_map_field_store_key(
     while let ast::Expr::FieldAccess { object: inner, .. } = root {
         root = inner.as_ref();
     }
-    let ast::Expr::IndexAccess { object: coll, index, .. } = root else { return None };
-    if simple_map_key(index) || !map_place_coll(coll) || !matches!(infer_expr_type(ctx, coll), MirType::Map { .. }) {
+    let ast::Expr::IndexAccess { object: coll, .. } = root else { return None };
+    if map_place_coll(root) || !matches!(infer_expr_type(ctx, coll), MirType::Map { .. }) {
         return None;
     }
     let n = ctx.next_local;
+    let mut keys = Vec::new();
+    let place = bind_place_indices(target, n, &mut keys)?;
     let mk_let = |name: &str, v: ast::Expr| ast::Stmt::Let {
         name: name.to_string(),
         mutable: false,
@@ -25582,16 +25606,27 @@ fn hoist_map_field_store_key(
     };
     let ident = |name: &str| ast::Expr::Identifier { name: name.to_string(), span };
     let mut stmts = Vec::new();
-    let stored = if matches!(op, ast::AssignOp::Assign) && !simple_map_key(value) {
+    // Only a constant may stay in place: a name (a global the key call
+    // writes, round 25) is read before the key like any other value.
+    let constant = matches!(
+        value,
+        ast::Expr::IntLiteral { .. }
+            | ast::Expr::FloatLiteral { .. }
+            | ast::Expr::StringLiteral { .. }
+            | ast::Expr::CharLiteral { .. }
+            | ast::Expr::BoolLiteral { .. }
+    );
+    let stored = if matches!(op, ast::AssignOp::Assign) && !constant {
         let v = format!("__kry_mk_v{n}");
         stmts.push(mk_let(&v, value.clone()));
         ident(&v)
     } else {
         value.clone()
     };
-    let k = format!("__kry_mk_k{n}");
-    stmts.push(mk_let(&k, (**index).clone()));
-    stmts.push(ast::Stmt::Assign { target: with_map_key(target, &ident(&k)), op: *op, value: stored, span });
+    for (k, key) in keys {
+        stmts.push(mk_let(&k, key));
+    }
+    stmts.push(ast::Stmt::Assign { target: place, op: *op, value: stored, span });
     Some(stmts)
 }
 

@@ -294,6 +294,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   rows `tools/ownership_matrix/extra/os_map_field_store_tmpkey.kry`,
   `os_map_shared_default.kry`, `os_keys_tmp.kry` and
   `os_map_literal_default.kry`.
+- Verifier round 25: a field store through a missing key no longer crashes
+  when the map is an array element or an entry of another map
+  (`os[0].m[k].s = 5`, `mm[k]["x"].s = 3`, `mm[k + "f"]["y" + k].s = 4`):
+  every computed index on the place is evaluated once, in order, and the
+  missing entry gets its default first. In `m[f()].s = G` the value is read
+  before the key again when it is a plain name (the round-24 change read `G`
+  after `f()` ran, so a key call that changed `G` changed the stored value).
+  A field store through a `map<_, shared S>` entry (`sm["a"].c = 3`, also
+  through a struct field) leaked the next statement's field read, and in an
+  actor handler a store and a read through a computed key leaked one string
+  per message. Pinned by the ownership-matrix rows
+  `tools/ownership_matrix/extra/os_shared_store_then_read.kry`,
+  `os_map_place_nested_store.kry`, `os_map_store_value_order.kry` and
+  `os_actor_tmpkey_store_read.kry`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.
