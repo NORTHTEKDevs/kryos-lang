@@ -16160,3 +16160,27 @@ Clean-round count: restarts (round 23 had findings).
 Gate b49: 34 rc=0 + ALLDONE (zero_holes 1108 PASS 0 FAIL, cargo test rc=0); docs gates 3/3 rc=0; clippy rc=0; lint 0 findings.
 Commit: 2244c242 (pushed)
 
+
+## 2026-12-18 - Verifier round 24 (fixes)
+
+Verifier round 24 (opus, report scratchpad/verify24/report.md): no regression from the range; round-23 Fix A and Fix B held on every shape tried. Four pre-existing findings (kryos_base identical or worse), all fixed:
+1. HIGH crash: `m[k + "b"].s = 5` / `m[to_string(x)].w = ..` on a missing key segfaulted (JIT/CL/LL). Cause: the field-store default insert (lower.rs Assign FieldAccess arm) only ran for an Identifier/literal key and a plain map variable, so a computed key stored through `kryos_map_get_str` = null. Found while reproducing: `o.m[k].s = 4` (field-path map, named key) crashed the same way; `m[f()].s += v` evaluated f() twice (key, val, key).
+   Fix: `hoist_map_field_store_key` rewrites `m[key].f (op)= v` with a computed key to `{ let __kry_mk_v = v  let __kry_mk_k = key  m[__kry_mk_k].f (op)= __kry_mk_v }` (value hoisted only for `=` and a non-trivial value; `op=` keeps v in place); the insert path accepts a field-path map (`map_place_coll`).
+2. HIGH crash: missing-key read of `map<_, shared S>` returned 0 and the field read dereferenced it. Fix: `default_value_expr` has a Shared arm (`shared <default>`), the read-default branch and `owned_value_maps_in_reach` accept Shared values, so the default goes into the statement holder.
+3. MEDIUM leak: inline `keys(m)` (`len(keys(m))`, `keys(m)[0]`, `m[keys(m)[0]]`, `keys(m) + [..]`) leaked one array per use. Fix: `kryos_map_keys(_str)` added to the fresh-owned call results in `drop_unescaped_str_temps_window`.
+4. LOW leak: missing-key read on a struct-valued map literal when nothing else names that map type got no holder. Fix: `map_default_holds` also gives holders when the statement text holds `MapLiteral {`.
+
+Ruling: hoist a computed key into a hidden local instead of teaching the store path an in-MIR "ensure entry" -- reuses the proven named-key insert path; cost if wrong: one extra named local per such store (shared, dropped at block end).
+Ruling: for `=` the value is hoisted before the key, keeping today's value-before-place order; for `op=` the key now runs once (was twice) -- the double evaluation was a wrong-side-effect bug, not a semantic; cost if wrong: a program that relied on the key running twice sees one call.
+Ruling: a missing `shared` map value reads a fresh `shared` default (same rule as struct values) rather than panicking; cost if wrong: a write through it lands in a throwaway box, exactly like a struct-valued missing read.
+Ruling: map-default holder text check now runs on every statement (the reach gate moved after the text); measured self-host lower.kry emit-mir 30.9 s / 30.6 s vs kryos_base 29.5 s / 31.2 s (noise); cost if wrong: compile time on very large statements.
+
+Pins (RED on round-23 build 2244c242 -- field_store_tmpkey and shared_default crash on LL, keys_tmp and literal_default leak on JIT/CL/LL; GREEN now, 3 legs each):
+tools/ownership_matrix/extra/os_map_field_store_tmpkey.kry (10600), os_map_shared_default.kry (1000), os_keys_tmp.kry (2994), os_map_literal_default.kry (400).
+Verifier probes re-run (verify24 b6 1-6, b1 1-4, a7 1-6, a8 1-6, b5 1-7, b3 1-8, g1): live counts 0, FREE_DIAG 0, values agree on JIT/CL/LL (126 runs compared).
+Clean areas reported by the verifier: default lifetime (bound, pushed, stored, returned, captured, kept in a global), early exits and desugarings (while let, continue/break, return from arms, throw/try, ?, interpolation, lambdas, &&/||, guards, pipes, maps of maps), @copy / generic / one-field / enum / Option values, actor messages and state, channels, 12 borrowed key shapes for Fix A.
+Not filed (by design, documented): `let b = push(a, 3)` aliasing; map assignment sharing.
+Clean-round count: restarts (round 24 had findings).
+Gate b50: 34 rc=0 + ALLDONE (zero_holes 1108 PASS 0 FAIL, cargo test rc=0); docs gates 3/3 rc=0; clippy rc=0; lint 0 findings.
+Commit: 1a38e164 (pushed)
+
