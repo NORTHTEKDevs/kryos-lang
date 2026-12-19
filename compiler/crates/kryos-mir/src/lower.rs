@@ -10268,7 +10268,11 @@ fn strip_escaping_tuple_drops(
         for (ii, inst) in b.instructions.iter().enumerate() {
             if let Instruction::Assign {
                 dest,
-                value: value @ (RValue::Field { .. } | RValue::Index { .. } | RValue::EnumPayload { .. }),
+                // Round 28: also `u = *r` (a read through a reference the
+                // deref shares): stripping its drop leaked the caller's
+                // tuple on every read through `&t`.
+                value:
+                    value @ (RValue::Field { .. } | RValue::Index { .. } | RValue::EnumPayload { .. } | RValue::Deref { .. }),
             } = inst
             {
                 // An element read of an array of tuples is the binding's own
@@ -10444,7 +10448,7 @@ fn strip_escaping_tuple_drops(
                     continue;
                 }
                 Instruction::Assign {
-                    value: RValue::Field { .. } | RValue::Index { .. } | RValue::EnumPayload { .. },
+                    value: RValue::Field { .. } | RValue::Index { .. } | RValue::EnumPayload { .. } | RValue::Deref { .. },
                     ..
                 } if shared_copy_at.contains(&(bi, ii)) =>
                 {
@@ -11049,7 +11053,14 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             expr,
                             ast::Expr::FieldAccess { object, .. }
                                 if !matches!(
-                                    deref_shared_ty(infer_expr_type(ctx, object)),
+                                    // Round 28: `let s = r.s` through `r: &P` is
+                                    // the same retained field read (the
+                                    // auto-deref): as a non-owning alias it
+                                    // leaked the string per call.
+                                    match deref_shared_ty(infer_expr_type(ctx, object)) {
+                                        MirType::Ref { inner, .. } => *inner,
+                                        t => t,
+                                    },
                                     MirType::Struct(_) | MirType::Tuple(_)
                                 )
                         ));
@@ -13484,12 +13495,23 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             if let Some(o) = old_value {
                                 ctx.emit(Instruction::Drop { local: o });
                             }
+                            // Round 28: a value read through a reference
+                            // (`*r = *r`, `*r = *q`) took a reference of its own,
+                            // so the old one is released even when it is the
+                            // same handle (the guarded release leaked it).
+                            let val_owns_ref =
+                                matches!(&val_op, Operand::Local(l) if ctx.owned_deref_temps.contains(&l.0));
                             if let Some((o, rf)) = old {
-                                let sink = ctx.alloc_temp(MirType::I64);
-                                ctx.emit(Instruction::Assign {
-                                    dest: sink,
-                                    value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(o), val_op] },
-                                });
+                                if val_owns_ref {
+                                    ctx.emit(Instruction::Drop { local: o });
+                                    ctx.dropped_locals.insert(o.0);
+                                } else {
+                                    let sink = ctx.alloc_temp(MirType::I64);
+                                    ctx.emit(Instruction::Assign {
+                                        dest: sink,
+                                        value: RValue::Call { func: rf.to_string(), args: vec![Operand::Local(o), val_op] },
+                                    });
+                                }
                             }
                         } else if let ast::Expr::FieldAccess { object, field, .. } = target {
                             // Field assignment. Nested paths (o.a.v = 99) need
@@ -20984,6 +21006,12 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
                 // lowering (find_enum_variant -> RValue::EnumVariant), else the
                 // temp holding the constructed value gets the wrong MIR type and
                 // is mis-passed (LLVM emitted `0` for it as a call argument).
+                // Round 28: an actor of the same name wins, as in the lowering
+                // (its actor check runs first) and the type checker; typed as
+                // the variant's enum, `A().go(..)` called a missing `go`.
+                if ctx.actor_defs.contains_key(name.as_str()) {
+                    return MirType::Struct(name.clone());
+                }
                 if let Some((enum_name, vidx)) = find_enum_variant(ctx, name) {
                     // A GENERIC enum's variant (`Some(mk(8))` with no
                     // annotation): bind its type params from the argument

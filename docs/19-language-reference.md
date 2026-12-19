@@ -155,10 +155,16 @@ argument, produced by a block / `if` / `match`, or assigned to an existing
 reference variable is `E0110`. A closure, `spawn` or `parallel for` body that
 names a reference from outside it is `E0110`, and so is `&G` of a
 module-level value (bind it to a local first). While a `let` reference to
-`x` is in scope, or a call argument is `&x`, assigning `x` is `E0110`.
+`x` is in scope, or a call argument is `&x`, assigning `x` is `E0110`. A call
+that passes `&mut x` may not pass `x` by reference in another argument (`f(&x,
+&mut x)` is `E0110`).
 `*r` gives an independent copy of the value, so a field or element store
 through a reference (`r.f = v`, `(*r).f = v`, `(*r)[0] = v`) is `E0110`: copy
-the value out, change the copy and store it back with `*r = c`. A generic type parameter cannot
+the value out, change the copy and store it back with `*r = c`. The copy is
+shallow for arrays and maps, as for a struct parameter: an array or map
+reached through a reference is the caller's own, so `push(r.xs, v)`, `pop`,
+`map_delete(r.m, k)` and a function that writes the array it is passed change
+the caller's value (through `&T` as well). A generic type parameter cannot
 be a reference: a generic call whose `T` binds to a reference, or to a type
 holding one, is `E0110` at the call (pass the value; parameters are borrows
 already). `&mut` borrows only a variable by name: `&mut xs[0]`, `&mut p.f`

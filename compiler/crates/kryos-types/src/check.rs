@@ -12285,6 +12285,31 @@ impl TypeChecker {
                     }
                 }
             }
+            // Round 28: `&mut x` is exclusive (language reference 2.4): a
+            // second `&x` / `&mut x` of the same variable in one call is E0110.
+            let borrowed: Vec<(&str, bool, Span)> = args
+                .iter()
+                .filter_map(|a| match a {
+                    Expr::Borrow { inner, mutable, span } => match inner.as_ref() {
+                        Expr::Identifier { name, .. } => Some((name.as_str(), *mutable, *span)),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            for (i, (name, mutable, span)) in borrowed.iter().enumerate() {
+                let clash = borrowed
+                    .iter()
+                    .enumerate()
+                    .any(|(j, (n2, m2, _))| j != i && n2 == name && (*mutable || *m2));
+                if clash && *mutable {
+                    self.error_with_code(
+                        format!("`&mut {name}` is exclusive: this call also borrows `{name}` in another argument -- pass one reference, or copy the value for the other"),
+                        *span,
+                        kryos_errors::codes::E0110,
+                    );
+                }
+            }
         }
         let is_lambda = matches!(expr, Expr::Lambda { .. });
         if is_lambda {

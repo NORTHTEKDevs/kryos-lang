@@ -344,6 +344,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `ref_field_read_heap.kry`, `map_field_store_value_first.kry`,
   `actor_unset_shared_read.kry` and `actor_unset_shared_write.kry` and the
   ownership-matrix row `tools/ownership_matrix/extra/os_store_deref_tuple.kry`.
+- Verifier round 28: a tuple read through a reference (`(*r).0` with
+  `r: &(str, [i64])`, `*r = ((*r).1, (*r).0)`) leaked the caller's tuple on
+  every call; `let s = r.s` through `r: &P` leaked the string (the `(*r).s`
+  spelling did not); `*r = *r` through `&mut [T]` leaked the whole array. A
+  call passing `&mut x` and `&x` (or a second `&mut x`) together is now
+  `E0110`, as the language reference says `&mut` is exclusive. An enum variant
+  with the name of an actor (`enum E { A(str) }` beside `actor A`) made `A()`
+  the enum in the lowering and the build failed; the actor wins, as in the
+  type checker. The language reference now states that an array or map reached
+  through a reference is the caller's own (`push(r.xs, v)` changes it), as for
+  a struct parameter. Pinned by `tests/zero_holes/ref_mut_exclusive_call.kry`
+  and `actor_enum_variant_same_name.kry` and the ownership-matrix rows
+  `tools/ownership_matrix/extra/os_ref_tuple_read.kry` and
+  `os_ref_field_let_and_self_store.kry`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.
