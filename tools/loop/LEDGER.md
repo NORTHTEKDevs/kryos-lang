@@ -16385,3 +16385,60 @@ Checks: vibecode-lint 0 findings on the changed files; clippy -D warnings rc=0; 
 
 Clean-round count: restarts (round 27 had findings).
 Commit: 5c641c7a (pushed)
+
+## Verifier round 28 (closeout/ownership-1.4.1, base 8959a850)
+
+Verifier (opus, fresh context) found 6 issues, all pre-existing (kryos_base,
+the round-6 build, behaves the same or worse); no capability bypass, double
+free or use-after-free, FREE_DIAG 0 everywhere. Report:
+scratchpad/verify28/report.md. Findings 1-3, 5 and 6 reproduced here before
+fixing (r29/t1, st1, sd3, sd4, al, e1).
+
+Findings and fixes:
+1. MEDIUM leak: a tuple read through a reference (`len((*r).0)` with
+   `r: &(str, [i64])`, `(*r).0` of `&(i64, str)`, `*r = ((*r).1, (*r).0)`,
+   `*r = ((*r).0, v)` with a `shared` element) leaked the caller's tuple per
+   call: `u = *r; share(u)` had its drop stripped by
+   strip_escaping_tuple_drops, which recognised a shared read only for
+   Field / Index / EnumPayload. Fix: Deref added to both match sites
+   (shared_copy_at and the skip arm). The first attempt patched only the
+   first site and still leaked (caught by re-probing).
+2. MEDIUM leak: `*r = *r` through `&mut [T]` leaked the whole array for
+   every element type (str, struct, tuple, nested array; the report said only
+   tuples). The deref value is retained, the old array released only when a
+   different handle. Fix: a value in owned_deref_temps releases the old one
+   unconditionally.
+3. MEDIUM leak: `let s = r.s` through `r: &P` bound the retained field read
+   as a non-owning alias (owns_heap_read unwrapped `shared` but not `&`).
+   Fix: unwrap Ref too. Also clears the verifier's l3 / al1 variants.
+4. Ruling (docs only): an array or map reached through a reference is the
+   caller's own (`push(r.xs, v)`, `pop`, `map_delete(r.m, k)`, a callee
+   writing the array), as for a struct parameter, while `r.xs[0] = v` is
+   E0110. Safe (flat, diag 0). Ruling: document, do not change - rejecting
+   in-place builtins through `&T` would change language semantics, which the
+   rules forbid. Cost if wrong: a user may expect `&T` to forbid in-place
+   array mutation; it is now stated in docs/19-language-reference.md 2.4.
+5. LOW: `f(&p, &mut p)` compiled; the spec says `&mut` is exclusive. Fix
+   (checker): a call passing `&mut x` beside another `&x` / `&mut x` of the
+   same variable is E0110. `ok(&p, &p)` and `f(&q, &mut p)` stay legal.
+   Ruling: only two borrows of one variable in one call are checked (not
+   `f(p, &mut p)`, where the by-value parameter takes its own reference and
+   values stay correct). Cost if wrong: a program relying on the aliasing
+   now fails loudly at compile time.
+6. LOW (loud build failure): `enum E { A(str) }` beside `actor A`:
+   infer_expr_type looked up the variant before the actor, typing `let ac =
+   A()` as E, so `ac.go(..)` became a call to a missing `go`. Fix: the actor
+   wins, as in the lowering and the type checker.
+
+RED -> GREEN: tests/zero_holes/ref_mut_exclusive_call.kry (base: accepted,
+prints 5; now E0110), actor_enum_variant_same_name.kry (base: build fails;
+now 7 | 3 on 3 backends), matrix rows os_ref_tuple_read (base: box live 50
+-> 400 over N=50 -> 400; now PASS x3) and os_ref_field_let_and_self_store
+(base: box live 50 -> 400; now PASS x3).
+
+Rule slip: check.rs was edited while a release build was running (against
+the no-edit-during-build rule); every result above comes from a later clean
+rebuild that includes the edit.
+
+Checks: lint 0 findings; docs gates 3/3 rc=0; clippy -D warnings rc=0; cargo test 1198 passed 0 failed; gate b55 34/34 rc=0 + ALLDONE; matrix os_ref rows PASS x3; zero_holes pins PASS x3.
+Commit: 1cd78e95 (pushed)
