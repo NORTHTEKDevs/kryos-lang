@@ -388,6 +388,7 @@ impl JitCompiler {
         jit_builder.symbol("kryos_int_arith", kryos_rt::builtins::kryos_int_arith as *const u8);
         jit_builder.symbol("kryos_overflow_panic", kryos_rt::builtins::kryos_overflow_panic as *const u8);
         jit_builder.symbol("kryos_null_fn_panic", kryos_rt::builtins::kryos_null_fn_panic as *const u8);
+        jit_builder.symbol("kryos_shared_check", kryos_rt::builtins::kryos_shared_check as *const u8);
 
         // Builtins and type conversions
         jit_builder.symbol(
@@ -2465,6 +2466,7 @@ fn declare_runtime_builtins<M: Module>(
     decl!("kryos_int_arith", "kryos_int_arith", sig(5));
     decl!("kryos_overflow_panic", "kryos_overflow_panic", sig(3));
     decl!("kryos_null_fn_panic", "kryos_null_fn_panic", sig(0));
+    decl!("kryos_shared_check", "kryos_shared_check", sig(1));
 
     // --- Channel / Actor / Spawn ---
     decl!("kryos_chan_new_i64", "kryos_chan_new_i64", sig(0));

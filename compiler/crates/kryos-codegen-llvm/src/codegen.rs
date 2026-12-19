@@ -1359,6 +1359,7 @@ impl LlvmCodegen {
         self.emit_line("declare i64 @kryos_int_arith(i64, i64, i64, i64, i64)");
         self.emit_line("declare void @kryos_overflow_panic(i64, i64, i64) noreturn cold");
         self.emit_line("declare void @kryos_null_fn_panic() noreturn cold");
+        self.emit_line("declare i64 @kryos_shared_check(i64)");
         self.emit_line("declare i64 @kryos_checked_add_i64(i64, i64)");
         self.emit_line("declare i64 @kryos_checked_mul_i64(i64, i64)");
         self.emit_line("declare i64 @kryos_checked_sub_i64(i64, i64)");

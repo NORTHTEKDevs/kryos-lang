@@ -327,6 +327,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   ownership-matrix rows `tools/ownership_matrix/extra/os_store_deref_struct_copy.kry`,
   `os_map_entry_shared_field_store.kry`, `os_join_map_read_arm.kry` and
   `os_actor_join_map_read_arm.kry`.
+- Verifier round 27: a field or element store through a reference
+  (`r.n = v`, `(*r).n = v`, `(*r)[0] = v` with `r: &mut P`) wrote through a
+  forged handle (an arbitrary memory read and write with no capability); it is
+  now `E0110`, since `*r` is a copy (store the whole value back with
+  `*r = c`). Reading a field through a reference in two functions freed the
+  value twice. A tuple stored or replaced through a reference (`*r = (a, b)`)
+  leaked one tuple per store. In a field store through a missing map entry the
+  value is now evaluated before the entry is filled: a value that removed the
+  entry (`G["a"].n = dela()`) crashed, and one that read the map
+  (`m["a"].n = len(m)`) saw the inserted default. Reading or writing an actor's
+  `shared` field that was never set crashed; it now panics (exit 98, `read or
+  write through a shared value that was never set`). Pinned by
+  `tests/zero_holes/ref_field_store_direct.kry`, `ref_field_store_deref.kry`,
+  `ref_elem_store_deref.kry`, `ref_field_store_nested.kry`,
+  `ref_field_read_heap.kry`, `map_field_store_value_first.kry`,
+  `actor_unset_shared_read.kry` and `actor_unset_shared_write.kry` and the
+  ownership-matrix row `tools/ownership_matrix/extra/os_store_deref_tuple.kry`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.

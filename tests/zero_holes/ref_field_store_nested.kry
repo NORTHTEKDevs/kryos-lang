@@ -1,0 +1,16 @@
+// expect-check: E0110
+// Verifier round 27: a store into an element or field reached through a reference
+// (`r.xs[0] = 5`, `r.s += "x"`) wrote through the reference slot as if it were the
+// struct. Write the whole value through `*r`.
+struct P {
+    s: str
+    xs: [i64]
+}
+fn wr(r: &mut P) {
+    r.xs[0] = 5
+}
+fn main() {
+    let mut p = P { s: "abc", xs: [1, 2] }
+    wr(&mut p)
+    println(to_string(p.xs[0]))
+}

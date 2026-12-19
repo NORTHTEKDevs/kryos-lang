@@ -1235,6 +1235,18 @@ pub extern "C" fn kryos_null_fn_panic() -> ! {
     crate::panic::kryos_panic(msg.as_ptr(), msg.len())
 }
 
+/// A read or write through a `shared` handle that was never set (an actor's
+/// zero-initialized state): MIR passes the handle here before every deref, so
+/// a null one panics instead of faulting (verifier round 27). Returns 0.
+#[no_mangle]
+pub extern "C" fn kryos_shared_check(handle: i64) -> i64 {
+    if handle == 0 {
+        let msg = b"read or write through a shared value that was never set";
+        crate::panic::kryos_panic(msg.as_ptr(), msg.len());
+    }
+    0
+}
+
 /// The cold path of a trapping operation. `op`: 0 `+`, 1 `-`, 2 `*`,
 /// 3 negation, 4 `<<`, 5 `>>`.
 #[no_mangle]

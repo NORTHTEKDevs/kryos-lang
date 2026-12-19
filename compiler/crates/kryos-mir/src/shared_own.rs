@@ -855,7 +855,49 @@ pub fn own_shared_refs(
         own_shared_refs_in(func, &callees);
         release_overwritten_fields(func, struct_defs);
         release_overwritten_elements(func, &callees);
+        guard_null_shared_derefs(func);
     }
+}
+
+/// Verifier round 27: a `shared` handle that was never set (an actor's state
+/// is zero-initialized) is null, and reading or writing through it
+/// segfaulted. Every deref of a `shared` local first passes the handle to
+/// `kryos_shared_check`, which panics on null the way a call through a null
+/// function value already does.
+fn guard_null_shared_derefs(func: &mut MirFunction) {
+    let shared: HashSet<u32> =
+        func.locals.iter().filter(|l| matches!(l.ty, MirType::Shared(_))).map(|l| l.id.0).collect();
+    if shared.is_empty() {
+        return;
+    }
+    let mut next_local = func.locals.iter().map(|l| l.id.0 + 1).max().unwrap_or(0);
+    let mut new_locals = Vec::new();
+    for block in func.blocks.iter_mut() {
+        let mut out = Vec::with_capacity(block.instructions.len());
+        for inst in block.instructions.drain(..) {
+            let handle = match &inst {
+                Instruction::Assign { value: RValue::Deref { operand: Operand::Local(l) }, .. }
+                | Instruction::StoreDeref { ptr: Operand::Local(l), .. }
+                    if shared.contains(&l.0) =>
+                {
+                    Some(*l)
+                }
+                _ => None,
+            };
+            if let Some(l) = handle {
+                let sink = LocalId(next_local);
+                next_local += 1;
+                new_locals.push(MirLocal { id: sink, name: None, ty: MirType::I64, mutable: false });
+                out.push(Instruction::Assign {
+                    dest: sink,
+                    value: RValue::Call { func: "kryos_shared_check".to_string(), args: vec![Operand::Local(l)] },
+                });
+            }
+            out.push(inst);
+        }
+        block.instructions = out;
+    }
+    func.locals.extend(new_locals);
 }
 
 fn addr_taken_of(func: &MirFunction) -> HashSet<u32> {

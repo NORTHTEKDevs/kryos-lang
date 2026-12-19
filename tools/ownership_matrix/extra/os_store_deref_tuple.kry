@@ -1,0 +1,26 @@
+// Verifier round 27 (leak): `*r = (..)` through `&mut (P, P)` never released the
+// tuple the place held (its release was stripped as an alias read), and a tuple
+// local whose `&mut` was taken anywhere in the function, even on a branch that did
+// not run, was never released.
+struct P { s: str, xs: [i64], n: i64 }
+
+fn sett(r: &mut (P, P), i: i64) {
+    *r = (P { s: "x" + to_string(i), xs: [1], n: 1 }, P { s: "y", xs: [1, 2], n: 3 })
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        let mut t = (P { s: "t0", xs: [1], n: 1 }, P { s: "t1" + to_string(i), xs: [2, 2], n: 2 })
+        if i % 2 == 0 { sett(&mut t, i) }
+        tot = tot + t.0.n + t.1.n + len(t.1.s) + len(t.0.xs)
+        i = i + 1
+    }
+    println(tot)
+}

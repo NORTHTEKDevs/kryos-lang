@@ -1327,6 +1327,12 @@ impl LoweringContext {
         self.borrowed_locals.clear();
         self.env_owned_locals.clear();
         self.owned_tuple_old_reads.clear();
+        // Round 27: the same class as `borrowed_locals` above. A `*r` copy
+        // marked owned in one function made the statement-end temp drop
+        // release the unrelated temp with that id in the next one (an
+        // uncalled `fn f(r: &mut P) -> i64 { (*r).n }` turned another
+        // function's `r.n + len(r.s)` into a double free of the caller's `s`).
+        self.owned_deref_temps.clear();
         // Variable local id -> box local ids of the function just lowered. Local
         // ids restart at 0, so a stale entry made the NEXT top-level function's
         // plain `name = ...` store through an unrelated local (a verifier error on
@@ -1412,6 +1418,7 @@ impl LoweringContext {
             concat_assign_target: self.concat_assign_target.take(),
             vcopy_alias: std::mem::take(&mut self.vcopy_alias),
             fn_serial: self.fn_serial,
+            owned_deref_temps: std::mem::take(&mut self.owned_deref_temps),
         }
     }
 
@@ -1455,6 +1462,7 @@ impl LoweringContext {
         self.concat_assign_target = state.concat_assign_target;
         self.vcopy_alias = state.vcopy_alias;
         self.fn_serial = state.fn_serial;
+        self.owned_deref_temps = state.owned_deref_temps;
     }
 }
 
@@ -1462,6 +1470,7 @@ impl LoweringContext {
 struct FunctionState {
     fn_serial: u64,
     borrowed_locals: std::collections::HashSet<u32>,
+    owned_deref_temps: std::collections::HashSet<u32>,
     global_load_temps: std::collections::HashSet<u32>,
     own: own::OwnState,
     global_hold_pools: Vec<Vec<GlobalHold>>,
@@ -10479,6 +10488,13 @@ fn strip_escaping_tuple_drops(
                 }
                 _ => {}
             }
+            // Round 27: `&t` / `&mut t` is a borrow held to this frame (a
+            // reference cannot be returned, stored or captured), so it is no
+            // escape. As one, any `&mut t` in the function, even on a branch
+            // that never ran, stripped `t`'s release and leaked it.
+            if matches!(inst, Instruction::Assign { value: RValue::AddrOf { .. }, .. }) {
+                continue;
+            }
             // A user function BORROWS its arguments (it copies a tuple it
             // returns or stores -- emit_tuple_clone / emit_value_share), and a
             // share takes its own owner: neither is an escape.
@@ -13436,6 +13452,12 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     dest: o,
                                     value: RValue::Deref { operand: ptr_op.clone() },
                                 });
+                                // Round 27: a tuple read is otherwise an unowned
+                                // alias to strip_escaping_tuple_drops, which turned
+                                // this release into a nop (the old tuple leaked).
+                                if matches!(pt, MirType::Tuple(_)) {
+                                    ctx.owned_tuple_old_reads.insert(o.0);
+                                }
                                 o
                             });
                             // The place's OLD str / array / map is released once the
@@ -13485,9 +13507,25 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             while let ast::Expr::FieldAccess { object: inner, .. } = root {
                                 root = inner.as_ref();
                             }
-                            fill_missing_map_entries(ctx, root);
                             let partial_before_val = ctx.partial_moved_locals.clone();
                             let val_op = lower_expr_to_operand(ctx, value);
+                            // Round 27: the fill runs AFTER the value (the value
+                            // is evaluated before the place, as for a computed
+                            // key). Before it, a value that removed the entry
+                            // (`G["a"].n = dela()`) left the store's getter a null
+                            // entry (segfault), and a value reading the map saw
+                            // the inserted default (`m["a"].n = len(m)` stored 1).
+                            // The fill's `if` starts a new block, so the scans
+                            // below that find how the value was made (a fresh
+                            // struct, a concat, a retain) also read the block
+                            // the value was lowered in; missing it, a fresh value
+                            // took a second reference and leaked one per store.
+                            let pre_fill: Vec<Instruction> = if matches!(root, ast::Expr::IndexAccess { .. }) {
+                                ctx.current_instructions.clone()
+                            } else {
+                                Vec::new()
+                            };
+                            fill_missing_map_entries(ctx, root);
                             // A struct/enum/tuple FIELD read marks its source
                             // partially moved; when the store below shares the
                             // value instead of moving it, the source keeps its
@@ -13738,7 +13776,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                         && ctx.locals.iter().any(|l| l.id == *vl && l.name.is_none())
                                         && (own::is_owned_temp(ctx, &Operand::Local(*vl))
                                             || ctx.own.owned_temps.contains(&vl.0)
-                                            || ctx.current_instructions.iter().rev().any(|i| {
+                                            || pre_fill.iter().chain(ctx.current_instructions.iter()).rev().any(|i| {
                                             matches!(i, Instruction::Assign { dest, value }
                                                 if dest == vl && matches!(value,
                                                     RValue::EnumVariant { .. }
@@ -13795,7 +13833,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     // A read the lowering retained explicitly
                                     // (a tuple element: `w.s = t.0`).
                                     if matches!(field_ty, MirType::Str)
-                                        && ctx.current_instructions.iter().any(|i| matches!(i,
+                                        && pre_fill.iter().chain(ctx.current_instructions.iter()).any(|i| matches!(i,
                                             Instruction::Assign { value: RValue::Call { func, args }, .. }
                                                 if func == "kryos_string_retain_opt"
                                                     && matches!(args.as_slice(), [Operand::Local(a)] if *a == t)))
@@ -13812,7 +13850,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     {
                                         return true;
                                     }
-                                    let def = ctx.current_instructions.iter().rev().find_map(|i| match i {
+                                    let def = pre_fill.iter().chain(ctx.current_instructions.iter()).rev().find_map(|i| match i {
                                         Instruction::Assign { dest, value } if *dest == t => Some(value),
                                         _ => None,
                                     });

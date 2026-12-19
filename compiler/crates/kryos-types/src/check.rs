@@ -8216,6 +8216,30 @@ impl TypeChecker {
                             kryos_errors::codes::E0110,
                         );
                     }
+                    // Verifier round 27: a field / element store whose place goes
+                    // through a reference (`r.f = v`, `(*r).f = v`, `(*r)[i] = v`,
+                    // `r.xs[0] = v`). `*r` is a copy, so the store went into it
+                    // and was lost (LLVM), or wrote through the caller's value
+                    // (JIT / Cranelift), and `r.f = v` stored `v` over the
+                    // caller's struct handle: a forged pointer, an arbitrary
+                    // memory read with no capability. A `shared` handle's
+                    // `(*h).f = v` is a real place and stays legal.
+                    let base = match root {
+                        Expr::Deref { inner, .. } => inner.as_ref(),
+                        other => other,
+                    };
+                    let through_ref = matches!(base, Expr::Identifier { name, .. }
+                        if self.env.lookup_var(name).cloned().is_some_and(|t| {
+                            matches!(self.engine.resolve(&t), Type::Reference { .. })
+                        }));
+                    if through_ref {
+                        self.error_with_code(
+                            "a field or element cannot be assigned through a reference: `*r` is a copy of the value, so the write would be lost -- copy it out, change the copy and store the whole value back: `let mut c = *r` / `c.f = v` / `*r = c`"
+                                .to_string(),
+                            *span,
+                            kryos_errors::codes::E0110,
+                        );
+                    }
                 }
                 self.note_parallel_write(target, *span, false);
                 if let (Expr::Identifier { name, .. }, Expr::Lambda { span: ls, .. }) = (target, value) {
