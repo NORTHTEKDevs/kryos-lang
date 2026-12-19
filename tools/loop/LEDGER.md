@@ -16141,3 +16141,22 @@ Clippy rc=0; lint 0 findings.
 Gate b48: 34 rc=0 + ALLDONE; docs gates 3/3 rc=0; clippy rc=0; lint lower.rs 0 findings.
 Commit: 8db67e74 (pushed).
 
+
+## 2026-12-18 - Verifier round 23 (opus, $S/verify23/report.md): NOT clean, 2 findings fixed
+
+Finding 1 (MEDIUM, pre-existing, kryos_base identical, all 3 backends): a read of a struct/enum/tuple-valued map whose key is a temporary string (`m[ks[0]].s`, `m["a" + t]`) leaked the key, one string per read; `to_string(m)` / `"{m}"` on such a map leaked one string per entry (the print helper reads `m[keys[i]]`). Values correct.
+Cause: the read branches (has-key / default); drop_join_block_temps excused a map lookup in a branch only when the temp was the MAP argument, so the key's use in the present-key branch counted as an escape.
+Fix: lower.rs drop_join_block_temps `branch_lookup`: a map get/has call in a branch borrows every argument (map and key).
+
+Finding 2 (MEDIUM, pre-existing, all 3 backends, counts differed by backend): a missing-key read of a struct/tuple/enum-valued map leaked the `__kryos_default_T()` value it built (also under `match`, in a `while` condition and a `for` iterable). Values correct.
+Fix: the read stays a borrow on both paths; the default is handed to a statement holder (GlobalHold, name "\0map-default") zeroed at statement start, released at statement end and on every early exit by the existing hold machinery. map_default_holds counts IndexAccess in the statement text (if: conditions; while: condition; for: iterable) when a map with struct/enum/tuple values is in reach; take_map_default_hold types the holder on use, marks a tuple holder owned for strip_escaping_tuple_drops, and in a `while` condition releases the previous iteration's default first.
+Ruling: holder per statement instead of making the read an owned value -- the owned-read attempt (share on the present-key path) leaked under a `match` subject (constant 1 str + 1 box) and needed a rule per consumer; the holder keeps every consumer on the borrowed-read path it already handles. Cost if wrong: a default lives until its statement ends (not its last use); a read whose statement has no holder left (count from text too low) keeps the old leak.
+Ruling: holders counted from Debug text, like global_hold_pool. Cost if wrong: extra zeroed unused temps (no drop), or a missed holder (old leak).
+
+Pins (ownership matrix, the only leak-checking pin mechanism): tools/ownership_matrix/extra/os_map_tmpkey_read.kry (12182) and os_map_missing_default.kry (2200). RED on the round-22 build (all 6 legs leak); GREEN on the new build (3 rows x 3 legs PASS).
+Probes (verify23 m7, m9, m10, m11, q1, q3, q4; 3 backends, KRYOS_FREE_DIAG=1): all live counts 0, diag 0, values equal across backends. q4 covers while with several iterations, continue, break, return from the body, tuple values.
+Clean in round 23: recursive / mutually recursive / generic recursive types under ==, !=, print, copy, pop; helper registration order; early-registered helper callees; LLVM one-field struct and single-payload enum map reads; child-over-parent stores.
+Clean-round count: restarts (round 23 had findings).
+Gate b49: 34 rc=0 + ALLDONE (zero_holes 1108 PASS 0 FAIL, cargo test rc=0); docs gates 3/3 rc=0; clippy rc=0; lint 0 findings.
+Commit: 2244c242 (pushed)
+
