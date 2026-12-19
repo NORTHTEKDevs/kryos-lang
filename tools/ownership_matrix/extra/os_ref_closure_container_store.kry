@@ -1,0 +1,62 @@
+// 1.4.1 verifier round 31 (findings 2 and 3): a callee that stores its
+// closure parameter with a builtin store (`m["k"] = g`, `xs[0] = g`,
+// `h.f = g`, `w.h.f = g`) or picks it in an `if` value (`let q = if b { g }
+// else { h }`) takes its own reference AFTER the store, in the same block.
+// The escape scan counted the store as an escape and removed the caller's
+// release, leaking the closure and its captured string on every call.
+struct H { f: fn(i64) -> i64 }
+struct W { h: H, n: i64 }
+
+fn s_map(m: map<str, fn(i64) -> i64>, g: fn(i64) -> i64) {
+    m["k"] = g
+}
+fn s_idx(xs: [fn(i64) -> i64], g: fn(i64) -> i64) {
+    xs[0] = g
+}
+fn s_field(g: fn(i64) -> i64) -> H {
+    let mut h = H { f: |x: i64| x }
+    h.f = g
+    return h
+}
+fn s_nested(g: fn(i64) -> i64) -> W {
+    let mut w = W { h: H { f: |x: i64| x }, n: 1 }
+    w.h.f = g
+    return w
+}
+fn pick(g: fn(i64) -> i64, h: fn(i64) -> i64, b: bool) -> fn(i64) -> i64 {
+    let q = if b { g } else { h }
+    return q
+}
+
+fn round(i: i64) -> i64 {
+    let d = "d" + to_string(i * 7919)
+    let g = |x: i64| x + len(d)
+    let m: map<str, fn(i64) -> i64> = {}
+    s_map(m, g)
+    let xs = [|x: i64| x]
+    s_idx(xs, g)
+    let h = s_field(g)
+    let w = s_nested(g)
+    let e = "e" + to_string(i)
+    let k = |x: i64| x + len(e)
+    let q = pick(g, k, i % 2 == 0)
+    let junk = "zzzzzzzzzzzz" + to_string(i)
+    // The stored closures are not called: a call through a closure taken
+    // from a container, field or call result needs `all` (fail-closed).
+    return len(m) + len(xs) + w.n + len(junk) - len(junk)
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        tot = tot + round(i)
+        i = i + 1
+    }
+    println(tot)
+}

@@ -382,6 +382,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `tests/zero_holes/borrow_field_break_continue.kry` and the ownership-matrix
   rows `tools/ownership_matrix/extra/os_ref_closure_store_escape.kry` and
   `os_ref_tuple_deref_field_ret.kry`.
+- Verifier round 31: a value returned out of a `&T` parameter through a deref
+  (`return *r`, `return (*r).xs`, `let u = *r` then `return u.0`, a literal
+  holding `*r`) shared the caller's storage, so a write to the result changed
+  the caller's argument; it is now a copy, like any value returned out of a
+  parameter. A callee that stores a closure parameter with `m[k] = g`,
+  `xs[i] = g` or `h.f = g`, or picks it in an `if` value, leaked the closure
+  on every call. Pinned by `tests/zero_holes/ref_deref_return_copy.kry` and the
+  ownership-matrix row `tools/ownership_matrix/extra/os_ref_closure_container_store.kry`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.

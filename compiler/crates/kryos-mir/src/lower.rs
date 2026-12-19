@@ -4560,6 +4560,20 @@ fn keep_closures_passed_to_escaping_params(functions: &mut [MirFunction]) {
                     // caller keeps its release (`*r = g`, `*r = g; return g`,
                     // `return H { f: g }` leaked `g` on every call).
                     let mut avail = 0usize;
+                    // Round 31: uses of `g` not yet paid for by a retain. A
+                    // builtin store (`m[k] = g`, `xs[0] = g`, `h.f = g`) and
+                    // an `if` arm's copy (`_3 = g`) are lowered BEFORE the
+                    // `kryos_fn_retain(g)` that pays for them, in the same
+                    // block; a later retain settles the debt. A debt still
+                    // open at the block's end is an escape.
+                    let mut owed = 0usize;
+                    let spend = |avail: &mut usize, owed: &mut usize| {
+                        if *avail > 0 {
+                            *avail -= 1;
+                        } else {
+                            *owed += 1;
+                        }
+                    };
                     for (j, inst) in b.instructions.iter().enumerate() {
                         match inst {
                             Instruction::Drop { local } => {
@@ -4585,44 +4599,60 @@ fn keep_closures_passed_to_escaping_params(functions: &mut [MirFunction]) {
                                     if !is_id(a) {
                                         continue;
                                     }
-                                    // push / a struct or array literal retain
-                                    // take their own reference of a closure.
-                                    let ok = (ai > 0 && func == "push")
-                                        || func == "kryos_fn_retain"
-                                        || params.get(func).is_some_and(|ps| {
-                                            ps.get(ai).is_some_and(|(_, f_ty)| *f_ty)
-                                                && !escaping.contains(&(func.clone(), ai))
-                                        });
-                                    if !ok {
-                                        escapes = true;
-                                        break 'scan;
-                                    }
                                     if func == "kryos_fn_retain" {
-                                        avail += 1;
-                                    } else if func == "push" {
-                                        // A retain taken for the push is
-                                        // spent by it, never by a later store.
+                                        if owed > 0 {
+                                            owed -= 1;
+                                        } else {
+                                            avail += 1;
+                                        }
+                                        continue;
+                                    }
+                                    // `kryos_fn_release_if_ne(old, g)` releases
+                                    // `old` unless it is `g`: `g` is compared,
+                                    // never stored or released.
+                                    if func == "kryos_fn_release_if_ne" && ai == 1 {
+                                        continue;
+                                    }
+                                    if ai > 0 && func == "push" {
+                                        // push takes its own reference; a
+                                        // retain taken for it is spent by it,
+                                        // never by a later store.
                                         avail = avail.saturating_sub(1);
+                                        continue;
+                                    }
+                                    match params.get(func) {
+                                        // A user callee: only a non-escaping
+                                        // fn-typed parameter borrows `g`.
+                                        Some(ps) => {
+                                            let ok = ps.get(ai).is_some_and(|(_, f_ty)| *f_ty)
+                                                && !escaping.contains(&(func.clone(), ai));
+                                            if !ok {
+                                                escapes = true;
+                                                break 'scan;
+                                            }
+                                        }
+                                        // Any other builtin may keep `g`: it
+                                        // spends a retain (now or later).
+                                        None => spend(&mut avail, &mut owed),
                                     }
                                 }
                             }
                             other => {
                                 let (_, uses) = crate::liveness::inst_defs_uses(other);
                                 if uses.contains(&id) {
-                                    if avail == 0 {
-                                        escapes = true;
-                                        break 'scan;
-                                    }
-                                    avail -= 1;
+                                    spend(&mut avail, &mut owed);
                                 }
                             }
                         }
                     }
                     if let Terminator::Return(Some(op)) = &b.terminator {
-                        if is_id(op) && avail == 0 {
-                            escapes = true;
-                            break 'scan;
+                        if is_id(op) {
+                            spend(&mut avail, &mut owed);
                         }
+                    }
+                    if owed > 0 {
+                        escapes = true;
+                        break 'scan;
                     }
                 }
                 if escapes {
@@ -22635,6 +22665,19 @@ fn vcopy_place_root(e: &ast::Expr) -> Option<&str> {
     }
 }
 
+/// Round 31: `vcopy_place_root` that also reads through a deref (`*r`,
+/// `(*r).xs`, `(*r).0`): the storage a reference parameter points at is the
+/// caller's, so a value returned out of it is returned out of a parameter.
+/// Return-side only; write roots keep `vcopy_place_root`.
+fn vcopy_ref_root(e: &ast::Expr) -> Option<&str> {
+    match e {
+        ast::Expr::Identifier { name, .. } => Some(name.as_str()),
+        ast::Expr::FieldAccess { object, .. } | ast::Expr::IndexAccess { object, .. } => vcopy_ref_root(object),
+        ast::Expr::Deref { inner, .. } => vcopy_ref_root(inner),
+        _ => None,
+    }
+}
+
 /// Some(is_global) when `name` is a local / parameter (false) or a mutable
 /// global (true) here; None for anything else (a function, a constant).
 fn vcopy_root_kind(ctx: &LoweringContext, name: &str) -> Option<bool> {
@@ -23470,7 +23513,7 @@ fn vcopy_rewrite_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> bool {
             }
             // G4 R50-3: `return push(a, v)` with `a` a parameter / capture is
             // that parameter's own buffer, as `let r = push(a, v)  return r`.
-            let shape = vcopy_place_root(v).is_some()
+            let shape = vcopy_ref_root(v).is_some()
                 || matches!(v, ast::Expr::Block { .. } | ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
                 || vcopy_push_target(ctx, v).is_some_and(|a| vcopy_is_place(ctx, a));
             if shape && vcopy_ret_from_caller(ctx, v) {
@@ -23707,7 +23750,10 @@ fn vcopy_ret_components_in(ctx: &mut LoweringContext, e: &ast::Expr, literals: b
         Some(ast::Block { stmts, span: b.span })
     }
     match e {
-        ast::Expr::Identifier { .. } | ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. } => {
+        ast::Expr::Identifier { .. }
+        | ast::Expr::FieldAccess { .. }
+        | ast::Expr::IndexAccess { .. }
+        | ast::Expr::Deref { .. } => {
             if !vcopy_ret_from_caller(ctx, e) {
                 return None;
             }
@@ -23836,7 +23882,7 @@ fn vcopy_ret_from_caller(ctx: &LoweringContext, e: &ast::Expr) -> bool {
     if vcopy_branch_tails(e, &mut tails) {
         return tails.iter().any(|t| vcopy_ret_from_caller(ctx, t));
     }
-    let Some(root) = vcopy_place_root(e) else { return false };
+    let Some(root) = vcopy_ref_root(e) else { return false };
     let root = vcopy_resolve_alias(ctx, root);
     // G4 R51-1: a parameter the body writes through is rebound to its entry
     // copy (`vcopy_param_entry_copies`), which still shares the caller's
@@ -23871,7 +23917,10 @@ fn vcopy_holds_from_caller(ctx: &LoweringContext, e: &ast::Expr) -> bool {
 fn vcopy_literal_holds_caller(ctx: &LoweringContext, e: &ast::Expr) -> bool {
     let any = |xs: &[ast::Expr]| xs.iter().any(|x| vcopy_literal_holds_caller(ctx, x));
     match e {
-        ast::Expr::Identifier { .. } | ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. } => {
+        ast::Expr::Identifier { .. }
+        | ast::Expr::FieldAccess { .. }
+        | ast::Expr::IndexAccess { .. }
+        | ast::Expr::Deref { .. } => {
             vcopy_ret_from_caller(ctx, e)
         }
         ast::Expr::ArrayLiteral { elements, .. } | ast::Expr::TupleLiteral { elements, .. } => any(elements),
