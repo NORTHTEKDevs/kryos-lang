@@ -16442,3 +16442,75 @@ rebuild that includes the edit.
 
 Checks: lint 0 findings; docs gates 3/3 rc=0; clippy -D warnings rc=0; cargo test 1198 passed 0 failed; gate b55 34/34 rc=0 + ALLDONE; matrix os_ref rows PASS x3; zero_holes pins PASS x3.
 Commit: 1cd78e95 (pushed)
+
+## Verifier round 29 (closeout/ownership-1.4.1, base eb3af2cc)
+
+Round 29 had 7 findings. All were pre-existing: kryos_base, the round-6
+build, behaves the same. All 7 are fixed in 64a75ac6.
+
+1. HIGH (Cranelift, silent wrong value): a store through `&mut` made in
+   another block (`if c { *r = 5 }`) was lost. The borrowed local's SSA value
+   was not reloaded after StoreDeref.
+   Fix: after StoreDeref, reload every borrowed local from its stack slot, as
+   is already done after a call.
+2. HIGH (silent wrong value): a `let mut f` closure kept running its old
+   lambda after `setf(&mut f)`, because of the direct-call shortcut in
+   closure_info.
+   Fix: a `let mut` binding no longer gets the shortcut.
+   Ruling: dropping the shortcut for `let mut` closures costs speed only, not
+   semantics. Cost if wrong: a slightly slower call through a mutable closure
+   binding.
+3. MEDIUM leak: `f(&p.xs)`, `&p.q.s` and `&p.q` leaked the field, or the
+   whole struct, even on an untaken branch.
+   Fix: a borrow of a non-identifier is lowered to a hidden `__borrow_N` let.
+   It is dropped and zeroed at statement end, and after an if/while
+   condition. The flush skips the hidden let's own statement; without that
+   it was zeroed before `&` was taken, which segfaulted.
+   Ruling: a hidden borrow lives to the end of its statement, or to the
+   reference's scope for `let r = &expr`. Cost if wrong: a reference outliving
+   its statement would read a zeroed slot; no such shape compiles today.
+4. MEDIUM leak: tuple copies taken through a reference leaked: `h.t = *r`,
+   a `let u = *r` that is pushed, returned or captured, `(*r).0.0`, and reads
+   inside `*r = ..`.
+   Fix: drop_unescaped_str_temps_window now treats them as shared copies, not
+   escapes.
+5. MEDIUM leak: `*r = *r`, `*r = *q`, `*r = fn ..` and `*r = g` through
+   `&mut fn` leaked the old closure and what it captured.
+   Fix: the old value is released after the store.
+   Residual found while bisecting: an untaken `named(&mut f, g)` leaked `g`.
+   The escape scan treated the callee's StoreDeref of the parameter as an
+   escape, but the callee retains `g` first. A StoreDeref preceded by
+   kryos_fn_retain of the same param is no longer an escape.
+   Ruling: the old-value release is limited to deref, named and lambda
+   values (the shapes measured flat). Cost if wrong: another
+   closure-valued RHS shape keeps leaking its old value; it would show up as
+   a matrix row.
+6. LOW (loud build failure): the LLVM build failed for `bump(&mut h)` on a
+   `shared` local ("use of undefined value" in kryos_arc_retain).
+   Fix: ArcRetain/ArcRelease go through operand_to_llvm, which loads slot
+   locals.
+7. LOW: E0110 &mut exclusivity was bypassed through a named reference
+   (`let r = &mut p; f(&p, r)`).
+   Fix: the checker records ref-variable targets, and the same-call check
+   resolves them.
+   Ruling: only same-call aliasing is checked, now including reference
+   variables. Cost if wrong: aliasing across statements stays legal, as
+   before.
+
+RED -> GREEN:
+- zero_holes pins ref_store_deref_branch, closure_mut_binding_rebound,
+  shared_local_mut_ref and ref_mut_exclusive_named_ref: all RED on base.
+  ref_named_ref_legal is the legal companion.
+- Matrix rows os_ref_field_borrow (10290), os_ref_tuple_deref_copies (6000)
+  and os_ref_closure_store (3794): flat at N=50 and N=400 now; leaked on
+  base. KRYOS_FREE_DIAG was silent in a separate run.
+
+Checks:
+- lint: 0 HIGH
+- docs gates: 3/3 rc=0
+- clippy -D warnings: rc=0
+- cargo test: 1198 passed, 0 failed
+- matrix prefix os_ref: 5 rows x 3 legs PASS
+- gate b56: 34/34 rc=0 + ALLDONE (zero_holes 1126 PASS, 0 FAIL)
+
+Commit: 64a75ac6 (pushed). Clean-round count is still 0; round 30 is next.
