@@ -16570,3 +16570,61 @@ Checks:
   1198 passed, 0 failed)
 
 Commit: 9f4847fe (pushed). Clean-round count is still 0; round 31 is next.
+
+## Verifier round 31 (closeout/ownership-1.4.1, base d42b485f)
+
+Round 31 had 3 MEDIUM findings. None was CRITICAL or HIGH, none was a
+use-after-free or double free, and no backend diverged. All 3 were
+pre-existing; kryos_base behaves the same. All 3 are fixed in 6d41f16c.
+
+1. MEDIUM wrong value: a value returned through a deref of a reference
+   parameter (`return *r`, `return (*r).xs`, `return (*r).0`, the tail
+   forms, and tuple or literal returns holding them) aliased the caller's
+   storage. A later write by the caller showed up in the returned value.
+   Fix: new vcopy_ref_root, which is vcopy_place_root plus a walk through
+   Deref. The return side of the value-copy rule (Stmt::Return shape,
+   vcopy_ret_from_caller, vcopy_ret_components_in,
+   vcopy_literal_holds_caller) uses it. Write roots keep vcopy_place_root.
+   Ruling: a value returned through `*r` of a reference parameter is a copy,
+   the same as a value returned out of a parameter (CLAUDE.md #23). Cost if
+   wrong: one extra deep copy per such return. It never gives a wrong value.
+2. MEDIUM leak: `m["k"] = g` and `xs[0] = g` in a callee leaked the
+   closure on every call.
+3. MEDIUM leak: `h.f = g`, `w.h.f = g` and `let q = if b {g} else {h}`
+   leaked the closure on every call.
+   Fix for 2 and 3: keep_closures_passed_to_escaping_params counts per
+   block with avail/owed. kryos_fn_retain pays an owed use if there is one,
+   else adds to avail. Any other builtin use, a non-call use, or a return
+   of the parameter spends one; with none available it is owed. push and a
+   drop consume one. The compare operand of kryos_fn_release_if_ne is
+   ignored. A user callee escapes unless that parameter is fn-typed and
+   non-escaping. A debt still unpaid at block end is an escape.
+   Ruling: the owed/pay-later rule. A builtin store or copy with no retain
+   yet is owed, a later retain in the same block pays it, and an unpaid
+   debt at block end is an escape. Cost if wrong: a use counted as paid
+   that has no reference of its own would keep the caller's drop and leave
+   a dangling env. Today every probe shows FREE_DIAG 0 and right values.
+   Ruling: the second operand of kryos_fn_release_if_ne(old, g) is
+   compare-only and takes no reference. Cost if wrong: the same
+   dangling-env risk.
+
+RED -> GREEN:
+- zero_holes pin ref_deref_return_copy (a1-a6, a8-a10, lit): RED on the
+  old build, which printed CHANGED for 9 shapes; a5 is the control. Now
+  the caller's original values print on all 3 backends.
+- Matrix row os_ref_closure_container_store (600): on base it leaked arc
+  100/800 and str 100/800 at N=50/400. Now arc live 0 and str balanced.
+- Verifier probes ms (modes 1-3) and lk (modes 1-7): flat at N=10/80,
+  diag 0, same values on all 3 backends.
+- Regression probes ce2 1-16, rs 1-6, gn 1-7, tr 1-15, db 1-12, vc, tw:
+  flat, diag 0, same values on all backends.
+
+Checks:
+- lint: 0 findings on lower.rs
+- docs gates: 3/3 rc=0
+- clippy -D warnings: rc=0
+- matrix prefix os_ref: 8 rows x 3 legs PASS
+- gate b58: 34/34 rc=0 + ALLDONE (zero_holes 1128 PASS, 0 FAIL; cargo test
+  1198 passed, 0 failed)
+
+Commit: 6d41f16c (pushed). Clean-round count is still 0; round 32 is next.
