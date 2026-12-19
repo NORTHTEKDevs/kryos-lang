@@ -1,0 +1,33 @@
+// expect-out: 2 | 6 | 9 | 4
+// Verifier round 29 (finding 7) companion: reference variables that do not alias
+// a `&mut` in the same call stay legal -- two shared references to one variable,
+// a `&mut` to one variable beside a reference to another, a reference to a
+// variable that was shadowed since, and a copy of a reference variable.
+struct P {
+    n: i64
+}
+
+fn ok(a: &P, b: &P) -> i64 {
+    return (*a).n + (*b).n
+}
+
+fn f(a: &P, b: &mut P) -> i64 {
+    *b = P { n: 5 }
+    return (*a).n + (*b).n
+}
+
+fn main() {
+    let mut p = P { n: 1 }
+    let mut q = P { n: 1 }
+    let r = &p
+    println(to_string(ok(r, &p)))
+    let rq = &mut q
+    let rp = &p
+    println(to_string(f(rp, rq)))
+    let s = &p
+    let p = P { n: 4 }
+    let mut m = P { n: 0 }
+    println(to_string(f(&p, &mut m)))
+    let s2 = s
+    println(to_string(ok(s2, &p) + 0 - 1))
+}

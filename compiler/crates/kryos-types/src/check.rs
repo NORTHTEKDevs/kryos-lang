@@ -243,6 +243,10 @@ pub struct TypeChecker {
     /// id of the scope binding it, id of the scope the reference lives in).
     /// While the reference's scope is open the variable is not reassigned.
     live_borrows: Vec<(String, u64, u64)>,
+    /// Round 29: reference variables bound by `let r = &x` / `&mut x` -- (r,
+    /// id of the scope binding r, x, mutable) -- so the same-call exclusivity
+    /// check sees `f(&p, r)` with `let r = &mut p`.
+    ref_var_targets: Vec<(String, u64, String, u64, bool)>,
     /// Ownership rounds T / U (MS-3, F4): bodies that can outlive the frame
     /// they are written in (a closure, a `spawn`, a `parallel for` body):
     /// (env depth at entry -- a variable bound at a lower index is outside --,
@@ -1469,6 +1473,7 @@ impl TypeChecker {
             ref_generic: Vec::new(),
             ref_closures: Vec::new(),
             live_borrows: Vec::new(),
+            ref_var_targets: Vec::new(),
             ref_frames: Vec::new(),
             fn_tys_by_span: std::collections::HashMap::new(),
             ranges: std::collections::HashMap::new(),
@@ -8170,6 +8175,23 @@ impl TypeChecker {
                     let here = self.env.current_scope_id();
                     self.live_borrows.push((bn, sid, here));
                 }
+                // Round 29: remember what a reference variable points at
+                // (`let r = &mut p`, or a copy `let r2 = r`).
+                if pattern.is_none() {
+                    let target = match value.as_ref() {
+                        Some(Expr::Borrow { inner, mutable: m, .. }) => match inner.as_ref() {
+                            Expr::Identifier { name: bn, .. } => {
+                                self.env.var_scope_id(bn).map(|bsid| (bn.clone(), bsid, *m))
+                            }
+                            _ => None,
+                        },
+                        Some(Expr::Identifier { name: src, .. }) => self.ref_var_target(src),
+                        _ => None,
+                    };
+                    if let (Some((bn, bsid, m)), Some(rsid)) = (target, self.env.var_scope_id(name)) {
+                        self.ref_var_targets.push((name.clone(), rsid, bn, bsid, m));
+                    }
+                }
             }
             Stmt::Assign {
                 target,
@@ -12270,6 +12292,17 @@ impl TypeChecker {
         }
     }
 
+    /// Round 29: what the reference variable `name` in scope points at:
+    /// (target, id of the scope binding the target, mutable).
+    fn ref_var_target(&self, name: &str) -> Option<(String, u64, bool)> {
+        let sid = self.env.var_scope_id(name)?;
+        self.ref_var_targets
+            .iter()
+            .rev()
+            .find(|(r, rsid, ..)| r == name && *rsid == sid)
+            .map(|(_, _, bn, bsid, m)| (bn.clone(), *bsid, *m))
+    }
+
     pub fn infer_expr(&mut self, expr: &Expr) -> Type {
         // Ownership round U (F2): `f(&x, { x = .. })` -- the reference an
         // argument takes is held for the whole call.
@@ -12287,21 +12320,28 @@ impl TypeChecker {
             }
             // Round 28: `&mut x` is exclusive (language reference 2.4): a
             // second `&x` / `&mut x` of the same variable in one call is E0110.
-            let borrowed: Vec<(&str, bool, Span)> = args
+            // Round 29: a reference variable argument counts as a borrow of
+            // what it points at (`let r = &mut p; f(&p, r)`).
+            let borrowed: Vec<(String, Option<u64>, bool, Span)> = args
                 .iter()
                 .filter_map(|a| match a {
                     Expr::Borrow { inner, mutable, span } => match inner.as_ref() {
-                        Expr::Identifier { name, .. } => Some((name.as_str(), *mutable, *span)),
+                        Expr::Identifier { name, .. } => {
+                            Some((name.clone(), self.env.var_scope_id(name), *mutable, *span))
+                        }
                         _ => None,
                     },
+                    Expr::Identifier { name, span } => {
+                        self.ref_var_target(name).map(|(bn, bsid, m)| (bn, Some(bsid), m, *span))
+                    }
                     _ => None,
                 })
                 .collect();
-            for (i, (name, mutable, span)) in borrowed.iter().enumerate() {
+            for (i, (name, sid, mutable, span)) in borrowed.iter().enumerate() {
                 let clash = borrowed
                     .iter()
                     .enumerate()
-                    .any(|(j, (n2, m2, _))| j != i && n2 == name && (*mutable || *m2));
+                    .any(|(j, (n2, s2, m2, _))| j != i && n2 == name && s2 == sid && (*mutable || *m2));
                 if clash && *mutable {
                     self.error_with_code(
                         format!("`&mut {name}` is exclusive: this call also borrows `{name}` in another argument -- pass one reference, or copy the value for the other"),

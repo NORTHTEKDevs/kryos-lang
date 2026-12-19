@@ -358,6 +358,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and `actor_enum_variant_same_name.kry` and the ownership-matrix rows
   `tools/ownership_matrix/extra/os_ref_tuple_read.kry` and
   `os_ref_field_let_and_self_store.kry`.
+- Verifier round 29: a store through `&mut` made in another block (`if c {
+  *r = 5 }`) was lost on `kryos run`. A `let mut f` closure kept running its
+  old body after `setf(&mut f)` replaced it. `f(&p.xs)`, `&p.q.s` and `&p.q`
+  leaked the field or the struct, even on an untaken branch. Tuple copies taken
+  through a reference (`h.t = *r`, a `let u = *r` that is pushed, returned or
+  captured) leaked. `*r = ..` through a `&mut` closure leaked the old closure
+  and what it captured, and an untaken `named(&mut f, g)` leaked `g`. The LLVM
+  build failed for `bump(&mut h)` on a `shared` local. A call passing `&p` and
+  a reference variable to `p` (`let r = &mut p` then `f(&p, r)`) is now
+  `E0110` like the direct `f(&p, &mut p)`. Pinned by
+  `tests/zero_holes/ref_store_deref_branch.kry`,
+  `closure_mut_binding_rebound.kry`, `shared_local_mut_ref.kry`,
+  `ref_mut_exclusive_named_ref.kry` and `ref_named_ref_legal.kry` and the
+  ownership-matrix rows `tools/ownership_matrix/extra/os_ref_field_borrow.kry`,
+  `os_ref_tuple_deref_copies.kry` and `os_ref_closure_store.kry`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.

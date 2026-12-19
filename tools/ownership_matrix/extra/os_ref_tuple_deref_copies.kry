@@ -1,0 +1,75 @@
+// 1.4.1 verifier round 29 (finding 3): a tuple read through a reference and then
+// copied leaked one tuple per read: `h.t = *r` (a field store), `let u = *r`
+// pushed / returned / captured, `u = *r` reassigned in a loop, a local
+// `let r = &t; let u = *r`, and a nested element read `(*r).0.0`. The read's own
+// share was never released because each copy counted as an escape of it.
+struct P { s: str, n: i64 }
+struct H { t: (str, [i64]) }
+
+fn k4(r: &(str, [i64])) -> i64 {
+    let mut h = H { t: ("q", [0]) }
+    h.t = *r
+    return len(h.t.0)
+}
+fn k8(r: &(str, [i64])) -> i64 {
+    let u = *r
+    let mut ys: [(str, [i64])] = []
+    ys = push(ys, u)
+    return len(u.0) + len(ys[0].0)
+}
+fn k9(r: &(str, [i64])) -> i64 {
+    let mut u = ("z", [9])
+    let mut j = 0
+    while j < 3 {
+        u = *r
+        j = j + 1
+    }
+    return len(u.0)
+}
+fn k11(r: &(str, [i64])) -> (str, [i64]) {
+    let u = *r
+    return u
+}
+fn k12(r: &(str, [i64])) -> i64 {
+    let v = *r
+    let f = fn() -> i64 { return len(v.0) }
+    return f()
+}
+fn g4(r: &((str, [i64]), P)) -> i64 {
+    return len((*r).0.0) + len((*r).1.s)
+}
+fn loc(i: i64) -> i64 {
+    let t = ("w" + to_string(i % 10), [i, 1])
+    let r = &t
+    let u = *r
+    return len(u.0) + len(u.1)
+}
+fn locp(i: i64) -> i64 {
+    let t = (P { s: "a" + to_string(i % 10), n: 1 }, P { s: "b", n: 2 })
+    let r = &t
+    let u = *r
+    return len(u.0.s) + u.1.n
+}
+fn upd(r: &mut ((str, [i64]), i64), i: i64) {
+    *r = (((*r).0.0 + "z", [i]), (*r).1)
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        let t = ("x" + to_string(i % 10), [i, 2])
+        let n = (("n" + to_string(i % 10), [1]), P { s: "p" + to_string(i % 10), n: 3 })
+        let mut w = (("m", [1]), 4)
+        upd(&mut w, i)
+        let c = k11(&t)
+        tot = tot + k4(&t) + k8(&t) + k9(&t) + len(c.0) + k12(&t) + g4(&n) + loc(i) + locp(i) + len(w.0.0) + w.1
+        i = i + 1
+    }
+    println(tot)
+}

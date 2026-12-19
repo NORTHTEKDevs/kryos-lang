@@ -4558,6 +4558,16 @@ fn keep_closures_passed_to_escaping_params(functions: &mut [MirFunction]) {
                             Instruction::Drop { .. } | Instruction::DropIfNe { .. } => {}
                             Instruction::Assign { dest, value: RValue::Use(Operand::Local(s)) }
                                 if *s == id && *dest != id && retained_copy(&b.instructions, j, *dest) => {}
+                            // Round 29: `*r = g` retains `g` first in the same
+                            // block, so the place holds its own reference and
+                            // the caller keeps its release (an untaken
+                            // `named(&mut f, g)` leaked `g` every time).
+                            Instruction::StoreDeref { value: Operand::Local(v), .. }
+                                if *v == id
+                                    && b.instructions[..j].iter().any(|k| matches!(k,
+                                        Instruction::Assign { value: RValue::Call { func, args }, .. }
+                                            if func == "kryos_fn_retain"
+                                                && matches!(args.as_slice(), [Operand::Local(x)] if *x == id))) => {}
                             Instruction::Assign { value: RValue::CallIndirect { callee, args }, .. } => {
                                 if args.iter().any(is_id) {
                                     escapes = true;
@@ -7109,6 +7119,16 @@ fn lower_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
     }
     lower_stmt_inner(ctx, stmt);
     ctx.stmt_frames.truncate(frames_len);
+    // Round 29: a `&<expr>` operand's hidden binding lives for the statement
+    // only (`let r = &p.xs` itself keeps it for the reference's scope).
+    // The hidden binding's own `let` must not flush itself before the
+    // borrow that follows it is taken.
+    let binds_ref = matches!(stmt, ast::Stmt::Let { value: Some(v), .. }
+        if matches!(infer_expr_type(ctx, v), MirType::Ref { .. }));
+    let is_hidden = matches!(stmt, ast::Stmt::Let { name, .. } if name.starts_with("__borrow_"));
+    if !binds_ref && !is_hidden {
+        flush_hidden_borrows(ctx, locals_mark);
+    }
     own::box_bindings_since(ctx, locals_mark);
     if let Some(pool) = ctx.global_hold_pools.pop() {
         for h in pool {
@@ -7128,6 +7148,23 @@ fn lower_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
     if ctx.next_block != block_mark {
         let tail_block_mark = ctx.next_block;
         drop_unescaped_str_temps(ctx, 0, tail_block_mark, locals_mark, &partial_moved_before, None);
+    }
+}
+
+/// Round 29: release the hidden bindings `&<expr>` operands made since
+/// `locals_mark` (see the `Borrow` lowering) and zero them. The statement end
+/// follows all of its branching; a binding made on a branch that did not run
+/// (`a && f(&p.xs)`) holds 0, and zeroing keeps a later run of the statement
+/// (in a loop) and the binding's own scope-end drop from releasing it twice.
+fn flush_hidden_borrows(ctx: &mut LoweringContext, locals_mark: usize) {
+    let hidden: Vec<LocalId> = ctx.locals[locals_mark.min(ctx.locals.len())..]
+        .iter()
+        .filter(|l| l.name.as_deref().is_some_and(|n| n.starts_with("__borrow_")))
+        .map(|l| l.id)
+        .collect();
+    for id in hidden {
+        ctx.emit(Instruction::Drop { local: id });
+        ctx.emit(Instruction::Assign { dest: id, value: RValue::Use(Operand::Constant(Constant::Int(0))) });
     }
 }
 
@@ -8552,7 +8589,22 @@ fn drop_unescaped_str_temps_window(
                 // guard is relaxed and the escape is recognised explicitly
                 // instead.
                 Instruction::StoreField { object, value, .. } => {
-                    if mentions(object, id) || mentions(value, id) {
+                    // Round 29: `h.t = *r` stores a tuple read through a
+                    // reference after sharing it a second time for the field:
+                    // the read's own share stays the temp's to release.
+                    let deref_store_shared = mentions(value, id)
+                        && !mentions(object, id)
+                        && ctx.owned_deref_temps.contains(&id.0)
+                        && matches!(cand_ty, MirType::Tuple(_))
+                        && ctx.current_instructions[inst_mark..]
+                            .iter()
+                            .filter(|i| {
+                                matches!(i, Instruction::Assign { value: RValue::Call { func: f, args: a }, .. }
+                                    if f == STRUCT_SHARE_FN && a.len() == 1 && mentions(&a[0], id))
+                            })
+                            .count()
+                            >= 2;
+                    if (mentions(object, id) || mentions(value, id)) && !deref_store_shared {
                         continue 'cand;
                     }
                     continue;
@@ -8815,7 +8867,10 @@ fn drop_unescaped_str_temps_window(
                             matches!(i, Instruction::Assign { value: RValue::Call { func: f2, args: a2 }, .. }
                                 if f2 == STRUCT_SHARE_FN && a2.len() == 1 && mentions(&a2[0], *dest))
                         });
-                        let alias_lent_only = ety.is_some_and(|t| matches!(t, MirType::Struct(_) | MirType::Enum(_)))
+                        // Round 29: a nested tuple element (`(*r).0.0`) is an
+                        // alias too.
+                        let alias_lent_only = ety
+                            .is_some_and(|t| matches!(t, MirType::Struct(_) | MirType::Enum(_) | MirType::Tuple(_)))
                             && (dest_shared || ctx.locals.iter().any(|l| l.id == *dest && l.name.is_none()))
                             && (dest_shared || ctx.current_instructions[inst_mark..].iter().all(|i| match i {
                                 Instruction::Assign { dest: d2, value: v2 } => {
@@ -8835,7 +8890,10 @@ fn drop_unescaped_str_temps_window(
                                     }
                                 }
                                 Instruction::Drop { .. } | Instruction::Nop | Instruction::DebugLine(_) => true,
-                                _ => false,
+                                // Round 29: any other instruction that does not
+                                // touch the alias (`*r = ((*r).0.0 + "z", ..)`'s
+                                // StoreDeref) leaves it lent only.
+                                other_i => !instruction_mentions_local(other_i, *dest),
                             }));
                         if (readable || alias_lent_only) && !dropped_here {
                             continue;
@@ -8858,6 +8916,19 @@ fn drop_unescaped_str_temps_window(
                             continue;
                         }
                         continue 'cand;
+                    }
+                    // Round 29: `let u = *r` / `u = *r` copies the read through
+                    // a reference into `u`, which then takes its own share; the
+                    // read's own share stays the temp's to release.
+                    RValue::Use(Operand::Local(s))
+                        if *s == id
+                            && ctx.owned_deref_temps.contains(&id.0)
+                            && ctx.current_instructions[inst_mark..].iter().any(|i| {
+                                matches!(i, Instruction::Assign { value: RValue::Call { func: f2, args: a2 }, .. }
+                                    if f2 == STRUCT_SHARE_FN && a2.len() == 1 && mentions(&a2[0], *dest))
+                            }) =>
+                    {
+                        continue;
                     }
                     other => {
                         if rvalue_mentions_local(other, id) {
@@ -11106,7 +11177,14 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                     ref captures,
                 } = rvalue
                 {
-                    if !captures.is_empty() && !ctx.mutating_closures.contains(func_name.as_str())
+                    // Round 29: never for `let mut f`. A later `f = g` inside a
+                    // loop, or `setf(&mut f)`, changes the value after calls to
+                    // `f` were already lowered as direct calls to this lambda
+                    // (they kept running the old body). The indirect call reads
+                    // the same captures by reference, so only speed changes.
+                    if !*mutable
+                        && !captures.is_empty()
+                        && !ctx.mutating_closures.contains(func_name.as_str())
                     {
                         Some((func_name.clone(), captures.clone()))
                     } else {
@@ -13488,12 +13566,36 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 }),
                                 _ => None,
                             };
+                            // Round 29: a closure the place held was never
+                            // released (`*r = *q`, `*r = fn ..`: one env and its
+                            // captures leaked per store). Released once the new
+                            // value is in, when that value holds a reference of
+                            // its own (a read through a reference, a named
+                            // closure -- retained above -- or a fresh literal).
+                            let fn_old = match &pointee {
+                                Some(MirType::Function { .. })
+                                    if matches!(&val_op, Operand::Local(l) if ctx.owned_deref_temps.contains(&l.0))
+                                        || matches!(value, ast::Expr::Identifier { .. } | ast::Expr::Lambda { .. }) =>
+                                {
+                                    let o = ctx.alloc_local(None, pointee.clone().unwrap_or(MirType::I64), true);
+                                    ctx.emit(Instruction::Assign {
+                                        dest: o,
+                                        value: RValue::Deref { operand: ptr_op.clone() },
+                                    });
+                                    Some(o)
+                                }
+                                _ => None,
+                            };
                             ctx.emit(Instruction::StoreDeref {
                                 ptr: ptr_op,
                                 value: val_op.clone(),
                             });
                             if let Some(o) = old_value {
                                 ctx.emit(Instruction::Drop { local: o });
+                            }
+                            if let Some(o) = fn_old {
+                                ctx.emit(Instruction::Drop { local: o });
+                                ctx.dropped_locals.insert(o.0);
                             }
                             // Round 28: a value read through a reference
                             // (`*r = *r`, `*r = *q`) took a reference of its own,
@@ -15230,6 +15332,9 @@ fn lower_if(
     let cond_locals_mark = ctx.locals.len();
     let cond_partial_moved = ctx.partial_moved_locals.clone();
     let cond_op = lower_expr_to_operand(ctx, condition);
+    // Round 29: the condition's `&<expr>` bindings live for the condition only
+    // (a `while` condition runs once per iteration: `while rq(&p.q) > j`).
+    flush_hidden_borrows(ctx, cond_locals_mark);
     let cond_escaping = match &cond_op {
         Operand::Local(id) => Some(id.0),
         _ => None,
@@ -15342,6 +15447,9 @@ fn lower_while(ctx: &mut LoweringContext, condition: &ast::Expr, body: &ast::Blo
     let cond_locals_mark = ctx.locals.len();
     let cond_partial_moved = ctx.partial_moved_locals.clone();
     let cond_op = lower_expr_to_operand(ctx, condition);
+    // Round 29: the condition's `&<expr>` bindings live for the condition only
+    // (a `while` condition runs once per iteration: `while rq(&p.q) > j`).
+    flush_hidden_borrows(ctx, cond_locals_mark);
     let cond_escaping = match &cond_op {
         Operand::Local(id) => Some(id.0),
         _ => None,
@@ -28867,15 +28975,26 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     mutable: *mutable,
                 }
             } else {
-                // For non-identifier expressions, lower to a temp first,
-                // then take its address.
-                let inner_ty = infer_expr_type(ctx, inner);
-                let rvalue = lower_expr_to_rvalue(ctx, inner);
-                let temp = ctx.alloc_local(None, inner_ty, true);
-                ctx.emit(Instruction::Assign {
-                    dest: temp,
-                    value: rvalue,
-                });
+                // Round 29: a non-identifier operand (`&p.xs`, `&p.q`,
+                // `&f()`) is bound to a hidden `let` and its address taken, as
+                // if written `let t = p.xs; ra(&t)`. An unnamed temp here owned
+                // the retained field read with nothing releasing it, and a
+                // struct field read marked `p` as moved out (the whole `p`
+                // leaked); the `let` path owns, releases and un-marks them.
+                let span = inner.span();
+                let hidden = format!("__borrow_{}", ctx.locals.len());
+                lower_stmt(
+                    ctx,
+                    &ast::Stmt::Let {
+                        name: hidden.clone(),
+                        mutable: *mutable,
+                        ty: None,
+                        value: Some((**inner).clone()),
+                        pattern: None,
+                        span,
+                    },
+                );
+                let temp = find_local_by_name(ctx, &hidden).expect("internal: hidden borrow local not found");
                 RValue::AddrOf {
                     local: temp,
                     mutable: *mutable,

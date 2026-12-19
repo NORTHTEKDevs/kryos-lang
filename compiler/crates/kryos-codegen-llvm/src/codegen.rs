@@ -4501,14 +4501,19 @@ impl LlvmCodegen {
             }
             Instruction::ArcRetain { ptr } => {
                 // Stack-promoted arrays must not be retain'd (they are not refcounted).
+                // Round 29: through `operand_to_llvm`, so a local kept in a stack
+                // slot (address-taken: `bump(&mut h)` with `h` shared) is loaded;
+                // `%_N` was undefined for it and the LLVM build failed.
                 if !self.stackable_locals.contains(&ptr.0) {
-                    self.emit_line(&format!("  call void @kryos_arc_retain(ptr %_{})", ptr.0));
+                    let v = self.operand_to_llvm(&Operand::Local(*ptr), func);
+                    self.emit_line(&format!("  call void @kryos_arc_retain(ptr {v})"));
                 }
             }
             Instruction::ArcRelease { ptr } => {
                 // Stack-promoted arrays must not be release'd (they are stack memory).
                 if !self.stackable_locals.contains(&ptr.0) {
-                    self.emit_line(&format!("  call void @kryos_arc_release(ptr %_{})", ptr.0));
+                    let v = self.operand_to_llvm(&Operand::Local(*ptr), func);
+                    self.emit_line(&format!("  call void @kryos_arc_release(ptr {v})"));
                 }
             }
             Instruction::Drop { local } => {

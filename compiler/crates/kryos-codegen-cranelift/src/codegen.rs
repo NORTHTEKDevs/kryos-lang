@@ -4348,6 +4348,26 @@ fn translate_instruction<M: Module>(
             let ptr_val = translate_operand(ptr, builder, translator, module)?;
             let val = translate_operand(value, builder, translator, module)?;
             builder.ins().store(MemFlags::new(), val, ptr_val, 0);
+            // Round 29: the pointer may be an address-taken local's borrow slot
+            // (`r = &mut v; if c { *r = 7 }`). Its SSA variable was reloaded only
+            // after calls, so a later `v` read the stale value. Reload every
+            // borrowed local from its slot, as after a call.
+            let borrowed: Vec<(u32, cranelift_codegen::ir::StackSlot)> =
+                translator.borrow_slots.iter().map(|(&id, &slot)| (id, slot)).collect();
+            for (local_id, slot) in borrowed {
+                if let Some(&var) = translator.variables.get(&local_id) {
+                    let cl_ty = translator
+                        .mir_func
+                        .locals
+                        .iter()
+                        .find(|l| l.id.0 == local_id)
+                        .and_then(|l| mir_type_to_cl(&l.ty).ok().flatten())
+                        .unwrap_or(types::I64);
+                    let reloaded = builder.ins().stack_load(cl_ty, slot, 0);
+                    builder.def_var(var, reloaded);
+                    mirror_exc_slot(builder, translator, local_id, reloaded);
+                }
+            }
         }
         Instruction::Nop => {}
         Instruction::DebugLine(line) => {
