@@ -7082,7 +7082,8 @@ fn lower_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
         _ => None,
     };
     let outer_target = std::mem::replace(&mut ctx.concat_assign_target, assign_target);
-    let pool = global_hold_pool(ctx, stmt);
+    let mut pool = global_hold_pool(ctx, stmt);
+    pool.extend(map_default_holds(ctx, stmt));
     for h in &pool {
         ctx.current_instructions.push(Instruction::Assign {
             dest: h.holder,
@@ -7177,6 +7178,106 @@ fn global_hold_pool(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> Vec<GlobalHo
         .into_iter()
         .map(|(name, ty, share)| GlobalHold { name, holder: ctx.alloc_temp(ty), used: false, share })
         .collect()
+}
+
+/// `GlobalHold` name of a map-read default holder (no global has it).
+const MAP_DEFAULT_HOLD: &str = "\u{0}map-default";
+
+/// Round 23: the holders of `stmt`'s missing-key map reads. A read of a
+/// struct / enum / tuple map value for a missing key builds a fresh default
+/// (`__kryos_default_T`) but is a borrow like the present-key read, so a
+/// holder of the statement owns the default (see the IndexAccess lowering).
+/// One holder per index expression in the statement's own text (an `if`
+/// counts its conditions only, a `while` its condition, a `for` its iterable:
+/// their blocks' statements have holders of their own); a holder takes its
+/// type when a read uses it. A `while` condition runs once per iteration, so
+/// a read there releases what its holder still holds before taking the new
+/// default. Only when some map type in reach has such values.
+fn map_default_holds(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> Vec<GlobalHold> {
+    if !owned_value_maps_in_reach(ctx) {
+        return Vec::new();
+    }
+    let text = match stmt {
+        ast::Stmt::Let { .. }
+        | ast::Stmt::Assign { .. }
+        | ast::Stmt::Return { .. }
+        | ast::Stmt::Expr { .. }
+        | ast::Stmt::Throw { .. } => format!("{stmt:?}"),
+        ast::Stmt::If { condition, elif_clauses, .. } => {
+            let mut t = format!("{condition:?}");
+            for (c, _) in elif_clauses {
+                t.push_str(&format!("{c:?}"));
+            }
+            t
+        }
+        ast::Stmt::While { condition, .. } => format!("{condition:?}"),
+        ast::Stmt::For { iterable, .. } => format!("{iterable:?}"),
+        _ => return Vec::new(),
+    };
+    let n = text.matches("IndexAccess {").count();
+    if n == 0 {
+        return Vec::new();
+    }
+    // `share` is unused by a map-default holder; it marks one that is filled
+    // again on every iteration (a `while` condition) and releases first.
+    let again = matches!(stmt, ast::Stmt::While { .. });
+    (0..n)
+        .map(|_| GlobalHold {
+            name: MAP_DEFAULT_HOLD.to_string(),
+            holder: ctx.alloc_temp(MirType::I64),
+            used: false,
+            share: again,
+        })
+        .collect()
+}
+
+/// Does a local, a struct field, a function result or a global of the
+/// program have a map type (possibly nested) whose values are structs, enums
+/// or tuples?
+fn owned_value_maps_in_reach(ctx: &LoweringContext) -> bool {
+    fn has(ty: &MirType, depth: u32) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match ty {
+            MirType::Map { value, .. } => {
+                matches!(**value, MirType::Struct(_) | MirType::Enum(_) | MirType::Tuple(_)) || has(value, depth + 1)
+            }
+            MirType::Array(e, _) => has(e, depth + 1),
+            MirType::Tuple(es) => es.iter().any(|e| has(e, depth + 1)),
+            MirType::Shared(i) => has(i, depth + 1),
+            MirType::Ref { inner, .. } => has(inner, depth + 1),
+            _ => false,
+        }
+    }
+    ctx.locals.iter().any(|l| has(&l.ty, 0))
+        || ctx.struct_defs.values().any(|fs| fs.iter().any(|(_, t)| has(t, 0)))
+        || ctx.func_ret_types.values().any(|t| has(t, 0))
+        || ctx.mutable_globals.values().any(|(t, _)| has(t, 0))
+}
+
+/// Take an unused map-default holder of the innermost statement for a value
+/// of type `ty` (None when the statement has none left: the default then
+/// stays unreleased, the pre-round-23 behaviour). A holder filled once per
+/// iteration first releases the previous iteration's default (a no-op on the
+/// first, where it is still 0).
+fn take_map_default_hold(ctx: &mut LoweringContext, ty: &MirType) -> Option<LocalId> {
+    let (holder, again) = ctx.global_hold_pools.last_mut().and_then(|pool| {
+        let h = pool.iter_mut().find(|h| !h.used && h.name == MAP_DEFAULT_HOLD)?;
+        h.used = true;
+        Some((h.holder, h.share))
+    })?;
+    if let Some(l) = ctx.locals.iter_mut().find(|l| l.id == holder) {
+        l.ty = ty.clone();
+    }
+    // strip_escaping_tuple_drops: the holder owns the default it is handed.
+    if matches!(ty, MirType::Tuple(_)) {
+        ctx.owned_tuple_old_reads.insert(holder.0);
+    }
+    if again {
+        ctx.emit(Instruction::Drop { local: holder });
+    }
+    Some(holder)
 }
 
 /// Calls that read a heap-typed argument and neither store nor free it --
@@ -7596,13 +7697,14 @@ fn drop_join_block_temps(
         };
         // 1.4.1 round 9: a map lookup in a branch (the `got` arm of a struct
         // value read, `mk()["a"]["p"]`) only borrows the map; the release at
-        // the join still follows it on every path.
+        // the join still follows it on every path. Round 23: it only borrows
+        // its KEY too (`m[ks[0]].s`, `m["a" + t]` on a struct-valued map: the
+        // temporary key leaked once per read, and once per entry printed).
         let branch_lookup = |x: &Instruction| {
             matches!(x, Instruction::Assign { dest, value: RValue::Call { func, args } }
                 if *dest != id
                     && (is_map_get_fn(func) || func == "kryos_map_has" || func == "kryos_map_has_str")
-                    && matches!(args.first(), Some(Operand::Local(l)) if *l == id)
-                    && !args[1..].iter().any(|a| matches!(a, Operand::Local(l) if *l == id)))
+                    && args.iter().any(|a| matches!(a, Operand::Local(l) if *l == id)))
         };
         let elsewhere = sb.instructions[..inst_mark].iter().any(|x| instruction_mentions_local(x, id))
             || terminator_mentions_local(&sb.terminator, id)
@@ -28452,6 +28554,15 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                             dest: res,
                             value: RValue::Call { func: default_fn, args: Vec::new() },
                         });
+                        // Round 23: the default is a fresh value, while the read
+                        // stays a borrow on both paths (what every consumer of a
+                        // map read expects). A holder of the statement takes it
+                        // over and releases it at the statement's end and on
+                        // every early exit, like a held global read; before, it
+                        // leaked once per missing-key read.
+                        if let Some(holder) = take_map_default_hold(ctx, &val_ty) {
+                            ctx.emit(Instruction::Assign { dest: holder, value: RValue::Use(Operand::Local(res)) });
+                        }
                         ctx.finish_block(Terminator::Goto(join_bb), join_bb);
                         return RValue::Use(Operand::Local(res));
                     }

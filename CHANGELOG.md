@@ -272,6 +272,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   on that type leaked the nested arrays it read, on all three backends; the
   result was right. Pinned by the ownership-matrix rows
   `tools/ownership_matrix/extra/os_eq_ctr_first_*.kry`.
+- Verifier round 23: two leaks in reads of a map whose values are structs,
+  enums or tuples, on all three backends (the values were right). A key that
+  is a temporary string (`m[ks[0]]`, `m["a" + t]`) was never released, so
+  printing such a map (`to_string(m)`, `"{m}"`) leaked a string per entry.
+  Reading a missing key builds a default value, which was never released
+  (one value per read, also in a `while` condition, a `for` iterable and a
+  `match` subject). Pinned by the ownership-matrix rows
+  `tools/ownership_matrix/extra/os_map_tmpkey_read.kry` and
+  `os_map_missing_default.kry`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.
