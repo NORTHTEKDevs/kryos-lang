@@ -16184,3 +16184,26 @@ Clean-round count: restarts (round 24 had findings).
 Gate b50: 34 rc=0 + ALLDONE (zero_holes 1108 PASS 0 FAIL, cargo test rc=0); docs gates 3/3 rc=0; clippy rc=0; lint 0 findings.
 Commit: 1a38e164 (pushed)
 
+
+## 2026-12-18 - Verifier round 25 (fixes)
+
+Verifier round 25 (opus, report scratchpad/verify25/report.md): not clean. Two regressions from round 24 and two pre-existing findings; no double free, use-after-free or capability bypass (FREE_DIAG 0 everywhere). All four fixed:
+1. HIGH leak, regression: a field store through a `map<_, shared S>` entry (`sm["a"].c = 3`, `o.sm[k].c = 3`) followed by a read of the same map leaked the read (1 str per call locally; the whole map through a struct field). Root cause (traced with a temporary KRYOS_DBG_TEMPS print, removed): `instruction_mentions_local` fell through to `_ => true` for StoreDeref, so the store's `store_deref(*h = copy)` left in the next statement's start block made every candidate of that statement look used "elsewhere" in `drop_join_block_temps`, and its field read was never dropped. Round 24 exposed it by making shared reads branch (has/default diamond). Fix: StoreDeref, ActorSend, ActorStateLoad, ActorStateStore are matched exactly.
+2. HIGH crash, pre-existing: field store through a missing key where the map is an array element or a map entry (`os[0].m[k].s`, `mm[k]["x"].s`, `mm["o"][k + "y"].s`, `mm[k + "f"]["y" + k].s`) wrote through null. Fix: `map_place_coll` accepts an element / entry place with a simple index; `hoist_map_field_store_key` binds every computed index on the place, inner first (`bind_place_indices`), so the default fill applies at any depth (a nested store auto-creates the outer entry, measured).
+3. MEDIUM silent value change, regression: `m[f()].s = G` read G after f() (round 24 left identifier values in place). Fix: only literals stay in place; any other value is hoisted before the keys.
+4. MEDIUM leak, pre-existing residual: actor handler `self.m[k + "t"].w += ..` then a computed-key read leaked one str per message. Same root cause as 1 (ActorStateStore/Load read as mentioning every local); fixed by the same change.
+
+Ruling: match the four instruction variants exactly instead of special-casing shared stores -- a precise mention test can only confine a temp that truly has no other use; cost if wrong: none for soundness (a variant that mentioned a local through another field would be missed, but these four carry only the matched operands).
+Ruling: every computed index on a hoisted field-store place is bound, inner first, after the value (for `=`); the map and its simple indices are re-read after the keys run; cost if wrong: a key call that reassigns a GLOBAL used as a simple index or as the map itself on the same place sees the new global (same class as the round-24 hoist).
+Ruling: for `=` only a literal value stays in place; cost if wrong: one extra hidden local per such store.
+Ruling (RED evidence): the round-24 binary was rebuilt over, so the four new rows were not re-run RED; RED is the verifier's captured runs on the round-24 build (verify25/report.md: s3/s5/s6/s9/s11/s13, h2b, h3/h4, a6) plus my own pre-fix measurement of s6 (str_new 34 vs str_dealloc 24 at N=10, 64 vs 44 at N=20) and h4/h3 crashes (rc=139) on the round-24 build before the path hoist; the rows are built from those shapes; cost if wrong: a row that does not exercise its bug (each row's shapes are the verifier's failing ones).
+
+Pins (GREEN 3 legs each, ITERS 200; no count grows between N=100 and N=200):
+tools/ownership_matrix/extra/os_shared_store_then_read.kry (2400), os_map_place_nested_store.kry (6600), os_map_store_value_order.kry (4600: 23 per iteration with value-before-key; 26 with the round-24 order), os_actor_tmpkey_store_read.kry (2000).
+Verifier probes re-run (verify25 s3 s5 s6 s9 s11 s13, h2b, h3, h4, a6 all modes, new p25 modes 1-6 for order/coverage): live counts 0 or constant, FREE_DIAG 0, values agree on JIT/CL/LL (h3 mode 7 is an intended empty-array index panic; LL release prints no stack trace). OWN_MATRIX os_ rows: 17 PASS x 3 legs.
+Clean areas reported by the verifier: hoist value/key ownership on every value shape, throwing keys, map-read keys, compound ops, deep fields, exactly-once evaluation, `__kry_mk_*` user names, closures in key/value, self.m methods, tuple maps, globals, actor state; shared defaults held/pushed/returned/captured; 14 keys() escape shapes; map-literal holders of tuple/enum/shared/nested-map/Option values.
+Not a finding: two false "requires capabilities [all]" came from an old global kryos 1.2.0 on PATH (env.sh not sourced); the round-24 binary checks clean 25/25.
+Clean-round count: restarts (round 25 had findings).
+Gate b51: 34 rc=0 + ALLDONE (zero_holes 1108 PASS 0 FAIL, cargo test rc=0); docs gates 3/3 rc=0; clippy rc=0; lint 0 findings.
+Commit: 9f61a704 (pushed)
+
