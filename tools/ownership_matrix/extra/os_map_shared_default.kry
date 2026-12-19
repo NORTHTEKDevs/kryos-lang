@@ -1,0 +1,32 @@
+// Verifier round 24 (crash): reading a missing key of a `map<_, shared S>`
+// returned a null handle that the next field read dereferenced. It reads a
+// fresh `shared` default now, released at the end of the statement.
+struct Sh { c: i64, w: str }
+
+fn one(i: i64) -> i64 {
+    let mut sm: map<str, shared Sh> = {}
+    sm["a"] = shared(Sh { c: 1, w: "s" + to_string(i) })
+    let k = "z" + to_string(i)
+    let mut n = sm[k].c + len(sm[k + "q"].w) + sm["a"].c + len(sm["a"].w)
+    let s = sm[k]
+    n = n + s.c + len(s.w)
+    if sm[k].c == 0 {
+        n = n + 1
+    }
+    return n + len(sm)
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut t = 0
+    let mut n = 0
+    while n < it {
+        t = t + one(n % 7)
+        n = n + 1
+    }
+    println(t)
+}

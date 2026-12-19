@@ -7192,11 +7192,9 @@ const MAP_DEFAULT_HOLD: &str = "\u{0}map-default";
 /// their blocks' statements have holders of their own); a holder takes its
 /// type when a read uses it. A `while` condition runs once per iteration, so
 /// a read there releases what its holder still holds before taking the new
-/// default. Only when some map type in reach has such values.
+/// default. Only when some map type in reach has such values, or the
+/// statement holds a map literal (whose type nothing else names; round 24).
 fn map_default_holds(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> Vec<GlobalHold> {
-    if !owned_value_maps_in_reach(ctx) {
-        return Vec::new();
-    }
     let text = match stmt {
         ast::Stmt::Let { .. }
         | ast::Stmt::Assign { .. }
@@ -7215,7 +7213,7 @@ fn map_default_holds(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> Vec<GlobalH
         _ => return Vec::new(),
     };
     let n = text.matches("IndexAccess {").count();
-    if n == 0 {
+    if n == 0 || !(text.contains("MapLiteral {") || owned_value_maps_in_reach(ctx)) {
         return Vec::new();
     }
     // `share` is unused by a map-default holder; it marks one that is filled
@@ -7241,7 +7239,8 @@ fn owned_value_maps_in_reach(ctx: &LoweringContext) -> bool {
         }
         match ty {
             MirType::Map { value, .. } => {
-                matches!(**value, MirType::Struct(_) | MirType::Enum(_) | MirType::Tuple(_)) || has(value, depth + 1)
+                matches!(**value, MirType::Struct(_) | MirType::Enum(_) | MirType::Tuple(_) | MirType::Shared(_))
+                    || has(value, depth + 1)
             }
             MirType::Array(e, _) => has(e, depth + 1),
             MirType::Tuple(es) => es.iter().any(|e| has(e, depth + 1)),
@@ -8640,6 +8639,12 @@ fn drop_unescaped_str_temps_window(
                             // element references; consumed inline (`len(a + b)`)
                             // it leaked one array per execution (1.4.1).
                             || func == "kryos_array_concat_owned"
+                            // `keys(m)` is a fresh array of its own key
+                            // references; consumed inline (`len(keys(m))`,
+                            // `keys(m)[0]`) it leaked one per execution
+                            // (1.4.1 round 24). Bound to a name it was dropped.
+                            || func == "kryos_map_keys"
+                            || func == "kryos_map_keys_str"
                             || func == "__kry_pm_string_substring"
                             || func == "substr"
                             // A used `push` result holds the receiver retain
@@ -11654,6 +11659,19 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                     return;
                 }
             }
+            // `m[key].f = v` / `m[key].f op= v` with a computed key: the
+            // missing-key default insert below only runs for a key it can
+            // evaluate twice, so a computed key wrote through a null entry
+            // (segfault), and `op=` ran the key twice. Bind the key once
+            // (after the value for `=`, keeping value-before-place order).
+            if let Some(stmts) = hoist_map_field_store_key(ctx, target, op, value, *span) {
+                let block = ast::Stmt::Expr {
+                    expr: ast::Expr::Block { block: ast::Block { stmts, span: *span }, span: *span },
+                    span: *span,
+                };
+                lower_stmt_inner(ctx, &block);
+                return;
+            }
             // A write BELOW a struct / tuple actor state field (`self.p.n = v`,
             // `p.xs[0] = v`): the nested-store write-back stored the struct into
             // the actor state as a plain field of `self` -- at offset 0,
@@ -13403,17 +13421,12 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 root = inner.as_ref();
                             }
                             if let ast::Expr::IndexAccess { object: coll, index, span: ispan } = root {
-                                let simple = |e: &ast::Expr| {
-                                    matches!(
-                                        e,
-                                        ast::Expr::Identifier { .. }
-                                            | ast::Expr::StringLiteral { .. }
-                                            | ast::Expr::IntLiteral { .. }
-                                    )
-                                };
+                                // A field-path map (`o.m[k].f = v`) is a pure
+                                // place too; it wrote through null (round 24).
+                                // A computed key was bound to a local above.
                                 if let MirType::Map { value: vt, .. } = infer_expr_type(ctx, coll) {
-                                    if simple(coll)
-                                        && simple(index)
+                                    if map_place_coll(coll)
+                                        && simple_map_key(index)
                                         && matches!(*vt, MirType::Struct(_) | MirType::Tuple(_))
                                     {
                                         if let Some(dfn) = ensure_default_helper(ctx, &vt) {
@@ -25508,6 +25521,80 @@ fn same_pure_place(a: &ast::Expr, b: &ast::Expr) -> bool {
     }
 }
 
+/// A map key the field-store default insert may evaluate twice.
+fn simple_map_key(e: &ast::Expr) -> bool {
+    matches!(e, ast::Expr::Identifier { .. } | ast::Expr::StringLiteral { .. } | ast::Expr::IntLiteral { .. })
+}
+
+/// A map named by a variable or a field path of one (`m`, `o.m`, `o.p.m`).
+fn map_place_coll(e: &ast::Expr) -> bool {
+    match e {
+        ast::Expr::Identifier { .. } => true,
+        ast::Expr::FieldAccess { object, .. } => map_place_coll(object),
+        _ => false,
+    }
+}
+
+/// `target` with the key of its root map read replaced by `key`.
+fn with_map_key(e: &ast::Expr, key: &ast::Expr) -> ast::Expr {
+    match e {
+        ast::Expr::FieldAccess { object, field, span } => ast::Expr::FieldAccess {
+            object: Box::new(with_map_key(object, key)),
+            field: field.clone(),
+            span: *span,
+        },
+        ast::Expr::IndexAccess { object, span, .. } => ast::Expr::IndexAccess {
+            object: object.clone(),
+            index: Box::new(key.clone()),
+            span: *span,
+        },
+        other => other.clone(),
+    }
+}
+
+/// `m[key].f (op)= v` with a computed key (round 24): the statements
+/// `let v' = v  let k' = key  m[k'].f = v'` (`op=` keeps `v` in place), or
+/// None when the target is not a field store through a map read.
+fn hoist_map_field_store_key(
+    ctx: &mut LoweringContext,
+    target: &ast::Expr,
+    op: &ast::AssignOp,
+    value: &ast::Expr,
+    span: kryos_errors::Span,
+) -> Option<Vec<ast::Stmt>> {
+    let ast::Expr::FieldAccess { object, .. } = target else { return None };
+    let mut root = object.as_ref();
+    while let ast::Expr::FieldAccess { object: inner, .. } = root {
+        root = inner.as_ref();
+    }
+    let ast::Expr::IndexAccess { object: coll, index, .. } = root else { return None };
+    if simple_map_key(index) || !map_place_coll(coll) || !matches!(infer_expr_type(ctx, coll), MirType::Map { .. }) {
+        return None;
+    }
+    let n = ctx.next_local;
+    let mk_let = |name: &str, v: ast::Expr| ast::Stmt::Let {
+        name: name.to_string(),
+        mutable: false,
+        ty: None,
+        value: Some(v),
+        pattern: None,
+        span,
+    };
+    let ident = |name: &str| ast::Expr::Identifier { name: name.to_string(), span };
+    let mut stmts = Vec::new();
+    let stored = if matches!(op, ast::AssignOp::Assign) && !simple_map_key(value) {
+        let v = format!("__kry_mk_v{n}");
+        stmts.push(mk_let(&v, value.clone()));
+        ident(&v)
+    } else {
+        value.clone()
+    };
+    let k = format!("__kry_mk_k{n}");
+    stmts.push(mk_let(&k, (**index).clone()));
+    stmts.push(ast::Stmt::Assign { target: with_map_key(target, &ident(&k)), op: *op, value: stored, span });
+    Some(stmts)
+}
+
 /// Prefix of the snapshot locals `eval_order_rewrite` introduces.
 const EVAL_ORDER_PREFIX: &str = "__kry_eo_";
 
@@ -28517,8 +28604,10 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 // dereferenced. Read a fresh default value instead
                 // (`__kryos_default_<T>`: "" / [] / {} / 0 fields, an enum's
                 // payload-free variant such as `None`).
+                // A `shared` value read null the same way (round 24): its
+                // default is a fresh `shared` of the payload's default.
                 let val_ty = (**value).clone();
-                if matches!(val_ty, MirType::Struct(_) | MirType::Enum(_) | MirType::Tuple(_)) {
+                if matches!(val_ty, MirType::Struct(_) | MirType::Enum(_) | MirType::Tuple(_) | MirType::Shared(_)) {
                     if let Some(default_fn) = ensure_default_helper(ctx, &val_ty) {
                         let has_fn = if idx_ty == MirType::Str {
                             "kryos_map_has_str"
@@ -34536,6 +34625,10 @@ fn default_value_expr(ctx: &LoweringContext, ty: &MirType, depth: u32) -> Option
                 }
             }
         }
+        MirType::Shared(inner) => ast::Expr::SharedExpr {
+            inner: Box::new(default_value_expr(ctx, inner, depth + 1)?),
+            span,
+        },
         _ => return None,
     })
 }

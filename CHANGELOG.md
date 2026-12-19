@@ -281,6 +281,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `match` subject). Pinned by the ownership-matrix rows
   `tools/ownership_matrix/extra/os_map_tmpkey_read.kry` and
   `os_map_missing_default.kry`.
+- Verifier round 24: two crashes and two leaks around maps, on all three
+  backends. A field store through a missing key with a computed key
+  (`m[k + "b"].s = 5`), or through a map held in a struct field
+  (`o.m[k].s = 4`), wrote through a null entry and crashed; it now inserts the
+  default entry first, as a named key always did. `m[f()].s += v` evaluated
+  `f()` twice; it now runs once. Reading a missing key of a
+  `map<_, shared S>` crashed; it now reads a fresh `shared` default. A
+  `keys(m)` result used without a name (`len(keys(m))`, `keys(m)[0]`) leaked
+  one array per use, and a missing-key read on a struct-valued map literal
+  (`{"a": R {..}}[k].s`) leaked its default. Pinned by the ownership-matrix
+  rows `tools/ownership_matrix/extra/os_map_field_store_tmpkey.kry`,
+  `os_map_shared_default.kry`, `os_keys_tmp.kry` and
+  `os_map_literal_default.kry`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.

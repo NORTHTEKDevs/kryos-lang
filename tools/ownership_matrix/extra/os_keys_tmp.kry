@@ -1,0 +1,28 @@
+// Verifier round 24 (leak): `keys(m)` used without a name (`len(keys(m))`,
+// `keys(m)[0]`, `m[keys(m)[0]]`, `keys(m) + [..]`) leaked one array per
+// evaluation; bound to a `let` it was released.
+fn one(i: i64) -> i64 {
+    let mut sm: map<str, str> = {}
+    sm["a" + to_string(i)] = "xy"
+    let mut im: map<i64, i64> = {}
+    im[i] = 2
+    let mut n = len(keys(sm)) + len(keys(sm)[0]) + keys(im)[0] + len(sm[keys(sm)[0]])
+    let k = keys(sm)[0]
+    n = n + len(k) + len(keys(sm) + ["b", "c"]) + len(keys(im) + [5])
+    return n
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut t = 0
+    let mut n = 0
+    while n < it {
+        t = t + one(n % 7)
+        n = n + 1
+    }
+    println(t)
+}
