@@ -9678,8 +9678,8 @@ fn fn_value_owned(ctx: &LoweringContext, e: &ast::Expr) -> bool {
 /// path hands the slot an owned value and the slot is an owned temporary for
 /// every consumer (ownership round B, OB-1: a mixed `if c { mk() } else
 /// { arr[0] }` slot was owned on one path only; a literal consumer took the
-/// element without a reference and freed it twice). A map read is left out:
-/// a missing key reads a fresh default.
+/// element without a reference and freed it twice). A map read counts too
+/// (round 26; see `is_value_read`).
 /// `t.0` on a tuple value: a str / array / map / closure element read is
 /// retained by the FieldAccess lowering itself, so the reader already owns it.
 fn is_tuple_elem_read(ctx: &mut LoweringContext, e: &ast::Expr) -> bool {
@@ -9692,7 +9692,13 @@ fn is_value_read(ctx: &LoweringContext, e: &ast::Expr) -> bool {
     }
     match e {
         ast::Expr::FieldAccess { .. } => !is_variant_expr(ctx, e),
-        ast::Expr::IndexAccess { object, .. } => matches!(named_place_ty(ctx, object), Some(MirType::Array(..))),
+        // Round 26: a map read too. Left out, `m[k] = if c { p } else
+        // { m["a"] }` shared the `p` arm into a slot nothing dropped (the
+        // map arm borrowed). A missing key's default has its own statement
+        // holder (round 23), so sharing it into the slot is balanced.
+        ast::Expr::IndexAccess { object, .. } => {
+            matches!(named_place_ty(ctx, object), Some(MirType::Array(..) | MirType::Map { .. }))
+        }
         _ => false,
     }
 }
@@ -9701,6 +9707,14 @@ fn is_value_read(ctx: &LoweringContext, e: &ast::Expr) -> bool {
 /// from the locals and the struct definitions; None for anything else.
 fn named_place_ty(ctx: &LoweringContext, e: &ast::Expr) -> Option<MirType> {
     match e {
+        // Round 26: an actor handler's `self` is the actor's state (its
+        // `self.m["a"]` arm was a borrowed join tail, leaking the other arm).
+        ast::Expr::Identifier { name, .. }
+            if name == "self"
+                && ctx.current_actor.as_ref().is_some_and(|a| ctx.struct_defs.contains_key(a.as_str())) =>
+        {
+            ctx.current_actor.clone().map(MirType::Struct)
+        }
         ast::Expr::Identifier { name, .. } => match visible_local(ctx, name) {
             Some(l) => Some(l.ty.clone()),
             None => ctx.mutable_globals.get(name.as_str()).map(|(t, _)| t.clone()),
@@ -13378,12 +13392,52 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                         } else if let ast::Expr::Deref { inner, .. } = target {
                             // Deref assignment: *ptr = value → store through pointer.
                             let ptr_op = lower_expr_to_operand(ctx, inner);
+                            let pointee = match infer_expr_type(ctx, inner) {
+                                MirType::Ref { inner: pt, mutable: true } => Some(*pt),
+                                _ => None,
+                            };
+                            // Round 26: the place belongs to the caller, which may
+                            // write through it later (`p.xs[0] = 77`), so a struct /
+                            // tuple / array read out of a named place is stored as
+                            // its own copy (the A20 value rule for a written
+                            // holder). As a share the caller's write reached the
+                            // source (JIT / CL: the whole struct; LL: its arrays).
+                            let copied;
+                            let value = match &pointee {
+                                Some(pt)
+                                    if vcopy_ty(ctx, pt)
+                                        && matches!(
+                                            value,
+                                            ast::Expr::Identifier { .. }
+                                                | ast::Expr::FieldAccess { .. }
+                                                | ast::Expr::IndexAccess { .. }
+                                        )
+                                        && !is_variant_expr(ctx, value) =>
+                                {
+                                    copied = vcopy_wrap(ctx, value.clone(), pt);
+                                    &copied
+                                }
+                                _ => value,
+                            };
                             // Ownership round U (F5): the place `*r` names
                             // becomes one more owner of a named value
                             // (`*r = q`); as an alias both freed it.
                             let partial_before = ctx.partial_moved_locals.clone();
                             let val_op = lower_expr_to_operand(ctx, value);
                             own_named_value(ctx, value, &val_op, &partial_before);
+                            // Round 26: the struct / enum / tuple the place held
+                            // before is the place's own and was never released (one
+                            // leaked per store). Read it before the store, drop it
+                            // after; a new value that is the same one (`*r = *r`)
+                            // took its own reference above.
+                            let old_value = pointee.as_ref().filter(|pt| is_owned_value_ty(ctx, pt)).map(|pt| {
+                                let o = ctx.alloc_local(None, pt.clone(), true);
+                                ctx.emit(Instruction::Assign {
+                                    dest: o,
+                                    value: RValue::Deref { operand: ptr_op.clone() },
+                                });
+                                o
+                            });
                             // The place's OLD str / array / map is released once the
                             // new value is in (unless it is the same handle): through
                             // `r: &mut str`, `*r = "v" + ..` leaked every value the
@@ -13405,6 +13459,9 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 ptr: ptr_op,
                                 value: val_op.clone(),
                             });
+                            if let Some(o) = old_value {
+                                ctx.emit(Instruction::Drop { local: o });
+                            }
                             if let Some((o, rf)) = old {
                                 let sink = ctx.alloc_temp(MirType::I64);
                                 ctx.emit(Instruction::Assign {
@@ -13428,52 +13485,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             while let ast::Expr::FieldAccess { object: inner, .. } = root {
                                 root = inner.as_ref();
                             }
-                            if let ast::Expr::IndexAccess { object: coll, index, span: ispan } = root {
-                                // A field-path map (`o.m[k].f = v`) is a pure
-                                // place too; it wrote through null (round 24).
-                                // A computed key was bound to a local above.
-                                if let MirType::Map { value: vt, .. } = infer_expr_type(ctx, coll) {
-                                    if map_place_coll(coll)
-                                        && simple_map_key(index)
-                                        && matches!(*vt, MirType::Struct(_) | MirType::Tuple(_))
-                                    {
-                                        if let Some(dfn) = ensure_default_helper(ctx, &vt) {
-                                            let sp = *ispan;
-                                            let fill = ast::Stmt::If {
-                                                condition: ast::Expr::UnaryOp {
-                                                    op: ast::UnOp::Not,
-                                                    operand: Box::new(ast::Expr::FnCall {
-                                                        callee: Box::new(ast::Expr::Identifier {
-                                                            name: "contains".to_string(),
-                                                            span: sp,
-                                                        }),
-                                                        args: vec![(**coll).clone(), (**index).clone()],
-                                                        span: sp,
-                                                    }),
-                                                    span: sp,
-                                                },
-                                                then_block: ast::Block {
-                                                    stmts: vec![ast::Stmt::Assign {
-                                                        target: root.clone(),
-                                                        op: ast::AssignOp::Assign,
-                                                        value: ast::Expr::FnCall {
-                                                            callee: Box::new(ast::Expr::Identifier { name: dfn, span: sp }),
-                                                            args: Vec::new(),
-                                                            span: sp,
-                                                        },
-                                                        span: sp,
-                                                    }],
-                                                    span: sp,
-                                                },
-                                                elif_clauses: Vec::new(),
-                                                else_block: None,
-                                                span: sp,
-                                            };
-                                            lower_stmt(ctx, &fill);
-                                        }
-                                    }
-                                }
-                            }
+                            fill_missing_map_entries(ctx, root);
                             let partial_before_val = ctx.partial_moved_locals.clone();
                             let val_op = lower_expr_to_operand(ctx, value);
                             // A struct/enum/tuple FIELD read marks its source
@@ -25547,6 +25559,66 @@ fn map_place_coll(e: &ast::Expr) -> bool {
     }
 }
 
+/// Whether the place `e` indexes a map anywhere on its path.
+fn place_reads_map(ctx: &mut LoweringContext, e: &ast::Expr) -> bool {
+    match e {
+        ast::Expr::FieldAccess { object, .. } => place_reads_map(ctx, object),
+        ast::Expr::IndexAccess { object, .. } => {
+            matches!(infer_expr_type(ctx, object), MirType::Map { .. }) || place_reads_map(ctx, object)
+        }
+        _ => false,
+    }
+}
+
+/// Before a field store below the entry `root` (`m[k].f = v`): insert the
+/// value type's default for a missing key, as `m[k] = default` would, since
+/// the store wrote through a null entry. Only for a pure place (neither the
+/// map nor the key is evaluated twice). Round 26: an entry below a field of
+/// another missing entry (`m["a"].m["i"].s = 4`) is filled after that outer
+/// entry, which it read through null.
+fn fill_missing_map_entries(ctx: &mut LoweringContext, root: &ast::Expr) {
+    let ast::Expr::IndexAccess { object: coll, index, span: ispan } = root else { return };
+    let mut outer = coll.as_ref();
+    while let ast::Expr::FieldAccess { object: inner, .. } = outer {
+        outer = inner.as_ref();
+    }
+    fill_missing_map_entries(ctx, outer);
+    let MirType::Map { value: vt, .. } = infer_expr_type(ctx, coll) else { return };
+    if !(map_place_coll(coll) && simple_map_key(index) && matches!(*vt, MirType::Struct(_) | MirType::Tuple(_))) {
+        return;
+    }
+    let Some(dfn) = ensure_default_helper(ctx, &vt) else { return };
+    let sp = *ispan;
+    let fill = ast::Stmt::If {
+        condition: ast::Expr::UnaryOp {
+            op: ast::UnOp::Not,
+            operand: Box::new(ast::Expr::FnCall {
+                callee: Box::new(ast::Expr::Identifier { name: "contains".to_string(), span: sp }),
+                args: vec![(**coll).clone(), (**index).clone()],
+                span: sp,
+            }),
+            span: sp,
+        },
+        then_block: ast::Block {
+            stmts: vec![ast::Stmt::Assign {
+                target: root.clone(),
+                op: ast::AssignOp::Assign,
+                value: ast::Expr::FnCall {
+                    callee: Box::new(ast::Expr::Identifier { name: dfn, span: sp }),
+                    args: Vec::new(),
+                    span: sp,
+                },
+                span: sp,
+            }],
+            span: sp,
+        },
+        elif_clauses: Vec::new(),
+        else_block: None,
+        span: sp,
+    };
+    lower_stmt(ctx, &fill);
+}
+
 /// The place `e` with every computed index bound, in evaluation order (the
 /// inner one first), to a `let __kry_mk_k{n}_{j}` pushed onto `lets`; None
 /// when the place does not start at a variable.
@@ -25576,7 +25648,10 @@ fn bind_place_indices(e: &ast::Expr, n: u32, lets: &mut Vec<(String, ast::Expr)>
 /// `m[key].f (op)= v` with a computed index on the place (round 24; round 25:
 /// any index on the path, `mm[a][b].f`, `os[i + 1].m[k].f`): the statements
 /// `let v' = v  let k' = key ..  m[k'].f = v'` (`op=` keeps `v` in place), or
-/// None when the target is not a field store through a map read.
+/// None when the target is not a field store through a map read. Round 26:
+/// an `op=` place with a map read anywhere on its path (`m[f()] += 1`,
+/// `m[k].ns[g()] += 1`, `m[k].xs[g()].s += 1`) re-evaluated its indices on
+/// the write-back; its keys are bound once too (`k' ..  place op= v`).
 fn hoist_map_field_store_key(
     ctx: &mut LoweringContext,
     target: &ast::Expr,
@@ -25584,14 +25659,19 @@ fn hoist_map_field_store_key(
     value: &ast::Expr,
     span: kryos_errors::Span,
 ) -> Option<Vec<ast::Stmt>> {
-    let ast::Expr::FieldAccess { object, .. } = target else { return None };
-    let mut root = object.as_ref();
-    while let ast::Expr::FieldAccess { object: inner, .. } = root {
-        root = inner.as_ref();
-    }
-    let ast::Expr::IndexAccess { object: coll, .. } = root else { return None };
-    if map_place_coll(root) || !matches!(infer_expr_type(ctx, coll), MirType::Map { .. }) {
-        return None;
+    let compound_through_map = !matches!(op, ast::AssignOp::Assign)
+        && !map_place_coll(target)
+        && place_reads_map(ctx, target);
+    if !compound_through_map {
+        let ast::Expr::FieldAccess { object, .. } = target else { return None };
+        let mut root = object.as_ref();
+        while let ast::Expr::FieldAccess { object: inner, .. } = root {
+            root = inner.as_ref();
+        }
+        let ast::Expr::IndexAccess { object: coll, .. } = root else { return None };
+        if map_place_coll(root) || !matches!(infer_expr_type(ctx, coll), MirType::Map { .. }) {
+            return None;
+        }
     }
     let n = ctx.next_local;
     let mut keys = Vec::new();
@@ -34662,6 +34742,41 @@ fn default_value_expr(ctx: &LoweringContext, ty: &MirType, depth: u32) -> Option
         }
         MirType::Shared(inner) => ast::Expr::SharedExpr {
             inner: Box::new(default_value_expr(ctx, inner, depth + 1)?),
+            span,
+        },
+        // Round 26: a function field had no default, so `hm[k].n = 3` on a
+        // missing key of a struct holding one wrote through null. Its default
+        // is a function that panics like a call through the null function
+        // value a missing-key read already yields.
+        MirType::Function { params, ret } => ast::Expr::Lambda {
+            params: params
+                .iter()
+                .enumerate()
+                .map(|(i, p)| ast::Param {
+                    name: format!("__kry_dflt_a{i}"),
+                    ty: Some(mir_type_to_type_expr_spanned(p, span)),
+                    default: None,
+                    span,
+                })
+                .collect(),
+            ret_ty: (!matches!(**ret, MirType::Void)).then(|| mir_type_to_type_expr_spanned(ret, span)),
+            body: Box::new(ast::Expr::Block {
+                block: ast::Block {
+                    stmts: vec![ast::Stmt::Expr {
+                        expr: ast::Expr::FnCall {
+                            callee: Box::new(ast::Expr::Identifier { name: "panic".to_string(), span }),
+                            args: vec![ast::Expr::StringLiteral {
+                                value: "call through a null function value".to_string(),
+                                span,
+                            }],
+                            span,
+                        },
+                        span,
+                    }],
+                    span,
+                },
+                span,
+            }),
             span,
         },
         _ => return None,

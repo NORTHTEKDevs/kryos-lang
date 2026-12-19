@@ -1074,35 +1074,61 @@ fn release_overwritten_fields(
     };
     let mut next_local = func.locals.iter().map(|l| l.id.0).max().unwrap_or(0) + 1;
     let mut new_locals: Vec<MirLocal> = Vec::new();
+    // An element getter whose result a field store writes through (`*S`).
+    let getter = |f: &str| matches!(f, "kryos_map_get" | "kryos_map_get_str" | "kryos_array_get");
     for bi in 0..func.blocks.len() {
-        let mut hits: Vec<(usize, LocalId, String, MirType)> = Vec::new();
+        // (index, object, field, field type, the read that produced a `*S` object)
+        type Reread = Option<(RValue, MirType)>;
+        let mut hits: Vec<(usize, LocalId, String, MirType, Reread)> = Vec::new();
         for (ii, inst) in func.blocks[bi].instructions.iter().enumerate() {
             // 1.4.1 round 11: an actor handler replacing a `shared` state field
             // (`self.h = h`) never released the handle the state held.
             if let Instruction::ActorStateStore { value: Operand::Local(v), .. } = inst {
                 if let Some(fty @ MirType::Shared(_)) = local_ty(&func.locals, *v) {
-                    hits.push((ii, *v, String::new(), fty));
+                    hits.push((ii, *v, String::new(), fty, None));
                 }
                 continue;
             }
             let Instruction::StoreField { object: Operand::Local(o), field, .. } = inst else {
                 continue;
             };
-            let Some(MirType::Struct(sname)) = local_ty(&func.locals, *o) else { continue };
+            // Round 26: a store into a map entry / array element (`hm[k].h =
+            // sh`) writes through the `*S` the getter returned; the old handle
+            // is read from the same getter's result as an `S` (a field read
+            // through `*S` is not a MIR shape the backends take).
+            let (sname, reread) = match local_ty(&func.locals, *o) {
+                Some(MirType::Struct(s)) => (s, None),
+                Some(MirType::Ptr(inner)) => {
+                    let MirType::Struct(s) = *inner else { continue };
+                    // The element read (`xs[0]`) or entry getter that produced it.
+                    let def = func.blocks[bi].instructions[..ii].iter().rev().find_map(|i| match i {
+                        Instruction::Assign { dest, value: v @ RValue::Call { func: f, .. } }
+                            if dest == o && getter(f) =>
+                        {
+                            Some(v.clone())
+                        }
+                        Instruction::Assign { dest, value: v @ RValue::Index { .. } } if dest == o => Some(v.clone()),
+                        _ => None,
+                    });
+                    let Some(v) = def else { continue };
+                    (s.clone(), Some((v, MirType::Struct(s))))
+                }
+                _ => continue,
+            };
             let Some(defs) = struct_defs.get(&sname) else { continue };
             let Some((_, fty @ MirType::Shared(_))) = defs.iter().find(|(n, _)| n == field) else {
                 continue;
             };
-            hits.push((ii, *o, field.clone(), fty.clone()));
+            hits.push((ii, *o, field.clone(), fty.clone(), reread));
         }
         if hits.is_empty() {
             continue;
         }
         let old = std::mem::take(&mut func.blocks[bi].instructions);
-        let mut out: Vec<Instruction> = Vec::with_capacity(old.len() + hits.len() * 2);
+        let mut out: Vec<Instruction> = Vec::with_capacity(old.len() + hits.len() * 3);
         for (ii, inst) in old.into_iter().enumerate() {
             let hit = hits.iter().find(|h| h.0 == ii);
-            if let Some((_, o, field, fty)) = hit {
+            if let Some((_, o, field, fty, reread)) = hit {
                 let tmp = LocalId(next_local);
                 next_local += 1;
                 new_locals.push(MirLocal { id: tmp, name: None, ty: fty.clone(), mutable: false });
@@ -1111,6 +1137,15 @@ fn release_overwritten_fields(
                         dest: tmp,
                         state_ptr: *state_ptr,
                         field_offset: *field_offset,
+                    });
+                } else if let Some((v, sty)) = reread {
+                    let entry = LocalId(next_local);
+                    next_local += 1;
+                    new_locals.push(MirLocal { id: entry, name: None, ty: sty.clone(), mutable: false });
+                    out.push(Instruction::Assign { dest: entry, value: v.clone() });
+                    out.push(Instruction::Assign {
+                        dest: tmp,
+                        value: RValue::Field { object: Operand::Local(entry), field: field.clone() },
                     });
                 } else {
                     out.push(Instruction::Assign {

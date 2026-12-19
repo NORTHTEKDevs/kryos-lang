@@ -1,0 +1,42 @@
+// expect-out: 11 20 C=1 | 11 20 C=1 | x! y C=1 | 11 20 C=1 | 2 C=1 | k=1 1
+// free-diag: 1
+// Verifier round 26: a compound op through a map read (`m["a"].xs[nx()].s
+// += 1`, `m["a"].ns[nx()] += 1`, `m[f()] += 1`) evaluated its indices again
+// for the write-back: it read one element and wrote another (or the key ran
+// twice).
+struct In { s: i64, w: str }
+struct R { s: i64, xs: [In], ns: [i64] }
+let mut C = 0
+fn nx() -> i64 {
+    C = C + 1
+    return C - 1
+}
+let mut KC = 0
+fn kk() -> str {
+    KC = KC + 1
+    return "a"
+}
+fn mk() -> R {
+    return R { s: 0, xs: [In { s: 10, w: "x" }, In { s: 20, w: "y" }], ns: [10, 20] }
+}
+fn main() {
+    let mut m: map<str, R> = {"a": mk()}
+    m["a"].xs[nx()].s += 1
+    println("{m["a"].xs[0].s} {m["a"].xs[1].s} C={C}")
+    C = 0
+    m["a"].ns[nx()] += 1
+    println("{m["a"].ns[0]} {m["a"].ns[1]} C={C}")
+    C = 0
+    m["a"].xs[nx()].w += "!"
+    println("{m["a"].xs[0].w} {m["a"].xs[1].w} C={C}")
+    C = 0
+    let mut mm: map<str, [In]> = {"a": [In { s: 10, w: "x" }, In { s: 20, w: "y" }]}
+    mm["a"][nx()].s += 1
+    println("{mm["a"][0].s} {mm["a"][1].s} C={C}")
+    C = 0
+    let mut cnt: map<str, i64> = {"a": 1}
+    cnt[kk()] += 1
+    println("{cnt["a"]} C={KC}")
+    m[kk()].xs[nx()].s += 1
+    println("k={KC - 1} {len(m)}")
+}

@@ -237,8 +237,13 @@ pub extern "C" fn kryos_map_insert_str(map: i64, key: i64, value: i64) {
                 // goes out of scope, which left the stored key dangling and
                 // made every subsequent lookup miss (word-count / group-by
                 // pattern silently returned empty).
+                // A null key is "" (round 26: it was dereferenced).
                 let ks = key as *const crate::string::KryosString;
-                entry.key = crate::string::kryos_string_new((*ks).data, (*ks).len) as i64;
+                entry.key = if ks.is_null() {
+                    crate::string::kryos_string_new(std::ptr::null(), 0) as i64
+                } else {
+                    crate::string::kryos_string_new((*ks).data, (*ks).len) as i64
+                };
                 entry.value = value;
                 entry.occupied = true;
                 (*header).len += 1;

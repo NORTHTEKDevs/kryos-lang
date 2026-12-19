@@ -308,6 +308,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `tools/ownership_matrix/extra/os_shared_store_then_read.kry`,
   `os_map_place_nested_store.kry`, `os_map_store_value_order.kry` and
   `os_actor_tmpkey_store_read.kry`.
+- Verifier round 26: a field store through a missing entry of a map that is
+  itself a missing entry (`mm[k]["x"].s = 3` with `k` absent) fills the outer
+  entry first instead of crashing, and a missing entry whose struct has a
+  function field gets a default that panics when called (`call through a null
+  function value`) instead of a null pointer. A map with an empty `str` key
+  read through a default `str` (a null handle) hashed it apart from `""` and
+  could crash on insert. A compound assignment through a map place
+  (`m[f()].s += v`, `m[f()][g()] += v`) ran each key expression twice; it now
+  runs it once, keys before the value. `*r = s` with `r: &mut S` shared `s`
+  instead of copying it and never released the old struct. A store into a
+  `shared` field of a map entry or array element (`m["a"].h = sh`,
+  `hs[0].h = sh`) leaked the old handle, and an `if` / `match` that joined a
+  map read with another value (`p = if c { m["a"] } else { p }`, also on
+  `self.m[k]` in an actor handler) leaked one struct per evaluation. Pinned by
+  `tests/zero_holes/map_missing_str_default_key.kry`,
+  `map_field_store_missing_outer.kry` and `map_compound_index_once.kry` and the
+  ownership-matrix rows `tools/ownership_matrix/extra/os_store_deref_struct_copy.kry`,
+  `os_map_entry_shared_field_store.kry`, `os_join_map_read_arm.kry` and
+  `os_actor_join_map_read_arm.kry`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.

@@ -1,0 +1,41 @@
+// expect-out: 4 4 3 0 1 | 3
+// free-diag: 1
+// Verifier round 26: a field store through a missing map entry wrote through
+// null when the entry was a map field of another missing entry
+// (`m["a"].m["i"].s = 4`, also with computed keys and in an actor) or when
+// the entry's struct held a function field (it had no default).
+use std::chan::{Channel, new_channel, send_val, receive}
+
+struct In { s: i64, w: str }
+struct R { s: i64, w: str, r: In, m: map<str, In> }
+struct H { f: fn(i64) -> i64, n: i64 }
+
+actor Ac {
+    mm: map<str, map<str, R>>
+    fn put(self, k: str, reply: Channel) {
+        self.mm[k + "a"]["x" + k].m[k].w += "q"
+        self.mm[k + "a"]["x" + k].m[k].w += "q"
+        send_val(reply, len(self.mm[k + "a"]["x" + k].m[k].w) + len(self.mm[k + "a"]))
+    }
+}
+
+@capabilities(all)
+fn main() {
+    let k = "k" + to_string(1)
+    let mut m: map<str, R> = {}
+    m["a"].m["i"].s = 4
+    let mut m2: map<str, R> = {}
+    m2[k + "x"].m[k + "i"].s = 4
+    let mut hm: map<str, H> = {}
+    hm["a"].n = 3
+    let h = hm["a"]
+    let mut rm: map<str, R> = {}
+    rm["z"].r.s = 0
+    let a = m["a"].m["i"].s
+    let b = m2[k + "x"].m[k + "i"].s
+    println("{a} {b} {h.n} {rm["z"].r.s} {len(m)}")
+    let ac = Ac()
+    let reply = new_channel()
+    ac.put(k, reply)
+    println(receive(reply))
+}
