@@ -4553,21 +4553,26 @@ fn keep_closures_passed_to_escaping_params(functions: &mut [MirFunction]) {
                 };
                 let mut escapes = false;
                 'scan: for b in &f.blocks {
+                    // Rounds 29/30: references the callee took of the
+                    // parameter itself (`kryos_fn_retain(g)`) earlier in this
+                    // block and not yet spent. A store, literal or `return`
+                    // of `g` that spends one holds its own reference, so the
+                    // caller keeps its release (`*r = g`, `*r = g; return g`,
+                    // `return H { f: g }` leaked `g` on every call).
+                    let mut avail = 0usize;
                     for (j, inst) in b.instructions.iter().enumerate() {
                         match inst {
-                            Instruction::Drop { .. } | Instruction::DropIfNe { .. } => {}
+                            Instruction::Drop { local } => {
+                                if *local == id {
+                                    avail = avail.saturating_sub(1);
+                                }
+                            }
+                            Instruction::DropIfNe { .. } => {}
                             Instruction::Assign { dest, value: RValue::Use(Operand::Local(s)) }
                                 if *s == id && *dest != id && retained_copy(&b.instructions, j, *dest) => {}
-                            // Round 29: `*r = g` retains `g` first in the same
-                            // block, so the place holds its own reference and
-                            // the caller keeps its release (an untaken
-                            // `named(&mut f, g)` leaked `g` every time).
-                            Instruction::StoreDeref { value: Operand::Local(v), .. }
-                                if *v == id
-                                    && b.instructions[..j].iter().any(|k| matches!(k,
-                                        Instruction::Assign { value: RValue::Call { func, args }, .. }
-                                            if func == "kryos_fn_retain"
-                                                && matches!(args.as_slice(), [Operand::Local(x)] if *x == id))) => {}
+                            // A closure literal retains every function value
+                            // it captures (all backends), like `push`.
+                            Instruction::Assign { value: RValue::Closure { .. }, .. } => {}
                             Instruction::Assign { value: RValue::CallIndirect { callee, args }, .. } => {
                                 if args.iter().any(is_id) {
                                     escapes = true;
@@ -4592,19 +4597,29 @@ fn keep_closures_passed_to_escaping_params(functions: &mut [MirFunction]) {
                                         escapes = true;
                                         break 'scan;
                                     }
+                                    if func == "kryos_fn_retain" {
+                                        avail += 1;
+                                    } else if func == "push" {
+                                        // A retain taken for the push is
+                                        // spent by it, never by a later store.
+                                        avail = avail.saturating_sub(1);
+                                    }
                                 }
                             }
                             other => {
                                 let (_, uses) = crate::liveness::inst_defs_uses(other);
                                 if uses.contains(&id) {
-                                    escapes = true;
-                                    break 'scan;
+                                    if avail == 0 {
+                                        escapes = true;
+                                        break 'scan;
+                                    }
+                                    avail -= 1;
                                 }
                             }
                         }
                     }
                     if let Terminator::Return(Some(op)) = &b.terminator {
-                        if is_id(op) {
+                        if is_id(op) && avail == 0 {
                             escapes = true;
                             break 'scan;
                         }
@@ -6519,6 +6534,16 @@ fn drop_loop_exit_locals(ctx: &mut LoweringContext, tag: &str) {
                 );
                 drop_tag(ctx, &lbl);
                 ctx.emit(Instruction::Drop { local: local_id });
+                // Round 30: a hidden borrow (`__borrow_N`) is dropped again
+                // by the enclosing loop statement's `flush_hidden_borrows`
+                // on the exit path, so zero it here, as the flush does (a
+                // `break` inside `match f(&p.xs) { .. }` freed `p.xs` twice).
+                if ctx.locals[i].name.as_deref().is_some_and(|n| n.starts_with("__borrow_")) {
+                    ctx.emit(Instruction::Assign {
+                        dest: local_id,
+                        value: RValue::Use(Operand::Constant(Constant::Int(0))),
+                    });
+                }
                 // NOT marked in `dropped_locals`: this path jumps out, code
                 // after it in the same block is unreachable, and the
                 // remaining scope-end drops land only on paths that did not
@@ -14368,6 +14393,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
             }
             // A returned tuple that is not freshly built gets its own copy
             // (see emit_tuple_clone).
+            let mut ret_tuple_copied = false;
             if let (Some(e), Some(Operand::Local(src))) = (value.as_ref(), operand.clone()) {
                 let src_ty = ctx.locals.iter().find(|l| l.id == src).map(|l| l.ty.clone());
                 if let Some(t) = src_ty.filter(|t| is_owned_tuple_ty(ctx, t)) {
@@ -14381,6 +14407,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                         // path's ordinary scope-end Drop below.
                         let copy = emit_tuple_clone(ctx, src, &t);
                         operand = Some(Operand::Local(copy));
+                        ret_tuple_copied = true;
                     }
                 }
             }
@@ -14580,9 +14607,13 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
             // keeps its drop. Excluding it leaked the whole struct per call.
             // Not in a generic impl, whose type parameters are erased to i64
             // slots that can hold a boxed aggregate.
+            // Round 30: a tuple field the return copied (emit_tuple_clone
+            // above) took its own references, so the source keeps its drop
+            // (`let u = *r; return u.0` leaked `u` on every call).
             let source_struct_local_id = if ret_field_owns
                 || ret_field_share
                 || ret_fn_field
+                || ret_tuple_copied
                 || (ret_field_ty.as_ref().is_some_and(|t| is_copy_type(ctx, t))
                     && !value.as_ref().is_some_and(|v| erased_field_may_be_generic(ctx, v)))
             {

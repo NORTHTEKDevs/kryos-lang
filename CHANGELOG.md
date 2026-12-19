@@ -373,6 +373,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `ref_mut_exclusive_named_ref.kry` and `ref_named_ref_legal.kry` and the
   ownership-matrix rows `tools/ownership_matrix/extra/os_ref_field_borrow.kry`,
   `os_ref_tuple_deref_copies.kry` and `os_ref_closure_store.kry`.
+- Verifier round 30: a `break` or `continue` inside a statement that borrows a
+  field (`match f(&p.xs) { 3 => { break } .. }`) freed the field twice and a
+  later read returned another value (a regression from round 29, never in a
+  release). A callee that stores a closure parameter through `&mut` and also
+  returns it, puts it in a struct or captures it leaked the closure on every
+  call, and so did `let u = *r` then `return u.0` with the tuple. Pinned by
+  `tests/zero_holes/borrow_field_break_continue.kry` and the ownership-matrix
+  rows `tools/ownership_matrix/extra/os_ref_closure_store_escape.kry` and
+  `os_ref_tuple_deref_field_ret.kry`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.

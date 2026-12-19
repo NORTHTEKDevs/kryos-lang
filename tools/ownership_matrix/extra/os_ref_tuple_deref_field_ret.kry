@@ -1,0 +1,31 @@
+// 1.4.1 verifier round 30 (finding 3): `let u = *r; return u.0` through
+// `r: &((str, [i64]), str)` copied the returned field but also skipped the
+// release of `u`, leaking the whole tuple copy (two strings and an array)
+// on every call.
+fn first(r: &((str, [i64]), str)) -> (str, [i64]) {
+    let u = *r
+    return u.0
+}
+fn first_tail(r: &((str, [i64]), str)) -> (str, [i64]) {
+    let u = *r
+    u.0
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        let t = (("x" + to_string(i % 10), [i, 1, 2]), "y" + to_string(i % 10))
+        let p = first(&t)
+        tot = tot + len(p.0) + len(p.1)
+        let q = first_tail(&t)
+        tot = tot + len(q.0) + len(q.1)
+        i = i + 1
+    }
+    println(tot)
+}
