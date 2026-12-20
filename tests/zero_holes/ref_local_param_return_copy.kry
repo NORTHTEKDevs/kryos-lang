@@ -1,0 +1,48 @@
+// expect-out: e2 q | e5 q | e6 q | ctl q
+// free-diag: 1
+// Verifier round 32 (finding 4): a value returned through a local reference
+// to a by-value parameter (`let r = &w; return (*r).xs`, `return *r`) shared
+// the caller's buffers, so writing the returned value changed the caller's
+// argument. A value returned out of a parameter is a copy (CLAUDE.md #23),
+// whether it is read directly or through a reference to it.
+
+struct W { t: (str, [str]), xs: [str] }
+
+fn e2(w: W) -> [str] {
+    let r = &w
+    return (*r).xs
+}
+fn e5(w: W) -> W {
+    let r = &w
+    return *r
+}
+fn e6(xs: [str]) -> [str] {
+    let r = &xs
+    return *r
+}
+// Control: a reference to the callee's own local needs no copy.
+fn ctl(w: W) -> [str] {
+    let mine = ["m" + to_string(1)]
+    let r = &mine
+    let out = *r
+    return w.xs
+}
+
+fn main() {
+    let w2 = W { t: ("t", ["e"]), xs: ["q"] }
+    let c2 = e2(w2)
+    c2[0] = "CHANGED"
+    println("e2 " + w2.xs[0])
+    let w5 = W { t: ("t", ["e"]), xs: ["q"] }
+    let c5 = e5(w5)
+    c5.xs[0] = "CHANGED"
+    println("e5 " + w5.xs[0])
+    let x6 = ["q"]
+    let c6 = e6(x6)
+    c6[0] = "CHANGED"
+    println("e6 " + x6[0])
+    let w9 = W { t: ("t", ["e"]), xs: ["q"] }
+    let c9 = ctl(w9)
+    c9[0] = "CHANGED"
+    println("ctl " + w9.xs[0])
+}

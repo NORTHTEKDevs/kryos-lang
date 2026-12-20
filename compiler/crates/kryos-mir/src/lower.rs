@@ -4560,18 +4560,51 @@ fn keep_closures_passed_to_escaping_params(functions: &mut [MirFunction]) {
                     // caller keeps its release (`*r = g`, `*r = g; return g`,
                     // `return H { f: g }` leaked `g` on every call).
                     let mut avail = 0usize;
-                    // Round 31: uses of `g` not yet paid for by a retain. A
-                    // builtin store (`m[k] = g`, `xs[0] = g`, `h.f = g`) and
-                    // an `if` arm's copy (`_3 = g`) are lowered BEFORE the
-                    // `kryos_fn_retain(g)` that pays for them, in the same
-                    // block; a later retain settles the debt. A debt still
-                    // open at the block's end is an escape.
-                    let mut owed = 0usize;
-                    let spend = |avail: &mut usize, owed: &mut usize| {
+                    // Round 31: a builtin store (`m[k] = g`, `xs[0] = g`,
+                    // `h.f = g`) and an `if` arm's copy (`_3 = g`) are lowered
+                    // BEFORE the `kryos_fn_retain(g)` that pays for them.
+                    // Round 32: only that retain may pay, so the next mention
+                    // of `g` in this block must be it (a compare, or the
+                    // compare operand of `kryos_fn_release_if_ne`, in
+                    // between is fine). A retain emitted for another use
+                    // (`{"k": g}` then `push(xs, g)`) paid the debt and the
+                    // caller freed the env the store still held. A claimed
+                    // retain adds nothing to `avail`.
+                    let mut claimed: HashSet<usize> = HashSet::new();
+                    let pay_later = |from: usize, claimed: &mut HashSet<usize>| -> bool {
+                        for (k, later) in b.instructions.iter().enumerate().skip(from) {
+                            let (_, uses) = crate::liveness::inst_defs_uses(later);
+                            if !uses.contains(&id) {
+                                continue;
+                            }
+                            match later {
+                                Instruction::Assign { value: RValue::BinOp { .. }, .. } => continue,
+                                Instruction::Assign { value: RValue::Call { func, args }, .. } => {
+                                    if func == "kryos_fn_retain"
+                                        && matches!(args.as_slice(), [a] if is_id(a))
+                                        && claimed.insert(k)
+                                    {
+                                        return true;
+                                    }
+                                    if func == "kryos_fn_release_if_ne"
+                                        && matches!(args.as_slice(), [o, a] if !is_id(o) && is_id(a))
+                                    {
+                                        continue;
+                                    }
+                                    return false;
+                                }
+                                _ => return false,
+                            }
+                        }
+                        false
+                    };
+                    // Spend one reference for the use at `j`; false = escape.
+                    let spend = |j: usize, avail: &mut usize, claimed: &mut HashSet<usize>| -> bool {
                         if *avail > 0 {
                             *avail -= 1;
+                            true
                         } else {
-                            *owed += 1;
+                            pay_later(j + 1, claimed)
                         }
                     };
                     for (j, inst) in b.instructions.iter().enumerate() {
@@ -4587,6 +4620,13 @@ fn keep_closures_passed_to_escaping_params(functions: &mut [MirFunction]) {
                             // A closure literal retains every function value
                             // it captures (all backends), like `push`.
                             Instruction::Assign { value: RValue::Closure { .. }, .. } => {}
+                            // Round 32: a compare (`g == h`) keeps nothing
+                            // (a callee that only compared leaked both).
+                            Instruction::Assign { value: RValue::BinOp { .. }, .. } => {}
+                            // Round 32: an actor send takes its own reference
+                            // of every heap argument (ActorSend codegen; the
+                            // handler releases it), so it borrows `g`.
+                            Instruction::ActorSend { .. } => {}
                             Instruction::Assign { value: RValue::CallIndirect { callee, args }, .. } => {
                                 if args.iter().any(is_id) {
                                     escapes = true;
@@ -4600,9 +4640,9 @@ fn keep_closures_passed_to_escaping_params(functions: &mut [MirFunction]) {
                                         continue;
                                     }
                                     if func == "kryos_fn_retain" {
-                                        if owed > 0 {
-                                            owed -= 1;
-                                        } else {
+                                        // A retain already claimed by an
+                                        // earlier use paid that use.
+                                        if !claimed.contains(&j) {
                                             avail += 1;
                                         }
                                         continue;
@@ -4614,10 +4654,15 @@ fn keep_closures_passed_to_escaping_params(functions: &mut [MirFunction]) {
                                         continue;
                                     }
                                     if ai > 0 && func == "push" {
-                                        // push takes its own reference; a
-                                        // retain taken for it is spent by it,
-                                        // never by a later store.
-                                        avail = avail.saturating_sub(1);
+                                        // push takes the reference retained
+                                        // for it. Round 32: none left means an
+                                        // earlier use took that retain, so
+                                        // the array would hold the caller's.
+                                        if avail == 0 {
+                                            escapes = true;
+                                            break 'scan;
+                                        }
+                                        avail -= 1;
                                         continue;
                                     }
                                     match params.get(func) {
@@ -4632,27 +4677,30 @@ fn keep_closures_passed_to_escaping_params(functions: &mut [MirFunction]) {
                                             }
                                         }
                                         // Any other builtin may keep `g`: it
-                                        // spends a retain (now or later).
-                                        None => spend(&mut avail, &mut owed),
+                                        // spends a retain (now or right after).
+                                        None => {
+                                            if !spend(j, &mut avail, &mut claimed) {
+                                                escapes = true;
+                                                break 'scan;
+                                            }
+                                        }
                                     }
                                 }
                             }
                             other => {
                                 let (_, uses) = crate::liveness::inst_defs_uses(other);
-                                if uses.contains(&id) {
-                                    spend(&mut avail, &mut owed);
+                                if uses.contains(&id) && !spend(j, &mut avail, &mut claimed) {
+                                    escapes = true;
+                                    break 'scan;
                                 }
                             }
                         }
                     }
                     if let Terminator::Return(Some(op)) = &b.terminator {
-                        if is_id(op) {
-                            spend(&mut avail, &mut owed);
+                        if is_id(op) && !spend(b.instructions.len(), &mut avail, &mut claimed) {
+                            escapes = true;
+                            break 'scan;
                         }
-                    }
-                    if owed > 0 {
-                        escapes = true;
-                        break 'scan;
                     }
                 }
                 if escapes {
@@ -11342,8 +11390,12 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
             // previous binding: a shadowing `let p = p` (or `let p = if c { p }
             // else { .. }`) kept the name and lost the origin, so `return p`
             // handed the caller its own array (ownership round A, OA-2).
-            let from_caller = vcopy_ty(ctx, &mir_ty)
-                && value.as_ref().is_some_and(|v| vcopy_holds_from_caller(ctx, v));
+            // Round 32: a reference to such a place (`let r = &w`, `&w.xs`)
+            // carries the origin too, so a value returned through it (`return
+            // *r`, `(*r).xs`) is a copy, like one returned out of `w`.
+            let from_caller = (vcopy_ty(ctx, &mir_ty)
+                && value.as_ref().is_some_and(|v| vcopy_holds_from_caller(ctx, v)))
+                || matches!(value, Some(ast::Expr::Borrow { inner, .. }) if vcopy_ret_from_caller(ctx, inner));
             // Now allocate the new local (after RHS is evaluated).
             let local = ctx.alloc_local(Some(name.clone()), mir_ty, *mutable);
             if from_caller {
@@ -30449,8 +30501,14 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     // (and its own release stripped as an escape), so `mm["a"]
                     // = (..)` released the box `mk` still read (finish item
                     // A20: index out of bounds on the JIT).
+                    // Round 32: a closure value too, through the same store
+                    // consumer as an array literal element (a named or
+                    // borrowed closure is retained, a fresh one moves in).
+                    // The map releases its closure values, so `{"k": g, "j":
+                    // g}` and `{"k": g}` beside a live local `g` freed g's
+                    // env twice.
                     let vty = infer_expr_type(ctx, v);
-                    if is_owned_value_ty(ctx, &vty)
+                    if (is_owned_value_ty(ctx, &vty) || matches!(vty, MirType::Function { .. }))
                         && retain_or_move_literal_element(ctx, v, &vop)
                     {
                         let added: Vec<u32> = ctx.partial_moved_locals.difference(&before).copied().collect();

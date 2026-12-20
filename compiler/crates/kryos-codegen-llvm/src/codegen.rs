@@ -3881,6 +3881,16 @@ impl LlvmCodegen {
                         self.mutable_locals.insert(id.0);
                     }
                 }
+                // 1.4.1 round 32: a local whose `&mut` is taken is written
+                // through the reference, so it lives in its alloca. A
+                // single-assign `let x` got the temp-copy AddrOf path: the
+                // write landed in the copy (`inc(&mut x)` left x at 1), and a
+                // `str` store through it freed the text the local still read
+                // and dropped again (a double free). JIT and Cranelift
+                // already wrote the local itself.
+                if let Instruction::Assign { value: RValue::AddrOf { local, mutable: true }, .. } = inst {
+                    self.mutable_locals.insert(local.0);
+                }
             }
         }
 

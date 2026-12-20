@@ -1,0 +1,52 @@
+// 1.4.1 verifier round 32 (findings 5 and 6): a callee that only compares
+// its closure parameters (`g == h`), or forwards one in an actor message
+// (the send takes its own reference, the handler releases it), was counted
+// as letting the closure escape, so the caller never released it: the
+// closure and its captured string leaked on every call.
+use std::chan::{Channel, new_channel, send_val, receive}
+
+actor Keep {
+    n: i64
+    fs: [fn(i64) -> i64]
+    fn put(self, f: fn(i64) -> i64, reply: Channel) {
+        self.fs = [f]
+        send_val(reply, 1)
+    }
+}
+
+fn same(g: fn(i64) -> i64, h: fn(i64) -> i64) -> bool {
+    return g == h
+}
+fn via(k: Keep, g: fn(i64) -> i64, ch: Channel) {
+    k.put(g, ch)
+}
+
+fn round(k: Keep, ch: Channel, i: i64) -> i64 {
+    let d = "d" + to_string(i * 7919)
+    let g = |x: i64| x + len(d)
+    let e = "e" + to_string(i)
+    let h = |x: i64| x + len(e)
+    let mut n = 0
+    if same(g, h) {
+        n = 100
+    }
+    via(k, g, ch)
+    return n + receive(ch) + g(1) - len(d)
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let k = Keep()
+    let ch = new_channel()
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        tot = tot + round(k, ch, i)
+        i = i + 1
+    }
+    println(tot)
+}

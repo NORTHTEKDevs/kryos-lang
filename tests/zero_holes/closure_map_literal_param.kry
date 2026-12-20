@@ -1,0 +1,87 @@
+// expect-out: s1 4019 | s2 4019 | s3 4019 | s4 4019 | s5 8038 | s6 8038 | s7 4019
+// free-diag: 1
+// Verifier round 32 (findings 1 and 2): a map literal holding a closure
+// took no reference of its own, though the map releases its closure values.
+// `{"k": g, "j": g}` and a local `g` used after `{"k": g}` freed g's env
+// twice. In a callee, `{"k": g}` next to another retain of the parameter
+// (`push(xs, g)`, `[g, g]`) let that retain pay for the literal, so the
+// caller kept its release and freed the env the map still held: the
+// captured string read back freed (1000 instead of 1002) and a double free.
+
+fn v_push(g: fn(i64) -> i64) -> map<str, fn(i64) -> i64> {
+    let m = {"k": g}
+    let xs: [fn(i64) -> i64] = []
+    let ys = push(xs, g)
+    return m
+}
+fn v_arr_after(g: fn(i64) -> i64) -> map<str, fn(i64) -> i64> {
+    let m = {"k": g}
+    let a = [g, g]
+    return m
+}
+fn v_arr_before(g: fn(i64) -> i64) -> map<str, fn(i64) -> i64> {
+    let a = [g, g]
+    let m = {"k": g}
+    return m
+}
+fn v_dropped(g: fn(i64) -> i64) -> i64 {
+    let m = {"k": g}
+    let xs: [fn(i64) -> i64] = []
+    let ys = push(xs, g)
+    return len(ys)
+}
+fn v_two(g: fn(i64) -> i64) -> map<str, fn(i64) -> i64> {
+    return {"k": g, "j": g}
+}
+
+fn cl(i: i64) -> fn(i64) -> i64 {
+    let d = "d" + to_string(i * 7919)
+    return |x: i64| x + len(d)
+}
+
+fn shape(s: i64, i: i64) -> i64 {
+    let g = cl(i)
+    let mut m: map<str, fn(i64) -> i64> = {}
+    let mut extra = 0
+    if s == 1 {
+        m = v_push(g)
+    } elif s == 2 {
+        m = v_arr_after(g)
+    } elif s == 3 {
+        m = v_arr_before(g)
+    } elif s == 4 {
+        let k = v_dropped(g)
+        m = {"k": |x: i64| x + 2}
+        extra = g(1000) - 1002
+    } elif s == 5 {
+        m = v_two(g)
+    } elif s == 6 {
+        m = {"k": g, "j": g}
+    } else {
+        m = {"k": g, "j": |x: i64| x}
+        let v = g(1)
+    }
+    let junk = ["zzzzzzzzzzzz" + to_string(i), "yyyyyyyyyyyyyyyyyy" + to_string(i)]
+    let f = m["k"]
+    let mut v = f(1000) + extra
+    if s == 5 || s == 6 {
+        let h = m["j"]
+        v = v + h(1000)
+    }
+    return v + len(junk) - 2
+}
+
+@capabilities(all)
+fn main() {
+    let mut s = 1
+    while s <= 7 {
+        let mut tot = 0
+        let mut i = 0
+        while i < 4 {
+            tot = tot + shape(s, i)
+            i = i + 1
+        }
+        println("s" + to_string(s) + " " + to_string(tot))
+        s = s + 1
+    }
+}

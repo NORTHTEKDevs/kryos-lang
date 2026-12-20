@@ -1,0 +1,48 @@
+// expect-out: x 2 | s NEW2 | a1 1 NEW | a2 1 NEW | a3 1 NEW x1
+// free-diag: 1
+// Verifier round 32 (finding 3): `&mut` of a plain (non-`mut`) `let` is
+// accepted. On LLVM a single-assign local had no stack slot, so `&mut x`
+// pointed at a temporary copy: the write through it was lost (`x` stayed
+// 1), and a `str` / array stored through it freed the value the local still
+// held, which was then read and freed again. JIT and Cranelift wrote the
+// local itself; all three backends must agree.
+
+fn inc(r: &mut i64) {
+    *r = *r + 1
+}
+fn sets(r: &mut str) {
+    *r = "NEW" + to_string(2)
+}
+fn a1(r: &mut [str]) {
+    *r = ["NEW"]
+}
+fn a2(r: &mut [str]) -> i64 {
+    let c = *r
+    while false { }
+    *r = ["NEW"]
+    return len(c)
+}
+fn a3(r: &mut [str]) -> [str] {
+    let c = *r
+    while false { }
+    *r = ["NEW"]
+    return c
+}
+
+fn main() {
+    let x = 1
+    inc(&mut x)
+    println("x " + to_string(x))
+    let s = "old" + to_string(1)
+    sets(&mut s)
+    println("s " + s)
+    let x1 = ["x" + to_string(1)]
+    a1(&mut x1)
+    println("a1 " + to_string(len(x1)) + " " + x1[0])
+    let x2 = ["x" + to_string(1)]
+    let k2 = a2(&mut x2)
+    println("a2 " + to_string(len(x2)) + " " + x2[0])
+    let x3 = ["x" + to_string(1)]
+    let c3 = a3(&mut x3)
+    println("a3 " + to_string(len(x3)) + " " + x3[0] + " " + c3[0])
+}

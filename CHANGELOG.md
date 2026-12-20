@@ -390,6 +390,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `xs[i] = g` or `h.f = g`, or picks it in an `if` value, leaked the closure
   on every call. Pinned by `tests/zero_holes/ref_deref_return_copy.kry` and the
   ownership-matrix row `tools/ownership_matrix/extra/os_ref_closure_container_store.kry`.
+- Verifier round 32: a map literal holding a closure (`{"k": g, "j": g}`, or
+  `{"k": g}` beside a local `g` still in use) freed the closure twice, and a
+  callee that put its closure parameter in a map literal and also pushed it or
+  put it in an array freed the closure while the map still held it (the
+  second shape was a regression from round 31, never in a release). On LLVM,
+  `&mut x` of a plain `let x` wrote to a temporary copy, so the write was lost
+  and a string or array stored through it was freed twice; it now writes `x`,
+  as on the JIT and Cranelift. `let r = &w` then `return *r` or `(*r).xs` on a
+  parameter `w` shared the caller's storage; it is now a copy. A callee that
+  only compares two closure parameters, or sends one in an actor message,
+  leaked the closure on every call. Pinned by
+  `tests/zero_holes/closure_map_literal_param.kry`, `borrow_mut_plain_let.kry`
+  and `ref_local_param_return_copy.kry` and the ownership-matrix row
+  `tools/ownership_matrix/extra/os_ref_closure_compare_send.kry`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.
