@@ -16954,3 +16954,35 @@ Checks:
   1198 passed, 0 failed.
 
 Commit: 37706b3c (pushed). Clean-round count is still 0; round 36 is next.
+
+## 2026-12-20 verifier round 36 fixes (branch closeout/ownership-1.4.1)
+
+Round 36 (opus verifier, K/verify36/report.md): NOT CLEAN, 8 findings + V36-9 found while confirming.
+Clean-round count reset to 0. All nine fixed; RED = report.md repros and this session's pre-fix
+leak counters (c3/c2c: str_new 204 vs dealloc 104/154 at N=50); GREEN = pins below on JIT, Cranelift
+AOT and LLVM, KRYOS_FREE_DIAG clean, leak counters balanced at N=50 and N=200.
+
+- V36-1 CRITICAL (regression) arm variant vs same-named param/field -> lower.rs arm_variant_masks. Pin zero_holes/arm_variant_vs_same_name.kry.
+- V36-2 CRITICAL cap bypass `let f = apply` (field + global fn) -> capabilities/checker.rs resolve_closure_caps: fn-bearing state field name -> Unknown. Pin actor_field_fn_alias_cap.kry (E0507).
+- V36-3 CRITICAL spawn in handler writes actor state -> check.rs check_thread_actor_state + sh_ref_info Error type. Pin actor_spawn_state_race.kry (E0110).
+- V36-4 HIGH global named like variant -> lower.rs globals/consts before variants. Pin global_named_like_variant.kry.
+- V36-5 MEDIUM `h.f = w.m(h.f)` leak -> value_is_user_call covers methods and local closures. Matrix os_field_method_call_store.
+- V36-6 MEDIUM dyn join / element-field store leaks -> take_tail_identifier + retain_outer_handle_arm keep named dyn drops, inner dyn tail copied to a temp before scope drops, dyn_field_owned walks array indexing. Matrix os_dyn_join_named.
+- V36-7 LOW (regression) false E0110 on local shadowing field+fn -> check.rs actor_handler_scope/shadowed. Pin actor_local_shadows_field_fn.kry.
+- V36-8 LOW kryos check stack overflow on `h.f = h.get()` -> checker.rs container_path_depth bound 64 -> Unknown. Pin field_self_accessor_store.kry.
+- V36-9 HIGH (LLVM) enum actor-message param read as box address -> codegen-llvm load + release box. Pin actor_enum_message_param.kry.
+
+Rulings:
+- Ruling: a bare fn-bearing actor state field in resolve_closure_caps resolves Unknown (all) - same fail-closed rule as self.<field> - cost if wrong: a false E0507 for a handler calling a field closure through a local alias without all.
+- Ruling: handler shadow tracking is flat per handler scope (params + top-level lets) - destructuring rebinds are not tracked - cost if wrong: a false E0110 ambiguity on a destructured rebind.
+- Ruling: actor state used in a spawn / parallel-for body started in a handler is E0110, and refs to state count as shared for the closure-thread rule - cost if wrong: false rejection of read-only uses; workaround is a let copy (documented in CLAUDE.md #22).
+- Ruling: inside an arm testing variant X, X is the variant unless rebound inside the match; lambdas in the arm do not capture it - residual: a lambda inside such an arm in a handler with a field named X reads the variant - cost if wrong: a wrong value in that narrow shape.
+- Ruling: module globals and consts resolve before enum variants, as locals already did - cost if wrong: none known (type checker agrees).
+- Ruling: method and local-closure calls clear partial-move marks like user fn calls - cost if wrong: a double release if such a callee stored its argument without retaining (dyn_own / fn_retain contract says callees retain).
+- Ruling: the V36-9 box is released right after the load, before the handler body - cost if wrong: none for a by-value enum (payloads were retained by the load path).
+- Ruling: named dyn locals keep their scope-end drop at every if/match join; dyn_own's holder rule pays for the copy - cost if wrong: a use-after-free if a join path bypasses dyn_own (free-diag clean on all three backends).
+- Ruling: element-field dyn old-value release goes through old_place_operand, which re-evaluates the index expression (pre-existing for str/array field stores too) - cost if wrong: a side-effecting index (`ds[next()].sh = v`) evaluated twice.
+- Ruling: closure-provenance walk depth bound 64 then Unknown (fail-closed) - cost if wrong: a false E0507 on a genuinely deep (>64) non-cyclic container chain.
+- Ruling: V36-3 and V36-9 are newly found pre-existing classes, fixed in this round rather than deferred.
+
+Checks: clippy -D warnings rc=0; vibecode lint 0 findings; docs gates (narrow_int, stability_stale, status) PASS; full gate b63: 34/34 rc=0 + ALLDONE (ownership matrix 375x3, zero_holes 1147 PASS 0 FAIL, cargo test 1198 passed 0 failed). Fix commit e46e40c3.
