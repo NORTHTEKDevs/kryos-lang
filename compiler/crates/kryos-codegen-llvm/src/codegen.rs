@@ -6814,6 +6814,24 @@ impl LlvmCodegen {
                             ));
                             self.emit_line(&format!("  store {actual_ty} {val}, ptr {heap_ptr}"));
                             heap_i64
+                        } else if func.attributes.actor_dispatch
+                            && actual_ty == "i64"
+                            && expected_ty.starts_with('{')
+                        {
+                            // 1.4.1 verifier round 36 (V36-9): a by-value enum
+                            // message argument arrives as the mailbox box
+                            // `ActorSend` allocated (see `emit_aggregate_call`'s
+                            // twin arm). This path (a handler with no byval
+                            // parameter) passed the box ADDRESS as the enum's
+                            // tag, so `Color.Red` matched as `Blue` on --release.
+                            // Load the value, then release the box: the value is
+                            // copied out, the box holds nothing else.
+                            let p = self.next_temp();
+                            self.emit_line(&format!("  {p} = inttoptr i64 {val} to ptr"));
+                            let v = self.next_temp();
+                            self.emit_line(&format!("  {v} = load {expected_ty}, ptr {p}"));
+                            self.emit_line(&format!("  call void @kryos_arc_release(ptr {p})"));
+                            v
                         } else {
                             self.coerce_value(&val, &actual_ty, &expected_ty)
                         };

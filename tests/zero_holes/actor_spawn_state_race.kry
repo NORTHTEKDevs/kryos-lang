@@ -1,0 +1,37 @@
+// expect-check: E0110
+// 1.4.1 verifier round 36 (V36-3): a `spawn` started inside an actor handler
+// wrote the actor's state field from another thread while the handler kept
+// writing it (a data race the compiler accepted; the count came out short).
+// Actor state used in a `spawn` / `parallel for` body is rejected.
+actor A {
+    cnt: i64
+
+    fn go(self, reply: i64) {
+        spawn {
+            let mut i = 0
+            while i < 200000 {
+                cnt = cnt + 1
+                i = i + 1
+            }
+            send(reply, 1)
+        }
+        let mut j = 0
+        while j < 200000 {
+            cnt = cnt + 1
+            j = j + 1
+        }
+    }
+
+    fn get(self, reply: i64) {
+        send(reply, cnt)
+    }
+}
+
+fn main() {
+    let a = A()
+    let ch = chan()
+    a.go(ch)
+    let _ = recv(ch)
+    a.get(ch)
+    println(to_string(recv(ch)))
+}

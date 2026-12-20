@@ -434,6 +434,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `actor_field_builtin_name.kry` and `borrow_mut_capture_thread.kry` and the
   ownership-matrix row
   `tools/ownership_matrix/extra/os_field_closure_restore_same.kry`.
+- Verifier round 36: in a match arm whose pattern tests a nullary variant
+  (`Red => ..`), the name `Red` in that arm read a same-named parameter or
+  actor field (a crash); it is the variant there. A module-level `let` named
+  like a variant was compiled as the variant; it is the global. In a handler,
+  `let f = apply` with a function-typed state field `apply` and a function
+  `apply` read the field while the capability check charged the function, so
+  a stored closure ran `file_read` / `env_get` with no capabilities; the bare
+  field name now needs `all`, like `self.apply`. A `spawn` / `parallel for`
+  started in a handler that uses the actor's state is rejected (`E0110`; it
+  raced with the handlers). A local that shadows both the field and the
+  function is no longer rejected as ambiguous. On LLVM, an enum actor-message
+  parameter arrived as its box address (`Color.Red` matched as `Blue`).
+  `h.f = h.get()` with `get` returning `self.f` overflowed `kryos check`'s
+  stack; it now fails closed. Leaks fixed: `h.f = w.m(h.f)` through a method
+  or local closure; an `if` / `match` value naming a `dyn` local
+  (`if c { q } else { r }`, `{ let z: dyn T = ..  z }`); a trait-object field
+  store into an array element (`ds[0].sh = c`). Pinned by
+  `tests/zero_holes/arm_variant_vs_same_name.kry`,
+  `global_named_like_variant.kry`, `actor_field_fn_alias_cap.kry`,
+  `actor_spawn_state_race.kry`, `actor_local_shadows_field_fn.kry`,
+  `actor_enum_message_param.kry` and `field_self_accessor_store.kry` and the
+  ownership-matrix rows `os_field_method_call_store` and `os_dyn_join_named`
+  in `tools/ownership_matrix/extra/`.
 - Verifier round 35: an actor state field read by its bare name inside a
   lambda in a handler read 0, a global of the same name, or the address of a
   function of the same name (a field named `log` crashed the compiler); the

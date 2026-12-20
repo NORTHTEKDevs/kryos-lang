@@ -1,0 +1,46 @@
+// expect-out: other | red | 3007
+// free-diag: 1
+// 1.4.1 verifier round 36 (V36-1): inside a match arm whose pattern tests the
+// nullary variant `Red`, the name `Red` in the arm body was read as a same-named
+// parameter or actor state field (an integer handed to `fn name(c: Color)`,
+// which segfaulted). In the arm that tests `Red`, `Red` means the variant.
+enum Color {
+    Red,
+    Blue,
+}
+
+fn name(c: Color) -> str {
+    match c {
+        Red => return "red",
+        Blue => return "blue",
+    }
+}
+
+fn code(c: Color, Red: i64) -> str {
+    match c {
+        Red => return name(Red),
+        _ => return "other",
+    }
+}
+
+actor A {
+    Red: i64
+
+    fn go(self, c: Color, reply: i64) {
+        Red = Red + 7
+        let s = match c {
+            Red => name(Red),
+            _ => "x",
+        }
+        send(reply, len(s) * 1000 + Red)
+    }
+}
+
+fn main() {
+    println(code(Color.Blue, 50))
+    println(code(Color.Red, 50))
+    let a = A()
+    let ch = chan()
+    a.go(Color.Red, ch)
+    println(to_string(recv(ch)))
+}

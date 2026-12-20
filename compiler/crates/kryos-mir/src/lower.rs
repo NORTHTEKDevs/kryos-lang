@@ -390,6 +390,13 @@ pub struct LoweringContext {
     /// inner block ends (e.g., `let x = 1; if true { let x = 2 }; println(x)`
     /// must print 1, not 2).
     hidden_locals: HashSet<u32>,
+    /// 1.4.1 verifier round 36 (V36-1): `(name, start, end, locals mark)` for
+    /// each bare-ident pattern of a match being lowered that names an enum
+    /// variant. The type checker binds such a name in its arm (to the matched
+    /// value), so inside the arm's guard and body a local or actor field of
+    /// that name declared BEFORE the match (index < mark) does not shadow the
+    /// variant. See `arm_variant_masked`.
+    arm_variant_masks: Vec<(String, u32, u32, u32, usize)>,
     /// Locals of EARLIER unguarded arms of the match being lowered: they are
     /// assigned only on their own arm's path, so a `return` / `break` in a
     /// later arm must not drop them (G4 round 10: every return in arm k
@@ -768,6 +775,7 @@ impl LoweringContext {
             opaque_structs: HashSet::new(),
             owned_reg_len: usize::MAX,
             hidden_locals: HashSet::new(),
+            arm_variant_masks: Vec::new(),
             sibling_arm_locals: HashSet::new(),
             partial_moved_locals: HashSet::new(),
             capture_boxes: HashMap::new(),
@@ -1311,6 +1319,7 @@ impl LoweringContext {
         self.dropped_locals.clear();
         self.param_locals.clear();
         self.hidden_locals.clear();
+        self.arm_variant_masks.clear();
         self.sibling_arm_locals.clear();
         self.partial_moved_locals.clear();
         self.global_load_temps.clear();
@@ -1363,6 +1372,7 @@ impl LoweringContext {
             loop_iter_drops: std::mem::take(&mut self.loop_iter_drops),
             owned_param_locals: std::mem::take(&mut self.owned_param_locals),
             hidden_locals: std::mem::take(&mut self.hidden_locals),
+            arm_variant_masks: std::mem::take(&mut self.arm_variant_masks),
             sibling_arm_locals: std::mem::take(&mut self.sibling_arm_locals),
             closure_locals: std::mem::take(&mut self.closure_locals),
             closure_local_ids: std::mem::take(&mut self.closure_local_ids),
@@ -1440,6 +1450,7 @@ impl LoweringContext {
         self.loop_iter_drops = state.loop_iter_drops;
         self.owned_param_locals = state.owned_param_locals;
         self.hidden_locals = state.hidden_locals;
+        self.arm_variant_masks = state.arm_variant_masks;
         self.sibling_arm_locals = state.sibling_arm_locals;
         self.closure_locals = state.closure_locals;
         self.closure_local_ids = state.closure_local_ids;
@@ -1498,6 +1509,7 @@ struct FunctionState {
     loop_iter_drops: Vec<LocalId>,
     owned_param_locals: Vec<LocalId>,
     hidden_locals: HashSet<u32>,
+    arm_variant_masks: Vec<(String, u32, u32, u32, usize)>,
     sibling_arm_locals: HashSet<u32>,
     closure_locals: HashMap<String, (String, Vec<Operand>)>,
     closure_local_ids: HashMap<String, u32>,
@@ -6704,6 +6716,15 @@ fn take_tail_identifier(ctx: &mut LoweringContext, name: &str, scope_start: usiz
         return;
     };
     let (id, ty) = (ctx.locals[pos].id, ctx.locals[pos].ty.clone());
+    // 1.4.1 verifier round 36 (V36-6): a named `dyn` local keeps its
+    // scope-end drop; the `dyn_own` pass gives the slot's copy of it a
+    // reference of its own (a named holder's copy retains). Marking it moved
+    // leaked one trait object per branch (`if c { q } else { r }`). A local
+    // the block itself declares qualifies only once the slot is written
+    // (`result`): its drop then runs after the copy.
+    if matches!(ty, MirType::DynTrait(_)) && (pos < scope_start || result.is_some()) {
+        return;
+    }
     if pos < scope_start {
         if let Some(rf) = retain_for_ty(&ty) {
             let sink = ctx.alloc_temp(MirType::I64);
@@ -6815,13 +6836,27 @@ fn retain_outer_handle_arm(
         return arm_tail_name(body).is_some_and(|name| {
             find_local_by_name(ctx, name)
                 .and_then(|l| ctx.locals.iter().find(|x| x.id == l))
-                .is_some_and(|x| retain_for_ty(&x.ty).is_some())
+                .is_some_and(|x| retain_for_ty(&x.ty).is_some() || matches!(x.ty, MirType::DynTrait(_)))
         });
     }
     let (ast::Expr::Identifier { name, .. }, Operand::Local(id)) = (body, body_val) else {
         return false;
     };
-    if pattern.is_some_and(|p| pattern_binds(p, name)) || !outer_handle_local(ctx, name, locals_mark) {
+    if pattern.is_some_and(|p| pattern_binds(p, name)) {
+        return false;
+    }
+    // 1.4.1 verifier round 36 (V36-6): an outer named `dyn` local keeps its
+    // drop; `dyn_own` retains the slot's copy (see `take_tail_identifier`).
+    let outer_dyn = find_local_by_name(ctx, name).is_some_and(|l| {
+        ctx.locals
+            .iter()
+            .position(|x| x.id == l)
+            .is_some_and(|pos| pos < locals_mark && matches!(ctx.locals[pos].ty, MirType::DynTrait(_)))
+    });
+    if outer_dyn {
+        return true;
+    }
+    if !outer_handle_local(ctx, name, locals_mark) {
         return false;
     }
     let Some(rf) = ctx.locals.iter().find(|x| x.id == *id).and_then(|x| retain_for_ty(&x.ty)) else {
@@ -13814,9 +13849,21 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             // through a struct this function owns -- an alias
                             // of another binding's struct still belongs to it.
                             let dyn_field_owned = matches!(field_ty, MirType::DynTrait(_)) && {
+                                // 1.4.1 verifier round 36 (V36-6): an ARRAY element's
+                                // struct belongs to the array (`ds[0].sh = c`), so the
+                                // walk goes through array indexing too; without it the
+                                // old trait object was never released.
                                 let mut root = object.as_ref();
-                                while let ast::Expr::FieldAccess { object: inner, .. } = root {
-                                    root = inner.as_ref();
+                                loop {
+                                    match root {
+                                        ast::Expr::FieldAccess { object: inner, .. } => root = inner.as_ref(),
+                                        ast::Expr::IndexAccess { object: inner, .. }
+                                            if matches!(infer_expr_type(ctx, inner), MirType::Array(..)) =>
+                                        {
+                                            root = inner.as_ref()
+                                        }
+                                        _ => break,
+                                    }
                                 }
                                 match root {
                                     ast::Expr::Identifier { name, .. } => find_local_by_name(ctx, name)
@@ -14225,10 +14272,19 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             // not move `h.f` out of `h`: the mark the argument
                             // read set suppressed `h`'s drop (the struct and its
                             // closure leaked per store on JIT and Cranelift).
-                            let value_is_user_call = matches!(value, ast::Expr::FnCall { callee, .. }
-                                if matches!(callee.as_ref(), ast::Expr::Identifier { name, .. }
-                                    if visible_local(ctx, name).is_none()
-                                        && ctx.user_fn_names.contains(name.as_str())));
+                            // Round 36 (V36-5): the same for a method call (a
+                            // builtin's method spelling is rewritten to the
+                            // global call before lowering, so this is a Kryos
+                            // method) and a call through a local closure.
+                            let value_is_user_call = match value {
+                                ast::Expr::FnCall { callee, .. } => matches!(callee.as_ref(),
+                                    ast::Expr::Identifier { name, .. }
+                                        if visible_local(ctx, name).is_some_and(|l| matches!(l.ty, MirType::Function { .. }))
+                                            || (visible_local(ctx, name).is_none()
+                                                && ctx.user_fn_names.contains(name.as_str()))),
+                                ast::Expr::MethodCall { .. } => true,
+                                _ => false,
+                            };
                             if val_shared || value_is_user_call {
                                 for id in &val_moved_marks {
                                     ctx.partial_moved_locals.remove(id);
@@ -19364,7 +19420,23 @@ fn replace_chain_base(e: &ast::Expr, base: &ast::Expr) -> ast::Expr {
 fn lower_match_inner(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::MatchArm]) -> Operand {
     let from_caller = vcopy_holds_from_caller(ctx, subject);
     own::enter_match(ctx, from_caller);
+    let masks_len = ctx.arm_variant_masks.len();
+    let mark = ctx.locals.len();
+    for a in arms {
+        let mut names = Vec::new();
+        pattern_variant_idents(ctx, &a.pattern, &mut names);
+        let mut ranges = vec![a.body.span()];
+        if let Some(g) = a.guard.as_deref() {
+            ranges.push(g.span());
+        }
+        for n in names {
+            for r in &ranges {
+                ctx.arm_variant_masks.push((n.clone(), r.file_id, r.start, r.end, mark));
+            }
+        }
+    }
     let result = lower_match_arms(ctx, subject, arms);
+    ctx.arm_variant_masks.truncate(masks_len);
     own::exit_match(ctx);
     if let Operand::Local(slot) = result {
         own::finish_join(ctx, slot);
@@ -21122,7 +21194,7 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
         // `call void @foo` and discarded the result (r read back as 0).
         ast::Expr::Await { value, .. } => infer_expr_type(ctx, value),
 
-        ast::Expr::Identifier { name, .. } => {
+        ast::Expr::Identifier { name, span: id_span } => {
             // The local the name refers to -- before a global of the same
             // name, as lowering resolves it, and never one whose scope has
             // ended (that typed an outer `p` as an inner `let p` of another
@@ -21130,6 +21202,13 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
             // 1.4.1 verifier round 35 (V35-2): a local and a bare actor field
             // come before a nullary enum variant of the same name, as the
             // type checker resolves them (`let Red = 5` segfaulted).
+            // Round 36 (V36-1): except in the arm of a match testing that
+            // variant, where the name is the arm's own binding.
+            if arm_variant_masked(ctx, name, *id_span) {
+                if let Some((enum_name, _)) = find_enum_variant(ctx, name) {
+                    return MirType::Enum(enum_name);
+                }
+            }
             if let Some(local_ty) = visible_local(ctx, name).map(|l| l.ty.clone()) {
                 return local_ty;
             }
@@ -21139,8 +21218,14 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
             if let Some(fty) = bare_actor_field_type(ctx, name) {
                 return fty;
             }
-            if let Some((enum_name, _)) = find_enum_variant(ctx, name) {
-                return MirType::Enum(enum_name);
+            // Round 36 (V36-4): a module-level `let` of the name comes before
+            // the variant too, as the type checker resolves it.
+            let is_global = ctx.mutable_globals.contains_key(name.as_str())
+                || ctx.const_defs.contains_key(name.as_str());
+            if !is_global {
+                if let Some((enum_name, _)) = find_enum_variant(ctx, name) {
+                    return MirType::Enum(enum_name);
+                }
             }
             // Check if it's a mutable module-level global.
             if let Some((mir_ty, _)) = ctx.mutable_globals.get(name.as_str()) {
@@ -25678,10 +25763,26 @@ fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand
         ast::Expr::BoolLiteral { value, .. } => Operand::Constant(Constant::Bool(*value)),
         ast::Expr::StringLiteral { value, .. } => Operand::Constant(Constant::Str(value.clone())),
         ast::Expr::NoneLiteral { .. } => Operand::Constant(Constant::None),
-        ast::Expr::Identifier { name, .. } => {
+        ast::Expr::Identifier { name, span: id_span } => {
             // Built-in `null` constant - lowers to integer 0 (raw pointer/handle sentinel).
             if name == "null" {
                 return Operand::Constant(Constant::Int(0));
+            }
+            // Round 36 (V36-1): in the arm of a match testing the variant
+            // `name`, the name is the arm's binding (see `arm_variant_masked`).
+            if arm_variant_masked(ctx, name, *id_span) {
+                if let Some((enum_name, variant_idx)) = find_enum_variant(ctx, name) {
+                    let temp = ctx.alloc_temp(MirType::Enum(enum_name.clone()));
+                    ctx.emit(Instruction::Assign {
+                        dest: temp,
+                        value: RValue::EnumVariant {
+                            enum_name,
+                            variant_idx,
+                            fields: vec![],
+                        },
+                    });
+                    return Operand::Local(temp);
+                }
             }
             let is_local = visible_local(ctx, name).is_some();
             // 1.4.1 verifier round 34 (F3): a bare actor state field shadows a
@@ -26745,17 +26846,23 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
         ast::Expr::StringLiteral { value, .. } => RValue::ConstString(value.clone()),
         ast::Expr::NoneLiteral { .. } => RValue::ConstNone,
 
-        ast::Expr::Identifier { name, .. } => {
+        ast::Expr::Identifier { name, span: id_span } => {
             // Built-in `null` constant - lowers to integer 0 (raw pointer/handle sentinel).
             if name == "null" {
                 return RValue::ConstInt(0);
             }
-            let is_local = visible_local(ctx, name).is_some();
-            // A unit enum variant (`None`, `Red`), unless a local or a bare
-            // actor field has the name: those come first, as the type checker
-            // resolves them (1.4.1 verifier round 35, V35-2: `let Red = 5`
-            // read a variant handle and segfaulted).
-            if !is_local && bare_actor_field_type(ctx, name).is_none() {
+            // Round 36 (V36-1): in the arm of a match testing the variant
+            // `name`, the name is the arm's binding (see `arm_variant_masked`).
+            let masked = arm_variant_masked(ctx, name, *id_span);
+            let is_local = !masked && visible_local(ctx, name).is_some();
+            // A unit enum variant (`None`, `Red`), unless a local, a bare
+            // actor field or a module-level `let` has the name: those come
+            // first, as the type checker resolves them (1.4.1 verifier round
+            // 35, V35-2: `let Red = 5` read a variant handle and segfaulted;
+            // round 36, V36-4: the same for a module-level `let`).
+            let is_global = ctx.mutable_globals.contains_key(name.as_str())
+                || ctx.const_defs.contains_key(name.as_str());
+            if masked || (!is_local && !is_global && bare_actor_field_type(ctx, name).is_none()) {
                 if let Some((enum_name, variant_idx)) = find_enum_variant(ctx, name) {
                     return RValue::EnumVariant {
                         enum_name,
@@ -29485,6 +29592,26 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                                         return RValue::Use(Operand::Local(tmp));
                                     }
                                 }
+                                // 1.4.1 verifier round 36 (V36-6): a `dyn` local the
+                                // block declares (`{ let z: dyn T = ..  z }`) keeps its
+                                // scope-end drop; the value is copied into an unnamed
+                                // temp BEFORE that drop, and `dyn_own` gives the copy
+                                // its own reference (a named holder's copy retains).
+                                // Moving `z` instead lost its drop while `dyn_own`
+                                // still retained the copy: one trait object leaked.
+                                let inner_dyn = ctx
+                                    .locals
+                                    .iter()
+                                    .position(|l| l.id == id && l.name.is_some())
+                                    .filter(|p| *p >= scope_start)
+                                    .map(|p| ctx.locals[p].ty.clone())
+                                    .filter(|t| matches!(t, MirType::DynTrait(_)));
+                                if let Some(ty) = inner_dyn {
+                                    let tmp = ctx.alloc_temp(ty);
+                                    ctx.emit(Instruction::Assign { dest: tmp, value: rv });
+                                    emit_named_scope_drops(ctx, scope_start);
+                                    return RValue::Use(Operand::Local(tmp));
+                                }
                             }
                             take_tail_identifier(ctx, name, scope_start, None);
                             emit_named_scope_drops(ctx, scope_start);
@@ -31286,6 +31413,58 @@ fn visible_local<'a>(ctx: &'a LoweringContext, name: &str) -> Option<&'a MirLoca
         .find(|l| l.name.as_deref() == Some(name) && !ctx.hidden_locals.contains(&l.id.0))
 }
 
+/// Bare-ident sub-patterns of `pat` that name an enum variant (V36-1).
+fn pattern_variant_idents(ctx: &LoweringContext, pat: &ast::Pattern, out: &mut Vec<String>) {
+    match pat {
+        ast::Pattern::Ident { name, .. } => {
+            if find_enum_variant(ctx, name).is_some() {
+                out.push(name.clone());
+            }
+        }
+        ast::Pattern::Tuple { elements, .. } => {
+            for e in elements {
+                pattern_variant_idents(ctx, e, out);
+            }
+        }
+        ast::Pattern::Struct { fields, .. } => {
+            for (_, p) in fields {
+                pattern_variant_idents(ctx, p, out);
+            }
+        }
+        ast::Pattern::Enum { fields, .. } => {
+            for p in fields {
+                pattern_variant_idents(ctx, p, out);
+            }
+        }
+        ast::Pattern::Or { patterns, .. } => {
+            for p in patterns {
+                pattern_variant_idents(ctx, p, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 1.4.1 verifier round 36 (V36-1): whether `name` at `span` sits in the arm
+/// of a match whose pattern tests the variant `name`, with no binding of
+/// `name` made inside the match (a pattern binding, an inner `let`, a
+/// parameter of a lambda lowered there). The type checker gives such a use
+/// the arm's own binding (the matched value, which is that variant), so a
+/// local or actor field of the name declared before the match must not
+/// shadow it (a parameter `Red: i64` read as a `Color` segfaulted).
+fn arm_variant_masked(ctx: &LoweringContext, name: &str, span: kryos_errors::Span) -> bool {
+    if ctx.arm_variant_masks.is_empty() || find_enum_variant(ctx, name).is_none() {
+        return false;
+    }
+    let local_pos = ctx
+        .locals
+        .iter()
+        .rposition(|l| l.name.as_deref() == Some(name) && !ctx.hidden_locals.contains(&l.id.0));
+    ctx.arm_variant_masks.iter().rev().any(|(n, f, s, e, mark)| {
+        n == name && span.file_id == *f && span.start >= *s && span.end <= *e && local_pos.is_none_or(|p| p < *mark)
+    })
+}
+
 /// The type of `name` as a bare state field of the actor whose handler is
 /// being lowered (a visible local of that name shadows it).
 fn bare_actor_field_type(ctx: &LoweringContext, name: &str) -> Option<MirType> {
@@ -32311,7 +32490,12 @@ fn collect_identifiers(
     ctx: &LoweringContext,
 ) {
     match expr {
-        ast::Expr::Identifier { name, .. } => {
+        ast::Expr::Identifier { name, span: id_span } => {
+            // Round 36 (V36-1): in the arm of a match testing the variant
+            // `name`, the name is the variant, not the outer local or field.
+            if !bound.contains(name) && arm_variant_masked(ctx, name, *id_span) {
+                return;
+            }
             // Only a name in scope here is a capture: one matching just an
             // ended scope's local is a global or a function.
             if !bound.contains(name) && !seen.contains(name) && visible_local(ctx, name).is_some() {

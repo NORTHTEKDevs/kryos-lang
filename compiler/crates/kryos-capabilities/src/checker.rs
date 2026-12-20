@@ -961,6 +961,12 @@ struct CapabilityChecker {
     /// classification, which must not depend on the ambient call site at
     /// all.
     structural_lambda_eval_depth: std::cell::Cell<u32>,
+    /// 1.4.1 verifier round 36 (V36-8): nesting depth of
+    /// `resolve_container_path_caps`. A field store whose value reads the
+    /// same field back through an accessor (`h.f = h.get()`, `get` returning
+    /// `self.f`) makes the provenance walk cyclic; past the bound the value
+    /// resolves to the fail-closed `Unknown` (charged as `all`).
+    container_path_depth: std::cell::Cell<u32>,
     /// Accumulated diagnostics.
     diagnostics: Vec<Diagnostic>,
     /// Map from function name to the capability set used for cross-function
@@ -1295,6 +1301,7 @@ impl CapabilityChecker {
             current_fn_entry_scope_depth: 0,
             transparent_lambda_params: HashSet::new(),
             structural_lambda_eval_depth: std::cell::Cell::new(0),
+            container_path_depth: std::cell::Cell::new(0),
             diagnostics: Vec::new(),
             fn_capabilities: HashMap::new(),
             extern_fns: std::collections::HashSet::new(),
@@ -3853,6 +3860,17 @@ impl CapabilityChecker {
                 if own_params.contains(name) {
                     return ClosureCapsResult::DependsOnParam(name.clone());
                 }
+                // 1.4.1 verifier round 36 (V36-2): inside an actor handler a bare
+                // name that is a fn-bearing state field reads the FIELD, not a
+                // same-named function or builtin (the type checker and lowering
+                // resolve it that way). Its value was written by some earlier
+                // dispatch and cannot be traced, so it fails closed like
+                // `self.<field>` does. Before this, `let f = apply` then `f(..)`
+                // was charged the global `apply`'s (empty) set and ran the
+                // field's closure with no capability.
+                if self.current_actor_fn_state_fields.contains(name.as_str()) {
+                    return ClosureCapsResult::Unknown;
+                }
                 if self.defined_fns.contains(name) {
                     // If `name` ITSELF has a hot parameter (it forwards a
                     // caller-supplied fn-value into a call, directly or
@@ -4096,6 +4114,37 @@ impl CapabilityChecker {
     ///   built from a LITERAL, directly or via a local alias, to be traced).
     #[allow(clippy::too_many_arguments)]
     fn resolve_container_path_caps(
+        &self,
+        expr: &Expr,
+        path: &[PathStep],
+        working: &HashMap<String, CapabilitySet>,
+        fn_return_caps: &HashMap<String, ClosureCapsResult>,
+        local_caps: &HashMap<String, ClosureCapsResult>,
+        local_container_lits: &HashMap<String, Expr>,
+        own_params: &HashSet<String>,
+    ) -> ClosureCapsResult {
+        // V36-8: a cyclic provenance walk (see `container_path_depth`) fails
+        // closed instead of overflowing the stack.
+        let depth = self.container_path_depth.get();
+        if depth >= 64 {
+            return ClosureCapsResult::Unknown;
+        }
+        self.container_path_depth.set(depth + 1);
+        let r = self.resolve_container_path_caps_inner(
+            expr,
+            path,
+            working,
+            fn_return_caps,
+            local_caps,
+            local_container_lits,
+            own_params,
+        );
+        self.container_path_depth.set(depth);
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_container_path_caps_inner(
         &self,
         expr: &Expr,
         path: &[PathStep],

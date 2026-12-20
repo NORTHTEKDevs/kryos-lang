@@ -663,6 +663,15 @@ pub struct TypeChecker {
     /// `resolve_actor_self_field_invoke_caps`); this is the same rule applied
     /// to the row.
     current_actor_fn_state_fields: std::collections::HashSet<String>,
+    /// 1.4.1 verifier round 36 (V36-7): the env scope index that holds a
+    /// handler's state fields, parameters and top-level `let`s (they share one
+    /// scope), and the state field names a parameter or such a `let` has
+    /// rebound. A bare call to a name in that set is a call to the local, not
+    /// an ambiguous field/function call. Round 36 (V36-3): every state field
+    /// name of the actor, for the thread-body check (`check_thread_actor_state`).
+    actor_handler_scope: Option<usize>,
+    actor_handler_shadowed: std::collections::HashSet<String>,
+    actor_handler_state_fields: std::collections::HashSet<String>,
     /// The actor whose handler body is being checked (G4-V6). Only its own
     /// handlers may read or destructure its state; a user `impl`/trait block
     /// on the actor type sets `current_self_type` but not this.
@@ -1595,6 +1604,9 @@ impl TypeChecker {
             pending_cap_var_ids: Vec::new(),
             cap_accum_stack: Vec::new(),
             current_actor_fn_state_fields: std::collections::HashSet::new(),
+            actor_handler_scope: None,
+            actor_handler_shadowed: std::collections::HashSet::new(),
+            actor_handler_state_fields: std::collections::HashSet::new(),
             current_actor_handler: None,
             dump_fn_effects: std::env::var("KRYOS_DUMP_FN_EFFECTS")
                 .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
@@ -6328,6 +6340,35 @@ impl TypeChecker {
         self.current_function_name.clone().or_else(|| self.sh_global_ctx.clone())
     }
 
+    /// 1.4.1 verifier round 36 (V36-3): actor state used inside a `spawn` or
+    /// `parallel for` body started in a handler. The thread body is checked as
+    /// working on copies of what it names, but a bare state field (or `self`)
+    /// lowers to the actor's own state: the thread wrote it while the handler
+    /// did (an accepted data race, `cnt = cnt + 1` lost updates). Rejected.
+    fn check_thread_actor_state(&mut self, name: &str, span: Span) {
+        if !self.ref_frames.iter().any(|(_, k)| *k == "spawn" || *k == "parallel for") {
+            return;
+        }
+        if self.is_actor_state_ref(name) {
+            self.error_with_code(
+                format!("`{name}` is this actor's state, and a `spawn` / `parallel for` body runs on another thread, so using it there races with the actor's handlers; copy the value into a `let` before the thread starts, or send the result back to the actor as a message"),
+                span,
+                kryos_errors::codes::E0110,
+            );
+        }
+    }
+
+    /// Whether `name`, resolved here, is the handler's actor state: `self` or a
+    /// bare state field not rebound by a parameter or handler-level `let` (V36-3).
+    fn is_actor_state_ref(&self, name: &str) -> bool {
+        let Some(h) = self.actor_handler_scope else { return false };
+        if self.env.var_depth(name) != Some(h) {
+            return false;
+        }
+        name == "self"
+            || (self.actor_handler_state_fields.contains(name) && !self.actor_handler_shadowed.contains(name))
+    }
+
     /// G4 round 36: a closure that rebinds a capture of type `t` owns a real copy of it - a
     /// value with no shared state, or an array of such values (the move copies the array; a
     /// map is not copied and a nested container shares its inner values).
@@ -6880,6 +6921,16 @@ impl TypeChecker {
                         let ft = self.resolve_type_expr(&sf.ty);
                         self.env.define_var_mut(sf.name.clone(), ft);
                     }
+                    // V36-7: see `actor_handler_scope`.
+                    self.actor_handler_scope = Some(self.env.depth() - 1);
+                    self.actor_handler_state_fields =
+                        state_fields.iter().map(|sf| sf.name.clone()).collect();
+                    self.actor_handler_shadowed = h
+                        .params
+                        .iter()
+                        .filter(|p| self.actor_handler_state_fields.contains(&p.name))
+                        .map(|p| p.name.clone())
+                        .collect();
                     // Bind params from the REGISTERED signature, not by
                     // re-resolving `p.ty` here. `register_decl` already resolved
                     // the same `TypeExpr` to build the handler's `FunctionSig`,
@@ -6985,6 +7036,9 @@ impl TypeChecker {
                     self.current_function_name = prev_fn;
                     self.current_return_type = prev_ret;
                     self.env.pop_scope();
+                    self.actor_handler_scope = None;
+                    self.actor_handler_shadowed.clear();
+                    self.actor_handler_state_fields.clear();
                 }
                 self.current_self_type = prev_self;
                 self.current_actor_handler = prev_actor_handler;
@@ -8171,6 +8225,13 @@ impl TypeChecker {
                 } else {
                     self.env.define_var(name.clone(), final_ty);
                 }
+                // V36-7: a handler-level `let` rebinding a state field.
+                if pattern.is_none()
+                    && self.actor_handler_scope == Some(self.env.depth() - 1)
+                    && self.actor_handler_state_fields.contains(name.as_str())
+                {
+                    self.actor_handler_shadowed.insert(name.clone());
+                }
                 if let Some((bn, sid)) = ref_borrow_target {
                     let here = self.env.current_scope_id();
                     self.live_borrows.push((bn, sid, here));
@@ -8199,6 +8260,16 @@ impl TypeChecker {
                 span,
                 op,
             } => {
+                // V36-3: a write to actor state from a thread body.
+                {
+                    let mut root = target;
+                    while let Expr::FieldAccess { object, .. } | Expr::IndexAccess { object, .. } = root {
+                        root = object;
+                    }
+                    if let Expr::Identifier { name, span: rsp } = root {
+                        self.check_thread_actor_state(name, *rsp);
+                    }
+                }
                 // Ownership round T (MS-3): a reference variable is never
                 // reassigned (judged in `report_ref_escapes`).
                 if let Expr::Identifier { name, .. } = target {
@@ -12933,8 +13004,16 @@ impl TypeChecker {
 
             // Identifier lookup.
             Expr::Identifier { name, span } => {
+                self.check_thread_actor_state(name, *span);
                 if let (Some(f), Some(d)) = (self.sh_fname(), self.env.var_depth(name)) {
-                    let ty = self.env.lookup_var(name).cloned().unwrap_or(Type::Error);
+                    // V36-3: actor state is never a closure's own copy (lowering
+                    // reaches it through `self`), so a closure using it shares
+                    // state for the thread rule, like a captured map.
+                    let ty = if self.is_actor_state_ref(name) {
+                        Type::Error
+                    } else {
+                        self.env.lookup_var(name).cloned().unwrap_or(Type::Error)
+                    };
                     let m = self.env.is_mutable(name);
                     self.sh_refs.push((f, name.clone(), d, *span));
                     self.sh_ref_info.push((ty, m));
@@ -13524,12 +13603,19 @@ impl TypeChecker {
                     // the function (`apply("hi")` with a `fn(str) -> str` field and
                     // a global `fn apply(x: i64)` passed a string as an integer).
                     // Rejected rather than resolved either way.
-                    if self.current_actor_fn_state_fields.contains(cname.as_str())
+                    // A local of that name visible here (a parameter, a
+                    // handler-level `let`, or a binding in an inner scope) is
+                    // what the call means, and is not ambiguous (V36-7).
+                    let field_visible = self.actor_handler_scope.is_some()
+                        && self.env.var_depth(cname) == self.actor_handler_scope
+                        && !self.actor_handler_shadowed.contains(cname.as_str());
+                    if field_visible
+                        && self.current_actor_fn_state_fields.contains(cname.as_str())
                         && self.env.lookup_function(cname).is_some()
                     {
                         self.error_with_code(
                             format!(
-                                "`{cname}(..)` in an actor handler is ambiguous: `{cname}` is both a state field and a function; rename one, or bind the field first (`let f = {cname}` then `f(..)`)"
+                                "`{cname}(..)` in an actor handler is ambiguous: `{cname}` is both a state field and a function; rename one of them"
                             ),
                             *span,
                             kryos_errors::codes::E0110,

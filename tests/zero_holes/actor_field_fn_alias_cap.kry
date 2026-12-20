@@ -1,0 +1,35 @@
+// expect-check: E0507
+// 1.4.1 verifier round 36 (V36-2): in a handler, `let f = apply` with a
+// function-typed state field `apply` and a global `fn apply` read the FIELD at
+// run time while the capability checker charged the global function's (empty)
+// set, so a closure stored in the field ran `file_read` / `env_get` from a
+// handler with no capabilities. The bare name of a fn-bearing state field now
+// resolves fail-closed (`all`), like `self.apply`.
+fn apply(x: str) -> str {
+    return x
+}
+
+actor A {
+    apply: fn(str) -> str
+
+    fn set(self, f: fn(str) -> str, reply: i64) {
+        apply = f
+        send(reply, 0)
+    }
+
+    fn go(self, reply: i64) {
+        let f = apply
+        let r = f("secret.txt")
+        send(reply, len(r))
+    }
+}
+
+@capabilities(all)
+fn main() {
+    let a = A()
+    let ch = chan()
+    a.set(|p: str| env_get("USERNAME") + ":" + file_read(p), ch)
+    let _ = recv(ch)
+    a.go(ch)
+    println(to_string(recv(ch)))
+}

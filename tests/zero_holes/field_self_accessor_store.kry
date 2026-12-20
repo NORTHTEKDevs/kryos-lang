@@ -1,0 +1,23 @@
+// expect-out: 2
+// free-diag: 1
+// 1.4.1 verifier round 36 (V36-8): `h.f = h.get()` with `get` returning
+// `self.f`, then a call through `h.f`, sent the capability checker's closure
+// provenance walk around a cycle (`h.f` -> `h.get()` -> `self.f` -> `h.f`)
+// until `kryos check` overflowed its stack. The walk is bounded and fails
+// closed.
+struct H {
+    f: fn(i64) -> i64,
+}
+
+impl H {
+    fn get(self) -> fn(i64) -> i64 {
+        return self.f
+    }
+}
+
+@capabilities(all)
+fn main() {
+    let mut h = H { f: |x: i64| x + 1 }
+    h.f = h.get()
+    println(to_string(h.f(1)))
+}

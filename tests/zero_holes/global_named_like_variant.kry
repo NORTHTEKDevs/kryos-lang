@@ -1,0 +1,16 @@
+// expect-out: 10
+// free-diag: 1
+// 1.4.1 verifier round 36 (V36-4): a module-level `let` named like a nullary
+// enum variant was lowered as the variant (its tag or box address), while the
+// type checker resolves the global. The global wins, as a local does.
+enum Color {
+    Red,
+    Blue,
+}
+
+let Red = 9
+
+fn main() {
+    let x = Red + 1
+    println(to_string(x))
+}
