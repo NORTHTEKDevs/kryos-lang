@@ -294,11 +294,6 @@ pub struct LoweringContext {
     /// unannotated `let col = Collector()` whose type is inferred directly
     /// from the constructor call and never erased).
     local_actor_types: HashMap<u32, String>,
-    /// 1.4.1 verifier round 38 (V38-9): locals holding an actor handler's
-    /// `self` (`let me = self`, and copies of one): the actor's STATE pointer,
-    /// so a message sent through one converts it to the actor id like
-    /// `self.m(..)` does.
-    self_alias_locals: HashSet<u32>,
     /// Functions/methods whose declared RETURN type names an actor:
     /// fn_name (or `Type__method` for impl methods) -> actor_type_name.
     /// Captured at signature-registration time (alongside `func_ret_types`),
@@ -758,7 +753,6 @@ impl LoweringContext {
             current_actor: None,
             field_actor_types: HashMap::new(),
             local_actor_types: HashMap::new(),
-            self_alias_locals: HashSet::new(),
             fn_return_actor_types: HashMap::new(),
             const_defs: HashMap::new(),
             mutable_globals: HashMap::new(),
@@ -1364,7 +1358,6 @@ impl LoweringContext {
         self.capture_boxes.clear();
         self.try_catch_target = None;
         self.local_actor_types.clear();
-        self.self_alias_locals.clear();
     }
 
     /// Save the per-function state so we can restore it after monomorphization.
@@ -1410,7 +1403,6 @@ impl LoweringContext {
             // and locals live in a different function.
             try_catch_target: self.try_catch_target.take(),
             local_actor_types: std::mem::take(&mut self.local_actor_types),
-            self_alias_locals: std::mem::take(&mut self.self_alias_locals),
             // `lower_function` calls `ctx.reset()`, which unconditionally
             // clears these three sets. Local ids restart at 0 for every
             // function, so WITHOUT saving/restoring them here, a nested
@@ -1482,7 +1474,6 @@ impl LoweringContext {
         self.capture_boxes = state.capture_boxes;
         self.try_catch_target = state.try_catch_target;
         self.local_actor_types = state.local_actor_types;
-        self.self_alias_locals = state.self_alias_locals;
         self.dropped_locals = state.dropped_locals;
         self.param_locals = state.param_locals;
         self.partial_moved_locals = state.partial_moved_locals;
@@ -1542,7 +1533,6 @@ struct FunctionState {
     capture_boxes: HashMap<u32, Vec<LocalId>>,
     try_catch_target: Option<TryCatchTarget>,
     local_actor_types: HashMap<u32, String>,
-    self_alias_locals: HashSet<u32>,
     dropped_locals: HashSet<u32>,
     param_locals: HashSet<u32>,
     partial_moved_locals: HashSet<u32>,
@@ -11512,22 +11502,15 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                 // 1.4.1 verifier round 38 (V38-9): `let me = self` in a handler
                 // (or a copy of another actor-typed local) is the same actor:
                 // `me.m()` linked against an unmangled `m` (link failure).
-                // The alias holds the STATE pointer `self` holds, so it is marked
-                // for the id conversion `self.m(..)` gets (`self_alias_locals`).
+                // V38-10: the alias binds the actor's id (`actor_self_id`).
                 let src_local = find_local_by_name(ctx, src).filter(|l| *l != local);
-                let (actor_ty, self_alias) = if src == "self" && src_local.is_some() {
-                    (ctx.current_actor.clone(), ctx.current_actor.is_some())
+                let actor_ty = if src == "self" && src_local.is_some() {
+                    ctx.current_actor.clone()
                 } else {
-                    (
-                        src_local.and_then(|l| ctx.local_actor_types.get(&l.0).cloned()),
-                        src_local.is_some_and(|l| ctx.self_alias_locals.contains(&l.0)),
-                    )
+                    src_local.and_then(|l| ctx.local_actor_types.get(&l.0).cloned())
                 };
                 if let Some(actor_ty) = actor_ty {
                     ctx.local_actor_types.insert(local.0, actor_ty);
-                    if self_alias {
-                        ctx.self_alias_locals.insert(local.0);
-                    }
                 }
             }
 
@@ -16910,21 +16893,6 @@ fn lower_spawn_block_prefixed(ctx: &mut LoweringContext, stmts: &[ast::Stmt], pr
         .map(|name| {
             let local =
                 find_local_by_name(ctx, name).expect("internal: spawn capture local not found");
-            // 1.4.1 verifier round 38 (V38-9): an alias of a handler's `self`
-            // holds the actor's STATE pointer; the body can only send it
-            // messages (state reads through it are E0110 there), so it
-            // travels as the actor's id, typed as the actor (below).
-            if ctx.self_alias_locals.contains(&local.0) {
-                let id = ctx.alloc_temp(MirType::I64);
-                ctx.emit(Instruction::Assign {
-                    dest: id,
-                    value: RValue::Call {
-                        func: "kryos_actor_id_of_state".into(),
-                        args: vec![Operand::Local(local)],
-                    },
-                });
-                return Operand::Local(id);
-            }
             let ty = ctx.locals.iter().find(|l| l.id == local).map(|l| l.ty.clone());
             match ty {
                 // G4 round 29: the runtime passes captures in integer slots;
@@ -25930,6 +25898,27 @@ fn lower_const_use(ctx: &mut LoweringContext, name: &str) -> Option<Operand> {
     Some(Operand::Local(tmp))
 }
 
+/// 1.4.1 verifier round 38 (V38-10): inside an actor handler (and the
+/// closures lowered in it) the local `self` holds the actor's STATE pointer.
+/// Used as a VALUE (an argument, a `let`, a message, a send receiver) `self`
+/// is the actor itself, so it is converted to the actor's id here. A state
+/// read (`self.f`, a bare field) looks `self` up directly and keeps the
+/// state pointer. Before, a message sent through the value found no actor
+/// and was silently lost.
+fn actor_self_id(ctx: &mut LoweringContext) -> Option<LocalId> {
+    ctx.current_actor.as_ref()?;
+    let state = find_local_by_name(ctx, "self")?;
+    let id = ctx.alloc_temp(MirType::I64);
+    ctx.emit(Instruction::Assign {
+        dest: id,
+        value: RValue::Call {
+            func: "kryos_actor_id_of_state".into(),
+            args: vec![Operand::Local(state)],
+        },
+    });
+    Some(id)
+}
+
 fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand {
     match expr {
         ast::Expr::IntLiteral { value, .. } => Operand::Constant(Constant::Int(*value)),
@@ -26047,6 +26036,11 @@ fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand
                             }
                         }
                     }
+                }
+            }
+            if name == "self" {
+                if let Some(id) = actor_self_id(ctx) {
+                    return Operand::Local(id);
                 }
             }
             let local = find_local_by_name(ctx, name)
@@ -27024,6 +27018,12 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             // Built-in `null` constant - lowers to integer 0 (raw pointer/handle sentinel).
             if name == "null" {
                 return RValue::ConstInt(0);
+            }
+            // V38-10: `self` as a value in an actor handler is the actor's id.
+            if name == "self" {
+                if let Some(id) = actor_self_id(ctx) {
+                    return RValue::Use(Operand::Local(id));
+                }
             }
             // Round 36 (V36-1): in the arm of a match testing the variant
             // `name`, the name is the arm's binding (see `arm_variant_masked`).
@@ -28470,28 +28470,11 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     if let Some((idx, _)) =
                         handlers.iter().enumerate().find(|(_, (h, _))| h == method)
                     {
-                        let mut obj = lower_expr_to_operand(ctx, object);
-                        // 1.4.1 round 11: inside a handler `self` is the actor's
-                        // STATE pointer, not its id. `self.m(..)` sent to that
-                        // number found no actor and the message was dropped
-                        // (a self-relay hung its sender).
-                        // V38-9: so is a local alias of `self` (`let me = self`).
-                        let self_alias = matches!(object.as_ref(), ast::Expr::Identifier { name, .. }
-                            if find_local_by_name(ctx, name).is_some_and(|l| ctx.self_alias_locals.contains(&l.0)));
-                        if (self_alias
-                            || matches!(object.as_ref(), ast::Expr::Identifier { name, .. } if name == "self"))
-                            && ctx.current_actor.as_deref() == Some(tn.as_str())
-                        {
-                            let id = ctx.alloc_temp(MirType::I64);
-                            ctx.emit(Instruction::Assign {
-                                dest: id,
-                                value: RValue::Call {
-                                    func: "kryos_actor_id_of_state".into(),
-                                    args: vec![obj],
-                                },
-                            });
-                            obj = Operand::Local(id);
-                        }
+                        // 1.4.1 round 11 / V38-10: inside a handler `self` is
+                        // the actor's STATE pointer; as a receiver it lowers
+                        // to the actor's id (`actor_self_id`), and so does an
+                        // alias of it (`let me = self` binds the id).
+                        let obj = lower_expr_to_operand(ctx, object);
                         // Ensure actor is in a local for ActorSend.
                         let actor_local = match obj {
                             Operand::Local(id) => id,
@@ -30091,7 +30074,16 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             let mut all_params: Vec<ast::Param> = captures
                 .iter()
                 .map(|name| {
-                    let ty = visible_local(ctx, name).and_then(|l| mir_type_to_type_expr(&l.ty));
+                    // V38-10: an actor-typed capture (an actor value, a
+                    // handler's `self` or an alias of it) keeps its actor
+                    // type: it erases to i64, and `x.m()` in the closure
+                    // linked against an unmangled `m`.
+                    let actor_ty = find_local_by_name(ctx, name)
+                        .and_then(|l| ctx.local_actor_types.get(&l.0).cloned());
+                    let ty = match actor_ty {
+                        Some(an) => Some(ast::TypeExpr::Simple { name: an, span: kryos_errors::Span::DUMMY }),
+                        None => visible_local(ctx, name).and_then(|l| mir_type_to_type_expr(&l.ty)),
+                    };
                     ast::Param {
                         name: name.clone(),
                         ty,

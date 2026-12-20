@@ -1,0 +1,94 @@
+// 1.4.1 verifier round 38 (V38-10): inside an actor handler `self` is the
+// actor's state. Used as a VALUE (passed to a function, aliased, sent to
+// another actor) it was that raw state pointer, so a message sent through it
+// was silently lost; captured by a closure, `self.m(..)` / `me.m(..)` in the
+// closure did not link. A value use of `self` is the actor handle; the
+// state stays readable through it in the handler and its closures.
+// expect-out: 7 | 19 | 119 | 1119 | 11119 | 11119
+
+actor B {
+    seen: i64
+
+    fn take(self, x: A, reply: i64) {
+        x.bumpn(100)
+        send(reply, 1)
+    }
+}
+
+actor A {
+    cnt: i64
+
+    fn bumpn(self, n: i64) {
+        cnt = cnt + n
+    }
+
+    fn go(self, reply: i64) {
+        poke(self)
+        send(reply, 1)
+    }
+
+    fn go2(self, reply: i64) {
+        cnt = cnt + 1
+        let me = self
+        poke2(me)
+        send(reply, 1)
+    }
+
+    fn go3(self, b: B, reply: i64) {
+        b.take(self, reply)
+    }
+
+    fn go4(self, reply: i64) {
+        let f = || self.bumpn(1000)
+        f()
+        send(reply, 1)
+    }
+
+    fn go5(self, reply: i64) {
+        let me = self
+        let g = || me.bumpn(10000)
+        g()
+        send(reply, 1)
+    }
+
+    fn go6(self, reply: i64) {
+        let h = || cnt + self.cnt * 0
+        send(reply, h())
+    }
+
+    fn get(self, reply: i64) {
+        send(reply, cnt)
+    }
+}
+
+fn poke(x: A) {
+    x.bumpn(7)
+}
+
+fn poke2(x: A) {
+    x.bumpn(11)
+}
+
+fn show(a: A, ch: i64) {
+    let _ = recv(ch)
+    a.get(ch)
+    println(to_string(recv(ch)))
+}
+
+fn main() {
+    let a = A()
+    let b = B()
+    let ch = chan()
+    a.go(ch)
+    show(a, ch)
+    a.go2(ch)
+    show(a, ch)
+    a.go3(b, ch)
+    show(a, ch)
+    a.go4(ch)
+    show(a, ch)
+    a.go5(ch)
+    show(a, ch)
+    a.go6(ch)
+    println(to_string(recv(ch)))
+}

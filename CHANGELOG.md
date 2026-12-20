@@ -456,6 +456,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `actor_self_alias_task.kry`, and the ownership-matrix rows
   `os_dyn_try_call_assign`, `os_struct_try_call_assign` and
   `os_enum_plain_array`.
+- Inside an actor handler, `self` used as a value (passed to a function,
+  bound with `let`, sent to another actor) is the actor itself: it was the
+  raw state pointer, so a message sent through it was silently lost. A
+  closure in a handler that captures `self` or an alias of it can send to it
+  (`|| self.m(..)` failed to link) and still reads state through `self.f`.
+  Pinned by `tests/zero_holes/actor_self_value.kry`.
 - Verifier round 37: the round-36 arm rule also covers an interpolated
   string as the arm body (`Red => "{name(Red)}"` read the parameter; the
   string's span now covers its braces) and a lambda inside the arm (a
