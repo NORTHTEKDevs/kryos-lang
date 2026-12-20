@@ -17087,3 +17087,24 @@ site that fix did not reach (V38-7).
 Checks: clippy -D warnings rc=0; vibecode lint 0 findings (lower.rs, check.rs, codegen.rs, arc.rs,
 native_symbols.rs); docs gates PASS; all pins and rows green on JIT/CL/LL, rows balanced at N=50/200
 with free-diag clean; full gate b65: 34 rc=0, ALLDONE, matrix 385x3, zero_holes 1159 PASS 0 FAIL, cargo test 1198 passed 0 failed.
+
+## 2026-12-20 - V38-10 fixed (2ba18fe9), gate b66 green
+
+- Fix: inside an actor handler (and closures lowered in it) `self` used as a
+  VALUE (argument, `let`, message payload, send receiver, closure capture)
+  lowers to `kryos_actor_id_of_state(self)` via `actor_self_id`; state reads
+  (`self.f`, bare fields) still use the state pointer. Before, a message sent
+  through such a value found no actor and was silently lost, and `|| self.m(..)`
+  failed to link. The round-11/V38-9 per-site id conversions and
+  `self_alias_locals` were removed (one rule replaces them).
+- Pin: tests/zero_holes/actor_self_value.kry (RED before: 0 / link failure;
+  GREEN on JIT, Cranelift, LLVM: 7 | 19 | 119 | 1119 | 11119 | 11119).
+- Pre-commit: 72/72 actor zero_holes pins PASS, FREE_DIAG 0, clippy -D warnings
+  rc=0, lint 0 findings, docs gates rc=0.
+- Gate b66: 34 rc=0, ALLDONE, matrix 385x3, zero_holes 1160 PASS 0 FAIL,
+  cargo test 1198 passed 0 failed.
+- Ruling: `self` as a value in an actor handler is the actor's id; only state
+  reads keep the state pointer - matches the language docs (an actor is
+  referenced by its handle) - cost if wrong: code relying on passing the raw
+  state pointer would break, but no such use is expressible in safe Kryos.
+- Next: verifier round 39 against 010b7725..2ba18fe9.
