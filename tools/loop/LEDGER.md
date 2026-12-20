@@ -16865,3 +16865,92 @@ Checks:
   0 failed.
 
 Commit: 835c9278 (pushed). Clean-round count is still 0; round 35 is next.
+
+
+
+## Verifier round 35 (closeout/ownership-1.4.1, base 0eeab094)
+
+The verifier found 7 defects, none a regression from 835c9278. I found an
+eighth (V35-8) while confirming V35-6. Clean areas per the verifier: 22
+tuple-param &mut shapes, about 40 closure field store shapes, and the
+thread check (no race accepted).
+1. V35-1 HIGH wrong value / ICE: a bare actor field read inside a lambda
+   in a handler read 0, a same-named global, a function address, or hit
+   the `log` ICE. The lambda did not capture `self`.
+   Fix: collect_identifiers captures `self` when a free identifier is a
+   bare actor field and `self` is visible.
+2. V35-2 HIGH crash / wrong value: an enum variant name took precedence
+   over a same-named local or actor field (`let Red = 5` segfaulted, rc 139).
+   Fix: in infer_expr_type and both identifier lowering paths, a visible
+   local or actor field is resolved before a nullary variant.
+3. V35-3 MEDIUM leak: a closure field store from an array, map or tuple
+   element leaked one closure per store.
+   Fix: fn_read_retained follows the temp chain to a kryos_fn_retain or an
+   Index read; such a value owns its reference, so it moves into the field
+   and the old one is released unconditionally.
+4. V35-4 MEDIUM leak: `dd.sh = q` re-store of a dyn field leaked.
+   Fix: a DynTrait field store releases the old value unconditionally
+   (dyn_own always gives the stored value its own reference).
+5. V35-5 MEDIUM leak: `h.f = ident(h.f)` leaked.
+   Fix: a value from a user-function call clears the partial-move marks of
+   its arguments (value_is_user_call), as a shared value does.
+6. V35-6 MEDIUM leak: `let (s, xs) = *r` leaked.
+   Fix: the tuple destructuring drop also treats owned_deref_temps as fresh.
+7. V35-7 LOW type confusion: a bare call `f(..)` in a handler, where `f` is
+   both a fn-typed state field and a global function, checked against the
+   global and ran inconsistently.
+   Fix: the checker rejects the ambiguous call with E0110 and a hint.
+8. V35-8 MEDIUM leak (found during V35-6): `push(..)` as a tuple or array
+   literal component leaked one array per evaluation.
+   Fix: own::consume_store moves an unnamed push result instead of
+   retaining it.
+
+Rulings:
+- Ruling: a lambda that reads a bare actor field captures `self`. Cost if
+  wrong: one extra capture per such lambda.
+- Ruling: a local or actor field shadows a same-named nullary variant,
+  matching the checker. Cost if wrong: none for programs the checker
+  accepts.
+- Ruling: a closure read from an element (fn_read_retained) moves into the
+  field and the old closure is released unconditionally. Cost if wrong: a
+  use-after-free; every probe measured diag 0.
+- Ruling: a dyn field store always releases the old value unconditionally.
+  Cost if wrong: a use-after-free if some path stores a dyn value without
+  its own reference; probes measured diag 0.
+- Ruling: a user-call value clears its arguments' partial-move marks. Cost
+  if wrong: a double free if a callee moved an argument (parameters are
+  borrows, so it cannot).
+- Ruling: the ambiguous field/function bare call is E0110. Resolving it to
+  the field would bypass the capability check (a closure call needs `all`,
+  E0507), so rejection is the fail-closed choice; no capability check is
+  weakened. Cost if wrong: a false rejection; the hint gives the rewrite.
+- Ruling: an unnamed push result moves into a literal component instead of
+  being retained. Cost if wrong: a use-after-free if the receiver was not
+  pre-retained; probes measured diag 0.
+- Ruling: RED evidence for this round comes from the verifier's runs on
+  835c9278 and from my pre-build probes (a2_lambda_plain printed `1 1`
+  instead of 6/11; c_local_variant printed nothing; l2c/l2d memstats had
+  array deallocs 50 short per 50 calls). The pre-fix binary was overwritten
+  by the rebuild, so no RED rerun of the final pins exists. Cost if wrong:
+  a pin that would have passed before the fix; the probes it was built
+  from did fail.
+
+RED -> GREEN:
+- GREEN on all 3 backends: a2/a3/a4/a6 print 6/11 (plus 2000, 100);
+  c_Red 1/2; c_local_variant 6; e1 and m_e2 give E0110.
+- Leaks: f4_map, f6_tuple, f10_tuple_diff, f16_dyn_same, f25_ident_field,
+  l4, l6, f8_arr balanced; l2_ref_only arrays 201/201 and 801/801. The four
+  new matrix rows are balanced at N=50/200 on JIT/CL/LL with diag 0.
+
+Checks:
+- lint: 0 findings on lower.rs, own.rs, check.rs
+- clippy -D warnings: rc=0
+- docs gates: 3/3 rc=0
+- matrix prefixes os_field (3 rows), os_ref (11), os_literal (1): 3 legs PASS
+- zero_holes pins actor_lambda_bare_field, enum_variant_name_shadow,
+  actor_field_fn_call_ambiguous, actor_field_builtin_name,
+  borrow_mut_tuple_param: PASS on 3 backends
+- gate b62: 34/34 rc=0 + ALLDONE. zero_holes 1140 PASS, 0 FAIL. cargo test
+  1198 passed, 0 failed.
+
+Commit: 37706b3c (pushed). Clean-round count is still 0; round 36 is next.
