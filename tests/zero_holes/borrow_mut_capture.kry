@@ -1,0 +1,56 @@
+// expect-out: assign 2 3 1 | refmut 2 3 1 | str 3 4 s1 | f 100 | h 100
+// free-diag: 1
+// Verifier round 33 (findings 2 and 3).
+// 2: a closure taking `&mut` of a captured `let mut` mutates it, like
+// `x = ..`, so it captures by move (gotcha #11). As a by-reference capture
+// the write was lost between calls (`refmut 1 1`) and, for a str, the store
+// released the outer variable's value: double free, and the outer `s` read
+// freed memory.
+// 3: `&mut` of a non-`mut` `let` closure that captures something, then a
+// direct call, ran the OLD body (5): the direct-call shortcut ignored the
+// write. Such a closure now loses the shortcut, like `let mut`.
+fn inc(r: &mut i64) {
+    *r = *r + 1
+}
+fn sets(r: &mut str) {
+    *r = *r + "!"
+}
+fn setf(r: &mut fn(i64) -> i64) {
+    *r = |x: i64| x * 100
+}
+
+fn main() {
+    let mut x = 1
+    let c = || {
+        x = x + 1
+        x
+    }
+    let a = c()
+    let b = c()
+    println("assign " + to_string(a) + " " + to_string(b) + " " + to_string(x))
+    let mut y = 1
+    let e = || {
+        inc(&mut y)
+        y
+    }
+    let a2 = e()
+    let b2 = e()
+    println("refmut " + to_string(a2) + " " + to_string(b2) + " " + to_string(y))
+    let mut s = "s" + to_string(1)
+    let k = || {
+        sets(&mut s)
+        len(s)
+    }
+    let a3 = k()
+    let b3 = k()
+    let junk = ["zzzzzzzzzzzz" + to_string(7), "yyyyyyyyyyyyyyyyyy" + to_string(7)]
+    println("str " + to_string(a3) + " " + to_string(b3) + " " + s)
+    let dd = "cap" + to_string(1)
+    let f = |x: i64| x + len(dd)
+    setf(&mut f)
+    println("f " + to_string(f(1)))
+    let h = |x: i64| x + len(dd)
+    let r = &mut h
+    setf(r)
+    println("h " + to_string(h(1)))
+}

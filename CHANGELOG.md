@@ -404,6 +404,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `tests/zero_holes/closure_map_literal_param.kry`, `borrow_mut_plain_let.kry`
   and `ref_local_param_return_copy.kry` and the ownership-matrix row
   `tools/ownership_matrix/extra/os_ref_closure_compare_send.kry`.
+- Verifier round 33: `&mut s` of a str, array or map parameter in the callee
+  (`sets(&mut s)`) released the caller's value when a new one was stored
+  through the reference, so the caller read freed memory and the value was
+  freed twice; the parameter is now the callee's own reference. A closure that
+  takes `&mut` of a variable it captured now captures it by move, like a
+  closure that assigns it (`x = ..`): the write was lost between calls and a
+  captured string was freed twice. `setf(&mut f)` on a plain `let f` closure
+  that captures something, then `f(..)`, ran the old body; it runs the new
+  one. `let r = &w; let r = r; return *r` on a parameter `w` shared the
+  caller's storage; it is now a copy. `push(xs, if c { g } else { h })` of
+  closures, and `&mut` of a closure parameter, leaked a closure each time.
+  Pinned by `tests/zero_holes/borrow_mut_param_owned.kry`,
+  `borrow_mut_capture.kry` and `ref_shadow_param_return_copy.kry` and the
+  ownership-matrix row
+  `tools/ownership_matrix/extra/os_ref_closure_push_branch_mutparam.kry`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.

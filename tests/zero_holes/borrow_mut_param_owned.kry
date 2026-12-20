@@ -1,0 +1,64 @@
+// expect-out: p1 old1 NEW2 | p2 o1 1 NA2 | p3 d1 NM2 | p4 1002 100 | p5 old1 NEW2
+// free-diag: 1
+// Verifier round 33 (finding 1): `&mut` of a str / array / map PARAMETER
+// in the callee. A store through the reference released the old value,
+// which was the CALLER's: the caller then read freed memory (`old1` printed
+// as the junk string allocated after the call) and the free diagnostics
+// reported a double free. The parameter is now the callee's own reference
+// (`let mut s = s` ahead of the body), so the caller keeps its value.
+fn sets(r: &mut str) {
+    *r = "NEW" + to_string(2)
+}
+fn seta(r: &mut [str]) {
+    *r = ["NA" + to_string(2)]
+}
+fn setm(r: &mut map<str, str>) {
+    *r = {"k": "NM" + to_string(2)}
+}
+fn setf(r: &mut fn(i64) -> i64) {
+    *r = |x: i64| x * 100
+}
+fn p1(s: str) -> str {
+    sets(&mut s)
+    return s
+}
+fn p2(xs: [str]) -> str {
+    seta(&mut xs)
+    return to_string(len(xs)) + " " + xs[0]
+}
+fn p3(m: map<str, str>) -> str {
+    setm(&mut m)
+    return m["k"]
+}
+fn p4(g: fn(i64) -> i64) -> i64 {
+    setf(&mut g)
+    return g(1)
+}
+fn p5(s: str) -> str {
+    let r = &mut s
+    sets(r)
+    return s
+}
+
+fn main() {
+    let a = "old" + to_string(1)
+    let ra = p1(a)
+    let junk1 = "zzzzzzzzzzzz" + to_string(7)
+    println("p1 " + a + " " + ra)
+    let xs = ["o" + to_string(1)]
+    let rx = p2(xs)
+    let junk2 = ["zzzzzzzzzzzz" + to_string(7)]
+    println("p2 " + xs[0] + " " + rx)
+    let m = {"k": "d" + to_string(1)}
+    let rm = p3(m)
+    let junk3 = ["zzzzzzzzzzzz" + to_string(7)]
+    println("p3 " + m["k"] + " " + rm)
+    let d = "d" + to_string(1)
+    let g = |x: i64| x + len(d)
+    let rg = p4(g)
+    println("p4 " + to_string(g(1000)) + " " + to_string(rg))
+    let b = "old" + to_string(1)
+    let rb = p5(b)
+    let junk5 = "zzzzzzzzzzzz" + to_string(7)
+    println("p5 " + b + " " + rb)
+}

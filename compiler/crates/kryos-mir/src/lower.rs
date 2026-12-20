@@ -170,6 +170,8 @@ pub struct LoweringContext {
     /// `collect_write_roots`), the "can be written" half of the value-copy
     /// rule (`vcopy_rewrite_stmt`).
     write_roots: HashSet<String>,
+    /// Round 33: names the current body takes `&mut` of (`MUT_BORROWED`).
+    mut_borrowed: HashSet<String>,
     /// One-shot: the next statement / match is already value-copy rewritten.
     vcopy_suppress: bool,
     vcopy_arms_done: bool,
@@ -713,6 +715,7 @@ impl LoweringContext {
             helper_name_of: HashMap::new(),
             vcopy_snapshot: false,
             write_roots: HashSet::new(),
+            mut_borrowed: HashSet::new(),
             vcopy_suppress: false,
             vcopy_arms_done: false,
             vcopy_live: HashMap::new(),
@@ -1410,6 +1413,7 @@ impl LoweringContext {
             param_locals: std::mem::take(&mut self.param_locals),
             partial_moved_locals: std::mem::take(&mut self.partial_moved_locals),
             write_roots: std::mem::take(&mut self.write_roots),
+            mut_borrowed: std::mem::take(&mut self.mut_borrowed),
             vcopy_live: std::mem::take(&mut self.vcopy_live),
             vcopy_captured: std::mem::take(&mut self.vcopy_captured),
             closure_capw: std::mem::take(&mut self.closure_capw),
@@ -1454,6 +1458,7 @@ impl LoweringContext {
         self.loop_hold_depths = state.loop_hold_depths;
         self.owned_tuple_old_reads = state.owned_tuple_old_reads;
         self.write_roots = state.write_roots;
+        self.mut_borrowed = state.mut_borrowed;
         self.vcopy_live = state.vcopy_live;
         self.vcopy_captured = state.vcopy_captured;
         self.closure_capw = state.closure_capw;
@@ -1504,6 +1509,7 @@ struct FunctionState {
     param_locals: HashSet<u32>,
     partial_moved_locals: HashSet<u32>,
     write_roots: HashSet<String>,
+    mut_borrowed: HashSet<String>,
     vcopy_live: HashMap<kryos_errors::Span, HashSet<String>>,
     vcopy_captured: HashSet<String>,
     /// Round G (SWV-2): closure local -> the outer names its body writes in place.
@@ -5787,6 +5793,8 @@ pub fn lower_function(
     ctx.fn_serial = ctx.fn_serial_next;
     let param_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
     ctx.write_roots = collect_write_roots_in(&param_names, &body.stmts);
+    ctx.mut_borrowed = MUT_BORROWED.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    let mut_borrowed = ctx.mut_borrowed.clone();
     ctx.closure_capw = LOCAL_FN_CAPW.with(|p| std::mem::take(&mut *p.borrow_mut()));
     ctx.closure_writes = LOCAL_FN_WRITES.with(|p| std::mem::take(&mut *p.borrow_mut()));
     ctx.vcopy_live = vcopy_live_map(&body.stmts);
@@ -5899,7 +5907,7 @@ pub fn lower_function(
     // (`vcopy_rewrite_stmt`): `fn inc(self: S) { self.x = .. }` started as an
     // alias of the caller's value on the JIT.
     let vcopy_body;
-    let body = match vcopy_param_entry_copies(ctx, name, params, &mir_params, body) {
+    let body = match vcopy_param_entry_copies(ctx, name, params, &mir_params, body, &mut_borrowed) {
         Some(b) => {
             vcopy_body = b;
             &vcopy_body
@@ -11285,7 +11293,10 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                     // `f` were already lowered as direct calls to this lambda
                     // (they kept running the old body). The indirect call reads
                     // the same captures by reference, so only speed changes.
+                    // Round 33: nor for a `let f` whose `&mut` the body takes
+                    // (`setf(&mut f)`, `let r = &mut f`), for the same reason.
                     if !*mutable
+                        && !ctx.mut_borrowed.contains(name.as_str())
                         && !captures.is_empty()
                         && !ctx.mutating_closures.contains(func_name.as_str())
                     {
@@ -11395,7 +11406,11 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
             // *r`, `(*r).xs`) is a copy, like one returned out of `w`.
             let from_caller = (vcopy_ty(ctx, &mir_ty)
                 && value.as_ref().is_some_and(|v| vcopy_holds_from_caller(ctx, v)))
-                || matches!(value, Some(ast::Expr::Borrow { inner, .. }) if vcopy_ret_from_caller(ctx, inner));
+                || matches!(value, Some(ast::Expr::Borrow { inner, .. }) if vcopy_ret_from_caller(ctx, inner))
+                // Round 33: a reference re-bound under its own name (`let r =
+                // r`) keeps the origin; the alias map skips a self-alias.
+                || (matches!(mir_ty, MirType::Ref { .. })
+                    && matches!(value, Some(v @ ast::Expr::Identifier { .. }) if vcopy_ret_from_caller(ctx, v)));
             // Now allocate the new local (after RHS is evaluated).
             let local = ctx.alloc_local(Some(name.clone()), mir_ty, *mutable);
             if from_caller {
@@ -23246,6 +23261,7 @@ fn vcopy_param_entry_copies(
     params: &[ast::Param],
     mir_params: &[MirParam],
     body: &ast::Block,
+    mut_borrowed: &HashSet<String>,
 ) -> Option<ast::Block> {
     // A closure's OWN parameters follow the rule like a named function's
     // (`|x: C| { x.a = .. }` wrote through to the caller on JIT / Cranelift and
@@ -23258,6 +23274,18 @@ fn vcopy_param_entry_copies(
     let mut lets = Vec::new();
     for (p, mp) in params.iter().zip(mir_params.iter()) {
         if lambda && p.span == kryos_errors::Span::DUMMY {
+            continue;
+        }
+        // 1.4.1 verifier round 33: a str / array / map / closure parameter the
+        // body takes `&mut` of is the body's own reference: `let mut s = s`
+        // ahead of the body. A store through the reference (`*r = ..`) releases
+        // the old value, which was the CALLER's (use after free, double free).
+        // The binding shares the caller's buffer, like the parameter does.
+        if mut_borrowed.contains(&p.name)
+            && matches!(mp.ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. } | MirType::Function { .. })
+        {
+            let value = ast::Expr::Identifier { name: p.name.clone(), span: p.span };
+            lets.push(ast::Stmt::Let { name: p.name.clone(), mutable: true, ty: None, value: Some(value), pattern: None, span: p.span });
             continue;
         }
         // A `@copy` struct parameter the body writes through is the body's own
@@ -24401,6 +24429,9 @@ thread_local! {
     /// writes in place (`let f = || { sort(xs) }` writes `xs`). A reference to the local
     /// (a call, or handing it to something that calls it) counts as those writes.
     static LOCAL_FN_CAPW: std::cell::RefCell<HashMap<String, HashSet<String>>> = std::cell::RefCell::new(HashMap::new());
+    /// Round 33: every name the body takes `&mut` of (`&mut s`), filled by
+    /// `collect_write_roots_in` for `vcopy_param_entry_copies`.
+    static MUT_BORROWED: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::new(HashSet::new());
     /// Every method name an impl or trait declares.
     static KNOWN_METHODS: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::new(HashSet::new());
     /// Ownership round H (SWV-1): per function key (as `PARAM_WRITES`), the module-level globals
@@ -24708,6 +24739,7 @@ fn wr_call_args(idx: Option<Vec<usize>>, receiver: Option<&ast::Expr>, args: &[a
 fn collect_write_roots_in(params: &[String], stmts: &[ast::Stmt]) -> HashSet<String> {
     LOCAL_FN_WRITES.with(|p| p.borrow_mut().clear());
     LOCAL_FN_CAPW.with(|p| p.borrow_mut().clear());
+    MUT_BORROWED.with(|p| p.borrow_mut().clear());
     for p in params {
         wr_bind_local(p, None);
     }
@@ -24899,6 +24931,12 @@ fn wr_expr(e: &ast::Expr, out: &mut HashSet<String>) {
         ast::Expr::IndexAccess { object, index, .. } => {
             wr_expr(object, out);
             wr_expr(index, out);
+        }
+        ast::Expr::Borrow { inner, mutable: true, .. } => {
+            if let ast::Expr::Identifier { name, .. } = inner.as_ref() {
+                MUT_BORROWED.with(|p| p.borrow_mut().insert(name.clone()));
+            }
+            wr_expr(inner, out)
         }
         ast::Expr::Borrow { inner, .. }
         | ast::Expr::Deref { inner, .. }
@@ -25668,9 +25706,13 @@ fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand
             // consumer leaves it to the statement-end temp drop; a consumer
             // that takes it over escapes it there.
             let slot_owned = slot.is_some_and(|s| own::recorded(ctx, s) && own::is_owned_temp(ctx, &Operand::Local(s)));
+            // 1.4.1 verifier round 33: a closure join slot too. `push(GA, if c
+            // { h } else { g })` retained the copy for the array and nothing
+            // released the slot's own reference: one closure leaked per push.
             if fresh_branch
                 && ctx.locals.iter().any(|x| {
-                    x.id == temp && matches!(x.ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. })
+                    x.id == temp
+                        && matches!(x.ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. } | MirType::Function { .. })
                 })
                 && slot_owned
             {
@@ -31892,6 +31934,17 @@ fn expr_mutates_names(
         ast::Expr::IndexAccess { object, index, .. } => {
             expr_mutates_names(object, names, out);
             expr_mutates_names(index, names, out);
+        }
+        // 1.4.1 verifier round 33: `&mut x` of a capture mutates it, like
+        // `x = ..` (captured by move). As a by-reference capture the store
+        // through the reference released the outer variable's value (double
+        // free) and the write was lost between calls.
+        ast::Expr::Borrow { inner, mutable: true, .. }
+            if matches!(inner.as_ref(), ast::Expr::Identifier { name, .. } if names.contains(name.as_str())) =>
+        {
+            if let ast::Expr::Identifier { name, .. } = inner.as_ref() {
+                out.insert(name.clone());
+            }
         }
         ast::Expr::Borrow { inner, .. }
         | ast::Expr::Deref { inner, .. }
