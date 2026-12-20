@@ -1,0 +1,47 @@
+// 1.4.1 verifier round 34 (finding 2): storing into a closure field the
+// closure it already holds (`h.f = g` with `h.f` already `g`, `h.f = same(h)`)
+// skipped the old value's release (same handle) but still retained the new
+// one: one closure leaked per store on all three backends. Also the re-store
+// of a field read (`let k = h.f; h.f = k`, `h.f = h.f`) and a branch value.
+struct H {
+    f: fn(i64) -> i64,
+}
+
+fn same(h: H) -> fn(i64) -> i64 {
+    return h.f
+}
+
+fn round(i: i64) -> i64 {
+    let d = "d" + to_string(i * 7919)
+    let g = |x: i64| x + len(d)
+    let k2 = |x: i64| x + 1
+    let mut h2 = H { f: g }
+    h2.f = g
+    let mut r = h2.f(1)
+    h2.f = same(h2)
+    r = r + h2.f(1)
+    let k = h2.f
+    h2.f = k
+    r = r + h2.f(1)
+    h2.f = h2.f
+    r = r + h2.f(1)
+    h2.f = if i % 2 == 0 { g } else { k2 }
+    r = r + h2.f(1)
+    return r - len(d)
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        tot = tot + round(i)
+        i = i + 1
+    }
+    println(tot)
+}

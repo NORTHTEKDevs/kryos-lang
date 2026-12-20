@@ -14045,17 +14045,6 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 None
                             };
                             lower_nested_field_assign(ctx, object, field, val_op.clone());
-                            if let Some(old) = old_fn_field {
-                                let sink = ctx.alloc_temp(MirType::I64);
-                                ctx.emit(Instruction::Assign {
-                                    dest: sink,
-                                    value: RValue::Call {
-                                        func: "kryos_fn_release_if_ne".to_string(),
-                                        args: vec![Operand::Local(old), val_op.clone()],
-                                    },
-                                });
-                                ctx.dropped_locals.insert(old.0);
-                            }
                             // A NAMED str/array/map local stored into a field
                             // stays live and is dropped at its own scope end,
                             // so the field takes its own reference (a temp is
@@ -14226,6 +14215,53 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                         },
                                     });
                                 }
+                            }
+                            // The replaced closure / trait object, released after
+                            // the new value took its reference (above). 1.4.1
+                            // verifier round 34 (F2): a new value that carries a
+                            // reference of its own (a named local or a field read,
+                            // retained above; a call result) may be the old handle
+                            // (`h.f = g` with `h.f` already `g`, `h.f = same(h)`),
+                            // so the old one is released unconditionally, as a str
+                            // field's is. `release_if_ne(old, new)` skipped it, and
+                            // the retain leaked one closure per store. Otherwise
+                            // the guard stays: a same-handle store of a value with
+                            // no reference of its own keeps the field's. An owned
+                            // join slot (`h.f = if c { g } else { k }`) took its own
+                            // retain in every branch and moves it in: follow the
+                            // copies back to it, as the str path does (round 11).
+                            let join_owned = || {
+                                let Operand::Local(mut t) = val_op else { return false };
+                                for _ in 0..8 {
+                                    if own::slot_fact(ctx, &Operand::Local(t)) == Some(true) {
+                                        return true;
+                                    }
+                                    let def = pre_fill.iter().chain(ctx.current_instructions.iter()).rev().find_map(|i| match i {
+                                        Instruction::Assign { dest, value } if *dest == t => Some(value),
+                                        _ => None,
+                                    });
+                                    match def {
+                                        Some(RValue::Use(Operand::Local(next))) => t = *next,
+                                        _ => return false,
+                                    }
+                                }
+                                false
+                            };
+                            if let Some(old) = old_fn_field {
+                                let new_arg = if new_owns_ref || val_shared || join_owned() {
+                                    Operand::Constant(Constant::Int(0))
+                                } else {
+                                    val_op.clone()
+                                };
+                                let sink = ctx.alloc_temp(MirType::I64);
+                                ctx.emit(Instruction::Assign {
+                                    dest: sink,
+                                    value: RValue::Call {
+                                        func: "kryos_fn_release_if_ne".to_string(),
+                                        args: vec![Operand::Local(old), new_arg],
+                                    },
+                                });
+                                ctx.dropped_locals.insert(old.0);
                             }
                         } else {
                             // Fallback: evaluate RHS into a temp (may have side effects).
@@ -23281,8 +23317,13 @@ fn vcopy_param_entry_copies(
         // ahead of the body. A store through the reference (`*r = ..`) releases
         // the old value, which was the CALLER's (use after free, double free).
         // The binding shares the caller's buffer, like the parameter does.
+        // Round 34 (F1): a tuple parameter too (`*r = (..)` through `&mut t`
+        // freed the caller's tuple); a tuple `let` is its own copy.
         if mut_borrowed.contains(&p.name)
-            && matches!(mp.ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. } | MirType::Function { .. })
+            && matches!(
+                mp.ty,
+                MirType::Str | MirType::Array(_, _) | MirType::Map { .. } | MirType::Function { .. } | MirType::Tuple(_)
+            )
         {
             let value = ast::Expr::Identifier { name: p.name.clone(), span: p.span };
             lets.push(ast::Stmt::Let { name: p.name.clone(), mutable: true, ty: None, value: Some(value), pattern: None, span: p.span });
@@ -25575,20 +25616,28 @@ fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand
                 return Operand::Constant(Constant::Int(0));
             }
             let is_local = visible_local(ctx, name).is_some();
+            // 1.4.1 verifier round 34 (F3): a bare actor state field shadows a
+            // global, a constant and a function of the same name (`log`), as
+            // the type checker resolves it; it is read below.
+            let actor_field = !is_local
+                && ctx.current_actor.as_ref().is_some_and(|a| {
+                    ctx.actor_state_fields.get(a).is_some_and(|fs| fs.iter().any(|(n, _)| n == name.as_str()))
+                })
+                && find_local_by_name(ctx, "self").is_some();
             // Mutable module-level global: emit a real runtime load.
-            if !is_local {
+            if !is_local && !actor_field {
                 if let Some((mir_ty, _)) = ctx.mutable_globals.get(name.as_str()).cloned() {
                     return Operand::Local(emit_global_load(ctx, name, mir_ty));
                 }
             }
             // Immutable constant: inline its value expression at the use site, as its type.
-            if !is_local {
+            if !is_local && !actor_field {
                 if let Some(op) = lower_const_use(ctx, name) {
                     return op;
                 }
             }
             // Function name used as a value (function pointer).
-            if !is_local && ctx.func_ret_types.contains_key(name.as_str()) {
+            if !is_local && !actor_field && ctx.func_ret_types.contains_key(name.as_str()) {
                 let rvalue = RValue::Closure {
                     func_name: name.clone(),
                     captures: vec![],
@@ -26641,6 +26690,41 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 };
             }
             let is_local = visible_local(ctx, name).is_some();
+            // Bare-field actor-state READ inside a handler (`return count`,
+            // `count + amount`): route to ActorStateLoad, mirroring the
+            // `self.field` path. Without this, a bare field name fell through
+            // to the fresh-i64 fallback and silently read 0 (docs/09-
+            // concurrency.md uses bare-field state throughout - backlog #25).
+            // 1.4.1 verifier round 34 (F3): resolved before globals, constants
+            // and function names, as the type checker and `infer_expr_type`
+            // resolve it: a field named like a function (`log`) lowered to a
+            // function value (a Cranelift panic, an undefined `@log_env`).
+            if !is_local {
+                if let Some(aname) = ctx.current_actor.clone() {
+                    if let Some(fields) = ctx.actor_state_fields.get(&aname).cloned() {
+                        if let Some((_fname, field_idx)) =
+                            fields.iter().find(|(n, _)| n == name)
+                        {
+                            if let Some(self_local) = find_local_by_name(ctx, "self") {
+                                let fty = ctx
+                                    .struct_defs
+                                    .get(aname.as_str())
+                                    .and_then(|fs| {
+                                        fs.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone())
+                                    })
+                                    .unwrap_or(MirType::I64);
+                                let dest = ctx.alloc_temp(fty);
+                                ctx.emit(Instruction::ActorStateLoad {
+                                    dest,
+                                    state_ptr: self_local,
+                                    field_offset: *field_idx,
+                                });
+                                return RValue::Use(Operand::Local(dest));
+                            }
+                        }
+                    }
+                }
+            }
             // Mutable module-level global: emit a real runtime load.
             if !is_local {
                 if let Some((mir_ty, _)) = ctx.mutable_globals.get(name.as_str()).cloned() {
@@ -26667,37 +26751,6 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     func_name: name.clone(),
                     captures: vec![],
                 };
-            }
-            // Bare-field actor-state READ inside a handler (`return count`,
-            // `count + amount`): route to ActorStateLoad, mirroring the
-            // `self.field` path. Without this, a bare field name fell through
-            // to the fresh-i64 fallback and silently read 0 (docs/09-
-            // concurrency.md uses bare-field state throughout - backlog #25).
-            if !is_local {
-                if let Some(aname) = ctx.current_actor.clone() {
-                    if let Some(fields) = ctx.actor_state_fields.get(&aname).cloned() {
-                        if let Some((_fname, field_idx)) =
-                            fields.iter().find(|(n, _)| n == name)
-                        {
-                            if let Some(self_local) = find_local_by_name(ctx, "self") {
-                                let fty = ctx
-                                    .struct_defs
-                                    .get(aname.as_str())
-                                    .and_then(|fs| {
-                                        fs.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone())
-                                    })
-                                    .unwrap_or(MirType::I64);
-                                let dest = ctx.alloc_temp(fty);
-                                ctx.emit(Instruction::ActorStateLoad {
-                                    dest,
-                                    state_ptr: self_local,
-                                    field_offset: *field_idx,
-                                });
-                                return RValue::Use(Operand::Local(dest));
-                            }
-                        }
-                    }
-                }
             }
             let local = find_local_by_name(ctx, name)
                 .unwrap_or_else(|| ctx.alloc_local(Some(name.to_string()), MirType::I64, false));

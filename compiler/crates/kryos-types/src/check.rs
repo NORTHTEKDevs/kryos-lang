@@ -15923,6 +15923,15 @@ impl TypeChecker {
                         kryos_errors::codes::E0110,
                     );
                 }
+                // 1.4.1 verifier round 34 (F4): `&mut x` rebinds `x` like `x = ..`
+                // (the MIR lowering captures it by move since round 33), so the
+                // thread-sharing check sees the same kind of write (`sh_marks` 2).
+                if *mutable {
+                    if let Expr::Identifier { span: rs, .. } = inner.as_ref() {
+                        let e = self.sh_marks.entry((rs.file_id, rs.start)).or_insert(0);
+                        *e = (*e).max(2);
+                    }
+                }
                 let inner_ty = self.infer_expr(inner);
                 Type::Reference {
                     inner: Box::new(inner_ty),

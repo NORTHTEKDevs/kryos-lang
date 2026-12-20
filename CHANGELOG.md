@@ -419,6 +419,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `borrow_mut_capture.kry` and `ref_shadow_param_return_copy.kry` and the
   ownership-matrix row
   `tools/ownership_matrix/extra/os_ref_closure_push_branch_mutparam.kry`.
+- Verifier round 34: `&mut t` of a tuple parameter, then a store through it
+  (`*r = (..)`), released the caller's tuple (the caller read freed memory,
+  a double free); a tuple parameter is now the callee's own reference too.
+  Storing into a closure field the closure it already held (`h.f = g`,
+  `h.f = same(h)`, `h.f = if c { g } else { k }`) leaked a closure each time.
+  An actor state field named like a function (`log`, `abs`) and read by its
+  bare name in a handler crashed the Cranelift backend and failed the LLVM
+  build; it reads the field. A closure that takes `&mut` of a captured `str`
+  or array of plain values may now run on another thread, like one that
+  assigns it: it owns a moved copy since round 33, and the thread check
+  rejected it as shared (`E0110`). Maps and structs stay rejected. Pinned by
+  `tests/zero_holes/borrow_mut_tuple_param.kry`,
+  `actor_field_builtin_name.kry` and `borrow_mut_capture_thread.kry` and the
+  ownership-matrix row
+  `tools/ownership_matrix/extra/os_field_closure_restore_same.kry`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.
