@@ -16628,3 +16628,85 @@ Checks:
   1198 passed, 0 failed)
 
 Commit: 6d41f16c (pushed). Clean-round count is still 0; round 32 is next.
+
+## Verifier round 32 (closeout/ownership-1.4.1, base 03a21607)
+
+Round 32 had 6 findings: 3 CRITICAL and 3 MEDIUM. F1 was a regression
+from round 31 (6d41f16c). The other 5 were pre-existing. All 6 are fixed
+in 565ec4bf.
+
+1. F1 CRITICAL use-after-free (regression from 6d41f16c): a map literal
+   holding a closure parameter plus another retain of it (a push or
+   `[g,g]`) paid the round-31 "owed" debt. The caller kept its drop and
+   freed an env the map still held.
+2. F2 CRITICAL use-after-free (pre-existing): a map literal took no
+   reference to the closure values it held.
+   Fix for 1 and 2: map literal lowering now retains closure values the
+   same way array literal elements do (retain_or_move_literal_element).
+   keep_closures_passed_to_escaping_params replaces owed with a claimed
+   set. An owed use can be paid only by a kryos_fn_retain of the parameter
+   when that retain is the next mention of the parameter, and each retain
+   pays one use only.
+3. F3 CRITICAL wrong value and double free, LLVM only (pre-existing):
+   `&mut` of a plain `let` wrote to a temp copy. The write was lost and the
+   value was freed twice.
+   Fix: the LLVM backend gives an alloca to any local whose `&mut` is taken
+   (AddrOf mutable), so the reference points at the real local.
+4. F4 MEDIUM wrong value: `let r = &w; return (*r).xs` and `return *r`,
+   where w is a parameter, aliased the caller's storage.
+   Fix: in plain-let Rule 4, a `let r = &<caller place>` carries the
+   caller origin.
+5. F5 MEDIUM leak: a callee that only compared closures (`g == h`) leaked
+   them on every call.
+6. F6 MEDIUM leak: a closure parameter forwarded in an actor send leaked
+   on every call.
+   Fix for 5 and 6: a BinOp compare and an ActorSend are not uses in the
+   escape scan.
+
+Rulings:
+- Ruling: an owed use can be paid only by a kryos_fn_retain of the
+  parameter that is its next mention, and each retain pays once (the
+  claimed set). Cost if wrong: a leak, counted as an escape; never a
+  use-after-free.
+- Ruling: a push of the parameter with no reference left is an escape.
+  Cost if wrong: a leak only.
+- Ruling: a BinOp compare and an ActorSend are not uses. The send takes
+  its own reference, per the ir.rs actor_handler doc and the measured
+  balance in probe ac2 mode 1. Cost if wrong: a dangling env if a backend's
+  send ever stops retaining.
+- Ruling: map literals retain closure values. Cost if wrong: an extra
+  retain would leak; the measured counts are flat.
+- Ruling: LLVM gives an alloca to any local whose `&mut` is taken. It does
+  not reject `&mut` of a non-mut `let` at check time, because that would
+  change language semantics; JIT and Cranelift already accept it and write
+  the local. Cost if wrong: none for values; a small perf cost.
+- Ruling: `let r = &<caller place>` carries the caller origin. Cost if
+  wrong: an extra copy; never a wrong value.
+
+RED -> GREEN:
+- F1: the RED evidence is the verifier's captured output on 6d41f16c
+  (probes ml2, ml and ml3 mode 4, and lk2 mode 2: RELEASE-AFTER-FREE
+  diag). The fix was built before I re-ran RED myself. That is a TDD
+  ordering slip, noted here. The new pin closure_map_literal_param covers
+  these shapes and is GREEN.
+- F2: pin closure_map_literal_param is RED on kryos_base (RELEASE-AFTER-FREE
+  diag on all 3 backends) and GREEN now.
+- F3: pin borrow_mut_plain_let is RED on LL ("x 1 | s old1" plus a
+  DOUBLE-FREE diag) and GREEN on all 3 backends now.
+- F4: pin ref_local_param_return_copy is RED (e2, e5 and e6 printed
+  CHANGED on JIT, CL and LL) and GREEN now.
+- F5 and F6: matrix row os_ref_closure_compare_send (400). On kryos_base
+  it leaked arc live 101/801 at N=50/400. Now live is 2 at both N.
+- Probe sweep: 534 runs (verify32 ml2/ml/ml3/lk2/ac2/vl modes 1-9, and
+  verify31 ms/lk/ce2/tr/db/rs/gn). All rc=0, diag 0, the same values on
+  all backends, and counts identical at N=10 and N=80.
+
+Checks:
+- lint: 0 findings on lower.rs and the LLVM codegen.rs
+- docs gates: 3/3 rc=0
+- clippy -D warnings: rc=0
+- matrix prefix os_ref: 9 rows x 3 legs PASS
+- gate b59: 34/34 rc=0 + ALLDONE (zero_holes 1131 PASS, 0 FAIL; cargo test
+  1198 passed, 0 failed)
+
+Commit: 565ec4bf (pushed). Clean-round count is still 0; round 33 is next.
