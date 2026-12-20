@@ -16792,3 +16792,76 @@ Checks:
   Defender quarantine above). cargo test 1198 passed, 0 failed.
 
 Commit: eb59fcda (pushed). Clean-round count is still 0; round 34 is next.
+
+
+## Verifier round 34 (closeout/ownership-1.4.1, base 756bcc43)
+
+The verifier found one defect introduced by eb59fcda (F4) and three
+pre-existing ones. About 66 other shapes were clean. The verifier agent
+died once on a network error (API ENOTFOUND); it was resumed and finished.
+1. F1 CRITICAL use-after-free / double free: `&mut t` of a tuple parameter,
+   then `*r = (..)`, released the caller's tuple. Round 33 missed tuples.
+   Fix: vcopy_param_entry_copies also rebinds a tuple parameter whose
+   `&mut` the body takes.
+2. F2 MEDIUM leak: a closure field re-store of the handle it already held
+   (`h.f = g`, `h.f = same(h)`, `h.f = if c { g } else { k }`) skipped the
+   old release (release_if_ne saw the same handle) but still retained the
+   new value: one closure leaked per store.
+   Fix: the old closure is released after the new value takes its
+   reference, and unconditionally when that value owns a reference (a
+   retained named local or field read, a call result, an owned join slot
+   traced through own::slot_fact).
+3. F3 LOW compiler ICE: an actor field named like a function (`log`) read
+   by bare name in a handler lowered to a function value (Cranelift panic,
+   LLVM undefined @log_env).
+   Fix: both identifier paths (operand and rvalue) resolve a bare actor
+   field before globals, consts and function names, as the checker does.
+4. F4 LOW false rejection (introduced by eb59fcda): the thread-sharing
+   check still treated a `&mut x` capture as by-reference after round 33
+   made it a move, so `spawn` with a `sets(&mut t)` closure got E0110.
+   Fix: `&mut x` marks a rebinding (sh_marks kind 2), as `x = ..` does.
+
+Rulings:
+- Ruling: a tuple parameter whose `&mut` is taken is rebound
+  `let mut t = t`. Cost if wrong: one copy per call.
+- Ruling: a closure field's old value is released unconditionally when
+  the new value owns a reference; otherwise the release_if_ne guard stays.
+  Cost if wrong: a use-after-free if some path moves a referenceless
+  value in. Every probe measured diag 0.
+- Ruling: a bare actor field shadows a same-named global, const or
+  function inside a handler, matching the type checker. Cost if wrong:
+  none for programs the checker accepts.
+- Ruling: `&mut x` counts as a rebinding in the thread check. The capture
+  is accepted only when sh_owns_copy holds (scalars, str, arrays of plain
+  values); maps and structs stay rejected (f4_map_reject: 2x E0110). This
+  does not weaken the check: the closure owns a moved copy. f4_race
+  (thread grows its copy 200k times while main writes 2M times) prints
+  `200002 2000001 2` on JIT/CL/LL with diag 0. Cost if wrong: a data race.
+- Ruling: in gate b61, fmt_deep_leak_pin failed only its JIT peak-RSS leg
+  ("JIT did not run (peak 0 bytes)"); the same pin's JIT output check
+  passed in that run. Rerun alone twice (TMP moved, and default TMP): rc=0
+  both times, JIT peak 7MB. Classed as a transient measurement failure
+  (the powershell peak probe read a process that did not start or was
+  blocked), not a defect. Cost if wrong: a flaky JIT memory leg that hides
+  a real regression; the CL/LL legs and the reruns make that unlikely.
+
+RED -> GREEN:
+- RED on the pre-fix binary: borrow_mut_tuple_param crashed with 4 free
+  diags; actor_field_builtin_name hit the Cranelift panic "no entry found
+  for key"; borrow_mut_capture_thread gave 3x E0110; matrix row
+  os_field_closure_restore_same had arc live 50/200/400 at N=50/200/400.
+- GREEN: all 3 zero_holes pins pass on 3 backends. The matrix row has arc
+  live 0 at N=50/200/400, values 1435/6190/12890 unchanged, diag 0. The
+  verifier's f1/f3/f4 repros are correct on all 3 backends; f2b modes 0-3
+  and f2x modes 0-5 are flat.
+
+Checks:
+- lint: 0 findings on lower.rs and check.rs
+- clippy -D warnings: rc=0
+- docs gates: 3/3 rc=0
+- matrix prefixes os_field (1 row) and os_ref (10 rows): 3 legs PASS
+- gate b61: 33/34 rc=0 + ALLDONE (fmt_deep_leak_pin JIT leg, see ruling;
+  rc=0 on rerun). zero_holes 1137 PASS, 0 FAIL. cargo test 1198 passed,
+  0 failed.
+
+Commit: 835c9278 (pushed). Clean-round count is still 0; round 35 is next.
