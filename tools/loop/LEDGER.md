@@ -16986,3 +16986,48 @@ Rulings:
 - Ruling: V36-3 and V36-9 are newly found pre-existing classes, fixed in this round rather than deferred.
 
 Checks: clippy -D warnings rc=0; vibecode lint 0 findings; docs gates (narrow_int, stability_stale, status) PASS; full gate b63: 34/34 rc=0 + ALLDONE (ownership matrix 375x3, zero_holes 1147 PASS 0 FAIL, cargo test 1198 passed 0 failed). Fix commit e46e40c3.
+
+## 1.4.1 verifier round 37 (2026-12-20) - fix commit b571fada
+
+Verifier (one opus agent, sequential) against e46e40c3: 9 findings (3 CRITICAL, 1 HIGH, 5 MEDIUM); all
+reproduced independently before fixing, all fixed with pins.
+
+- V37-1 CRITICAL: interpolated-string arm body escaped the V36-1 arm mask (parser spanned only the first
+  text piece). Fix: InterpolatedString span runs to its last token. Pin zero_holes/arm_variant_interp.
+- V37-2 CRITICAL (regression from e46e40c3): lambda inside a masked arm lost the masks (lower_function's
+  reset cleared them), so a global `let Red` beat the variant. Fix: pending_lambda_arm_masks installed by
+  reset. Pin zero_holes/global_variant_lambda_arm.
+- V37-3 CRITICAL: coop_spawn task in an actor handler wrote actor state (lost updates). Fix: the task is a
+  ref frame ("coop_spawn task") for check_thread_actor_state: E0110. Pin zero_holes/actor_coop_state_race.
+- V37-4 HIGH: bare variant-named arm pattern on a non-enum subject crashed (lowering normalized it to a tag
+  test). Fix: checker E0100 (check_arm_variant_on_non_enum, top-level and or-alternatives). Pin
+  zero_holes/match_variant_on_scalar.
+- V37-5 MEDIUM: dyn field store into a map value leaked the old object. Fix: dyn_field_owned root walk goes
+  through map indexing. Row os_dyn_map_value_field_store.
+- V37-6/V37-7 MEDIUM: dyn local re-assigned the object it holds / from an if-match join leaked. Fix:
+  unconditional old release for a dyn dest (new value always owns its reference under dyn_own), and the
+  old-value snapshot read after the RHS (same block as its release). Rows os_dyn_assign_join_same,
+  os_dyn_loop_assign_same.
+- V37-8 MEDIUM: dyn method call: field argument read marked the struct moved; result not counted as an owned
+  reference. Fix: vtable-call args restore partial-move marks; global_new_is_call_result counts VtableCall.
+  Rows os_dyn_call_field_arg, os_dyn_call_field_store.
+- V37-9 MEDIUM (LLVM): plain-enum payload box (kryos_calloc) dropped through the ARC stub (ignored). Fix:
+  enum_is_plain payloads freed with kryos_free in the inline and helper enum drops. Rows
+  os_enum_enum_payload_fn, os_actor_enum_enum_msg.
+
+- Ruling: V37-4 rejects (E0100) instead of lowering the pattern as a binding - the lowering treats a
+  variant-named bare pattern as a tag test in 30+ places and infer_expr_type can fall back to i64 for an
+  enum subject, so gating lowering on it risked silent miscompiles of real enum matches; every program the
+  rejection affects crashed on all backends - cost if wrong: a catch-all binding spelled like a variant on
+  a scalar must be renamed.
+- Ruling: the coop_spawn task frame also applies the existing outside-reference rule (a `&` from outside
+  used in the task is E0110) - the task runs later, at coop_run - cost if wrong: a false rejection when
+  coop_run is called in the same frame.
+- Ruling: a dyn dest's old value is released unconditionally - dyn_own gives every store its own reference
+  - cost if wrong: a dyn store path that does not transfer a reference would under-count (none found;
+  all 9 dyn matrix rows and the full matrix balanced).
+- Ruling: a plain enum's payload box is always a kryos_calloc box (the only boxing path for an aggregate
+  enum payload is EnumVariant's) - cost if wrong: an arc-allocated payload box freed with kryos_free.
+
+Checks: clippy -D warnings rc=0; vibecode lint 0 findings (lower.rs, check.rs, codegen.rs, parser.rs);
+docs gates PASS; repros and pins green on JIT/CL/LL with free-diag clean; full gate b64: 34/34 rc=0, ALLDONE, zero_holes 1151 PASS 0 FAIL, ecosystem 259/259, cargo test 1198 passed 0 failed.
