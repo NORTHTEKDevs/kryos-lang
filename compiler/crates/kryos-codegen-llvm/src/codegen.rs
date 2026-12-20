@@ -2829,7 +2829,13 @@ impl LlvmCodegen {
                             => {
                                 let nested = format!("__kryos_drop_{n}");
                                 self.emit_line(&format!("  {fval} = load ptr, ptr {fgep}"));
-                                self.emit_line(&format!("  call void @{nested}(ptr {fval})"));
+                                // V37-9: a plain enum's payload box is a
+                                // `kryos_calloc` box the ARC stub ignores.
+                                if matches!(*fty, MirType::Enum(_)) && self.enum_is_plain(n) {
+                                    self.emit_line(&format!("  call void @kryos_free(ptr {fval})"));
+                                } else {
+                                    self.emit_line(&format!("  call void @{nested}(ptr {fval})"));
+                                }
                             }
                         _ => {}
                     }
@@ -12831,6 +12837,30 @@ impl LlvmCodegen {
         self.shareable_walk(name, false, 0)
     }
 
+    /// 1.4.1 verifier round 37 (V37-9): an enum none of whose variants holds a
+    /// droppable field. Its `__kryos_drop_<name>` is the ARC-box stub, so a
+    /// `kryos_calloc` payload box of it (an enum's enum payload) is freed with
+    /// `kryos_free` instead (the stub ignored it: one box leaked per value).
+    fn enum_is_plain(&self, name: &str) -> bool {
+        self.enum_defs.get(name).is_some_and(|vs| {
+            vs.iter().all(|v| {
+                v.fields.iter().all(|f| {
+                    !matches!(
+                        f,
+                        MirType::Str
+                            | MirType::Array(_, _)
+                            | MirType::Struct(_)
+                            | MirType::Function { .. }
+                            | MirType::Enum(_)
+                            | MirType::Shared(_)
+                            | MirType::Tuple(_)
+                            | MirType::Map { .. }
+                    )
+                })
+            })
+        })
+    }
+
     /// Mirror of MIR's `shareable_enum_walk`: no Enum payload; struct
     /// payloads shareable.
     fn enum_shareable(&self, name: &str) -> bool {
@@ -13805,7 +13835,13 @@ impl LlvmCodegen {
                         MirType::Enum(name) => {
                             self.emit_line(&format!("  {fv} = load ptr, ptr {gep}"));
                             let inner = name.clone();
-                            self.emit_line(&format!("  call void @__kryos_drop_{inner}(ptr {fv})"));
+                            // 1.4.1 verifier round 37 (V37-9): an enum payload is a
+                            // `kryos_calloc` box (see `enum_is_plain`).
+                            if self.enum_is_plain(&inner) {
+                                self.emit_line(&format!("  call void @kryos_free(ptr {fv})"));
+                            } else {
+                                self.emit_line(&format!("  call void @__kryos_drop_{inner}(ptr {fv})"));
+                            }
                         }
                         MirType::Shared(_) => {
                             self.emit_line(&format!("  {fv} = load ptr, ptr {gep}"));

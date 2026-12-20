@@ -1,0 +1,67 @@
+trait Sh {
+    fn area(self) -> i64
+}
+
+struct Sq {
+    s: i64,
+    tag: str,
+}
+
+impl Sh for Sq {
+    fn area(self) -> i64 {
+        return self.s * self.s + len(self.tag)
+    }
+}
+
+struct D {
+    sh: dyn Sh,
+}
+
+struct In {
+    sh: dyn Sh,
+}
+
+struct E {
+    inner: In,
+}
+
+struct W {
+    ds: [D],
+}
+
+fn mk(i: i64) -> dyn Sh {
+    let q: dyn Sh = Sq { s: 1, tag: "m" + to_string(i) }
+    return q
+}
+
+fn pick(a: dyn Sh, b: dyn Sh, c: bool) -> dyn Sh {
+    let r: dyn Sh = if c { a } else { b }
+    return r
+}
+
+fn round(i: i64) -> i64 {
+    let q: dyn Sh = Sq { s: 2, tag: "q" + to_string(i) }
+    let c: dyn Sh = Sq { s: 3, tag: "c" + to_string(i) }
+    let mut r = 0
+    let mut m: map<str, D> = {}
+    m["a"] = D { sh: q }
+    m["a"].sh = c
+    r = m["a"].sh.area()
+    return r
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let mut it = 50
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        tot = tot + round(i)
+        i = i + 1
+    }
+    println(tot)
+}

@@ -1,0 +1,21 @@
+// 1.4.1 verifier round 37 (V37-4): a bare match-arm pattern naming an enum
+// variant against an `i64` subject was lowered as a tag test on the integer
+// (segfault even for the `0` arm; LLVM build failure). It is E0100, like the
+// qualified `Color.Red` pattern there.
+// expect-check: E0100
+
+enum Color {
+    Red,
+    Blue,
+}
+
+fn f(n: i64) -> i64 {
+    return match n {
+        0 => 100,
+        Red => 7,
+    }
+}
+
+fn main() {
+    println(to_string(f(0)))
+}

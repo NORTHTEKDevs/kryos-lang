@@ -397,6 +397,10 @@ pub struct LoweringContext {
     /// that name declared BEFORE the match (index < mark) does not shadow the
     /// variant. See `arm_variant_masked`.
     arm_variant_masks: Vec<(String, u32, u32, u32, usize)>,
+    /// The enclosing function's masks for a lambda about to be lowered:
+    /// `reset` starts the lambda's frame with them instead of none (round 37,
+    /// V37-2). Always empty for a top-level function.
+    pending_lambda_arm_masks: Vec<(String, u32, u32, u32, usize)>,
     /// Locals of EARLIER unguarded arms of the match being lowered: they are
     /// assigned only on their own arm's path, so a `return` / `break` in a
     /// later arm must not drop them (G4 round 10: every return in arm k
@@ -776,6 +780,7 @@ impl LoweringContext {
             owned_reg_len: usize::MAX,
             hidden_locals: HashSet::new(),
             arm_variant_masks: Vec::new(),
+            pending_lambda_arm_masks: Vec::new(),
             sibling_arm_locals: HashSet::new(),
             partial_moved_locals: HashSet::new(),
             capture_boxes: HashMap::new(),
@@ -1319,7 +1324,7 @@ impl LoweringContext {
         self.dropped_locals.clear();
         self.param_locals.clear();
         self.hidden_locals.clear();
-        self.arm_variant_masks.clear();
+        self.arm_variant_masks = std::mem::take(&mut self.pending_lambda_arm_masks);
         self.sibling_arm_locals.clear();
         self.partial_moved_locals.clear();
         self.global_load_temps.clear();
@@ -5593,7 +5598,10 @@ fn global_new_is_call_result(ctx: &LoweringContext, rvalue: &RValue) -> bool {
         RValue::Call { func, .. } => {
             ctx.user_fn_names.contains(func.as_str()) && !ctx.builtin_fn_names.contains(func.as_str())
         }
-        RValue::CallIndirect { .. } => true,
+        // 1.4.1 verifier round 37 (V37-8): a method called through a `dyn`
+        // returns its own reference like a direct call (`h.f = dw.pass(g)`
+        // kept the old closure when `pass` returned the one already stored).
+        RValue::CallIndirect { .. } | RValue::VtableCall { .. } => true,
         _ => false,
     };
     if is_call(rvalue) {
@@ -12675,7 +12683,14 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             let owned_enum_dest = dest_ty.as_ref().is_some_and(|t| is_owned_enum_ty(ctx, t))
                                 && !ctx.borrowed_locals.contains(&dest.0)
                                 && !ctx.param_locals.contains(&dest.0);
-                            let old_snapshot = match &dest_ty {
+                            // 1.4.1 verifier round 37 (V37-6): a `dyn` destination's
+                            // old value is read AFTER the right-hand side, in the
+                            // block of the store. The read is a counted copy the
+                            // dyn_own pass releases after its last use only within
+                            // its own block; read before an `if` / `match` value it
+                            // was never released (one object per assignment).
+                            let dyn_snapshot_late = matches!(dest_ty, Some(MirType::DynTrait(_)));
+                            let take_snapshot = |ctx: &mut LoweringContext| match &dest_ty {
                                 Some(ty) if (release_fn.is_some() || dest_struct_name.is_some() || owned_enum_dest)
                                     && !ctx.dropped_locals.contains(&dest.0) =>
                                 {
@@ -12688,8 +12703,10 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 }
                                 _ => None,
                             };
+                            let early_snapshot = if dyn_snapshot_late { None } else { take_snapshot(ctx) };
                             let partial_before_rhs = ctx.partial_moved_locals.clone();
                             let mut rvalue = lower_expr_to_rvalue(ctx, value);
+                            let old_snapshot = if dyn_snapshot_late { take_snapshot(ctx) } else { early_snapshot };
                             // dyn Trait coercion on REASSIGNMENT: `d = Square {
                             // .. }` where `d: dyn Shape` must wrap the concrete
                             // struct in a trait fat-pointer (MakeTraitObject),
@@ -12766,7 +12783,11 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 if let (Some(f), Some(old)) = (release_fn, old_snapshot) {
                                     drop_tag(ctx, "reassign-release-exc-safe");
                                     let sink = ctx.alloc_temp(MirType::I64);
-                                    let new_arg = if new_owns_call_ref {
+                                    // V37-6/7: a `dyn` local always holds its own
+                                    // reference, so its old one always goes.
+                                    let new_arg = if new_owns_call_ref
+                                        || matches!(dest_ty, Some(MirType::DynTrait(_)))
+                                    {
                                         Operand::Constant(Constant::Int(0))
                                     } else {
                                         Operand::Local(tmp)
@@ -13026,10 +13047,19 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     && !is_variant_expr(ctx, value)
                                     && retain_container_src.is_none()
                                     && param_src.is_none();
+                                // 1.4.1 verifier round 37 (V37-6, V37-7): a `dyn`
+                                // local always takes a reference of its own (the
+                                // dyn_own pass retains a named source and moves a
+                                // temp), so re-storing the object it already holds
+                                // (`acc = c` again in a loop, `acc = if .. { c }
+                                // else { acc's own }`) must still give the old one
+                                // back; the pointer test kept one per store.
+                                let dyn_dest = matches!(dest_ty, Some(MirType::DynTrait(_)));
                                 let new_arg = if owned_slot
                                     || new_owns_call_ref
                                     || retain_container_src.is_some()
                                     || fn_field_retained
+                                    || dyn_dest
                                 {
                                     Operand::Constant(Constant::Int(0))
                                 } else {
@@ -13857,8 +13887,13 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 loop {
                                     match root {
                                         ast::Expr::FieldAccess { object: inner, .. } => root = inner.as_ref(),
+                                        // Round 37 (V37-5): a map value's struct belongs to the
+                                        // map the same way (`m["a"].sh = c`).
                                         ast::Expr::IndexAccess { object: inner, .. }
-                                            if matches!(infer_expr_type(ctx, inner), MirType::Array(..)) =>
+                                            if matches!(
+                                                infer_expr_type(ctx, inner),
+                                                MirType::Array(..) | MirType::Map { .. }
+                                            ) =>
                                         {
                                             root = inner.as_ref()
                                         }
@@ -28394,6 +28429,12 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                         // called ON a dyn receiver (`boxed.heavier(other)`)
                         // reached the vtable body raw -> SIGSEGV both backends.
                         let mut call_args: Vec<Operand> = Vec::new();
+                        // 1.4.1 verifier round 37 (V37-8): the arguments are
+                        // borrowed, as for a direct method call (the callee takes
+                        // its own references), so reading `h.f` for one does not
+                        // move it out of `h`: the mark suppressed `h`'s drop (`h`,
+                        // its str and closure leaked per call).
+                        let partial_before_args = ctx.partial_moved_locals.clone();
                         for (i, a) in args.iter().enumerate() {
                             let operand = lower_expr_to_operand(ctx, a);
                             let operand = match param_tys.get(i) {
@@ -28404,6 +28445,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                             };
                             call_args.push(operand);
                         }
+                        ctx.partial_moved_locals = partial_before_args;
                         return RValue::VtableCall {
                             object: obj,
                             method_index: method_idx as u32,
@@ -30075,6 +30117,16 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
 
             // Save state, lower the lambda as a standalone function.
             let saved = ctx.save_function_state();
+            // 1.4.1 verifier round 37 (V37-2): a lambda inside a match arm
+            // testing a variant sees the arm's masks (span ranges), so a
+            // module-level `let` of the variant's name does not win there
+            // either. Mark 0: a binding the lambda makes itself still wins.
+            // `lower_function`'s `reset` installs them in the lambda's frame.
+            ctx.pending_lambda_arm_masks = saved
+                .arm_variant_masks
+                .iter()
+                .map(|(n, f, s, e, _)| (n.clone(), *f, *s, *e, 0))
+                .collect();
 
             // If a `Stmt::Let` just above flagged this lambda as the value of
             // `let name = |...| { ... }` (see `pending_self_recursive_name`),

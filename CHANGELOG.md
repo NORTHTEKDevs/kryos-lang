@@ -434,6 +434,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `actor_field_builtin_name.kry` and `borrow_mut_capture_thread.kry` and the
   ownership-matrix row
   `tools/ownership_matrix/extra/os_field_closure_restore_same.kry`.
+- Verifier round 37: the round-36 arm rule also covers an interpolated
+  string as the arm body (`Red => "{name(Red)}"` read the parameter; the
+  string's span now covers its braces) and a lambda inside the arm (a
+  module-level `let Red` beat the variant there and passed `78` as a
+  `Color`). A `coop_spawn` task inside an actor handler that uses the
+  actor's state is `E0110`, like a `spawn` body (the task runs on the thread
+  that calls `coop_run`; it lost updates). A bare match pattern named like an
+  enum variant against a non-enum value (`Red =>` on an `i64`) is `E0100`,
+  like `Color.Red` there (it crashed). Leaks closed: a `dyn` field store into
+  a map value's struct (`m["a"].sh = c`), re-assigning a `dyn` local the
+  object it already holds (`acc = c` in a loop, `acc = if .. { c } else { q }`),
+  a method called through `dyn` with a field argument or stored into a
+  field, and (LLVM) an enum whose payload is a plain enum
+  (`Msg.Nest(Color.Blue)`). Pinned by `tests/zero_holes/arm_variant_interp.kry`,
+  `global_variant_lambda_arm.kry`, `actor_coop_state_race.kry`,
+  `match_variant_on_scalar.kry` and the ownership-matrix rows
+  `os_dyn_map_value_field_store`, `os_dyn_assign_join_same`,
+  `os_dyn_loop_assign_same`, `os_dyn_call_field_arg`,
+  `os_dyn_call_field_store`, `os_enum_enum_payload_fn`,
+  `os_actor_enum_enum_msg`.
 - Verifier round 36: in a match arm whose pattern tests a nullary variant
   (`Red => ..`), the name `Red` in that arm read a same-named parameter or
   actor field (a crash); it is the variant there. A module-level `let` named

@@ -1,0 +1,50 @@
+trait Tr {
+    fn pass(self, f: fn(i64) -> i64) -> fn(i64) -> i64
+}
+
+struct H {
+    f: fn(i64) -> i64,
+    s: str,
+}
+
+struct W {
+    n: i64,
+}
+
+impl Tr for W {
+    fn pass(self, f: fn(i64) -> i64) -> fn(i64) -> i64 {
+        return f
+    }
+}
+
+impl W {
+    fn passw(self, f: fn(i64) -> i64) -> fn(i64) -> i64 {
+        return f
+    }
+}
+
+fn round(i: i64) -> i64 {
+    let d = "d" + to_string(i * 7919)
+    let g = |x: i64| x + len(d)
+    let dw: dyn Tr = W { n: 2 }
+    let w = W { n: 3 }
+    let mut h = H { f: g, s: "s" + to_string(i) }
+    h.f = dw.pass(g)
+    return h.f(1) + len(h.s)
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let mut it = 50
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        tot = tot + round(i)
+        i = i + 1
+    }
+    println(tot)
+}

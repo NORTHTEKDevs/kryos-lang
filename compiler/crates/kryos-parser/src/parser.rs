@@ -3012,16 +3012,23 @@ impl Parser {
                 }
 
                 // Consume alternating interp blocks and string parts.
+                // The span runs to the last token of the string, so a range
+                // test on it (a match arm's variant mask, V37-1) covers the
+                // interpolated expressions.
+                let mut end_span = start_span;
                 while self.check(TokenKind::InterpStart) {
                     self.advance(); // consume InterpStart '{'
                     let expr = self.parse_expr();
+                    end_span = expr.span();
                     parts.push(StringPart::Expr(Box::new(expr)));
                     if self.check(TokenKind::InterpEnd) {
+                        end_span = self.peek().span;
                         self.advance(); // consume InterpEnd '}'
                     }
                     // Next StringPart (text after interpolation).
                     if self.check(TokenKind::StringPart) {
                         let text = self.peek().text.clone();
+                        end_span = self.peek().span;
                         self.advance();
                         if !text.is_empty() {
                             parts.push(StringPart::Literal(text));
@@ -3031,7 +3038,7 @@ impl Parser {
 
                 Expr::InterpolatedString {
                     parts,
-                    span: start_span,
+                    span: start_span.merge(end_span),
                 }
             }
             TokenKind::Char => {

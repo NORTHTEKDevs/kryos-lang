@@ -1,0 +1,33 @@
+// 1.4.1 verifier round 37 (V37-3): a `coop_spawn` task started in an actor
+// handler runs later on the thread that calls `coop_run`, so writing the
+// actor's state there raced with its handlers (lost updates). Rejected.
+// expect-check: E0110
+
+actor A {
+    cnt: i64
+
+    fn go(self, reply: i64) {
+        coop_spawn({
+            let mut i = 0
+            while i < 3000 {
+                cnt = cnt + 1
+                i = i + 1
+            }
+        })
+        send(reply, 1)
+    }
+
+    fn get(self, reply: i64) {
+        send(reply, cnt)
+    }
+}
+
+fn main() {
+    let a = A()
+    let ch = chan()
+    a.go(ch)
+    let _ = recv(ch)
+    coop_run()
+    a.get(ch)
+    println(to_string(recv(ch)))
+}

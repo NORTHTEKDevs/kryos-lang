@@ -6346,12 +6346,16 @@ impl TypeChecker {
     /// lowers to the actor's own state: the thread wrote it while the handler
     /// did (an accepted data race, `cnt = cnt + 1` lost updates). Rejected.
     fn check_thread_actor_state(&mut self, name: &str, span: Span) {
-        if !self.ref_frames.iter().any(|(_, k)| *k == "spawn" || *k == "parallel for") {
+        if !self
+            .ref_frames
+            .iter()
+            .any(|(_, k)| *k == "spawn" || *k == "parallel for" || *k == "coop_spawn task")
+        {
             return;
         }
         if self.is_actor_state_ref(name) {
             self.error_with_code(
-                format!("`{name}` is this actor's state, and a `spawn` / `parallel for` body runs on another thread, so using it there races with the actor's handlers; copy the value into a `let` before the thread starts, or send the result back to the actor as a message"),
+                format!("`{name}` is this actor's state, and a `spawn` / `parallel for` body or `coop_spawn` task runs on another thread, so using it there races with the actor's handlers; copy the value into a `let` before the thread starts, or send the result back to the actor as a message"),
                 span,
                 kryos_errors::codes::E0110,
             );
@@ -8998,6 +9002,64 @@ impl TypeChecker {
                             self.check_arm_variant_typo(elem, et);
                         }
                     }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 1.4.1 verifier round 37 (V37-4): a bare match-arm pattern naming an
+    /// enum variant (`Red => ..`, also as an or-alternative) is a tag test in
+    /// lowering, so against a subject of a concrete non-enum type (`n: i64`)
+    /// it read the value as an enum and crashed. It is `E0100`, like the
+    /// qualified `Color.Red` there. Nested positions (a tuple element) are
+    /// typed in lowering and stay bindings.
+    fn check_arm_variant_on_non_enum(&mut self, pattern: &Pattern, subject_ty: &Type) {
+        match pattern {
+            Pattern::Ident { name, span, .. } => {
+                if self.env.find_enum_by_variant(name).is_none() {
+                    return;
+                }
+                let resolved = self.engine.resolve(subject_ty);
+                let non_enum = matches!(
+                    resolved,
+                    Type::I8
+                        | Type::I16
+                        | Type::I32
+                        | Type::I64
+                        | Type::I128
+                        | Type::U8
+                        | Type::U16
+                        | Type::U32
+                        | Type::U64
+                        | Type::U128
+                        | Type::F32
+                        | Type::F64
+                        | Type::Bool
+                        | Type::Char
+                        | Type::Str
+                        | Type::USize
+                        | Type::ISize
+                        | Type::Array { .. }
+                        | Type::Tuple { .. }
+                        | Type::Map { .. }
+                        | Type::Set { .. }
+                        | Type::Struct { .. }
+                        | Type::Function { .. }
+                );
+                if non_enum {
+                    self.error_with_code(
+                        format!(
+                            "pattern `{name}` matches an enum variant, but this value has type `{resolved}`; rename the binding"
+                        ),
+                        *span,
+                        kryos_errors::codes::E0100,
+                    );
+                }
+            }
+            Pattern::Or { patterns, .. } => {
+                for alt in patterns {
+                    self.check_arm_variant_on_non_enum(alt, subject_ty);
                 }
             }
             _ => {}
@@ -13996,7 +14058,17 @@ impl TypeChecker {
                                 } else {
                                     self.seed_slot(arg, param_ty);
                                 }
+                                // 1.4.1 verifier round 37 (V37-3): a `coop_spawn` task runs later,
+                                // on the thread that calls `coop_run`, so like a `spawn` body it is a
+                                // frame of its own (actor state and outside references are checked).
+                                let is_coop = matches!(&callee_name_str, Some(n) if n == "coop_spawn");
+                                if is_coop {
+                                    self.ref_frames.push((self.env.depth(), "coop_spawn task"));
+                                }
                                 let arg_ty = self.infer_call_arg(arg);
+                                if is_coop {
+                                    self.ref_frames.pop();
+                                }
                                 // LEDGER root R4 (spawn family). MIR `lower_coop_spawn` RUNS a
                                 // closure-literal argument's body on the cooperative task, so like
                                 // `spawn <lambda>` its row is charged to the enclosing frame (a plain
@@ -15831,6 +15903,7 @@ impl TypeChecker {
                 for arm in arms {
                     self.env.push_scope();
                     self.check_arm_variant_typo(&arm.pattern, &subject_ty);
+                    self.check_arm_variant_on_non_enum(&arm.pattern, &subject_ty);
                     self.bind_pattern(&arm.pattern, &subject_ty);
                     // The guard is an expression like any other, typed with the pattern's
                     // bindings in scope: an undefined name is an error, it must be `bool`, and
