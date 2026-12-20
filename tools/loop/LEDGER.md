@@ -17031,3 +17031,59 @@ reproduced independently before fixing, all fixed with pins.
 
 Checks: clippy -D warnings rc=0; vibecode lint 0 findings (lower.rs, check.rs, codegen.rs, parser.rs);
 docs gates PASS; repros and pins green on JIT/CL/LL with free-diag clean; full gate b64: 34/34 rc=0, ALLDONE, zero_holes 1151 PASS 0 FAIL, ecosystem 259/259, cargo test 1198 passed 0 failed.
+
+## 1.4.1 verifier round 38 (2026-12-20) - fix commit 010b7725
+
+Verifier (one opus agent, sequential) against b571fada: 9 findings (4 HIGH, 3 MEDIUM, 2 LOW); all
+reproduced independently before fixing (V38-5 by its MIR: no drop of the old box on the try path),
+all fixed with pins. Two were incomplete round-37 fixes (V38-1, V38-2), one the V37-9 cause at a
+site that fix did not reach (V38-7).
+
+- V38-1 HIGH (V37-4 incomplete): `match x { Red => .. }` with `x: T` lowered as a tag test per
+  instantiation (struct read as a tag; i64 segfault). Fix: E0100 also for a rigid generic var.
+  Pin zero_holes/match_variant_on_generic.
+- V38-2 HIGH (V37-2 incomplete): spawn / coop_spawn bodies in a masked arm lost the masks (a global
+  `let Red` passed as a Color: segfault; LLVM looped to 9.8 GB). Fix: the mask handoff lives in
+  save_function_state, so every nested body lowered from the arm gets it. Pin global_variant_spawn_arm.
+- V38-3 HIGH: `coop_spawn(t)` with a closure / fn value never ran the task. Fix: lowering calls it;
+  checker charges its caps at the coop_spawn and rejects a value with parameters (E0110).
+  Pins coop_spawn_fn_value, coop_spawn_fn_value_caps (E0110 under deny!(fs:write)).
+- V38-4 MEDIUM: `try { d = mk(i) }` on a dyn local leaked one object per call. Fix: dyn snapshot after
+  the call's exception check (V37-6 cause, try branch). Row os_dyn_try_call_assign.
+- V38-5 MEDIUM: same shape on a struct local leaked one box per call on Cranelift. Fix: owned
+  aggregate dest drops the old value whole after the store, as the non-try path. Row
+  os_struct_try_call_assign.
+- V38-6 HIGH (LLVM): tuple `(Color.Green, i)` drop released tag 2 as a pointer (segfault). Fix: tuple
+  drop / share skip an enum whose LLVM type is one word (stored by value). Pin tuple_plain_enum_drop.
+- V38-7 MEDIUM (LLVM): `[Color]` leaked one calloc box per element (drop stub = arc release only).
+  Fix: runtime kryos_enum_box_release (ARC magic -> kryos_arc_release, else kryos_free), used by the
+  plain-enum drop stub; classified Capability::Ffi in native_symbols. Row os_enum_plain_array.
+- V38-8 LOW: guarded or-arm of variants did not fall through on a false guard (panic). Fix: expanded
+  to one arm per alternative in lower_match_arms' normalization. Pin or_guard_variant_fallthrough.
+- V38-9 LOW: `let me = self; me.m()` failed to link. First fix (actor type only) linked but sent to
+  the STATE pointer (message silently lost: printed 0) - caught by the pin, not kept. Fix: self-alias
+  locals (self_alias_locals) get the kryos_actor_id_of_state conversion like `self.m()`; a spawn /
+  coop_spawn capture of one is converted to the id at the spawn and typed as the actor. Pins
+  actor_self_alias_call, actor_self_alias_task (also the verifier's p11 race shape: 4000000).
+
+- Ruling: V38-1 rejects (E0100) a variant-named bare arm on a type-parameter subject - a generic body
+  cannot know T is an enum, and every instantiation miscompiled - cost if wrong: a generic match
+  binding spelled like a variant must be renamed.
+- Ruling: V38-3 accepts a function value in coop_spawn and calls it (docs say a closure is accepted)
+  instead of rejecting it; caps charged like a call, fail-closed on parameters - cost if wrong: a
+  task-time capability charged at spawn time (stricter, never looser).
+- Ruling: V38-7 adds one runtime export rather than changing which allocator boxes a plain enum on
+  each path - both boxing paths exist and the stub cannot know which it got - cost if wrong: a
+  non-ARC, non-calloc pointer reaching the stub (none known; arc_release already probed such
+  pointers the same way).
+- Ruling: V38-9 converts a captured self alias to the actor id at the spawn - inside a thread the
+  only legal use of the alias is a message (state reads through it are E0110) - cost if wrong: a
+  later rule that allows state reads through it would read through an id.
+- V38-10 (found by me during round 38, pre-existing, not in this commit): `self` / a self alias used
+  as a VALUE in a handler (passed to a fn, sent to another actor) is the raw state pointer, so a
+  message through it is silently lost (probe printed 0, expected 7); a closure capturing self or the
+  alias in a handler fails to link (LNK2001). Being fixed next, with its own pin and full gate.
+
+Checks: clippy -D warnings rc=0; vibecode lint 0 findings (lower.rs, check.rs, codegen.rs, arc.rs,
+native_symbols.rs); docs gates PASS; all pins and rows green on JIT/CL/LL, rows balanced at N=50/200
+with free-diag clean; full gate b65: 34 rc=0, ALLDONE, matrix 385x3, zero_holes 1159 PASS 0 FAIL, cargo test 1198 passed 0 failed.
