@@ -294,6 +294,11 @@ pub struct LoweringContext {
     /// unannotated `let col = Collector()` whose type is inferred directly
     /// from the constructor call and never erased).
     local_actor_types: HashMap<u32, String>,
+    /// 1.4.1 verifier round 38 (V38-9): locals holding an actor handler's
+    /// `self` (`let me = self`, and copies of one): the actor's STATE pointer,
+    /// so a message sent through one converts it to the actor id like
+    /// `self.m(..)` does.
+    self_alias_locals: HashSet<u32>,
     /// Functions/methods whose declared RETURN type names an actor:
     /// fn_name (or `Type__method` for impl methods) -> actor_type_name.
     /// Captured at signature-registration time (alongside `func_ret_types`),
@@ -753,6 +758,7 @@ impl LoweringContext {
             current_actor: None,
             field_actor_types: HashMap::new(),
             local_actor_types: HashMap::new(),
+            self_alias_locals: HashSet::new(),
             fn_return_actor_types: HashMap::new(),
             const_defs: HashMap::new(),
             mutable_globals: HashMap::new(),
@@ -1358,12 +1364,24 @@ impl LoweringContext {
         self.capture_boxes.clear();
         self.try_catch_target = None;
         self.local_actor_types.clear();
+        self.self_alias_locals.clear();
     }
 
     /// Save the per-function state so we can restore it after monomorphization.
     /// Uses `mem::take` to move data out (zero-cost) instead of cloning.
     /// The caller must call `restore_function_state` to put the data back.
     fn save_function_state(&mut self) -> FunctionState {
+        // 1.4.1 verifier rounds 37/38 (V37-2, V38-2): a body lowered from
+        // inside a match arm testing a variant (a lambda, a `spawn` /
+        // `coop_spawn` / `parallel for` body, ...) sees the arm's masks (file
+        // and span ranges, so harmless elsewhere): a module-level `let` of the
+        // variant's name does not win there either. Mark 0: a binding the body
+        // makes itself still wins. `lower_function`'s `reset` installs them.
+        self.pending_lambda_arm_masks = self
+            .arm_variant_masks
+            .iter()
+            .map(|(n, f, s, e, _)| (n.clone(), *f, *s, *e, 0))
+            .collect();
         FunctionState {
             locals: std::mem::take(&mut self.locals),
             blocks: std::mem::take(&mut self.blocks),
@@ -1392,6 +1410,7 @@ impl LoweringContext {
             // and locals live in a different function.
             try_catch_target: self.try_catch_target.take(),
             local_actor_types: std::mem::take(&mut self.local_actor_types),
+            self_alias_locals: std::mem::take(&mut self.self_alias_locals),
             // `lower_function` calls `ctx.reset()`, which unconditionally
             // clears these three sets. Local ids restart at 0 for every
             // function, so WITHOUT saving/restoring them here, a nested
@@ -1463,6 +1482,7 @@ impl LoweringContext {
         self.capture_boxes = state.capture_boxes;
         self.try_catch_target = state.try_catch_target;
         self.local_actor_types = state.local_actor_types;
+        self.self_alias_locals = state.self_alias_locals;
         self.dropped_locals = state.dropped_locals;
         self.param_locals = state.param_locals;
         self.partial_moved_locals = state.partial_moved_locals;
@@ -1522,6 +1542,7 @@ struct FunctionState {
     capture_boxes: HashMap<u32, Vec<LocalId>>,
     try_catch_target: Option<TryCatchTarget>,
     local_actor_types: HashMap<u32, String>,
+    self_alias_locals: HashSet<u32>,
     dropped_locals: HashSet<u32>,
     param_locals: HashSet<u32>,
     partial_moved_locals: HashSet<u32>,
@@ -11487,6 +11508,27 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                         ctx.local_actor_types.insert(local.0, actor_ty);
                     }
                 }
+            } else if let Some(ast::Expr::Identifier { name: src, .. }) = value {
+                // 1.4.1 verifier round 38 (V38-9): `let me = self` in a handler
+                // (or a copy of another actor-typed local) is the same actor:
+                // `me.m()` linked against an unmangled `m` (link failure).
+                // The alias holds the STATE pointer `self` holds, so it is marked
+                // for the id conversion `self.m(..)` gets (`self_alias_locals`).
+                let src_local = find_local_by_name(ctx, src).filter(|l| *l != local);
+                let (actor_ty, self_alias) = if src == "self" && src_local.is_some() {
+                    (ctx.current_actor.clone(), ctx.current_actor.is_some())
+                } else {
+                    (
+                        src_local.and_then(|l| ctx.local_actor_types.get(&l.0).cloned()),
+                        src_local.is_some_and(|l| ctx.self_alias_locals.contains(&l.0)),
+                    )
+                };
+                if let Some(actor_ty) = actor_ty {
+                    ctx.local_actor_types.insert(local.0, actor_ty);
+                    if self_alias {
+                        ctx.self_alias_locals.insert(local.0);
+                    }
+                }
             }
 
             if let Some((mut rvalue, mark_non_owning, closure_info, is_shared)) = rvalue_and_meta {
@@ -12706,7 +12748,10 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             let early_snapshot = if dyn_snapshot_late { None } else { take_snapshot(ctx) };
                             let partial_before_rhs = ctx.partial_moved_locals.clone();
                             let mut rvalue = lower_expr_to_rvalue(ctx, value);
-                            let old_snapshot = if dyn_snapshot_late { take_snapshot(ctx) } else { early_snapshot };
+                            // The dyn snapshot is taken after the `dyn` coercion
+                            // below (V37-6), or inside a `try` after the call's
+                            // exception check (V38-4), so it is in the store's block.
+                            let mut old_snapshot = early_snapshot;
                             // dyn Trait coercion on REASSIGNMENT: `d = Square {
                             // .. }` where `d: dyn Shape` must wrap the concrete
                             // struct in a trait fat-pointer (MakeTraitObject),
@@ -12735,6 +12780,12 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                         owns_data,
                                     };
                                 }
+                            }
+                            let exc_call_late = dyn_snapshot_late
+                                && ctx.try_catch_target.is_some()
+                                && matches!(rvalue, RValue::Call { .. } | RValue::CallIndirect { .. });
+                            if dyn_snapshot_late && !exc_call_late {
+                                old_snapshot = take_snapshot(ctx);
                             }
                             // Exception-safety: `dest = fails()` where `fails`
                             // THROWS must leave `dest` holding its OLD value.
@@ -12777,6 +12828,9 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     dest: tmp,
                                     value: rvalue,
                                 });
+                                if exc_call_late {
+                                    old_snapshot = take_snapshot(ctx);
+                                }
                                 // Past the exception check now -- safe to touch
                                 // dest. Release the old value (guarded), then
                                 // move the temp in.
@@ -12799,21 +12853,36 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                             args: vec![Operand::Local(old), new_arg],
                                         },
                                     });
-                                } else if let (Some(struct_name), Some(old)) =
-                                    (&dest_struct_name, old_snapshot)
-                                {
-                                    drop_tag(ctx, "reassign-release-struct-exc-safe");
-                                    release_struct_heap_fields_if_ne(
-                                        ctx,
-                                        old,
-                                        tmp,
-                                        struct_name,
-                                    );
+                                }
+                                // 1.4.1 verifier round 38 (V38-5): an OWNED struct /
+                                // enum / tuple local takes the call's fresh result and
+                                // its old value is dropped whole, as on the non-try
+                                // path (`reassign-release-owned-agg`); releasing only
+                                // the old fields left its box (one per assignment on
+                                // Cranelift).
+                                let owned_agg_dest = release_fn.is_none()
+                                    && dest_ty.as_ref().is_some_and(|t| {
+                                        is_owned_struct_ty(ctx, t) || is_owned_enum_ty(ctx, t) || is_owned_tuple_ty(ctx, t)
+                                    })
+                                    && !ctx.borrowed_locals.contains(&dest.0)
+                                    && !ctx.param_locals.contains(&dest.0);
+                                if !owned_agg_dest && release_fn.is_none() {
+                                    if let (Some(struct_name), Some(old)) = (&dest_struct_name, old_snapshot) {
+                                        drop_tag(ctx, "reassign-release-struct-exc-safe");
+                                        release_struct_heap_fields_if_ne(ctx, old, tmp, struct_name);
+                                    }
                                 }
                                 ctx.emit(Instruction::Assign {
                                     dest,
                                     value: RValue::Use(Operand::Local(tmp)),
                                 });
+                                if owned_agg_dest {
+                                    if let Some(old) = old_snapshot {
+                                        drop_tag(ctx, "reassign-release-owned-agg-exc-safe");
+                                        ctx.emit(Instruction::Drop { local: old });
+                                        ctx.dropped_locals.insert(old.0);
+                                    }
+                                }
                                 ctx.dropped_locals.insert(tmp.0);
                                 ctx.dropped_locals.remove(&dest.0);
                                 return;
@@ -16841,6 +16910,21 @@ fn lower_spawn_block_prefixed(ctx: &mut LoweringContext, stmts: &[ast::Stmt], pr
         .map(|name| {
             let local =
                 find_local_by_name(ctx, name).expect("internal: spawn capture local not found");
+            // 1.4.1 verifier round 38 (V38-9): an alias of a handler's `self`
+            // holds the actor's STATE pointer; the body can only send it
+            // messages (state reads through it are E0110 there), so it
+            // travels as the actor's id, typed as the actor (below).
+            if ctx.self_alias_locals.contains(&local.0) {
+                let id = ctx.alloc_temp(MirType::I64);
+                ctx.emit(Instruction::Assign {
+                    dest: id,
+                    value: RValue::Call {
+                        func: "kryos_actor_id_of_state".into(),
+                        args: vec![Operand::Local(local)],
+                    },
+                });
+                return Operand::Local(id);
+            }
             let ty = ctx.locals.iter().find(|l| l.id == local).map(|l| l.ty.clone());
             match ty {
                 // G4 round 29: the runtime passes captures in integer slots;
@@ -16898,14 +16982,24 @@ fn lower_spawn_block_prefixed(ctx: &mut LoweringContext, stmts: &[ast::Stmt], pr
         .iter()
         .map(|t| t.as_ref().is_some_and(|t| spawn_box_ty(t).is_some()))
         .collect();
+    // An actor capture (erased to `I64`) keeps its actor name, so a message
+    // sent through it in the body dispatches (V38-9; it linked a bare name).
+    let cap_actor: Vec<Option<String>> = captures
+        .iter()
+        .map(|name| {
+            find_local_by_name(ctx, name).and_then(|lid| ctx.local_actor_types.get(&lid.0).cloned())
+        })
+        .collect();
     let capture_tys: Vec<Option<ast::TypeExpr>> = cap_mir_tys
         .iter()
-        .map(|t| match t {
-            Some(f) if spawn_box_ty(f).is_some() => {
+        .zip(cap_actor.iter())
+        .map(|(t, actor)| match (t, actor) {
+            (_, Some(a)) => Some(ast::TypeExpr::Simple { name: a.clone(), span: kryos_errors::Span::DUMMY }),
+            (Some(f), _) if spawn_box_ty(f).is_some() => {
                 mir_type_to_type_expr(&MirType::Tuple(vec![spawn_box_ty(f).unwrap(), MirType::I64]))
             }
-            Some(t) => mir_type_to_type_expr(t),
-            None => None,
+            (Some(t), _) => mir_type_to_type_expr(t),
+            (None, _) => None,
         })
         .collect();
 
@@ -17002,6 +17096,22 @@ fn lower_coop_spawn(ctx: &mut LoweringContext, arg: &ast::Expr) {
                 span: kryos_errors::Span::DUMMY,
             }],
         },
+        // 1.4.1 verifier round 38 (V38-3): a function VALUE (`coop_spawn(t)`)
+        // is called by the task; as a bare expression statement it never ran.
+        other
+            if !matches!(other, ast::Expr::FnCall { .. } | ast::Expr::MethodCall { .. })
+                && matches!(infer_expr_type(ctx, other), MirType::Function { .. }) =>
+        {
+            let span = other.span();
+            vec![ast::Stmt::Expr {
+                expr: ast::Expr::FnCall {
+                    callee: Box::new(other.clone()),
+                    args: vec![],
+                    span,
+                },
+                span,
+            }]
+        }
         // `coop_spawn(task())` and any other expression: run it inside the
         // wrapper (the FnCall is invoked on the task thread, not eagerly).
         other => vec![ast::Stmt::Expr {
@@ -19488,25 +19598,54 @@ fn lower_match_arms(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast:
     // a bare-Ident variant arm bypassed that grouping: the second same-tag
     // arm never wired in, so a failed guard fell off the match to the type's
     // ZERO default (`Red if n > 10 => .., Red => ..` on n=5 returned "").
+    let normalize = |a: &ast::MatchArm| -> ast::MatchArm {
+        if let ast::Pattern::Ident { name, .. } = &a.pattern {
+            if let Some((enum_name, _idx)) = find_enum_variant(ctx, name) {
+                return ast::MatchArm {
+                    pattern: ast::Pattern::Enum {
+                        name: enum_name,
+                        variant: name.clone(),
+                        fields: Vec::new(),
+                        span: a.pattern.span(),
+                    },
+                    guard: a.guard.clone(),
+                    body: a.body.clone(),
+                    span: a.span,
+                };
+            }
+        }
+        a.clone()
+    };
+    // 1.4.1 verifier round 38 (V38-8): a GUARDED or-pattern of variants
+    // (`A | B if g => e`) is one arm per alternative (`A if g => e`, `B if g
+    // => e`): the switch chains a false guard to the next same-tag arm only
+    // for single-variant arms, so the or-arm's false guard fell off the match
+    // (and took the later arms' tags). Alternatives never bind (E0110), so
+    // repeating the body is the same program.
     let normalized_arms: Vec<ast::MatchArm> = arms
         .iter()
-        .map(|a| {
-            if let ast::Pattern::Ident { name, .. } = &a.pattern {
-                if let Some((enum_name, _idx)) = find_enum_variant(ctx, name) {
-                    return ast::MatchArm {
-                        pattern: ast::Pattern::Enum {
-                            name: enum_name,
-                            variant: name.clone(),
-                            fields: Vec::new(),
-                            span: a.pattern.span(),
-                        },
-                        guard: a.guard.clone(),
-                        body: a.body.clone(),
-                        span: a.span,
-                    };
+        .flat_map(|a| {
+            if let (ast::Pattern::Or { patterns, .. }, Some(_)) = (&a.pattern, &a.guard) {
+                let variant_alt = |p: &ast::Pattern| match p {
+                    ast::Pattern::Enum { fields, .. } => fields.is_empty(),
+                    ast::Pattern::Ident { name, .. } => find_enum_variant(ctx, name).is_some(),
+                    _ => false,
+                };
+                if !patterns.is_empty() && patterns.iter().all(variant_alt) {
+                    return patterns
+                        .iter()
+                        .map(|p| {
+                            normalize(&ast::MatchArm {
+                                pattern: p.clone(),
+                                guard: a.guard.clone(),
+                                body: a.body.clone(),
+                                span: a.span,
+                            })
+                        })
+                        .collect::<Vec<_>>();
                 }
             }
-            a.clone()
+            vec![normalize(a)]
         })
         .collect();
     let arms: &[ast::MatchArm] = &normalized_arms;
@@ -28336,7 +28475,11 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                         // STATE pointer, not its id. `self.m(..)` sent to that
                         // number found no actor and the message was dropped
                         // (a self-relay hung its sender).
-                        if matches!(object.as_ref(), ast::Expr::Identifier { name, .. } if name == "self")
+                        // V38-9: so is a local alias of `self` (`let me = self`).
+                        let self_alias = matches!(object.as_ref(), ast::Expr::Identifier { name, .. }
+                            if find_local_by_name(ctx, name).is_some_and(|l| ctx.self_alias_locals.contains(&l.0)));
+                        if (self_alias
+                            || matches!(object.as_ref(), ast::Expr::Identifier { name, .. } if name == "self"))
                             && ctx.current_actor.as_deref() == Some(tn.as_str())
                         {
                             let id = ctx.alloc_temp(MirType::I64);
@@ -30116,17 +30259,9 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 .collect();
 
             // Save state, lower the lambda as a standalone function.
+            // The arm's variant masks reach the lambda's frame through
+            // `save_function_state` (V37-2).
             let saved = ctx.save_function_state();
-            // 1.4.1 verifier round 37 (V37-2): a lambda inside a match arm
-            // testing a variant sees the arm's masks (span ranges), so a
-            // module-level `let` of the variant's name does not win there
-            // either. Mark 0: a binding the lambda makes itself still wins.
-            // `lower_function`'s `reset` installs them in the lambda's frame.
-            ctx.pending_lambda_arm_masks = saved
-                .arm_variant_masks
-                .iter()
-                .map(|(n, f, s, e, _)| (n.clone(), *f, *s, *e, 0))
-                .collect();
 
             // If a `Stmt::Let` just above flagged this lambda as the value of
             // `let name = |...| { ... }` (see `pending_self_recursive_name`),

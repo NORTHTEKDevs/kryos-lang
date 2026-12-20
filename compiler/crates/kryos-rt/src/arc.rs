@@ -286,6 +286,25 @@ unsafe fn is_freed_arc_ptr(ptr: *mut u8) -> bool {
     std::ptr::read_unaligned(&(*candidate).magic as *const u64) == ARC_FREED_MAGIC
 }
 
+/// 1.4.1 verifier round 38 (V38-7): release one reference to the box of a
+/// plain enum value (no droppable payload). An array literal boxes such an
+/// element with `kryos_calloc`, other paths with `kryos_arc_alloc`; the drop
+/// stub used `kryos_arc_release` alone, which ignores a `calloc` box (one box
+/// leaked per element). An ARC block (live or quarantined) goes to
+/// `kryos_arc_release`, anything else to `kryos_free`.
+#[no_mangle]
+pub extern "C" fn kryos_enum_box_release(ptr: *mut u8) {
+    if ptr.is_null() {
+        return;
+    }
+    let arc = unsafe { is_arc_ptr(ptr) || is_freed_arc_ptr(ptr) };
+    if arc {
+        kryos_arc_release(ptr);
+    } else {
+        crate::alloc::kryos_free(ptr);
+    }
+}
+
 /// Atomically decrement the reference count. When it reaches zero, calls the
 /// drop function (if set) and deallocates the memory.
 ///

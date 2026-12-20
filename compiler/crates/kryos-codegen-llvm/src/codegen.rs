@@ -847,6 +847,7 @@ impl LlvmCodegen {
         self.emit_line("declare void @kryos_free(ptr)");
         self.emit_line("declare void @kryos_arc_retain(ptr)");
         self.emit_line("declare void @kryos_arc_release(ptr)");
+        self.emit_line("declare void @kryos_enum_box_release(ptr)");
         self.emit_line("declare void @kryos_arc_set_drop(ptr, ptr)");
         for thunk in kryos_mir::ir::ARC_PAYLOAD_DROP_FNS {
             self.emit_line(&format!("declare void @{thunk}(ptr)"));
@@ -2632,16 +2633,17 @@ impl LlvmCodegen {
             self.emit_line("entry:");
 
             if !has_droppable {
-                // Stub: enum has no droppable fields. Release the arc-allocated
-                // buffer (matches the path used by `array_push` for aggregate
-                // elements, which routes through `kryos_arc_alloc`).
+                // Stub: enum has no droppable fields. Release the buffer, which
+                // is an ARC block on some paths and a `kryos_calloc` box on
+                // others (an array literal's element): `kryos_arc_release`
+                // alone ignored the latter, one box leaked per element (V38-7).
                 let nck = self.next_temp();
                 self.emit_line(&format!("  {nck} = icmp eq ptr %ptr, null"));
                 self.emit_line(&format!(
                     "  br i1 {nck}, label %stub_ret_{name}, label %stub_rel_{name}"
                 ));
                 self.emit_line(&format!("stub_rel_{name}:"));
-                self.emit_line("  call void @kryos_arc_release(ptr %ptr)");
+                self.emit_line("  call void @kryos_enum_box_release(ptr %ptr)");
                 self.emit_line(&format!("  br label %stub_ret_{name}"));
                 self.emit_line(&format!("stub_ret_{name}:"));
                 self.emit_line("  ret void");
@@ -12861,6 +12863,15 @@ impl LlvmCodegen {
         })
     }
 
+    /// 1.4.1 verifier round 38 (V38-6): an enum whose LLVM type is one word
+    /// (`{ i64 }`, payload-less variants only). Its value sits in a tuple's
+    /// i64 slot BY VALUE (the tag), like `coerce_value` stores and the
+    /// `RValue::Field` unboxing reads it, never as a box pointer.
+    fn enum_slot_by_value(&self, name: &str) -> bool {
+        let lt = self.sig_ty_to_llvm(&MirType::Enum(name.to_string()));
+        lt.starts_with('{') && !lt.contains(',')
+    }
+
     /// Mirror of MIR's `shareable_enum_walk`: no Enum payload; struct
     /// payloads shareable.
     fn enum_shareable(&self, name: &str) -> bool {
@@ -13497,6 +13508,9 @@ impl LlvmCodegen {
                     self.emit_enum_drop_payload(&gep, &n, func);
                     self.tuple_enum_drop_stack.pop();
                 }
+                // A payload-less enum's tag sits in the slot by value: nothing
+                // to release (V38-6: the tag was released as a box pointer).
+                MirType::Enum(n) if slot == "i64" && self.enum_slot_by_value(n) => {}
                 // A tuple literal boxes its enum element (kryos_arc_alloc_i64): each
                 // holder owns one reference to the box and to each payload leaf.
                 MirType::Enum(n) if slot == "i64" && !self.tuple_enum_drop_stack.contains(n) => {
@@ -13574,7 +13588,7 @@ impl LlvmCodegen {
                     let n = n.clone();
                     self.emit_enum_share_payload(&gep, &n);
                 }
-                MirType::Enum(n) if slot == "i64" => {
+                MirType::Enum(n) if slot == "i64" && !self.enum_slot_by_value(n) => {
                     let n = n.clone();
                     let (v, p) = (self.next_temp(), self.next_temp());
                     self.emit_line(&format!("  {v} = load i64, ptr {gep}"));

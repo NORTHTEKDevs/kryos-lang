@@ -1,0 +1,32 @@
+// 1.4.1 verifier round 38 (V38-9): `let me = self` in an actor handler, then
+// `me.bumpn(5)`, type-checked but lowered to a call of an unmangled `bumpn`
+// (link failure, no binary). The alias is the actor: it sends the message.
+// expect-out: 5
+
+actor A {
+    cnt: i64
+
+    fn bumpn(self, n: i64) {
+        cnt = cnt + n
+    }
+
+    fn go(self, reply: i64) {
+        let me = self
+        let me2 = me
+        me2.bumpn(5)
+        send(reply, 1)
+    }
+
+    fn get(self, reply: i64) {
+        send(reply, cnt)
+    }
+}
+
+fn main() {
+    let a = A()
+    let ch = chan()
+    a.go(ch)
+    let _ = recv(ch)
+    a.get(ch)
+    println(to_string(recv(ch)))
+}

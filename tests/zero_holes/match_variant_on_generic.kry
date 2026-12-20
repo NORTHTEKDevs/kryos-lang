@@ -1,0 +1,25 @@
+// 1.4.1 verifier round 38 (V38-1): a bare match-arm pattern naming an enum
+// variant against a subject of a type parameter `T` was lowered as a tag test
+// at each instantiation (`g(P { a: 0 })` took the `Red` arm, `g(5)` crashed).
+// A generic body cannot know `T` is an enum: it is E0100.
+// expect-check: E0100
+
+enum Color {
+    Red,
+    Blue,
+}
+
+struct P {
+    a: i64,
+}
+
+fn g<T>(x: T) -> i64 {
+    return match x {
+        Red => 7,
+        _ => 100,
+    }
+}
+
+fn main() {
+    println(to_string(g(P { a: 0 })))
+}

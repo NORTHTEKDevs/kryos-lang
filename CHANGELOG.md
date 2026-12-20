@@ -434,6 +434,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `actor_field_builtin_name.kry` and `borrow_mut_capture_thread.kry` and the
   ownership-matrix row
   `tools/ownership_matrix/extra/os_field_closure_restore_same.kry`.
+- Verifier round 38: a bare variant-named arm pattern against a value of a
+  type parameter `T` is `E0100` too (each instantiation tested `P { a: 0 }`
+  as `Red`, or crashed). A `coop_spawn` / `spawn` / `parallel for` body in an
+  arm testing `Red` sees the variant, like a lambda (a module-level
+  `let Red = 78` was passed as a `Color`). `coop_spawn(t)` with a function
+  value calls it (the task never ran); its capabilities are charged at the
+  call, and one taking parameters is `E0110`. A `dyn` local reassigned from a
+  call inside `try` released its old object (one leaked per assignment), and
+  so does a struct local on Cranelift (one box). On LLVM a tuple holding a
+  payload-less enum value (`(Color.Green, i)`) no longer releases the tag as a
+  pointer (segfault), and an array of a plain enum frees its element boxes
+  (`kryos_enum_box_release`: one box leaked per element). A guarded or-arm of
+  variants (`A | B if g => ..`) falls through to the next arm when the guard
+  is false (it panicked). `let me = self` in a handler (and a copy of it, also
+  captured by a `spawn` / `coop_spawn` body) sends messages to the actor
+  (`me.m()` failed to link). Pinned by `tests/zero_holes/match_variant_on_generic.kry`,
+  `global_variant_spawn_arm.kry`, `coop_spawn_fn_value.kry`,
+  `coop_spawn_fn_value_caps.kry`, `tuple_plain_enum_drop.kry`,
+  `or_guard_variant_fallthrough.kry`, `actor_self_alias_call.kry` and
+  `actor_self_alias_task.kry`, and the ownership-matrix rows
+  `os_dyn_try_call_assign`, `os_struct_try_call_assign` and
+  `os_enum_plain_array`.
 - Verifier round 37: the round-36 arm rule also covers an interpolated
   string as the arm body (`Red => "{name(Red)}"` read the parameter; the
   string's span now covers its braces) and a lambda inside the arm (a

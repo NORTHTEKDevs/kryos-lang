@@ -9012,8 +9012,9 @@ impl TypeChecker {
     /// enum variant (`Red => ..`, also as an or-alternative) is a tag test in
     /// lowering, so against a subject of a concrete non-enum type (`n: i64`)
     /// it read the value as an enum and crashed. It is `E0100`, like the
-    /// qualified `Color.Red` there. Nested positions (a tuple element) are
-    /// typed in lowering and stay bindings.
+    /// qualified `Color.Red` there, and so against a type parameter `T`
+    /// (V38-1). Nested positions (a tuple element) are typed in lowering and
+    /// stay bindings.
     fn check_arm_variant_on_non_enum(&mut self, pattern: &Pattern, subject_ty: &Type) {
         match pattern {
             Pattern::Ident { name, span, .. } => {
@@ -9046,11 +9047,18 @@ impl TypeChecker {
                         | Type::Set { .. }
                         | Type::Struct { .. }
                         | Type::Function { .. }
-                );
+                ) || matches!(resolved, Type::Var(id) if self.rigid_generic_ids.contains(&id));
+                // V38-1: a type parameter `T` is not known to be an enum in the
+                // generic body; each instantiation lowered the arm as a tag test.
                 if non_enum {
+                    let what = if matches!(resolved, Type::Var(_)) {
+                        "a type parameter, not known to be an enum".to_string()
+                    } else {
+                        format!("type `{resolved}`")
+                    };
                     self.error_with_code(
                         format!(
-                            "pattern `{name}` matches an enum variant, but this value has type `{resolved}`; rename the binding"
+                            "pattern `{name}` matches an enum variant, but this value has {what}; rename the binding"
                         ),
                         *span,
                         kryos_errors::codes::E0100,
@@ -14078,6 +14086,30 @@ impl TypeChecker {
                                 {
                                     if let Type::Function { caps, .. } = self.engine.resolve(&arg_ty) {
                                         self.accumulate_caps(&caps);
+                                    }
+                                }
+                                // 1.4.1 verifier round 38 (V38-3): a function VALUE argument
+                                // (`coop_spawn(t)`) is now called by the task (it was evaluated and
+                                // never run), so its capabilities are charged like a call's, and one
+                                // that takes parameters has nothing to be called with.
+                                if matches!(&callee_name_str, Some(n) if n == "coop_spawn")
+                                    && !matches!(
+                                        arg,
+                                        Expr::Lambda { .. }
+                                            | Expr::Block { .. }
+                                            | Expr::FnCall { .. }
+                                            | Expr::MethodCall { .. }
+                                    )
+                                {
+                                    if let Type::Function { params, caps, .. } = self.engine.resolve(&arg_ty) {
+                                        self.accumulate_caps(&caps);
+                                        if !params.is_empty() {
+                                            self.error_with_code(
+                                                "a `coop_spawn` task is called with no arguments, but this function takes parameters; pass `|| f(..)`".to_string(),
+                                                arg.span(),
+                                                kryos_errors::codes::E0110,
+                                            );
+                                        }
                                     }
                                 }
                                 // G4 round 12: the builtin `min` / `max` compares the raw 64-bit

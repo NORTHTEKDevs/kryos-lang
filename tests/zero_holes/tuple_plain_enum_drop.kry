@@ -1,0 +1,33 @@
+// 1.4.1 verifier round 38 (V38-6): on LLVM a tuple holding a payload-less
+// enum value other than its first variant (`(Color.Green, i)`) released the
+// tag (2) as a box pointer at scope end: segfault. The tag sits in the slot by
+// value; there is nothing to release.
+// expect-out: 5 | 6 | 3 | done
+// free-diag: 1
+
+enum Color {
+    Red,
+    Blue,
+    Green,
+}
+
+fn f(i: i64) -> i64 {
+    let t = (Color.Green, i)
+    return t.1
+}
+
+fn g() -> i64 {
+    let t = (Color.Blue, "s", Color.Green)
+    let u = t
+    return match u.2 {
+        Color.Green => 3,
+        _ => 0,
+    }
+}
+
+fn main() {
+    println(to_string(f(5)))
+    println(to_string(f(6)))
+    println(to_string(g()))
+    println("done")
+}

@@ -65,6 +65,8 @@ pub const CAPABILITY_NATIVES: &[(&str, Capability)] = &[
     ("arc_ref_count", Capability::Ffi),
     ("arc_release", Capability::Ffi),
     ("arc_release_i64", Capability::Ffi),
+    // 1.4.1 (V38-7): a plain enum's box, ARC or `calloc`, released through the right allocator
+    ("enum_box_release", Capability::Ffi),
     // drop_call invokes a caller-supplied fn pointer on a caller-supplied address (deep-drop trampoline)
     ("drop_call", Capability::Ffi),
     ("arc_retain", Capability::Ffi),
