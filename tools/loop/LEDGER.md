@@ -16710,3 +16710,85 @@ Checks:
   1198 passed, 0 failed)
 
 Commit: 565ec4bf (pushed). Clean-round count is still 0; round 33 is next.
+
+
+## Verifier round 33 (closeout/ownership-1.4.1, base a6b583be)
+
+The verifier found no regression from 565ec4bf. It found six pre-existing
+defects:
+1. F1 CRITICAL use-after-free: `&mut` of a str / array / map parameter
+   freed the caller's value.
+   Fix: vcopy_param_entry_copies rebinds a parameter whose `&mut` the body
+   takes (`let mut p = p`). It is then the body's own reference.
+   collect_write_roots_in records these names (MUT_BORROWED).
+2. F2 CRITICAL double free and lost write: a closure that took `&mut` of
+   a captured `let mut` shared the outer slot.
+   Fix: expr_mutates_names counts `&mut x` as a mutation, so the closure
+   captures x by move, as with `x = ..`.
+3. F3 HIGH wrong value: `setf(&mut f)` on a non-mut capturing closure,
+   then a direct call `f()`, ran the old body.
+   Fix: a `let` closure whose `&mut` is taken loses the direct-call
+   shortcut.
+4. F4 MEDIUM wrong value: `let r = &w; let r = r; return *r` (w a
+   parameter) aliased the caller's storage.
+   Fix: in plain-let Rule 4, `let r = r` of a reference keeps the caller
+   origin.
+5. F5 MEDIUM leak: `push(GA, if c { h } else { g })` leaked one closure
+   per call.
+   Fix: a closure join-slot copy is an owned temp, released at statement
+   end like a string one.
+6. F6 LOW leak: `&mut` of a closure parameter leaked. Fixed by the F1
+   rebinding.
+
+Rulings:
+- Ruling: a parameter whose `&mut` is taken is rebound `let mut p = p`,
+  sharing the caller's buffer. Cost if wrong: one retain/release per
+  call. In-place array writes through it stay visible to the caller, as
+  with array parameters.
+- Ruling: `&mut` of a capture is a mutation, so the closure captures by
+  move. The outer variable does not see the write, the same as `x = ..`
+  (gotcha #11). Cost if wrong: a semantic surprise that matches the
+  existing assignment rule.
+- Ruling: a non-mut `let` closure whose `&mut` is taken loses the
+  direct-call shortcut. Cost if wrong: speed only.
+- Ruling: `let r = r` of a reference keeps the caller origin. Cost if
+  wrong: an extra copy, never a wrong value.
+- Ruling: a closure join-slot copy is an owned temp released at statement
+  end. Cost if wrong: a use-after-free if some consumer moved it without a
+  retain. Every probe measured diag 0.
+- Ruling: in gate b60, zero_holes r45_closure_thread_owned [JIT] failed
+  because Windows Defender quarantined the temp exe
+  (Trojan:Win32/Bearfoos.A!ml, an ML heuristic; 3 detections, 19:06-19:35).
+  The fixture gives the expected output on CL and LL built outside Temp,
+  and on JIT with TMP outside AppData\Local\Temp (rc=0). Detection is
+  nondeterministic: a second JIT run from the same place was quarantined.
+  I did not add a Defender exclusion, because that would weaken machine
+  security; it is the user's call. Cost if wrong: an unseen JIT-only
+  defect in this fixture, which the CL and LL agreement makes unlikely.
+
+RED -> GREEN:
+- RED was captured on kryos_base before the scratchpad was deleted:
+  - borrow_mut_param_owned: DOUBLE-FREE diag on all 3 backends, plus
+    wrong values on LL (`p1 old1 old1`).
+  - borrow_mut_capture: JIT/CL printed `refmut 2 2 1 | str 3 3 s1 | f 5 |
+    h 5`, LL printed `refmut 1 1 1`; double free on all 3.
+  - ref_shadow_param_return_copy: s1/s2/s3 CHANGED on all 3.
+  - matrix row os_ref_closure_push_branch_mutparam: arc live 200/1600 at
+    N=50/400, with a wrong value.
+- GREEN: all 3 pins pass on 3 backends. The matrix row is balanced (arc
+  allocs = frees, 150/150 at N=50 and 1200/1200 at N=400). Probe cb (F6)
+  is flat at 0. pj modes 1-4 at N=10/80 on JIT/CL/LL are flat with diag 0.
+- An external process deleted the session scratchpad mid-round. That lost
+  the verifier's verify33 probe programs and the kryos_base binary.
+  The verify33 probe sweep was NOT re-run; the new pins cover its shapes.
+  Round 34 has no kryos_base to compare against.
+
+Checks:
+- lint: 0 findings on lower.rs
+- docs gates: 3/3 rc=0
+- clippy -D warnings: rc=0
+- matrix prefix os_ref: 10 rows x 3 legs PASS
+- gate b60: 33/34 rc=0 + ALLDONE. zero_holes 1133 PASS, 1 FAIL (the
+  Defender quarantine above). cargo test 1198 passed, 0 failed.
+
+Commit: eb59fcda (pushed). Clean-round count is still 0; round 34 is next.
