@@ -11347,6 +11347,12 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                         && ctx.locals.iter().any(|x| x.id == *l && x.name.is_none())
                         && (fresh_ctor_root(ctx, *l).is_some()
                             || ctx.own.owned_temps.contains(&l.0)
+                            // 1.4.1 verifier round 35 (V35-6): `let (s, xs) = *r`
+                            // reads through the reference into a temp that took
+                            // its own share (lower_shared_deref_owned); the
+                            // bindings retain theirs, so that share is released
+                            // here (it leaked one str and one array per call).
+                            || ctx.owned_deref_temps.contains(&l.0)
                             || value.as_ref().is_some_and(|v| fresh_branch_value(ctx, v)))
                 });
                 // Round G (leak): through single-value block wrappers (`{ { if c { .. } else { .. } } }`)
@@ -14107,8 +14113,49 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 }
                                 false
                             };
+                            // 1.4.1 verifier round 35 (V35-3): a closure read out
+                            // of an array element (`h.f = arr[0]`), a map value
+                            // or a tuple element took a reference of its own (the
+                            // element read retains, or the lowering emitted
+                            // `kryos_fn_retain` on it). That reference moves into
+                            // the field, and the old closure is released
+                            // unconditionally: it may be the same handle.
+                            let fn_read_retained = matches!(field_ty, MirType::Function { .. }) && {
+                                let mut found = false;
+                                if let Operand::Local(t0) = &val_op {
+                                    let mut t = *t0;
+                                    for _ in 0..8 {
+                                        if !ctx.locals.iter().any(|l| l.id == t && l.name.is_none()) {
+                                            break;
+                                        }
+                                        let insts = || pre_fill.iter().chain(ctx.current_instructions.iter());
+                                        if insts().any(|i| matches!(i,
+                                            Instruction::Assign { value: RValue::Call { func, args }, .. }
+                                                if func == "kryos_fn_retain"
+                                                    && matches!(args.as_slice(), [Operand::Local(a)] if *a == t)))
+                                        {
+                                            found = true;
+                                            break;
+                                        }
+                                        let def = insts().rev().find_map(|i| match i {
+                                            Instruction::Assign { dest, value } if *dest == t => Some(value),
+                                            _ => None,
+                                        });
+                                        match def {
+                                            Some(RValue::Index { .. }) => {
+                                                found = true;
+                                                break;
+                                            }
+                                            Some(RValue::Use(Operand::Local(next))) => t = *next,
+                                            _ => break,
+                                        }
+                                    }
+                                }
+                                found
+                            };
                             let mut new_owns_ref = global_new_is_call_result(ctx, &RValue::Use(val_op.clone()))
-                                || str_value_owns_ref(ctx, &val_op);
+                                || str_value_owns_ref(ctx, &val_op)
+                                || fn_read_retained;
                             if let Operand::Local(vl) = &val_op {
                                 let named_ty = ctx
                                     .locals
@@ -14140,6 +14187,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 } else if matches!(field_ty, MirType::Function { .. })
                                     && matches!(value, ast::Expr::FieldAccess { .. })
                                     && !is_variant_expr(ctx, value)
+                                    && !fn_read_retained
                                 {
                                     // `y.f = h.f` / `y[0].f = hs[0].f`: the
                                     // source struct releases its closure field,
@@ -14172,7 +14220,16 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     val_shared = true;
                                 }
                             }
-                            if val_shared {
+                            // 1.4.1 verifier round 35 (V35-5): a user function's
+                            // arguments are borrowed, so `h.f = ident(h.f)` does
+                            // not move `h.f` out of `h`: the mark the argument
+                            // read set suppressed `h`'s drop (the struct and its
+                            // closure leaked per store on JIT and Cranelift).
+                            let value_is_user_call = matches!(value, ast::Expr::FnCall { callee, .. }
+                                if matches!(callee.as_ref(), ast::Expr::Identifier { name, .. }
+                                    if visible_local(ctx, name).is_none()
+                                        && ctx.user_fn_names.contains(name.as_str())));
+                            if val_shared || value_is_user_call {
                                 for id in &val_moved_marks {
                                     ctx.partial_moved_locals.remove(id);
                                 }
@@ -14248,7 +14305,16 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 false
                             };
                             if let Some(old) = old_fn_field {
-                                let new_arg = if new_owns_ref || val_shared || join_owned() {
+                                // Round 35 (V35-4): a trait object stored into a
+                                // field always brings a reference of its own (the
+                                // dyn_own pass retains a named value and moves a
+                                // temp's), so `dd.sh = q` with `dd.sh` already `q`
+                                // releases the old one too (it leaked the object).
+                                let new_arg = if new_owns_ref
+                                    || val_shared
+                                    || join_owned()
+                                    || matches!(field_ty, MirType::DynTrait(_))
+                                {
                                     Operand::Constant(Constant::Int(0))
                                 } else {
                                     val_op.clone()
@@ -21057,14 +21123,13 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
         ast::Expr::Await { value, .. } => infer_expr_type(ctx, value),
 
         ast::Expr::Identifier { name, .. } => {
-            // Check if it's an enum variant first.
-            if let Some((enum_name, _)) = find_enum_variant(ctx, name) {
-                return MirType::Enum(enum_name);
-            }
             // The local the name refers to -- before a global of the same
             // name, as lowering resolves it, and never one whose scope has
             // ended (that typed an outer `p` as an inner `let p` of another
             // type: a raw pointer printed as a name, an LLVM type mismatch).
+            // 1.4.1 verifier round 35 (V35-2): a local and a bare actor field
+            // come before a nullary enum variant of the same name, as the
+            // type checker resolves them (`let Red = 5` segfaulted).
             if let Some(local_ty) = visible_local(ctx, name).map(|l| l.ty.clone()) {
                 return local_ty;
             }
@@ -21073,6 +21138,9 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
             // `map` field was indexed as an array (G4 round 8).
             if let Some(fty) = bare_actor_field_type(ctx, name) {
                 return fty;
+            }
+            if let Some((enum_name, _)) = find_enum_variant(ctx, name) {
+                return MirType::Enum(enum_name);
             }
             // Check if it's a mutable module-level global.
             if let Some((mir_ty, _)) = ctx.mutable_globals.get(name.as_str()) {
@@ -25659,7 +25727,8 @@ fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand
             // fell through to the fallback below, which allocates a fresh
             // UNINITIALIZED i64 local -- crashing the JIT and mis-dispatching AOT.
             // (The let-bound form went through the rvalue path and was fine.)
-            if !is_local {
+            // A bare actor field of that name is read below instead (round 35).
+            if !is_local && !actor_field {
                 if let Some((enum_name, variant_idx)) = find_enum_variant(ctx, name) {
                     let temp = ctx.alloc_temp(MirType::Enum(enum_name.clone()));
                     ctx.emit(Instruction::Assign {
@@ -26681,15 +26750,20 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             if name == "null" {
                 return RValue::ConstInt(0);
             }
-            // Check if this is a unit enum variant (e.g., `None`, `Red`).
-            if let Some((enum_name, variant_idx)) = find_enum_variant(ctx, name) {
-                return RValue::EnumVariant {
-                    enum_name,
-                    variant_idx,
-                    fields: vec![],
-                };
-            }
             let is_local = visible_local(ctx, name).is_some();
+            // A unit enum variant (`None`, `Red`), unless a local or a bare
+            // actor field has the name: those come first, as the type checker
+            // resolves them (1.4.1 verifier round 35, V35-2: `let Red = 5`
+            // read a variant handle and segfaulted).
+            if !is_local && bare_actor_field_type(ctx, name).is_none() {
+                if let Some((enum_name, variant_idx)) = find_enum_variant(ctx, name) {
+                    return RValue::EnumVariant {
+                        enum_name,
+                        variant_idx,
+                        fields: vec![],
+                    };
+                }
+            }
             // Bare-field actor-state READ inside a handler (`return count`,
             // `count + amount`): route to ActorStateLoad, mirroring the
             // `self.field` path. Without this, a bare field name fell through
@@ -32243,6 +32317,19 @@ fn collect_identifiers(
             if !bound.contains(name) && !seen.contains(name) && visible_local(ctx, name).is_some() {
                 seen.insert(name.clone());
                 free_vars.push(name.clone());
+            }
+            // 1.4.1 verifier round 35 (V35-1): a bare actor state field read
+            // inside a lambda in a handler is `self.<field>`, as the type
+            // checker resolves it, so the lambda captures `self` (it read 0, a
+            // global or a function's address, or crashed on `log`).
+            if !bound.contains(name)
+                && !bound.contains("self")
+                && !seen.contains("self")
+                && bare_actor_field_type(ctx, name).is_some()
+                && visible_local(ctx, "self").is_some()
+            {
+                seen.insert("self".to_string());
+                free_vars.push("self".to_string());
             }
         }
         ast::Expr::BinaryOp { left, right, .. } => {

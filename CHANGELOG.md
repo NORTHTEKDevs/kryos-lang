@@ -434,6 +434,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `actor_field_builtin_name.kry` and `borrow_mut_capture_thread.kry` and the
   ownership-matrix row
   `tools/ownership_matrix/extra/os_field_closure_restore_same.kry`.
+- Verifier round 35: an actor state field read by its bare name inside a
+  lambda in a handler read 0, a global of the same name, or the address of a
+  function of the same name (a field named `log` crashed the compiler); the
+  lambda now reads the field, as `self.field` already did. A local variable
+  or actor field named like a nullary enum variant (`let Red = 5`) was
+  compiled as the variant (a crash, or a handle read as a number); it is the
+  variable, as the type checker already said. In a handler, a bare call
+  `f(..)` where `f` is both a function-typed state field and a function was
+  typed as the field and called the function (a `str` reached an `i64`
+  parameter); it is now rejected as ambiguous (`E0110`). Leaks fixed: a
+  closure field re-stored from an array element, map value or tuple element
+  (`h.f = arr[0]`); a trait-object field re-stored with the object it held
+  (`d.sh = q`); `h.f = ident(h.f)` (also the whole struct on JIT and
+  Cranelift); `let (s, xs) = *r` through a reference; and `push(..)` used
+  directly as a tuple or array literal component (`("y", push(ys, i))`).
+  Pinned by `tests/zero_holes/actor_lambda_bare_field.kry`,
+  `enum_variant_name_shadow.kry` and `actor_field_fn_call_ambiguous.kry` and
+  the ownership-matrix rows `os_field_closure_elem_restore`,
+  `os_field_dyn_restore_same`, `os_ref_tuple_destructure` and
+  `os_literal_push_component` in `tools/ownership_matrix/extra/`.
 - Verifier round 8: `println(c)` with `c: char` prints the character, like
   `to_string(c)` (it printed the code point). Pinned by
   `tests/zero_holes/r141_println_char.kry`.

@@ -1,0 +1,38 @@
+// expect-out: 6 | 2 | 5 | red
+// free-diag: 1
+// 1.4.1 verifier round 35 (V35-2): a local or an actor state field named like a
+// nullary enum variant was lowered as the variant (a heap handle read as an
+// integer; `let Red = 5` segfaulted), while the type checker resolves the local
+// or the field. The variant is still what the name means everywhere else.
+enum Color {
+    Red,
+    Green(i64),
+}
+
+fn name(c: Color) -> str {
+    match c {
+        Red => return "red",
+        Green(_) => return "green",
+    }
+}
+
+actor A {
+    Red: i64
+
+    fn go(self, reply: i64) {
+        Red = Red + 1
+        let f = |x: i64| x + Red
+        send(reply, f(0) + Red)
+    }
+}
+
+fn main() {
+    let Red = 5
+    println(to_string(Red + 1))
+    let a = A()
+    let ch = chan()
+    a.go(ch)
+    println(to_string(recv(ch)))
+    println(to_string(Red))
+    println(name(Color.Red))
+}

@@ -399,7 +399,11 @@ pub(super) fn consume_store(ctx: &mut LoweringContext, op: &Operand) -> bool {
     let Operand::Local(l) = op else { return false };
     let Some(ty) = local_ty(ctx, *l) else { return false };
     let Some(rf) = retain_for_ty(&ty) else { return false };
-    if local_own(ctx, *l, 0) == Own::Borrowed {
+    // 1.4.1 verifier round 35 (V35-8): a `push(r, v)` result whose lowering
+    // retained the receiver holds that reference of its own; it moves in.
+    // Retained again, `("x", push(ys, 3))` leaked one array per evaluation.
+    let push_owned = is_unnamed(ctx, *l) && push_result_owned(&ctx.current_instructions, *l);
+    if local_own(ctx, *l, 0) == Own::Borrowed && !push_owned {
         let sink = ctx.alloc_temp(MirType::I64);
         ctx.emit(Instruction::Assign {
             dest: sink,

@@ -13517,6 +13517,24 @@ impl TypeChecker {
                             kryos_errors::codes::E0110,
                         );
                     }
+                    // 1.4.1 verifier round 35 (V35-7): inside an actor handler a
+                    // bare call to a name that is both a function-typed state field
+                    // and a function or builtin is ambiguous. This checker typed it
+                    // as the field while the capability check and the lowering call
+                    // the function (`apply("hi")` with a `fn(str) -> str` field and
+                    // a global `fn apply(x: i64)` passed a string as an integer).
+                    // Rejected rather than resolved either way.
+                    if self.current_actor_fn_state_fields.contains(cname.as_str())
+                        && self.env.lookup_function(cname).is_some()
+                    {
+                        self.error_with_code(
+                            format!(
+                                "`{cname}(..)` in an actor handler is ambiguous: `{cname}` is both a state field and a function; rename one, or bind the field first (`let f = {cname}` then `f(..)`)"
+                            ),
+                            *span,
+                            kryos_errors::codes::E0110,
+                        );
+                    }
                 }
                 // Extract callee name for attribute checks.
                 let callee_name_str = match callee.as_ref() {

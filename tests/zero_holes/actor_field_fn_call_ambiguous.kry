@@ -1,0 +1,31 @@
+// expect-check: E0110
+// 1.4.1 verifier round 35 (V35-7): `apply(..)` in a handler with a function-typed
+// state field `apply` and a global `fn apply` was typed as the field but called the
+// function: a `str` argument reached `fn apply(x: i64)` as an integer. The bare
+// call is rejected as ambiguous.
+fn apply(x: i64) -> i64 {
+    return x * 1000
+}
+
+actor A {
+    apply: fn(str) -> str
+
+    fn setup(self, reply: i64) {
+        apply = |x: str| x + "!"
+        send(reply, 0)
+    }
+
+    fn go(self, reply: i64) {
+        let r = apply("hi")
+        send(reply, len(r))
+    }
+}
+
+fn main() {
+    let a = A()
+    let ch = chan()
+    a.setup(ch)
+    let _ = recv(ch)
+    a.go(ch)
+    println(to_string(recv(ch)))
+}

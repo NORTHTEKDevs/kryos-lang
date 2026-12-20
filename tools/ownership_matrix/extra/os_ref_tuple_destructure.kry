@@ -1,0 +1,37 @@
+// 1.4.1 verifier round 35 (V35-6): `let (s, xs) = *r` through a `&` or `&mut`
+// reference to a tuple shared the whole tuple for the read, the bindings took
+// their own references, and the share was never released: one str and one
+// array leaked per call.
+fn look(r: &(str, [i64])) -> i64 {
+    let (s, xs) = *r
+    return len(s) + len(xs)
+}
+
+fn look_mut(r: &mut (str, [i64])) -> i64 {
+    let (s, xs) = *r
+    return len(s) * 10 + len(xs)
+}
+
+fn round(i: i64) -> i64 {
+    let s = "a" + to_string(i * 7919)
+    let xs: [i64] = [1, 2]
+    let mut t = (s, xs)
+    let r = look(&t) + look_mut(&mut t)
+    return r - len(t.0) * 11
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        tot = tot + round(i)
+        i = i + 1
+    }
+    println(tot)
+}
