@@ -844,6 +844,14 @@ impl LoweringContext {
                 }
                 return MirType::I64;
             }
+            // 1.4.1 verifier round 41 (V41-2): a free generic function's own
+            // parameter (`fn rewrap<U>`) in a monomorphized instance. It
+            // lowered as a struct named `U`, so a closure local typed
+            // `fn(U) -> Box<U>` made the call result `Box___U` (LLVM: zeroed
+            // struct, unsized `%U`, undefined `__kryos_drop_U`).
+            if let Some(bound) = self.active_generic_bindings.get(name) {
+                return bound.clone();
+            }
             // An actor VALUE is an opaque i64 handle (the actor_id), not its
             // state struct: `let c = Counter()` binds the handle; state lives on
             // the actor's heap and is reached only via `self.field` inside
@@ -12434,6 +12442,33 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
             } else {
                 match op {
                     ast::AssignOp::Assign => {
+                        // 1.4.1 verifier round 41 (V41-5): `x = { ..; v }` /
+                        // `h.q = { mk(i) }` leaked the new value per store: the
+                        // block's hidden result local reached the store as a
+                        // borrow, which took a second reference. Lowered as
+                        // `{ ..; x = v }`, the store sees `v` itself and the plain
+                        // rule (fresh moves in, a name is shared) applies. Not when
+                        // a `let` of the block could shadow the target's root.
+                        if let ast::Expr::Block { block, .. } = value {
+                            let mut root = target;
+                            while let ast::Expr::FieldAccess { object, .. } = root {
+                                root = object.as_ref();
+                            }
+                            let shadowed = |n: &str| {
+                                block.stmts.iter().any(|s| {
+                                    matches!(s, ast::Stmt::Let { name, pattern, .. } if pattern.is_some() || name == n)
+                                })
+                            };
+                            let plain_tail = matches!(block.stmts.last(), Some(ast::Stmt::Expr { .. }));
+                            if let ast::Expr::Identifier { name: rn, .. } = root {
+                                if plain_tail && !shadowed(rn) {
+                                    if let Some(per_block) = assign_per_branch(target, value) {
+                                        lower_stmt_inner(ctx, &per_block);
+                                        return;
+                                    }
+                                }
+                            }
+                        }
                         // For simple assignment to an identifier, find the local.
                         if let ast::Expr::Identifier { name, .. } = target {
                             // Mutable module-level global: route the write

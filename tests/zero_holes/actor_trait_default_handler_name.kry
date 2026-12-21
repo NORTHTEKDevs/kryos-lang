@@ -1,0 +1,34 @@
+// 1.4.1 verifier round 41: `impl Pg for B` inheriting trait `Pg`'s default
+// method `ping` when actor `B` has a handler `ping` passed check, then both
+// code generators failed with an internal duplicate definition of `B__ping`.
+// It is a clean E0110 at check time, like the explicit same-named impl method.
+// expect-check: E0110
+
+actor B {
+    hits: i64
+
+    fn ping(self, reply: i64) {
+        hits = hits + 1
+        send(reply, hits * 10)
+    }
+}
+
+trait Pg {
+    fn ping(self, reply: i64) {
+        send(reply, 777)
+    }
+    fn tag(self) -> i64
+}
+
+impl Pg for B {
+    fn tag(self) -> i64 {
+        return 1
+    }
+}
+
+fn main() {
+    let ch = chan()
+    let b = B()
+    b.ping(ch)
+    println(to_string(recv(ch)))
+}

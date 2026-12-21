@@ -386,7 +386,8 @@ pub struct TypeChecker {
     /// G4 round 28: requirements noted on a type still open outside a generic
     /// body (an unannotated parameter, a closure parameter, `let xs = []`),
     /// judged against what it resolved to once checking is done.
-    late_reqs: Vec<(Type, GenReqKind, Span)>,
+    /// The last item names the function the operation is in (V41-1).
+    late_reqs: Vec<(Type, GenReqKind, Span, String)>,
     flushing_reqs: bool,
     /// G4 round 28: unannotated parameters of named functions / methods and
     /// their types, exported so MIR types them (they were all `i64`).
@@ -4576,6 +4577,28 @@ impl TypeChecker {
                         );
                     }
                 }
+                // 1.4.1 verifier round 41: a trait method this block inherits
+                // (a default it does not override) named like one of the
+                // actor's handlers mangles to the handler's symbol too
+                // (`B__ping`: an internal duplicate definition at codegen).
+                if let Some(tn) = trait_name.as_ref().filter(|_| self.actor_names.contains(target.as_str())) {
+                    let inherited: Vec<String> = self
+                        .env
+                        .lookup_trait(tn)
+                        .map(|t| t.methods.iter().map(|m| m.name.clone()).collect())
+                        .unwrap_or_default();
+                    for mname in inherited {
+                        if !block_methods.contains(mname.as_str()) && self.env.lookup_method(target, &mname).is_some() {
+                            self.error_with_code(
+                                format!(
+                                    "actor `{target}` has a handler named `{mname}`, and `impl {tn} for {target}` inherits trait `{tn}`'s default method of the same name; both mangle to the same symbol. Rename one"
+                                ),
+                                *impl_span,
+                                kryos_errors::codes::E0110,
+                            );
+                        }
+                    }
+                }
 
                 // Bring the impl's own type parameters (`impl<T> Box<T>`) into
                 // scope as fresh type vars so method signatures that mention
@@ -5426,7 +5449,7 @@ impl TypeChecker {
         }
         if ids.is_empty() {
             if self.rigid_generic_ids.is_empty() || self.flushing_reqs {
-                self.late_reqs.push((Type::Var(root), kind, op_span));
+                self.late_reqs.push((Type::Var(root), kind, op_span, fn_name));
             } else {
                 self.deferred_generic_reqs.push((Type::Var(root), kind, op_span));
             }
@@ -5637,6 +5660,29 @@ impl TypeChecker {
     /// another generic body passes the requirement on to that body's own
     /// parameter, so this runs to a fixpoint before judging concrete types.
     fn check_generic_instantiations(&mut self) {
+        // 1.4.1 verifier round 41 (V41-1): a requirement noted outside a
+        // generic body (`len(q)` on an unannotated parameter) whose type later
+        // joined a generic body's own parameter (`fn pvia<T>(v: T) { pu(v) }`)
+        // stays an open variable, which the late check skips: `pvia(4096)` read
+        // address 4096. It becomes that parameter's requirement, judged at each
+        // instantiation like one written in the generic body itself.
+        for (t, kind, sp, fn_name) in self.late_reqs.clone() {
+            let Type::Var(root) = self.engine.resolve(&t) else { continue };
+            let mut ids: Vec<u32> = self
+                .all_rigid_ids
+                .iter()
+                .copied()
+                .filter(|id| self.engine.resolve(&Type::Var(*id)) == Type::Var(root))
+                .collect();
+            ids.sort_unstable();
+            let req = GenReq { kind, op_span: sp, fn_name };
+            for id in ids {
+                let v = self.generic_reqs.entry(id).or_default();
+                if !v.contains(&req) {
+                    v.push(req.clone());
+                }
+            }
+        }
         let insts = std::mem::take(&mut self.generic_insts);
         loop {
             let mut changed = false;
@@ -6517,7 +6563,7 @@ impl TypeChecker {
     fn check_late_reqs(&mut self) {
         self.check_parallel_indirect_writes();
         let mut seen = std::collections::HashSet::new();
-        for (t, kind, sp) in std::mem::take(&mut self.late_reqs) {
+        for (t, kind, sp, _) in std::mem::take(&mut self.late_reqs) {
             // Ordering has its own late check (`check_pending_order`).
             if matches!(kind, GenReqKind::Ordered(_)) {
                 continue;

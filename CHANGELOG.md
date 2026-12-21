@@ -511,6 +511,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     `actor_coop_lambda_state_closure`, `actor_untyped_narrow_msg` and
     `generic_impl_closure_struct_ret`, and by the ownership-matrix row
     `os_field_try_call_assign`.
+- Verifier round 41:
+  - `len` (and the other container builtins) on an unannotated parameter
+    reached through a generic function (`fn pvia<T>(v: T) { pu(v) }` with
+    `pu(q)` using `len(q)`) is judged at each instantiation: `pvia(4096)` is
+    E0100. It used to pass check and read the integer as a memory address
+    (crash on every backend; a struct gave its first field as the length).
+  - In a generic free function, a closure that returns a struct, tuple or
+    `Option` of the function's own type parameter works on LLVM. It returned
+    all zeros, or failed to build (a regression of the round-40 fix).
+  - Assigning a block value to a struct field or a local (`h.q = { mk(i) }`,
+    `x = { let q = mk(i); q }`) no longer leaks the new value on each store.
+  - `impl Trait for SomeActor` that inherits a trait default method named
+    like one of the actor's handlers is a clean E0110 at check time. It used
+    to fail in code generation with an internal duplicate definition.
+  - Pinned by `tests/zero_holes/generic_late_len_req`,
+    `generic_free_closure_aggregate_ret` and
+    `actor_trait_default_handler_name`, and by the ownership-matrix row
+    `os_block_value_assign`.
 - Verifier round 37: the round-36 arm rule also covers an interpolated
   string as the arm body (`Red => "{name(Red)}"` read the parameter; the
   string's span now covers its braces) and a lambda inside the arm (a

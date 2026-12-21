@@ -1,0 +1,53 @@
+// 1.4.1 verifier round 41 (V41-2/3/4): a closure inside a generic FREE
+// function returning an aggregate of the function's own parameter `U`.
+// MIR lowered `U` as a struct named `U` (the round-40 fix bound only impl
+// parameters): LLVM returned a zeroed `Box<U>`, and failed to build the
+// tuple ("loading unsized types %U") and Option ("@__kryos_drop_U") forms.
+// expect-out: 1 pp:3 | 2 str | 3 [1, 2] | 4 9 | a 5 | Some("c") | 7 [8, 8]
+use std::option::{Option, Some, None}
+
+struct P {
+    x: i64,
+    name: str,
+}
+
+struct Box<T> {
+    v: T,
+    n: i64,
+}
+
+fn rewrap<U>(v: U, n: i64) -> Box<U> {
+    let g = |x: U| Box { v: x, n: n }
+    return g(v)
+}
+
+fn tup<U>(v: U) -> (U, i64) {
+    let g = |x: U| (x, 5)
+    return g(v)
+}
+
+fn opt<U>(v: U) -> Option<U> {
+    let g = |x: U| Some(x)
+    return g(v)
+}
+
+fn pair<U>(v: U, w: U) -> (U, [U]) {
+    let g = |x: U, y: U| (x, [y, y])
+    return g(v, w)
+}
+
+fn main() {
+    let a = rewrap(P { x: 3, name: "pp" }, 1)
+    println("{a.n} " + a.v.name + ":" + to_string(a.v.x))
+    let b = rewrap("str", 2)
+    println("{b.n} {b.v}")
+    let c = rewrap([1, 2], 3)
+    println("{c.n} {c.v}")
+    let d = rewrap(9, 4)
+    println("{d.n} {d.v}")
+    let t = tup("a")
+    println("{t.0} {t.1}")
+    println("{opt("c")}")
+    let p = pair(7, 8)
+    println("{p.0} {p.1}")
+}

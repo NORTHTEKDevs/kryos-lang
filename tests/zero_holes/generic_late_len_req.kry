@@ -1,0 +1,20 @@
+// 1.4.1 verifier round 41 (V41-1): `len` on an unannotated parameter is
+// judged against what the parameter turns out to be (E0100 for an integer).
+// Reached through a generic (`pvia<T>(v: T) { pu(v) }`) the parameter's type
+// joined `T` and the requirement was never judged: `pvia(4096)` read address
+// 4096 as a string header (segfault on all three backends). It is now `T`'s
+// requirement, judged at each instantiation.
+// expect-check: E0100
+
+fn pu(q) -> i64 {
+    return len(q)
+}
+
+fn pvia<T>(v: T) -> i64 {
+    return pu(v)
+}
+
+fn main() {
+    println(to_string(pvia("ok")))
+    println(to_string(pvia(4096)))
+}
