@@ -546,6 +546,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Pinned by `tests/zero_holes/generic_param_named_like_struct` and
     `generic_unannotated_helper_param`, and by the ownership-matrix row
     `os_block_value_field_named`.
+- Verifier round 43:
+  - An unannotated parameter whose type comes from another function's generic
+    type parameter is E0100 also in a generic impl's method, an actor message
+    handler, a closure (module-level or local) and a generic function (where
+    its own type parameters stay allowed): before, it was compiled as an
+    integer (`to_string` printed an address, `==` compared handles).
+  - Storing a block or `match` into a struct global whose branch binds a
+    name like the global (`G = match o { Some(G) => G, .. }`) stores the
+    branch's value, not the old global.
+  - A field store from a `match` whose arm ends in a place
+    (`h.q = match o { Some(x) => { x.q }, .. }`) no longer double-frees on
+    JIT / Cranelift or leaks on LLVM.
+  - A block value whose tail names a binding of a destructuring `let` that
+    shadows an outer local of another type (`{ let (h, k) = (..)  h }`) is
+    typed as that binding (it segfaulted or failed to build on LLVM).
+  - Pinned by `tests/zero_holes/generic_impl_method_unannotated_param`,
+    `actor_msg_unannotated_from_generic`,
+    `global_closure_unannotated_from_generic`, `global_store_shadowed_branch`
+    and `block_tail_tuple_pattern_shadow`, and by the ownership-matrix row
+    `os_store_match_arm_place_tail`.
 - Verifier round 37: the round-36 arm rule also covers an interpolated
   string as the arm body (`Red => "{name(Red)}"` read the parameter; the
   string's span now covers its braces) and a lambda inside the arm (a

@@ -1,0 +1,66 @@
+// 1.4.1 verifier round 43 (V43-5): a field store whose value is a match with
+// a block arm ending in a place (`h.q = match o { Some(x) => { x.q }, .. }`),
+// or with an arm binding named like the target root (`Some(h) => h.q`,
+// `G.q = match o { Some(G) => G.q, .. }`), released the arm's place as if it
+// were a fresh value: a double free on JIT / Cranelift, a leak on LLVM.
+use std::option::{Option, Some, None}
+
+struct Q {
+    s: str,
+    xs: [i64],
+}
+
+struct H {
+    q: Q,
+    n: i64,
+}
+
+let mut G = H { q: Q { s: "g0", xs: [0] }, n: 0 }
+
+fn mk(i: i64) -> Q {
+    return Q { s: "m" + to_string(i), xs: [i, i] }
+}
+
+fn round(i: i64) -> i64 {
+    let o: Option<H> = Some(H { q: mk(i), n: 2 })
+    let mut h = H { q: mk(1), n: 0 }
+    h.q = match o {
+        Some(h) => h.q,
+        None() => mk(0),
+    }
+    let mut a = H { q: mk(2), n: 0 }
+    a.q = match o {
+        Some(x) => { x.q },
+        None() => mk(0),
+    }
+    let mut b = H { q: mk(3), n: 0 }
+    b.q = match o {
+        Some(x) => {
+            x.n = 5
+            x.q
+        },
+        None() => mk(0),
+    }
+    G.q = match o {
+        Some(G) => G.q,
+        None() => mk(0),
+    }
+    b.q.xs[0] = 7
+    return len(h.q.s) + len(a.q.s) + len(b.q.s) + len(G.q.s) + h.q.xs[0] + a.q.xs[0] + b.q.xs[0]
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let mut it = 10
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        tot = tot + round(i)
+        i = i + 1
+    }
+    println(tot)
+}

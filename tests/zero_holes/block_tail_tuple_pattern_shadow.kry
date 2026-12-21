@@ -1,0 +1,29 @@
+// 1.4.1 verifier round 43 (V43-6): a block value whose tail names a binding of
+// a destructuring `let` that shadows an outer local of another type
+// (`let r = { let (h, k) = (mk("pat"), 2); h }` beside `let mut h: H`) was
+// typed as the outer `h`: a deep copy of the wrong struct (segfault on JIT /
+// Cranelift, LLVM build failure).
+// expect-out: pat 2
+struct Q {
+    s: str,
+}
+
+struct H {
+    q: Q,
+    n: i64,
+}
+
+fn mk(s: str) -> Q {
+    return Q { s: s }
+}
+
+fn main() {
+    let mut h = H { q: mk("h0"), n: 0 }
+    let r = {
+        let (h, k) = (mk("pat"), 2)
+        h
+    }
+    h.q = r
+    h.n = 2
+    println("{h.q.s} {h.n}")
+}

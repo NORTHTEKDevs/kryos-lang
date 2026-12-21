@@ -5746,7 +5746,31 @@ fn block_store_per_block(target: &ast::Expr, value: &ast::Expr) -> Option<ast::S
 }
 
 fn assign_per_branch(target: &ast::Expr, value: &ast::Expr) -> Option<ast::Stmt> {
+    // 1.4.1 verifier round 43 (V43-1): the store moves INTO each branch, so a
+    // branch that binds the target's root name (`let G = ..` in a block, an
+    // arm pattern `Some(G)`) would store into that binding instead. Decline.
+    fn root_name(target: &ast::Expr) -> Option<&str> {
+        let mut root = target;
+        while let ast::Expr::FieldAccess { object, .. } = root {
+            root = object.as_ref();
+        }
+        match root {
+            ast::Expr::Identifier { name, .. } => Some(name.as_str()),
+            _ => None,
+        }
+    }
     fn assign_block(target: &ast::Expr, b: &ast::Block) -> Option<ast::Block> {
+        if let Some(rn) = root_name(target) {
+            let shadows = b.stmts.iter().any(|s| match s {
+                ast::Stmt::Let { name, pattern, .. } => {
+                    name == rn || pattern.as_ref().is_some_and(|p| pattern_binds(p, rn))
+                }
+                _ => false,
+            });
+            if shadows {
+                return None;
+            }
+        }
         let (last, init) = b.stmts.split_last()?;
         let last = match last {
             ast::Stmt::Expr { expr, span } => ast::Stmt::Assign {
@@ -5786,6 +5810,9 @@ fn assign_per_branch(target: &ast::Expr, value: &ast::Expr) -> Option<ast::Stmt>
         ast::Expr::MatchExpr { subject, arms, span } => {
             let mut out = Vec::with_capacity(arms.len());
             for a in arms {
+                if root_name(target).is_some_and(|rn| pattern_binds(&a.pattern, rn)) {
+                    return None;
+                }
                 let block = match a.body.as_ref() {
                     ast::Expr::Block { block, .. } => block.clone(),
                     other => ast::Block {
@@ -21350,9 +21377,28 @@ fn block_tail_let_type(ctx: &mut LoweringContext, block: &ast::Block) -> Option<
     // so no overlay is needed -- infer directly.
     let has_let = block.stmts[..block.stmts.len() - 1]
         .iter()
-        .any(|s| matches!(s, ast::Stmt::Let { pattern: None, .. }));
+        .any(|s| matches!(s, ast::Stmt::Let { .. }));
     if !has_let {
         return Some(infer_expr_type(ctx, tail_expr));
+    }
+    // 1.4.1 verifier round 43 (V43-6): a destructuring `let (h, k) = ..` binds
+    // block-locals too. Skipping it typed a tail `h` as an OUTER `h` of another
+    // type (a deep copy of the wrong struct: segfault, LLVM type mismatch).
+    fn overlay_pattern(ctx: &mut LoweringContext, p: &ast::Pattern, t: &MirType) {
+        match (p, t) {
+            (ast::Pattern::Ident { name, .. }, _) => ctx.locals.push(MirLocal {
+                id: LocalId(u32::MAX),
+                name: Some(name.clone()),
+                ty: t.clone(),
+                mutable: false,
+            }),
+            (ast::Pattern::Tuple { elements, .. }, MirType::Tuple(ts)) if elements.len() == ts.len() => {
+                for (e, et) in elements.iter().zip(ts.iter()) {
+                    overlay_pattern(ctx, e, et);
+                }
+            }
+            _ => {}
+        }
     }
     // This inference runs BEFORE the block is lowered, so the block's own `let`
     // locals aren't in `ctx.locals` yet. Overlay them as SYNTHETIC locals so
@@ -21368,6 +21414,15 @@ fn block_tail_let_type(ctx: &mut LoweringContext, block: &ast::Block) -> Option<
     // afterward so nothing leaks into the real local table.
     let mark = ctx.locals.len();
     for st in &block.stmts[..block.stmts.len() - 1] {
+        if let ast::Stmt::Let { ty, value, pattern: Some(p), .. } = st {
+            let t = match (ty, value) {
+                (Some(te), _) => lower_type_expr(te),
+                (None, Some(v)) => infer_expr_type(ctx, v),
+                (None, None) => continue,
+            };
+            overlay_pattern(ctx, p, &t);
+            continue;
+        }
         if let ast::Stmt::Let {
             name,
             ty,
@@ -24668,6 +24723,22 @@ fn vcopy_wrap_tails(ctx: &mut LoweringContext, e: &ast::Expr, ty: &MirType) -> a
     out
 }
 
+/// A plain block (any nesting of `{ .. }`) whose value is a named place
+/// (`{ let k = 1  a }`, `{ GS }`): the block already takes its own reference
+/// to that value (ownership rounds B / C).
+fn vcopy_block_place_tail(e: &ast::Expr) -> bool {
+    match e {
+        ast::Expr::Block { block: b, .. } => match b.stmts.last() {
+            Some(ast::Stmt::Expr { expr, .. }) => {
+                matches!(expr, ast::Expr::Identifier { .. } | ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. })
+                    || vcopy_block_place_tail(expr)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// A value stored INTO a holder: a container slot (`push(xs, v)`, `x.f = v`,
 /// `a[i] = v`, `m[k] = v`) or a component of a struct / tuple / array literal.
 /// A named place is copied when `force` (the holder is written through or
@@ -24716,7 +24787,20 @@ fn vcopy_stored_value(ctx: &mut LoweringContext, e: &ast::Expr, force: bool) -> 
                 || ctx.write_roots.contains(root)
         });
         if needed {
-            return Some(vcopy_wrap(ctx, e.clone(), &ty));
+            // 1.4.1 verifier round 43 (V43-5): each place tail is copied too.
+            // A block arm ending in a place (`Some(x) => { x.q }`) left the
+            // branch's result slot a bare alias of that place, and the copy of
+            // the whole value then released it as if it were a fresh temporary
+            // (double free once the place's owner was dropped). The outer copy
+            // stays: holders (an actor field) take a call result as fresh.
+            // A plain block ending in a place already owns its value; copying
+            // that tail too leaked one reference per store (matrix rows
+            // oc_leak_block_arg, ob_block_global).
+            if vcopy_block_place_tail(e) {
+                return Some(vcopy_wrap(ctx, e.clone(), &ty));
+            }
+            let tails = vcopy_wrap_tails(ctx, e, &ty);
+            return Some(vcopy_wrap(ctx, tails, &ty));
         }
         // Ownership round P (SWV-1): a literal tail holding a place (`if c { [ys] }
         // else { [[9]] }`, `(ys, 1)`) stored the place's buffer bare: its

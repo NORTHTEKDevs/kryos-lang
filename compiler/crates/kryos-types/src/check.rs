@@ -394,6 +394,11 @@ pub struct TypeChecker {
     named_param_vars: Vec<(Span, Type)>,
     /// G4 round 29: the unannotated actor message parameters among them.
     actor_param_vars: Vec<(Span, Type)>,
+    /// 1.4.1 rounds 42-43 (V42-2, V43-2..4): every unannotated parameter
+    /// (function, method, actor handler, closure) with the rigid type-parameter
+    /// ids its own body owns, the parameter name and its owner, judged once
+    /// checking is done (`check_unannotated_params_from_generics`).
+    unannot_param_sites: Vec<(Span, Type, Vec<u32>, String, String)>,
     /// G4 round 29: every unannotated `let`'s type, judged once checking is done.
     let_f32_checks: Vec<(Span, Type)>,
     /// G4 round 30: the scope depth outside each enclosing threaded `parallel for` body.
@@ -1529,6 +1534,7 @@ impl TypeChecker {
             flushing_reqs: false,
             named_param_vars: Vec::new(),
             actor_param_vars: Vec::new(),
+            unannot_param_sites: Vec::new(),
             let_f32_checks: Vec::new(),
             parallel_for_depths: Vec::new(),
             pw_facts: std::collections::HashSet::new(),
@@ -2752,69 +2758,49 @@ impl TypeChecker {
             .any(|id| self.engine.resolve(&Type::Var(*id)) == Type::Var(root))
     }
 
-    /// Does `t` mention a rigid type parameter anywhere inside it?
-    fn mentions_rigid_var(&self, t: &Type) -> bool {
+    /// Does `t` mention a rigid type parameter that is not one of `own`
+    /// (compared by resolved root)?
+    fn mentions_foreign_rigid_var(&self, t: &Type, own: &[u32]) -> bool {
+        let rec = |x: &Type| self.mentions_foreign_rigid_var(x, own);
         match self.engine.resolve(t) {
-            v @ Type::Var(_) => self.is_rigid_var(&v),
-            Type::Array { element, .. } | Type::Set { element } => self.mentions_rigid_var(&element),
-            Type::Tuple { elements } => elements.iter().any(|e| self.mentions_rigid_var(e)),
-            Type::Map { key, value } => self.mentions_rigid_var(&key) || self.mentions_rigid_var(&value),
+            v @ Type::Var(_) => {
+                self.is_rigid_var(&v) && !own.iter().any(|id| self.engine.resolve(&Type::Var(*id)) == v)
+            }
+            Type::Array { element, .. } | Type::Set { element } => rec(&element),
+            Type::Tuple { elements } => elements.iter().any(rec),
+            Type::Map { key, value } => rec(&key) || rec(&value),
             Type::Option { inner }
             | Type::Reference { inner, .. }
             | Type::Shared { inner }
             | Type::Weak { inner }
-            | Type::Pointer { inner, .. } => self.mentions_rigid_var(&inner),
-            Type::Result { ok, err } => self.mentions_rigid_var(&ok) || self.mentions_rigid_var(&err),
-            Type::Struct { generics, .. } | Type::Enum { generics, .. } => {
-                generics.iter().any(|g| self.mentions_rigid_var(g))
-            }
-            Type::Function { params, ret, .. } => {
-                params.iter().any(|p| self.mentions_rigid_var(p)) || self.mentions_rigid_var(&ret)
-            }
+            | Type::Pointer { inner, .. } => rec(&inner),
+            Type::Result { ok, err } => rec(&ok) || rec(&err),
+            Type::Struct { generics, .. } | Type::Enum { generics, .. } => generics.iter().any(rec),
+            Type::Function { params, ret, .. } => params.iter().any(rec) || rec(&ret),
             _ => false,
         }
     }
 
-    /// 1.4.1 verifier round 42 (V42-2): an unannotated parameter of a
-    /// NON-generic function or method whose type joined a generic body's own
-    /// parameter (`fn gcont<T>(xs: T) { hcont(xs) }`). The function is
-    /// lowered once, with that parameter as an i64 slot, so `contains`, `==`,
-    /// `<` and `to_string` ran on the raw handle (wrong values on every
-    /// backend). Fail closed: the parameter needs a type or the function a
-    /// type parameter.
-    fn check_unannotated_params_from_generics(&mut self, module: &Module) {
+    /// 1.4.1 verifier rounds 42-43 (V42-2, V43-2..4): an unannotated
+    /// parameter whose type joined ANOTHER generic body's type parameter
+    /// (`fn gcont<T>(xs: T) { hcont(xs) }`, a generic impl's method called
+    /// from `fn g<U>`, an actor message, a module-level closure). Its owner is
+    /// lowered once (or once per its OWN type parameters), with that
+    /// parameter as an i64 slot, so `contains`, `==`, `<` and `to_string` ran
+    /// on the raw handle (wrong values on every backend). Fail closed: the
+    /// parameter needs a type or its owner a type parameter.
+    fn check_unannotated_params_from_generics(&mut self) {
+        let mut seen = std::collections::HashSet::new();
         let mut found: Vec<(String, String, Span)> = Vec::new();
-        let mut visit = |this: &Self, d: &Decl, owner: Option<&str>| {
-            let Decl::Function { name, generics, params, .. } = d else { return };
-            if !generics.is_empty() {
-                return;
-            }
-            let sig = match owner {
-                Some(t) => this.env.lookup_method(t, name),
-                None => this.env.lookup_function(name),
-            };
-            let Some(sig) = sig else { return };
-            for p in params.iter().filter(|p| p.ty.is_none()) {
-                let Some((_, t)) = sig.params.iter().find(|(n, _)| n == &p.name) else { continue };
-                if this.mentions_rigid_var(t) {
-                    found.push((p.name.clone(), name.clone(), p.span));
-                }
-            }
-        };
-        for d in &module.declarations {
-            match d {
-                Decl::Impl { target, generics, methods, .. } if generics.is_empty() => {
-                    for m in methods {
-                        visit(self, m, Some(target.as_str()));
-                    }
-                }
-                _ => visit(self, d, None),
+        for (span, t, own, pname, owner) in &self.unannot_param_sites {
+            if self.mentions_foreign_rigid_var(t, own) && seen.insert(*span) {
+                found.push((pname.clone(), owner.clone(), *span));
             }
         }
-        for (pname, fname, span) in found {
+        for (pname, owner, span) in found {
             self.error_with_code(
                 format!(
-                    "parameter `{pname}` of `{fname}` has no type annotation and takes its type from a caller's generic type parameter; `{fname}` is not generic, so it is compiled once and cannot handle each instantiation. Annotate `{pname}` or give `{fname}` a type parameter (`fn {fname}<T>({pname}: T)`)"
+                    "parameter `{pname}` of {owner} has no type annotation and takes its type from another function's generic type parameter; {owner} is compiled without that type parameter, so it cannot handle each instantiation. Annotate `{pname}` or give the function a type parameter (`fn f<T>({pname}: T)`)"
                 ),
                 span,
                 kryos_errors::codes::E0100,
@@ -4201,7 +4187,7 @@ impl TypeChecker {
         self.check_map_key_types();
         self.derive_dispatch_reqs();
         self.check_generic_instantiations();
-        self.check_unannotated_params_from_generics(module);
+        self.check_unannotated_params_from_generics();
         self.check_deferred_indexes();
         self.export_lambda_param_types();
 
@@ -6932,6 +6918,19 @@ impl TypeChecker {
                     self.rigid_generic_ids.extend(s.generic_var_ids.iter().copied());
                 }
                 self.all_rigid_ids.extend(self.rigid_generic_ids.iter().copied());
+                if let Some(s) = &sig {
+                    for p in params.iter().filter(|p| p.ty.is_none() && p.name != "self") {
+                        if let Some((_, t)) = s.params.iter().find(|(n, _)| n == &p.name) {
+                            self.unannot_param_sites.push((
+                                p.span,
+                                t.clone(),
+                                self.rigid_generic_ids.clone(),
+                                p.name.clone(),
+                                format!("`{name}`"),
+                            ));
+                        }
+                    }
+                }
                 let prev_gnames = std::mem::replace(
                     &mut self.current_generic_names,
                     generics
@@ -7092,6 +7091,14 @@ impl TypeChecker {
                         if p.name != "self" && p.ty.is_none() {
                             self.named_param_vars.push((p.span, pty.clone()));
                             self.actor_param_vars.push((p.span, pty.clone()));
+                            // V43-3: an actor has no type parameters of its own.
+                            self.unannot_param_sites.push((
+                                p.span,
+                                pty.clone(),
+                                Vec::new(),
+                                p.name.clone(),
+                                format!("`{name}.{}`", h.name),
+                            ));
                         }
                         self.env.define_var(p.name.clone(), pty);
                     }
@@ -7656,6 +7663,34 @@ impl TypeChecker {
                             self.rigid_generic_ids.extend(impl_body_tv_ids.iter().copied());
                             self.rigid_generic_ids.extend(sig.generic_var_ids.iter().copied());
                             self.all_rigid_ids.extend(self.rigid_generic_ids.iter().copied());
+                            // V43-2: an unannotated parameter may carry this
+                            // method's own (impl or method) type parameters, or
+                            // the target definition's; any other generic's is
+                            // judged at the end of checking.
+                            {
+                                let mut own = self.rigid_generic_ids.clone();
+                                if let Some(d) = self.env.lookup_struct(target) {
+                                    own.extend(d.generic_var_ids.iter().copied());
+                                } else if let Some(d) = self.env.lookup_enum(target) {
+                                    own.extend(d.generic_var_ids.iter().copied());
+                                }
+                                for gp in m_generics {
+                                    if let Some(Type::Var(id)) = self.env.lookup_var(&gp.name) {
+                                        own.push(*id);
+                                    }
+                                }
+                                for p in m_params.iter().filter(|p| p.ty.is_none() && p.name != "self") {
+                                    if let Some((_, t)) = sig.params.iter().find(|(n, _)| n == &p.name) {
+                                        self.unannot_param_sites.push((
+                                            p.span,
+                                            t.clone(),
+                                            own.clone(),
+                                            p.name.clone(),
+                                            format!("`{target}.{mname}`"),
+                                        ));
+                                    }
+                                }
+                            }
                             // G4 round 13: one alias group per impl type parameter.
                             let alias_def_ids: Vec<u32> = self
                                 .env
@@ -15688,6 +15723,21 @@ impl TypeChecker {
                         }
                     })
                     .collect();
+                // V43-4: a closure is lowered with the type parameters of the
+                // body it sits in; any other generic's parameter reaching an
+                // unannotated parameter (a module-level `let SHOW = |v| ..`
+                // called from `fn g<T>`) is judged at the end of checking.
+                for (p, t) in params.iter().zip(param_types.iter()) {
+                    if p.ty.is_none() {
+                        self.unannot_param_sites.push((
+                            p.span,
+                            t.clone(),
+                            self.rigid_generic_ids.clone(),
+                            p.name.clone(),
+                            "this closure".to_string(),
+                        ));
+                    }
+                }
 
                 let ret = if let Some(t) = ret_ty.as_ref() {
                     self.resolve_type_expr(t)
