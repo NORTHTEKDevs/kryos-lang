@@ -17170,3 +17170,19 @@ its bound type) - validated by full gate b69 - cost if wrong: wrong-type lowerin
 generic shape; verifier round 41 targets it.
 Ruling: V40-5 scan limited to call values in try - widening it could mark a shared if/match join
 value fresh (double-free risk) - cost if wrong: a remaining leak for non-call values in try.
+
+## 2026-12-21 - verifier round 41 fixes (commit 8a37d567)
+
+Verifier round 41 (opus, sequential) on 500de451 found 4 defects + 1 LOW. Clean-round counter stays 0.
+
+- V41-1 CRITICAL (pre-existing): `len`/ops on an unannotated param reached through a generic call (`pvia(4096)`) crashed rc=139 on all 3 backends. Late reqs whose var resolved to a rigid generic were skipped. Fix: check_generic_instantiations transfers such late reqs into generic_reqs (all GenReqKinds). Pin tests/zero_holes/generic_late_len_req.kry (E0100). RED: rc=0 on pre-fix binary. GREEN.
+- V41-2/3/4 (regression of V40-4): free generic fn own param `U` was not bound in monomorphized instances (`fn(U) -> Box___U` in rewrap___i64), LLVM "loading unsized types". Fix: resolve_type consults active_generic_bindings. Pin generic_free_closure_aggregate_ret.kry. RED: LLVM error. GREEN on 3 backends.
+- V41-5 leak (pre-existing): `x = { ...; tail }` / `x.f = { ... }` block-valued stores leaked (arr 1601 new / 1401 dealloc at N=200). Fix: rewrite to per-block assignment via assign_per_branch when target root is an Identifier/FieldAccess, tail is a plain expr, and no top-level let shadows the root. Matrix row os_block_value_assign (4237, matches Python model). RED: arr 4401/3201. GREEN balanced at N=200/400 on 3 backends.
+- Trait default named like an actor handler: duplicate codegen symbol B__ping. Now E0110. Pin actor_trait_default_handler_name.kry. RED: rc=0. GREEN.
+
+Ruling: V41-5 rewrite limited to Identifier/FieldAccess roots, plain tail, no shadowing let (pattern-let always counts) - keeps the rewrite provably equivalent - cost if wrong: residual leak for index targets / if-tail blocks.
+Ruling: trait-default collision check restricted to actor targets (TraitDef does not record which methods have defaults) - cost if wrong: an impl declared before its actor may miss the lookup.
+Ruling: V41-1 transfers all GenReqKinds - cost if wrong: false E0100 on a valid generic call (full gate b70 found none).
+Note: V41-1 diagnostic says "type parameter of `pu`" naming the enclosing non-generic fn; label points at the right line. Left as is.
+
+Gate b70: 34/34 rc=0, ALLDONE, zero_holes 1176 PASS 0 FAIL, cargo 1198/0, ownership-matrix 388 rows x 3 PASS 0 known red. clippy -D warnings rc=0; lint 0 findings on lower.rs/check.rs.
