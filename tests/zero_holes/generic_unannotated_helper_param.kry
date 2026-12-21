@@ -1,0 +1,18 @@
+// 1.4.1 verifier round 42 (V42-2): a NON-generic helper whose unannotated
+// parameter takes its type from a caller's generic `T` is compiled once, with
+// the parameter as an integer slot: `contains`, `==`, `<` and `to_string` ran
+// on the raw handle (`contains([1, 2], 2)` was false, `to_string([1, 2])`
+// printed an address, on every backend). The parameter now needs a type
+// annotation or the helper a type parameter.
+// expect-check: E0100
+fn hshow(xs) -> str {
+    return to_string(xs)
+}
+
+fn gshow<T>(xs: T) -> str {
+    return hshow(xs)
+}
+
+fn main() {
+    println(gshow([1, 2]))
+}

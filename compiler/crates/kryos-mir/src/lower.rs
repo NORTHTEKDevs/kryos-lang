@@ -5710,6 +5710,41 @@ fn global_new_is_call_result(ctx: &LoweringContext, rvalue: &RValue) -> bool {
 /// the old value is released on every path. A tail that is itself an if /
 /// match / block is desugared again when that assignment is lowered. `None`
 /// (keep the slot) when a branch does not end in a value.
+/// 1.4.1 verifier rounds 41/42 (V41-5, V42-1): `x = { ..; v }` / `h.q = { .. }`
+/// as `{ ..; x = v }`, so the store sees `v` itself (the block's hidden result
+/// local reached the store as a borrow and leaked the value). Only for an
+/// identifier / field-path target whose root no `let` of the block (or of an
+/// `if` tail's branches) can shadow, and a block ending in a value.
+fn block_store_per_block(target: &ast::Expr, value: &ast::Expr) -> Option<ast::Stmt> {
+    fn may_shadow(b: &ast::Block, n: &str) -> bool {
+        let top = b.stmts.iter().any(|s| {
+            matches!(s, ast::Stmt::Let { name, pattern, .. } if pattern.is_some() || name == n)
+        });
+        top || match b.stmts.last() {
+            Some(ast::Stmt::If { then_block, elif_clauses, else_block, .. }) => {
+                may_shadow(then_block, n)
+                    || elif_clauses.iter().any(|(_, eb)| may_shadow(eb, n))
+                    || else_block.as_ref().is_some_and(|eb| may_shadow(eb, n))
+            }
+            _ => false,
+        }
+    }
+    let ast::Expr::Block { block, .. } = value else { return None };
+    let mut root = target;
+    while let ast::Expr::FieldAccess { object, .. } = root {
+        root = object.as_ref();
+    }
+    let ast::Expr::Identifier { name: rn, .. } = root else { return None };
+    let value_tail = matches!(
+        block.stmts.last(),
+        Some(ast::Stmt::Expr { .. }) | Some(ast::Stmt::If { else_block: Some(_), .. })
+    );
+    if !value_tail || may_shadow(block, rn) {
+        return None;
+    }
+    assign_per_branch(target, value)
+}
+
 fn assign_per_branch(target: &ast::Expr, value: &ast::Expr) -> Option<ast::Stmt> {
     fn assign_block(target: &ast::Expr, b: &ast::Block) -> Option<ast::Block> {
         let (last, init) = b.stmts.split_last()?;
@@ -12108,6 +12143,22 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                 lower_stmt_inner(ctx, &block);
                 return;
             }
+            // 1.4.1 verifier round 41 (V41-5): `x = { ..; v }` /
+            // `h.q = { mk(i) }` leaked the new value per store: the
+            // block's hidden result local reached the store as a
+            // borrow, which took a second reference. Lowered as
+            // `{ ..; x = v }`, the store sees `v` itself and the plain
+            // rule (fresh moves in, a name is shared) applies. Not when
+            // a `let` of the block could shadow the target's root.
+            // Round 42 (V42-1): this runs before the A20 owned-path write
+            // below, which took `h.q = { let r = mk(i); r }` first and
+            // leaked `r` (vcopy_rewrite_stmt applies the same rewrite).
+            if matches!(op, ast::AssignOp::Assign) {
+                if let Some(per_block) = block_store_per_block(target, value) {
+                    lower_stmt_inner(ctx, &per_block);
+                    return;
+                }
+            }
             // A write through a tuple projection rebuilds the tuple and
             // assigns it to its place (finish item A20).
             if lower_tuple_path_write(ctx, target, op, value, *span) {
@@ -12442,33 +12493,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
             } else {
                 match op {
                     ast::AssignOp::Assign => {
-                        // 1.4.1 verifier round 41 (V41-5): `x = { ..; v }` /
-                        // `h.q = { mk(i) }` leaked the new value per store: the
-                        // block's hidden result local reached the store as a
-                        // borrow, which took a second reference. Lowered as
-                        // `{ ..; x = v }`, the store sees `v` itself and the plain
-                        // rule (fresh moves in, a name is shared) applies. Not when
-                        // a `let` of the block could shadow the target's root.
-                        if let ast::Expr::Block { block, .. } = value {
-                            let mut root = target;
-                            while let ast::Expr::FieldAccess { object, .. } = root {
-                                root = object.as_ref();
-                            }
-                            let shadowed = |n: &str| {
-                                block.stmts.iter().any(|s| {
-                                    matches!(s, ast::Stmt::Let { name, pattern, .. } if pattern.is_some() || name == n)
-                                })
-                            };
-                            let plain_tail = matches!(block.stmts.last(), Some(ast::Stmt::Expr { .. }));
-                            if let ast::Expr::Identifier { name: rn, .. } = root {
-                                if plain_tail && !shadowed(rn) {
-                                    if let Some(per_block) = assign_per_branch(target, value) {
-                                        lower_stmt_inner(ctx, &per_block);
-                                        return;
-                                    }
-                                }
-                            }
-                        }
+                        // (Block values are rewritten per block above, V41-5/V42-1.)
                         // For simple assignment to an identifier, find the local.
                         if let ast::Expr::Identifier { name, .. } = target {
                             // Mutable module-level global: route the write
@@ -23804,6 +23829,15 @@ fn vcopy_rewrite_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> bool {
     if ctx.cur_fn_name.starts_with(VCOPY_PREFIX) || ctx.cur_fn_name.starts_with(PCOPY_PREFIX) {
         return false;
     }
+    // V42-1: a block-valued store becomes a per-block store BEFORE the copy
+    // rules wrap the whole block (`h.q = vcopy({ let r = mk(i); r })` copied
+    // `r` and leaked it); the inner `h.q = r` then gets the copy rule itself.
+    if let ast::Stmt::Assign { target, op: ast::AssignOp::Assign, value, .. } = stmt {
+        if let Some(per_block) = block_store_per_block(target, value) {
+            lower_stmt(ctx, &per_block);
+            return true;
+        }
+    }
     // 1.4.1 verifier round 2 (F3): an enum binding is outside the A20 return
     // rule (an enum value is not copied on return), so a variant holding a
     // parameter / global place that is bound (`let o = Some(p)`, `let r:
@@ -34846,6 +34880,12 @@ fn monomorphize_struct(
     // real field list below once substitution finishes.
     ctx.struct_defs.insert(mangled.clone(), Vec::new());
 
+    // 1.4.1 verifier round 42 (V42-3): field types are written in the
+    // struct's own scope. The enclosing function's generic bindings (a
+    // `fn f<U>` instance building `Bx<X> { u: U }` beside a real `struct U`)
+    // must not rebind the field's `U`.
+    let saved_bindings = std::mem::take(&mut ctx.active_generic_bindings);
+    let saved_impl_generics = std::mem::take(&mut ctx.current_impl_generics);
     // Substitute type parameters in the field types.
     let field_list: Vec<(String, MirType)> = fields
         .iter()
@@ -34860,6 +34900,8 @@ fn monomorphize_struct(
             )
         })
         .collect();
+    ctx.active_generic_bindings = saved_bindings;
+    ctx.current_impl_generics = saved_impl_generics;
 
     // Insert the monomorphized struct definition (overwrites the placeholder).
     ctx.struct_defs.insert(mangled.clone(), field_list);
@@ -34999,6 +35041,10 @@ fn monomorphize_enum(ctx: &mut LoweringContext, enum_name: &str, type_args: &[Mi
     // once field substitution completes.
     ctx.enum_defs.insert(mangled.clone(), Vec::new());
 
+    // V42-3: payload types are written in the enum's own scope (see
+    // monomorphize_struct).
+    let saved_bindings = std::mem::take(&mut ctx.active_generic_bindings);
+    let saved_impl_generics = std::mem::take(&mut ctx.current_impl_generics);
     // Substitute type parameters in the variant field types.
     let variant_defs: Vec<EnumVariantDef> = variants
         .iter()
@@ -35016,6 +35062,8 @@ fn monomorphize_enum(ctx: &mut LoweringContext, enum_name: &str, type_args: &[Mi
                 .collect(),
         })
         .collect();
+    ctx.active_generic_bindings = saved_bindings;
+    ctx.current_impl_generics = saved_impl_generics;
 
     // Insert the monomorphized enum definition (overwrites the placeholder).
     ctx.enum_defs.insert(mangled.clone(), variant_defs);

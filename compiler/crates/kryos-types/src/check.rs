@@ -2752,6 +2752,76 @@ impl TypeChecker {
             .any(|id| self.engine.resolve(&Type::Var(*id)) == Type::Var(root))
     }
 
+    /// Does `t` mention a rigid type parameter anywhere inside it?
+    fn mentions_rigid_var(&self, t: &Type) -> bool {
+        match self.engine.resolve(t) {
+            v @ Type::Var(_) => self.is_rigid_var(&v),
+            Type::Array { element, .. } | Type::Set { element } => self.mentions_rigid_var(&element),
+            Type::Tuple { elements } => elements.iter().any(|e| self.mentions_rigid_var(e)),
+            Type::Map { key, value } => self.mentions_rigid_var(&key) || self.mentions_rigid_var(&value),
+            Type::Option { inner }
+            | Type::Reference { inner, .. }
+            | Type::Shared { inner }
+            | Type::Weak { inner }
+            | Type::Pointer { inner, .. } => self.mentions_rigid_var(&inner),
+            Type::Result { ok, err } => self.mentions_rigid_var(&ok) || self.mentions_rigid_var(&err),
+            Type::Struct { generics, .. } | Type::Enum { generics, .. } => {
+                generics.iter().any(|g| self.mentions_rigid_var(g))
+            }
+            Type::Function { params, ret, .. } => {
+                params.iter().any(|p| self.mentions_rigid_var(p)) || self.mentions_rigid_var(&ret)
+            }
+            _ => false,
+        }
+    }
+
+    /// 1.4.1 verifier round 42 (V42-2): an unannotated parameter of a
+    /// NON-generic function or method whose type joined a generic body's own
+    /// parameter (`fn gcont<T>(xs: T) { hcont(xs) }`). The function is
+    /// lowered once, with that parameter as an i64 slot, so `contains`, `==`,
+    /// `<` and `to_string` ran on the raw handle (wrong values on every
+    /// backend). Fail closed: the parameter needs a type or the function a
+    /// type parameter.
+    fn check_unannotated_params_from_generics(&mut self, module: &Module) {
+        let mut found: Vec<(String, String, Span)> = Vec::new();
+        let mut visit = |this: &Self, d: &Decl, owner: Option<&str>| {
+            let Decl::Function { name, generics, params, .. } = d else { return };
+            if !generics.is_empty() {
+                return;
+            }
+            let sig = match owner {
+                Some(t) => this.env.lookup_method(t, name),
+                None => this.env.lookup_function(name),
+            };
+            let Some(sig) = sig else { return };
+            for p in params.iter().filter(|p| p.ty.is_none()) {
+                let Some((_, t)) = sig.params.iter().find(|(n, _)| n == &p.name) else { continue };
+                if this.mentions_rigid_var(t) {
+                    found.push((p.name.clone(), name.clone(), p.span));
+                }
+            }
+        };
+        for d in &module.declarations {
+            match d {
+                Decl::Impl { target, generics, methods, .. } if generics.is_empty() => {
+                    for m in methods {
+                        visit(self, m, Some(target.as_str()));
+                    }
+                }
+                _ => visit(self, d, None),
+            }
+        }
+        for (pname, fname, span) in found {
+            self.error_with_code(
+                format!(
+                    "parameter `{pname}` of `{fname}` has no type annotation and takes its type from a caller's generic type parameter; `{fname}` is not generic, so it is compiled once and cannot handle each instantiation. Annotate `{pname}` or give `{fname}` a type parameter (`fn {fname}<T>({pname}: T)`)"
+                ),
+                span,
+                kryos_errors::codes::E0100,
+            );
+        }
+    }
+
     /// G4 round 5: indexing or iterating a bare type parameter `T`. Its body is
     /// checked once, so nothing judged the operation against each
     /// instantiation: `f(7)`, `f("ab")` or `f(any)` read the value as an array.
@@ -4131,6 +4201,7 @@ impl TypeChecker {
         self.check_map_key_types();
         self.derive_dispatch_reqs();
         self.check_generic_instantiations();
+        self.check_unannotated_params_from_generics(module);
         self.check_deferred_indexes();
         self.export_lambda_param_types();
 

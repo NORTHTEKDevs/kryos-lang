@@ -529,6 +529,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     `generic_free_closure_aggregate_ret` and
     `actor_trait_default_handler_name`, and by the ownership-matrix row
     `os_block_value_assign`.
+- Verifier round 42:
+  - A free generic function whose type parameter is named like a struct
+    (`fn f<U>` beside `struct U`) no longer rebinds that struct inside a
+    generic struct it instantiates (`Bx<X> { x: X, u: U }`): the field kept
+    the caller's type argument and printed the wrong value, or failed to
+    build on LLVM (a regression of the round-41 fix).
+  - An unannotated parameter of a non-generic function or method that takes
+    its type from a caller's generic type parameter (`fn gshow<T>(xs: [T]) {
+    hshow(xs) }` with `fn hshow(v)`) is E0100: the helper is compiled once
+    and treated the value as an integer (wrong `contains`, `==`, `<` and
+    `to_string`). Annotate the parameter or make the helper generic.
+  - A block value stored into a field of a struct held in a local
+    (`h.q = { let r = mk(i); r }`, also through an `if` tail and into a
+    tuple field) no longer leaks the stored value.
+  - Pinned by `tests/zero_holes/generic_param_named_like_struct` and
+    `generic_unannotated_helper_param`, and by the ownership-matrix row
+    `os_block_value_field_named`.
 - Verifier round 37: the round-36 arm rule also covers an interpolated
   string as the arm body (`Red => "{name(Red)}"` read the parameter; the
   string's span now covers its braces) and a lambda inside the arm (a
