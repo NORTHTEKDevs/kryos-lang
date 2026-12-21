@@ -208,6 +208,14 @@ pub struct LoweringContext {
     /// span), from the type checker. Used so `let x = []; push(x, S{..})` types
     /// x as `[S]` instead of the MIR's default `[i64]`.
     let_types: HashMap<kryos_errors::Span, ast::TypeExpr>,
+    /// 1.4.1 verifier round 40 (V40-1): the actor each method call's receiver
+    /// resolved to in the type checker, keyed by (call span, method, argument
+    /// count). The capability checker charges the call against that actor's
+    /// handler, so lowering must send to it too: the syntactic recovery in
+    /// `infer_type_name_with` missed a bare actor state field, an alias of one
+    /// and compound value forms, and the call fell back to a free function of
+    /// the same name that no capability check had seen.
+    actor_receivers: HashMap<(kryos_errors::Span, String, usize), String>,
     /// Generic-param -> concrete-type bindings active while lowering a
     /// monomorphized generic function/method body. Consulted when resolving a
     /// local `let`'s type annotation so `let x: T` / `let x: Box<T>` inside the
@@ -743,6 +751,7 @@ impl LoweringContext {
             lambda_param_types: HashMap::new(),
             budget_bodies: HashMap::new(),
             let_types: HashMap::new(),
+            actor_receivers: HashMap::new(),
             active_generic_bindings: HashMap::new(),
             spawn_counter: 0,
             type_aliases: HashMap::new(),
@@ -824,6 +833,15 @@ impl LoweringContext {
         // referencing an unsized `%T` type on the LLVM backend.
         if let ast::TypeExpr::Simple { name, .. } = ty {
             if self.current_impl_generics.iter().any(|g| g == name) {
+                // 1.4.1 verifier round 40 (V40-4): inside a monomorphized
+                // instance (`Box__twice___str`) the parameter has its
+                // instantiation's type; only the single erased copy, which
+                // binds nothing, uses the i64 slot. Erasing here too typed a
+                // closure `|b: Box<T>| Box { .. }` as returning `Box___i64` in
+                // the `str` instance (LLVM returned a zeroed struct).
+                if let Some(bound) = self.active_generic_bindings.get(name) {
+                    return bound.clone();
+                }
                 return MirType::I64;
             }
             // An actor VALUE is an opaque i64 handle (the actor_id), not its
@@ -1698,9 +1716,23 @@ pub fn lower_module_with_lambda_params(
     lambda_param_types: &HashMap<kryos_errors::Span, Vec<Option<ast::TypeExpr>>>,
     let_types: &HashMap<kryos_errors::Span, ast::TypeExpr>,
 ) -> MirModule {
+    lower_module_with_receivers(module, lambda_param_types, let_types, &HashMap::new())
+}
+
+/// [`lower_module_with_lambda_params`], plus the actor each method call's
+/// receiver resolved to in the type checker (see `actor_receivers`). Every
+/// pipeline that capability-checks with the checker's receivers must lower
+/// with them too, so the call that runs is the call that was charged.
+pub fn lower_module_with_receivers(
+    module: &ast::Module,
+    lambda_param_types: &HashMap<kryos_errors::Span, Vec<Option<ast::TypeExpr>>>,
+    let_types: &HashMap<kryos_errors::Span, ast::TypeExpr>,
+    actor_receivers: &HashMap<(kryos_errors::Span, String, usize), String>,
+) -> MirModule {
     let mut ctx = LoweringContext::new();
     ctx.lambda_param_types = lambda_param_types.clone();
     ctx.let_types = let_types.clone();
+    ctx.actor_receivers = actor_receivers.clone();
     collect_budget_bodies(&module.declarations, &mut ctx.budget_bodies);
     let param_writes = compute_param_writes(&module.declarations);
     PARAM_WRITES.with(|p| *p.borrow_mut() = param_writes);
@@ -13924,7 +13956,27 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 root = inner.as_ref();
                             }
                             let partial_before_val = ctx.partial_moved_locals.clone();
+                            let blocks_before_val = ctx.blocks.len();
                             let val_op = lower_expr_to_operand(ctx, value);
+                            // 1.4.1 verifier round 40 (V40-5): inside a `try` a call's
+                            // exception check ends the block the call was emitted in,
+                            // so the scans below missed `tmp = call` and shared the
+                            // fresh result (one struct / tuple / Option leaked per
+                            // successful `h.t = mk(i)`). They read those blocks too.
+                            let val_split: Vec<Instruction> = if ctx.try_catch_target.is_some()
+                                && matches!(
+                                    value,
+                                    ast::Expr::FnCall { .. }
+                                        | ast::Expr::MethodCall { .. }
+                                        | ast::Expr::StaticMethodCall { .. }
+                                ) {
+                                ctx.blocks[blocks_before_val..]
+                                    .iter()
+                                    .flat_map(|b| b.instructions.iter().cloned())
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
                             // Round 27: the fill runs AFTER the value (the value
                             // is evaluated before the place, as for a computed
                             // key). Before it, a value that removed the entry
@@ -13936,11 +13988,10 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             // struct, a concat, a retain) also read the block
                             // the value was lowered in; missing it, a fresh value
                             // took a second reference and leaked one per store.
-                            let pre_fill: Vec<Instruction> = if matches!(root, ast::Expr::IndexAccess { .. }) {
-                                ctx.current_instructions.clone()
-                            } else {
-                                Vec::new()
-                            };
+                            let mut pre_fill: Vec<Instruction> = val_split;
+                            if matches!(root, ast::Expr::IndexAccess { .. }) {
+                                pre_fill.extend(ctx.current_instructions.iter().cloned());
+                            }
                             fill_missing_map_entries(ctx, root);
                             // A struct/enum/tuple FIELD read marks its source
                             // partially moved; when the store below shares the
@@ -28411,6 +28462,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             object,
             method,
             args,
+            span: mc_span,
             ..
         } => {
             // Check if this is an enum variant constructor with data (e.g. Shape.Circle(3)).
@@ -28475,8 +28527,22 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 }
             }
 
-            // Check if this is a method call on an actor (message send).
-            let type_name = infer_type_name(ctx, object);
+            // Check if this is a method call on an actor (message send). The
+            // type checker's resolution wins when it names an actor that
+            // declares this handler (V40-1: see `actor_receivers`).
+            let checked_actor = ctx
+                .actor_receivers
+                .get(&(*mc_span, method.clone(), args.len()))
+                .filter(|a| {
+                    ctx.actor_defs
+                        .get(a.as_str())
+                        .is_some_and(|hs| hs.iter().any(|(h, _)| h == method))
+                })
+                .cloned();
+            let type_name = match checked_actor {
+                Some(a) => Some(a),
+                None => infer_type_name(ctx, object),
+            };
 
             // A generic INSTANCE method (has `self`) whose return type
             // CONSTRUCTS a generic struct (e.g. `Foo<T>.to_box() -> Box<T>`)
@@ -28806,6 +28872,26 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 && !ctx.builtin_fn_names.contains(method.as_str())
             {
                 ctx.erased_unresolved_call = true;
+            }
+            // V40-1 backstop: an unresolved receiver keeps the bare method
+            // name, which links to any free function of that name. When the
+            // name is an actor handler, that function is not what the
+            // capability checker charged (it charged the handler), so fail
+            // closed at run time instead of running it.
+            if func_name == *method
+                && ctx.actor_defs.values().any(|hs| hs.iter().any(|(h, _)| h == method))
+            {
+                let sink = ctx.alloc_temp(MirType::Void);
+                ctx.emit(Instruction::Assign {
+                    dest: sink,
+                    value: RValue::Call {
+                        func: "panic".to_string(),
+                        args: vec![Operand::Constant(Constant::Str(format!(
+                            "internal: actor message `{method}` has an unresolved receiver"
+                        )))],
+                    },
+                });
+                return RValue::ConstInt(0);
             }
 
             let obj = lower_expr_to_operand(ctx, object);
@@ -30413,6 +30499,15 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                                 .as_ref()
                                 .and_then(|rp| rp.get(params.len()))
                                 .and_then(|o| o.clone())
+                                // V40-4: a generic return names `T`; this
+                                // instantiation's, as for the params above.
+                                .map(|te| {
+                                    if ctx.active_generic_bindings.is_empty() {
+                                        te
+                                    } else {
+                                        substitute_type_expr(&te, &ctx.active_generic_bindings)
+                                    }
+                                })
                         });
                     inferred_ret = Some(agg_hint.unwrap_or_else(|| ast::TypeExpr::Simple {
                         name: "i64".to_string(),

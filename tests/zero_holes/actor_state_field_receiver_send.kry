@@ -1,0 +1,78 @@
+// 1.4.1 verifier round 40 (V40-1): a message sent to an actor held in a
+// state field (bare name), an alias of one, an `if` / `match` / block / closure
+// value of one, or a tuple element, was lowered as a call to a FREE function
+// of the handler's name - one the capability checker had not charged, since it
+// charged the handler. Each send must reach B.ping (hits * 10), never ping.
+// expect-out: 10 | 20 | 30 | 40 | 50 | 60
+
+actor B {
+    hits: i64
+
+    fn ping(self, reply: i64) {
+        hits = hits + 1
+        send(reply, hits * 10)
+    }
+}
+
+actor C {
+    peer: B
+
+    fn set_peer(self, p: B) {
+        peer = p
+    }
+
+    fn bare(self, reply: i64) {
+        peer.ping(reply)
+    }
+
+    fn alias(self, reply: i64) {
+        let q = peer
+        q.ping(reply)
+    }
+
+    fn ifval(self, g: bool, reply: i64) {
+        let q = if g { peer } else { peer }
+        q.ping(reply)
+    }
+
+    fn matchval(self, k: i64, reply: i64) {
+        let q = match k {
+            0 => peer,
+            _ => peer,
+        }
+        q.ping(reply)
+    }
+
+    fn closure(self, reply: i64) {
+        let f = || peer
+        f().ping(reply)
+    }
+
+    fn tuple(self, reply: i64) {
+        let t = (peer, 1)
+        t.0.ping(reply)
+    }
+}
+
+fn ping(a: i64, b: i64) {
+    send(b, 777)
+}
+
+fn main() {
+    let b = B()
+    let c = C()
+    c.set_peer(b)
+    let ch = chan()
+    c.bare(ch)
+    println(to_string(recv(ch)))
+    c.alias(ch)
+    println(to_string(recv(ch)))
+    c.ifval(true, ch)
+    println(to_string(recv(ch)))
+    c.matchval(1, ch)
+    println(to_string(recv(ch)))
+    c.closure(ch)
+    println(to_string(recv(ch)))
+    c.tuple(ch)
+    println(to_string(recv(ch)))
+}

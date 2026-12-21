@@ -724,9 +724,29 @@ fn compile_module_impl(
     // ordinary `error[E0113]` diagnostic; any OTHER panic is a genuine
     // internal-compiler-error and is re-raised unchanged so it still
     // surfaces as a real crash instead of being silently swallowed.
-    let mono_result = kryos_errors::ResourceLimitExceeded::catch(std::panic::AssertUnwindSafe(
-        || kryos_mir::lower_module_with_lambda_params(&module, &lambda_param_types, &let_types),
-    ));
+    // V40-1: lower each method call to the receiver the type checker resolved
+    // and the capability checker charged. A call span whose resolutions
+    // disagree (or did not resolve) is left to lowering's own inference.
+    let mut actor_receivers: std::collections::HashMap<(kryos_errors::Span, String, usize), String> =
+        std::collections::HashMap::new();
+    let mut unsettled: HashSet<(kryos_errors::Span, String, usize)> = HashSet::new();
+    for ((_, span, method, nargs), resolved) in &receivers {
+        let key = (*span, method.clone(), *nargs);
+        match resolved {
+            Some(a) if actor_receivers.get(&key).is_none_or(|b| b == a) => {
+                actor_receivers.insert(key, a.clone());
+            }
+            _ => {
+                unsettled.insert(key);
+            }
+        }
+    }
+    for k in &unsettled {
+        actor_receivers.remove(k);
+    }
+    let mono_result = kryos_errors::ResourceLimitExceeded::catch(std::panic::AssertUnwindSafe(|| {
+        kryos_mir::lower_module_with_receivers(&module, &lambda_param_types, &let_types, &actor_receivers)
+    }));
     if debug_instrument {
         kryos_mir::set_debug_line_resolver(None);
     }

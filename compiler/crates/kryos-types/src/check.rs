@@ -6626,7 +6626,10 @@ impl TypeChecker {
             // `|x: dyn Sh| H { d: x }` with an i64 return while the caller used
             // the struct return ABI (LLVM: segfault).
             resolved.push(ret.and_then(|t| {
-                let r = self.engine.resolve(&t);
+                // V40-4: generic variables named as in the parameters above,
+                // so a generic aggregate return (`Box<T>`) is exported for MIR
+                // to substitute per instantiation, not dropped (an i64 return).
+                let r = name_generic_vars(&self.engine.resolve(&t), &roots);
                 if matches!(r, Type::Struct { .. } | Type::Tuple { .. }) {
                     concrete_type_to_type_expr(&r)
                 } else if let Type::Shared { inner } = &r {
@@ -14079,10 +14082,11 @@ impl TypeChecker {
                                     // V39-2: a function VALUE handed to `coop_spawn` (`coop_spawn(f)`)
                                     // runs on the thread that calls `coop_run`, like a closure used in
                                     // a `spawn` body: the shared-closure thread rule applies to it.
-                                    if !matches!(arg, Expr::Lambda { .. } | Expr::Block { .. }) {
-                                        if let Some(f) = self.sh_fname() {
-                                            self.sh_threads.push((f, arg.span(), self.env.depth()));
-                                        }
+                                    // V40-2: so does a closure LITERAL task - its body is the
+                                    // thread body, so a state-sharing closure it calls
+                                    // (`coop_spawn(|| f())`) crosses like one named in a `spawn`.
+                                    if let Some(f) = self.sh_fname() {
+                                        self.sh_threads.push((f, arg.span(), self.env.depth()));
                                     }
                                 }
                                 let arg_ty = self.infer_call_arg(arg);

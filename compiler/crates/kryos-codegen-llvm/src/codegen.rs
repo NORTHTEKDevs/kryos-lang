@@ -5285,8 +5285,16 @@ impl LlvmCodegen {
                         // V39-6: a `bool` (i1) or narrow integer message
                         // argument is widened to the mailbox's i64 slot (an
                         // `i1` variable as an i64 call argument failed to build).
+                        // V40-3: by the value's own signedness, as Cranelift
+                        // does - an unannotated handler parameter reached
+                        // through a generic is a full i64 and sees the slot as
+                        // is (a sign-extended `u8` 200 read as -56).
                         let t = self.next_temp();
-                        let op = if ty == "i1" { "zext" } else { "sext" };
+                        let signed = matches!(
+                            arg_ty,
+                            Some(MirType::I8 | MirType::I16 | MirType::I32)
+                        );
+                        let op = if signed { "sext" } else { "zext" };
                         self.emit_line(&format!("  {t} = {op} {ty} {send_val} to i64"));
                         t
                     } else {

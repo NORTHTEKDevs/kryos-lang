@@ -4822,7 +4822,14 @@ fn translate_instruction<M: Module>(
                     let w = builder.ins().bitcast(types::I32, MemFlags::new(), send_val);
                     builder.ins().uextend(types::I64, w)
                 } else if vt.is_int() && vt.bits() < 64 {
-                    builder.ins().uextend(types::I64, send_val)
+                    // V40-3: widen by the value's signedness. An unannotated
+                    // handler parameter reached through a generic is a full
+                    // i64 and reads the slot as is (`i8` -100 printed 156).
+                    if matches!(arg_ty, Some(MirType::I8 | MirType::I16 | MirType::I32)) {
+                        builder.ins().sextend(types::I64, send_val)
+                    } else {
+                        builder.ins().uextend(types::I64, send_val)
+                    }
                 } else {
                     send_val
                 };

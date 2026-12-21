@@ -489,6 +489,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     `or_guard_then_or_arm`, `actor_field_struct_declared_first`,
     `actor_bool_message_arg` and `actor_value_forms_in_handler`.
   - Also pinned by the ownership-matrix row `os_tuple_try_call_assign`.
+- Verifier round 40:
+  - Inside a handler, a message sent to an actor held in a state field (by
+    its bare name), an alias of one, an `if` / `match` / block / closure value
+    of one, or a tuple element reaches that actor's handler. It used to call
+    a free function of the handler's name instead, which the capability check
+    had never seen: a free `fn ping` that read a file ran with no capability
+    granted.
+  - A closure literal handed to `coop_spawn` that calls a closure writing the
+    actor's state (`coop_spawn(|| f())`) is rejected (E0110), like
+    `coop_spawn(f)`. It used to race the actor's handlers and lose updates.
+  - A narrow integer sent to an unannotated message parameter (through a
+    generic or a closure) keeps its value on every backend. JIT and Cranelift
+    printed `i8` -100 as 156; LLVM printed `u8` 200 as -56.
+  - In a method of a generic impl, a closure that builds and returns the
+    generic struct returns the right value on LLVM (it returned all zeros at
+    `T = str`).
+  - Reassigning a struct field of tuple, struct or `Option` type from a call
+    inside `try` no longer leaks the old value.
+  - Pinned by `tests/zero_holes/actor_state_field_receiver_send`,
+    `actor_coop_lambda_state_closure`, `actor_untyped_narrow_msg` and
+    `generic_impl_closure_struct_ret`, and by the ownership-matrix row
+    `os_field_try_call_assign`.
 - Verifier round 37: the round-36 arm rule also covers an interpolated
   string as the arm body (`Red => "{name(Red)}"` read the parameter; the
   string's span now covers its braces) and a lambda inside the arm (a

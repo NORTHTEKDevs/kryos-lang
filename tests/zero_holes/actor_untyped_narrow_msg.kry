@@ -1,0 +1,45 @@
+// 1.4.1 verifier round 40 (V40-3): a narrow integer sent to an unannotated
+// message parameter through a generic or a closure reaches a full i64 slot.
+// Cranelift zero-extended signed values (i8 -100 printed 156) and LLVM
+// sign-extended unsigned ones; widening now follows the value's signedness.
+// expect-out: -100 | -5 | -2 | 200 | 65535 | -1 | 1
+
+actor A {
+    cnt: i64
+
+    fn u(self, q, reply: i64) {
+        println("{q}")
+        send(reply, 0)
+    }
+}
+
+fn via<T>(a: A, v: T, reply: i64) {
+    a.u(v, reply)
+}
+
+fn main() {
+    let a = A()
+    let ch = chan()
+    let n8: i8 = -100
+    via(a, n8, ch)
+    let _ = recv(ch)
+    let n32: i32 = -5
+    via(a, n32, ch)
+    let _ = recv(ch)
+    let n16: i16 = -2
+    via(a, n16, ch)
+    let _ = recv(ch)
+    let u8v: u8 = 200
+    via(a, u8v, ch)
+    let _ = recv(ch)
+    let u16v: u16 = 65535
+    via(a, u16v, ch)
+    let _ = recv(ch)
+    let m1: i8 = -1
+    let f = |v: i8| a.u(v, ch)
+    f(m1)
+    let _ = recv(ch)
+    let one: i8 = 1
+    via(a, one, ch)
+    let _ = recv(ch)
+}
