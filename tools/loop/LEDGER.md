@@ -17186,3 +17186,17 @@ Ruling: V41-1 transfers all GenReqKinds - cost if wrong: false E0100 on a valid 
 Note: V41-1 diagnostic says "type parameter of `pu`" naming the enclosing non-generic fn; label points at the right line. Left as is.
 
 Gate b70: 34/34 rc=0, ALLDONE, zero_holes 1176 PASS 0 FAIL, cargo 1198/0, ownership-matrix 388 rows x 3 PASS 0 known red. clippy -D warnings rc=0; lint 0 findings on lower.rs/check.rs.
+
+
+## Verifier round 42 (opus) on 8a37d567: NOT CLEAN, 3 findings, fixed in b3b071c0
+
+- V42-3 HIGH (regression of V41-2): free generic `fn f<U>` beside `struct U` rebound U inside monomorphized generic struct `Bx<X>{x:X,u:U}`. Fix: monomorphize_struct/monomorphize_enum take active_generic_bindings and current_impl_generics while substituting fields/payloads. Pin generic_param_named_like_struct.kry (expect-out 9 | 9). RED: CL '7 | 7', LL "extractvalue operand must be aggregate type". GREEN on 3 backends.
+- V42-2 HIGH (pre-existing): non-generic helper with unannotated param joined to a caller's generic T was lowered once as i64 (wrong contains/==/</to_string). Fix: check_unannotated_params_from_generics -> E0100 (fail closed). Pin generic_unannotated_helper_param.kry (expect-check E0100). RED: rc=0. GREEN.
+- V42-1 MEDIUM leak (pre-existing, V41-5 incomplete): block stores into fields of an owned local leaked: vcopy_rewrite_stmt and lower_tuple_path_write took the store before the per-block rewrite. Fix: block_store_per_block helper applied first in both vcopy_rewrite_stmt and lower_stmt_inner; also covers if/else-tail blocks. Matrix row os_block_value_field_named (expect 5680, Python model). RED: leak on CL/JIT/LL. GREEN balanced.
+
+Ruling: V42-2 fails closed - a non-generic helper with an unannotated param reached only via T=i64 (which used to work) is now E0100 - cost if wrong: LOW false rejection, fixed by annotating or making the helper generic.
+Ruling: index/map targets of block stores remain an accepted leak (round-41 ruling stands) - cost if wrong: residual leak for `a[i] = { .. }` shapes.
+Ruling: impl-before-actor trait-default duplicate symbol ruling unchanged.
+
+Gate b71 (on b3b071c0 sources): clippy -D warnings rc=0, build rc=0, 34/34 rc=0, ALLDONE, zero_holes 1178 PASS 0 FAIL, cargo 1198/0, ownership-matrix 389 rows x 3 PASS 0 known red. Lint 0 findings on lower.rs/check.rs.
+Clean-round counter: 0 (round 43 next).
