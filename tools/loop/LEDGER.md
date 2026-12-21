@@ -17108,3 +17108,26 @@ with free-diag clean; full gate b65: 34 rc=0, ALLDONE, matrix 385x3, zero_holes 
   referenced by its handle) - cost if wrong: code relying on passing the raw
   state pointer would break, but no such use is expressible in safe Kryos.
 - Next: verifier round 39 against 010b7725..2ba18fe9.
+
+## 2026-12-20 - Verifier round 39 fixed (commit b7e9495d)
+
+Round 39 (one opus verifier, sequential) found 7 findings; round not clean, clean-round counter stays 0.
+- V39-1: FunctionState carries current_actor; saved/restored across nested fns, re-installed in lambda and spawn-block lowering (generic method instantiated inside a handler lost actor context).
+- V39-2: check.rs counts the actor-state identifier as shared and pushes a coop_spawn function-value arg to sh_threads (closure over actor state raced on another thread; E0110 now).
+- V39-3: try-path reassignment of an owned tuple drops the old value in place past the exception check (take_snapshot covered only structs/enums; leaked per assignment).
+- V39-4: any_guard or-arm splitting (or-pattern arm after a guarded or-arm misdispatched).
+- V39-5: actor pre-registration in the early pre-pass (struct field of actor type declared before the actor).
+- V39-6: ActorSend narrow-int/bool widening: Cranelift uextend, LLVM i1 zext / narrow sext to i64.
+- V39-7: closure_actor_rets + expr_actor_name(ctx, e, depth) for value forms returning actors inside handlers.
+Pins: 9 zero_holes fixtures (actor_generic_method_in_handler, actor_coop_state_closure_value, actor_coop_state_closure_launder, actor_parfor_state_closure, actor_state_closure_direct_ok, or_guard_then_or_arm, actor_field_struct_declared_first, actor_bool_message_arg, actor_value_forms_in_handler) + matrix row os_tuple_try_call_assign.
+
+Gate b67 FAILED (33/34): ownership_matrix_gate rc=1 on os_tuple_try_call_assign, value + leak on JIT/CL/LL.
+- Value: .expect written at N=10; gate runs ITERS=200. Fixed to 1090 (hand-checked).
+- Leak: first V39-3 fix emitted a snapshot `_old = dest` before the reassignment; the tuple-escape pass read it as an alias of a twice-defined tuple local, marked the local unowned and nopped every Drop (arr_new 801 / arr_dealloc 1). My earlier "verified" claim misread freeCALL counts as balance. Replaced by an in-place Drop{dest}; memstats at 200 now arr 801/801, str 803/803.
+Gate b68 GREEN: 34/34 rc=0, ALLDONE, zero_holes 1169 PASS 0 FAIL, cargo test 1198 passed 0 failed, ownership-matrix 386 rows x 3 legs PASS, clippy -D warnings rc=0, lint 0 findings.
+
+Ruling: closures that use actor state may only run on the handler's thread - same rule as spawn { self.m() } being E0110 - cost if wrong: some valid single-threaded coop programs get a compile error (fail-closed).
+Ruling: a `self` capture counts as state sharing - consistency with the spawn rule - cost if wrong: over-rejection only.
+Ruling: V39-6 Cranelift uextend vs LLVM sext for narrow ints is acceptable because dispatch truncates to the declared width (pinned by actor_bool_message_arg) - cost if wrong: a negative i8 message reads differently per backend; the pin would catch it.
+Ruling: V39-3 uses an in-place drop rather than a snapshot because snapshot aliases defeat the tuple-escape pass - cost if wrong: none known; the old value is already past the exception check.
+Next: verifier round 40 against b7e9495d.
