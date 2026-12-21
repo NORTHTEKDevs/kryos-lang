@@ -17200,3 +17200,41 @@ Ruling: impl-before-actor trait-default duplicate symbol ruling unchanged.
 
 Gate b71 (on b3b071c0 sources): clippy -D warnings rc=0, build rc=0, 34/34 rc=0, ALLDONE, zero_holes 1178 PASS 0 FAIL, cargo 1198/0, ownership-matrix 389 rows x 3 PASS 0 known red. Lint 0 findings on lower.rs/check.rs.
 Clean-round counter: 0 (round 43 next).
+
+## 2026-12-21 - Verifier round 43 (on b3b071c0) -> fix 7cc6ced3
+
+Report: kryos-scratch/verify43/report.md. NOT CLEAN, 6 findings, all pre-existing
+(V43-2/3/4 = the V42-2 check was incomplete). Clean-round counter: 0.
+
+RED on b3b071c0 (reproduced by me): v43_1 printed "1 old / 2 old" on 3 backends;
+v43_2 / v43_4 printed pointer values (== false on JIT/CL); v43_3 13 vs 15;
+v43_5 local/global KRYOS-FREE-DIAG double free (also my variants m5c, m5e, m5f);
+v43_6 JIT/CL rc=139, LL build failed.
+
+Fixes (7cc6ced3):
+- V43-2/3/4 (check.rs): unannot_param_sites records every unannotated param
+  (fn, impl method, actor handler, lambda) with its own rigid ids; E0100 when its
+  type mentions a foreign rigid var (mentions_foreign_rigid_var).
+- V43-1 (lower.rs assign_per_branch): declines when a branch binds the target root.
+- V43-5 (lower.rs vcopy_stored_value): per-place-tail copies inside if/match arms
+  plus the outer copy; a plain block ending in a place keeps only the outer copy.
+- V43-6 (lower.rs block_tail_let_type): overlays tuple-pattern lets.
+
+Regression caught and fixed before commit: gate b72 (first V43-5 form) FAILED the
+ownership matrix - oc_leak_block_arg and ob_block_global leaked on 3 backends (a plain
+block already owns its place tail; the extra tail copy leaked). A first repair inside
+vcopy_wrap_tails overflowed the compiler's stack (Let/return callers rely on it);
+reverted and scoped to the V43-5 caller via vcopy_block_place_tail.
+
+GREEN: 5 new pins + 2 round-42 pins PASS x3; v43_5 all modes and m5a-h no double free;
+matrix rows oc_leak_block_arg, ob_block_global, os_* (54) PASS.
+Gate b73: clippy rc=0, 34/34 rc=0, ALLDONE, zero_holes 1183 PASS 0 FAIL,
+cargo 1198/0, ownership-matrix 390 rows x3 PASS, 0 known red. Lint 0 findings.
+
+Ruling: the foreign-generic E0100 also covers generic free functions (their own type
+params excluded) - a fn<T> whose unannotated param is fed another generic's T is now
+rejected - cost if wrong: LOW false rejection, fixed by annotating.
+Ruling: block_tail_let_type overlays only Ident/Tuple patterns; struct/enum pattern
+lets in a block tail keep the old inference - cost if wrong: a residual mistyping
+when shadowed through a struct pattern (verifier round 44 targets it).
+Ruling: V43-5 adds an extra copy on branch-valued stores - perf only.
