@@ -17131,3 +17131,42 @@ Ruling: a `self` capture counts as state sharing - consistency with the spawn ru
 Ruling: V39-6 Cranelift uextend vs LLVM sext for narrow ints is acceptable because dispatch truncates to the declared width (pinned by actor_bool_message_arg) - cost if wrong: a negative i8 message reads differently per backend; the pin would catch it.
 Ruling: V39-3 uses an in-place drop rather than a snapshot because snapshot aliases defeat the tuple-escape pass - cost if wrong: none known; the old value is already past the exception check.
 Next: verifier round 40 against b7e9495d.
+
+## 2026-12-20 - Verifier round 40 (commit 500de451)
+
+Round 40 found 5 defects (not clean; clean-round counter stays 0). All fixed in 500de451:
+- V40-1 CRITICAL capability bypass: a message to an actor held in a state field (`peer.ping(x)`)
+  lowered to a same-named free function, while the capability checker charged the actor handler.
+  Fix: MIR lowering now takes the checker's resolved receivers (lower_module_with_receivers,
+  plumbed from pipeline.rs), the same source the capability check uses. Backstop: an unresolved
+  call whose name matches an actor handler panics instead of calling an uncharged free function.
+  Pin tests/zero_holes/actor_state_field_receiver_send.kry RED (777 x6) -> GREEN.
+- V40-2 race: `coop_spawn(|| f())` with a closure literal escaped the shared-closure thread rule.
+  Fix: lambda args to coop_spawn register in sh_threads. Pin actor_coop_lambda_state_closure.kry
+  (E0110) RED -> GREEN.
+- V40-3 wrong values: narrow ints sent to an untyped actor param widened by bit width (i8 -100 ->
+  156 on JIT/CL; u8 200 -> -56 and u16 65535 -> -1 on LLVM). Fix: sext for I8/I16/I32, zext
+  otherwise, both backends. Pin actor_untyped_narrow_msg.kry RED -> GREEN.
+- V40-4 LLVM zero struct: a closure returning a struct inside a generic impl method returned
+  zeros. Fix: resolve_type uses active_generic_bindings for impl generics; checker exports the
+  closure's generic return named; MIR substitutes it. Pin generic_impl_closure_struct_ret.kry
+  RED (0 0 | 0 0) -> GREEN.
+- V40-5 leak: struct field reassign inside try leaked the old value (call result in a block split
+  by the exception check was not seen as fresh). Fix: val_split scan of blocks finished during
+  value lowering, call values in try only. Matrix row os_field_try_call_assign (2265). The row
+  was not observed RED (no pre-fix binary left); the verifier's measured leak (arr 301/201) is
+  the RED evidence.
+
+Gate b69 (on 500de451 tree): 34/34 rc=0, ALLDONE, zero_holes 1173 PASS 0 FAIL, cargo 1198/0,
+ownership matrix 387 rows x 3 PASS. clippy -D warnings rc=0. lint 0 findings on changed files.
+
+Ruling: V40-1 lowering uses the checker's receiver map; keys where resolutions disagree or are
+unresolved are dropped and fall back to syntactic inference - so the charged call is the executed
+call - cost if wrong: a fail-closed runtime panic in a program whose receiver both mechanisms miss.
+Ruling: V40-3 supersedes the round-39 ruling that bit-width widening was acceptable - it was
+disproved by observed wrong values - cost if wrong: none known.
+Ruling: V40-4 resolve_type change is broad (any impl generic T in a monomorphized instance now gets
+its bound type) - validated by full gate b69 - cost if wrong: wrong-type lowering in an untested
+generic shape; verifier round 41 targets it.
+Ruling: V40-5 scan limited to call values in try - widening it could mark a shared if/match join
+value fresh (double-free risk) - cost if wrong: a remaining leak for non-call values in try.
