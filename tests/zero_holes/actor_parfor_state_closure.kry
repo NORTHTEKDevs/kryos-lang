@@ -1,0 +1,25 @@
+// 1.4.1 verifier round 39 (V39-2): a closure that writes the actor's state
+// through `self`, called from a `parallel for` body in a handler, wrote the
+// state from worker threads while the actor's handlers ran. Rejected.
+// expect-check: E0110
+
+actor A {
+    cnt: i64
+
+    fn go(self, reply: i64) {
+        let f = || {
+            self.cnt = self.cnt + 1
+        }
+        parallel for i in range(0, 4) {
+            f()
+        }
+        send(reply, 1)
+    }
+}
+
+fn main() {
+    let a = A()
+    let ch = chan()
+    a.go(ch)
+    println(to_string(recv(ch)))
+}

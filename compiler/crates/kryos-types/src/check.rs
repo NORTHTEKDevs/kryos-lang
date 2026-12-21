@@ -13079,12 +13079,16 @@ impl TypeChecker {
                     // V36-3: actor state is never a closure's own copy (lowering
                     // reaches it through `self`), so a closure using it shares
                     // state for the thread rule, like a captured map.
-                    let ty = if self.is_actor_state_ref(name) {
+                    let state = self.is_actor_state_ref(name);
+                    let ty = if state {
                         Type::Error
                     } else {
                         self.env.lookup_var(name).cloned().unwrap_or(Type::Error)
                     };
-                    let m = self.env.is_mutable(name);
+                    // V39-2: `Type::Error` alone is not a shared type, so a
+                    // closure reaching the state through `self` (`self.cnt = ..`)
+                    // was judged to own what it captured; mark it shared.
+                    let m = self.env.is_mutable(name) || state;
                     self.sh_refs.push((f, name.clone(), d, *span));
                     self.sh_ref_info.push((ty, m));
                 } else if !self.sh_callees.contains(&(span.file_id, span.start)) && self.env.lookup_function(name).is_some() {
@@ -14072,6 +14076,14 @@ impl TypeChecker {
                                 let is_coop = matches!(&callee_name_str, Some(n) if n == "coop_spawn");
                                 if is_coop {
                                     self.ref_frames.push((self.env.depth(), "coop_spawn task"));
+                                    // V39-2: a function VALUE handed to `coop_spawn` (`coop_spawn(f)`)
+                                    // runs on the thread that calls `coop_run`, like a closure used in
+                                    // a `spawn` body: the shared-closure thread rule applies to it.
+                                    if !matches!(arg, Expr::Lambda { .. } | Expr::Block { .. }) {
+                                        if let Some(f) = self.sh_fname() {
+                                            self.sh_threads.push((f, arg.span(), self.env.depth()));
+                                        }
+                                    }
                                 }
                                 let arg_ty = self.infer_call_arg(arg);
                                 if is_coop {

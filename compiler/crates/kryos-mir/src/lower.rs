@@ -294,6 +294,9 @@ pub struct LoweringContext {
     /// unannotated `let col = Collector()` whose type is inferred directly
     /// from the constructor call and never erased).
     local_actor_types: HashMap<u32, String>,
+    /// V39-7: closure locals whose body's value is an actor (`let f = || x`
+    /// with `x: A`), keyed like `local_actor_types`: `f().m()` is a send to A.
+    closure_actor_rets: HashMap<u32, String>,
     /// Functions/methods whose declared RETURN type names an actor:
     /// fn_name (or `Type__method` for impl methods) -> actor_type_name.
     /// Captured at signature-registration time (alongside `func_ret_types`),
@@ -753,6 +756,7 @@ impl LoweringContext {
             current_actor: None,
             field_actor_types: HashMap::new(),
             local_actor_types: HashMap::new(),
+            closure_actor_rets: HashMap::new(),
             fn_return_actor_types: HashMap::new(),
             const_defs: HashMap::new(),
             mutable_globals: HashMap::new(),
@@ -1358,6 +1362,7 @@ impl LoweringContext {
         self.capture_boxes.clear();
         self.try_catch_target = None;
         self.local_actor_types.clear();
+        self.closure_actor_rets.clear();
     }
 
     /// Save the per-function state so we can restore it after monomorphization.
@@ -1403,6 +1408,7 @@ impl LoweringContext {
             // and locals live in a different function.
             try_catch_target: self.try_catch_target.take(),
             local_actor_types: std::mem::take(&mut self.local_actor_types),
+            closure_actor_rets: std::mem::take(&mut self.closure_actor_rets),
             // `lower_function` calls `ctx.reset()`, which unconditionally
             // clears these three sets. Local ids restart at 0 for every
             // function, so WITHOUT saving/restoring them here, a nested
@@ -1449,6 +1455,11 @@ impl LoweringContext {
             vcopy_alias: std::mem::take(&mut self.vcopy_alias),
             fn_serial: self.fn_serial,
             owned_deref_temps: std::mem::take(&mut self.owned_deref_temps),
+            // V39-1: a function lowered mid-handler (a generic method first
+            // instantiated there, a synthesized helper) is not part of the
+            // actor: its `self` is its own receiver, never the actor's state.
+            // A lambda or `spawn` body lowered in the handler re-installs it.
+            current_actor: self.current_actor.take(),
         }
     }
 
@@ -1474,6 +1485,7 @@ impl LoweringContext {
         self.capture_boxes = state.capture_boxes;
         self.try_catch_target = state.try_catch_target;
         self.local_actor_types = state.local_actor_types;
+        self.closure_actor_rets = state.closure_actor_rets;
         self.dropped_locals = state.dropped_locals;
         self.param_locals = state.param_locals;
         self.partial_moved_locals = state.partial_moved_locals;
@@ -1495,12 +1507,14 @@ impl LoweringContext {
         self.vcopy_alias = state.vcopy_alias;
         self.fn_serial = state.fn_serial;
         self.owned_deref_temps = state.owned_deref_temps;
+        self.current_actor = state.current_actor;
     }
 }
 
 /// Saved per-function lowering state (used during monomorphization).
 struct FunctionState {
     fn_serial: u64,
+    current_actor: Option<String>,
     borrowed_locals: std::collections::HashSet<u32>,
     owned_deref_temps: std::collections::HashSet<u32>,
     global_load_temps: std::collections::HashSet<u32>,
@@ -1533,6 +1547,7 @@ struct FunctionState {
     capture_boxes: HashMap<u32, Vec<LocalId>>,
     try_catch_target: Option<TryCatchTarget>,
     local_actor_types: HashMap<u32, String>,
+    closure_actor_rets: HashMap<u32, String>,
     dropped_locals: HashSet<u32>,
     param_locals: HashSet<u32>,
     partial_moved_locals: HashSet<u32>,
@@ -2076,6 +2091,13 @@ pub fn lower_module_with_lambda_params(
                         fields: fields.clone(),
                     },
                 );
+            }
+            // V39-5: an actor's name is known ahead of declaration order, so a
+            // struct (or actor) declared BEFORE it resolves a field typed with
+            // it as an actor handle and records it in `field_actor_types`.
+            // The actor's own declaration fills in the real handler list.
+            ast::Decl::Actor { name, .. } => {
+                ctx.actor_defs.entry(name.clone()).or_default();
             }
             _ => {}
         }
@@ -11492,11 +11514,24 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                 if ctx.actor_defs.contains_key(tn) {
                     ctx.local_actor_types.insert(local.0, tn.clone());
                 }
-            } else if let Some(ast::Expr::FnCall { callee, .. }) = value {
-                if let ast::Expr::Identifier { name: callee_name, .. } = callee.as_ref() {
-                    if let Some(actor_ty) = ctx.fn_return_actor_types.get(callee_name).cloned() {
-                        ctx.local_actor_types.insert(local.0, actor_ty);
-                    }
+            } else if let Some(v @ ast::Expr::FnCall { .. }) = value {
+                // V39-7: also a call of a closure local returning an actor.
+                if let Some(actor_ty) = expr_actor_name(ctx, v, 0) {
+                    ctx.local_actor_types.insert(local.0, actor_ty);
+                }
+            } else if let Some(
+                v @ (ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. } | ast::Expr::Block { .. }),
+            ) = value
+            {
+                // V39-7: an `if` / `match` / block whose branches are all the
+                // same actor (`let c = if g { self } else { x }`).
+                if let Some(actor_ty) = expr_actor_name(ctx, v, 0) {
+                    ctx.local_actor_types.insert(local.0, actor_ty);
+                }
+            } else if let Some(ast::Expr::Lambda { body, .. }) = value {
+                // V39-7: `let f = || x` with `x` an actor: `f().m()` sends to it.
+                if let Some(actor_ty) = expr_actor_name(ctx, body, 0) {
+                    ctx.closure_actor_rets.insert(local.0, actor_ty);
                 }
             } else if let Some(ast::Expr::Identifier { name: src, .. }) = value {
                 // 1.4.1 verifier round 38 (V38-9): `let me = self` in a handler
@@ -12849,6 +12884,18 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     })
                                     && !ctx.borrowed_locals.contains(&dest.0)
                                     && !ctx.param_locals.contains(&dest.0);
+                                // V39-3: `take_snapshot` covers structs and enums
+                                // only, so an owned TUPLE's old value had no
+                                // snapshot to drop and leaked per assignment. We
+                                // are past the call's exception check, so the old
+                                // value is dropped in place, as on the non-try
+                                // path. (A `t = dest` snapshot alias would make
+                                // the tuple-escape pass strip every release of
+                                // the reassigned local.)
+                                if owned_agg_dest && old_snapshot.is_none() && !ctx.dropped_locals.contains(&dest.0) {
+                                    drop_tag(ctx, "reassign-release-owned-tuple-exc-safe");
+                                    ctx.emit(Instruction::Drop { local: dest });
+                                }
                                 if !owned_agg_dest && release_fn.is_none() {
                                     if let (Some(struct_name), Some(old)) = (&dest_struct_name, old_snapshot) {
                                         drop_tag(ctx, "reassign-release-struct-exc-safe");
@@ -16973,6 +17020,8 @@ fn lower_spawn_block_prefixed(ctx: &mut LoweringContext, stmts: &[ast::Stmt], pr
 
     // Save current function state and lower the spawn body as a new function.
     let saved = ctx.save_function_state();
+    // V39-1: the body is still the enclosing handler's code.
+    ctx.current_actor = saved.current_actor.clone();
 
     // Build params from captures, carrying each capture's resolved type so
     // method/field resolution inside the spawn body sees the real type.
@@ -19589,11 +19638,14 @@ fn lower_match_arms(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast:
     // => e`): the switch chains a false guard to the next same-tag arm only
     // for single-variant arms, so the or-arm's false guard fell off the match
     // (and took the later arms' tags). Alternatives never bind (E0110), so
-    // repeating the body is the same program.
+    // repeating the body is the same program. V39-4: in a match with any
+    // guard, an UNGUARDED or-arm of variants is split the same way, so a
+    // false guard chains to it per tag (it duplicated the switch cases).
+    let any_guard = arms.iter().any(|a| a.guard.is_some());
     let normalized_arms: Vec<ast::MatchArm> = arms
         .iter()
         .flat_map(|a| {
-            if let (ast::Pattern::Or { patterns, .. }, Some(_)) = (&a.pattern, &a.guard) {
+            if let (ast::Pattern::Or { patterns, .. }, true) = (&a.pattern, any_guard) {
                 let variant_alt = |p: &ast::Pattern| match p {
                     ast::Pattern::Enum { fields, .. } => fields.is_empty(),
                     ast::Pattern::Ident { name, .. } => find_enum_variant(ctx, name).is_some(),
@@ -30254,6 +30306,8 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             // The arm's variant masks reach the lambda's frame through
             // `save_function_state` (V37-2).
             let saved = ctx.save_function_state();
+            // V39-1: a lambda in a handler is still the handler's code.
+            ctx.current_actor = saved.current_actor.clone();
 
             // If a `Stmt::Let` just above flagged this lambda as the value of
             // `let name = |...| { ... }` (see `pending_self_recursive_name`),
@@ -31912,8 +31966,63 @@ fn infer_type_name_with(
                     }
                 }
             }
+            expr_actor_name(ctx, expr, 0).filter(|a| ctx.actor_defs.contains_key(a))
+        }
+    }
+}
+
+/// 1.4.1 verifier round 39 (V39-7): the actor an expression's value is when
+/// its MIR type is the bare `I64` handle - a local recorded in
+/// `local_actor_types`, the handler's own `self`, an `if` / `match` / block
+/// whose branches agree, or a call to a function or closure local returning
+/// one. Without it `c.m()` on `let c = if g { self } else { self }` (or a
+/// `match`, or `f().m()` with `f = || x`) linked against an unmangled `m`.
+fn expr_actor_name(ctx: &mut LoweringContext, e: &ast::Expr, depth: u32) -> Option<String> {
+    fn tail(b: &ast::Block) -> Option<&ast::Expr> {
+        match b.stmts.last() {
+            Some(ast::Stmt::Expr { expr, .. }) => Some(expr),
+            _ => None,
+        }
+    }
+    if depth > 32 {
+        return None;
+    }
+    match e {
+        ast::Expr::Identifier { name, .. } => {
+            let l = find_local_by_name(ctx, name)?;
+            if let Some(a) = ctx.local_actor_types.get(&l.0) {
+                return Some(a.clone());
+            }
+            if name == "self" {
+                return ctx.current_actor.clone();
+            }
             None
         }
+        ast::Expr::IfExpr { then_branch, else_branch: Some(eb), .. } => {
+            let a = expr_actor_name(ctx, tail(then_branch)?, depth + 1)?;
+            let b = expr_actor_name(ctx, tail(eb)?, depth + 1)?;
+            (a == b).then_some(a)
+        }
+        ast::Expr::MatchExpr { arms, .. } => {
+            let mut out: Option<String> = None;
+            for arm in arms {
+                let a = expr_actor_name(ctx, &arm.body, depth + 1)?;
+                if out.as_ref().is_some_and(|o| *o != a) {
+                    return None;
+                }
+                out = Some(a);
+            }
+            out
+        }
+        ast::Expr::Block { block, .. } => expr_actor_name(ctx, tail(block)?, depth + 1),
+        ast::Expr::FnCall { callee, .. } => {
+            let ast::Expr::Identifier { name, .. } = callee.as_ref() else { return None };
+            if let Some(l) = find_local_by_name(ctx, name) {
+                return ctx.closure_actor_rets.get(&l.0).cloned();
+            }
+            ctx.fn_return_actor_types.get(name).cloned()
+        }
+        _ => None,
     }
 }
 

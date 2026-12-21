@@ -1,0 +1,35 @@
+// 1.4.1 verifier round 39 (V39-2): a closure that writes the actor's state by
+// a bare field name, handed to `coop_spawn` through a helper's parameter, ran
+// on another thread and raced the actor's handlers. Rejected.
+// expect-check: E0110
+
+fn launch(f: fn() -> i64) {
+    coop_spawn(f)
+}
+
+actor A {
+    cnt: i64
+
+    fn go(self, reply: i64) {
+        let g = || {
+            cnt = cnt + 1
+            0
+        }
+        launch(g)
+        send(reply, 1)
+    }
+
+    fn get(self, reply: i64) {
+        send(reply, cnt)
+    }
+}
+
+fn main() {
+    let a = A()
+    let ch = chan()
+    a.go(ch)
+    let _ = recv(ch)
+    coop_run()
+    a.get(ch)
+    println(to_string(recv(ch)))
+}

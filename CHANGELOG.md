@@ -462,6 +462,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   closure in a handler that captures `self` or an alias of it can send to it
   (`|| self.m(..)` failed to link) and still reads state through `self.f`.
   Pinned by `tests/zero_holes/actor_self_value.kry`.
+- Verifier round 39:
+  - A generic impl method first used inside an actor handler is no longer
+    compiled as part of the actor. Its own `self` was turned into an actor
+    id, which crashed (`peek(self)`) or failed to compile (`self.v`).
+  - A closure that writes the actor's state through `self` or a bare field
+    name, and is handed to `coop_spawn` (directly, or through a helper's
+    parameter) or called from a `spawn` or `parallel for` body, is rejected
+    (E0110). It used to run on another thread and lose updates. Calling such
+    a closure on the handler's own thread is unchanged.
+  - Reassigning an owned tuple from a call inside `try` no longer leaks the
+    old tuple.
+  - A guarded or-arm of variants (`A | B if g`) followed by the same or-arm
+    without a guard now takes the second arm when the guard is false. Before,
+    JIT and Cranelift panicked "no arm matched" and LLVM failed to build.
+  - A struct with an actor-typed field works when the struct is declared
+    before the actor. A send through the field used to crash on JIT and
+    Cranelift and fail to build on LLVM.
+  - A `bool` or narrow-integer actor message argument builds on every
+    backend.
+  - Inside a handler, an actor value produced by an `if`, a `match`, a block
+    or a closure call can be sent to. It used to fail to link.
+  - Pinned by these `tests/zero_holes/` pins: `actor_generic_method_in_handler`,
+    `actor_coop_state_closure_value`, `actor_coop_state_closure_launder`,
+    `actor_parfor_state_closure`, `actor_state_closure_direct_ok`,
+    `or_guard_then_or_arm`, `actor_field_struct_declared_first`,
+    `actor_bool_message_arg` and `actor_value_forms_in_handler`.
+  - Also pinned by the ownership-matrix row `os_tuple_try_call_assign`.
 - Verifier round 37: the round-36 arm rule also covers an interpolated
   string as the arm body (`Red => "{name(Red)}"` read the parameter; the
   string's span now covers its braces) and a lambda inside the arm (a

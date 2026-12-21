@@ -4813,8 +4813,16 @@ fn translate_instruction<M: Module>(
                 // The mailbox carries raw i64 slots; an f64 message argument
                 // (literal or local) must be bit-reinterpreted, not passed as
                 // f64 into the i64-signature send (verifier error).
-                let send_val = if builder.func.dfg.value_type(send_val) == types::F64 {
+                // V39-6: a `bool` (i8) or narrower integer is widened likewise
+                // (a `true` literal reached the send as i8: verifier error).
+                let vt = builder.func.dfg.value_type(send_val);
+                let send_val = if vt == types::F64 {
                     builder.ins().bitcast(types::I64, MemFlags::new(), send_val)
+                } else if vt == types::F32 {
+                    let w = builder.ins().bitcast(types::I32, MemFlags::new(), send_val);
+                    builder.ins().uextend(types::I64, w)
+                } else if vt.is_int() && vt.bits() < 64 {
+                    builder.ins().uextend(types::I64, send_val)
                 } else {
                     send_val
                 };

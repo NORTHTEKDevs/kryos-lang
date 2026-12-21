@@ -1,0 +1,64 @@
+// 1.4.1 verifier round 39 (V39-7): inside a handler, an actor value produced
+// by an `if`, a `match` or a closure call (`self`, or an actor parameter) was
+// not known to be an actor, so a send through it linked against an unmangled
+// handler name (link failure). The same forms in `main` worked.
+// expect-out: 0 | 2222
+
+actor A {
+    cnt: i64
+
+    fn bump(self, n: i64) {
+        cnt = cnt + n
+    }
+
+    fn mine(self, fl: i64) {
+        let flag = fl > 0
+        let c = if flag { self } else { self }
+        c.bump(1)
+        let m = match flag {
+            true => self
+            false => self
+        }
+        m.bump(10)
+        let f = || self
+        f().bump(100)
+        let b = {
+            self
+        }
+        b.bump(1000)
+    }
+
+    fn other(self, x: A, fl: i64) {
+        let flag = fl > 0
+        let c = if flag { x } else { x }
+        c.bump(1)
+        let m = match flag {
+            true => x
+            false => x
+        }
+        m.bump(10)
+        let f = || x
+        f().bump(100)
+        let b = {
+            x
+        }
+        b.bump(1000)
+    }
+
+    fn get(self, reply: i64) {
+        send(reply, cnt)
+    }
+}
+
+fn main() {
+    let a = A()
+    let b = A()
+    let ch = chan()
+    a.mine(1)
+    b.other(a, 0)
+    // b has sent its four messages to a before it answers this one.
+    b.get(ch)
+    println(to_string(recv(ch)))
+    a.get(ch)
+    println(to_string(recv(ch)))
+}

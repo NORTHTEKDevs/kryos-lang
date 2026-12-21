@@ -5281,6 +5281,14 @@ impl LlvmCodegen {
                         let t = self.next_temp();
                         self.emit_line(&format!("  {t} = bitcast double {send_val} to i64"));
                         t
+                    } else if let ty @ ("i1" | "i8" | "i16" | "i32") = self.operand_type(arg, func).as_str() {
+                        // V39-6: a `bool` (i1) or narrow integer message
+                        // argument is widened to the mailbox's i64 slot (an
+                        // `i1` variable as an i64 call argument failed to build).
+                        let t = self.next_temp();
+                        let op = if ty == "i1" { "zext" } else { "sext" };
+                        self.emit_line(&format!("  {t} = {op} {ty} {send_val} to i64"));
+                        t
                     } else {
                         send_val
                     };
