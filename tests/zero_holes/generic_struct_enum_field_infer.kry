@@ -1,0 +1,95 @@
+// 1.4.1 verifier round 47 (V47-1): inside a generic body, an unannotated
+// `let g = G { o: Some(v) }` of a generic struct whose field type is a generic
+// enum or struct (`o: Option<T>`, `Result<T, str>`, `Box<T>`) was typed
+// `G<i64>`: the struct-literal inference only looked through `map<K, V>`. With
+// `T = str` the string was then released through the wrong type: on LLVM the
+// caller's string was freed early (use-after-free: it read another string's
+// bytes), and JIT / Cranelift leaked it.
+// expect-out: g0-payload | 10 | r1-payload | b2-payload | n3-payload | ok 0
+use std::option::{Option, Some, None}
+use std::result::{Result, Ok, Err}
+
+struct G<T> {
+    o: Option<T>,
+}
+
+struct R<T> {
+    r: Result<T, str>,
+}
+
+struct Box<T> {
+    v: T,
+}
+
+struct BB<T> {
+    b: Box<T>,
+}
+
+struct N<T> {
+    g: G<T>,
+}
+
+fn via_opt<T>(v: T) -> Option<T> {
+    let g = G { o: Some(v) }
+    return g.o
+}
+
+fn via_res<T>(v: T) -> Result<T, str> {
+    let g = R { r: Ok(v) }
+    return g.r
+}
+
+fn via_box<T>(v: T) -> T {
+    let g = BB { b: Box { v: v } }
+    return g.b.v
+}
+
+fn via_nest<T>(v: T) -> Option<T> {
+    let g = N { g: G { o: Some(v) } }
+    return g.g.o
+}
+
+fn olen(o: Option<str>) -> i64 {
+    return match o {
+        Some(s) => len(s),
+        None() => 0,
+    }
+}
+
+fn main() {
+    let mut bad = 0
+    let mut keep: [str] = []
+    let mut i = 0
+    while i < 40 {
+        let s = "g" + to_string(i) + "-payload"
+        let n = olen(via_opt(s))
+        let t = "X" + to_string(i * 7) + "-otherdata"
+        keep = push(keep, s)
+        keep = push(keep, t)
+        if s != "g" + to_string(i) + "-payload" {
+            bad = bad + 1
+        }
+        if n != len(s) {
+            bad = bad + 1
+        }
+        i = i + 1
+    }
+    println(keep[0])
+    println(to_string(olen(via_opt("g0-payload"))))
+    let r = "r1-payload"
+    match via_res(r) {
+        Ok(x) => println(x),
+        Err(e) => println(e),
+    }
+    let b = "b2-payload"
+    println(via_box(b))
+    let m = "n3-payload"
+    match via_nest(m) {
+        Some(x) => println(x),
+        None() => println("none"),
+    }
+    if r != "r1-payload" || b != "b2-payload" || m != "n3-payload" {
+        bad = bad + 1
+    }
+    println("ok " + to_string(bad))
+}

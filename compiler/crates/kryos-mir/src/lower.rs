@@ -10300,6 +10300,22 @@ fn flatten_tail_blocks(e: &ast::Expr) -> Option<ast::Expr> {
         });
     }
     let ast::Expr::Block { block: b, span } = e else { return None };
+    // V47-3: a block whose value is an `if` (an `elif` chain's else branch, an
+    // `if` nested in a branch) flattens that `if`'s branches too; the block
+    // keeps its own scope, only the tail is rewritten.
+    let tail_if = match b.stmts.split_last() {
+        Some((ast::Stmt::Expr { expr: ife @ ast::Expr::IfExpr { .. }, span: ts }, rest)) => {
+            Some((ife.clone(), *ts, rest))
+        }
+        Some((st @ ast::Stmt::If { .. }, rest)) => st.as_value_if_expr().map(|ife| (ife, st.span(), rest)),
+        _ => None,
+    };
+    if let Some((ife, ts, rest)) = tail_if {
+        let flat = flatten_tail_blocks(&ife)?;
+        let mut stmts = rest.to_vec();
+        stmts.push(ast::Stmt::Expr { expr: flat, span: ts });
+        return Some(ast::Expr::Block { block: ast::Block { stmts, span: b.span }, span: *span });
+    }
     let Some((ast::Stmt::Expr { expr: inner @ ast::Expr::Block { .. }, .. }, rest)) = b.stmts.split_last() else {
         return None;
     };
@@ -10477,6 +10493,31 @@ fn struct_value_owned(ctx: &LoweringContext, e: &ast::Expr) -> bool {
                     return b.stmts.iter().rev().find_map(|s| match s {
                         ast::Stmt::Let { name: n, pattern: None, value: Some(v), .. } if n == name => {
                             Some(struct_value_owned(ctx, v))
+                        }
+                        // V47-7: `{ let mut y  y = mk(i)  y }`: an uninitialized
+                        // local owns what its assignments store. Owned when it
+                        // is assigned only at the block's top level, each time
+                        // an owned value (a nested assignment could store a
+                        // borrowed one: not owned, the safe direction).
+                        ast::Stmt::Let { name: n, pattern: None, value: None, .. } if n == name => {
+                            let mut top: Vec<&ast::Expr> = Vec::new();
+                            let mut nested = false;
+                            for s in &b.stmts {
+                                match s {
+                                    ast::Stmt::Assign {
+                                        target: ast::Expr::Identifier { name: t, .. },
+                                        op: ast::AssignOp::Assign,
+                                        value,
+                                        ..
+                                    } if t == name => top.push(value),
+                                    other => {
+                                        let mut w = HashSet::new();
+                                        assigned_in_stmts(std::slice::from_ref(other), &mut w);
+                                        nested |= w.contains(name);
+                                    }
+                                }
+                            }
+                            Some(!nested && !top.is_empty() && top.iter().all(|v| struct_value_owned(ctx, v)))
                         }
                         _ => None,
                     }) == Some(true);
@@ -11132,6 +11173,30 @@ fn strip_escaping_tuple_drops(
                     if tuples.contains(&u.0) && !elems.iter().any(|e| matches!(e, Operand::Local(l) if *l == u)) {
                         unowned.insert(u.0);
                         unowned.insert(root(u.0));
+                    }
+                }
+                continue;
+            }
+            // V47-6: a struct literal field likewise (`WS { t: w }`): the
+            // literal shared `w` (its own reference), so `w` keeps its
+            // scope-end release; as an escape, `w` leaked once per literal.
+            if let Instruction::Assign { value: RValue::Struct { fields, .. }, .. } = inst {
+                for (_, f) in fields {
+                    let Operand::Local(v) = f else { continue };
+                    if !tuples.contains(&v.0) {
+                        continue;
+                    }
+                    let shared_before = b.instructions[..ii]
+                        .iter()
+                        .rev()
+                        .take_while(|j| !matches!(j, Instruction::Assign { dest: d2, value: v2 }
+                            if d2 == v && !matches!(v2, RValue::Call { func, .. } if func == STRUCT_SHARE_FN)))
+                        .any(|j| matches!(j, Instruction::Assign { value: RValue::Call { func, args }, .. }
+                            if func == STRUCT_SHARE_FN && args.len() == 1
+                                && matches!(&args[0], Operand::Local(l) if l == v)));
+                    if !shared_before {
+                        unowned.insert(v.0);
+                        unowned.insert(root(v.0));
                     }
                 }
                 continue;
@@ -12354,12 +12419,21 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                     field: root_field,
                     span: *span,
                 };
+                // V47-8: a tuple field is written by rebuilding the tuple (`t.1 = 5`), so the
+                // temp must own its value: as a borrow of the state's tuple the rebuilt one
+                // (and the element it shared) was never dropped, one tuple per message.
+                let root_ty = infer_expr_type(ctx, &self_field);
+                let init = if matches!(root_ty, MirType::Tuple(_)) {
+                    vcopy_wrap(ctx, self_field.clone(), &root_ty)
+                } else {
+                    self_field.clone()
+                };
                 let stmts = vec![
                     ast::Stmt::Let {
                         name: tmp.clone(),
                         mutable: true,
                         ty: None,
-                        value: Some(self_field.clone()),
+                        value: Some(init),
                         pattern: None,
                         span: *span,
                     },
@@ -12545,7 +12619,31 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             old
                         });
                         let partial_before_rhs = ctx.partial_moved_locals.clone();
-                        let mut rvalue = lower_expr_to_rvalue(ctx, value);
+                        // V47-2: an array read out of a named place is the
+                        // state's own copy (the state outlives the message and
+                        // other handlers write it, like a global holder). Shared,
+                        // `sxs = a  a[0] = 777` changed the state.
+                        // A place rooted at another state field by its bare name
+                        // (`ys = sxs`, `ys = qs[0].xs`) is copied too.
+                        let state_root = vcopy_place_root(value).is_some_and(|r| {
+                            visible_local(ctx, r).is_none()
+                                && ctx
+                                    .current_actor
+                                    .as_ref()
+                                    .and_then(|a| ctx.actor_state_fields.get(a))
+                                    .is_some_and(|fs| fs.iter().any(|(n, _)| n == r))
+                        });
+                        let array_copy = matches!(field_ty, MirType::Array(_, _))
+                            && ((vcopy_is_place(ctx, value) && vcopy_needed(ctx, "", true, value))
+                                || (state_root
+                                    && matches!(
+                                        value,
+                                        ast::Expr::Identifier { .. }
+                                            | ast::Expr::FieldAccess { .. }
+                                            | ast::Expr::IndexAccess { .. }
+                                    )));
+                        let copied_value = array_copy.then(|| vcopy_wrap(ctx, value.clone(), &field_ty));
+                        let mut rvalue = lower_expr_to_rvalue(ctx, copied_value.as_ref().unwrap_or(value));
                         // 1.4.1 round 11: a struct / enum / tuple state field
                         // owns its value, like a global's slot: the old value is
                         // released at the overwrite (below), so the new one must
@@ -26690,6 +26788,20 @@ fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand
             let inferred_ty = infer_expr_type(ctx, expr);
             let rvalue_locals_mark = ctx.locals.len();
             let rvalue = lower_expr_to_rvalue(ctx, expr);
+            // V47-5: a block whose value is its own generic local (`{ let r: Result<Q, str> =
+            // ..  r }`) infers as the template (`Result`) once the block's scope is gone; the
+            // temp takes the local's instance type, or the statement-end drop never saw an
+            // owned value and the whole `Result` leaked.
+            let inferred_ty = match (&inferred_ty, &rvalue) {
+                (MirType::Enum(tn) | MirType::Struct(tn), RValue::Use(Operand::Local(id))) => ctx
+                    .locals
+                    .iter()
+                    .find(|l| l.id == *id)
+                    .map(|l| l.ty.clone())
+                    .filter(|lt| matches!(lt, MirType::Enum(inst) | MirType::Struct(inst) if is_mono_instance_of(ctx, inst, tn)))
+                    .unwrap_or(inferred_ty),
+                _ => inferred_ty,
+            };
             let temp = ctx.alloc_temp(inferred_ty);
             // If this call's result is being embedded directly in a larger
             // expression (array/tuple/struct literal element, binary-op
@@ -27400,7 +27512,34 @@ fn eval_order_hoist(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> Option<Vec<a
                         && visible_local(ctx, name).is_none()
                         && ctx.mutable_globals.contains_key(name))
             });
-            if uses {
+            // V47-9: `t.0.xs = push(t.0.xs, v)` writes its own place only through the push,
+            // which grows that array in place and returns it: the store is the bare `push`
+            // statement (see the same-place rule in the assignment lowering). Hoisted, the
+            // retained snapshot of the array was never released on a tuple-rooted place.
+            // Only when the pushed value itself leaves the place alone.
+            let same_place_push = match value {
+                ast::Expr::FnCall { callee, args, .. } if args.len() == 2 => {
+                    matches!(callee.as_ref(), ast::Expr::Identifier { name, .. } if name == "push")
+                        && (!ctx.user_fn_names.contains("push") || ctx.builtin_fn_names.contains("push"))
+                        && same_field_place(target, &args[0])
+                        && rooted_at_local(ctx, target)
+                        && matches!(infer_expr_type(ctx, target), MirType::Array(_, _))
+                        && {
+                            let mut t2 = HashSet::new();
+                            assigned_in_expr(&args[1], &mut t2);
+                            t2.extend(write_roots_of(ctx, &args[1]));
+                            let (gw2, all2) = global_writes_in(ctx, &args[1]);
+                            !tnames.iter().any(|name| {
+                                t2.contains(name)
+                                    || ((all2 || gw2.contains(name))
+                                        && visible_local(ctx, name).is_none()
+                                        && ctx.mutable_globals.contains_key(name))
+                            })
+                        }
+                }
+                _ => false,
+            };
+            if uses && !same_place_push {
                 let name = format!("{EVAL_ORDER_PREFIX}rhs");
                 let span = *span;
                 return Some(vec![
@@ -29830,6 +29969,13 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     let field_ty = ctx.struct_defs.get(effective_name.as_str()).and_then(|fs| {
                         fs.iter().find(|(fname, _)| fname == n).map(|(_, t)| t.clone())
                     });
+                    // V47-4: a generic variant built right at the field
+                    // (`HR { r: Ok(mk(i)) }`) takes the field's instance type,
+                    // as at a call argument or container store; typed as the
+                    // generic template it was never released (one per literal).
+                    if let Some(ref fty) = field_ty {
+                        retype_fresh_generic_variant(ctx, &op, fty);
+                    }
                     let op = if let Some(ref fty) = field_ty {
                         coerce_to_dyn_if_needed(ctx, op, fty, e)
                     } else {
@@ -34945,8 +35091,22 @@ fn extract_param_binding(
                                 .and_then(|a| extract_param_binding(ctx, a, value, param))
                         });
                 }
+                return None;
             }
-            None
+            // V47-1: a generic enum / struct field (`o: Option<T>`, `b: Box<T>`)
+            // against an instance (`Option___str`): recover the instance's
+            // args, as extract_type_bindings does. Without this the param
+            // defaulted to i64 and `G { o: Some(s) }` in a generic body was
+            // `G<i64>`, releasing the string through the wrong type.
+            match inferred {
+                MirType::Struct(inst) | MirType::Enum(inst) if is_mono_instance_of(ctx, inst, name) => {
+                    let inst_args = ctx.mono_instance_args.get(inst)?;
+                    args.iter()
+                        .zip(inst_args.iter())
+                        .find_map(|(a, c)| extract_param_binding(ctx, a, c, param))
+                }
+                _ => None,
+            }
         }
         ast::TypeExpr::Reference { inner, .. } => {
             if let MirType::Ref { inner: mi, .. } = inferred {

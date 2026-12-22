@@ -1,0 +1,72 @@
+// 1.4.1 verifier round 47 (V47-2): an array local stored into an actor's
+// state (`sxs = a`) is the state's own copy under the value-copy rule: a
+// later write to the local (`a[0] = 777`, an element's field) must not reach
+// the state. The state store copied only struct / enum / tuple fields and
+// shared an array, so the handler read back 777 on every backend. Also
+// another state field by its bare name (`ys = sxs`, then `sxs[0] = 1000`).
+// expect-out: 190 | 190 | 4 | 3 | 7
+struct Q {
+    n: i64,
+    s: str,
+}
+
+actor Act {
+    sxs: [i64]
+    qs: [Q]
+    ys: [i64]
+
+    fn st(self, i: i64, reply: i64) {
+        let mut a = [i, 2]
+        sxs = a
+        a[0] = 777
+        send(reply, sxs[0])
+    }
+
+    fn sq(self, i: i64, reply: i64) {
+        let mut b = [Q { n: i, s: "abc" }]
+        qs = b
+        b[0].n = 777
+        b[0].s = "zzzz"
+        b = push(b, Q { n: 5, s: "x" })
+        send(reply, qs[0].n)
+    }
+
+    fn rd(self, reply: i64) {
+        send(reply, len(qs[0].s) + len(qs))
+    }
+
+    fn ss(self, reply: i64) {
+        ys = sxs
+        sxs[0] = 1000
+        send(reply, ys[0])
+    }
+
+    fn rl(self, reply: i64) {
+        send(reply, len(sxs) + 1)
+    }
+}
+
+fn main() {
+    let act = Act()
+    let ch = chan()
+    let mut t1 = 0
+    let mut t2 = 0
+    let mut i = 0
+    while i < 20 {
+        act.st(i, ch)
+        t1 = t1 + recv(ch)
+        act.sq(i, ch)
+        t2 = t2 + recv(ch)
+        i = i + 1
+    }
+    println(t1)
+    println(t2)
+    act.rd(ch)
+    println(recv(ch))
+    act.rl(ch)
+    println(recv(ch))
+    act.st(7, ch)
+    recv(ch)
+    act.ss(ch)
+    println(recv(ch))
+}

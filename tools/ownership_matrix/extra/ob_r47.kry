@@ -1,0 +1,194 @@
+// 1.4.1 verifier round 47.
+// V47-1: `let g = G { o: Some(v) }` in a generic body was typed `G<i64>` (the
+//   struct-literal inference only looked through `map`): with `T = str` the
+//   string was freed early on LLVM and leaked on JIT / Cranelift.
+// V47-2: an array stored into actor state from a local or another state field
+//   was shared, not copied (`sxs = a  a[0] = 777` changed the state).
+// V47-3: an `elif` branch, or an `if` nested in a branch, whose value is a
+//   nested block ending in a field of its local leaked one struct per call on
+//   JIT / Cranelift.
+// V47-4: a generic enum's variant written directly as a struct literal field
+//   (`HR { r: Ok(mk(i)) }`, `HE { e: E.A(mk(i)) }`, `HS { r: Err(s) }`) leaked
+//   the whole value.
+// V47-5..V47-9: see `v5to9` and `Act.st8`.
+use std::option::{Option, Some, None}
+use std::result::{Result, Ok, Err}
+
+struct Q {
+    s: str,
+    xs: [i64],
+}
+
+struct H {
+    q: Q,
+    n: i64,
+}
+
+struct G<T> {
+    o: Option<T>,
+}
+
+enum E<T> {
+    A(T),
+    B(str),
+}
+
+struct HE {
+    e: E<Q>,
+}
+
+struct HR {
+    r: Result<Q, str>,
+}
+
+struct HS {
+    r: Result<str, str>,
+}
+
+fn mk(i: i64) -> Q {
+    return Q { s: "m" + to_string(i % 10), xs: [i, 1] }
+}
+
+fn mkh(i: i64) -> H {
+    return H { q: mk(i), n: 2 }
+}
+
+fn sink(q: Q) -> i64 {
+    return len(q.s) + q.xs[0]
+}
+
+fn gopt<T>(v: T) -> Option<T> {
+    let g = G { o: Some(v) }
+    return g.o
+}
+
+fn v1(i: i64) -> i64 {
+    let s = "g" + to_string(i)
+    let n = match gopt(s) {
+        Some(x) => len(x),
+        None() => 0,
+    }
+    if s != "g" + to_string(i) {
+        return -100000
+    }
+    return n
+}
+
+fn v3(i: i64) -> i64 {
+    let a = sink(if i < 0 {
+        mk(0)
+    } elif i >= 0 {
+        {
+            let y = mkh(i)
+            y.q
+        }
+    } else {
+        mk(1)
+    })
+    let b = sink(if i >= 0 {
+        if i > -5 {
+            {
+                let z = mkh(i)
+                z.q
+            }
+        } else {
+            mk(2)
+        }
+    } else {
+        mk(3)
+    })
+    return a + b
+}
+
+fn v4(i: i64) -> i64 {
+    let h = HR { r: Ok(mk(i)) }
+    let e = HE { e: E.A(mk(i)) }
+    let q = HR { r: Result.Ok(mk(i)) }
+    let s = HS { r: Err("e" + to_string(i)) }
+    let t = HS { r: Ok("o" + to_string(i)) }
+    let a = match h.r {
+        Ok(x) => x.xs[0],
+        Err(m) => 0,
+    }
+    let b = match e.e {
+        E.A(x) => x.xs[1],
+        E.B(m) => 0,
+    }
+    return a + b
+}
+
+struct WS {
+    t: (str, i64),
+}
+
+fn sinkr(r: Result<Q, str>) -> i64 {
+    return match r {
+        Ok(q) => len(q.s) + q.xs[0],
+        Err(e) => len(e),
+    }
+}
+
+// V47-5: a block whose value is its own `Result` local, passed as an argument.
+// V47-6: a tuple local stored as a struct literal field.
+// V47-7: an uninitialized `let mut` assigned then returned by an `if` branch.
+// V47-9: `t.0.xs = push(t.0.xs, 5)` on a local tuple.
+fn v5to9(i: i64) -> i64 {
+    let a = sinkr({
+        let r: Result<Q, str> = Ok(mk(i))
+        r
+    })
+    let w = ("s" + to_string(i), i)
+    let h = WS { t: w }
+    let b = sink(if i >= 0 {
+        let mut y
+        y = mk(i)
+        y
+    } else {
+        mk(0)
+    })
+    let mut t = (mk(i), i)
+    t.0.xs = push(t.0.xs, 5)
+    return a + h.t.1 + b + len(t.0.xs)
+}
+
+actor Act {
+    sxs: [i64]
+    ys: [i64]
+    tq: (Q, i64)
+
+    // V47-8: a write into a tuple-typed state field.
+    fn st8(self, i: i64, reply: i64) {
+        tq = (mk(i), i)
+        tq.1 = 5
+        send(reply, tq.1)
+    }
+
+    fn st(self, i: i64, reply: i64) {
+        let mut a = [i, 2]
+        sxs = a
+        a[0] = 777
+        ys = sxs
+        sxs[1] = 5
+        send(reply, sxs[0] + ys[1])
+    }
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let act = Act()
+    let ch = chan()
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        act.st(n, ch)
+        total = total + v1(n) + v3(n) + v4(n) + recv(ch)
+        act.st8(n, ch)
+        total = total + v5to9(n) + recv(ch)
+        n = n + 1
+    }
+    println(total)
+}

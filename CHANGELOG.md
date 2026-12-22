@@ -598,6 +598,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     (`Some(x) => x, None() => mk(0)`) passed to a call releases the payload.
   - Pinned by `tests/zero_holes/arm_tuple_destructure_place_tail` and the
     ownership-matrix row `ob_block_tail_r45`.
+- Verifier round 47:
+  - A generic struct literal whose field is a generic enum or struct of a
+    type parameter (`let g = G { o: Some(v) }` with `G<T> { o: Option<T> }`)
+    is typed from the argument (it was `G<i64>`: with `T = str` the string
+    was freed early on LLVM and leaked on JIT / Cranelift).
+  - An array stored into an actor's state from a local or from another
+    state field (`sxs = a`, `ys = sxs`) is the state's own copy; a later
+    write through the source no longer changes the state.
+  - An `elif` branch, or an `if` nested in a branch, whose value is a nested
+    block no longer leaks on JIT / Cranelift.
+  - A generic enum variant written directly as a struct literal field
+    (`HR { r: Ok(mk(i)) }`, `HE { e: E.A(mk(i)) }`) no longer leaks.
+  - A block whose value is its own generic local, passed as an argument
+    (`sinkr({ let r: Result<Q, str> = Ok(mk(i))  r })`), no longer leaks.
+  - A tuple local stored as a struct literal field (`WS { t: w }`) no
+    longer leaks.
+  - An uninitialized `let mut y` assigned and then yielded by an `if`
+    branch passed as an argument no longer leaks.
+  - A write into a tuple-typed actor state field (`t.1 = 5`) no longer
+    leaks one tuple per message.
+  - `t.0.xs = push(t.0.xs, v)` on a local tuple no longer leaks one array
+    per call.
+  - Pinned by `tests/zero_holes/generic_struct_enum_field_infer`,
+    `tests/zero_holes/actor_state_array_local_copy` and the
+    ownership-matrix row `ob_r47`.
 - Verifier round 46:
   - `let o = { let z = Some(mk(i))  z }` no longer leaks the payload.
   - A block whose value is an enum field of a local it declares
