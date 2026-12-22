@@ -598,6 +598,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     (`Some(x) => x, None() => mk(0)`) passed to a call releases the payload.
   - Pinned by `tests/zero_holes/arm_tuple_destructure_place_tail` and the
     ownership-matrix row `ob_block_tail_r45`.
+- Verifier round 49:
+  - A `match` whose subject is a block choosing between two of its own
+    annotated generic-enum locals (`match { let e: E<Q> = ..  let f: E<Q> =
+    ..  if c { e } else { f } } { .. }`) no longer frees its payload twice
+    (index panic and double free on every backend), and a block whose value
+    is its own generic struct local (`let w = { let b: Bx<Q> = ..  b }`)
+    works (false panic on JIT / Cranelift, build failure on LLVM).
+  - A generic struct literal binds `T` from a partly-open variant also when
+    an earlier field is an empty `[]` / `{}`, when the variant's payload
+    mentions the param inside a compound (`Two.L([v])`), and when another
+    generic enum declares a variant of the same name (`K2.X(v)`); each bound
+    `T = i64` before (zero payload on LLVM, a leak on every backend).
+  - `Some(Err(v))` / `Some(Ok(v))` built in a generic function and stored
+    into a struct literal or passed as an argument is released (one Option,
+    its Result and the payload leaked per call).
+  - Returning an `Option<P>` / enum `match` value one of whose arms is a
+    parameter no longer leaks the match result (one value per call).
+  - A struct literal inside a braced block in a `match` / `if` / `while`
+    head (`match { let b = Bx { v: 7 }  b.v } { .. }`) is accepted (E0102).
+  - Pinned by `tests/zero_holes/block_tail_generic_local_instance`,
+    `generic_variant_compound_binding`, `match_subject_block_struct_literal`
+    and the ownership-matrix row `ob_r49`.
 - Verifier round 48:
   - A generic struct literal whose generic-enum field is built by a variant
     that leaves part of its enum open (`RI { r: Ok(v) }` with

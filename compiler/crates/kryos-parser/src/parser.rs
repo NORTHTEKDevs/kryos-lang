@@ -1429,7 +1429,13 @@ impl Parser {
         self.rec_depth += 1;
         let lbrace = self.expect(TokenKind::LBrace);
         let start = lbrace.span;
+        // V49-8: inside a block a struct literal is unambiguous again; the
+        // flag a `match` / `if` / `for` head set must not reach its statements
+        // (`match { let b = Bx { v: 7 }  b.v } { .. }` was E0102 on `Bx`).
+        let prev_no_struct = self.no_struct_literal;
+        self.no_struct_literal = false;
         let stmts = self.parse_block_stmts();
+        self.no_struct_literal = prev_no_struct;
         let rbrace = self.expect(TokenKind::RBrace);
         self.rec_depth -= 1;
         self.nest_depth -= 1;
@@ -3766,7 +3772,17 @@ impl Parser {
     fn parse_map_or_block_expr(&mut self) -> Expr {
         let lbrace = self.expect(TokenKind::LBrace);
         let start = lbrace.span;
+        // V49-8: past the `{` a struct literal is unambiguous again; the flag
+        // a `match` / `if` / `while` head set must not reach the block's
+        // statements (`match { let b = Bx { v: 7 }  b.v } { .. }` was E0102).
+        let prev_no_struct = self.no_struct_literal;
+        self.no_struct_literal = false;
+        let e = self.parse_map_or_block_body(start);
+        self.no_struct_literal = prev_no_struct;
+        e
+    }
 
+    fn parse_map_or_block_body(&mut self, start: Span) -> Expr {
         // Empty map/block
         if self.check(TokenKind::RBrace) {
             let rbrace = self.expect(TokenKind::RBrace);

@@ -10213,17 +10213,43 @@ fn retype_fresh_generic_variant(ctx: &mut LoweringContext, op: &Operand, target:
     else {
         return;
     };
-    if base == *inst || !is_mono_instance_of(ctx, inst, &base) {
+    if base == *inst {
         return;
     }
-    let fresh = ctx.current_instructions.iter().rev().any(|i| {
-        matches!(i, Instruction::Assign { dest, value: RValue::EnumVariant { .. } } if dest == l)
+    // V49-6: a variant whose payload is itself a partly-open generic variant
+    // (`Some(Err(v))` in a generic instance) is typed with a half-mangled name
+    // (`Option___Result`): neither the template nor a real instance, so no
+    // ownership rule saw it as owned and the literal's temp leaked whole.
+    // Such a name of the same generic enum, not itself a shareable type, is
+    // retyped like the template.
+    let half_mangled = !enum_is_shareable(ctx, &base)
+        && mono_base_name(ctx, &base) == mono_base_name(ctx, inst)
+        && ctx.generic_enum_templates.contains_key(mono_base_name(ctx, inst).as_str());
+    if !is_mono_instance_of(ctx, inst, &base) && !half_mangled {
+        return;
+    }
+    let fresh = ctx.current_instructions.iter().rev().find_map(|i| match i {
+        Instruction::Assign { dest, value: RValue::EnumVariant { variant_idx, fields, .. } } if dest == l => {
+            Some((*variant_idx, fields.clone()))
+        }
+        _ => None,
     });
-    if !fresh {
+    let Some((vidx, payload)) = fresh else {
         return;
-    }
+    };
     if let Some(x) = ctx.locals.iter_mut().find(|x| x.id == *l) {
         x.ty = target.clone();
+    }
+    // The payload temps built right here take the instance's payload types
+    // (`Err(v)` -> `Result___str_P`), so they are owned and released too.
+    let ptys = ctx
+        .enum_defs
+        .get(inst.as_str())
+        .and_then(|vs| vs.get(vidx as usize))
+        .map(|v| v.fields.clone())
+        .unwrap_or_default();
+    for (op, pty) in payload.iter().zip(ptys.iter()) {
+        retype_fresh_generic_variant(ctx, op, pty);
     }
 }
 
@@ -21817,11 +21843,26 @@ fn overlay_block_lets(ctx: &mut LoweringContext, stmts: &[ast::Stmt]) -> usize {
     // the old identifier-only tail resolution.) Lookup in `infer_expr_type` is
     // by NAME (reverse scan), so the synthetic id is irrelevant; truncated off
     // afterward so nothing leaks into the real local table.
+    // V49-1/V49-5: an annotated block-local is typed as its real `let`
+    // lowering types it (`resolve_type`, generic instance included).
+    // `lower_type_expr` gave `let e: E<Q>` the bare template `E`, so a block
+    // whose tail is (or picks between) such locals inferred as the template:
+    // a match subject / `let w = { .. }` copied it without the share the
+    // instance gets (double free) or built a template-typed slot (LLVM
+    // type mismatch).
+    fn overlay_ty(ctx: &mut LoweringContext, te: &ast::TypeExpr) -> MirType {
+        if ctx.active_generic_bindings.is_empty() {
+            ctx.resolve_type(te)
+        } else {
+            let st = substitute_type_expr(te, &ctx.active_generic_bindings);
+            ctx.resolve_type(&st)
+        }
+    }
     let mark = ctx.locals.len();
     for st in stmts {
         if let ast::Stmt::Let { ty, value, pattern: Some(p), .. } = st {
             let t = match (ty, value) {
-                (Some(te), _) => lower_type_expr(te),
+                (Some(te), _) => overlay_ty(ctx, te),
                 (None, Some(v)) => infer_expr_type(ctx, v),
                 (None, None) => continue,
             };
@@ -21838,7 +21879,7 @@ fn overlay_block_lets(ctx: &mut LoweringContext, stmts: &[ast::Stmt]) -> usize {
         } = st
         {
             let t = match (ty, value) {
-                (Some(te), _) => lower_type_expr(te),
+                (Some(te), _) => overlay_ty(ctx, te),
                 (None, Some(v)) => infer_expr_type(ctx, v),
                 // V46-5: an uninitialized `let mut x` takes the type the
                 // checker recorded, as its real lowering does. Skipped, a
@@ -24585,7 +24626,16 @@ fn vcopy_rewrite_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) -> bool {
                 // returned out of a parameter (`fn pass(o: Option<S>) ->
                 // Option<S> { return o }`) is a copy like a struct would be.
                 if vcopy_enum_ty(ctx, &vty) {
-                    let value = vcopy_wrap_deep(ctx, v.clone(), &vty);
+                    // V49-7: an `if` / `match` / block value is copied tail by
+                    // tail, as a struct's is (R51-3). Copied whole, the owned
+                    // branch result was the copy's argument and nothing
+                    // released it (an `Option<P>` per call).
+                    let branchy = matches!(v, ast::Expr::Block { .. } | ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. });
+                    let value = if branchy {
+                        vcopy_wrap_tails(ctx, v, &vty)
+                    } else {
+                        vcopy_wrap_deep(ctx, v.clone(), &vty)
+                    };
                     lower_stmt(ctx, &ast::Stmt::Return { value: Some(value), span: *span });
                     return true;
                 }
@@ -25064,7 +25114,9 @@ fn vcopy_wrap_tails(ctx: &mut LoweringContext, e: &ast::Expr, ty: &MirType) -> a
     fn wrap(ctx: &mut LoweringContext, t: &mut ast::Expr, ty: &MirType) {
         match t {
             ast::Expr::Identifier { .. } | ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. } => {
-                *t = vcopy_wrap(ctx, t.clone(), ty);
+                // `_deep`: an enum-typed value (V49-7's returned `Option<P>`)
+                // is copied too; for every other type it is `vcopy_wrap`.
+                *t = vcopy_wrap_deep(ctx, t.clone(), ty);
             }
             ast::Expr::ArrayLiteral { .. }
             | ast::Expr::TupleLiteral { .. }
@@ -35013,16 +35065,26 @@ fn resolve_struct_literal_name(
             // same instantiation as `List___i64`. The mismatch made the LLVM
             // backend store `undef` into the constructor's sret slot (empty
             // arrays/maps came back null), and leaked an unsized `%V` for maps.
-            template
+            // V49-2: an empty `[]` / `{}` says nothing about `T` (it infers
+            // `[i64]`), so the fields that do are tried first: `EA { xs: [],
+            // r: Ok(v) }` bound `T` from `xs` and never reached `r`.
+            let binds_nothing = |e: &ast::Expr| {
+                matches!(e, ast::Expr::ArrayLiteral { elements, .. } if elements.is_empty())
+                    || matches!(e, ast::Expr::MapLiteral { entries, .. } if entries.is_empty())
+            };
+            let cands: Vec<(ast::TypeExpr, ast::Expr)> = template
                 .fields
                 .iter()
                 .filter(|f| type_expr_mentions_param(&f.ty, gp))
-                .find_map(|f| {
-                    field_exprs
-                        .iter()
-                        .find(|(fn_, _)| fn_ == &f.name)
-                        .and_then(|(_, fexpr)| extract_param_binding_expr(ctx, &f.ty, fexpr, gp))
+                .filter_map(|f| {
+                    field_exprs.iter().find(|(fn_, _)| fn_ == &f.name).map(|(_, e)| (f.ty.clone(), e.clone()))
                 })
+                .collect();
+            let (informative, empty): (Vec<_>, Vec<_>) = cands.into_iter().partition(|(_, e)| !binds_nothing(e));
+            informative
+                .iter()
+                .chain(empty.iter())
+                .find_map(|(fty, fexpr)| extract_param_binding_expr(ctx, fty, fexpr, gp))
                 .or_else(|| ret_hint.as_ref().and_then(|args| args.get(idx).cloned()))
                 .unwrap_or(MirType::I64)
         })
@@ -35060,16 +35122,52 @@ fn extract_param_binding_expr(
         }
         _ => return None,
     };
-    let (enum_name, vidx) = find_enum_variant(ctx, vname)?;
-    if enum_name != *name {
+    // V49-4: the variant is looked up in the field type's own enum. A global
+    // lookup by bare name took another generic enum's same-named variant
+    // (`K2.X(v)` with a `K1.X` declared first) and bound nothing.
+    let template = ctx.generic_enum_templates.get(name.as_str())?.clone();
+    let variant = template.variants.iter().find(|v| v.name == vname)?;
+    // V49-3: a variant field that mentions the enum's params inside a compound
+    // (`L([A])`, `P((A, i64))`) is the field type's arguments substituted into
+    // it (`[A]` -> `[T]` for `Two<T, i64>`), then bound like any field.
+    variant.fields.iter().zip(cargs.iter()).find_map(|(vf, arg)| {
+        let sub = subst_type_expr_params(vf, &template.generic_params, targs)?;
+        extract_param_binding_expr(ctx, &sub, arg, param)
+    })
+}
+
+/// `ty` with each of `params` replaced by the matching `args` TypeExpr (a
+/// purely syntactic substitution). None when the counts differ.
+fn subst_type_expr_params(ty: &ast::TypeExpr, params: &[String], args: &[ast::TypeExpr]) -> Option<ast::TypeExpr> {
+    if params.len() != args.len() {
         return None;
     }
-    let template = ctx.generic_enum_templates.get(name.as_str())?.clone();
-    let variant = template.variants.get(vidx as usize)?;
-    variant.fields.iter().zip(cargs.iter()).find_map(|(vf, arg)| {
-        let ast::TypeExpr::Simple { name: g, .. } = vf else { return None };
-        let k = template.generic_params.iter().position(|p| p == g)?;
-        extract_param_binding_expr(ctx, targs.get(k)?, arg, param)
+    Some(match ty {
+        ast::TypeExpr::Simple { name, .. } => match params.iter().position(|p| p == name) {
+            Some(k) => args[k].clone(),
+            None => ty.clone(),
+        },
+        ast::TypeExpr::Generic { name, args: inner, span } => ast::TypeExpr::Generic {
+            name: name.clone(),
+            args: inner
+                .iter()
+                .map(|a| subst_type_expr_params(a, params, args))
+                .collect::<Option<Vec<_>>>()?,
+            span: *span,
+        },
+        ast::TypeExpr::Array { element, size, span } => ast::TypeExpr::Array {
+            element: Box::new(subst_type_expr_params(element, params, args)?),
+            size: *size,
+            span: *span,
+        },
+        ast::TypeExpr::Tuple { elements, span } => ast::TypeExpr::Tuple {
+            elements: elements
+                .iter()
+                .map(|a| subst_type_expr_params(a, params, args))
+                .collect::<Option<Vec<_>>>()?,
+            span: *span,
+        },
+        _ => ty.clone(),
     })
 }
 
