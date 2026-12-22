@@ -1,10 +1,13 @@
 // 1.4.1 verifier round 40 (V40-3): a narrow integer sent to an unannotated
-// message parameter through a generic or a closure reaches a full i64 slot.
+// message parameter through a closure reaches a full i64 slot.
 // Cranelift zero-extended signed values (i8 -100 printed 156) and LLVM
 // sign-extended unsigned ones; widening now follows the value's signedness.
+// Round 44: the generic route (`fn via<T>(a: A, v: T, ..) { a.u(v, ..) }`)
+// is E0100 since V44-1 (the handler is compiled once, without `T`; pinned by
+// actor_msg_unannotated_from_generic), so each width uses its own actor.
 // expect-out: -100 | -5 | -2 | 200 | 65535 | -1 | 1
 
-actor A {
+actor A8 {
     cnt: i64
 
     fn u(self, q, reply: i64) {
@@ -13,33 +16,73 @@ actor A {
     }
 }
 
-fn via<T>(a: A, v: T, reply: i64) {
-    a.u(v, reply)
+actor A32 {
+    cnt: i64
+
+    fn u(self, q, reply: i64) {
+        println("{q}")
+        send(reply, 0)
+    }
+}
+
+actor A16 {
+    cnt: i64
+
+    fn u(self, q, reply: i64) {
+        println("{q}")
+        send(reply, 0)
+    }
+}
+
+actor AU8 {
+    cnt: i64
+
+    fn u(self, q, reply: i64) {
+        println("{q}")
+        send(reply, 0)
+    }
+}
+
+actor AU16 {
+    cnt: i64
+
+    fn u(self, q, reply: i64) {
+        println("{q}")
+        send(reply, 0)
+    }
 }
 
 fn main() {
-    let a = A()
+    let a8 = A8()
+    let a32 = A32()
+    let a16 = A16()
+    let au8 = AU8()
+    let au16 = AU16()
     let ch = chan()
+    let f8 = |v: i8| a8.u(v, ch)
+    let f32v = |v: i32| a32.u(v, ch)
+    let f16 = |v: i16| a16.u(v, ch)
+    let fu8 = |v: u8| au8.u(v, ch)
+    let fu16 = |v: u16| au16.u(v, ch)
     let n8: i8 = -100
-    via(a, n8, ch)
+    f8(n8)
     let _ = recv(ch)
     let n32: i32 = -5
-    via(a, n32, ch)
+    f32v(n32)
     let _ = recv(ch)
     let n16: i16 = -2
-    via(a, n16, ch)
+    f16(n16)
     let _ = recv(ch)
     let u8v: u8 = 200
-    via(a, u8v, ch)
+    fu8(u8v)
     let _ = recv(ch)
     let u16v: u16 = 65535
-    via(a, u16v, ch)
+    fu16(u16v)
     let _ = recv(ch)
     let m1: i8 = -1
-    let f = |v: i8| a.u(v, ch)
-    f(m1)
+    f8(m1)
     let _ = recv(ch)
     let one: i8 = 1
-    via(a, one, ch)
+    f8(one)
     let _ = recv(ch)
 }

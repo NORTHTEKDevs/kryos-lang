@@ -399,6 +399,12 @@ pub struct TypeChecker {
     /// ids its own body owns, the parameter name and its owner, judged once
     /// checking is done (`check_unannotated_params_from_generics`).
     unannot_param_sites: Vec<(Span, Type, Vec<u32>, String, String)>,
+    /// 1.4.1 verifier round 44 (V44-1): the sites found to mention a foreign
+    /// type parameter at ANY point of the reporting pass (scanned after each
+    /// declaration). A later caller can bind that parameter to a concrete
+    /// type (`f(u)` in `fn g<U>`, then `f(2)`), so the end state alone missed
+    /// it. (parameter, owner, span)
+    unannot_param_flagged: Vec<(String, String, Span)>,
     /// G4 round 29: every unannotated `let`'s type, judged once checking is done.
     let_f32_checks: Vec<(Span, Type)>,
     /// G4 round 30: the scope depth outside each enclosing threaded `parallel for` body.
@@ -1535,6 +1541,7 @@ impl TypeChecker {
             named_param_vars: Vec::new(),
             actor_param_vars: Vec::new(),
             unannot_param_sites: Vec::new(),
+            unannot_param_flagged: Vec::new(),
             let_f32_checks: Vec::new(),
             parallel_for_depths: Vec::new(),
             pw_facts: std::collections::HashSet::new(),
@@ -2781,6 +2788,23 @@ impl TypeChecker {
         }
     }
 
+    /// Record every unannotated-parameter site whose type mentions a foreign
+    /// type parameter now. Run after each declaration of the reporting pass
+    /// (1.4.1 verifier round 44, V44-1): a later declaration's call can bind
+    /// that type parameter to a concrete type, hiding the earlier generic use.
+    fn scan_unannotated_params(&mut self) {
+        let mut hits: Vec<(String, String, Span)> = Vec::new();
+        for (span, t, own, pname, owner) in &self.unannot_param_sites {
+            if !self.unannot_param_flagged.iter().any(|(_, _, s)| s == span)
+                && !hits.iter().any(|(_, _, s)| s == span)
+                && self.mentions_foreign_rigid_var(t, own)
+            {
+                hits.push((pname.clone(), owner.clone(), *span));
+            }
+        }
+        self.unannot_param_flagged.extend(hits);
+    }
+
     /// 1.4.1 verifier rounds 42-43 (V42-2, V43-2..4): an unannotated
     /// parameter whose type joined ANOTHER generic body's type parameter
     /// (`fn gcont<T>(xs: T) { hcont(xs) }`, a generic impl's method called
@@ -2790,13 +2814,8 @@ impl TypeChecker {
     /// on the raw handle (wrong values on every backend). Fail closed: the
     /// parameter needs a type or its owner a type parameter.
     fn check_unannotated_params_from_generics(&mut self) {
-        let mut seen = std::collections::HashSet::new();
-        let mut found: Vec<(String, String, Span)> = Vec::new();
-        for (span, t, own, pname, owner) in &self.unannot_param_sites {
-            if self.mentions_foreign_rigid_var(t, own) && seen.insert(*span) {
-                found.push((pname.clone(), owner.clone(), *span));
-            }
-        }
+        self.scan_unannotated_params();
+        let found = std::mem::take(&mut self.unannot_param_flagged);
         for (pname, owner, span) in found {
             self.error_with_code(
                 format!(
@@ -4105,6 +4124,7 @@ impl TypeChecker {
         for (i, decl) in module.declarations.iter().enumerate() {
             self.engine.set_current_decl(Some(i));
             self.check_decl(decl);
+            self.scan_unannotated_params();
         }
         self.engine.set_current_decl(None);
         // A reference that precedes the declaration it names reads the callee's

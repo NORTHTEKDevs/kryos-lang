@@ -1,0 +1,35 @@
+// 1.4.1 verifier round 44 (V44-2): a branch / block value whose tail is a
+// struct literal naming a block-local that shadows an outer binding of another
+// type (`h = if c { let h = 5  H { .., n: h } } ..`). The copy rule typed the
+// component as the OUTER `h: H` and deep-copied the integer 5 as a struct
+// pointer: a segfault on every backend, in safe code. Also the module-level
+// form (`GH = { let GH = 5  H { .., n: GH } }`).
+// expect-out: g6 | g 5
+struct Q {
+    s: str,
+}
+
+struct H {
+    q: Q,
+    n: i64,
+}
+
+let mut GH = H { q: Q { s: "gh0" }, n: 0 }
+
+fn main() {
+    let mut h = H { q: Q { s: "h0" }, n: 0 }
+    let c = len(args()) > 0
+    h = if c {
+        let h = 5
+        H { q: Q { s: "g" }, n: h }
+    } else {
+        H { q: Q { s: "e" }, n: 1 }
+    }
+    h.n = h.n + 1
+    println(h.q.s + to_string(h.n))
+    GH = {
+        let GH = 5
+        H { q: Q { s: "g" }, n: GH }
+    }
+    println(GH.q.s + " " + to_string(GH.n))
+}

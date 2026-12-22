@@ -1,0 +1,83 @@
+// 1.4.1 verifier round 44 (V44-4, V44-5): a block whose value is a branch
+// with a place tail pushed into an array (`push(qs, { let a = i  if a >= 0
+// { h.q } else { mk(2) } })`) leaked one value per push; stores whose branch
+// binds the target's name (`G = match o { Some(G) => G, .. }`, `h = { let h
+// = mk(i)  h }`, the `if` form on a global) leaked one value per store.
+use std::option::{Option, Some, None}
+
+struct Q {
+    s: str,
+    xs: [i64],
+}
+
+struct H {
+    q: Q,
+    n: i64,
+}
+
+let mut G = Q { s: "g0", xs: [0] }
+
+fn mk(i: i64) -> Q {
+    return Q { s: "m", xs: [i, i] }
+}
+
+fn pushed(i: i64) -> i64 {
+    let h = H { q: mk(5), n: 1 }
+    let mut qs: [Q] = []
+    qs = push(qs, {
+        let a = i
+        if a >= 0 { h.q } else { mk(2) }
+    })
+    qs = push(qs, {
+        let a = i
+        match a {
+            0 => h.q,
+            _ => mk(3),
+        }
+    })
+    qs[0].xs[0] = 3
+    return len(qs[0].s) + qs[0].xs[0] + qs[1].xs[0] + h.q.xs[0]
+}
+
+fn shadowed(i: i64) -> i64 {
+    let o: Option<Q> = Some(mk(i))
+    G = match o {
+        Some(G) => G,
+        None() => mk(0),
+    }
+    let a = G.xs[0]
+    G = if i >= 0 {
+        let G = mk(i + 1)
+        G
+    } else {
+        mk(0)
+    }
+    let b = G.xs[0]
+    G = {
+        let G = mk(i + 2)
+        G
+    }
+    let c = G.xs[0]
+    let mut h = mk(0)
+    h = {
+        let h = mk(i + 3)
+        h
+    }
+    h.xs[0] = h.xs[0] + 1
+    return a + b + c + h.xs[0]
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        total = total + pushed(n) + shadowed(n)
+        n = n + 1
+    }
+    println(total)
+}

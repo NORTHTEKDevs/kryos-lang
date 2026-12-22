@@ -1,0 +1,23 @@
+// 1.4.1 verifier round 44 (V44-1): an unannotated parameter fed a generic
+// function's type parameter (`f(u)` in `g<U>`) and LATER a concrete value
+// (`f(2)` in `k`) was not rejected: the later call bound `U` to i64 before the
+// end-of-check judgment, and `g("hey")` printed an address. Every point of the
+// check counts, not only the final state.
+// expect-check: E0100
+fn f(p) -> str {
+    return to_string(p)
+}
+
+fn g<U>(u: U) -> str {
+    return f(u)
+}
+
+fn k() -> str {
+    return f(2)
+}
+
+fn main() {
+    println(g("hey"))
+    println(g([1, 2]))
+    println(k())
+}

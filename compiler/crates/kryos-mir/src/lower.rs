@@ -10103,6 +10103,32 @@ fn named_place_ty(ctx: &LoweringContext, e: &ast::Expr) -> Option<MirType> {
 }
 
 fn share_temp_read_tail(ctx: &mut LoweringContext, tail: &ast::Expr, result: LocalId, partial_before: &HashSet<u32>) {
+    // 1.4.1 verifier round 44 (V44-3): a match arm that is a block ending in a
+    // read of a place the block does not declare (`Some(x) => { x.q }`) is
+    // the same read as the bare arm `Some(x) => x.q`: the slot takes its own
+    // reference. The block's value lowering does not share it, so the slot
+    // aliased the payload's field and its consumer (a call argument) freed it
+    // twice. A root the block declares is moved out by the block itself.
+    if let ast::Expr::Block { block, .. } = tail {
+        if let Some(ast::Stmt::Expr { expr, .. }) = block.stmts.last() {
+            let outer_root = vcopy_place_root(expr).is_some_and(|r| {
+                !block.stmts.iter().any(|s| match s {
+                    ast::Stmt::Let { name, pattern, .. } => {
+                        name == r || pattern.as_ref().is_some_and(|p| pattern_binds(p, r))
+                    }
+                    _ => false,
+                })
+            });
+            // A closure field is already retained by the block's own lowering.
+            if outer_root
+                && matches!(expr, ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. })
+                && !matches!(infer_expr_type(ctx, expr), MirType::Function { .. })
+            {
+                share_temp_read_tail(ctx, expr, result, partial_before);
+            }
+        }
+        return;
+    }
     let ty = ctx.locals.iter().find(|l| l.id == result).map(|l| l.ty.clone()).unwrap_or(MirType::I64);
     // A closure field of a NAMED place too (`hs[0].f`, `h.f`): the slot
     // aliased a closure the struct's drop or overwrite released.
@@ -12619,7 +12645,21 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                         ctx.partial_moved_locals.remove(&id);
                                     }
                                 }
+                                // 1.4.1 verifier round 44 (V44-5): `G = match o {
+                                // Some(G) => G, None() => mk(0) }` (a branch binding
+                                // the global's name, so not rewritten per branch):
+                                // the struct / enum join slot every path filled with
+                                // a value of its own moves in, as for a local
+                                // (`r = if c { q } else { P { .. } }`). Shared, the
+                                // slot's reference was orphaned: one per store.
+                                let owned_agg_slot = owned_global
+                                    && matches!(value, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
+                                    && matches!(&rvalue, RValue::Use(Operand::Local(src))
+                                        if ctx.locals.iter().any(|l| l.id == *src && l.name.is_none()
+                                            && ((is_owned_struct_ty(ctx, &l.ty) && struct_value_owned(ctx, value))
+                                                || (is_owned_enum_ty(ctx, &l.ty) && fresh_branch_value(ctx, value)))));
                                 let share_global_new = owned_global
+                                    && !owned_agg_slot
                                     && (owns_read
                                         || matches!(value, ast::Expr::Identifier { name: vn, .. }
                                             if visible_local(ctx, vn).is_some()
@@ -13109,6 +13149,38 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     }
                                     _ => false,
                                 };
+                            // 1.4.1 verifier round 44 (V44-5): `h = { let h = mk(i)  h }`
+                            // (a block whose `let` shadows the target, so it is not
+                            // rewritten into `{ ..; h = v }`): the block MOVED its own
+                            // local into the value (take_tail_identifier marked it
+                            // dropped), so the target takes that reference over.
+                            // Shared as a named place, the moved local's reference
+                            // was orphaned: one value per assignment.
+                            let moved_block_local = owned_agg_dest
+                                && match (&rvalue, value) {
+                                    // `{ let h = ..  h }` whose tail became the value copy
+                                    // `__kryos_vcopy_T(h)` (vcopy_stored_value): the copy
+                                    // is a fresh sole reference, so it moves in too.
+                                    (RValue::Use(Operand::Local(src)), ast::Expr::Block { .. })
+                                        if *src != dest
+                                            && ctx.locals.iter().any(|l| l.id == *src && l.name.is_none())
+                                            && ctx.current_instructions.iter().rev().find_map(|i| match i {
+                                                Instruction::Assign { dest: d, value: v } if d == src => Some(v),
+                                                _ => None,
+                                            })
+                                            .is_some_and(|v| matches!(v, RValue::Call { func, .. } if func.starts_with("__kryos_vcopy_"))) =>
+                                    {
+                                        true
+                                    }
+                                    (RValue::Use(Operand::Local(src)), ast::Expr::Block { block, .. }) if *src != dest => {
+                                        matches!(block.stmts.last(), Some(ast::Stmt::Expr { expr: ast::Expr::Identifier { name, .. }, .. })
+                                            if block.stmts.iter().any(|s| matches!(s, ast::Stmt::Let { name: n, pattern: None, .. } if n == name))
+                                                && ctx.locals.iter().any(|l| l.id == *src && l.name.as_deref() == Some(name.as_str())))
+                                            && ctx.dropped_locals.contains(&src.0)
+                                    }
+                                    _ => false,
+                                };
+                            let owned_slot_src = owned_slot_src || moved_block_local;
                             let share_new = owned_agg_dest
                                 && !owned_slot_src
                                 && (owns_read
@@ -21381,6 +21453,17 @@ fn block_tail_let_type(ctx: &mut LoweringContext, block: &ast::Block) -> Option<
     if !has_let {
         return Some(infer_expr_type(ctx, tail_expr));
     }
+    let mark = overlay_block_lets(ctx, &block.stmts[..block.stmts.len() - 1]);
+    let result = infer_expr_type(ctx, tail_expr);
+    ctx.locals.truncate(mark);
+    Some(result)
+}
+
+/// Push the `let`s of `stmts` as synthetic locals (typed from their
+/// annotation or value) so a pre-lowering type query over the block's tail
+/// sees the block's own bindings, not an outer one of the same name. Returns
+/// the mark to `truncate` back to.
+fn overlay_block_lets(ctx: &mut LoweringContext, stmts: &[ast::Stmt]) -> usize {
     // 1.4.1 verifier round 43 (V43-6): a destructuring `let (h, k) = ..` binds
     // block-locals too. Skipping it typed a tail `h` as an OUTER `h` of another
     // type (a deep copy of the wrong struct: segfault, LLVM type mismatch).
@@ -21413,7 +21496,7 @@ fn block_tail_let_type(ctx: &mut LoweringContext, block: &ast::Block) -> Option<
     // by NAME (reverse scan), so the synthetic id is irrelevant; truncated off
     // afterward so nothing leaks into the real local table.
     let mark = ctx.locals.len();
-    for st in &block.stmts[..block.stmts.len() - 1] {
+    for st in stmts {
         if let ast::Stmt::Let { ty, value, pattern: Some(p), .. } = st {
             let t = match (ty, value) {
                 (Some(te), _) => lower_type_expr(te),
@@ -21444,9 +21527,7 @@ fn block_tail_let_type(ctx: &mut LoweringContext, block: &ast::Block) -> Option<
             });
         }
     }
-    let result = infer_expr_type(ctx, tail_expr);
-    ctx.locals.truncate(mark);
-    Some(result)
+    mark
 }
 
 /// The value type of an if-expression: the first branch that produces a value,
@@ -24796,6 +24877,27 @@ fn vcopy_stored_value(ctx: &mut LoweringContext, e: &ast::Expr, force: bool) -> 
             // A plain block ending in a place already owns its value; copying
             // that tail too leaked one reference per store (matrix rows
             // oc_leak_block_arg, ob_block_global).
+            // 1.4.1 verifier round 44: a block ending in a place rooted at a
+            // name it declares itself (`h = { let h = mk(i)  h }` with `h`
+            // written later) is copied INSIDE the block. Copied as a whole,
+            // the copy's argument was the block's moved local, which nothing
+            // released (one value per store).
+            if let ast::Expr::Block { block: b, span } = e {
+                if let Some((ast::Stmt::Expr { expr: t, span: ts }, rest)) = b.stmts.split_last() {
+                    let declared = vcopy_place_root(t).is_some_and(|r| {
+                        rest.iter().any(|s| matches!(s, ast::Stmt::Let { name, pattern, .. }
+                            if name == r || pattern.as_ref().is_some_and(|p| pattern_binds(p, r))))
+                    });
+                    if declared {
+                        let mark = overlay_block_lets(ctx, rest);
+                        let copied = vcopy_wrap(ctx, t.clone(), &ty);
+                        ctx.locals.truncate(mark);
+                        let mut stmts = rest.to_vec();
+                        stmts.push(ast::Stmt::Expr { expr: copied, span: *ts });
+                        return Some(ast::Expr::Block { block: ast::Block { stmts, span: b.span }, span: *span });
+                    }
+                }
+            }
             if vcopy_block_place_tail(e) {
                 return Some(vcopy_wrap(ctx, e.clone(), &ty));
             }
@@ -24837,6 +24939,17 @@ fn vcopy_stored_value(ctx: &mut LoweringContext, e: &ast::Expr, force: bool) -> 
         }
         fn block(ctx: &mut LoweringContext, b: &ast::Block, force: bool) -> Option<ast::Block> {
             let (last, rest) = b.stmts.split_last()?;
+            // 1.4.1 verifier round 44 (V44-2): the tail's components are typed
+            // with the block's own `let`s in scope. `{ let h = 5  H { n: h } }`
+            // beside an outer `h: H` deep-copied the integer 5 as an `H`.
+            let mark = overlay_block_lets(ctx, rest);
+            let new_last = block_last(ctx, last, force);
+            ctx.locals.truncate(mark);
+            let mut stmts = rest.to_vec();
+            stmts.push(new_last?);
+            Some(ast::Block { stmts, span: b.span })
+        }
+        fn block_last(ctx: &mut LoweringContext, last: &ast::Stmt, force: bool) -> Option<ast::Stmt> {
             let new_last = match last {
                 ast::Stmt::Expr { expr, span } => ast::Stmt::Expr { expr: tail(ctx, expr, force)?, span: *span },
                 ast::Stmt::If { condition, then_block, elif_clauses, else_block, span } => {
@@ -24867,9 +24980,7 @@ fn vcopy_stored_value(ctx: &mut LoweringContext, e: &ast::Expr, force: bool) -> 
                 }
                 _ => return None,
             };
-            let mut stmts = rest.to_vec();
-            stmts.push(new_last);
-            Some(ast::Block { stmts, span: b.span })
+            Some(new_last)
         }
         match e {
             ast::Expr::IfExpr { condition, then_branch, else_branch, span } => {
@@ -26333,8 +26444,23 @@ fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand
             if let RValue::Call { ref func, ref args } = rvalue {
                 consume_call_args(ctx, temp, func, args);
             }
-            let fresh_branch = matches!(rvalue, RValue::Use(Operand::Local(_)))
-                && matches!(expr, ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. });
+            // 1.4.1 verifier round 44 (V44-4): a block whose value is an `if` /
+            // `match` (`{ let a = i  if a >= 0 { h.q } else { mk(2) } }`) hands
+            // back that join slot: the same owned temporary as the bare branch.
+            // Missed, its copy (`push(qs, { .. })`'s `__kryos_vcopy_Q(..)`
+            // argument) was never released: one value leaked per store.
+            fn branch_valued(e: &ast::Expr) -> bool {
+                match e {
+                    ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. } => true,
+                    ast::Expr::Block { block, .. } => match block.stmts.last() {
+                        Some(ast::Stmt::Expr { expr, .. }) => branch_valued(expr),
+                        Some(s @ ast::Stmt::If { .. }) => s.as_value_if_expr().is_some(),
+                        _ => false,
+                    },
+                    _ => false,
+                }
+            }
+            let fresh_branch = matches!(rvalue, RValue::Use(Operand::Local(_))) && branch_valued(expr);
             let slot = match &rvalue {
                 RValue::Use(Operand::Local(s)) if fresh_branch => Some(*s),
                 _ => None,

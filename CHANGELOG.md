@@ -566,6 +566,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     `global_closure_unannotated_from_generic`, `global_store_shadowed_branch`
     and `block_tail_tuple_pattern_shadow`, and by the ownership-matrix row
     `os_store_match_arm_place_tail`.
+- Verifier round 44:
+  - The round-43 E0100 for an unannotated parameter fed another function's
+    generic type parameter also holds when a later declaration calls the
+    same function with a concrete value (`f(u)` in `g<U>`, then `f(2)` in
+    `k`): the later call no longer hides it (`g("hey")` printed an address).
+    The round-40 pin `actor_untyped_narrow_msg` used that shape and now
+    sends each width through a closure.
+  - A block, `if` or `match` value whose tail names a local that a `let`
+    inside the block shadows, as a component of a literal or through a
+    branch, reads the inner binding.
+  - A `match` arm block whose tail is a place, passed as a call argument,
+    no longer double-frees or leaks.
+  - A struct stored into a local or global from a block whose tail became
+    a value copy is released once (it leaked one struct per store on JIT /
+    Cranelift).
+  - Pinned by `tests/zero_holes/unannotated_param_generic_then_concrete`,
+    `branch_literal_shadow_component` and `match_arm_block_place_call_arg`,
+    and by the ownership-matrix row `os_store_block_branch_shadow`.
 - Verifier round 37: the round-36 arm rule also covers an interpolated
   string as the arm body (`Red => "{name(Red)}"` read the parameter; the
   string's span now covers its braces) and a lambda inside the arm (a

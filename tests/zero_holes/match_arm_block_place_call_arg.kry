@@ -1,0 +1,50 @@
+// 1.4.1 verifier round 44 (V44-3): a match passed straight to a call whose
+// arm is a block ending in a place (`Some(x) => { x.q }`) handed the call a
+// bare alias of the payload's field, which the call's argument release then
+// freed: a double free, and the source read back emptied (len 0, not 2). The
+// bare arm `Some(x) => x.q` was already right.
+// expect-out: 4 | 2 | 4 | 2
+use std::option::{Option, Some, None}
+
+struct Q {
+    s: str,
+    xs: [i64],
+}
+
+struct H {
+    q: Q,
+    n: i64,
+}
+
+fn mk(i: i64) -> Q {
+    return Q { s: "m" + to_string(i), xs: [i, i] }
+}
+
+fn sink(q: Q) -> i64 {
+    return len(q.s) + len(q.xs)
+}
+
+fn main() {
+    let o: Option<H> = Some(H { q: mk(3), n: 2 })
+    let a = sink(match o {
+        Some(x) => {
+            let t = 1
+            x.q
+        },
+        None() => mk(0),
+    })
+    println(a)
+    match o {
+        Some(x) => println(len(x.q.xs)),
+        None() => println("none"),
+    }
+    let b = sink(match o {
+        Some(x) => { x.q },
+        None() => mk(0),
+    })
+    println(b)
+    match o {
+        Some(x) => println(len(x.q.xs)),
+        None() => println("none"),
+    }
+}
