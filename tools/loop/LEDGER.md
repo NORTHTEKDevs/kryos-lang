@@ -17410,3 +17410,79 @@ cargo test 1198/0; ownership matrix 393 rows x 3 legs PASS; clippy
 Pins: tests/zero_holes/uninit_let_shadow_field_tail; matrix row
 ob_block_tail_r46 (202500).
 Clean-round counter: 0 (round 46 had findings). Next: verifier round 47.
+
+## 2026-12-22 - Verifier round 47 (fix commit a9a45571)
+
+Verifier (opus, brief K/verify47/brief.md, report K/verify47/report.md)
+against 54cffecc: 1 CRITICAL + 1 HIGH + 7 MEDIUM, all pre-existing, none
+a regression of round 46. All nine reproduced before fixing.
+
+- V47-1 CRITICAL UAF (LLVM): generic `G<T> { o: Option<T> }` literal in a
+  generic body typed G<i64>. Fix: extract_param_binding matches a generic
+  struct / enum field against the instance's mono args.
+- V47-2 HIGH aliasing: array local, or another state field by bare name
+  (`ys = sxs`), stored into actor state was shared. Fix: actor state
+  store vcopies an array read out of a place / state root.
+- V47-3 MEDIUM leak (JIT/CL): elif / nested-if branch value is a nested
+  block. Fix: flatten_tail_blocks flattens a block whose tail is an `if`.
+- V47-4 MEDIUM leak: `HR { r: Ok(mk(i)) }`. Fix: retype_fresh_generic_variant
+  at struct literal fields.
+- V47-5 MEDIUM leak: `sinkr({ let r: Result<Q,str> = Ok(..)  r })`. Fix:
+  lower_expr_to_operand gives a template-typed temp the instance type of
+  the local the rvalue uses.
+- V47-6 MEDIUM leak: `WS { t: w }`. Fix: strip_escaping_tuple_drops treats
+  a struct literal field like a tuple literal element.
+- V47-7 MEDIUM leak: uninit `let mut y` yielded by an if-branch argument.
+  Fix: block_owned counts it owned when all assignments are top-level and
+  owned, and none nested.
+- V47-8 MEDIUM leak: `t.1 = 5` on a tuple actor state field. Fix: the
+  actor$t write-back temp is a vcopy of the state tuple (owned, dropped).
+- V47-9 MEDIUM leak: `t.0.xs = push(t.0.xs, v)` on a local tuple. Fix:
+  eval_order_hoist skips a same-place builtin push on a local-rooted
+  array place whose pushed value leaves the place alone.
+
+RED -> GREEN evidence (K/verify47):
+- d3.kry (V47-1): LL `ok 80` -> bad 0 on 3 backends, balanced 100/200.
+- p2.kry (V47-2): 15540 / 20760 -> 950 at N=20, constant 3-array actor
+  residual.
+- x1 (V47-3), r4 lit/err/str (V47-4): growth -> balanced, diag 0.
+- x3 (V47-5): box 200/400 live at N=100/200 -> 0, arr/str balanced.
+- t2 (V47-6), x5 (V47-7): growth -> balanced on 3 backends.
+- x7 (V47-8): arr 704/501, box 101/201 -> constant 1 live tuple (state).
+- x8b tuple (V47-9): jit arr 641/601 at N=40 -> 361/361; struct modes
+  unchanged and balanced.
+- Pins generic_struct_enum_field_infer, actor_state_array_local_copy
+  PASS x 3; matrix ob_r47 (143790) PASS x 3 legs.
+- Sweep verify46/regall.sh: 559 lines, growth.awk 0 GROWTH / VALDIFF /
+  DIAG; s1 is the recorded invalid struct-pattern-let shape (round 46).
+
+Failed attempts:
+- V47-4 first try admitted generic variant temps as str-temp-drop
+  candidates by enum name: no effect, because at that pass the temp is
+  still the template type (traced with a debug build). Replaced by the
+  retype at struct literal fields.
+
+Rulings:
+- Ruling: retype a fresh generic variant at a struct literal field to the
+  field's instance type - the same rule already used at call args and
+  container stores - cost if wrong: a field whose declared instance
+  differs from the variant's real payload type (checker rejects that).
+- Ruling: actor state is treated as a global holder for array stores
+  (copy on store from a place or a state root) - matches gotcha 23's
+  value-copy rule for mutable globals - cost if wrong: one extra array
+  copy per store.
+- Ruling: an uninit `let` counts as owning its value only when every
+  assignment is a top-level `y = <owned>` with none nested - cost if
+  wrong: a leak on a nested-assignment shape (conservative direction).
+- Ruling: a struct literal field sharing a tuple right before the literal
+  is not an escape - same rule as tuple/array/map literals - cost if
+  wrong: a double free on a struct-field tuple shape, covered by t2 and
+  ob_r47.
+- Ruling: `t.0.xs = push(t.0.xs, v)` lowers as the bare push only when
+  the pushed value does not write the place's names - otherwise the
+  eval-order hoist still runs - cost if wrong: an evaluation-order
+  difference when the second argument writes the place.
+- Ruling: the tuple actor-state write-back temp is a value copy - one
+  extra copy per nested write - cost if wrong: performance only.
+
+Gate b77: 34 gates rc=0 + ALLDONE; zero_holes 1190 PASS 0 FAIL; cargo test 1198 passed 0 failed; ownership matrix 394 rows x 3 legs PASS; clippy -D warnings rc=0; lint 0 findings.
