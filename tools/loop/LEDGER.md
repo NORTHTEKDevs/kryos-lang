@@ -17344,3 +17344,69 @@ Rulings:
   the copy helper treats every pattern binding as block-declared - cost if
   wrong: an extra copy, not a free.
 Clean-round counter: 0 (round 45 not clean). Next: verifier round 46.
+
+## 2026-12-22 - Verifier round 46 (fix commit 54cffecc)
+
+Verifier (opus, brief K/verify46/brief.md, report K/verify46/report.md)
+against 52d16e60: 4 MEDIUM + 1 LOW, none a regression of round 45. All
+five reproduced before fixing.
+
+- V46-1 MEDIUM leak: `let o = { let z = Some(mk(i))  z }`. Fix: Let
+  `Use(Local)` arm takes over an owned enum the block moved out
+  (block_value_is_owned) instead of sharing it again.
+- V46-2 MEDIUM leak: block tail = enum field of a block-declared local
+  (arg / let / push / arm). Fix: block_local_place_tail_rw rebinds the
+  tail to `__kry_bt` inside the block; Let values use the enum-only form.
+- V46-3 MEDIUM leak (JIT/CL): `if` branch value is a nested block. Fix:
+  flatten_tail_blocks also flattens IfExpr branches.
+- V46-4 MEDIUM leak: tuple local stored into actor state. Fix: state store
+  vcopies the named local directly; strip_escaping_tuple_drops treats a
+  `__kryos_vcopy_*` call as a borrow, not an escape.
+- V46-5 LOW ICE: uninit block-local `let mut x` shadowing outer `x` of
+  another struct, tail `x.q`. Fix: check.rs records the type of an
+  uninitialized let (`None => pattern.is_none()`); overlay_block_lets
+  reads ctx.let_types for (None, None) lets.
+
+RED -> GREEN evidence (K/verify46/tmp):
+- i3.kry 13 modes x 3 backends: i3_base.log / i3_base2.log RED (nest_if,
+  opt_blk, opt_field, opt_field_let, opt_field_push, opt_field_arm,
+  opt_blk_alias, opt_field_twice grew) -> i3_fix1.log GREEN (5150 at
+  N=100, constant live counts, diag 0).
+- a4.kry 7 modes: a4_base.log RED (st/stb/st_reuse arr 604/401 at N=100)
+  -> a4_fix2.log GREEN (constant baseline arr 3, str 1, box 1).
+- u1/u3/u4: compile ICE -> 1510 on 3 backends.
+- Sweep regall.sh (11 probe files, all modes, N=20/40 + rbsum u1/u3/u4):
+  468 lines, 0 GROW / VALDIFF / DIAG / BUILDFAIL.
+
+Failed attempts (kept for the record):
+- V46-4 strip-only vcopy exemption changed nothing: the actor store first
+  copied `w` into a plain temp (`_5 = _4`), which itself counted as the
+  escape. Needed the direct-local vcopy too; both changes kept.
+- V46-5 overlay-only change still ICEd: the checker never recorded
+  uninit let types, so MIR typed the inner x as i64. Needed check.rs.
+
+Rulings:
+- Ruling: enum block tails are rebound to a hidden block local
+  `__kry_bt` - reuses the existing, balanced let-share + block-tail-move
+  path instead of a new drop rule - cost if wrong: a leak or double free
+  on an enum-tail shape the matrix does not cover (verifier round 47
+  attacks it).
+- Ruling: flattening `if` branch blocks preserves semantics - only
+  scoping of block-local lets changes, and each branch is flattened with
+  the same routine already used for plain blocks (round 45) - cost if
+  wrong: a shadowing difference inside an if branch.
+- Ruling: recording uninit let types in the checker is a typing-record
+  change, not a semantic one - the program was already accepted by
+  `kryos check`; MIR now sees the type the checker inferred - cost if
+  wrong: a generic body whose uninit let resolves differently per
+  instantiation (overlay substitutes active generic bindings).
+- Ruling: `__kryos_vcopy_*` calls borrow their argument - they deep-copy
+  and never retain the source - cost if wrong: a tuple drop stripped
+  where it should not be (double free), covered by the a4 matrix.
+
+Gate b76 (K/b76): 34 gates rc=0 + ALLDONE; zero_holes 1188 PASS 0 FAIL;
+cargo test 1198/0; ownership matrix 393 rows x 3 legs PASS; clippy
+-D warnings rc=0; lint 0 findings.
+Pins: tests/zero_holes/uninit_let_shadow_field_tail; matrix row
+ob_block_tail_r46 (202500).
+Clean-round counter: 0 (round 46 had findings). Next: verifier round 47.
