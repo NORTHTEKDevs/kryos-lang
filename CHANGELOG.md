@@ -598,6 +598,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     (`Some(x) => x, None() => mk(0)`) passed to a call releases the payload.
   - Pinned by `tests/zero_holes/arm_tuple_destructure_place_tail` and the
     ownership-matrix row `ob_block_tail_r45`.
+- Verifier round 46:
+  - `let o = { let z = Some(mk(i))  z }` no longer leaks the payload.
+  - A block whose value is an enum field of a local it declares
+    (`sinko({ let h = HO { o: Some(mk(i)) }  h.o })`, as an argument, a
+    `let`, a pushed value or a `match` arm) releases that local.
+  - An `if` branch whose value is a nested block no longer leaks on JIT /
+    Cranelift.
+  - Storing a tuple local into an actor's state (`let w = (mk(i), i)
+    t = w`) no longer leaks it.
+  - An uninitialized block-local `let mut x` that shadows an outer `x` of
+    another type and yields `x.q` compiles on every backend (it passed
+    `kryos check` and failed to compile).
+  - Pinned by `tests/zero_holes/uninit_let_shadow_field_tail` and the
+    ownership-matrix row `ob_block_tail_r46`.
 - Verifier round 37: the round-36 arm rule also covers an interpolated
   string as the arm body (`Red => "{name(Red)}"` read the parameter; the
   string's span now covers its braces) and a lambda inside the arm (a

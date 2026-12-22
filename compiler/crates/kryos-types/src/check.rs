@@ -8318,6 +8318,11 @@ impl TypeChecker {
                         // bits (silent miscompile).
                         Some(Expr::MapLiteral { entries, .. }) => entries.is_empty(),
                         Some(Expr::Block { .. }) => true,
+                        // V46-5: an uninitialized `let mut x` (typed by a later
+                        // assignment). The MIR defaulted it to i64, so `x.q`
+                        // was an ICE, and a block tail naming it resolved to an
+                        // outer `x` of another type.
+                        None => pattern.is_none(),
                         _ => false,
                     };
                     if record {

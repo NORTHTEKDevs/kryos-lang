@@ -7379,7 +7379,8 @@ fn lower_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
     // lowered with that tail flattened (flatten_tail_blocks).
     match stmt {
         ast::Stmt::Let { name, mutable, ty, value: Some(v), pattern, span } => {
-            if let Some(flat) = flatten_tail_blocks(v) {
+            // V46-2: also an enum field of a block-declared local as the tail.
+            if let Some(flat) = flatten_tail_blocks(v).or_else(|| block_local_place_tail_rw(ctx, v, true)) {
                 let rw = ast::Stmt::Let {
                     name: name.clone(),
                     mutable: *mutable,
@@ -10279,6 +10280,25 @@ fn pattern_binds(p: &ast::Pattern, name: &str) -> bool {
 /// inner block was never released as a call argument, and a `let` kept an
 /// extra copy). None when `e` has no such tail.
 fn flatten_tail_blocks(e: &ast::Expr) -> Option<ast::Expr> {
+    // V46-3: an `if` value's branches are blocks too
+    // (`sink(if c { { let y = mkh(i)  y.q } } else { .. })` leaked).
+    if let ast::Expr::IfExpr { condition, then_branch, else_branch, span } = e {
+        let fb = |b: &ast::Block| match flatten_tail_blocks(&ast::Expr::Block { block: b.clone(), span: b.span }) {
+            Some(ast::Expr::Block { block, .. }) => Some(block),
+            _ => None,
+        };
+        let t = fb(then_branch);
+        let el = else_branch.as_ref().and_then(fb);
+        if t.is_none() && el.is_none() {
+            return None;
+        }
+        return Some(ast::Expr::IfExpr {
+            condition: condition.clone(),
+            then_branch: t.unwrap_or_else(|| then_branch.clone()),
+            else_branch: el.or_else(|| else_branch.clone()),
+            span: *span,
+        });
+    }
     let ast::Expr::Block { block: b, span } = e else { return None };
     let Some((ast::Stmt::Expr { expr: inner @ ast::Expr::Block { .. }, .. }, rest)) = b.stmts.split_last() else {
         return None;
@@ -11042,7 +11062,10 @@ fn strip_escaping_tuple_drops(
             // returns or stores -- emit_tuple_clone / emit_value_share), and a
             // share takes its own owner: neither is an escape.
             if let Instruction::Assign { value: RValue::Call { func, .. }, .. } = inst {
-                if user_fns.contains(func.as_str()) || func == STRUCT_SHARE_FN {
+                // V46-4: a value copy (`__kryos_vcopy_*`, the actor state
+                // store's snapshot) reads its argument and builds its own: as
+                // an escape, `t = w` in a handler stripped `w`'s release.
+                if user_fns.contains(func.as_str()) || func == STRUCT_SHARE_FN || func.starts_with("__kryos_vcopy_") {
                     continue;
                 }
             }
@@ -12007,6 +12030,12 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 // one leaked tuple per execution.
                                 // Also any registered owned temp (a block value
                                 // naming an outer tuple / enum, OB-4).
+                                // V46-1: `let o = { let z = Some(mk(i))  z }`: the
+                                // block moved its own local out (never dropped),
+                                // so the binding takes that reference over; a
+                                // share left the local's own one unreleased.
+                                t if is_owned_enum_ty(ctx, t)
+                                    && value.as_ref().is_some_and(|v| block_value_is_owned(ctx, v, *src)) => {}
                                 t if (is_owned_tuple_ty(ctx, t) || is_owned_enum_ty(ctx, t))
                                     && ctx.locals.iter().any(|l| l.id == *src && l.name.is_none())
                                     && (ctx.own.owned_temps.contains(&src.0)
@@ -12547,8 +12576,17 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 _ => false,
                             };
                             if !fresh {
-                                let src = ctx.alloc_temp(field_ty.clone());
-                                ctx.emit(Instruction::Assign { dest: src, value: rvalue });
+                                // V46-4: copy a named local directly; through a
+                                // plain temp copy (`_5 = w`) a tuple counted as
+                                // escaped and lost its scope-end release.
+                                let src = match &rvalue {
+                                    RValue::Use(Operand::Local(l)) => *l,
+                                    _ => {
+                                        let s = ctx.alloc_temp(field_ty.clone());
+                                        ctx.emit(Instruction::Assign { dest: s, value: rvalue });
+                                        s
+                                    }
+                                };
                                 let was = ctx.vcopy_snapshot;
                                 ctx.vcopy_snapshot = true;
                                 let helper = ensure_vcopy_helper(ctx, &vcopy_norm(&field_ty));
@@ -21675,13 +21713,21 @@ fn overlay_block_lets(ctx: &mut LoweringContext, stmts: &[ast::Stmt]) -> usize {
             ty,
             value,
             pattern: None,
+            span,
             ..
         } = st
         {
             let t = match (ty, value) {
                 (Some(te), _) => lower_type_expr(te),
                 (None, Some(v)) => infer_expr_type(ctx, v),
-                (None, None) => continue,
+                // V46-5: an uninitialized `let mut x` takes the type the
+                // checker recorded, as its real lowering does. Skipped, a
+                // tail `x.q` resolved to an OUTER `x` of another struct (ICE).
+                (None, None) => match ctx.let_types.get(span).cloned() {
+                    Some(te) if ctx.active_generic_bindings.is_empty() => ctx.resolve_type(&te),
+                    Some(te) => ctx.resolve_type(&substitute_type_expr(&te, &ctx.active_generic_bindings)),
+                    None => continue,
+                },
             };
             ctx.locals.push(MirLocal {
                 id: LocalId(u32::MAX),
@@ -24996,6 +25042,12 @@ fn block_local_place_tail_copy(ctx: &mut LoweringContext, e: &ast::Expr) -> Opti
     if let Some(flat) = flatten_tail_blocks(e) {
         return Some(block_local_place_tail_copy(ctx, &flat).unwrap_or(flat));
     }
+    block_local_place_tail_rw(ctx, e, false)
+}
+
+/// The rewrite of block_local_place_tail_copy; `enum_only` keeps every other
+/// tail as it is (a `let` value: the binding already copies a struct tail).
+fn block_local_place_tail_rw(ctx: &mut LoweringContext, e: &ast::Expr, enum_only: bool) -> Option<ast::Expr> {
     let ast::Expr::Block { block: b, span } = e else { return None };
     let (ast::Stmt::Expr { expr: t, span: ts }, rest) = b.stmts.split_last()? else { return None };
     if !matches!(t, ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. }) {
@@ -25011,10 +25063,21 @@ fn block_local_place_tail_copy(ctx: &mut LoweringContext, e: &ast::Expr) -> Opti
     }
     let mark = overlay_block_lets(ctx, rest);
     let ty = infer_expr_type(ctx, t);
-    let copied = (vcopy_ty(ctx, &ty) && !matches!(ty, MirType::Function { .. })).then(|| vcopy_wrap(ctx, t.clone(), &ty));
+    let copied = (!enum_only && vcopy_ty(ctx, &ty) && !matches!(ty, MirType::Function { .. }))
+        .then(|| vcopy_wrap(ctx, t.clone(), &ty));
+    // V46-2: an enum has no value copy; bind the tail to a block local
+    // instead (`let` of a place shares it), so the tail moves that local out
+    // like `{ let z = ..  z }` and the declared root is dropped at the end.
+    let enum_tail = copied.is_none() && is_owned_enum_ty(ctx, &ty);
     ctx.locals.truncate(mark);
     let mut stmts = rest.to_vec();
-    stmts.push(ast::Stmt::Expr { expr: copied?, span: *ts });
+    if enum_tail {
+        let name = "__kry_bt".to_string();
+        stmts.push(ast::Stmt::Let { name: name.clone(), mutable: false, ty: None, value: Some(t.clone()), pattern: None, span: *ts });
+        stmts.push(ast::Stmt::Expr { expr: ast::Expr::Identifier { name, span: *ts }, span: *ts });
+    } else {
+        stmts.push(ast::Stmt::Expr { expr: copied?, span: *ts });
+    }
     Some(ast::Expr::Block { block: ast::Block { stmts, span: b.span }, span: *span })
 }
 
