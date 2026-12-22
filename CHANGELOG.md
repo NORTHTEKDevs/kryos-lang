@@ -598,6 +598,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     (`Some(x) => x, None() => mk(0)`) passed to a call releases the payload.
   - Pinned by `tests/zero_holes/arm_tuple_destructure_place_tail` and the
     ownership-matrix row `ob_block_tail_r45`.
+- Verifier round 48:
+  - A generic struct literal whose generic-enum field is built by a variant
+    that leaves part of its enum open (`RI { r: Ok(v) }` with
+    `RI<T> { r: Result<T, i64> }`, `RP { r: Err(v) }` with
+    `Result<str, T>`) is typed from the variant's argument (it was `RI<i64>`:
+    with `T` a struct or tuple LLVM read the payload back as zero and every
+    backend leaked it).
+  - A `match` whose subject is a block ending in its own generic-enum local
+    (`match { let e: E<Q> = ..  e } { .. }`) releases the payload and builds
+    on LLVM (it leaked one payload per match on JIT / Cranelift and failed to
+    build on LLVM).
 - Verifier round 47:
   - A generic struct literal whose field is a generic enum or struct of a
     type parameter (`let g = G { o: Some(v) }` with `G<T> { o: Option<T> }`)

@@ -19702,6 +19702,28 @@ fn lower_match(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast::Matc
                 },
             );
             if let Some(subj) = find_local_by_name(ctx, &ms) {
+                // V48-2: the synthesized `let` has no exported type, so a block
+                // subject whose value is its own generic local (`match { let e:
+                // E<Q> = ..  e } { .. }`) typed `__msubj` as the template `E`:
+                // the payload read erased to i64 (LLVM failed to build) and the
+                // drop released no payload. Take the moved local's instance type.
+                let src_ty = ctx.current_instructions.iter().rev().find_map(|i| match i {
+                    Instruction::Assign { dest, value: RValue::Use(Operand::Local(src)) } if *dest == subj => {
+                        ctx.locals.iter().find(|l| l.id == *src).map(|l| l.ty.clone())
+                    }
+                    _ => None,
+                });
+                let cur_ty = ctx.locals.iter().find(|l| l.id == subj).map(|l| l.ty.clone());
+                if let (Some(MirType::Enum(tn) | MirType::Struct(tn)), Some(st @ (MirType::Enum(inst) | MirType::Struct(inst)))) =
+                    (&cur_ty, &src_ty)
+                {
+                    if inst != tn && is_mono_instance_of(ctx, inst, tn) {
+                        let st = st.clone();
+                        if let Some(l) = ctx.locals.iter_mut().find(|l| l.id == subj) {
+                            l.ty = st;
+                        }
+                    }
+                }
                 let ident = ast::Expr::Identifier { name: ms, span: sspan };
                 let result = lower_match(ctx, &ident, arms);
                 // Reached only by fall-through: an arm that leaves the match marked the local in
@@ -34994,21 +35016,61 @@ fn resolve_struct_literal_name(
             template
                 .fields
                 .iter()
-                .find(|f| type_expr_mentions_param(&f.ty, gp))
-                .and_then(|f| {
+                .filter(|f| type_expr_mentions_param(&f.ty, gp))
+                .find_map(|f| {
                     field_exprs
                         .iter()
                         .find(|(fn_, _)| fn_ == &f.name)
-                        .and_then(|(_, fexpr)| {
-                            let inferred = infer_expr_type(ctx, fexpr);
-                            extract_param_binding(ctx, &f.ty, &inferred, gp)
-                        })
+                        .and_then(|(_, fexpr)| extract_param_binding_expr(ctx, &f.ty, fexpr, gp))
                 })
                 .or_else(|| ret_hint.as_ref().and_then(|args| args.get(idx).cloned()))
                 .unwrap_or(MirType::I64)
         })
         .collect();
     monomorphize_struct(ctx, name, &type_args)
+}
+
+/// V48-1: `extract_param_binding` from the field EXPRESSION. A generic variant
+/// that leaves one of its enum's params open (`Ok(v)` for `r: Result<T, i64>`)
+/// infers as the bare template, which carries no instance args, so `T` fell
+/// back to i64 and the literal was `GO<i64>` holding a struct payload (zeroed
+/// on LLVM, leaked everywhere). Bind through the constructor's own arguments
+/// instead: a payload typed as the enum's k-th param lines up with the field
+/// type's k-th argument (`Ok(T)` -> `Result<T, i64>`'s `T`).
+fn extract_param_binding_expr(
+    ctx: &mut LoweringContext,
+    field_ty: &ast::TypeExpr,
+    fexpr: &ast::Expr,
+    param: &str,
+) -> Option<MirType> {
+    let inferred = infer_expr_type(ctx, fexpr);
+    if let Some(b) = extract_param_binding(ctx, field_ty, &inferred, param) {
+        return Some(b);
+    }
+    let ast::TypeExpr::Generic { name, args: targs, .. } = field_ty else { return None };
+    let (vname, cargs) = match fexpr {
+        ast::Expr::FnCall { callee, args, .. } => match callee.as_ref() {
+            ast::Expr::Identifier { name, .. } => (name.as_str(), args),
+            _ => return None,
+        },
+        ast::Expr::MethodCall { object, method, args, .. }
+            if matches!(object.as_ref(), ast::Expr::Identifier { name: en, .. } if en == name) =>
+        {
+            (method.as_str(), args)
+        }
+        _ => return None,
+    };
+    let (enum_name, vidx) = find_enum_variant(ctx, vname)?;
+    if enum_name != *name {
+        return None;
+    }
+    let template = ctx.generic_enum_templates.get(name.as_str())?.clone();
+    let variant = template.variants.get(vidx as usize)?;
+    variant.fields.iter().zip(cargs.iter()).find_map(|(vf, arg)| {
+        let ast::TypeExpr::Simple { name: g, .. } = vf else { return None };
+        let k = template.generic_params.iter().position(|p| p == g)?;
+        extract_param_binding_expr(ctx, targs.get(k)?, arg, param)
+    })
 }
 
 /// Structurally extract the concrete binding for one generic param from an
