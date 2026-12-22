@@ -7375,6 +7375,30 @@ fn capvar_box_local(ctx: &mut LoweringContext, local: LocalId) {
 }
 
 fn lower_stmt(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
+    // V45-4: a `let` / assignment whose value is a block ending in a block is
+    // lowered with that tail flattened (flatten_tail_blocks).
+    match stmt {
+        ast::Stmt::Let { name, mutable, ty, value: Some(v), pattern, span } => {
+            if let Some(flat) = flatten_tail_blocks(v) {
+                let rw = ast::Stmt::Let {
+                    name: name.clone(),
+                    mutable: *mutable,
+                    ty: ty.clone(),
+                    value: Some(flat),
+                    pattern: pattern.clone(),
+                    span: *span,
+                };
+                return lower_stmt(ctx, &rw);
+            }
+        }
+        ast::Stmt::Assign { target, op, value, span } => {
+            if let Some(flat) = flatten_tail_blocks(value) {
+                let rw = ast::Stmt::Assign { target: target.clone(), op: *op, value: flat, span: *span };
+                return lower_stmt(ctx, &rw);
+            }
+        }
+        _ => {}
+    }
     let inst_mark = ctx.current_instructions.len();
     let block_mark = ctx.next_block;
     let locals_mark = ctx.locals.len();
@@ -10111,11 +10135,18 @@ fn share_temp_read_tail(ctx: &mut LoweringContext, tail: &ast::Expr, result: Loc
     // twice. A root the block declares is moved out by the block itself.
     if let ast::Expr::Block { block, .. } = tail {
         if let Some(ast::Stmt::Expr { expr, .. }) = block.stmts.last() {
+            // V45-1: a destructuring `let` that binds the root out of a named
+            // place (`let (x, k) = (x, 1)`, `let (y, k) = t`) aliases that
+            // place, so the root still counts as outer.
             let outer_root = vcopy_place_root(expr).is_some_and(|r| {
                 !block.stmts.iter().any(|s| match s {
-                    ast::Stmt::Let { name, pattern, .. } => {
-                        name == r || pattern.as_ref().is_some_and(|p| pattern_binds(p, r))
-                    }
+                    ast::Stmt::Let { name, pattern, value, .. } => match pattern {
+                        Some(p) => {
+                            pattern_binds(p, r)
+                                && !value.as_ref().is_some_and(|v| pattern_binds_from_place(p, v, r))
+                        }
+                        None => name == r,
+                    },
                     _ => false,
                 })
             });
@@ -10240,6 +10271,69 @@ fn pattern_binds(p: &ast::Pattern, name: &str) -> bool {
     }
 }
 
+/// 1.4.1 verifier round 45 (V45-4): `{ a  { b  t } }` -> `{ a  b  t }`. A block
+/// whose value is another block is the same value with one scope fewer:
+/// nothing follows the inner block, so its bindings see exactly what they saw
+/// and shadow nothing they did not. Every ownership rule reads a block's own
+/// tail, so the nested form slipped past them (the value moved out of the
+/// inner block was never released as a call argument, and a `let` kept an
+/// extra copy). None when `e` has no such tail.
+fn flatten_tail_blocks(e: &ast::Expr) -> Option<ast::Expr> {
+    let ast::Expr::Block { block: b, span } = e else { return None };
+    let Some((ast::Stmt::Expr { expr: inner @ ast::Expr::Block { .. }, .. }, rest)) = b.stmts.split_last() else {
+        return None;
+    };
+    let inner = flatten_tail_blocks(inner).unwrap_or_else(|| inner.clone());
+    let ast::Expr::Block { block: ib, .. } = inner else { return None };
+    let mut stmts = rest.to_vec();
+    stmts.extend(ib.stmts);
+    Some(ast::Expr::Block { block: ast::Block { stmts, span: b.span }, span: *span })
+}
+
+/// V45-2: is `src`, the lowered value of block `value`, a reference the block
+/// handed over -- its tail moved out a local it declares (`{ let q = mk(i)  q }`:
+/// the local is marked moved, never dropped), or its tail was the value copy
+/// `__kryos_vcopy_T(..)`? A holder storing it takes it over instead of copying
+/// it again (the actor state store snapshot-copied it and leaked the local).
+fn block_value_is_owned(ctx: &LoweringContext, value: &ast::Expr, src: LocalId) -> bool {
+    let ast::Expr::Block { block: b, .. } = value else { return false };
+    let vcopied = ctx
+        .current_instructions
+        .iter()
+        .rev()
+        .find_map(|i| match i {
+            Instruction::Assign { dest, value: v } if *dest == src => Some(v),
+            _ => None,
+        })
+        .is_some_and(|v| matches!(v, RValue::Call { func, .. } if func.starts_with("__kryos_vcopy_")));
+    if vcopied {
+        return true;
+    }
+    match b.stmts.split_last() {
+        Some((ast::Stmt::Expr { expr: ast::Expr::Identifier { name: tn, .. }, .. }, rest)) => {
+            rest.iter().any(|st| matches!(st, ast::Stmt::Let { name, pattern: None, .. } if name == tn))
+                && ctx.locals.iter().any(|l| l.id == src && l.name.as_deref() == Some(tn.as_str()))
+                && ctx.dropped_locals.contains(&src.0)
+        }
+        _ => false,
+    }
+}
+
+/// Does pattern `p`, matched against `init`, bind `name` out of a named place
+/// (`x`, `x.f`, `t[i]`)? A tuple literal is followed element by element; any
+/// other initializer counts as a place when it is one as a whole
+/// (`let (y, k) = t`). Such a binding aliases the place, it owns nothing.
+fn pattern_binds_from_place(p: &ast::Pattern, init: &ast::Expr, name: &str) -> bool {
+    match (p, init) {
+        (ast::Pattern::Tuple { elements: ps, .. }, ast::Expr::TupleLiteral { elements: es, .. })
+            if ps.len() == es.len() =>
+        {
+            ps.iter().zip(es).any(|(sp, se)| pattern_binds_from_place(sp, se, name))
+        }
+        _ => pattern_binds(p, name) && vcopy_place_root(init).is_some(),
+    }
+}
+
 /// A bare mutable-global name (no local of that name in view) holding an owned
 /// struct, read as an if / match branch value. The read is an alias of the
 /// slot's value, so the branch shares it into the hidden result slot exactly as
@@ -10267,6 +10361,65 @@ fn is_owned_global_value_ident(ctx: &LoweringContext, name: &str) -> bool {
 /// keeps the copy: a local or a param is moved or aliased into the slot (a
 /// takeover made `let mut r = if c { x } else { .. }  r.n = 1` change `x`),
 /// and a call can return a share of an existing struct.
+/// 1.4.1 verifier round 45 (V45-5): does every path of the lowered join slot
+/// `slot` hand it a reference of its own, judged from the emitted MIR? Each
+/// assignment to `slot` must be a user-function or copy call, or a local the
+/// same block shared (`kryos_struct_share`) and did not drop since. A match
+/// arm naming its own payload binding (`Some(x) => x`) is shared that way,
+/// though `struct_value_owned` counts it moved: as a call argument the slot's
+/// copy was never released (one struct per call).
+fn struct_slot_assigns_owned(ctx: &LoweringContext, slot: LocalId) -> bool {
+    fn owned_call(func: &str) -> bool {
+        !func.starts_with("kryos_")
+            && (!func.starts_with("__kryos_") || func.starts_with("__kryos_vcopy_") || func == "__kryos_struct_index_clone")
+    }
+    fn block_ok(insts: &[Instruction], slot: LocalId, seen: &mut bool) -> bool {
+        for (i, inst) in insts.iter().enumerate() {
+            let Instruction::Assign { dest, value } = inst else { continue };
+            if *dest != slot {
+                continue;
+            }
+            *seen = true;
+            let ok = match value {
+                RValue::Call { func, .. } => owned_call(func),
+                // A struct literal is a fresh value.
+                RValue::Struct { .. } => true,
+                // A local the block shared and did not drop since, or a
+                // temp holding a fresh call result (a block tail copied
+                // inside the block, block_local_place_tail_copy).
+                RValue::Use(Operand::Local(src)) => {
+                    let mut owned = false;
+                    for prev in &insts[..i] {
+                        match prev {
+                            Instruction::Assign { value: RValue::Call { func, args }, .. }
+                                if func == "kryos_struct_share"
+                                    && matches!(args.as_slice(), [Operand::Local(a)] if a == src) =>
+                            {
+                                owned = true
+                            }
+                            Instruction::Drop { local, .. } if local == src => owned = false,
+                            Instruction::Assign { dest: d, value: v } if d == src => {
+                                owned = matches!(v, RValue::Call { func, .. } if func.starts_with("__kryos_vcopy_"))
+                            }
+                            _ => {}
+                        }
+                    }
+                    owned
+                }
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+    let mut seen = false;
+    ctx.blocks.iter().all(|b| block_ok(&b.instructions, slot, &mut seen))
+        && block_ok(&ctx.current_instructions, slot, &mut seen)
+        && seen
+}
+
 fn struct_value_owned(ctx: &LoweringContext, e: &ast::Expr) -> bool {
     fn ident_owned(ctx: &LoweringContext, name: &str) -> bool {
         find_local_by_name(ctx, name).is_some_and(|l| ctx.env_owned_locals.contains(&l.0))
@@ -12389,6 +12542,7 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     global_use_is_fresh(ctx, *src)
                                         || (own::slot_fact(ctx, &Operand::Local(*src)) == Some(true)
                                             && own::is_owned_temp(ctx, &Operand::Local(*src)))
+                                        || block_value_is_owned(ctx, value, *src)
                                 }
                                 _ => false,
                             };
@@ -20950,6 +21104,11 @@ fn lower_match_arms(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast:
         let arm_block_mark = ctx.next_block;
         let arm_locals_mark = ctx.locals.len();
         let arm_partial_before = ctx.partial_moved_locals.clone();
+        // V45-3: an arm block ending in a field of its own local copies it
+        // inside the block (block_local_place_tail_copy), so the local is
+        // released and the slot takes a fresh copy.
+        let body_rw = block_local_place_tail_copy(ctx, body);
+        let body = body_rw.as_ref().unwrap_or(body);
         let arm_rvalue = lower_expr_to_rvalue(ctx, body);
         if let RValue::Use(op) = &arm_rvalue {
             retain_global_arm(ctx, body, op);
@@ -21061,6 +21220,11 @@ fn lower_match_arms(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast:
         let arm_block_mark = ctx.next_block;
         let arm_locals_mark = ctx.locals.len();
         let arm_partial_before = ctx.partial_moved_locals.clone();
+        // V45-3: an arm block ending in a field of its own local copies it
+        // inside the block (block_local_place_tail_copy), so the local is
+        // released and the slot takes a fresh copy.
+        let body_rw = block_local_place_tail_copy(ctx, body);
+        let body = body_rw.as_ref().unwrap_or(body);
         let arm_rvalue = lower_expr_to_rvalue(ctx, body);
         if let RValue::Use(op) = &arm_rvalue {
             retain_global_arm(ctx, body, op);
@@ -24820,6 +24984,40 @@ fn vcopy_block_place_tail(e: &ast::Expr) -> bool {
     }
 }
 
+/// 1.4.1 verifier round 45 (V45-3): a block used as an operand (a call
+/// argument) whose value is a field / element of a local it declares itself
+/// (`sink({ let x = mkh(i)  x.q })`) moved that part out and never released
+/// the local (nor the part: the callee borrows it). Rewrite it to copy the
+/// tail INSIDE the block, the store path's form (vcopy_stored_value), so the
+/// local is dropped at the block's end and the copy is an owned temporary.
+/// A root destructured out of a named place (`let (y, k) = (h, 1)`) counts
+/// too: the destructuring shares the place into `y`, which owns a reference.
+fn block_local_place_tail_copy(ctx: &mut LoweringContext, e: &ast::Expr) -> Option<ast::Expr> {
+    if let Some(flat) = flatten_tail_blocks(e) {
+        return Some(block_local_place_tail_copy(ctx, &flat).unwrap_or(flat));
+    }
+    let ast::Expr::Block { block: b, span } = e else { return None };
+    let (ast::Stmt::Expr { expr: t, span: ts }, rest) = b.stmts.split_last()? else { return None };
+    if !matches!(t, ast::Expr::FieldAccess { .. } | ast::Expr::IndexAccess { .. }) {
+        return None;
+    }
+    let r = vcopy_place_root(t)?;
+    let declared = rest.iter().any(|s| {
+        matches!(s, ast::Stmt::Let { name, pattern, .. }
+            if name == r || pattern.as_ref().is_some_and(|p| pattern_binds(p, r)))
+    });
+    if !declared {
+        return None;
+    }
+    let mark = overlay_block_lets(ctx, rest);
+    let ty = infer_expr_type(ctx, t);
+    let copied = (vcopy_ty(ctx, &ty) && !matches!(ty, MirType::Function { .. })).then(|| vcopy_wrap(ctx, t.clone(), &ty));
+    ctx.locals.truncate(mark);
+    let mut stmts = rest.to_vec();
+    stmts.push(ast::Stmt::Expr { expr: copied?, span: *ts });
+    Some(ast::Expr::Block { block: ast::Block { stmts, span: b.span }, span: *span })
+}
+
 /// A value stored INTO a holder: a container slot (`push(xs, v)`, `x.f = v`,
 /// `a[i] = v`, `m[k] = v`) or a component of a struct / tuple / array literal.
 /// A named place is copied when `force` (the holder is written through or
@@ -26420,10 +26618,14 @@ fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand
                     return owned;
                 }
             }
+            if let Some(copied) = block_local_place_tail_copy(ctx, expr) {
+                return lower_expr_to_operand(ctx, &copied);
+            }
             // Complex expression - lower to rvalue, store in temp.
             // Infer the type so the temp has the correct MIR type instead
             // of defaulting to I64 for everything.
             let inferred_ty = infer_expr_type(ctx, expr);
+            let rvalue_locals_mark = ctx.locals.len();
             let rvalue = lower_expr_to_rvalue(ctx, expr);
             let temp = ctx.alloc_temp(inferred_ty);
             // If this call's result is being embedded directly in a larger
@@ -26499,7 +26701,9 @@ fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand
             if fresh_branch && slot.is_some() {
                 let ty = ctx.locals.iter().find(|x| x.id == temp).map(|x| x.ty.clone());
                 let owned = match &ty {
-                    Some(t) if is_owned_struct_ty(ctx, t) => struct_value_owned(ctx, expr),
+                    Some(t) if is_owned_struct_ty(ctx, t) => {
+                        struct_value_owned(ctx, expr) || slot.is_some_and(|s| struct_slot_assigns_owned(ctx, s))
+                    }
                     Some(t) if is_owned_tuple_ty(ctx, t) || is_owned_enum_ty(ctx, t) => {
                         branch_value_is_fresh_in(expr, &ctx.enum_defs, &|x| is_value_read(ctx, x))
                     }
@@ -26528,6 +26732,48 @@ fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand
                     if own::slot_fact(ctx, &Operand::Local(s)) == Some(true) && own::is_owned_temp(ctx, &Operand::Local(s)) {
                         own::note_own(ctx, temp, own::Own::Owned);
                         ctx.own.owned_temps.insert(temp.0);
+                    }
+                    // V45-3: a block whose tail is the value copy
+                    // `__kryos_vcopy_T(..)` (block_local_place_tail_copy, the
+                    // store path's in-block copy) yields a fresh sole
+                    // reference: an owned temporary for every consumer. Left
+                    // borrowed, `push(qs, { let x = mkh(i)  x.q })` shared the
+                    // copy again and nothing released the copy's own one.
+                    let vcopied = matches!(expr, ast::Expr::Block { .. })
+                        && ctx.locals.iter().any(|l| l.id == s && l.name.is_none())
+                        && ctx.current_instructions.iter().rev().find_map(|i| match i {
+                            Instruction::Assign { dest: d, value: v } if *d == s => Some(v),
+                            _ => None,
+                        })
+                        .is_some_and(|v| matches!(v, RValue::Call { func, .. } if func.starts_with("__kryos_vcopy_")));
+                    // V45-4: likewise a block whose tail names a local it
+                    // declares (`{ let z = mk(i)  z }`, also after
+                    // flatten_tail_blocks): the local is moved out (never
+                    // dropped by the block), so the value is the block's.
+                    let moved_local = match expr {
+                        ast::Expr::Block { block: b, .. } => match b.stmts.split_last() {
+                            Some((ast::Stmt::Expr { expr: ast::Expr::Identifier { name: tn, .. }, .. }, rest)) => {
+                                // The block's own local (allocated while it
+                                // was lowered; an outer one of the same name
+                                // is older) must be marked moved, not dropped.
+                                rest.iter().any(|st| matches!(st, ast::Stmt::Let { name, pattern: None, .. } if name == tn))
+                                    && ctx.locals[rvalue_locals_mark.min(ctx.locals.len())..]
+                                        .iter()
+                                        .rev()
+                                        .find(|l| l.name.as_deref() == Some(tn.as_str()))
+                                        .is_some_and(|l| ctx.dropped_locals.contains(&l.id.0))
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    let vcopied = vcopied || moved_local;
+                    let ty = ctx.locals.iter().find(|x| x.id == temp).map(|x| x.ty.clone());
+                    if vcopied && ty.as_ref().is_some_and(|t| is_owned_value_ty(ctx, t)) {
+                        ctx.own.owned_temps.insert(temp.0);
+                        if matches!(ty, Some(MirType::Tuple(_))) {
+                            ctx.owned_tuple_old_reads.insert(temp.0);
+                        }
                     }
                 }
             }

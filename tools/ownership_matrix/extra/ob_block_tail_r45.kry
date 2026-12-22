@@ -1,0 +1,175 @@
+// 1.4.1 verifier round 45: block / arm values whose tail is rooted at a local
+// the block binds itself.
+// V45-1: an arm block rebinding the payload through a tuple destructure
+//   (`Some(x) => { let (x, k) = (x, 1)  x.q }`) passed to a call freed the
+//   payload's field under it on JIT / Cranelift (wrong value, heap corruption).
+// V45-2: `w.q = { let w = mk(i)  w }` and the actor-state store
+//   `q = { let q = mk(i)  q }` leaked one value per store.
+// V45-3: `sink({ let x = mkh(i)  x.q })` (also push, a literal field, an arm)
+//   never released the block's local.
+// V45-4: a block whose tail is another block leaked the moved-out value.
+// V45-5: `sinkh(match o { Some(x) => x, None() => mkh(0) })` leaked the payload.
+use std::option::{Option, Some, None}
+
+struct Q {
+    s: str,
+    xs: [i64],
+}
+
+struct H {
+    q: Q,
+    n: i64,
+}
+
+struct W {
+    q: Q,
+    n: i64,
+}
+
+fn mk(i: i64) -> Q {
+    return Q { s: "m" + to_string(i % 10), xs: [i, 1] }
+}
+
+fn mkh(i: i64) -> H {
+    return H { q: mk(i), n: 2 }
+}
+
+fn sink(q: Q) -> i64 {
+    return len(q.s) + len(q.xs)
+}
+
+fn sinkh(h: H) -> i64 {
+    return len(h.q.xs) + h.n
+}
+
+actor Act {
+    q: Q
+
+    fn st(self, i: i64, reply: i64) {
+        q = {
+            let q = mk(i)
+            q
+        }
+        send(reply, len(q.xs))
+    }
+}
+
+fn v1(i: i64) -> i64 {
+    let o: Option<H> = Some(mkh(i))
+    let a = sink(match o {
+        Some(x) => {
+            let (x, k) = (x, 1)
+            x.q
+        },
+        None() => mkh(0).q,
+    })
+    let t = (mkh(i), 1)
+    let b = sink(match o {
+        Some(x) => {
+            let (y, k) = t
+            y.q
+        },
+        None() => mkh(0).q,
+    })
+    let (z, w) = t
+    return match o {
+        Some(x) => a + b + len(x.q.xs) + len(z.q.s),
+        None() => 0,
+    }
+}
+
+fn v2(i: i64) -> i64 {
+    let mut w = W { q: mk(0), n: 0 }
+    w.q = {
+        let w = mk(i)
+        w
+    }
+    return len(w.q.xs)
+}
+
+fn v3(i: i64) -> i64 {
+    let a = sink({
+        let x = mkh(i)
+        x.q
+    })
+    let mut qs: [Q] = []
+    qs = push(qs, {
+        let x = mkh(i)
+        x.q
+    })
+    let w = W { q: {
+        let x = mkh(i)
+        x.q
+    }, n: 1 }
+    let o: Option<i64> = Some(i)
+    let b = sink(match o {
+        Some(y) => {
+            let x = mkh(y)
+            x.q
+        },
+        None() => mk(0),
+    })
+    let h = mkh(i)
+    let c = sink({
+        let (y, k) = (h, 1)
+        y.q
+    })
+    return a + b + c + len(qs[0].xs) + len(w.q.xs) + len(h.q.s)
+}
+
+fn v4(i: i64) -> i64 {
+    let a = sink({
+        let y = mk(i)
+        {
+            let z = mk(i + 1)
+            z
+        }
+    })
+    let v = {
+        let y = mk(i)
+        {
+            let z = mk(i + 2)
+            z
+        }
+    }
+    let z = mk(i + 3)
+    let b = sink({
+        let z = mk(i)
+        z
+    })
+    return a + b + len(v.xs) + len(z.s)
+}
+
+fn v5(i: i64) -> i64 {
+    let o: Option<H> = Some(mkh(i))
+    let a = sinkh(match o {
+        Some(x) => x,
+        None() => mkh(0),
+    })
+    let b = sinkh(match o {
+        Some(x) => {
+            let t = 1
+            x
+        },
+        None() => mkh(0),
+    })
+    return a + b
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let act = Act()
+    let ch = chan()
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        act.st(n, ch)
+        total = total + v1(n) + v2(n) + v3(n) + v4(n) + v5(n) + recv(ch)
+        n = n + 1
+    }
+    println(total)
+}

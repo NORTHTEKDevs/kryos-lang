@@ -584,6 +584,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Pinned by `tests/zero_holes/unannotated_param_generic_then_concrete`,
     `branch_literal_shadow_component` and `match_arm_block_place_call_arg`,
     and by the ownership-matrix row `os_store_block_branch_shadow`.
+- Verifier round 45:
+  - A `match` arm block that destructures a payload into a tuple pattern
+    (`let (x, k) = (x, 1)`) and yields a field of it no longer frees the
+    payload's field under the caller (wrong values on JIT / Cranelift).
+  - A block whose value is a field of a local it declares
+    (`sink({ let x = mk(i)  x.q })`, as an argument, a pushed value, a
+    literal field or a `match` arm) releases that local.
+  - A block whose tail is another block, and a block that yields its own
+    local into a field or an actor's state (`w.q = { let w = mk(i)  w }`),
+    no longer leak.
+  - A `match` whose arms join a payload binding and a fresh struct
+    (`Some(x) => x, None() => mk(0)`) passed to a call releases the payload.
+  - Pinned by `tests/zero_holes/arm_tuple_destructure_place_tail` and the
+    ownership-matrix row `ob_block_tail_r45`.
 - Verifier round 37: the round-36 arm rule also covers an interpolated
   string as the arm body (`Red => "{name(Red)}"` read the parameter; the
   string's span now covers its braces) and a lambda inside the arm (a
