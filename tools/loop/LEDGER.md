@@ -17486,3 +17486,51 @@ Rulings:
   extra copy per nested write - cost if wrong: performance only.
 
 Gate b77: 34 gates rc=0 + ALLDONE; zero_holes 1190 PASS 0 FAIL; cargo test 1198 passed 0 failed; ownership matrix 394 rows x 3 legs PASS; clippy -D warnings rc=0; lint 0 findings.
+
+## 2026-12-22 - Verifier round 48 (fix commit 13938344)
+
+Verifier (opus, brief K/verify48/brief.md, report K/verify48/report.md)
+against a9a45571: 2 defects, both pre-existing (incomplete round-47 fix /
+untouched path), neither a regression. Both reproduced before fixing
+(v1.kry: jit/cl `abc1 7`, ll ` 0`; MIR `let _4: GO___i64; // g`, `_3:
+Result___i64_i64`; e2.kry MIR `let _3: E; // __msubj_1`). Clean-round
+counter stays 0.
+
+- V48-1 CRITICAL (brief area-1 rule; wrong value on LLVM + leak per call):
+  `RI { r: Ok(v) }` / `RP { r: Err(v) }` in a generic body typed RI<i64>.
+  Root cause: infer_generic_variant_instance returns None when a variant
+  leaves an enum param open, so the field inferred as the template
+  `Result` and extract_param_binding found no instance args. Fix:
+  extract_param_binding_expr binds through the constructor's args
+  (FnCall `Ok(v)` and `Result.Ok(v)` forms); the literal tries every
+  field mentioning T (filter + find_map) before ret_hint.
+- V48-2 MEDIUM leak (JIT/CL) + LOW LLVM build failure: `match { let e:
+  E<Q> = ..  e } { .. }` typed __msubj as template E. Root cause: the
+  synthesized subject `let` has a zero-width span, so no exported type,
+  and infer_expr_type of the block cannot see the block's own local.
+  Fix: after the subject let, a template-typed __msubj assigned by a
+  plain move from an instance-typed local takes that instance type.
+  (Ordinary `let w = { .. e }` was already correct: exported type.)
+
+RED->GREEN evidence (post-fix build):
+- v1e rbsum 20/40: ll 0/0 + box/str growth -> 400/1210 all 3, balanced.
+- v1c rs/ri/rb/rp: ll ` 0` -> `abc2 7` all 3. a3 9 modes all agree (ok_t,
+  err_t, ok_p, err_p were ` 0` on ll). a1 13 modes: g2.awk no
+  GROWTH/VALDIFF, diag 0 x13 (gerrt ll 1210, was 0).
+- e2 rbsum 20/40: leak + ll build fail -> 190/780, balanced all 3; e4
+  (Option subject) balanced all 3, ll builds.
+- New pins generic_struct_result_field_infer, match_block_subject_generic_local
+  PASS x3; matrix ob_r47 + ob_r48 PASS x3; round-46/47 pins PASS x3.
+
+Rulings:
+- Ruling: the two new pin files were written while the fix build was
+  replacing the binary, so they were not run RED themselves - the RED
+  evidence is the verifier's executed output on the same shapes (v1, v1c,
+  a3, e2, e4) and my re-run of v1 before the fix - cost if wrong: a pin
+  that would have passed pre-fix; mitigated because ob_r48 and the pins
+  cover the exact shapes that printed ` 0` / failed to build.
+- Ruling: verifier's growth.awk could not parse modes.sh counters; its
+  g2.awk replacement is used from round 49 on (brief updated) - cost if
+  wrong: none, strictly stronger check.
+
+Gate b78: 34 rc=0 + ALLDONE; zero_holes 1192 PASS 0 FAIL; cargo test 1198 passed 0 failed; ownership matrix 395 rows x 3 legs PASS, 0 known red.
