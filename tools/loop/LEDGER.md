@@ -17534,3 +17534,71 @@ Rulings:
   wrong: none, strictly stronger check.
 
 Gate b78: 34 rc=0 + ALLDONE; zero_holes 1192 PASS 0 FAIL; cargo test 1198 passed 0 failed; ownership matrix 395 rows x 3 legs PASS, 0 known red.
+
+## 2026-12-22 - Verifier round 49 (fix commit d6906444)
+
+Verifier round 49 (opus, against 13938344) reproduced 8 defects; clean-round
+counter stays 0. All pre-existing shapes (none caused by round 48's diff, though
+V49-1's second free became reachable through the V48-2 retype).
+
+Findings and fixes:
+- V49-1 CRITICAL double free / UAF: match subject block `if c { e } else { f }`
+  over annotated generic-enum block locals. Root cause: overlay_block_lets used
+  lower_type_expr (template `E`), so the synthesized subject let copied the
+  if-result without a share and the temp was dropped under it
+  (MIR `_11 = _6; drop(_6)`). Fix: overlay uses ctx.resolve_type (with generic
+  substitution), like the real let. Also fixes V49-5.
+- V49-5 HIGH: `let w = { let b: Bx<Q> = ..  b }` false panic jit/cl, LLVM build
+  failure (`%Bx` vs `Bx___Q`). Same root cause as V49-1.
+- V49-2 CRITICAL (wrong value on LLVM + leak): `EA { xs: [], r: Ok(v) }` bound T
+  from the empty literal. Fix: empty []/{} fields are tried after the others.
+- V49-3 CRITICAL: `Two.L([v])` variant payload `[A]` did not bind. Fix:
+  subst_type_expr_params substitutes the enum's params into the variant field
+  type, then binds like any field.
+- V49-4 CRITICAL: `K2.X(v)` resolved X in K1 (find_enum_variant by bare name).
+  Fix: the variant is looked up in the field type's own enum template.
+- V49-6 MEDIUM leak: `Some(Err(v))` in a generic body stored into a struct
+  literal / passed as argument leaked Option + Result + payload per call.
+  Root cause (measured with a temporary KRYOS_DBG_TEMPDROP print, removed):
+  at statement end the temps were `Enum("Result")` and the half-mangled
+  `Enum("Option___Result")`, not owned, so never drop candidates. Fix:
+  retype_fresh_generic_variant accepts a half-mangled name of the same generic
+  enum (not itself shareable) and recurses into the variant's payload temps.
+- V49-7 MEDIUM leak: `return match r { Ok(e) => e, Err(n) => v }` with
+  `v: Option<P>` param wrapped the whole match in vcopy; the owned match
+  result was never released. Fix: branchy enum returns are copied tail by
+  tail (vcopy_wrap_tails, whose place wrap is now vcopy_wrap_deep: identical
+  for struct/tuple/array, copies enums too).
+- V49-8 LOW false rejection: struct literal inside a block in a match head
+  (E0102). Fix: parse_block and parse_map_or_block_expr clear
+  no_struct_literal inside the braces.
+
+RED -> GREEN evidence:
+- V49-1 reproduced by me before the fix build: rc=98 index panic on jit/cl/ll;
+  MIR `_11 = _6; drop(_6)` with no share. After: `7 3` on all 3, free-diag 0.
+- V49-2/3/4/5: verifier outputs (ll ` 0` / jit,cl `abc 7`; b1 panic / LLVM
+  build failure) are the RED evidence; after: correct values on all 3, diag 0;
+  c3 rbsum 20/40 balanced (str 43/43, 83/83, box_live 0), ll 240/890.
+- V49-6: s1 inf/ann leaked str 44/24 -> 84/44, box_live 60 -> 120 (jit) before;
+  after: str 84/84, box_live 0 on all 3; s2 someok/somesome/okerr/arg balanced.
+- V49-7: o3 reuse leaked str 84/44, box_live 80 (jit) before; after 84/84, 0.
+- V49-8: pin failed E0102 on all 3 after the first (parse_block-only) attempt;
+  passes after the parse_map_or_block_expr fix.
+- New pins PASS x3: block_tail_generic_local_instance,
+  generic_variant_compound_binding, match_subject_block_struct_literal.
+  Matrix ob_r47..ob_r49 PASS x3 (ob_r49 hand-computed 133450 matched).
+  Regression pins (rounds 47/48) PASS x3. Clippy -D warnings rc=0; lint 0 findings.
+
+Rulings:
+- Ruling: pins for V49-2..5 were not run RED themselves because the first fix
+  build was already replacing the binary; the RED evidence is my own V49-1
+  reproduction plus the verifier's saved outputs - costs: a pin that would
+  have passed before the fix would not be caught (mitigated: each pin's shape
+  is the verifier's failing repro).
+- Ruling: first attempts at V49-6 (widening the struct-literal temp-drop arm to
+  owned enums) and V49-7 (binding the match value to a hidden let) did not fix
+  the leaks and were reverted / replaced. The V49-8 parse_block reset was kept
+  (correct for statement blocks, insufficient alone: expression blocks go
+  through parse_map_or_block_expr, which now resets too) - costs: none.
+
+Gate b79: 34 rc=0 + ALLDONE; zero_holes 1195 PASS 0 FAIL; cargo test 1198 passed 0 failed; ownership matrix 396 rows x 3 legs PASS; clippy -D warnings rc=0; lint 0 findings.
