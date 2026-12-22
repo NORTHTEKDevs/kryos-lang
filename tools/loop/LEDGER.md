@@ -17290,3 +17290,57 @@ Rulings:
 Gate b74: 33/34 rc=0 + ALLDONE; cargo 1198/0; matrix 391x3 PASS 0 known red;
 zero_holes 1185 PASS 1 FAIL (actor_untyped_narrow_msg, fixed above). Clippy
 rc=0, lint 0 findings. Clean-round counter: 0.
+
+## 2026-12-21 - Verifier round 45 (commit 52d16e60)
+
+Verifier (opus, report K/verify45/report.md) on 997e529d: 1 CRITICAL + 4 MEDIUM,
+none a regression of round 44 (V45-1 = incomplete V44-3; V45-2..5 pre-existing).
+
+- V45-1 CRITICAL: arm block destructuring a payload (`let (x, k) = (x, 1)  x.q`)
+  as a call argument over-freed the payload field (JIT/CL printed 4 / 80 for 24 /
+  160). Fix: pattern_binds_from_place makes a root destructured out of a named
+  place "outer" for share_temp_read_tail, so the slot takes its own reference.
+- V45-2: `w.q = { let w = mk(i)  w }` and actor-state `q = { let q = mk(i)  q }`
+  leaked per store. Fix: block_value_is_owned on the actor-state fresh check;
+  field store covered by V45-3.
+- V45-3: block whose tail is a field of a block-declared local leaked the local
+  (arg / push / literal / both switch-path arm sites / destructured local). Fix:
+  block_local_place_tail_copy copies the tail inside the block; copy is an owned
+  temp (vcopied / moved_local tracking via rvalue_locals_mark).
+- V45-4: nested tail blocks leaked. Fix: flatten_tail_blocks for operands, arms,
+  let and assign.
+- V45-5: `match o { Some(x) => x, None() => mkh(0) }` as argument leaked the
+  payload. Fix: struct_slot_assigns_owned judges the join slot from emitted MIR.
+
+RED: K/verify45/d1_base.log (pre-fix: tup/tvar/nest wrong values + over-free on
+jit/cl, blk leak, box leak). GREEN: d1_fix1.log, v45_all_fix1.log - every mode
+balanced, values 160 (fresh 100), diag 0 on 3 backends; ml.kry
+arg/push/lit/shadow/outer/alias/npush balanced; field-store/actor shapes constant
+across N (baseline only).
+Pins: tests/zero_holes/arm_tuple_destructure_place_tail (24 | 24 | 24, PASS x3);
+matrix row ob_block_tail_r45 (10800, live 200 vs 400 equal, PASS x3).
+Gate b75: 34/34 rc=0 + ALLDONE; zero_holes 1187 PASS 0 FAIL; cargo test 1198/0;
+matrix 392 rows x 3 legs PASS; clippy -D warnings rc=0; lint 0 findings.
+
+Failed attempts:
+- First V45-1 fix put the from-place exclusion into the copy helper too; `blk`
+  destructure still leaked because a destructured y owns a reference
+  (kryos_struct_share). The exclusion now lives only in share_temp_read_tail.
+- `shadow` mode leaked: find_local_by_name found the outer same-named local.
+  Now searches only locals allocated since rvalue_locals_mark.
+- Operand fix alone left arm mode leaking: switch-path arms lower through
+  lower_expr_to_rvalue; rewrite added at both arm sites.
+
+Rulings:
+- Ruling: flatten_tail_blocks rewrites `{ a { b t } }` to `{ a b t }` - inner
+  block scope ends at the same point as the outer, so names and drop order are
+  unchanged; language semantics unchanged - cost if wrong: a shadowing order
+  difference in a nested tail block (covered by ml.kry shadow mode).
+- Ruling: struct_slot_assigns_owned is a MIR-based judgment (every Assign to the
+  join slot must be an owned call, a Struct literal, or a just-shared / vcopy
+  local) - conservative: anything unrecognised keeps the old (borrow) path -
+  cost if wrong: a leak, never a double free.
+- Ruling: a destructured root counts as outer only for share_temp_read_tail -
+  the copy helper treats every pattern binding as block-declared - cost if
+  wrong: an extra copy, not a free.
+Clean-round counter: 0 (round 45 not clean). Next: verifier round 46.
