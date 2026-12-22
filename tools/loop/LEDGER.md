@@ -17238,3 +17238,55 @@ Ruling: block_tail_let_type overlays only Ident/Tuple patterns; struct/enum patt
 lets in a block tail keep the old inference - cost if wrong: a residual mistyping
 when shadowed through a struct pattern (verifier round 44 targets it).
 Ruling: V43-5 adds an extra copy on branch-valued stores - perf only.
+
+## 1.4.1 verifier round 44 (commit 997e529d, 2026-12-21)
+
+Findings (5, all reproduced on 7cc6ced3, RED before / GREEN after on jit/cl/ll):
+- V44-1 check.rs: unannotated param fed a generic caller's rigid var, then a
+  concrete caller (`f(u)` in g<U>, `f(2)` in k) escaped E0100; g("hey")
+  printed an address. Fix: scan_unannotated_params after each second-pass
+  decl, report at end. Pin unannotated_param_generic_then_concrete (E0100).
+- V44-2 lower.rs: block tail naming a let-shadowed local inside a literal /
+  branch (`{ let h = 5  H{.., n: h} }`) value-copied the int as a struct
+  (segfault). Fix: overlay_block_lets in lit_tails. Pin
+  branch_literal_shadow_component (g6 | g 5).
+- V44-3 lower.rs: match arm `{ x.q }` as call arg double-freed. Fix:
+  share_temp_read_tail shares an arm block's place tail only when its root is
+  declared outside the block. Pin match_arm_block_place_call_arg.
+- V44-4 lower.rs: push(qs, { let a = i  if .. { h.q } else { mk(2) } })
+  leaked. Fix: block whose tail is a value if/match is a fresh branch
+  (branch_valued). live=0 at N 10 and 40.
+- V44-5 lower.rs: shadowed-branch stores leaked (global `G = match o
+  { Some(G) => G, .. }`, local `h = { let h = mk(i)  h }`, live=N+1 on
+  jit/cl). Fix: global store takes an owned_agg_slot over; local store moves
+  in a block's moved local or its `__kryos_vcopy_*` tail temp. Matrix row
+  os_store_block_branch_shadow (83402). rs2 modes loc/mat/if/blk live=1 x3.
+
+Pin update: actor_untyped_narrow_msg (round 40) used the V44-1 shape (via<T>
+into an unannotated actor message param; a later closure call hid it). Now
+E0100, as round 43 intended. Rewritten to send each width through a closure
+into its own actor; keeps V40-3 signedness coverage. PASS x3.
+
+Failed attempts: (1) dropping the per-tail copies in V44-3 brought back the
+double free; (2) a partial-move criterion in share_temp_read_tail made more
+rows red, reverted; (3) guarding V44-5 by own::is_owned_temp / recorded did
+nothing - structs are not "counted" (retain_for_ty None), so is_owned_temp is
+always false for struct temps and recorded() only covers join slots; matched
+the vcopy call definition instead.
+
+Rulings:
+- V44-3 shares only for outer-rooted block tails - an inner-rooted tail is
+  owned by the block; cost if wrong: a leak on a shape no pin covers.
+- V44-1 scans after every decl, not only at the end - any point where the
+  param mentions a foreign rigid var is unsound; cost if wrong: extra E0100s
+  on programs that were already unsound for some instantiation.
+- overlay_block_lets handles Ident/Tuple let patterns only - other patterns
+  bind no tail-nameable local in these shapes; cost: a missed shadow case.
+- V44-5 local move only for a `__kryos_vcopy_*` tail temp - the copy is a
+  fresh sole reference; cost if wrong: a double free (none in rep.sh 132 runs).
+- Gate b74 was not rerun for the test-only pin rewrite: compiler unchanged
+  since b74, the pin re-ran PASS x3.
+
+Gate b74: 33/34 rc=0 + ALLDONE; cargo 1198/0; matrix 391x3 PASS 0 known red;
+zero_holes 1185 PASS 1 FAIL (actor_untyped_narrow_msg, fixed above). Clippy
+rc=0, lint 0 findings. Clean-round counter: 0.
