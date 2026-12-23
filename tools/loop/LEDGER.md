@@ -17736,3 +17736,60 @@ Rulings:
   may still leak; noted for the round-52 brief.
 
 Gate b82: 34 rc=0 + ALLDONE; zero_holes 1199 PASS 0 FAIL; cargo test 1198 passed 0 failed; ownership matrix 398 rows x 3 legs PASS.
+
+## 2026-12-22 - Verifier round 52 (fix commit 51fa4ac3)
+
+Verifier round 52 (opus, against e66a7d64) reproduced 4 defects; the
+clean-round counter stays 0. None caused by round 51's diff (MIR identical on
+the older kryos_base.exe). Round-49..51 pins and matrix rows ob_r47..ob_r51
+passed x3 in that round; no use-after-free or double free on any probe.
+
+Findings and fixes:
+- V52-1 HIGH: `let (a, b) = (Ok(v), 1)` (generic and not), `(Err(v), 1)` and a
+  generic-body `let a = Ok(v)`: LLVM printed 0, jit/cl leaked one box per
+  evaluation. Root cause: the let-type export dropped any type still holding
+  an open var, and the existing default for an open Ok/Err slot ran only for
+  non-generic result lets. Fix: one export_resolve step for every exported
+  let/literal type - name the generic body's rigid vars back to `T` first
+  (an open slot unified with `T` shares its root), then default_open_vars.
+- V52-2 HIGH: `let e = GE.A(OA { xs: [v] })` in a generic body: LLVM rc=139,
+  jit/cl leak or internal error on `x.xs`. Root cause: result lets in generic
+  bodies recorded no generic names, so `GE<T>` could not export. Fix: they
+  record let_type_gnames like record_let_type.
+- V52-3 MEDIUM leak (all 3): `(Some(None()), p)`. V52-4 MEDIUM leak (all 3):
+  `(GE.A(p), 1)` with a user generic enum. Root cause: the V51-6 tuple export
+  looked for a bare Ok/Err/None at the top level only. Fix:
+  ctor_leaves_open_slot (recursive through Some, plus user generic-enum
+  variants); open_variant_generics registers a user variant's fresh generics
+  as open slots so an unconstrained one defaults like Ok's other slot.
+
+RED -> GREEN evidence:
+- Reproduced by me before the fix: verify52 t2 gok/cok/cerr/gplain on LLVM
+  printed 0 at N=20 and 40 (expected 230/860); jit/cl box_live 20 -> 40.
+- New pin open_slot_ctor_checked_type (8 shapes, expected 230 each) RED on the
+  old binary: JIT ICE (`cannot resolve the struct type for field access .xs`),
+  CL build failed with the same ICE, LL build failed (`extractvalue operand
+  must be aggregate type`). GREEN x3 after.
+- New matrix row ob_r52 (hand-computed 162400 = 8(i+2) over i < 200): PASS x3
+  after; matrix `ob_r` PASS 6 rows x 3 legs.
+- Verifier repros after the fix (modes.sh N=20/40): t2 gok/cok/cerr/gplain, t1
+  ok/okw, t4 optopt/ge, e2_g_gen all 230/860 on jit/cl/ll with arr, str, arc
+  and box counters balanced and free-diag 0; e1 860 with box 120/120 (ll) and
+  320/320 (jit).
+- Round-47..51 pins (12) PASS x3.
+- clippy -D warnings rc=0; vibecode-lint 0 findings on check.rs.
+
+Rulings:
+- Ruling: defaulting an open constructor slot to i64 now applies inside
+  generic bodies too, after the rigid vars are named - a slot nothing
+  constrains can hold no value of its own, and i64 is the slot the MIR
+  already gives an unbound enum parameter - if wrong, a rigid var the
+  naming missed would export as i64 instead of failing to export; when a
+  generic-body result let has no recorded names nothing is defaulted.
+- Ruling: user generic-enum variant constructors are treated as open slots
+  and their tuple literals exported, replacing the round-51 ruling that let
+  that leak stand - the zero-holes goal does not allow a known leak with a
+  known fix - if wrong, an exported user-enum instance could differ from the
+  MIR's own mangling; the full gate is the check against that.
+
+Gate b83: 34 rc=0 + ALLDONE; zero_holes 1200 PASS 0 FAIL; cargo test 1198 passed 0 failed; ownership matrix 399 rows x 3 legs PASS.
