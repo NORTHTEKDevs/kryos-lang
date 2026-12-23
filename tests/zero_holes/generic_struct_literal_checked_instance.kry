@@ -1,0 +1,98 @@
+// expect-out: abc 4 | abc 4 | abc 4 | abc 4 | abc 4 | abc 4 | abc 4
+// 1.4.1 verifier round 51 (V51-1..5): a generic struct literal whose fields say
+// nothing about `T` (`Some([])`, a nested literal, a map of an empty array) or
+// that sits where no let / return hint reaches it (an argument, an `if` or block
+// value) was built as the i64 instance and held a struct as an integer: LLVM
+// printed an empty string and 0, the JIT double-freed or leaked. The MIR now takes
+// the checker's instance type for every generic struct literal.
+use std::option::{Option, Some, None}
+
+struct P {
+    s: str,
+    n: i64,
+}
+
+struct OA<T> {
+    xs: [T],
+}
+
+struct SO<T> {
+    o: Option<[T]>,
+}
+
+struct W<T> {
+    inner: OA<T>,
+}
+
+struct MP<T> {
+    m: map<str, [T]>,
+}
+
+fn show(r: P) {
+    println(r.s + " " + to_string(r.n))
+}
+
+fn g_some<T>(v: T) -> T {
+    let mut g = SO { o: Some([]) }
+    match g.o {
+        Some(xs) => {
+            let mut ys = xs
+            ys.push(v)
+            return ys[0]
+        },
+        None() => return v,
+    }
+}
+
+fn first<T>(g: OA<T>, v: T) -> T {
+    let mut h = g
+    h.xs.push(v)
+    return h.xs[len(h.xs) - 1]
+}
+
+fn g_arg<T>(v: T) -> T {
+    return first(OA { xs: [] }, v)
+}
+
+fn g_nest<T>(v: T) -> T {
+    let mut w = W { inner: OA { xs: [] } }
+    w.inner.xs.push(v)
+    return w.inner.xs[0]
+}
+
+fn g_map<T>(v: T) -> T {
+    let mut g = MP { m: {"k": []} }
+    let mut xs = g.m["k"]
+    xs.push(v)
+    g.m["k"] = xs
+    return g.m["k"][0]
+}
+
+fn g_if<T>(v: T, c: bool) -> T {
+    let mut g = if c {
+        OA { xs: [] }
+    } else {
+        OA { xs: [] }
+    }
+    g.xs.push(v)
+    return g.xs[0]
+}
+
+fn g_blk<T>(v: T) -> T {
+    let mut g = {
+        OA { xs: [] }
+    }
+    g.xs.push(v)
+    return g.xs[0]
+}
+
+fn main() {
+    let p = P { s: "abc", n: 4 }
+    show(g_some(p))
+    show(g_arg(p))
+    show(g_nest(p))
+    show(g_map(p))
+    show(g_if(p, true))
+    show(g_if(p, false))
+    show(g_blk(p))
+}

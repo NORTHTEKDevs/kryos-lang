@@ -11563,8 +11563,8 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                 // non-owning treatment.
                 let partial_before_rhs = ctx.partial_moved_locals.clone();
                 let copy_literal = match expr {
-                    ast::Expr::StructLiteral { name: lit_name, fields, .. } => {
-                        let n = resolve_struct_literal_name(ctx, lit_name, fields);
+                    ast::Expr::StructLiteral { name: lit_name, fields, span: lit_span } => {
+                        let n = resolve_struct_literal_name(ctx, lit_name, fields, *lit_span);
                         ctx.copy_structs.contains(n.as_str())
                     }
                     _ => false,
@@ -22631,8 +22631,8 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
             MirType::Void
         }
 
-        ast::Expr::StructLiteral { name, fields, .. } => {
-            MirType::Struct(resolve_struct_literal_name(ctx, name, fields))
+        ast::Expr::StructLiteral { name, fields, span } => {
+            MirType::Struct(resolve_struct_literal_name(ctx, name, fields, *span))
         }
         ast::Expr::ArrayLiteral { elements, .. } => {
             if let Some(t) = exported_subject_type(ctx, expr) {
@@ -22648,8 +22648,11 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
                 .unwrap_or(MirType::I64);
             MirType::Array(Box::new(elem_ty), Some(elements.len() as u64))
         }
-        ast::Expr::TupleLiteral { elements, .. } => {
+        ast::Expr::TupleLiteral { elements, span } => {
             if let Some(t) = exported_subject_type(ctx, expr) {
+                return t;
+            }
+            if let Some(t) = tuple_literal_checked_type(ctx, *span, elements.len()) {
                 return t;
             }
             // Infer the tuple's type element-wise. Returning a scalar here
@@ -29873,12 +29876,22 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             RValue::Array(ops)
         }
 
-        ast::Expr::TupleLiteral { elements, .. } => {
+        ast::Expr::TupleLiteral { elements, span } => {
+            // V51-6: the checker's element types, so a bare `None()` / `Ok(..)` element
+            // takes its instance type and is owned (shared and released) like a typed one.
+            let checked: Vec<MirType> = match tuple_literal_checked_type(ctx, *span, elements.len()) {
+                Some(MirType::Tuple(es)) => es,
+                _ => Vec::new(),
+            };
             let ops: Vec<Operand> = elements
                 .iter()
-                .map(|e| {
+                .enumerate()
+                .map(|(i, e)| {
                     let before = ctx.partial_moved_locals.clone();
                     let op = lower_expr_to_operand(ctx, e);
+                    if let Some(ety) = checked.get(i) {
+                        retype_fresh_generic_variant(ctx, &op, ety);
+                    }
                     if literal_element_is_user_call(ctx, e) || retain_or_move_literal_element(ctx, e, &op) {
                         let added: Vec<u32> =
                             ctx.partial_moved_locals.difference(&before).copied().collect();
@@ -29892,8 +29905,8 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             RValue::Tuple(ops)
         }
 
-        ast::Expr::StructLiteral { name, fields, .. } => {
-            let effective_name = resolve_struct_literal_name(ctx, name, fields);
+        ast::Expr::StructLiteral { name, fields, span } => {
+            let effective_name = resolve_struct_literal_name(ctx, name, fields, *span);
             let mir_fields: Vec<(String, Operand)> = fields
                 .iter()
                 .map(|(n, e)| {
@@ -35051,9 +35064,29 @@ fn resolve_struct_literal_name(
     ctx: &mut LoweringContext,
     name: &str,
     field_exprs: &[(String, ast::Expr)],
+    lit_span: kryos_errors::Span,
 ) -> String {
     if !ctx.generic_struct_templates.contains_key(name) {
         return name.to_string();
+    }
+    // V51-1..5: the checker's instance type for this literal, when it resolved to a
+    // concrete one (in a monomorphized body, with the active bindings substituted),
+    // is the binding. The field-based guess below is the fallback: an empty,
+    // `Some([])`, nested-literal or map-of-empty field says nothing about `T`, and a
+    // literal passed as an argument or inside an `if` / block value has no let or
+    // return hint either.
+    let key = kryos_types::TypeChecker::export_key(kryos_types::TypeChecker::STRUCT_LIT_FILE, lit_span);
+    if let Some(te) = ctx.let_types.get(&key).cloned() {
+        let mt = if ctx.active_generic_bindings.is_empty() {
+            ctx.resolve_type(&te)
+        } else {
+            ctx.resolve_type(&substitute_type_expr(&te, &ctx.active_generic_bindings))
+        };
+        if let MirType::Struct(n) = &mt {
+            if is_mono_instance_of(ctx, n, name) {
+                return n.clone();
+            }
+        }
     }
     let template = ctx
         .generic_struct_templates
@@ -35875,6 +35908,32 @@ fn exported_subject_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> Option<
     let key = kryos_types::TypeChecker::export_key(kryos_types::TypeChecker::EXPR_TYPE_FILE, sp);
     let te = ctx.let_types.get(&key).cloned()?;
     Some(ctx.resolve_type(&te))
+}
+
+/// V51-6: the checker's type for a tuple literal holding a bare `Ok` / `Err` /
+/// `None` constructor (`(EN.A(q), None())`), with the active generic bindings
+/// substituted. The element-wise inference types such an element as the
+/// generic stub, so the tuple was owned by no rule and leaked whole.
+fn tuple_literal_checked_type(ctx: &mut LoweringContext, sp: kryos_errors::Span, arity: usize) -> Option<MirType> {
+    let builtin_shape = ["Result", "Option"].iter().all(|n| {
+        ctx.enum_defs
+            .get(*n)
+            .is_none_or(|vs| vs.iter().all(|v| v.fields.iter().all(|f| *f == MirType::I64)))
+    });
+    if !builtin_shape {
+        return None;
+    }
+    let key = kryos_types::TypeChecker::export_key(kryos_types::TypeChecker::TUPLE_LIT_FILE, sp);
+    let te = ctx.let_types.get(&key).cloned()?;
+    let t = if ctx.active_generic_bindings.is_empty() {
+        ctx.resolve_type(&te)
+    } else {
+        ctx.resolve_type(&substitute_type_expr(&te, &ctx.active_generic_bindings))
+    };
+    match &t {
+        MirType::Tuple(es) if es.len() == arity => Some(t),
+        _ => None,
+    }
 }
 
 fn monomorphize_enum(ctx: &mut LoweringContext, enum_name: &str, type_args: &[MirType]) -> String {

@@ -11142,6 +11142,14 @@ impl TypeChecker {
     /// type is exported, keyed by its condition / subject span (ownership round K).
     pub const JOIN_TYPE_FILE: u32 = 1 << 27;
 
+    /// Tag OR-ed into the file id under which a generic struct literal's checked instance type
+    /// is exported, keyed by the literal's span (V51-1..5).
+    pub const STRUCT_LIT_FILE: u32 = 1 << 26;
+
+    /// Tag OR-ed into the file id under which a tuple literal holding a bare `Ok` / `Err` /
+    /// `None` constructor has its checked type exported, keyed by the literal's span (V51-6).
+    pub const TUPLE_LIT_FILE: u32 = 1 << 25;
+
     /// The map key of an exported record for the expression at `sp` under `tag`.
     pub fn export_key(tag: u32, sp: Span) -> Span {
         Span::new(sp.file_id | tag, sp.start, sp.end)
@@ -15513,9 +15521,29 @@ impl TypeChecker {
                     }
                 }
             }
-            Expr::TupleLiteral { elements, .. } => Type::Tuple {
-                elements: elements.iter().map(|e| self.infer_expr(e)).collect(),
-            },
+            Expr::TupleLiteral { elements, span } => {
+                let ty = Type::Tuple {
+                    elements: elements.iter().map(|e| self.infer_expr(e)).collect(),
+                };
+                // V51-6: a bare `Ok(..)` / `Err(..)` / `None()` element leaves its other type
+                // argument to the context; the MIR typed it (and so the tuple) as the generic stub,
+                // which no ownership rule releases. Export the tuple's checked type.
+                let bare_ctor = |e: &Expr| match e {
+                    Expr::FnCall { callee, .. } => {
+                        matches!(callee.as_ref(), Expr::Identifier { name, .. } if name == "Ok" || name == "Err" || name == "None")
+                    }
+                    Expr::MethodCall { object, method, .. } => {
+                        matches!(object.as_ref(), Expr::Identifier { name, .. } if name == "Result" || name == "Option")
+                            && (method == "Ok" || method == "Err" || method == "None")
+                    }
+                    Expr::NoneLiteral { .. } => true,
+                    _ => false,
+                };
+                if elements.iter().any(bare_ctor) {
+                    self.record_let_type(Self::export_key(Self::TUPLE_LIT_FILE, *span), ty.clone());
+                }
+                ty
+            }
             Expr::MapLiteral { entries, span } => {
                 if entries.is_empty() {
                     Type::Map {
@@ -15691,6 +15719,13 @@ impl TypeChecker {
                             *span,
                             kryos_errors::codes::E0100,
                         );
+                    }
+                    // V51-1..5: the literal's instance type, resolved at end-of-check and read by the
+                    // MIR, which otherwise guesses the type arguments from the field expressions
+                    // (an empty or nested field fixes nothing there, so `T` fell back to i64).
+                    if !fresh_generics.is_empty() {
+                        let lit_ty = Type::Struct { name: name.clone(), generics: fresh_generics.clone() };
+                        self.record_let_type(Self::export_key(Self::STRUCT_LIT_FILE, *span), lit_ty);
                     }
                     Type::Struct {
                         name: name.clone(),

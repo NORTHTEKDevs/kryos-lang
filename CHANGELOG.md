@@ -598,6 +598,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     (`Some(x) => x, None() => mk(0)`) passed to a call releases the payload.
   - Pinned by `tests/zero_holes/arm_tuple_destructure_place_tail` and the
     ownership-matrix row `ob_block_tail_r45`.
+- Verifier round 51:
+  - A generic struct literal takes the instance type the checker inferred for
+    it, wherever it sits. It used to guess the type arguments from its field
+    expressions and fell back to `i64` when a field said nothing about `T`
+    (`SO { o: Some([]) }`, a nested `W { inner: OA { xs: [] } }`, `MP { m:
+    {"k": []} }`) or when no `let` / return type hinted it (a literal passed
+    as an argument, `first(OA { xs: [] }, v)`, or the value of an `if` /
+    block). That built the `i64` instance around a struct: empty strings and
+    `0` on LLVM, a double free or a leak on the JIT and Cranelift, and an
+    LLVM build failure for a block value.
+  - A fresh tuple literal holding a bare `None()`, `Ok(..)` or `Err(..)`
+    (`let (e, o) = (EN.A(q), None())`, `let (k, n) = (Ok(q), 1)`, `xs[0] =
+    (EN.B("y"), None())`) is released with everything in it. It leaked once
+    per evaluation on every backend: the constructor was typed as the
+    generic stub, so no rule owned the tuple.
+  - Pinned by `tests/zero_holes/generic_struct_literal_checked_instance` and
+    the ownership-matrix row `ob_r51`.
 - Verifier round 50:
   - Destructuring a fresh tuple that holds an enum with a heap payload
     (`let (e, n) = (E.A(s), 3)`, a call returning `(E, E)`, `(Option<Q>,
