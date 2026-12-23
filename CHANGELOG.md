@@ -598,6 +598,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     (`Some(x) => x, None() => mk(0)`) passed to a call releases the payload.
   - Pinned by `tests/zero_holes/arm_tuple_destructure_place_tail` and the
     ownership-matrix row `ob_block_tail_r45`.
+- Verifier round 52:
+  - A bare `Ok(v)` / `Err(v)` whose other type argument nothing fixes
+    (`let (a, b) = (Ok(v), 1)`, and `let a = Ok(v)` inside a generic
+    function) keeps its payload type. LLVM printed `0` for the payload and
+    the JIT and Cranelift leaked one value per evaluation. Such a slot gets
+    the same `i64` placeholder everywhere now, generic bodies included.
+  - An unannotated `let e = GE.A(OA { xs: [v] })` of a generic enum inside a
+    generic function is typed. LLVM crashed, and a field read through the
+    payload (`x.xs[0]`) was an internal compiler error on the JIT and
+    Cranelift.
+  - A tuple literal holding a constructor nested in another (`(Some(None()),
+    p)`) or a user generic enum's variant (`(GE.A(p), 1)`) is released with
+    everything in it. It leaked once per evaluation on every backend.
+  - Pinned by `tests/zero_holes/open_slot_ctor_checked_type` and the
+    ownership-matrix row `ob_r52`.
 - Verifier round 51:
   - A generic struct literal takes the instance type the checker inferred for
     it, wherever it sits. It used to guess the type arguments from its field

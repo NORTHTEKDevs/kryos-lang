@@ -8356,6 +8356,11 @@ impl TypeChecker {
                         {
                             self.let_collisions.push((*span, prev));
                         }
+                        // V52-1/2: name the body's rigid vars back to `T` at export, so a
+                        // generic-body `let a = Ok(v)` / `let e = GE.A(..)` exports too.
+                        if !self.current_generic_names.is_empty() {
+                            self.let_type_gnames.insert(*span, self.current_generic_names.clone());
+                        }
                     }
 
                     // LEDGER item 40c: a call to a GENERIC free function
@@ -11052,7 +11057,20 @@ impl TypeChecker {
             }
             return vec![open];
         }
-        edef.generic_var_ids.iter().map(|_| self.engine.fresh_var()).collect()
+        let g = edef.generic_var_ids.iter().map(|_| self.engine.fresh_var()).collect();
+        self.open_variant_generics(g)
+    }
+
+    /// V52-4: a user generic enum's variant leaves the parameters its payload does not mention
+    /// open, like the other slot of `Ok` / `Err`; one nothing ever constrains gets the same i64
+    /// slot at export (`default_open_vars`). A constrained one resolves and is untouched.
+    fn open_variant_generics(&mut self, generics: Vec<Type>) -> Vec<Type> {
+        for g in &generics {
+            if let Type::Var(id) = g {
+                self.bridge_open_vars.push(*id);
+            }
+        }
+        generics
     }
 
     fn stdlib_bridge_generics(
@@ -11525,6 +11543,36 @@ impl TypeChecker {
             if seen.insert((span, msg.clone())) {
                 self.error_with_code(msg, span, kryos_errors::codes::E0110);
             }
+        }
+    }
+
+    /// A constructor whose type arguments its payload may not fix (`Ok` / `Err` / `None`, a user
+    /// generic enum's variant), at the top or inside another constructor's arguments (V51-6, V52-3/4).
+    fn ctor_leaves_open_slot(&self, e: &Expr) -> bool {
+        let generic_enum_variant = |ty: &str, v: &str| {
+            self.env.lookup_enum(ty).is_some_and(|d| {
+                !d.generic_var_ids.is_empty() && d.variants.iter().any(|(n, _)| n == v)
+            })
+        };
+        match e {
+            Expr::NoneLiteral { .. } => true,
+            Expr::FnCall { callee, args, .. } => {
+                let open = matches!(callee.as_ref(), Expr::Identifier { name, .. } if name == "Ok" || name == "Err" || name == "None");
+                let ctor = open || matches!(callee.as_ref(), Expr::Identifier { name, .. } if name == "Some");
+                open || (ctor && args.iter().any(|a| self.ctor_leaves_open_slot(a)))
+            }
+            Expr::MethodCall { object, method, args, .. } => match object.as_ref() {
+                Expr::Identifier { name, .. } if name == "Result" || name == "Option" => {
+                    method == "Ok"
+                        || method == "Err"
+                        || method == "None"
+                        || (method == "Some" && args.iter().any(|a| self.ctor_leaves_open_slot(a)))
+                }
+                Expr::Identifier { name, .. } => generic_enum_variant(name, method),
+                _ => false,
+            },
+            Expr::StaticMethodCall { type_name, method, .. } => generic_enum_variant(type_name, method),
+            _ => false,
         }
     }
 
@@ -14009,7 +14057,7 @@ impl TypeChecker {
                                 let generics = if fresh_generics.is_empty() {
                                     self.stdlib_bridge_generics(&edef.name, cname, &arg_tys)
                                 } else {
-                                    fresh_generics
+                                    self.open_variant_generics(fresh_generics)
                                 };
                                 return Type::Enum {
                                     name: edef.name.clone(),
@@ -14971,7 +15019,7 @@ impl TypeChecker {
                             let generics = if fresh_generics.is_empty() {
                                 self.stdlib_bridge_generics(tname, method, &arg_tys)
                             } else {
-                                fresh_generics
+                                self.open_variant_generics(fresh_generics)
                             };
                             return Type::Enum {
                                 name: tname.clone(),
@@ -15304,7 +15352,7 @@ impl TypeChecker {
                         let generics = if fresh_generics.is_empty() {
                             self.stdlib_bridge_generics(type_name, method, &arg_tys)
                         } else {
-                            fresh_generics
+                            self.open_variant_generics(fresh_generics)
                         };
                         return Type::Enum {
                             name: type_name.clone(),
@@ -15528,18 +15576,9 @@ impl TypeChecker {
                 // V51-6: a bare `Ok(..)` / `Err(..)` / `None()` element leaves its other type
                 // argument to the context; the MIR typed it (and so the tuple) as the generic stub,
                 // which no ownership rule releases. Export the tuple's checked type.
-                let bare_ctor = |e: &Expr| match e {
-                    Expr::FnCall { callee, .. } => {
-                        matches!(callee.as_ref(), Expr::Identifier { name, .. } if name == "Ok" || name == "Err" || name == "None")
-                    }
-                    Expr::MethodCall { object, method, .. } => {
-                        matches!(object.as_ref(), Expr::Identifier { name, .. } if name == "Result" || name == "Option")
-                            && (method == "Ok" || method == "Err" || method == "None")
-                    }
-                    Expr::NoneLiteral { .. } => true,
-                    _ => false,
-                };
-                if elements.iter().any(bare_ctor) {
+                // V52-3/4: also a constructor nested in another (`Some(None())`) and a user
+                // generic enum's variant (`GE.A(p)` leaves `GE<T, U>`'s `U` to the context).
+                if elements.iter().any(|e| self.ctor_leaves_open_slot(e)) {
                     self.record_let_type(Self::export_key(Self::TUPLE_LIT_FILE, *span), ty.clone());
                 }
                 ty
@@ -20456,29 +20495,6 @@ fn type_check_with_lambda_params_inner(
     // Resolve recorded empty-array let bindings through the (now fully unified)
     // engine and convert to TypeExpr for the MIR. Only keep those whose element
     // resolved to a concrete (non-var) type.
-    let let_types: std::collections::HashMap<Span, TypeExpr> = checker
-        .resolved_let_types
-        .iter()
-        .filter_map(|(span, ty)| {
-            let mut resolved = checker.engine.resolve(ty);
-            if let Some(gnames) = checker.let_type_gnames.get(span) {
-                let roots: Vec<(u32, String)> = gnames
-                    .iter()
-                    .flat_map(|(ids, n)| {
-                        ids.iter()
-                            .filter_map(|id| match checker.engine.resolve(&Type::Var(*id)) {
-                                Type::Var(r) => Some((r, n.clone())),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .collect();
-                resolved = name_generic_vars(&resolved, &roots);
-            }
-            concrete_type_to_type_expr(&resolved).map(|te| (*span, te))
-        })
-        .collect();
-    let mut let_types = let_types;
     let open_roots: std::collections::HashSet<u32> = checker
         .bridge_open_vars
         .clone()
@@ -20488,14 +20504,46 @@ fn type_check_with_lambda_params_inner(
             _ => None,
         })
         .collect();
+    // Resolve a recorded type; inside a generic body name its rigid vars back to `T` FIRST (an
+    // open slot unified with `T` shares its root), then give the open `Ok` / `Err` / `None` /
+    // variant slots nothing constrains the MIR's i64 slot (V52-1). `None` in a generic body
+    // with no recorded names: rigid and open vars cannot be told apart, so nothing is defaulted.
+    let export_resolve = |span: &Span, ty: &Type, in_generic: bool| -> Type {
+        let mut resolved = checker.engine.resolve(ty);
+        let gnames = checker.let_type_gnames.get(span);
+        if let Some(gnames) = gnames {
+            let roots: Vec<(u32, String)> = gnames
+                .iter()
+                .flat_map(|(ids, n)| {
+                    ids.iter()
+                        .filter_map(|id| match checker.engine.resolve(&Type::Var(*id)) {
+                            Type::Var(r) => Some((r, n.clone())),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            resolved = name_generic_vars(&resolved, &roots);
+        }
+        if !in_generic || gnames.is_some() {
+            resolved = default_open_vars(&resolved, &open_roots);
+        }
+        resolved
+    };
+    let let_types: std::collections::HashMap<Span, TypeExpr> = checker
+        .resolved_let_types
+        .iter()
+        .filter_map(|(span, ty)| {
+            let resolved = export_resolve(span, ty, false);
+            concrete_type_to_type_expr(&resolved).map(|te| (*span, te))
+        })
+        .collect();
+    let mut let_types = let_types;
     for (span, (ty, in_generic)) in checker.resolved_result_lets.iter() {
         if let_types.contains_key(span) {
             continue;
         }
-        let mut resolved = checker.engine.resolve(ty);
-        if !*in_generic {
-            resolved = default_open_vars(&resolved, &open_roots);
-        }
+        let resolved = export_resolve(span, ty, *in_generic);
         if !exports_checker_type(&resolved, &checker.actor_names) {
             continue;
         }
