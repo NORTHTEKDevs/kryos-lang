@@ -1,0 +1,19 @@
+// expect-out: 8 | 7 | 6
+// 1.4.1 verifier round 54 (V54-3): `let (t, k) = ((5, 1), 2)` then any use of `t` panicked
+// "array index out of bounds: index 0 but length is 0" on the JIT and Cranelift AOT (LLVM
+// printed the values). Nested patterns and binding the whole tuple first were fine.
+struct P {
+    s: str,
+    n: i64,
+}
+
+fn main() {
+    let (t, k) = ((5, 1), 2)
+    let (o, j) = t
+    println(o + j + k)
+    let (w, m) = ((4, 1), 2)
+    println(w.0 + w.1 + m)
+    let (u, z) = ((P { s: "ab", n: 1 }, 1), 2)
+    let (q, r) = u
+    println(q.n + len(q.s) + r + z)
+}

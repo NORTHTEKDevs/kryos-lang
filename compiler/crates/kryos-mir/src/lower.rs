@@ -10705,6 +10705,10 @@ fn destructure_tuple_let(
                 // `(E.A(s), 3)` it read the payload after the tuple freed it.
                 if owned && (is_owned_struct_ty(ctx, &elem_ty) || is_owned_enum_ty(ctx, &elem_ty)) {
                     emit_struct_share(ctx, elem_local);
+                } else if owned && is_owned_tuple_ty(ctx, &elem_ty) {
+                    // V54-3: a tuple element too: as an alias of `((5, 1), 2)`'s inner
+                    // tuple, `t` read it after the outer tuple was released (JIT / CL).
+                    emit_value_share(ctx, elem_local);
                 } else if matches!(elem_ty, MirType::Struct(_) | MirType::Enum(_)) {
                     ctx.borrowed_locals.insert(elem_local.0);
                 }
@@ -22591,10 +22595,13 @@ fn infer_expr_type(ctx: &mut LoweringContext, expr: &ast::Expr) -> MirType {
             // `Enum::Variant(..)` constructs an enum value (see the matching branch
             // in lower_expr_to_rvalue); its type is the enum, not Void. Returning
             // Void here made AOT emit a `store void` for `let x = Opt::Some(7)`.
-            if let Some(variants) = ctx.enum_defs.get(type_name.as_str()) {
-                if variants.iter().any(|v| v.name == *method) {
-                    return MirType::Enum(type_name.clone());
+            let found = ctx.enum_defs.get(type_name.as_str()).and_then(|vs| vs.iter().position(|v| v.name == *method));
+            if let Some(idx) = found {
+                // V54-2: typed as the generic variant's instance, as `Some(p)` is.
+                if let Some(inst) = infer_generic_variant_instance(ctx, type_name, idx as u32, args) {
+                    return MirType::Enum(inst);
                 }
+                return MirType::Enum(type_name.clone());
             }
             // Rust-style spelling of the same generic-associated-fn case
             // handled in the `MethodCall` (dotted) arm above.
@@ -28856,28 +28863,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 // stored without its copy and the instance-typed value's drop
                 // freed the caller's `s` (`let q = Some(s)` in a loop emptied
                 // `s`). Scalar payloads keep the template (bit-identical).
-                let enum_name = match infer_generic_variant_instance(ctx, &enum_name, variant_idx, args) {
-                    Some(inst) => {
-                        let heap_payload = ctx
-                            .enum_defs
-                            .get(inst.as_str())
-                            .and_then(|vs| vs.get(variant_idx as usize))
-                            .is_some_and(|v| {
-                                v.fields.iter().any(|f| {
-                                    matches!(
-                                        f,
-                                        MirType::Str
-                                            | MirType::Array(_, _)
-                                            | MirType::Map { .. }
-                                            | MirType::Struct(_)
-                                            | MirType::Enum(_)
-                                    )
-                                })
-                            });
-                        if heap_payload { inst } else { enum_name }
-                    }
-                    None => enum_name,
-                };
+                let enum_name = generic_variant_build_name(ctx, enum_name, variant_idx, args);
                 let partial_before_args = ctx.partial_moved_locals.clone();
                 let mut mir_args: Vec<Operand> =
                     args.iter().map(|a| lower_expr_to_operand(ctx, a)).collect();
@@ -29773,24 +29759,19 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             // nonexistent function `Opt__Some` (unresolved symbol on the JIT, a
             // `store void` codegen error on AOT) even though the checker already
             // type-checks it as an enum construction.
-            if let Some(variants) = ctx.enum_defs.get(type_name.as_str()) {
-                if let Some((idx, _)) =
-                    variants.iter().enumerate().find(|(_, v)| v.name == *method)
-                {
-                    let partial_before_args = ctx.partial_moved_locals.clone();
-                    let mut fields: Vec<Operand> =
-                        args.iter().map(|a| lower_expr_to_operand(ctx, a)).collect();
-                    // See suppress_enum_field_arg_drops: a bare heap-local arg
-                    // is moved into the enum; without this, Rust-style
-                    // `Enum::Variant(args)` double-frees a heap-owning (e.g.
-                    // recursive enum) field at scope exit.
-                    suppress_enum_field_arg_drops(ctx, type_name, idx as u32, args, &mut fields, &partial_before_args);
-                    return RValue::EnumVariant {
-                        enum_name: type_name.clone(),
-                        variant_idx: idx as u32,
-                        fields,
-                    };
-                }
+            let found = ctx.enum_defs.get(type_name.as_str()).and_then(|vs| vs.iter().position(|v| v.name == *method));
+            if let Some(idx) = found {
+                // V54-2: a generic variant (`Option::Some(p)`) is built as its instance,
+                // like `Some(p)`: as the template its payload erased to i64 and leaked.
+                let enum_name = generic_variant_build_name(ctx, type_name.clone(), idx as u32, args);
+                let partial_before_args = ctx.partial_moved_locals.clone();
+                let mut fields: Vec<Operand> = args.iter().map(|a| lower_expr_to_operand(ctx, a)).collect();
+                // See suppress_enum_field_arg_drops: a bare heap-local arg
+                // is moved into the enum; without this, Rust-style
+                // `Enum::Variant(args)` double-frees a heap-owning (e.g.
+                // recursive enum) field at scope exit.
+                suppress_enum_field_arg_drops(ctx, &enum_name, idx as u32, args, &mut fields, &partial_before_args);
+                return RValue::EnumVariant { enum_name, variant_idx: idx as u32, fields };
             }
             // Rust-style spelling of the generic-associated-fn call handled
             // in the `MethodCall` (dotted) arm above -- see
@@ -35719,8 +35700,15 @@ fn retain_or_move_literal_element(ctx: &mut LoweringContext, e: &ast::Expr, op: 
     }
     // V53-4: a nullary variant spelled `L::Nil` / `Nil` is an Identifier but a fresh
     // value like `L.Nil`, not a named place: sharing it leaked one box per tuple.
-    let ast::Expr::Identifier { name, .. } = e else { return false };
-    if find_local_by_name(ctx, name).is_none() && find_enum_variant(ctx, name).is_some() {
+    // V54-1: resolve the name as infer_expr_type does (arm mask, local, actor field,
+    // module-level `let`, then variant): a global named like a variant is a named
+    // place, and moving it into the literal unretained freed it (a double free).
+    let ast::Expr::Identifier { name, span: id_span } = e else { return false };
+    let is_place = visible_local(ctx, name).is_some()
+        || bare_actor_field_type(ctx, name).is_some()
+        || ctx.mutable_globals.contains_key(name.as_str())
+        || ctx.const_defs.contains_key(name.as_str());
+    if (arm_variant_masked(ctx, name, *id_span) || !is_place) && find_enum_variant(ctx, name).is_some() {
         return false;
     }
     // A shareable struct/enum element gets its own owner, from a param or a
@@ -35852,6 +35840,22 @@ fn monomorphize_struct(
     sync_owned_struct_registry(ctx);
 
     mangled
+}
+
+/// The enum a variant constructor is BUILT as: a generic variant's instance when a
+/// payload of the instance owns heap memory (the instance-typed value's drop frees what
+/// the template build stored uncopied), else the template (scalar payloads are
+/// bit-identical). Shared by `Some(s)` and `Option::Some(s)` (V54-2).
+fn generic_variant_build_name(ctx: &mut LoweringContext, enum_name: String, vidx: u32, args: &[ast::Expr]) -> String {
+    let Some(inst) = infer_generic_variant_instance(ctx, &enum_name, vidx, args) else {
+        return enum_name;
+    };
+    let heap_payload = ctx.enum_defs.get(inst.as_str()).and_then(|vs| vs.get(vidx as usize)).is_some_and(|v| {
+        v.fields.iter().any(|f| {
+            matches!(f, MirType::Str | MirType::Array(_, _) | MirType::Map { .. } | MirType::Struct(_) | MirType::Enum(_))
+        })
+    });
+    if heap_payload { inst } else { enum_name }
 }
 
 /// Monomorphize a generic enum template with concrete type arguments.

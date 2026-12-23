@@ -1,0 +1,108 @@
+// 1.4.1 verifier round 54: literal elements the round-53 fix misjudged.
+// V54-1 a module-level `let` named like an enum variant (`Red`, `Nil`) used as a tuple /
+// array element was moved in unretained (a double free); V54-2 the std constructors spelled
+// `Option.None`, `Option::None`, bare `None`, `Result::Ok(p)`, `Option::Some(p)` in a tuple
+// leaked their tuple. The std shapes return n + len(s), the global shapes 7.
+use std::option::{Option, Some, None}
+use std::result::{Result, Ok, Err}
+
+struct P {
+    s: str,
+    n: i64,
+}
+
+enum E {
+    Red,
+    Blue,
+}
+
+enum L<T> {
+    Cons(T, L<T>),
+    Nil,
+}
+
+enum Q {
+    W(P),
+    Z,
+}
+
+let Red: Q = Q.W(P { s: "qq", n: 5 })
+let Nil: Q = Q.W(P { s: "rr", n: 5 })
+
+fn pv(p: P) -> i64 {
+    return p.n + len(p.s)
+}
+
+fn qv(q: Q) -> i64 {
+    return match q {
+        Q.W(p) => pv(p),
+        Q.Z => 0,
+    }
+}
+
+fn mk(i: i64) -> P {
+    return P { s: "p" + to_string(i % 10), n: i }
+}
+
+fn g_tup() -> i64 {
+    let (a, k) = (Red, 0)
+    return qv(a) + k
+}
+
+fn g_arr() -> i64 {
+    let xs = [Red]
+    return qv(xs[0])
+}
+
+fn g_nil() -> i64 {
+    let (a, k) = (Nil, 0)
+    return qv(a) + k
+}
+
+fn opt_dot_none(p: P) -> i64 {
+    let (z, q) = (Option.None, p)
+    return pv(q)
+}
+
+fn opt_colon_none(p: P) -> i64 {
+    let (z, q) = (Option::None, p)
+    return pv(q)
+}
+
+fn bare_none(p: P) -> i64 {
+    let (z, q) = (None, p)
+    return pv(q)
+}
+
+fn res_colon_ok(p: P) -> i64 {
+    let (r, k) = (Result::Ok(p), 1)
+    return match r {
+        Ok(x) => pv(x) + k - 1,
+        Err(_) => 1000,
+    }
+}
+
+fn opt_colon_some(p: P) -> i64 {
+    let (r, k) = (Option::Some(p), 1)
+    return match r {
+        Some(x) => pv(x) + k - 1,
+        None() => 1000,
+    }
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut i = 0
+    while i < it {
+        total = total + g_tup() + g_arr() + g_nil()
+        total = total + opt_dot_none(mk(i)) + opt_colon_none(mk(i)) + bare_none(mk(i))
+        total = total + res_colon_ok(mk(i)) + opt_colon_some(mk(i))
+        i = i + 1
+    }
+    println(total + qv(Red) + qv(Nil) - 14)
+}

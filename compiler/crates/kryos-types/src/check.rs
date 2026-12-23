@@ -11567,6 +11567,14 @@ impl TypeChecker {
                 !d.generic_var_ids.is_empty() && d.variants.iter().any(|(n, _)| n == v)
             })
         };
+        // V54-2: the std `Result` / `Option` constructors in every spelling (`Option.None`,
+        // `Option::None`, `Result::Ok(p)`, `Option::Some(p)`), not only `Result.Ok(..)`.
+        let std_ctor = |ty: &str, v: &str, args: &[Expr]| match (ty, v) {
+            ("Result", "Ok" | "Err") | ("Option", "None") => true,
+            ("Option", "Some") => args.iter().any(|a| self.ctor_leaves_open_slot(a)),
+            _ => false,
+        };
+        let qualified = |ty: &str, v: &str, args: &[Expr]| std_ctor(ty, v, args) || generic_enum_variant(ty, v);
         match e {
             Expr::NoneLiteral { .. } => true,
             Expr::FnCall { callee, args, .. } => {
@@ -11575,29 +11583,24 @@ impl TypeChecker {
                 open || (ctor && args.iter().any(|a| self.ctor_leaves_open_slot(a)))
             }
             Expr::MethodCall { object, method, args, .. } => match object.as_ref() {
-                Expr::Identifier { name, .. } if name == "Result" || name == "Option" => {
-                    method == "Ok"
-                        || method == "Err"
-                        || method == "None"
-                        || (method == "Some" && args.iter().any(|a| self.ctor_leaves_open_slot(a)))
-                }
-                Expr::Identifier { name, .. } => generic_enum_variant(name, method),
+                Expr::Identifier { name, .. } => qualified(name, method, args),
                 _ => false,
             },
-            Expr::StaticMethodCall { type_name, method, .. } => generic_enum_variant(type_name, method),
+            Expr::StaticMethodCall { type_name, method, args, .. } => qualified(type_name, method, args),
             // V53-4: a nullary variant `G1.Z` (field access) / `L::Nil` (one qualified identifier).
             Expr::FieldAccess { object, field, .. } => {
-                matches!(object.as_ref(), Expr::Identifier { name, .. } if generic_enum_variant(name, field))
+                matches!(object.as_ref(), Expr::Identifier { name, .. } if qualified(name, field, &[]))
             }
             Expr::Identifier { name, .. } => match name.split_once("::") {
-                Some((ty, v)) => generic_enum_variant(ty, v),
-                // A bare nullary variant (`Nil`), unless a variable of that name shadows it.
+                Some((ty, v)) => qualified(ty, v, &[]),
+                // A bare nullary variant (`Nil`, `None`), unless a variable of that name shadows it.
                 None => {
                     self.env.lookup_var(name).is_none()
-                        && self
-                            .env
-                            .find_enum_by_variant(name)
-                            .is_some_and(|d| !d.generic_var_ids.is_empty())
+                        && (name == "None"
+                            || self
+                                .env
+                                .find_enum_by_variant(name)
+                                .is_some_and(|d| !d.generic_var_ids.is_empty()))
                 }
             },
             // V53-3: an open-slot constructor inside an array / map / tuple literal.

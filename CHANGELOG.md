@@ -598,6 +598,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     (`Some(x) => x, None() => mk(0)`) passed to a call releases the payload.
   - Pinned by `tests/zero_holes/arm_tuple_destructure_place_tail` and the
     ownership-matrix row `ob_block_tail_r45`.
+- Verifier round 54:
+  - A module-level `let` named like an enum variant (`let Red: Q = ..` beside
+    `enum E { Red }`, a `Nil` beside a generic `L<T>.Nil`) used as a tuple or
+    array element (`let (a, k) = (Red, 1)`, `[Red]`) is a shared value
+    again. Round 53 moved it into the literal as if it were a fresh variant:
+    the function freed the global, a double free / use-after-free on every
+    backend (wrong values on LLVM, a crash on the JIT and Cranelift AOT).
+  - The std constructors spelled `Option.None`, `Option::None`, bare `None`,
+    `Result::Ok(p)` and `Option::Some(p)` in a tuple literal are released.
+    They leaked one value per evaluation on every backend.
+    `Option::Some(p)` (any `Enum::Variant(..)` of a generic enum) is now built
+    and typed as its instance, like `Some(p)`.
+  - `let (t, k) = ((5, 1), 2)` followed by a use of `t` works on the JIT and
+    Cranelift AOT. It panicked `array index out of bounds: index 0 but length
+    is 0` (the inner tuple was released with the outer one).
+  - Pinned by `tests/zero_holes/global_named_variant_literal_element`,
+    `tests/zero_holes/tuple_destructure_nested_tuple_literal` and the
+    ownership-matrix rows `ob_r54` and `ob_r54t`.
 - Verifier round 53:
   - A tuple literal holding an array or map literal of a constructor whose
     other type argument nothing fixes (`let (xs, k) = ([Ok(p)], 1)`,
