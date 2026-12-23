@@ -35717,7 +35717,10 @@ fn retain_or_move_literal_element(ctx: &mut LoweringContext, e: &ast::Expr, op: 
     if own::consume_store(ctx, op) {
         return matches!(e, ast::Expr::FieldAccess { .. }) && matches!(ty, MirType::Function { .. });
     }
-    if !matches!(e, ast::Expr::Identifier { .. }) {
+    // V53-4: a nullary variant spelled `L::Nil` / `Nil` is an Identifier but a fresh
+    // value like `L.Nil`, not a named place: sharing it leaked one box per tuple.
+    let ast::Expr::Identifier { name, .. } = e else { return false };
+    if find_local_by_name(ctx, name).is_none() && find_enum_variant(ctx, name).is_some() {
         return false;
     }
     // A shareable struct/enum element gets its own owner, from a param or a

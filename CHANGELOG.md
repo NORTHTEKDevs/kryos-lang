@@ -598,6 +598,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     (`Some(x) => x, None() => mk(0)`) passed to a call releases the payload.
   - Pinned by `tests/zero_holes/arm_tuple_destructure_place_tail` and the
     ownership-matrix row `ob_block_tail_r45`.
+- Verifier round 53:
+  - A tuple literal holding an array or map literal of a constructor whose
+    other type argument nothing fixes (`let (xs, k) = ([Ok(p)], 1)`,
+    `({"a": Ok(p)}, 1)`, `([GE2.A(p)], 1)`) is released with everything in
+    it. It leaked one value per evaluation on every backend.
+  - A nullary variant of a generic enum in a tuple literal (`(G1.Z, 1)`,
+    `(L.Nil, 1)`, `(L::Nil, 1)`, `(Nil, 1)`) is released, also when it is
+    stored into a typed slot and reassigned. It leaked on every backend, and
+    the `L::Nil` / `Nil` spellings leaked even with an annotated tuple.
+  - A closure that captures a variable and returns a `Result` / `Option` /
+    enum without a return annotation (`let f = |x: i64| Ok(x + k)`) no longer
+    leaks its result on LLVM.
+  - In a `T: Sh` function, `x.sh()` on a binding taken out of a
+    `Result<T, T>` built from `Ok(v)` (annotated, or fixed by a later
+    `a = Err(w)`) is accepted. It was a false `E0107`.
+  - Pinned by `tests/zero_holes/bound_generic_open_slot_method` and the
+    ownership-matrix row `ob_r53`.
 - Verifier round 52:
   - A bare `Ok(v)` / `Err(v)` whose other type argument nothing fixes
     (`let (a, b) = (Ok(v), 1)`, and `let a = Ok(v)` inside a generic

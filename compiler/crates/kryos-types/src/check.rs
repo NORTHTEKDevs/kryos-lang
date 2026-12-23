@@ -6755,6 +6755,19 @@ impl TypeChecker {
                 let r = name_generic_vars(&self.engine.resolve(&t), &roots);
                 if matches!(r, Type::Struct { .. } | Type::Tuple { .. }) {
                     concrete_type_to_type_expr(&r)
+                } else if matches!(r, Type::Result { .. } | Type::Option { .. } | Type::Enum { .. }) {
+                    // V53-1: an enum return (`|x| Ok(x + k)`). With an i64 return
+                    // the LLVM closure call leaked the boxed result. A constructor
+                    // slot nothing fixes (the `Err` above) takes i64, as for a let.
+                    let open: std::collections::HashSet<u32> = self
+                        .bridge_open_vars
+                        .iter()
+                        .filter_map(|v| match self.engine.resolve(&Type::Var(*v)) {
+                            Type::Var(root) => Some(root),
+                            _ => None,
+                        })
+                        .collect();
+                    concrete_type_to_type_expr(&default_open_vars(&r, &open))
                 } else if let Type::Shared { inner } = &r {
                     // 1.4.1 verifier round 4: a `shared` return (`|| pop(a)`,
                     // `|| shared(..)`). With an i64 return the ownership pass
@@ -11572,6 +11585,28 @@ impl TypeChecker {
                 _ => false,
             },
             Expr::StaticMethodCall { type_name, method, .. } => generic_enum_variant(type_name, method),
+            // V53-4: a nullary variant `G1.Z` (field access) / `L::Nil` (one qualified identifier).
+            Expr::FieldAccess { object, field, .. } => {
+                matches!(object.as_ref(), Expr::Identifier { name, .. } if generic_enum_variant(name, field))
+            }
+            Expr::Identifier { name, .. } => match name.split_once("::") {
+                Some((ty, v)) => generic_enum_variant(ty, v),
+                // A bare nullary variant (`Nil`), unless a variable of that name shadows it.
+                None => {
+                    self.env.lookup_var(name).is_none()
+                        && self
+                            .env
+                            .find_enum_by_variant(name)
+                            .is_some_and(|d| !d.generic_var_ids.is_empty())
+                }
+            },
+            // V53-3: an open-slot constructor inside an array / map / tuple literal.
+            Expr::ArrayLiteral { elements, .. } | Expr::TupleLiteral { elements, .. } => {
+                elements.iter().any(|a| self.ctor_leaves_open_slot(a))
+            }
+            Expr::MapLiteral { entries, .. } => entries
+                .iter()
+                .any(|(k, v)| self.ctor_leaves_open_slot(k) || self.ctor_leaves_open_slot(v)),
             _ => false,
         }
     }
@@ -14682,7 +14717,16 @@ impl TypeChecker {
                 // `Showable::show(self) -> str` is in scope. Each impl resolves
                 // the actual function during monomorphization in MIR lowering.
                 if let Type::Var(id) = &obj_ty {
-                    if let Some(bounds) = self.generic_var_bounds.get(id).cloned() {
+                    // V53-2: a fresh var unified with `T` (an `Ok(v)` slot meeting a
+                    // `Result<T, T>` annotation) can become the root; the bounds
+                    // stay keyed by `T`'s own id, so look them up through it.
+                    let bounds = self.generic_var_bounds.get(id).cloned().or_else(|| {
+                        self.generic_var_bounds
+                            .iter()
+                            .find(|(k, _)| self.engine.resolve(&Type::Var(**k)) == Type::Var(*id))
+                            .map(|(_, b)| b.clone())
+                    });
+                    if let Some(bounds) = bounds {
                         for trait_name in &bounds {
                             if let Some(trait_def) =
                                 self.env.lookup_trait(trait_name).cloned()

@@ -1,0 +1,53 @@
+// expect-out: 3 | 7 | 3
+// 1.4.1 verifier round 53 (V53-2): in a `T: Sh` body, `Ok(v)` meeting `Result<T, T>` (an
+// annotation, or a later `a = Err(w)`) made the fresh slot var the root of `T`, so `x.sh()` on
+// the match binding was a false E0107 ("no method sh found for type ?T").
+use std::result::{Result, Ok, Err}
+
+struct P {
+    s: str,
+    n: i64,
+}
+
+trait Sh {
+    fn sh(self) -> i64
+}
+
+impl Sh for P {
+    fn sh(self) -> i64 {
+        return self.n + len(self.s)
+    }
+}
+
+fn annotated<T: Sh>(v: T, w: T) -> i64 {
+    let a: Result<T, T> = Ok(v)
+    return match a {
+        Ok(x) => x.sh(),
+        Err(y) => y.sh(),
+    }
+}
+
+fn reassigned<T: Sh>(v: T, w: T) -> i64 {
+    let mut a = Ok(v)
+    a = Err(w)
+    return match a {
+        Ok(x) => x.sh(),
+        Err(y) => y.sh(),
+    }
+}
+
+fn err_slot<T: Sh>(v: T) -> i64 {
+    let a: Result<i64, T> = Err(v)
+    return match a {
+        Ok(x) => x,
+        Err(y) => y.sh(),
+    }
+}
+
+fn main() {
+    let p = P { s: "zz", n: 1 }
+    let q = P { s: "ab", n: 5 }
+    println(annotated(p, q))
+    println(reassigned(p, q))
+    println(err_slot(p))
+}
