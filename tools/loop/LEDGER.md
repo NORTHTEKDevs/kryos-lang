@@ -17793,3 +17793,56 @@ Rulings:
   MIR's own mangling; the full gate is the check against that.
 
 Gate b83: 34 rc=0 + ALLDONE; zero_holes 1200 PASS 0 FAIL; cargo test 1198 passed 0 failed; ownership matrix 399 rows x 3 legs PASS.
+
+## 2026-12-23 - Verifier round 53 (fix commit cc1bb091)
+
+Verifier round 53 (opus, against 51fa4ac3) reported 4 defects; the
+clean-round counter stays 0. All predate round 52 (same counts on
+kryos_base.exe). Values were correct on all backends; free-diag 0; no
+use-after-free, double free or capability bypass. Round 50..52 pins and rows
+ob_r47..ob_r52 passed x3 in that round.
+
+Findings and fixes:
+- V53-3 MEDIUM leak (all 3): `let (xs, k) = ([Ok(p)], 1)`, `({"a": Ok(p)}, 1)`,
+  `([GE2.A(p)], 1)`. Root cause: ctor_leaves_open_slot (round 52) did not look
+  inside array / map literals. Fix: recurse into array / tuple elements and
+  map entries.
+- V53-4 MEDIUM leak (all 3): `(G1.Z, 1)`, `(L.Nil, 1)`, `(L::Nil, 1)`, and
+  stored + reassigned. Root causes: (a) the checker test had no case for a
+  nullary variant (FieldAccess `G1.Z`, Identifier `L::Nil` / `Nil`); (b) in
+  MIR, retain_or_move_literal_element treated any Identifier element as a
+  named place and shared it, so `L::Nil` / `Nil` leaked even with an annotated
+  tuple (found by me after the first fix build; bare `Nil` found by me too).
+  Fix: both cases in the checker (a bare name only when lookup_var finds no
+  variable); in MIR an Identifier that find_enum_variant resolves and no local
+  shadows is a fresh value.
+- V53-1 MEDIUM leak (LLVM): a capturing closure with an unannotated
+  Result / Option return (`|x: i64| Ok(x + k)`): one arc per call. Root
+  cause: the G4-round-26 closure return export covered struct / tuple /
+  shared / void only, so the lambda lowered with `-> i64` (MIR diff showed
+  `__lambda_0(..) -> i64` vs `-> Result___i64_i64`). Fix: export Result /
+  Option / enum returns, open constructor slots defaulted to i64.
+- V53-2 LOW false E0107: `let a: Result<T, T> = Ok(v)` (or `a = Err(w)`) in a
+  `T: Sh` body, then `x.sh()`. Root cause: generic_var_bounds is keyed by
+  `T`'s own var id, but the unification made the fresh slot var the root.
+  Fix: fall back to the in-scope generic parameter resolving to the same
+  root. Not a relaxation: the bound applied is the declared one.
+
+RED -> GREEN evidence:
+- Reproduced by me before the fix: v3 arrok str 84/44 box 40 at N=40
+  (arrann control balanced); v4 ltup jit/cl box 40, ll arc 40; v1b tail ll
+  arc 40 (tailann clean); v2 E0107 on all 3.
+- Pin bound_generic_open_slot_method: RED E0107 x3 -> PASS x3.
+- Matrix row ob_r53 (11 shapes, 223300): RED leak on CL/JIT/LL -> PASS x3.
+- After the fix: v3 / v4 / v1b, all modes at N=20/40 on jit/cl/ll balanced
+  (arr, str, arc, box), free-diag 0; L::Nil / Nil / G1::Z / annotated probes
+  box 80/80. Pins open_slot_ctor_checked_type, generic_struct_literal_checked_
+  instance, tuple_destructure_fresh_enum_element, generic_struct_empty_field_
+  binding, block_tail_generic_local_instance, generic_variant_compound_binding,
+  l141_tuple_enum_element PASS x3; ob_r47..ob_r53 PASS x3; clippy rc=0; lint 0.
+
+Ruling: a bare nullary-variant name counts as a constructor only when no
+variable of that name is in scope - a local shadows a variant in lowering too
+- cost if wrong: a shadowed name would export an extra tuple type, which only
+re-states the checked type.
+Gate b84: 34 rc=0 + ALLDONE; zero_holes 1201 PASS 0 FAIL; cargo test 1198 passed 0 failed; ownership matrix 400 rows x 3 legs PASS.
