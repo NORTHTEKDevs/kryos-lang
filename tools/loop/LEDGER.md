@@ -17602,3 +17602,72 @@ Rulings:
   through parse_map_or_block_expr, which now resets too) - costs: none.
 
 Gate b79: 34 rc=0 + ALLDONE; zero_holes 1195 PASS 0 FAIL; cargo test 1198 passed 0 failed; ownership matrix 396 rows x 3 legs PASS; clippy -D warnings rc=0; lint 0 findings.
+
+## 2026-12-22 - Verifier round 50 (fix commit 7b5da272)
+
+Verifier round 50 (opus, against d6906444) reproduced 5 defects; clean-round
+counter stays 0. All pre-existing (none caused by round 49's diff); V50-2 and
+V50-5 are shapes the V49-2 / V49-8 fixes did not reach. All regression pins
+from rounds 47-49 and matrix rows ob_r47..ob_r49 passed x3 in that round.
+
+Findings and fixes:
+- V50-1 CRITICAL UAF: `let (e, n) = (E.A(s), 3)` (also `(E, E)` from a call,
+  `(Option<Q>, i64)`): wrong value or index panic on jit/cl/ll. Root cause:
+  destructure_tuple_let shared only owned STRUCT elements of an owned tuple;
+  an enum element stayed an alias and the tuple's drop freed its payload
+  (MIR `_13 = _12.0; drop(_12)`). Fix: owned enum elements are shared too.
+  The existing pin l141_tuple_enum_element ran only under KRYOS_FREE_DIAG,
+  which masked the stale read.
+- V50-2 CRITICAL (wrong value on LLVM + leak): generic struct literal whose
+  param only an empty field mentions (`OA { xs: [] }` + push), or with nested
+  empty fields (`[[]]`, `([], 1)`) beside the informative one. Fix: the MIR's
+  binds_nothing recurses through nested array / tuple literals; binding order
+  is informative fields -> the let's own instance (pending_let_expected) ->
+  the return instance -> empty fields. The checker records an unannotated
+  struct-literal let with an empty container field in resolved_let_types, and
+  the let passes that type as pending_let_expected.
+- V50-3 MEDIUM leak: block tail `match` / `elif` chain over enums the block
+  declares. The block result copied the hidden arm slot (`_11 = _8`), which
+  slot_defs_all_owned did not follow, so the let shared it again and the slot
+  leaked. Fix: slot_defs_owned_by follows an unnamed Use source whose defs are
+  all owned (depth 8).
+- V50-4 MEDIUM leak: `let e = 5  let w = { let e = mk(i)  e }`. The tail's
+  pre-lowering value copy did not fire (the name resolved to the outer i64),
+  so the let cloned the moved block-local and nothing released it. Fix: a
+  struct src that is a named local the block moved out (block_value_is_owned)
+  is cloned and then dropped (drop_fresh_src).
+- V50-5 LOW false rejection: struct literal inside ( ) / [ ] in an if / for /
+  while head (E0009). Fix: parse_expr_delimited resets no_struct_literal for
+  call arguments, index, array elements and paren / tuple elements.
+
+RED -> GREEN evidence:
+- V50-1 reproduced by me before the fix: `5 0 0` rc=0 on run; MIR above.
+  Pins run RED on the old binary: tuple_destructure_fresh_enum_element rc=98
+  `5 | 0 | 0` x3; generic_struct_empty_field_binding LL ` |  |  | 0`;
+  condition_delimited_struct_literal E0009 on CL/LL; ob_r50 FAIL JIT/LL value
+  + memstats. After the build: all three pins PASS x3, ob_r47..ob_r50 PASS x3
+  (ob_r50 hand-computed 82500 matched), plus round-49 pins and
+  l141_tuple_enum_element PASS x3.
+- Verifier repros after the fix: v3v call_en/lit_en/local_en 724, call_es 9,
+  call_opt/call_q 729; v3m 722 2 722; v2b abc x3 on LLVM; modes N=20/40 for
+  v3v (6 modes), v1 (6), v4 (6), v4b (3), b1 (9): every leg balanced
+  (arr/str new==dealloc, arc_live 0, box_live 0), free-diag 0 on all 3.
+- Clippy -D warnings rc=0; lint lower.rs + parser.rs + check.rs 0 findings.
+
+Rulings:
+- Ruling: V50-2 binding order changed so the return-type instance is tried
+  before an empty field (it was after) - an empty field can only ever infer
+  i64, so it is now the last resort - costs if wrong: a generic fn returning
+  an instance of the same struct whose empty field really is i64 would still
+  bind i64 through the return instance; no other effect.
+- Ruling: the checker records struct-literal let types only when a field is
+  an uninformative literal (empty container, nested empty, `None()` /
+  `Option.None()`), not every struct-literal let, to keep the MIR's own typing
+  unchanged elsewhere - costs if wrong: an uninformative shape outside that
+  list still binds from the default. While drafting this ruling I tested the
+  `None()` shape (`let mut g = OB { o: None() }` then `g.o = Some(v)`): LLVM
+  printed `` / `0`, so gate b80 was stopped minutes in, `None()` was added to
+  both lists, the pin gained `f_none` (RED on LLVM: `abc |  | abc | abc | 12`),
+  and the gate was rerun as b81.
+
+Gate b81: 34 rc=0 + ALLDONE; zero_holes 1198 PASS 0 FAIL; cargo test 1198 passed 0 failed; ownership matrix 397 rows x 3 legs PASS.
