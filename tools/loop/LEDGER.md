@@ -17846,3 +17846,54 @@ variable of that name is in scope - a local shadows a variant in lowering too
 - cost if wrong: a shadowed name would export an extra tuple type, which only
 re-states the checked type.
 Gate b84: 34 rc=0 + ALLDONE; zero_holes 1201 PASS 0 FAIL; cargo test 1198 passed 0 failed; ownership matrix 400 rows x 3 legs PASS.
+
+## 2026-12-23 - Verifier round 54 (fix commit c42cad92)
+
+Verifier round 54 (opus, against cc1bb091) reported 3 defects; the
+clean-round counter stays 0. V54-1 is a regression introduced by cc1bb091
+(round 53); V54-2 and V54-3 predate it. About 75 other shapes were clean
+(nested open slots, shadowing, cross-module, closure enum returns, bound
+lookup negatives / positives). Round pins and ob_r47..ob_r53 passed x3.
+
+Findings and fixes:
+- V54-1 CRITICAL double free / use-after-free (all 3, regression): a
+  module-level `let Red: Q` beside `enum E { Red }` used as `(Red, 1)` /
+  `[Red]` (also a global `Nil` beside generic `L<T>.Nil`, and cross-module).
+  Root cause: my round-53 MIR test (`find_local_by_name(..).is_none() &&
+  find_enum_variant(..)`) skipped globals and actor fields, so the global was
+  moved into the literal unretained. Fix: resolve in infer_expr_type's order
+  (arm mask, visible local, bare actor field, mutable_globals / const_defs,
+  then variant).
+- V54-2 MEDIUM leak (all 3): `(Option.None, p)`, `(Option::None, p)`,
+  `(None, p)`, `(Result::Ok(p), 1)`, `(Option::Some(p), 1)`. Root causes: (a)
+  ctor_leaves_open_slot recognized the std constructors only as
+  `Result.X(..)` method calls; (b) found by me after the first fix build:
+  an `Enum::Variant(..)` StaticMethodCall of a generic enum lowered and
+  typed as the raw template, so `Option::Some(p)` still leaked (MIR showed
+  `_3: Option` / `x: i64` vs `Option___P` for `Some(p)`). Fix: std
+  constructors in every spelling in the checker; the StaticMethodCall arms
+  (inference and construction) use the FnCall instance rule, factored as
+  generic_variant_build_name.
+- V54-3 HIGH false panic (JIT / CL, also 1.4.0): `let (t, k) = ((5, 1), 2)`
+  then any use of `t`: `array index out of bounds: index 0 but length is 0`.
+  Root cause: destructure_tuple_let shared struct / enum elements of an
+  owned (fresh) tuple but not tuple elements; MIR showed `_2 = _1.0` then
+  `drop(_1)`. Fix: a tuple element takes its own share (emit_value_share).
+
+RED -> GREEN evidence:
+- Pin global_named_variant_literal_element: RED CL rc=139 (bogus size
+  class), LL double free + values `147 | 7 | 0 | 21 | 7` -> PASS x3.
+- Pin tuple_destructure_nested_tuple_literal: RED JIT/CL rc=98 index panic
+  -> PASS x3.
+- Matrix ob_r54 (105700): RED JIT value, LL double-free / leak / value ->
+  PASS x3. ob_r54t (nested tuples holding P / str / [i64], 23080): PASS x3.
+- After the fix: verify54 t2 modes odn ocn bn rco ocs po rcann odann at
+  N=20/40 balanced on jit/cl/ll (arr, str, arc, box), free-diag 0; g3 arr /
+  gennil / tupann correct (140 | 7, 280 | 7) with box live 5 constant (the
+  globals), free-diag 0; nested-tuple loop probe balanced x3. Round pins
+  (8 earlier + 2 new) PASS x3; ob_r47..ob_r54t PASS x3; clippy rc=0; lint 0.
+
+Ruling: a bare `None` in a tuple counts as an open std constructor even if a
+user enum also declares a `None` variant - cost if wrong: an extra tuple type
+export that only re-states the checked type.
+Gate b85: 34 rc=0 + ALLDONE; zero_holes 1203 PASS 0 FAIL; cargo test 1198 passed 0 failed; ownership matrix 402 rows x 3 legs PASS.
