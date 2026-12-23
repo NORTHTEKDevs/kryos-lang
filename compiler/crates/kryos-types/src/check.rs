@@ -8323,6 +8323,28 @@ impl TypeChecker {
                         // was an ICE, and a block tail naming it resolved to an
                         // outer `x` of another type.
                         None => pattern.is_none(),
+                        // 1.4.1 verifier round 50 (V50-2): a struct literal with
+                        // an empty container field (`OA { xs: [] }`, `[[]]`,
+                        // `([], 1)`): a generic param only that field mentions is
+                        // fixed by later uses, which the MIR cannot see.
+                        Some(Expr::StructLiteral { fields, .. }) => {
+                            fn empty_lit(e: &Expr) -> bool {
+                                match e {
+                                    Expr::ArrayLiteral { elements, .. } => elements.iter().all(empty_lit),
+                                    Expr::MapLiteral { entries, .. } => entries.is_empty(),
+                                    Expr::TupleLiteral { elements, .. } => elements.iter().any(empty_lit),
+                                    Expr::NoneLiteral { .. } => true,
+                                    Expr::FnCall { callee, args, .. } if args.is_empty() => {
+                                        matches!(callee.as_ref(), Expr::Identifier { name, .. } if name == "None")
+                                    }
+                                    Expr::MethodCall { object, method, args, .. } if args.is_empty() && method == "None" => {
+                                        matches!(object.as_ref(), Expr::Identifier { name, .. } if name == "Option")
+                                    }
+                                    _ => false,
+                                }
+                            }
+                            pattern.is_none() && fields.iter().any(|(_, fe)| empty_lit(fe))
+                        }
                         _ => false,
                     };
                     if record {

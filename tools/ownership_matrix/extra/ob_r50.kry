@@ -1,0 +1,91 @@
+// 1.4.1 verifier round 50: block tails picking among block-local enums
+// (`match` / `elif`, V50-3), a block-local struct shadowing an outer name
+// (V50-4), a fresh tuple destructure holding an enum (V50-1) and a generic
+// struct literal typed by a later push (V50-2). Every call must balance.
+struct Q {
+    s: str,
+    xs: [i64],
+}
+
+enum EN {
+    A(Q),
+    B(str),
+}
+
+struct OA<T> {
+    xs: [T],
+}
+
+fn mk(i: i64) -> Q {
+    return Q { s: "q" + to_string(i % 10), xs: [i, 1] }
+}
+
+fn ev(e: EN) -> i64 {
+    return match e {
+        EN.A(q) => q.xs[0] + len(q.s),
+        EN.B(s) => len(s),
+    }
+}
+
+fn l_match(i: i64) -> i64 {
+    let w = {
+        let e: EN = EN.A(mk(i))
+        let f: EN = EN.B("bb" + to_string(i % 10))
+        match i % 2 {
+            0 => e,
+            _ => f,
+        }
+    }
+    return ev(w)
+}
+
+fn l_elif(i: i64) -> i64 {
+    let w = {
+        let e = EN.A(mk(i))
+        let f = EN.B("bb" + to_string(i % 10))
+        if i % 2 == 0 {
+            e
+        } elif i % 2 == 1 {
+            f
+        } else {
+            f
+        }
+    }
+    return ev(w)
+}
+
+fn sh_struct(i: i64) -> i64 {
+    let e = 5
+    let w = {
+        let e = mk(i)
+        e
+    }
+    return e + w.xs[0] + len(w.s)
+}
+
+fn tup(i: i64) -> i64 {
+    let (e, k) = (EN.A(mk(i)), 1)
+    return ev(e) + k
+}
+
+fn f_only<T>(v: T) -> T {
+    let mut g = OA { xs: [] }
+    g.xs.push(v)
+    return g.xs[0]
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut i = 0
+    while i < it {
+        total = total + l_match(i) + l_elif(i) + sh_struct(i) + tup(i)
+        total = total + f_only(mk(i)).xs[0]
+        i = i + 1
+    }
+    println(total)
+}

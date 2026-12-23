@@ -2564,7 +2564,7 @@ impl Parser {
                 }
                 seen_lbracket_chain = true;
                 self.advance();
-                let index = self.parse_expr();
+                let index = self.parse_expr_delimited();
                 let rbracket = self.expect(TokenKind::RBracket);
                 let start = lhs.span();
                 lhs = Expr::IndexAccess {
@@ -3706,7 +3706,7 @@ impl Parser {
         let mut elements = Vec::new();
 
         while !self.check(TokenKind::RBracket) && !self.at_end() {
-            elements.push(self.parse_expr());
+            elements.push(self.parse_expr_delimited());
             if !self.check(TokenKind::RBracket) {
                 self.expect(TokenKind::Comma);
             }
@@ -3730,7 +3730,7 @@ impl Parser {
             };
         }
 
-        let first = self.parse_expr();
+        let first = self.parse_expr_delimited();
 
         if self.check(TokenKind::Comma) {
             // Tuple literal
@@ -3739,7 +3739,7 @@ impl Parser {
                 if self.check(TokenKind::RParen) {
                     break;
                 }
-                elements.push(self.parse_expr());
+                elements.push(self.parse_expr_delimited());
             }
             let rparen = self.expect(TokenKind::RParen);
             Expr::TupleLiteral {
@@ -3869,10 +3869,22 @@ impl Parser {
         }
     }
 
+    /// An expression inside `( )` or `[ ]`. The closing delimiter ends it, so
+    /// a struct literal is unambiguous there again even inside an `if` /
+    /// `while` / `for` / `match` head (1.4.1 verifier round 50, V50-5:
+    /// `if gv(Bx { v: 5 }) == 5 {` and `for b in [Bx { v: 1 }] {` were E0009).
+    fn parse_expr_delimited(&mut self) -> Expr {
+        let prev_no_struct = self.no_struct_literal;
+        self.no_struct_literal = false;
+        let e = self.parse_expr();
+        self.no_struct_literal = prev_no_struct;
+        e
+    }
+
     fn parse_arg_list(&mut self) -> Vec<Expr> {
         let mut args = Vec::new();
         while !self.check(TokenKind::RParen) && !self.at_end() {
-            args.push(self.parse_expr());
+            args.push(self.parse_expr_delimited());
             if !self.check(TokenKind::RParen) {
                 self.expect(TokenKind::Comma);
             }

@@ -1,0 +1,46 @@
+// expect-out: 5 | 6 | 4 | 9 | 3
+// 1.4.1 verifier round 50 (V50-1): destructuring a fresh tuple that holds an
+// enum with a heap payload (`let (e, n) = (E.A(s), 3)`) bound `e` as an alias
+// of the tuple, which was then released: `e` read a freed payload (0 / an
+// out-of-bounds panic) on every backend. The element takes its own share now.
+use std::option::{Option, Some, None}
+
+enum E {
+    A(str),
+    B([i64]),
+    C(Q),
+}
+
+struct Q {
+    s: str,
+    xs: [i64],
+}
+
+fn blen(e: E) -> i64 {
+    return match e {
+        E.A(s) => len(s),
+        E.B(xs) => len(xs),
+        E.C(q) => len(q.s) + q.xs[0],
+    }
+}
+
+fn mkq(n: i64) -> Q {
+    return Q { s: "q" + to_string(n), xs: [n, 1] }
+}
+
+fn main() {
+    let (e2, n2) = (E.A("hello"), 3)
+    println(blen(e2) + n2 - 3)
+    let (e3, n3) = (E.A("he" + to_string(n2) + "llo"), 3)
+    println(blen(e3) + n3 - 3)
+    let (e4, n4) = (E.B([1, 2, 3, 4]), 3)
+    println(blen(e4) + n4 - 3)
+    let (e5, n5) = (E.C(mkq(7)), 2)
+    println(blen(e5) + n5 - 2)
+    let (o, k) = (Some(mkq(1)), 1)
+    let r = match o {
+        Some(q) => len(q.s) + q.xs[0] + k - 1,
+        None() => 0,
+    }
+    println(r)
+}

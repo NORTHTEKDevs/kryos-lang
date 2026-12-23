@@ -598,6 +598,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     (`Some(x) => x, None() => mk(0)`) passed to a call releases the payload.
   - Pinned by `tests/zero_holes/arm_tuple_destructure_place_tail` and the
     ownership-matrix row `ob_block_tail_r45`.
+- Verifier round 50:
+  - Destructuring a fresh tuple that holds an enum with a heap payload
+    (`let (e, n) = (E.A(s), 3)`, a call returning `(E, E)`, `(Option<Q>,
+    i64)`) no longer reads the payload after the tuple released it (wrong
+    value or an index panic on every backend): the enum binding takes its
+    own reference, like a struct binding.
+  - A generic struct literal whose param only an empty field mentions
+    (`let mut g = OA { xs: [] }` then `g.xs.push(v)`, or `OB { o: None() }`
+    then `g.o = Some(v)`), or whose empty field
+    is nested (`[[]]`, `([], 1)`) beside the field that fixes the param, gets
+    the right instance: it bound `T = i64` (empty strings / `0` on LLVM and
+    a leak).
+  - A block whose value is a `match` / `elif` chain choosing among enums the
+    block declares (`let w = { let e = .. let f = .. match i % 2 { 0 => e,
+    _ => f } }`) no longer leaks the chosen value once per evaluation, and
+    neither does a block whose tail is a struct local shadowing an outer
+    name (`let e = 5  let w = { let e = mk(i)  e }`).
+  - A struct literal inside `( )` or `[ ]` in an `if` / `while` / `for` /
+    `match` head (`if gv(Bx { v: 5 }) == 5 {`, `for b in [Bx { v: 1 }] {`,
+    `if (Bx { v: 5 }).v == 5 {`) parses (it was E0009).
+  - Pinned by `tests/zero_holes/tuple_destructure_fresh_enum_element`,
+    `generic_struct_empty_field_binding`,
+    `condition_delimited_struct_literal` and the ownership-matrix row
+    `ob_r50`.
 - Verifier round 49:
   - A `match` whose subject is a block choosing between two of its own
     annotated generic-enum locals (`match { let e: E<Q> = ..  let f: E<Q> =

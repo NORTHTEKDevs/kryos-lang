@@ -10700,8 +10700,10 @@ fn destructure_tuple_let(
                 // A struct/enum element read is an alias into the tuple: as an
                 // owner it was freed twice (the self-host parser's Token box).
                 // An owned tuple is released after binding, so its struct
-                // element takes its own owner instead.
-                if owned && is_owned_struct_ty(ctx, &elem_ty) {
+                // element takes its own owner instead. An owned enum element
+                // too (1.4.1 verifier round 50, V50-1): as an alias of
+                // `(E.A(s), 3)` it read the payload after the tuple freed it.
+                if owned && (is_owned_struct_ty(ctx, &elem_ty) || is_owned_enum_ty(ctx, &elem_ty)) {
                     emit_struct_share(ctx, elem_local);
                 } else if matches!(elem_ty, MirType::Struct(_) | MirType::Enum(_)) {
                     ctx.borrowed_locals.insert(elem_local.0);
@@ -11538,7 +11540,12 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
             // no-arg generic static ctor (`List.new()`) can bind its type
             // params from it (see pending_let_expected).
             let saved_let_expected = ctx.pending_let_expected.take();
-            if ty.is_some() {
+            // V50-2: an unannotated generic struct literal whose params only an
+            // empty field fixes (`let mut g = OA { xs: [] }`, `T` from a later
+            // push) gets the checker's recorded type as its hint as well.
+            if ty.is_some()
+                || (matches!(value, Some(ast::Expr::StructLiteral { .. })) && ctx.let_types.contains_key(let_span))
+            {
                 ctx.pending_let_expected = Some(mir_ty.clone());
             }
             ctx.join_let_hint = match value {
@@ -12042,6 +12049,21 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             retain_shared_container = true;
                         } else {
                             match &src_ty {
+                                // 1.4.1 verifier round 50 (V50-4): the block
+                                // moved out a struct local it declares (`{ let e
+                                // = mk(i)  e }`, the local marked moved), here
+                                // with the name shadowing an outer `e`, which
+                                // kept the tail's value copy from firing. The
+                                // binding copies it and the moved local is
+                                // released right after; nothing released it.
+                                MirType::Struct(_)
+                                    if is_owned_struct_ty(ctx, &src_ty)
+                                        && ctx.locals.iter().any(|l| l.id == *src && l.name.is_some())
+                                        && value.as_ref().is_some_and(|v| block_value_is_owned(ctx, v, *src)) =>
+                                {
+                                    aggregate_clone = Some("__kryos_struct_index_clone");
+                                    drop_fresh_src = Some(*src);
+                                }
                                 // Only structs whose field graph the clone
                                 // helpers handle COMPLETELY (scalars +
                                 // str/array/map + nested such structs) take
@@ -27750,6 +27772,10 @@ fn slot_defs_all_owned(ctx: &LoweringContext, l: LocalId) -> bool {
 }
 
 fn slot_defs_owned_by(ctx: &LoweringContext, l: LocalId, share_fn: &str) -> bool {
+    slot_defs_owned_depth(ctx, l, share_fn, 0)
+}
+
+fn slot_defs_owned_depth(ctx: &LoweringContext, l: LocalId, share_fn: &str, depth: usize) -> bool {
     let mut n = 0usize;
     let lists = ctx.blocks.iter().map(|b| &b.instructions).chain(std::iter::once(&ctx.current_instructions));
     for ins in lists {
@@ -27766,10 +27792,21 @@ fn slot_defs_owned_by(ctx: &LoweringContext, l: LocalId, share_fn: &str) -> bool
                         || func == "__kryos_enum_index_clone"
                         || !(func.starts_with("kryos_") || func.starts_with("__kryos"))
                 }
-                RValue::Use(Operand::Local(_)) => ins.get(k + 1).is_some_and(|nx| {
-                    matches!(nx, Instruction::Assign { value: RValue::Call { func, args }, .. }
-                        if func == share_fn && matches!(args.first(), Some(Operand::Local(x)) if *x == l))
-                }),
+                RValue::Use(Operand::Local(src)) => {
+                    ins.get(k + 1).is_some_and(|nx| {
+                        matches!(nx, Instruction::Assign { value: RValue::Call { func, args }, .. }
+                            if func == share_fn && matches!(args.first(), Some(Operand::Local(x)) if *x == l))
+                    })
+                        // 1.4.1 verifier round 50 (V50-3): a block's result copied
+                        // from the hidden slot of its tail `match` / `elif` chain
+                        // (`_11 = _8`), every def of which is owned: the slot's
+                        // one reference passes through. Not counted, the `let`
+                        // shared it again and the slot leaked once per call.
+                        || (depth < 8
+                            && *src != l
+                            && ctx.locals.iter().any(|x| x.id == *src && x.name.is_none())
+                            && slot_defs_owned_depth(ctx, *src, share_fn, depth + 1))
+                }
                 // Round I (leak): a constructor built into the slot (`Some([k])`, `(xs, 6)`)
                 // owns its payload, like `fresh_ctor_root`.
                 RValue::EnumVariant { .. } | RValue::Tuple(_) => true,
@@ -35049,6 +35086,10 @@ fn resolve_struct_literal_name(
     } else {
         None
     };
+    let let_hint: Option<Vec<MirType>> = match &ctx.pending_let_expected {
+        Some(MirType::Struct(n)) if is_mono_instance_of(ctx, n, name) => ctx.mono_instance_args.get(n).cloned(),
+        _ => None,
+    };
 
     let type_args: Vec<MirType> = template
         .generic_params
@@ -35068,10 +35109,32 @@ fn resolve_struct_literal_name(
             // V49-2: an empty `[]` / `{}` says nothing about `T` (it infers
             // `[i64]`), so the fields that do are tried first: `EA { xs: [],
             // r: Ok(v) }` bound `T` from `xs` and never reached `r`.
-            let binds_nothing = |e: &ast::Expr| {
-                matches!(e, ast::Expr::ArrayLiteral { elements, .. } if elements.is_empty())
-                    || matches!(e, ast::Expr::MapLiteral { entries, .. } if entries.is_empty())
-            };
+            // V50-2: also through nesting (`[[]]`, `([], 1)`): a literal built
+            // only of empty containers and scalar literals fixes nothing either.
+            fn binds_nothing(e: &ast::Expr) -> bool {
+                match e {
+                    ast::Expr::ArrayLiteral { elements, .. } => elements.iter().all(binds_nothing),
+                    ast::Expr::MapLiteral { entries, .. } => entries.is_empty(),
+                    ast::Expr::TupleLiteral { elements, .. } => {
+                        elements.iter().any(|x| !is_scalar_literal(x)) && elements.iter().all(|x| binds_nothing(x) || is_scalar_literal(x))
+                    }
+                    // `None()` / `Option.None()` carries no payload to bind from.
+                    ast::Expr::NoneLiteral { .. } => true,
+                    ast::Expr::FnCall { callee, args, .. } if args.is_empty() => {
+                        matches!(callee.as_ref(), ast::Expr::Identifier { name, .. } if name == "None")
+                    }
+                    ast::Expr::MethodCall { object, method, args, .. } if args.is_empty() && method == "None" => {
+                        matches!(object.as_ref(), ast::Expr::Identifier { name, .. } if name == "Option")
+                    }
+                    _ => false,
+                }
+            }
+            fn is_scalar_literal(e: &ast::Expr) -> bool {
+                matches!(
+                    e,
+                    ast::Expr::IntLiteral { .. } | ast::Expr::FloatLiteral { .. } | ast::Expr::BoolLiteral { .. }
+                )
+            }
             let cands: Vec<(ast::TypeExpr, ast::Expr)> = template
                 .fields
                 .iter()
@@ -35081,11 +35144,15 @@ fn resolve_struct_literal_name(
                 })
                 .collect();
             let (informative, empty): (Vec<_>, Vec<_>) = cands.into_iter().partition(|(_, e)| !binds_nothing(e));
+            // V50-2: when only empty fields mention the param, the let's own
+            // (checker-recorded or annotated) instance and the return type's
+            // instance come before the empty field, which can only say `i64`.
             informative
                 .iter()
-                .chain(empty.iter())
                 .find_map(|(fty, fexpr)| extract_param_binding_expr(ctx, fty, fexpr, gp))
+                .or_else(|| let_hint.as_ref().and_then(|args| args.get(idx).cloned()))
                 .or_else(|| ret_hint.as_ref().and_then(|args| args.get(idx).cloned()))
+                .or_else(|| empty.iter().find_map(|(fty, fexpr)| extract_param_binding_expr(ctx, fty, fexpr, gp)))
                 .unwrap_or(MirType::I64)
         })
         .collect();

@@ -1,0 +1,41 @@
+// expect-out: 100 | 100 | 3 | 7 | 2
+// 1.4.1 verifier round 50 (V50-5): inside an `if` / `for` / `while` head a
+// struct literal within `( )` or `[ ]` (a call argument, a parenthesized
+// expression, an array element, an index) is unambiguous: the closing
+// delimiter ends it. These were E0009.
+struct Bx {
+    v: i64,
+}
+
+fn gv(b: Bx) -> i64 {
+    return b.v
+}
+
+fn main() {
+    let mut r = 0
+    if (Bx { v: 5 }).v == 5 {
+        r = 100
+    }
+    println(r)
+    let mut q = 0
+    if gv(Bx { v: 5 }) == 5 {
+        q = 100
+    }
+    println(q)
+    let mut c = 0
+    for b in [Bx { v: 1 }, Bx { v: 2 }, Bx { v: 0 }] {
+        c = c + 1 + b.v - b.v
+    }
+    println(c)
+    let mut w = 0
+    while gv(Bx { v: 7 }) > w {
+        w = w + 7
+    }
+    println(w)
+    let xs = [1, 2, 3]
+    let mut z = 0
+    if xs[gv(Bx { v: 1 })] == 2 {
+        z = 2
+    }
+    println(z)
+}
