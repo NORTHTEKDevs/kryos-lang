@@ -17897,3 +17897,61 @@ Ruling: a bare `None` in a tuple counts as an open std constructor even if a
 user enum also declares a `None` variant - cost if wrong: an extra tuple type
 export that only re-states the checked type.
 Gate b85: 34 rc=0 + ALLDONE; zero_holes 1203 PASS 0 FAIL; cargo test 1198 passed 0 failed; ownership matrix 402 rows x 3 legs PASS.
+
+## 2026-12-23 - Verifier round 55 (fix commit ce21f9cd)
+
+Verifier round 55 (opus, against c42cad92) reported 1 defect; the
+clean-round counter stays 0. All four round-54 fixes held under ~140 probe
+modes (globals named like variants, std constructors as open slots, generic
+`E::V(..)`, tuple destructuring); round pins and ob_r47..ob_r54t PASS x3.
+
+Findings and fixes:
+- V55-1 HIGH crash / wrong value / leak (all 3, also 1.4.0): with no std
+  import, a bare `None` / `Some(..)` / `Ok(..)` / `Err(..)` naming a user
+  enum's variant (`enum U { None, Ok(P) }`, `enum V { Z, Some(P), Err(str) }`,
+  generic `enum Mb<T> { None, Has(T) }`) type-checked as the user variant but
+  was built as the prelude Option / Result: `(None, p)` rc=139, `(Ok(p), 0)`
+  printed `3 / 0` (want `7 / 0`), `[None, U.Ok(p)]` stack overflow,
+  `let z: Mb<P> = None` rc=139; the `(Ok(p), 0)` loop never released its
+  payload (box_live grew with N). Root cause: MIR lowering inserts Option /
+  Result into enum_defs for every program and find_enum_variant ranked them
+  first on a collision, while the checker's find_enum_by_variant only sees
+  them when the program declares the std enums. Probed the checker myself:
+  no import -> user enum; `use std::option::{..}` or `use std::iter::{fold}`
+  (which imports std::option) -> std. Fix: MIR records the std enums the
+  merged module declares (std_enums_declared) and ranks declared std, then
+  user enums, then the prelude stubs.
+
+RED -> GREEN:
+- tests/zero_holes/user_enum_std_variant_names: kryos_base.exe CL / LL
+  rc=139 -> PASS x3.
+- tests/zero_holes/generic_user_enum_std_variant_names: kryos_base.exe CL /
+  LL rc=139 -> PASS x3.
+- tools/ownership_matrix/extra/ob_r55 (7260): kryos_base.exe rc=139 ->
+  PASS x3. (My first hand-computed expect, 8254, counted five `Ok` terms
+  instead of four; corrected to 5a + 19 + digits(i), checked at N=1 and 200.)
+- verify55 u1-u6 (12 modes) correct on jit / cl / ll; c2 `uok` 140 / 280,
+  str 44/44 and 84/84, box_live 0, free-diag 0 on all 3.
+
+Ruling (round 54's, re-examined): ctor_leaves_open_slot still treats a bare
+`None` / `Ok` as an open std constructor even when it names a user variant.
+It stands: the effect is only an extra tuple type export that repeats the
+checked type, and ob_r55 / the pins are leak-balanced with it. Cost if
+wrong: one redundant type record per such literal.
+
+Not covered by the verifier and left as follow-up probes for round 56: a
+module-level closure named like a variant, and a user `None` / `Ok` enum
+alongside std imports (std wins there in both the checker and MIR now).
+
+Gate b86 (first version of the fix) was RED in one place: cargo test 1197
+passed 1 failed, kryos-mir `option_some_none_prelude`. The new rank compared
+raw names, so a monomorphized prelude instance (`Option___i64`) ranked as a
+user enum and beat `Option` for a bare `Some(42)`. Fixed by ranking through
+ctx.mono_base (an instance ranks as its base enum); the unit test is the
+RED->GREEN pin (51/51 kryos-mir tests). A program cannot reach this without
+declaring std (the checker rejects `Option<i64>` undeclared: probe
+v56/mono_probe.kry E0100), and declared std already ranked first, so no
+shipped behaviour depended on it. Pins + ob_r5* re-run PASS x3, clippy rc=0,
+then full gate b87 below.
+
+Gate b87: 34 rc=0 + ALLDONE; zero_holes 1205 PASS 0 FAIL; cargo test 1198 passed 0 failed; ownership matrix 403 rows x 3 legs PASS.
