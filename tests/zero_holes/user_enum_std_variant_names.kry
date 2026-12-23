@@ -1,0 +1,56 @@
+// expect-out: 3 | 7 | 7 | 0 | 3 | 7 | 7 | 3 | 3 | 7 | 2
+// 1.4.1 verifier round 55 (V55-1): with no std::option / std::result import, a bare
+// `None` / `Some(..)` / `Ok(..)` / `Err(..)` naming a user enum's variant is that variant
+// (the type checker resolves it so), but MIR lowering built the always-registered
+// prelude Option / Result instead: a segfault, stack overflow or the wrong arm on every
+// backend. MIR now ranks the std enums first only when the program declares them.
+struct P {
+    s: str,
+    n: i64,
+}
+
+enum U {
+    None,
+    Ok(P),
+}
+
+enum V {
+    Z,
+    Some(P),
+    Err(str),
+}
+
+fn uv(u: U) -> i64 {
+    return match u {
+        U.None => 3,
+        U.Ok(p) => p.n + len(p.s),
+    }
+}
+
+fn vv(v: V) -> i64 {
+    return match v {
+        V.Z => 3,
+        V.Some(p) => p.n + len(p.s),
+        V.Err(s) => len(s),
+    }
+}
+
+fn main() {
+    let p = P { s: "ab", n: 5 }
+    let (z, q) = (None, p)
+    println(uv(z))
+    println(q.n + len(q.s))
+    let (o, k) = (Ok(p), 0)
+    println(uv(o))
+    println(k)
+    let xs = [None, U.Ok(p)]
+    println(uv(xs[0]))
+    println(uv(xs[1]))
+    println(uv(Ok(p)))
+    let n1 = None
+    println(uv(n1))
+    let n2: U = None
+    println(uv(n2))
+    println(vv(Some(p)))
+    println(vv(Err("ab")))
+}

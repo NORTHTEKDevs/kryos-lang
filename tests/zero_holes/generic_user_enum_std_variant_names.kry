@@ -1,0 +1,52 @@
+// expect-out: 3 | 7 | 2 | 3
+// 1.4.1 verifier round 55 (V55-1), generic form: a bare `None` / `Ok(..)` naming a
+// variant of a user generic enum, with no std import, was built as the prelude Option /
+// Result (`let z: Mb<P> = None` segfaulted on JIT / Cranelift and printed garbage on LLVM).
+struct P {
+    s: str,
+    n: i64,
+}
+
+// Variant positions differ from std (`None` is std's tag 1, `Ok` std's tag 0), so a
+// wrong-enum build cannot pass by tag coincidence.
+enum Mb<T> {
+    None,
+    Has(T),
+}
+
+enum R<T> {
+    Bad,
+    Ok(T),
+}
+
+fn mv(m: Mb<P>) -> i64 {
+    return match m {
+        Mb.None => 3,
+        Mb.Has(p) => p.n + len(p.s),
+    }
+}
+
+fn rv(r: R<P>) -> i64 {
+    return match r {
+        R.Ok(p) => p.n + len(p.s),
+        R.Bad => 3,
+    }
+}
+
+fn rs(r: R<str>) -> i64 {
+    return match r {
+        R.Ok(s) => len(s),
+        R.Bad => 3,
+    }
+}
+
+fn main() {
+    let p = P { s: "ab", n: 5 }
+    let z: Mb<P> = None
+    println(mv(z))
+    println(rv(Ok(p)))
+    let r: R<str> = Ok("ab")
+    println(rs(r))
+    let w: R<P> = R.Bad
+    println(rv(w))
+}

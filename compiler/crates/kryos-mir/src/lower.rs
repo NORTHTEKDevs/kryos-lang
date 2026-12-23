@@ -19,6 +19,11 @@ mod own;
 
 /// Stateful context that drives the AST -> MIR translation.
 pub struct LoweringContext {
+    /// `Option` / `Result` when the program (directly or through a module it
+    /// imports) declares the std enum. Only then does a bare `None` / `Ok(..)`
+    /// mean the std constructor over a user enum's same-named variant, as in
+    /// the type checker (V55-1).
+    std_enums_declared: HashSet<String>,
     /// Accumulated locals for the current function being lowered.
     locals: Vec<MirLocal>,
     /// Accumulated basic blocks for the current function.
@@ -697,6 +702,7 @@ struct GenericEnumTemplate {
 impl LoweringContext {
     fn new() -> Self {
         Self {
+            std_enums_declared: HashSet::new(),
             locals: Vec::new(),
             blocks: Vec::new(),
             current_instructions: Vec::new(),
@@ -2096,6 +2102,9 @@ pub fn lower_module_with_receivers(
     for decl in &module.declarations {
         match decl {
             ast::Decl::Enum { name, generics, variants, .. } => {
+                if name == "Option" || name == "Result" {
+                    ctx.std_enums_declared.insert(name.clone());
+                }
                 if generics.is_empty() {
                     let variant_defs: Vec<EnumVariantDef> = variants
                         .iter()
@@ -32993,8 +33002,21 @@ fn find_enum_variant(ctx: &LoweringContext, name: &str) -> Option<(String, u32)>
     if matches.is_empty() {
         return None;
     }
+    // V55-1: the checker sees std Option/Result as enums only when the program
+    // declares them (an import of std::option / std::result, possibly through
+    // another module); otherwise a user enum's `None` / `Ok` wins there, and
+    // building the always-registered prelude Option here instead crashed or
+    // read the wrong tag. Rank: declared std, then user enums, then prelude.
+    // A monomorphized instance (`Option___i64`) ranks as its base enum.
     matches.sort_by(|a, b| {
-        let rank = |n: &str| if n == "Option" || n == "Result" { 0 } else { 1 };
+        let rank = |n: &str| {
+            let base = ctx.mono_base.get(n).map(String::as_str).unwrap_or(n);
+            match base {
+                "Option" | "Result" if ctx.std_enums_declared.contains(base) => 0,
+                "Option" | "Result" => 2,
+                _ => 1,
+            }
+        };
         rank(&a.0).cmp(&rank(&b.0)).then(a.0.cmp(&b.0))
     });
     Some(matches[0].clone())

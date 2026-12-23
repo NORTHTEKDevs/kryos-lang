@@ -1,0 +1,57 @@
+// 1.4.1 verifier round 55 (V55-1): with no std import, a bare `None` / `Ok(p)` / `Some(p)` /
+// `Err(s)` naming a user enum's variant was built as the prelude Option / Result: the wrong
+// arm, a crash, and the payload never released. Each spelling here is the user variant.
+struct P {
+    s: str,
+    n: i64,
+}
+
+enum U {
+    None,
+    Ok(P),
+}
+
+enum V {
+    Z,
+    Some(P),
+    Err(str),
+}
+
+fn uv(u: U) -> i64 {
+    return match u {
+        U.None => 3,
+        U.Ok(p) => p.n + len(p.s),
+    }
+}
+
+fn vv(v: V) -> i64 {
+    return match v {
+        V.Z => 1,
+        V.Some(p) => p.n + len(p.s),
+        V.Err(s) => len(s),
+    }
+}
+
+fn f(i: i64) -> i64 {
+    let p = P { s: "a" + to_string(i % 10), n: i % 7 }
+    let (o, k) = (Ok(p), 1)
+    let (z, q) = (None, p)
+    let xs = [None, Ok(p)]
+    let w: U = None
+    return uv(o) + k + uv(z) + q.n + uv(xs[0]) + uv(xs[1]) + uv(w) + uv(Ok(p)) + vv(Some(p)) + vv(Err("e" + to_string(i)))
+}
+
+fn main() {
+    let a = args()
+    let mut n = 200
+    if len(a) > 1 {
+        n = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut i = 0
+    while i < n {
+        total = total + f(i)
+        i = i + 1
+    }
+    println(total)
+}

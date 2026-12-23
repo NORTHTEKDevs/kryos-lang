@@ -598,6 +598,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     (`Some(x) => x, None() => mk(0)`) passed to a call releases the payload.
   - Pinned by `tests/zero_holes/arm_tuple_destructure_place_tail` and the
     ownership-matrix row `ob_block_tail_r45`.
+- Verifier round 55:
+  - With no `std::option` / `std::result` import (direct, or through an
+    imported module such as `std::iter`), a bare `None`, `Some(..)`, `Ok(..)`
+    or `Err(..)` naming a variant of the program's own enum
+    (`enum U { None, Ok(P) }`, also a generic `enum Mb<T> { None, .. }`) is
+    built as that variant, as the type checker already read it. It was built
+    as the built-in `Option` / `Result`: a crash or stack overflow on every
+    backend, or the wrong arm (`uv(Ok(p))` gave 3, not 7), and the payload
+    was never released. Also wrong in 1.4.0.
+  - Pinned by `tests/zero_holes/user_enum_std_variant_names`,
+    `tests/zero_holes/generic_user_enum_std_variant_names` and the
+    ownership-matrix row `ob_r55`.
 - Verifier round 54:
   - A module-level `let` named like an enum variant (`let Red: Q = ..` beside
     `enum E { Red }`, a `Nil` beside a generic `L<T>.Nil`) used as a tuple or
