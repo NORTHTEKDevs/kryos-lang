@@ -17671,3 +17671,68 @@ Rulings:
   and the gate was rerun as b81.
 
 Gate b81: 34 rc=0 + ALLDONE; zero_holes 1198 PASS 0 FAIL; cargo test 1198 passed 0 failed; ownership matrix 397 rows x 3 legs PASS.
+
+## 2026-12-22 - Verifier round 51 (fix commit e66a7d64)
+
+Verifier round 51 (opus, against 7b5da272) reproduced 6 defects; the
+clean-round counter stays 0. All are pre-existing (none caused by round 50's
+diff). The round-47..50 pins and matrix rows ob_r47..ob_r50 passed x3 in that
+round.
+
+Findings and fixes:
+- V51-1 CRITICAL: `SO { o: Some([]) }` as the only T field: double free on
+  jit/cl, 0 on LLVM. V51-2 CRITICAL: `first(OA { xs: [] }, v)` (literal as an
+  argument): double free on jit/cl, `""`/0 on LLVM. V51-3 HIGH: nested
+  `W { inner: OA { xs: [] } }` and `MP { m: {"k": []} }`: 0 on LLVM plus a
+  leak. V51-4 HIGH: `let mut g = if c { OA { xs: [] } } else { .. }`: `""`/0
+  on LLVM. V51-5 LOW: `let mut g = { OA { xs: [] } }` and the `None()` form:
+  LLVM build failure (`%OA___i64` vs `%OA___P`).
+  Root cause (one for all five): resolve_struct_literal_name guessed the type
+  arguments from the field expressions, and only the let / return hints could
+  correct an uninformative field. Fix: the checker records each generic
+  struct literal's instance type (record_let_type under the new
+  STRUCT_LIT_FILE export key, so a generic body's parameters are named back
+  as for an untyped let); the MIR takes that instance first, with the active
+  generic bindings substituted. The field heuristics stay as the fallback.
+- V51-6 MEDIUM leak (every backend): a fresh tuple literal holding a bare
+  `None()` / `Ok(..)` / `Err(..)` (destructured or stored at an index). The
+  element was typed as the generic stub, so the tuple `(Result, i64)` was
+  owned by no rule; nothing released it or the concrete element beside it.
+  Fix: the checker exports such a tuple's type (TUPLE_LIT_FILE);
+  infer_expr_type uses it, and the tuple lowering retypes each fresh
+  constructor element to its instance (retype_fresh_generic_variant, as at
+  index stores and arguments).
+
+RED -> GREEN evidence:
+- Reproduced by me before the fix with verify51/tri.sh: s3a (jit/cl `abc 4` +
+  double free, LLVM `""`/0), s4if (LLVM `""`/0), s4blk (LLVM build failed),
+  s1n (LLVM `""`/0).
+- New pin generic_struct_literal_checked_instance (7 shapes) RED on the old
+  binary: JIT/CL rc=139 with a double free, LLVM build failure. GREEN x3
+  after.
+- New matrix row ob_r51 (hand-computed 181100: 9i + 10 per iteration over
+  i < 200) RED on the old binary: JIT/CL double free + leak, LLVM build
+  failure. PASS x3 after.
+- Verifier probes after the fix (modes.sh, N=20/40): t5 none/ok/err, t3 n4,
+  s2 some/nest/map all give the expected values (230/860, 250/900, 20/40)
+  with every counter balanced and free-diag 0 on all three backends; s4nb and
+  s1m print `abc 4` x3.
+- Round-47..50 pins (11) PASS x3; matrix `ob_r` PASS 5 rows x 3 legs.
+- clippy -D warnings rc=0; vibecode-lint 0 findings on lower.rs and check.rs.
+
+Rulings:
+- Ruling: the checker's instance type now wins over the field-based guess for
+  every generic struct literal, not only for the reported shapes - the
+  round-49/50 fixes added shape lists and each round found shapes outside
+  them; the checker already unifies the literal with every later use - if
+  wrong, a literal whose checker type differs from the MIR's mangling would
+  change instance; the full gate (1199 zero_holes fixtures, 398 matrix rows)
+  is the check against that.
+- Ruling: V51-6's tuple export is limited to tuple literals with a bare
+  Ok / Err / None element - typed tuples were already correct and balanced
+  (the verifier's controls); widening the export to every tuple would change
+  the type of literals that work today for no reported defect - if wrong, a
+  bare user generic-enum variant in a tuple (`GE.A(1)` with an open param)
+  may still leak; noted for the round-52 brief.
+
+Gate b82: 34 rc=0 + ALLDONE; zero_holes 1199 PASS 0 FAIL; cargo test 1198 passed 0 failed; ownership matrix 398 rows x 3 legs PASS.
