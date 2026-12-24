@@ -598,6 +598,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     (`Some(x) => x, None() => mk(0)`) passed to a call releases the payload.
   - Pinned by `tests/zero_holes/arm_tuple_destructure_place_tail` and the
     ownership-matrix row `ob_block_tail_r45`.
+- Verifier round 57:
+  - A program's own non-generic enum named `Option` or `Result` with std's
+    variant names and arity but a typed payload (`enum Option { Some(str),
+    None }`, `enum Result { Ok(P), Err([i64]) }`) releases its payload when
+    a value of it is returned through a bare `Option` / `Result` signature
+    and then passed on, compared, or stored in an array, map, field, tuple
+    or closure. The payload leaked on every such use. Also leaked in 1.4.0.
+  - Pinned by the ownership-matrix row `ob_r57`.
 - Verifier round 56:
   - A program's own non-generic enum named `Option` or `Result` whose
     variants differ from std's (`enum Option { None, Some(str) }`,

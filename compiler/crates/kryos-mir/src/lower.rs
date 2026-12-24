@@ -2113,6 +2113,14 @@ pub fn lower_module_with_receivers(
                     // layout (`==`, drop) while constructors used the user's.
                     // std's own `Option { Some(any), None }` / `Result { Ok(any),
                     // Err(any) }` keep the template (it types their payloads).
+                    // V57-1: payload types count too - a user `Some(str)` kept
+                    // the template, so a bare `Option` signature read it as the
+                    // type-erased stub that owns nothing and the payload leaked.
+                    let all_any = variants.iter().all(|v| {
+                        v.fields.iter().all(|f| {
+                            matches!(f, ast::TypeExpr::Simple { name, .. } if name == "any")
+                        })
+                    });
                     let shape: Vec<(&str, usize)> =
                         variants.iter().map(|v| (v.name.as_str(), v.fields.len())).collect();
                     let prelude_shape = match name.as_str() {
@@ -2120,7 +2128,7 @@ pub fn lower_module_with_receivers(
                         "Result" => Some(vec![("Ok", 1), ("Err", 1)]),
                         _ => None,
                     };
-                    if prelude_shape.is_some_and(|p| p != shape) {
+                    if prelude_shape.is_some_and(|p| p != shape || !all_any) {
                         ctx.generic_enum_templates.remove(name);
                     }
                     let variant_defs: Vec<EnumVariantDef> = variants
