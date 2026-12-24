@@ -18124,3 +18124,42 @@ user_ 8x3 PASS; 31 earlier probes keep their verdicts. kryos-mir +
 kryos-types 222 passed 0 failed, clippy rc=0, lint 0 findings.
 
 Gate b92: 34 rc=0 + ALLDONE; zero_holes rc=0 1222 PASS 0 FAIL; cargo test 1198 passed 0 failed; ownership matrix 408 rows x 3 legs PASS.
+
+## 2026-12-24 - Verifier round 60 (fix commit 426d9b31)
+
+Round 60 (opus verifier, against 09423c22): 2 defects V60-1 (CRITICAL),
+V60-2 (HIGH), both pre-existing in 1.4.0 (reproduce on kryos_base.exe).
+Clean-round counter stays 0 of 2. Clean: the stdlib-body exemption via a
+name clash (s1, s2), `any` through `[T]` / callback / field / payload /
+tuple wrappers (t1, t3-t6), late-bound vars (l1-l4, u3b), escape rule via
+`un(id(..))`, `std::iter::map`, free generic over a struct (u4, u5, u3d),
+correct values for is_some / own generic Option / std Option (v2-v4);
+check sweep over 332 example / matrix files: 0 rc differences vs base.
+
+V60-1: a later `if` / `match` / `else if` arm or array / map literal
+element that is `any` took the first arm's type (t2f, t2d, j9, j2, j7,
+j8; j4 str and j5 struct first arms): rc=139 on jit / cl / ll, j5 printed
+4096 as a field on ll, and t2g read 777 888 999 at a chosen address.
+Root cause: the join unify against Type::Error binds nothing and no var
+was there to record. Fix: each later part is an any-flow event against
+the joined type (AnyStore::Join), judged in both directions at the end.
+
+V60-2: typed user `enum Option` through a generic impl method (u1c) or a
+generic struct field read back by a method (u3) printed the str's address
+on 3 backends, leaking 1 str per call (u3l: 100 at N=100, 200 at N=200).
+Root cause: V59-2 candidates came only from calls naming a function.
+Fix: methods / function values with a var-mentioning parameter and Field
+/ Variant stores into a var-mentioning slot are candidates too.
+
+Ruling: a later join part is a store into the join's type. Cost if wrong:
+a join of an `any` with a heap value is E0110 where the integer reading
+was meant (it had no sound reading before).
+Ruling: a generic method's / function value's parameter and a generic
+field / payload count as leaving (fail-closed). Cost if wrong: such a
+program matches its own Option / Result directly.
+
+RED -> GREEN: 8 zero_holes pins -> PASS x3 (7 FAIL on 09423c22; the 8th,
+any_join_str_into_any, is rc=0 on kryos_base.exe); any_ 44x3, user_ 10x3
+PASS. kryos-mir + kryos-types 222 passed 0 failed, clippy rc=0, lint 0 findings.
+
+Gate b93: 34 rc=0 + ALLDONE, zero_holes 1230 PASS 0 FAIL, cargo 1198 passed 0 failed, ownership matrix 408 rows x 3 legs PASS.
