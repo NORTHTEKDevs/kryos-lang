@@ -18079,3 +18079,48 @@ FREE_DIAG 0 x3. kryos-mir + kryos-types 222 passed 0 failed, clippy rc=0,
 lint 0 findings.
 
 Gate b90: 34 rc=0 + ALLDONE; zero_holes 1214 PASS 0 FAIL; cargo test 1198 passed 0 failed; ownership matrix 408 rows x 3 legs PASS.
+
+## 2026-12-24 - Verifier round 59 (fix commit 09423c22)
+
+Round 59 (opus verifier, against 52f86672): 2 defects V59-1 (CRITICAL),
+V59-2 (HIGH), both gaps in the round-58 fixes and pre-existing in 1.4.0.
+Clean-round counter stays 0 of 2. Clean: 18 any-rejection shapes, integer
+uses (b7, c3, d4), escape rule e2 / e3 / e6 / e7, typed Result via `?`
+(e5), owned stub s1 (10 modes) and s2 (4 modes) balanced, FREE_DIAG 0,
+pins any_ / user_ / generic_user_enum and ob_r5 rows PASS x3.
+
+V59-1: `any` reached `len` / indexing through a callback's or closure's
+return (a3, a4), a generic struct field (b1), a generic impl method (b2),
+a generic user enum payload (c1) and std `Some(a)` + `unwrap` (c4):
+rc=139 on jit / cl / ll; a4b / b1b read a struct as an array (forged len
+111). Root cause: V58-1 recorded any-met vars only at call arguments.
+Fix: the unifier itself records every var it meets with `any` and the
+payload vars of a bare Option / Result meeting a payload-bearing one.
+Gate b91 (34 rows, zero_holes 1218 PASS 4 FAIL) caught a false positive:
+a still-open var passed to `len` / `contains` met their bare `any`
+parameter and became `any` (cap_c01_ctl, r17_impl_added_param_tuple,
+r27_generic_closure_contains_arr / _map: E0110). Fix: a builtin / bridge
+callee's bare `any` parameter is a sink and records nothing; the 4 pass
+again x3 and the round-59 pins stay GREEN. b91 is not the commit's gate.
+
+V59-2: typed user `enum Option { Some(str), None }` through `|o|
+unwrap(o)` (e1) or the program's own `fn un<T>(o: Option<T>) -> T` (e4)
+printed the str's address on 3 backends, leaking 1 str per call (e4l:
+203/103 at N=100, 403/203 at N=200). Root cause: V58-2 was judged at the
+call (closure param still a var) and only for std helpers. Fix: judged at
+the end of the check, for every named generic callee, also via the
+payload vars a bare enum met anywhere.
+
+Ruling: a type var met with `any` anywhere outside stdlib bodies is `any`
+at the end unless bound. Cost if wrong: a false E0110 on an intended heap
+use; fp1 (`len` on `T`, `return None` into `-> Option<T>`) and the integer
+pins stay green.
+Ruling: the program's own generic helpers taking `Option<T>` /
+`Result<T, E>` reject a typed user enum of that name when `T` leaves the
+call (E0100). Cost if wrong: such a program matches the enum directly.
+
+RED -> GREEN: 8 zero_holes pins FAIL on 52f86672 -> PASS x3; any_ 39x3,
+user_ 8x3 PASS; 31 earlier probes keep their verdicts. kryos-mir +
+kryos-types 222 passed 0 failed, clippy rc=0, lint 0 findings.
+
+Gate b92: 34 rc=0 + ALLDONE; zero_holes rc=0 1222 PASS 0 FAIL; cargo test 1198 passed 0 failed; ownership matrix 408 rows x 3 legs PASS.
