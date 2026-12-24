@@ -1,0 +1,37 @@
+// expect-out: 0 | 1 | 1 | 0 | 0 | 2 | 1 | ab | 5
+// V56-1: a non-generic user enum named Option (no std import) with a layout
+// other than std's. `==` and drop were generated from the prelude Option
+// (tag 0 = Some(payload)), the constructors from the user's order.
+
+enum Option {
+    None,
+    Some(str),
+}
+
+fn ov(o: Option) -> i64 {
+    return match o {
+        Some(s) => len(s),
+        None => 1,
+    }
+}
+
+fn main() {
+    let a = Some("ab")
+    let b = Some("cd")
+    if a == b { println(1) } else { println(0) }
+    let c = Some("x" + "y")
+    let d = Some("xy")
+    if c == d { println(1) } else { println(0) }
+    let z = None
+    if z == None { println(1) } else { println(0) }
+    if a == None { println(1) } else { println(0) }
+    if None == a { println(1) } else { println(0) }
+    println(ov(a))
+    println(ov(z))
+    match a {
+        Some(s) => println(s),
+        None => println("none"),
+    }
+    let xs = [None, Some("abcd")]
+    println(ov(xs[0]) + ov(xs[1]))
+}

@@ -598,6 +598,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     (`Some(x) => x, None() => mk(0)`) passed to a call releases the payload.
   - Pinned by `tests/zero_holes/arm_tuple_destructure_place_tail` and the
     ownership-matrix row `ob_block_tail_r45`.
+- Verifier round 56:
+  - A program's own non-generic enum named `Option` or `Result` whose
+    variants differ from std's (`enum Option { None, Some(str) }`,
+    `enum Result { Err(i64), Ok(str) }`, an extra variant) is built,
+    compared and released by its own declaration. `==` and the release
+    followed std's variant order: `Some(3) == Some(4)` was true, a `match`
+    could panic "no arm matched" or segfault, and the payload leaked. Also
+    wrong in 1.4.0.
+  - A `match` covering every variant of such an enum is exhaustive (it was
+    rejected `E0112` "missing variant `Some`" when the enum has no `Some`).
+  - Pinned by `tests/zero_holes/user_enum_named_option`,
+    `user_enum_named_result`, `user_enum_named_option_exhaustive` and the
+    ownership-matrix row `ob_r56`.
 - Verifier round 55:
   - With no `std::option` / `std::result` import (direct, or through an
     imported module such as `std::iter`), a bare `None`, `Some(..)`, `Ok(..)`

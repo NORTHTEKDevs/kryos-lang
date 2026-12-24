@@ -1,0 +1,43 @@
+// V56-1: a user enum named Option (no std import, layout differs from std's).
+// Per iteration: Pad / Some(str) / None through a call, an array, `==` and a
+// match. Value per iteration: 12345 + 2 + 1 + 0 (a == b never holds) = 12348.
+
+enum Option {
+    Pad(i64),
+    Some(str),
+    None,
+}
+
+fn ov(o: Option) -> i64 {
+    return match o {
+        Pad(k) => k,
+        Some(s) => len(s),
+        None => 1,
+    }
+}
+
+fn f(i: i64) -> i64 {
+    let xs = [Pad(12345), Some("x" + to_string(i % 10)), None]
+    let a = Some("p" + to_string(i))
+    let b = Some("q" + to_string(i))
+    let mut t = ov(xs[0]) + ov(xs[1]) + ov(xs[2])
+    if a == b {
+        t = t + 1000000
+    }
+    return t
+}
+
+fn main() {
+    let a = args()
+    let mut n = 200
+    if len(a) > 1 {
+        n = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut i = 0
+    while i < n {
+        total = total + f(i)
+        i = i + 1
+    }
+    println(total)
+}

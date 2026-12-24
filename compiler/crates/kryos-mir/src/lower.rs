@@ -2106,6 +2106,23 @@ pub fn lower_module_with_receivers(
                     ctx.std_enums_declared.insert(name.clone());
                 }
                 if generics.is_empty() {
+                    // V56-1: a non-generic enum named `Option` / `Result`
+                    // with a layout other than the prelude's (variant names,
+                    // order, arity) replaces it, generic template included:
+                    // otherwise `Option<i64>` monomorphized from the prelude
+                    // layout (`==`, drop) while constructors used the user's.
+                    // std's own `Option { Some(any), None }` / `Result { Ok(any),
+                    // Err(any) }` keep the template (it types their payloads).
+                    let shape: Vec<(&str, usize)> =
+                        variants.iter().map(|v| (v.name.as_str(), v.fields.len())).collect();
+                    let prelude_shape = match name.as_str() {
+                        "Option" => Some(vec![("Some", 1), ("None", 0)]),
+                        "Result" => Some(vec![("Ok", 1), ("Err", 1)]),
+                        _ => None,
+                    };
+                    if prelude_shape.is_some_and(|p| p != shape) {
+                        ctx.generic_enum_templates.remove(name);
+                    }
                     let variant_defs: Vec<EnumVariantDef> = variants
                         .iter()
                         .map(|v| EnumVariantDef {

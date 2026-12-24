@@ -1,0 +1,30 @@
+// expect-out: 0 | 1 | 0 | 1 | 2 | 7 | 9
+// V56-1: a non-generic user enum named Result (no std import) whose variant
+// order and payloads differ from std's (`Err(i64)` first, `Ok(str)` second).
+
+enum Result {
+    Err(i64),
+    Ok(str),
+}
+
+fn rv(r: Result) -> i64 {
+    return match r {
+        Ok(s) => len(s),
+        Err(e) => e,
+    }
+}
+
+fn main() {
+    let a = Ok("ab")
+    let b = Ok("cd")
+    if a == b { println(1) } else { println(0) }
+    let c = Ok("a" + "b")
+    if a == c { println(1) } else { println(0) }
+    let e = Err(7)
+    if a == e { println(1) } else { println(0) }
+    if e == Err(7) { println(1) } else { println(0) }
+    println(rv(a))
+    println(rv(e))
+    let xs = [Err(7), Ok("ab")]
+    println(rv(xs[0]) + rv(xs[1]))
+}
