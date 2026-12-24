@@ -1,0 +1,9 @@
+// V60-1: an any in the else arm of an if typed as the first arm's array
+// expect-check: E0110
+fn main() {
+    let a: any = 4096
+    let c = len(args()) > 100
+    let xs: [i64] = []
+    let ys = if c { xs } else { a }
+    println(len(ys))
+}

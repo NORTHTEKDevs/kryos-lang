@@ -1,0 +1,28 @@
+// V60-2: a typed user Option passed to a generic impl method whose T leaves
+// expect-check: E0100
+enum Option {
+    Some(str),
+    None,
+}
+
+fn mk() -> Option {
+    return Some("a" + to_string(7))
+}
+
+struct W<T> {
+    xs: [T],
+}
+
+impl<T> W<T> {
+    fn take(self, o: Option<T>) -> T {
+        match o {
+            Some(v) => return v,
+            None => panic("none"),
+        }
+    }
+}
+
+fn main() {
+    let w = W { xs: [] }
+    println(w.take(mk()))
+}

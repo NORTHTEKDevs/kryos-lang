@@ -1,0 +1,8 @@
+// V60-1: an any element of an array literal typed as the first element's array
+// expect-check: E0110
+fn main() {
+    let a: any = 4096
+    let e: [i64] = []
+    let zs = [e, a]
+    println(len(zs[1]))
+}

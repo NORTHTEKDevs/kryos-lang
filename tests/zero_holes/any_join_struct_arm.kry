@@ -1,0 +1,13 @@
+// V60-1: an any in the else arm of an if typed as the first arm's struct
+// expect-check: E0110
+struct Q {
+    x: i64,
+}
+
+fn main() {
+    let a: any = 4096
+    let c = len(args()) > 100
+    let q = Q { x: 1 }
+    let s = if c { q } else { a }
+    println(s.x)
+}

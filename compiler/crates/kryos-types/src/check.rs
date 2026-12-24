@@ -831,6 +831,10 @@ enum AnyStore {
     /// `v as any`. A `bool`/`f64`/`f32` is CONVERTED by the cast (`2.5 as any` is `2`,
     /// like `2.5 as i64`), so only a `str` handle, which the cast reinterprets, counts.
     Cast,
+    /// V60-1: a later arm / element of a join (`if` / `match` arms, array and map
+    /// literal elements) meeting the join's type, which the first arm set:
+    /// `if c { xs } else { a }` with `a: any` typed the `any` as `[i64]`.
+    Join,
 }
 
 /// What a store kind counts as an erasing flow.
@@ -874,6 +878,7 @@ impl AnyStore {
             AnyStore::Field => "a struct field",
             AnyStore::Variant => "an enum variant payload",
             AnyStore::Cast => "a cast",
+            AnyStore::Join => "an `if` / `match` arm or literal element joined with the others",
         }
     }
 }
@@ -2189,6 +2194,12 @@ impl TypeChecker {
             return;
         }
         let slot = self.engine.resolve(slot);
+        // V60-2: a generic struct field / enum payload (`H { o: mk() }` with `o:
+        // Option<T>`) hands its `T` to every method and field read of the value,
+        // so a typed user `enum Option` stored there escapes like a call argument.
+        if matches!(kind, AnyStore::Field | AnyStore::Variant) && Self::mentions_var(&slot) {
+            self.prelude_escapes.push(("a generic field or payload".to_string(), slot.clone(), val.clone(), span));
+        }
         // A generic struct/enum value coerced to `dyn Trait` puts the impl's methods for THAT
         // instantiation into the vtable (`go(W { v: "hi" })` with `fn go(s: dyn Sink)`), so
         // the stores in the impl's bodies are judged under it, like a call through a bound.
@@ -2222,6 +2233,30 @@ impl TypeChecker {
             val: val.clone(),
             span,
             kind,
+            scope: self.current_any_scope,
+        });
+    }
+
+    /// V60-1: a later join part `part` meets the join type `joined` (the first
+    /// arm's / element's). Judged like a store by `report_any_flows`, so an `any`
+    /// arm in a heap-typed join (and a `str` arm in an `any`-typed one) is
+    /// `E0110`. Not `note_any_store`: the integer width rule of a join is
+    /// `typed_int_join`'s.
+    fn note_join_any(&mut self, joined: &Type, part: &Type, span: Span) {
+        if self.current_self_type.is_none()
+            && self.current_function_name.as_deref().is_some_and(is_stdlib_fn)
+        {
+            return;
+        }
+        let slot = self.engine.resolve(joined);
+        if !Self::type_has_any(&slot) && !Self::type_has_any(&self.engine.resolve(part)) {
+            return;
+        }
+        self.any_events.push(AnyEvent {
+            slot,
+            val: part.clone(),
+            span,
+            kind: AnyStore::Join,
             scope: self.current_any_scope,
         });
     }
@@ -2312,6 +2347,11 @@ impl TypeChecker {
                     self.prelude_escapes.push((name.to_string(), p, arg_ty.clone(), span));
                 }
             }
+        } else if Self::mentions_var(&p) {
+            // V60-2: a method (`w.take(mk())` with `take(self, o: Option<T>) -> T`)
+            // or a call through a function value: its signature is not looked up
+            // by name, so its generic parameter counts as leaving (fail-closed).
+            self.prelude_escapes.push(("this method".to_string(), p, arg_ty.clone(), span));
         }
     }
 
@@ -15841,6 +15881,7 @@ impl TypeChecker {
                                     self.diagnostics.push(diag);
                                 }
                             }
+                            self.note_join_any(&first_ty, &elem_ty, elem.span());
                             // the widest literal type wins: `[5, 18446744073709551615]` is `[u64]`
                             let erv = Some(self.rv_at(elem.span()));
                             first_ty = self.widen_join(&first_ty, &elem_ty, &erv);
@@ -15898,6 +15939,7 @@ impl TypeChecker {
                         if let Err(diag) = self.engine.unify(&val_ty, &vt, *span) {
                             self.diagnostics.push(diag);
                         }
+                        self.note_join_any(&val_ty, &vt, v.span());
                     }
                     Type::Map {
                         key: Box::new(key_ty),
@@ -16389,6 +16431,7 @@ impl TypeChecker {
                                     self.diagnostics.push(diag);
                                 }
                             }
+                            self.note_join_any(&joined, &else_ty, *span);
                             let else_rv = self.block_rv(else_blk);
                             let mut out = self.widen_join(&joined, &else_ty, &else_rv);
                             let before = self.diagnostics.len();
@@ -16566,6 +16609,7 @@ impl TypeChecker {
                                 self.diagnostics.push(diag);
                             }
                         }
+                        self.note_join_any(&first, &arm_ty, arm.body.span());
                         let arv = Some(self.rv_at(arm.body.span()));
                         result_ty = Some(self.widen_join(&first, &arm_ty, &arv));
                     } else {

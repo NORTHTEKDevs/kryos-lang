@@ -1,0 +1,11 @@
+// V60-1: an any in a later match arm typed as the first arm's array
+// expect-check: E0110
+fn main() {
+    let a: any = 4096
+    let k = len(args())
+    let xs = match k {
+        100 => [],
+        _ => a,
+    }
+    println(len(xs))
+}

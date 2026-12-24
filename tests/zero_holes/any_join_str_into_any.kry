@@ -1,0 +1,8 @@
+// V60-1: a str arm joined into an if whose first arm is an any
+// expect-check: E0110
+fn main() {
+    let a: any = 4096
+    let c = len(args()) > 100
+    let s = if c { a } else { "s" }
+    println(to_string(s))
+}

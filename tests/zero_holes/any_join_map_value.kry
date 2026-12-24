@@ -1,0 +1,8 @@
+// V60-1: an any value of a map literal typed as the first value's array
+// expect-check: E0110
+fn main() {
+    let a: any = 4096
+    let e: [i64] = []
+    let m = {"x": e, "y": a}
+    println(len(m["y"]))
+}
