@@ -1,0 +1,58 @@
+// V58-3: the result of a call declared with a bare `-> Option` / `-> Result`
+// (std's erased stub) used as an unnamed temp -- a match scrutinee, a std
+// helper's argument, an `==` operand -- was never dropped; Cranelift leaked a
+// box per use. The bound form (`let o = mb(i)`) was always released.
+// Per iteration: even i adds 1 + 4 + 16, odd i adds 2 + 8, i % 3 == 0 adds 32.
+use std::option::{Option, Some, None, is_some}
+use std::result::{Result, Ok, Err, is_ok}
+
+fn mb(i: i64) -> Option {
+    if i % 2 == 0 {
+        return Some(i)
+    }
+    return None
+}
+
+fn rb(i: i64) -> Result {
+    if i % 3 == 0 {
+        return Ok(i)
+    }
+    return Err(i)
+}
+
+fn f(i: i64) -> i64 {
+    let mut t = match mb(i) {
+        Some(_) => 1,
+        None => 2,
+    }
+    if is_some(mb(i)) {
+        t = t + 4
+    }
+    if mb(i) == None {
+        t = t + 8
+    }
+    let o = mb(i)
+    t = t + match o {
+        Some(_) => 16,
+        None => 0,
+    }
+    if is_ok(rb(i)) {
+        t = t + 32
+    }
+    return t
+}
+
+fn main() {
+    let a = args()
+    let mut n = 200
+    if len(a) > 1 {
+        n = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut i = 0
+    while i < n {
+        total = total + f(i)
+        i = i + 1
+    }
+    println(total)
+}

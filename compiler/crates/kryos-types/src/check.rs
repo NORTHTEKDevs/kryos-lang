@@ -633,6 +633,11 @@ pub struct TypeChecker {
     /// LEDGER item 6: what each call-site type var was bound to through the
     /// arguments (see `AnyWitness`).
     any_witnesses: Vec<AnyWitness>,
+    /// V58-1: call-site type vars an argument met only with `any` (an `any`
+    /// value, or the erased payload of a bare `Option` / `Result`). The unifier
+    /// binds nothing there, so the call's `T` result stayed an unbound var that
+    /// `report_any_operands` did not count as `any`.
+    any_met_vars: Vec<u32>,
     /// LEDGER item 6: the entry of `any_scopes` for the body being checked.
     current_any_scope: Option<usize>,
     /// LEDGER item 6: the closure body being checked was typed from the bare
@@ -1612,6 +1617,7 @@ impl TypeChecker {
             any_binops: Vec::new(),
             pending_casts: Vec::new(),
             any_witnesses: Vec::new(),
+            any_met_vars: Vec::new(),
             current_any_scope: None,
             any_ret_exempt: false,
             lambda_bridge: std::collections::HashSet::new(),
@@ -2265,6 +2271,182 @@ impl TypeChecker {
         };
         self.note_any_store(param_ty, arg_ty, span, AnyStore::Arg { root, str_ok });
         self.note_arg_witnesses(param_ty, arg_ty, span);
+        if self.current_self_type.is_none()
+            && self.current_function_name.as_deref().is_some_and(is_stdlib_fn)
+        {
+            return;
+        }
+        let (p, a) = (self.engine.resolve(param_ty), self.engine.resolve(arg_ty));
+        Self::any_met_positions(&p, &a, &mut self.any_met_vars);
+        // V58-2: std's generic helpers read an `Option` / `Result` payload as
+        // the erased `any` of std's own layout. A program that declares its own
+        // typed `enum Option { Some(str), .. }` hands them a different type.
+        // Only where the payload's type var leaves the parameter (the return
+        // type or another parameter, a callback included): `is_some` and
+        // `display` read it inside std and stay correct.
+        if let Some((name, idx)) = callee {
+            if self.callee_is_bridge(name) {
+                let escapes = |sig: &FunctionSig, tp: &Type| {
+                    let mut own = Vec::new();
+                    Self::push_vars(tp, &mut own);
+                    let mut rest = Vec::new();
+                    Self::push_vars_deep(&sig.ret, &mut rest);
+                    for (j, (_, t)) in sig.params.iter().enumerate() {
+                        if j != idx {
+                            Self::push_vars_deep(t, &mut rest);
+                        }
+                    }
+                    own.iter().any(|v| rest.contains(v))
+                };
+                let leaves = self.env.lookup_function(name).is_some_and(|sig| {
+                    sig.params.get(idx).is_some_and(|(_, tp)| escapes(sig, tp))
+                });
+                if let Some(en) = Self::erased_prelude_position(&p, &a).filter(|_| leaves) {
+                    if self.user_typed_prelude_enum(en) {
+                        self.error_with_code(
+                            format!(
+                                "this `{en}` is the program's own `enum {en}`, whose payloads are typed, not std's generic `{en}<..>` that `{name}` takes -- `{name}` would read the payload as an untyped `any` (a `str` prints as its address and is never freed). Match the enum's variants directly, or use std's `{en}` instead of declaring one"
+                            ),
+                            span,
+                            kryos_errors::codes::E0100,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// V58-1: the call-site type vars of parameter `p` that the argument `a`
+    /// fills only with `any` -- an `any` at that position, or the erased payload
+    /// of a bare `Option` / `Result` (no type arguments) where `p` names them.
+    fn any_met_positions(p: &Type, a: &Type, out: &mut Vec<u32>) {
+        let erased_enum = |a: &Type, n: &str| {
+            matches!(a, Type::Enum { name, generics } if name == n && generics.is_empty())
+        };
+        match (p, a) {
+            (Type::Var(v), Type::Error) => out.push(*v),
+            (Type::Var(_), _) => {}
+            (_, Type::Error) => Self::push_vars(p, out),
+            (Type::Option { inner }, a) if erased_enum(a, "Option") => Self::push_vars(inner, out),
+            (Type::Result { ok, err }, a) if erased_enum(a, "Result") => {
+                Self::push_vars(ok, out);
+                Self::push_vars(err, out);
+            }
+            (Type::Enum { name, generics }, a)
+                if !generics.is_empty() && (name == "Option" || name == "Result") && erased_enum(a, name) =>
+            {
+                for g in generics {
+                    Self::push_vars(g, out);
+                }
+            }
+            (Type::Array { element: s, .. }, Type::Array { element: v, .. })
+            | (Type::Set { element: s }, Type::Set { element: v })
+            | (Type::Option { inner: s }, Type::Option { inner: v })
+            | (Type::Shared { inner: s }, Type::Shared { inner: v })
+            | (Type::Weak { inner: s }, Type::Weak { inner: v })
+            | (Type::Reference { inner: s, .. }, Type::Reference { inner: v, .. }) => {
+                Self::any_met_positions(s, v, out)
+            }
+            (Type::Tuple { elements: s }, Type::Tuple { elements: v }) if s.len() == v.len() => {
+                for (x, y) in s.iter().zip(v.iter()) {
+                    Self::any_met_positions(x, y, out);
+                }
+            }
+            (Type::Map { key: sk, value: sv }, Type::Map { key: vk, value: vv }) => {
+                Self::any_met_positions(sk, vk, out);
+                Self::any_met_positions(sv, vv, out);
+            }
+            (Type::Result { ok: so, err: se }, Type::Result { ok: vo, err: ve }) => {
+                Self::any_met_positions(so, vo, out);
+                Self::any_met_positions(se, ve, out);
+            }
+            (Type::Struct { name: x, generics: s }, Type::Struct { name: y, generics: v })
+            | (Type::Enum { name: x, generics: s }, Type::Enum { name: y, generics: v })
+                if x == y && s.len() == v.len() =>
+            {
+                for (g, h) in s.iter().zip(v.iter()) {
+                    Self::any_met_positions(g, h, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Every type variable `ty` mentions (outside a function type).
+    fn push_vars(ty: &Type, out: &mut Vec<u32>) {
+        match ty {
+            Type::Var(v) => out.push(*v),
+            Type::Array { element, .. }
+            | Type::Set { element }
+            | Type::Option { inner: element }
+            | Type::Reference { inner: element, .. }
+            | Type::Shared { inner: element }
+            | Type::Weak { inner: element }
+            | Type::Pointer { inner: element, .. } => Self::push_vars(element, out),
+            Type::Tuple { elements } => elements.iter().for_each(|e| Self::push_vars(e, out)),
+            Type::Map { key, value } => {
+                Self::push_vars(key, out);
+                Self::push_vars(value, out);
+            }
+            Type::Result { ok, err } => {
+                Self::push_vars(ok, out);
+                Self::push_vars(err, out);
+            }
+            Type::Struct { generics, .. } | Type::Enum { generics, .. } => {
+                generics.iter().for_each(|g| Self::push_vars(g, out))
+            }
+            _ => {}
+        }
+    }
+
+    /// `push_vars`, also through function types (a callback's parameters and
+    /// return).
+    fn push_vars_deep(ty: &Type, out: &mut Vec<u32>) {
+        if let Type::Function { params, ret, .. } = ty {
+            for p in params {
+                Self::push_vars_deep(p, out);
+            }
+            Self::push_vars_deep(ret, out);
+        } else {
+            Self::push_vars(ty, out);
+        }
+    }
+
+    /// V58-2: where the parameter `p` names a generic `Option` / `Result`
+    /// (mentioning a type var) and the argument `a` is the bare enum of that
+    /// name, the enum's name.
+    fn erased_prelude_position(p: &Type, a: &Type) -> Option<&'static str> {
+        let bare = |a: &Type, n: &str| matches!(a, Type::Enum { name, generics } if name == n && generics.is_empty());
+        match (p, a) {
+            (Type::Option { .. }, a) if Self::mentions_var(p) && bare(a, "Option") => Some("Option"),
+            (Type::Result { .. }, a) if Self::mentions_var(p) && bare(a, "Result") => Some("Result"),
+            (Type::Enum { name, generics }, a)
+                if !generics.is_empty() && Self::mentions_var(p) && bare(a, name) =>
+            {
+                match name.as_str() {
+                    "Option" => Some("Option"),
+                    "Result" => Some("Result"),
+                    _ => None,
+                }
+            }
+            (Type::Array { element: s, .. }, Type::Array { element: v, .. })
+            | (Type::Option { inner: s }, Type::Option { inner: v }) => Self::erased_prelude_position(s, v),
+            (Type::Tuple { elements: s }, Type::Tuple { elements: v }) if s.len() == v.len() => {
+                s.iter().zip(v.iter()).find_map(|(x, y)| Self::erased_prelude_position(x, y))
+            }
+            (Type::Map { value: s, .. }, Type::Map { value: v, .. }) => Self::erased_prelude_position(s, v),
+            _ => None,
+        }
+    }
+
+    /// V58-2: the program declares its own non-generic `enum Option` / `enum
+    /// Result` with a payload that is not `any` (std's own declaration is
+    /// `Some(any)` / `Ok(any), Err(any)`, which MIR builds with std's layout).
+    fn user_typed_prelude_enum(&self, name: &str) -> bool {
+        self.env.lookup_enum(name).is_some_and(|d| {
+            d.generic_params.is_empty()
+                && d.variants.iter().any(|(_, tys)| tys.iter().any(|t| !t.is_error()))
+        })
     }
 
     /// Is a call to the plain name `name` a call to a polymorphic builtin or to
@@ -2864,7 +3046,20 @@ impl TypeChecker {
         }
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
-        let is_any = |t: &Type| matches!(t, Type::Error);
+        // V58-1: a var an argument filled only with `any`, still unbound at
+        // the end, is that `any` (`len(idt(a))`, `len(unwrap(bare_option))`).
+        let met: std::collections::HashSet<u32> = std::mem::take(&mut self.any_met_vars)
+            .into_iter()
+            .filter_map(|v| match self.engine.resolve(&Type::Var(v)) {
+                Type::Var(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        let is_any = |t: &Type| match t {
+            Type::Error => true,
+            Type::Var(v) => met.contains(v),
+            _ => false,
+        };
         for (ty, span, what) in operands {
             if is_any(&self.engine.resolve(&ty)) && seen.insert(span) {
                 out.push(Self::any_operand_diag(&what, span));

@@ -1,0 +1,11 @@
+// expect-check: E0110
+// V58-1: an `any` passed through a generic `idt<T>` came back as an unbound `T` the
+// heap-operand check did not see, so `len` read the integer 4096 as a str handle (rc=139).
+fn idt<T>(x: T) -> T {
+    return x
+}
+
+fn main() {
+    let a: any = 4096
+    println(len(idt(a)))
+}

@@ -5102,7 +5102,12 @@ fn shareable_walk_v(ctx: &LoweringContext, name: &str, is_enum: bool, depth: u32
     on_stack.push((is_enum, name.to_string()));
     let ok = if is_enum {
         match ctx.enum_defs.get(name) {
-            _ if ctx.generic_enum_templates.contains_key(name) => false,
+            // V58-3: std's erased `Option` / `Result` stub (a bare `-> Option`)
+            // is owned like a non-generic enum: its `any` payload is a plain
+            // slot, and each value a box of one owner. Unowned, a stub stored
+            // in a field, returned through a parameter or used as a temp was
+            // never released on Cranelift.
+            _ if ctx.generic_enum_templates.contains_key(name) && !(name == "Option" || name == "Result") => false,
             None => false,
             Some(variants) => variants.iter().all(|v| {
                 v.fields.iter().all(|f| match f {
@@ -5176,6 +5181,15 @@ fn enum_is_shareable(ctx: &LoweringContext, name: &str) -> bool {
 /// the callee param (one share at entry), dropped by whoever holds them.
 fn is_owned_enum_ty(ctx: &LoweringContext, ty: &MirType) -> bool {
     matches!(ty, MirType::Enum(n) if enum_is_shareable(ctx, n))
+}
+
+/// std's type-erased `Option` / `Result` stub (a bare `-> Option` signature
+/// with the generic template kept): not an owned enum -- its `any` payload is
+/// never released -- but each value is still a box of one owner that a named
+/// binding drops (V58-3).
+fn is_bare_prelude_stub(ctx: &LoweringContext, ty: &MirType) -> bool {
+    matches!(ty, MirType::Enum(n)
+        if (n == "Option" || n == "Result") && ctx.generic_enum_templates.contains_key(n.as_str()))
 }
 
 /// A tuple whose every element is a scalar, a str/array/map, a shareable
@@ -9103,6 +9117,10 @@ fn drop_unescaped_str_temps_window(
                                 .func_ret_types
                                 .get(func.as_str())
                                 .is_some_and(|rt| !is_copy_type(ctx, rt))
+                            // V58-3: a user fn declared `-> Option` / `-> Result`
+                            // (std's stub; its recorded return can be the erased
+                            // i64) hands back a box of its own too.
+                            || (is_bare_prelude_stub(ctx, &cand_ty) && is_user_fn(ctx, func))
                             // A closure called by its lambda name (`f()` on a
                             // known `let f = || cap`) hands back an owned
                             // result like any call; its recorded return type
@@ -28228,6 +28246,18 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     });
                     return RValue::Use(Operand::Constant(Constant::Bool(false)));
                 }
+                // V58-3: a generic variant built right at the operand (`x ==
+                // None`, `None == mb(i)`) is a temp typed as the bare template,
+                // which no ownership rule owns: Cranelift leaked its box per
+                // compare. Compare at the instance type and give the fresh temp
+                // that type (as at store and argument sites).
+                let lty = match &lty {
+                    MirType::Enum(l) => match infer_expr_type(ctx, right) {
+                        MirType::Enum(r) if r != *l && is_mono_instance_of(ctx, &r, l) => MirType::Enum(r),
+                        _ => lty,
+                    },
+                    _ => lty,
+                };
                 let helper_name = match &lty {
                     MirType::Struct(name) => Some(ensure_struct_eq_helper(ctx, name)),
                     MirType::Enum(name) => Some(ensure_enum_eq_helper(ctx, name)),
@@ -28241,7 +28271,9 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 };
                 if let Some(helper_name) = helper_name {
                     let lhs = lower_expr_to_operand(ctx, left);
+                    retype_fresh_generic_variant(ctx, &lhs, &lty);
                     let rhs = lower_expr_to_operand(ctx, right);
+                    retype_fresh_generic_variant(ctx, &rhs, &lty);
                     let call = RValue::Call {
                         func: helper_name,
                         args: vec![lhs, rhs],

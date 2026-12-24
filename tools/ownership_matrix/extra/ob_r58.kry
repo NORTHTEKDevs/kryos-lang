@@ -1,0 +1,63 @@
+// V58-3: a std generic variant built right at an `==` / `!=` operand (`x ==
+// None`, `None == x`, `r == Ok(3)`) was a temp typed as the bare template;
+// Cranelift leaked its box (and payload) on every compare.
+// Per iteration: odd i adds 1 + 2 + 4, i % 3 == 0 adds 8, i % 10 == 8 adds 16.
+use std::option::{Option, Some, None}
+use std::result::{Result, Ok, Err}
+
+fn mb(i: i64) -> Option<i64> {
+    if i % 2 == 0 {
+        return Some(i)
+    }
+    return None
+}
+
+fn ms(i: i64) -> Option<str> {
+    if i % 3 == 0 {
+        return Some("s" + to_string(i % 10))
+    }
+    return None
+}
+
+fn rr(i: i64) -> Result<i64, str> {
+    if i % 2 == 0 {
+        return Ok(i % 5)
+    }
+    return Err("e" + to_string(i % 10))
+}
+
+fn f(i: i64) -> i64 {
+    let mut t = 0
+    if mb(i) == None {
+        t = t + 1
+    }
+    if None == mb(i) {
+        t = t + 2
+    }
+    let o = mb(i)
+    if o == None {
+        t = t + 4
+    }
+    if ms(i) != None {
+        t = t + 8
+    }
+    if rr(i) == Ok(3) {
+        t = t + 16
+    }
+    return t
+}
+
+fn main() {
+    let a = args()
+    let mut n = 200
+    if len(a) > 1 {
+        n = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut i = 0
+    while i < n {
+        total = total + f(i)
+        i = i + 1
+    }
+    println(total)
+}

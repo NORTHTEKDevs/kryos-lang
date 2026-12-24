@@ -1,0 +1,22 @@
+// expect-out: 4096 | 4097 | 7 | 9 | 4096
+// V58-1 regression guard: an `any` (or a bare Option payload) used as an INTEGER through a
+// generic call stays legal: printing it, arithmetic, and a later concrete binding.
+use std::option::{unwrap, unwrap_or}
+
+fn idt<T>(x: T) -> T {
+    return x
+}
+
+fn mk() -> Option {
+    return Some(4096)
+}
+
+fn main() {
+    let a: any = 4096
+    println(idt(a))
+    println(idt(a) + 1)
+    let n: i64 = idt(7)
+    println(n)
+    println(unwrap_or(mk(), 5) - 4087)
+    println(unwrap(mk()))
+}

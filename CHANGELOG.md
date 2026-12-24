@@ -598,6 +598,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     (`Some(x) => x, None() => mk(0)`) passed to a call releases the payload.
   - Pinned by `tests/zero_holes/arm_tuple_destructure_place_tail` and the
     ownership-matrix row `ob_block_tail_r45`.
+- Verifier round 58:
+  - An `any` value can no longer be laundered into a heap handle through a
+    generic call: `len(idt(a))` with `fn idt<T>(x: T) -> T` and `a: any`,
+    `len(unwrap(mk()))` / `unwrap(mk())[0]` with a bare `-> Option`, and a
+    user generic unwrapper over a bare `Result` are `E0110`, like `len(a)`.
+    The call's `T` was left unbound and the integer was dereferenced as a
+    str / array (a crash, or a read of chosen memory with no capability).
+    Using such a value as an integer (`println(idt(a))`, `idt(a) + 1`) still
+    works. Also in 1.4.0.
+  - A program's own typed `enum Option { Some(str), .. }` / `enum Result`
+    passed to a std generic helper whose payload type leaves the call
+    (`unwrap`, `unwrap_or`, `to_array`, a callback) is `E0100`: std read the
+    payload as an untyped `any`, so `println(unwrap(mk()))` printed an
+    address and the payload leaked. `is_some`, `display` and the other
+    helpers that only look at the value inside std are unchanged.
+  - std's erased `Option` / `Result` (a bare `-> Option` signature) is owned
+    like any other enum: such a value used without a binding (`match mb(i)`,
+    `is_some(mb(i))`, `mb(i) == None`), stored in a struct field, returned
+    through a parameter or pushed no longer leaks its box on Cranelift (or,
+    for the push, on LLVM). `x == None` on a typed `Option<T>` no longer
+    leaks the `None` on Cranelift. Also leaked in 1.4.0.
+  - Pinned by zero_holes `any_launder_*`, `user_typed_option_std_unwrap`,
+    `user_typed_result_std_unwrap` and the ownership-matrix rows `ob_r58`,
+    `ob_r58b`, `ob_r58c`.
 - Verifier round 57:
   - A program's own non-generic enum named `Option` or `Result` with std's
     variant names and arity but a typed payload (`enum Option { Some(str),

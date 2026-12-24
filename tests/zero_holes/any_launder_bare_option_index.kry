@@ -1,0 +1,13 @@
+// expect-check: E0110
+// V58-1: the payload of a bare `Option` (erased to `any`) through std `unwrap<T>` was an
+// unbound `T`; `len` and indexing dereferenced the integer (rc=139), no capability needed.
+use std::option::{unwrap}
+
+fn mk() -> Option {
+    return Some(4096)
+}
+
+fn main() {
+    let v = unwrap(mk())
+    println(v[0])
+}
