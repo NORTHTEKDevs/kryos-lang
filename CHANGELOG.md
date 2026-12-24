@@ -598,6 +598,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     (`Some(x) => x, None() => mk(0)`) passed to a call releases the payload.
   - Pinned by `tests/zero_holes/arm_tuple_destructure_place_tail` and the
     ownership-matrix row `ob_block_tail_r45`.
+- Verifier round 59:
+  - An `any` reached a heap operand by routes the round-58 rule did not see: a callback's or closure's return through a generic call (`len(ap(|| a))`), a generic struct field (`Box { v: a }` then `len(b.v)`), a generic impl method returning `T`, a generic user enum payload, and std `Some(a)` then `unwrap` (arbitrary memory read, rc=139, no capability). The type unifier now records every type variable it meets with `any`, wherever it is met, and one still unbound at the end of the check is `any` (`E0110` as a heap operand; integer uses unchanged).
+  - A program's own typed `enum Option` / `enum Result` reached a generic helper's erased payload through a closure parameter (`let f = |o| unwrap(o)` then `f(mk())`) or through the program's own generic function (`fn un<T>(o: Option<T>) -> T`), printing the payload's address and leaking it. The check is now judged at the end of the check, covers every named generic function, and follows the payload variables a bare `Option` / `Result` met anywhere: `E0100`.
+  - Pinned by `tests/zero_holes/any_launder_callback_return`, `_closure_return`, `_generic_struct`, `_generic_method`, `_generic_enum`, `_std_some`, `user_typed_option_closure_unwrap` and `user_typed_option_user_generic`.
 - Verifier round 58:
   - An `any` value can no longer be laundered into a heap handle through a
     generic call: `len(idt(a))` with `fn idt<T>(x: T) -> T` and `a: any`,

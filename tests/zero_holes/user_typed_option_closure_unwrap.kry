@@ -1,0 +1,17 @@
+// V59-2: a typed user Option reaching std unwrap through a closure param
+// expect-check: E0100
+use std::option::{unwrap}
+
+enum Option {
+    Some(str),
+    None,
+}
+
+fn mk() -> Option {
+    return Some("a" + to_string(7))
+}
+
+fn main() {
+    let f = |o| unwrap(o)
+    println(f(mk()))
+}

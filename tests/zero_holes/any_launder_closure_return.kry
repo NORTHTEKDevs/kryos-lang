@@ -1,0 +1,10 @@
+// V59-1: an any returned by a closure through a generic fn is still any
+// expect-check: E0110
+fn ap<T>(f: fn() -> T) -> T {
+    return f()
+}
+
+fn main() {
+    let a: any = 4096
+    println(len(ap(|| a)))
+}

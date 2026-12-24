@@ -1,0 +1,21 @@
+// V59-2: a typed user Option passed to the program's own generic helper
+// expect-check: E0100
+enum Option {
+    Some(str),
+    None,
+}
+
+fn mk() -> Option {
+    return Some("a" + to_string(7))
+}
+
+fn un<T>(o: Option<T>) -> T {
+    match o {
+        Some(v) => return v,
+        None => panic("none"),
+    }
+}
+
+fn main() {
+    println(un(mk()))
+}

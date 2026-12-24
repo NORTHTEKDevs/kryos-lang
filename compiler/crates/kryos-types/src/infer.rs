@@ -220,6 +220,14 @@ pub struct InferenceEngine {
     /// for a whole value: inside a function type, container or payload an expected `!` must be
     /// met by a `!` (a function that returns cannot become one declared never to return).
     pub unify_depth: u32,
+    /// V59-1: every type variable `unify` met with `any` (Type::Error), which
+    /// binds nothing. One still unbound at the end of the check stands for that
+    /// `any` -- whatever route it came by (an argument, a callback's return, a
+    /// generic struct or enum constructor). Off inside stdlib bodies.
+    pub any_met: Vec<u32>,
+    pub any_met_off: bool,
+    /// The payload vars a bare `Option` / `Result` met (see `note_erased`).
+    pub erased_met: Vec<(u32, &'static str)>,
     /// The row vars that stand for the STORAGE of a container the declaration
     /// being checked was HANDED: the element row of an array / map / set
     /// parameter, a generic argument of a struct parameter, the target of a
@@ -413,6 +421,9 @@ impl InferenceEngine {
             contravariant: false,
             no_dyn_coerce: false,
             unify_depth: 0,
+            any_met: Vec::new(),
+            any_met_off: false,
+            erased_met: Vec::new(),
             input_storage_cap_vars: std::collections::HashSet::new(),
             deferred_input_stores: HashMap::new(),
             lambda_input_cap_vars: std::collections::HashSet::new(),
@@ -2517,6 +2528,48 @@ impl InferenceEngine {
         None
     }
 
+    /// V59-1 / V59-2: a bare `Option` / `Result` (payload erased to `any`)
+    /// met a payload-bearing one: the payload's type vars are bound to nothing,
+    /// so they stand for that `any` (`any_met`) and, for the checker, for
+    /// whatever `enum` of that name the program declares (`erased_met`).
+    fn note_erased(&mut self, en: &'static str, payloads: &[&Type]) {
+        if self.any_met_off {
+            return;
+        }
+        fn vars(t: &Type, out: &mut Vec<u32>) {
+            match t {
+                Type::Var(v) => out.push(*v),
+                Type::Array { element: e, .. }
+                | Type::Set { element: e }
+                | Type::Option { inner: e }
+                | Type::Shared { inner: e }
+                | Type::Weak { inner: e }
+                | Type::Reference { inner: e, .. } => vars(e, out),
+                Type::Tuple { elements } => elements.iter().for_each(|e| vars(e, out)),
+                Type::Map { key, value } => {
+                    vars(key, out);
+                    vars(value, out);
+                }
+                Type::Result { ok, err } => {
+                    vars(ok, out);
+                    vars(err, out);
+                }
+                Type::Struct { generics, .. } | Type::Enum { generics, .. } => {
+                    generics.iter().for_each(|g| vars(g, out))
+                }
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for p in payloads {
+            vars(&self.resolve(p), &mut found);
+        }
+        for v in found {
+            self.any_met.push(v);
+            self.erased_met.push((v, en));
+        }
+    }
+
     fn unify_in(
         &mut self,
         container: bool,
@@ -2561,6 +2614,11 @@ impl InferenceEngine {
 
         // Error types unify with anything (error recovery).
         if a.is_error() || b.is_error() {
+            if !self.any_met_off {
+                if let (Type::Var(v), _) | (_, Type::Var(v)) = (&a, &b) {
+                    self.any_met.push(*v);
+                }
+            }
             return Ok(());
         }
 
@@ -2665,6 +2723,8 @@ impl InferenceEngine {
                 if generics.len() == 2 {
                     self.unify_nd(ok, &generics[0], span)?;
                     self.unify_nd(err, &generics[1], span)?;
+                } else if generics.is_empty() {
+                    self.note_erased("Result", &[ok, err]);
                 }
                 Ok(())
             }
@@ -2675,6 +2735,8 @@ impl InferenceEngine {
             {
                 if generics.len() == 1 {
                     self.unify_nd(inner, &generics[0], span)?;
+                } else if generics.is_empty() {
+                    self.note_erased("Option", &[inner]);
                 }
                 Ok(())
             }
@@ -2697,6 +2759,9 @@ impl InferenceEngine {
                 && g1.len() != g2.len()
                 && (g1.is_empty() || g2.is_empty()) =>
             {
+                let en = if n1 == "Option" { "Option" } else { "Result" };
+                let full: Vec<&Type> = g1.iter().chain(g2.iter()).collect();
+                self.note_erased(en, &full);
                 Ok(())
             }
 

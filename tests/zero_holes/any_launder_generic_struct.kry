@@ -1,0 +1,11 @@
+// V59-1: an any stored in a generic struct field is still any
+// expect-check: E0110
+struct Box<T> {
+    v: T,
+}
+
+fn main() {
+    let a: any = 4096
+    let b = Box { v: a }
+    println(len(b.v))
+}

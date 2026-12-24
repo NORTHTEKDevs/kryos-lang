@@ -1,0 +1,15 @@
+// V59-1: an any bound out of a generic user enum payload is still any
+// expect-check: E0110
+enum W<T> {
+    A(T),
+    B,
+}
+
+fn main() {
+    let a: any = 4096
+    let w = W.A(a)
+    match w {
+        W.A(v) => println(len(v)),
+        W.B => println("b"),
+    }
+}

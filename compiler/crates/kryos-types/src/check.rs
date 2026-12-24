@@ -638,6 +638,10 @@ pub struct TypeChecker {
     /// binds nothing there, so the call's `T` result stayed an unbound var that
     /// `report_any_operands` did not count as `any`.
     any_met_vars: Vec<u32>,
+    /// V59-2: the V58-2 candidates (callee, parameter type at the call,
+    /// argument type, span), judged at the end of the check: an argument whose
+    /// type is still a var at the call (`|o| unwrap(o)`) is known by then.
+    prelude_escapes: Vec<(String, Type, Type, Span)>,
     /// LEDGER item 6: the entry of `any_scopes` for the body being checked.
     current_any_scope: Option<usize>,
     /// LEDGER item 6: the closure body being checked was typed from the bare
@@ -1618,6 +1622,7 @@ impl TypeChecker {
             pending_casts: Vec::new(),
             any_witnesses: Vec::new(),
             any_met_vars: Vec::new(),
+            prelude_escapes: Vec::new(),
             current_any_scope: None,
             any_ret_exempt: false,
             lambda_bridge: std::collections::HashSet::new(),
@@ -2284,8 +2289,10 @@ impl TypeChecker {
         // Only where the payload's type var leaves the parameter (the return
         // type or another parameter, a callback included): `is_some` and
         // `display` read it inside std and stay correct.
+        // V59-2: also a generic function of the program's own (`fn un<T>(o:
+        // Option<T>) -> T`), judged at the end of the check (`prelude_escapes`).
         if let Some((name, idx)) = callee {
-            if self.callee_is_bridge(name) {
+            if self.env.lookup_var(name).is_none() {
                 let escapes = |sig: &FunctionSig, tp: &Type| {
                     let mut own = Vec::new();
                     Self::push_vars(tp, &mut own);
@@ -2301,16 +2308,43 @@ impl TypeChecker {
                 let leaves = self.env.lookup_function(name).is_some_and(|sig| {
                     sig.params.get(idx).is_some_and(|(_, tp)| escapes(sig, tp))
                 });
-                if let Some(en) = Self::erased_prelude_position(&p, &a).filter(|_| leaves) {
-                    if self.user_typed_prelude_enum(en) {
-                        self.error_with_code(
-                            format!(
-                                "this `{en}` is the program's own `enum {en}`, whose payloads are typed, not std's generic `{en}<..>` that `{name}` takes -- `{name}` would read the payload as an untyped `any` (a `str` prints as its address and is never freed). Match the enum's variants directly, or use std's `{en}` instead of declaring one"
-                            ),
-                            span,
-                            kryos_errors::codes::E0100,
-                        );
-                    }
+                if leaves && Self::mentions_var(&p) {
+                    self.prelude_escapes.push((name.to_string(), p, arg_ty.clone(), span));
+                }
+            }
+        }
+    }
+
+    /// V58-2 / V59-2: report the recorded `prelude_escapes` whose argument
+    /// turned out to be the program's own typed `enum Option` / `enum Result`.
+    fn report_prelude_escapes(&mut self) {
+        // A payload var a bare `Option` / `Result` met anywhere (`f(mk())`
+        // with `f = |o| unwrap(o)`: the bare value meets `unwrap`'s
+        // `Option<T>` at the closure call, not at `unwrap`'s).
+        let erased: Vec<(u32, &'static str)> = self
+            .engine
+            .erased_met
+            .clone()
+            .into_iter()
+            .filter_map(|(v, en)| match self.engine.resolve(&Type::Var(v)) {
+                Type::Var(r) => Some((r, en)),
+                _ => None,
+            })
+            .collect();
+        for (name, p, a, span) in std::mem::take(&mut self.prelude_escapes) {
+            let a = self.engine.resolve(&a);
+            let mut pv = Vec::new();
+            Self::push_vars(&self.engine.resolve(&p), &mut pv);
+            let via_var = erased.iter().find(|(v, _)| pv.contains(v)).map(|(_, en)| *en);
+            if let Some(en) = Self::erased_prelude_position(&p, &a).or(via_var) {
+                if self.user_typed_prelude_enum(en) {
+                    self.error_with_code(
+                        format!(
+                            "this `{en}` is the program's own `enum {en}`, whose payloads are typed, not the generic `{en}<..>` that `{name}` takes -- `{name}` would read the payload as an untyped `any` (a `str` prints as its address and is never freed). Match the enum's variants directly, or use std's `{en}` instead of declaring one"
+                        ),
+                        span,
+                        kryos_errors::codes::E0100,
+                    );
                 }
             }
         }
@@ -3048,7 +3082,9 @@ impl TypeChecker {
         let mut out = Vec::new();
         // V58-1: a var an argument filled only with `any`, still unbound at
         // the end, is that `any` (`len(idt(a))`, `len(unwrap(bare_option))`).
-        let met: std::collections::HashSet<u32> = std::mem::take(&mut self.any_met_vars)
+        let mut met_raw = std::mem::take(&mut self.any_met_vars);
+        met_raw.append(&mut self.engine.any_met);
+        let met: std::collections::HashSet<u32> = met_raw
             .into_iter()
             .filter_map(|v| match self.engine.resolve(&Type::Var(v)) {
                 Type::Var(r) => Some(r),
@@ -7126,6 +7162,8 @@ impl TypeChecker {
                 }
 
                 self.current_function_name = Some(name.clone());
+                // V59-1: std's own bodies move `any` through their generics.
+                self.engine.any_met_off = is_stdlib_fn(name);
                 self.seed_tail_lambda_expected(body);
                 if let Some(s) = &sig {
                     // The rows of what the body returns are the UNION of every
@@ -7213,6 +7251,7 @@ impl TypeChecker {
                 self.engine
                     .end_store_effects(sig.as_ref().map(|s| s.own_cap_var));
                 self.current_function_name = None;
+                self.engine.any_met_off = false;
 
                 // Check for missing return in non-void functions.
                 if let Some(ref ret) = self.current_return_type {
@@ -14682,11 +14721,23 @@ impl TypeChecker {
                                     }
                                     _ => true,
                                 };
+                                // V59-1 follow-up: a polymorphic builtin's / the bridge's bare
+                                // `any` parameter is a sink -- the argument flows INTO it, no
+                                // `any` comes out -- so it does not make the argument's var `any`
+                                // (`|a, k| contains(a, k)`, `len(y)` on a still-open var).
+                                let sink = !indirect
+                                    && matches!(param_ty, Type::Error)
+                                    && matches!(callee.as_ref(), Expr::Identifier { name, .. } if self.callee_is_bridge(name));
+                                let prev_off = self.engine.any_met_off;
+                                if sink {
+                                    self.engine.any_met_off = true;
+                                }
                                 let unified = if indirect {
                                     self.unify_no_dyn(param_ty, &arg_ty, arg.span())
                                 } else {
                                     self.engine.unify(param_ty, &arg_ty, arg.span())
                                 };
+                                self.engine.any_met_off = prev_off;
                                 if let Err(diag) = unified {
                                     self.diagnostics.push(diag);
                                 }
@@ -20720,6 +20771,7 @@ fn type_check_with_lambda_params_inner(
     checker.judge_deferred_global_any();
     checker.report_any_flows();
     checker.judge_pending_casts();
+    checker.report_prelude_escapes();
     checker.report_any_operands();
     checker.report_ref_escapes();
 

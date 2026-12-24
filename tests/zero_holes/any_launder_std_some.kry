@@ -1,0 +1,9 @@
+// V59-1: an any put into std Some and unwrapped is still any
+// expect-check: E0110
+use std::option::{Option, Some, unwrap}
+
+fn main() {
+    let a: any = 4096
+    let o = Some(a)
+    println(len(unwrap(o)))
+}
