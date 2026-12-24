@@ -17994,3 +17994,45 @@ e4 / e5 / e8 modes balanced at N=20 / 40, free-diag 0. ob_r56 on base: 202469600
 and str 1203 / 802 (leak). Unit tests 222 passed, clippy rc=0, lint 0.
 
 Gate b88: 34 rc=0 + ALLDONE; zero_holes 1208 PASS 0 FAIL; cargo test 1198 passed 0 failed; ownership matrix 404 rows x 3 legs PASS.
+
+## 2026-12-23 - Verifier round 57 (fix commit ce476925)
+
+Round 57 (opus verifier, against ff2e18df): 1 defect V57-1 (MEDIUM), 1 LOW
+observation V57-2, both pre-existing in 1.4.0. Clean-round counter stays 0 of 2.
+Clean: differing arity / payload types (str, f64, struct, array), generic user
+Option, `Option<str>` annotations on a non-generic user Option, user enums
+beside std::option / std::iter / std::result, 9 of 10 exhaustiveness probes,
+all template-dropped shapes balanced, round 53..56 pins and ob_r* rows PASS x3.
+
+V57-1: user `enum Option { Some(str), None }` / `enum Result { Ok(P),
+Err([i64]) }` (std's names and arity, typed payload) leaked its payload when
+returned through a bare `Option` / `Result` signature (c3 mode 1: str 24/14,
+20 live boxes at N=20; 44/24, 40 at N=40; MIR lacks drop(_6) after
+`call ov(_6)`). Reproduced independently with verify57/c3 modes 2 and 5 on
+jit / cl / ll. Root cause: the round-56 shape check kept the prelude generic
+template for this shape, so the bare name lowered as the template's
+type-erased stub (owns nothing). Fix: keep the template only when every
+payload is `any` (std's own option.kry / result.kry declarations).
+
+Ruling (revises round 56): the round-56 ruling said a std-shaped user
+Option / Result costs nothing when it keeps the template - wrong, the
+template is only equivalent for `any` payloads. Now: template kept iff names,
+order, arity match std AND all payloads are `any`. Cost if wrong: a user
+enum declared exactly `Some(any)` keeps template semantics (identical to
+std's, so no difference is possible).
+
+Ruling (V57-2): `Some(None) | None` over `Option<Option<i64>>` passes the
+checker and panics "no arm matched (nested pattern refuted)" at run time.
+By design for 1.4.1: the documented rule (docs/learn/book/06-structs-and-
+enums.md:332, docs/05) is exhaustiveness over the top-level variant set; the
+miss is a loud panic, not a silent wrong value; widening the check would
+reject programs that compile today, a language change the goal forbids.
+Cost if wrong: such a program panics at run time instead of failing to compile.
+
+RED -> GREEN: ob_r57 (new row, value 26494 computed by hand) FAIL leak on
+JIT / CL / LL with the ff2e18df build -> PASS x3. c3 / c4 (6 modes), b1 (8
+modes, values byte-identical to the verifier's run), e1 / c5 / e2 balanced at
+N=20 / 40, free-diag 0; d1 / d3 / g1 identical on 3 backends. ob_r50..57
+PASS x3; user_enum / generic_user_enum pins PASS x3. kryos-mir + kryos-types 222 passed 0 failed, clippy rc=0, lint 0 findings.
+
+Gate b89: 34 rc=0 + ALLDONE; zero_holes 1208 PASS 0 FAIL; cargo test 1198 passed 0 failed; ownership matrix 405 rows x 3 legs PASS.
