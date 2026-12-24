@@ -18036,3 +18036,46 @@ N=20 / 40, free-diag 0; d1 / d3 / g1 identical on 3 backends. ob_r50..57
 PASS x3; user_enum / generic_user_enum pins PASS x3. kryos-mir + kryos-types 222 passed 0 failed, clippy rc=0, lint 0 findings.
 
 Gate b89: 34 rc=0 + ALLDONE; zero_holes 1208 PASS 0 FAIL; cargo test 1198 passed 0 failed; ownership matrix 405 rows x 3 legs PASS.
+
+## 2026-12-23 - Verifier round 58 (fix commit 52f86672)
+
+Round 58 (opus verifier, against ce476925): 3 defects V58-1 (CRITICAL),
+V58-2 (HIGH), V58-3 (MEDIUM), all pre-existing in 1.4.0. Clean-round
+counter stays 0 of 2.
+
+V58-1: `any` laundered through a generic `T` (`len(idt(a))`) or a bare
+Option / Result payload (`unwrap(mk())[0]`) reached a heap operand: an
+arbitrary memory read with no ffi capability (r6a / r3c / r4 rc=139 or
+forged len 12 on jit / cl / ll). Root cause: the unifier binds nothing when
+a type var meets Error, so `T` stayed unbound and report_any_operands saw
+no `any`. Fix: note_arg_store collects vars an argument meets with `any`;
+a var still unbound at the end of the check counts as `any`.
+
+V58-2: a user typed `enum Option { Some(str), None }` / `enum Result`
+passed to std `unwrap` printed an address and leaked. Fix: E0100 when the
+helper's payload var escapes (return or another param); non-escaping
+helpers (`is_some`, `display`) stay legal.
+
+V58-3: the std Option / Result stub had no ownership rule; Cranelift leaked
+bare-stub temps (`mb(i) == None`, `is_some(mb(i))`), stored and returned
+values (g.kry base m1/m6 live 40 -> 80). Fix: the stub is owned in
+shareable_walk_v, a fresh bare-stub user call is a droppable temp, `==`
+compares at the mono instance type.
+
+Ruling: the std stub is an owned enum; its `any` payload is a plain slot,
+not released. Cost if wrong: a heap handle stored as an `any` payload still
+leaks (pre-existing) or double-frees; FREE_DIAG 0 and matrix show none.
+Ruling: typed user Option / Result into escaping std generic helpers is
+E0100 (fail-closed; before: garbage value + leak). Cost if wrong: a false
+E0100 for a program mixing its own typed Option with std bare-Option fns.
+Ruling: an `any` met through a generic call is `any` at the end of the
+check. Cost if wrong: an intended heap use is rejected; integer uses are
+pinned legal (any_launder_integer_ok).
+
+RED -> GREEN: 5 zero_holes pins RED on ce476925 -> PASS x3, plus the
+integer guard; ob_r58 / ob_r58b / ob_r58c FAIL leak on base -> PASS x3;
+r10 modes 1-4 box_live 0 (was 20 -> 40); g.kry modes 1-6 and r9 balanced,
+FREE_DIAG 0 x3. kryos-mir + kryos-types 222 passed 0 failed, clippy rc=0,
+lint 0 findings.
+
+Gate b90: 34 rc=0 + ALLDONE; zero_holes 1214 PASS 0 FAIL; cargo test 1198 passed 0 failed; ownership matrix 408 rows x 3 legs PASS.
