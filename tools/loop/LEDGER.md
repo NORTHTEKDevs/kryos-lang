@@ -17955,3 +17955,42 @@ shipped behaviour depended on it. Pins + ob_r5* re-run PASS x3, clippy rc=0,
 then full gate b87 below.
 
 Gate b87: 34 rc=0 + ALLDONE; zero_holes 1205 PASS 0 FAIL; cargo test 1198 passed 0 failed; ownership matrix 403 rows x 3 legs PASS.
+
+## 2026-12-23 - Verifier round 56 (fix commit ff2e18df)
+
+Round 56 (opus verifier, against ce21f9cd): 1 defect, V56-1 (HIGH), pre-existing
+in 1.4.0. The round-55 rule held in every import shape and bare-variant site
+tried (std imported selectively / by glob / transitively, sub-module imports,
+patterns, `if let` / `while let`, actors, `?`, closures, generic bodies,
+collisions, Mb<T> vs MbA instance-name ordering); round-53..55 pins and ob_r*
+rows PASS x3. Clean-round counter stays 0 of 2.
+
+V56-1: a non-generic user `enum Option` / `enum Result` with a layout other
+than std's (no std import). Verifier repros verify56/e1, e3, e4, e5, e8, p4.
+Reproduced independently: e3 printed `1 1 1 0 0` (want `0 1 1 0 0`) on jit /
+cl / ll. Root cause: the prelude registers Option / Result both as enum_defs
+stubs and as generic templates; the user declaration replaced only the stub,
+so `Option<str>` (the checker's type) monomorphized from the prelude
+template while constructors took the user's variant indices. Fix: drop the
+prelude template when the declared shape (variant names, order, arity)
+differs from the prelude's. Exhaustiveness: kryos-types used std's fixed
+variant sets for any type named Option / Result, now the declaration's.
+
+Ruling: a user Option / Result with exactly std's shape (`Some(_), None` /
+`Ok(_), Err(_)`) keeps the prelude template - its layout is identical and
+the template types the payload (control e6 correct and balanced). Cost if
+wrong: none known; the tag / slot layout cannot differ for that shape.
+
+Regression caught before commit: the first version dropped the template for
+every non-generic Option / Result, but stdlib option.kry / result.kry declare
+std's enums non-generic (`Some(any)`), so every program importing std lost
+typed payloads; matrix ob_r54 leaked on 3 backends. Shape comparison fixes
+it; ob_r* 11 rows PASS x3.
+
+RED -> GREEN: user_enum_named_option (base: `1 | 1 | 1 | 0 | 0 | 2 | 1` then
+"no arm matched" x3), user_enum_named_result (base rc=139 CL / LL),
+user_enum_named_option_exhaustive (base E0112 x3) -> PASS x3. ob_r56 new.
+e4 / e5 / e8 modes balanced at N=20 / 40, free-diag 0. ob_r56 on base: 202469600
+and str 1203 / 802 (leak). Unit tests 222 passed, clippy rc=0, lint 0.
+
+Gate b88: 34 rc=0 + ALLDONE; zero_holes 1208 PASS 0 FAIL; cargo test 1198 passed 0 failed; ownership matrix 404 rows x 3 legs PASS.
