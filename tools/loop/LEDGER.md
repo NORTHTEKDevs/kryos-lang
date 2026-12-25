@@ -18197,3 +18197,31 @@ user_typed_option_concrete_slot (RED on 426d9b31, GREEN x3).
 kryos-mir + kryos-types 222 passed 0 failed, clippy rc=0, lint 0 findings.
 Gate b94: 34 rc=0 + ALLDONE, zero_holes 1235 PASS 0 FAIL, cargo 1198 passed 0 failed, ownership matrix 408 rows x 3 legs PASS.
 Clean-round counter: 0 of 2.
+
+## 2026-12-24 - Verifier round 62 (on 6a09ee2e; docs commit 4b5b8772)
+
+Verifier report: ROUND CLEAN. 66 probes over the round-61 map-key and
+concrete-slot fixes: 33 map-key routes rejected (16 accepted by 1.4.0 base),
+15 concrete Option/Result slots rejected (10 accepted by base), correct
+programs run right on 3 backends, rbsum balanced at N=100/200.
+
+Independent re-check: sweep of all 66 probes on new vs base reproduced the
+report (9 accepted, 26 newly rejected, 31 rejected on both). The 9 accepted
+probes (o07 o21 o22 o24 p01 p04 p05 p06 l01) ran with identical output and
+rc=0 on jit/cl/ll.
+
+Ruling: an `any` holding a non-scalar integer landing in a `char` slot (p04,
+p05: 0xD800 prints an empty line) is not a finding - the documented cast
+`n as char` gives the same value on all 3 backends (c04: 55296 and 1114112
+keep their integer value, print as ""), and both are memory-safe when they
+flow into strings (c05: concat, interpolation, len, char_code agree on all
+3 backends). Validating them would change language semantics. Cost if wrong:
+a program that trusts `as char` on untrusted input prints "" silently; now
+documented in CLAUDE.md gotcha #18 and CHANGELOG.
+Ruling: p02 (`map_has` / `map_delete` with an `any` key on an integer-keyed
+map, E0110) and p03 (any-only key of a `map<i64, i64>`, E0100) are false
+rejections that are identical on base 1.4.0 - over-strict, not unsafe; left
+as is. Cost if wrong: such programs need a typed key.
+
+Doc gates (claude_narrow_int, stability_stale, status) rc=0 on the edit.
+Clean-round counter: 1 of 2.
