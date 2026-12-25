@@ -18225,3 +18225,35 @@ as is. Cost if wrong: such programs need a typed key.
 
 Doc gates (claude_narrow_int, stability_stale, status) rc=0 on the edit.
 Clean-round counter: 1 of 2.
+
+## 2026-12-25 - Verifier round 63 (fix 31518240)
+
+Verifier report: 4 findings, all reproduced independently.
+- V63-1: `struct_slot_assigns_owned` counted unreachable blocks, so a
+  `?` tail (`Ok(len(ok(i)?.tag))`) left the struct hold unreleased on the
+  Ok path. Fixed: only blocks reachable from the entry count (BFS over
+  successors).
+- V63-2: a for-loop iterable hold (unnamed local) was not in the Cranelift
+  exception-cleanup set, so a throw inside the loop leaked the array.
+  Fixed: new MirAttributes.exception_hold_locals carries loop-iterable
+  holds; Cranelift exception_cleanup_locals includes them.
+- V63-3: `window_spine_blocks` returned an empty spine on a broken window,
+  which callers read as "no temps"; now Option, callers decide.
+- V63-4 / m6: LLVM emitted no cleanup drops on the exception return, so
+  named str / array / struct / enum / closure locals live at a throwing
+  call leaked on LL only. Fixed: per-local `.excl` slots mirrored on
+  definition, nulled on Drop, released in reverse after the post-call
+  exception check (same set as Cranelift).
+- V63-4 (actor lifetime): actors are never reclaimed while the program
+  runs. Ruling: by design - actor handles are uncounted ids, reclaiming
+  needs a lifetime-semantics change, which the rules forbid. Documented
+  in docs/09-concurrency.md, CLAUDE.md #22, known_failures
+  bd_actor_lifetime.kry (prints 450 rc 0 on jit/cl/ll). Cost if wrong: a
+  program spawning unbounded actors grows memory until exit.
+
+Pin: ob_r63_try_throw_holds (q_tail, q_let, walk, try, named) - FAILED leak
+on cl/jit/ll before the fix, PASS x3 after. rbsum N=100/200 balanced on all
+backends, box/arc live 0.
+kryos-mir + kryos-types 222 passed 0 failed, clippy rc=0, lint 0 findings.
+Gate b95: 34 rc=0 + ALLDONE, zero_holes 1235 PASS 0 FAIL, cargo 1198 passed 0 failed, ownership matrix 409 rows x 3 legs PASS.
+Clean-round counter: 0 of 2.
