@@ -18163,3 +18163,37 @@ any_join_str_into_any, is rc=0 on kryos_base.exe); any_ 44x3, user_ 10x3
 PASS. kryos-mir + kryos-types 222 passed 0 failed, clippy rc=0, lint 0 findings.
 
 Gate b93: 34 rc=0 + ALLDONE, zero_holes 1230 PASS 0 FAIL, cargo 1198 passed 0 failed, ownership matrix 408 rows x 3 legs PASS.
+
+## 2026-12-24 - Verifier round 61 (fix commit 6a09ee2e)
+
+The first round-61 verifier run was stopped by an API safety filter before it
+reported. The brief was rewritten as a type-checker soundness test (same scope,
+original kept as verify61/brief_orig.md) and the second run completed.
+
+Findings (both reproduced independently on jit/cl/ll, both pre-existing in 1.4.0):
+- V61-1 CRITICAL: an `any` map key (later map-literal key, `m[a] = v`, a map
+  field through a parameter) came back out of `keys(m)` as a `str`. k04/m01/
+  m04/p06/q12 rc=139 x3. Fixed: `AnyStore::Key` judged like a join store.
+- V61-2 HIGH: a typed user `enum Option { Some(str) }` into a non-generic
+  `fn f(o: Option<i64>)` printed the str's address (r09). Fixed: concrete
+  bare/typed bridge meetings are recorded (`erased_typed`) and compared with the
+  program's own variant payloads; a mismatch is E0100.
+
+Rulings:
+- Ruling: a map key is a store into the map's key type - an any key of a
+  str-keyed map can never be correct - cost if wrong: a false E0110 there.
+- Ruling: a typed user Option/Result meeting a concrete Option<..>/Result<..>
+  slot is legal only when the payloads equal its own variants' - keeps the
+  round-56 user_enum_named_result program working - cost if wrong: such a
+  program must match its enum directly.
+
+Not findings: the verifier's join probes (55 rejected correctly, 33 of them
+accepted by 1.4.0), escape-rule follow-ups and sweep (no false rejection).
+fp61a (matching str payload into Option<str>) is E0110 on both builds via the
+older any rule - unchanged.
+
+Pins: any_map_key_literal, _index_store, _field_store, _annotated,
+user_typed_option_concrete_slot (RED on 426d9b31, GREEN x3).
+kryos-mir + kryos-types 222 passed 0 failed, clippy rc=0, lint 0 findings.
+Gate b94: 34 rc=0 + ALLDONE, zero_holes 1235 PASS 0 FAIL, cargo 1198 passed 0 failed, ownership matrix 408 rows x 3 legs PASS.
+Clean-round counter: 0 of 2.
