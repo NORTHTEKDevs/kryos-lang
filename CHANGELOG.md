@@ -598,6 +598,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     (`Some(x) => x, None() => mk(0)`) passed to a call releases the payload.
   - Pinned by `tests/zero_holes/arm_tuple_destructure_place_tail` and the
     ownership-matrix row `ob_block_tail_r45`.
+- Verifier round 62: clean (no code change). Documented that `n as char`, and an `any` landing in a `char` slot, does not validate the value: a surrogate or a value above `0x10FFFF` keeps its integer value and prints as an empty string on all three backends (memory-safe; unchanged since 1.4.0).
 - Verifier round 61:
   - An `any` used as a map key was never checked: a later key of a map literal (`{"x": 1, a: 2}`), the key of an index store (`m[a] = 2`, also through a struct's map field) and of an index read came back out of `keys(m)` as a `str` (rc=139, a forged string read at a chosen address with no capability, all three backends; pre-existing in 1.4.0). Every map key is now judged against the map's key type like a store: an `any` key of a `map<str, _>` is `E0110`; an `any` key of an integer-keyed map still works.
   - A program's own typed `enum Option { Some(str), .. }` passed to a non-generic parameter typed `Option<i64>` printed the str's address (pre-existing). A typed user `Option` / `Result` meeting a concrete `Option<..>` / `Result<..>` slot whose payload types differ from its own variants is `E0100`; one whose payloads match (`Result<str, i64>` for `enum Result { Err(i64), Ok(str) }`) is unchanged.
