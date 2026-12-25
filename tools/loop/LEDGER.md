@@ -18257,3 +18257,43 @@ backends, box/arc live 0.
 kryos-mir + kryos-types 222 passed 0 failed, clippy rc=0, lint 0 findings.
 Gate b95: 34 rc=0 + ALLDONE, zero_holes 1235 PASS 0 FAIL, cargo 1198 passed 0 failed, ownership matrix 409 rows x 3 legs PASS.
 Clean-round counter: 0 of 2.
+
+
+## Round 64 (2026-12-25) - exception-exit owners, commit ebce3f06
+
+Verifier round 64 findings, each reproduced then fixed RED->GREEN:
+- V64-1 owned params leaked on a throw: added to exception_hold_locals.
+- V64-2 a-d, V64-5: class A call temporaries and class B shared/capvar
+  locals leaked on the throw path; exception_call_temps recorded per call
+  and dropped after the post-call check (Cranelift + LLVM).
+- Pin: tools/ownership_matrix/extra/ob_r64_throw_path_owners (2200 at
+  ITERS=200, balanced jit/cl/ll, free-diag 0).
+
+In-session bugs (never shipped, not in CHANGELOG):
+- via_q double free from the first temp-drop draft: fixed by requiring
+  the dropped flag for every exception_cleanup_kind.
+- LLVM sret segfault: an sret callee that threw left its buffer
+  uninitialized and the dest cleanup slot was mirrored before the check,
+  so the exit dropped garbage. Caught by r33_cost_budget_nan_throws [LL]
+  rc=139 in gate b96. Fixed by zeroing the sret buffer per call and
+  mirroring the slot after the check. r33 LL now rc=101.
+- Pin .expect held the 100-iteration value (1100); matrix runs 200,
+  corrected to 2200 (b96 matrix FAIL).
+
+Rulings:
+- Ruling: call temps tracked for the innermost 2 statement frames only -
+  deeper frames are released by their own scope exits - cost if wrong: a
+  temp in a third nested frame leaks on throw (verifier sweep found none).
+- Ruling: shared_own non_owned_locals skips Shared locals - they are
+  released by refcount, not by the owner path - cost if wrong: a leak.
+- Ruling: dropped flag required for every cleanup kind - fail closed to
+  no double free - cost if wrong: a leak instead of a free, caught by
+  the matrix live counts.
+- Ruling: Cranelift keeps mirror-before-check - its throw path returns
+  0/null so the slot holds a null the cleanup skips - cost if wrong: a
+  stale drop on CL only; r33 and the pin pass on CL.
+
+Gates: b96 RED (matrix pin expect + r33 LL segfault); b97 GREEN: 34 rc=0
++ ALLDONE, zero_holes 1235 PASS 0 FAIL, ownership matrix 410 rows x 3
+legs PASS, cargo 1198/0; unit 222/0; clippy rc=0; lint 0 HIGH.
+Clean-round counter: 0 of 2 (round 64 had findings).
