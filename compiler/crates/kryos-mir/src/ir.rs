@@ -697,6 +697,11 @@ pub struct MirAttributes {
     /// (further up the call stack) later dropped it normally, one
     /// "kryos_free: double free ... ignored" per unwound stack frame.
     pub non_owned_locals: Vec<u32>,
+    /// 1.4.1 round 63 (V63-2): the unnamed iterable holds of `for x in ..`
+    /// loops (`loop_iter_drops`). They are owned and live until the loop
+    /// exits, so codegen's exception early-return path releases them like a
+    /// named local; every normal exit releases them with a `Drop`.
+    pub exception_hold_locals: Vec<u32>,
     /// Set only on a compiler-generated actor `__dispatch` loop. Its aggregate
     /// arguments arrive as the mailbox boxes `ActorSend` allocated for them
     /// (LLVM): the handler copies each by `byval`, so the dispatch call

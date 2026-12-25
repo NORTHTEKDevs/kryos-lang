@@ -388,6 +388,9 @@ pub struct LoweringContext {
     /// Locals that borrow from another local (e.g., struct field access into a new
     /// struct). These must not be dropped because the source local owns the memory.
     borrowed_locals: HashSet<u32>,
+    /// Round 63 (V63-2): every `loop_iter_drops` hold of the function being
+    /// lowered, exported as `MirAttributes::exception_hold_locals`.
+    exception_hold_locals: Vec<u32>,
     /// Return type of the function currently being lowered.  Used by `throw`
     /// outside a `try` block to emit a properly-typed early return.
     current_ret_ty: MirType,
@@ -789,6 +792,7 @@ impl LoweringContext {
             stmt_frames: Vec::new(),
             exit_path_drops: HashSet::new(),
             borrowed_locals: HashSet::new(),
+            exception_hold_locals: Vec::new(),
             current_ret_ty: MirType::Void,
             current_self_type: None,
             current_impl_generics: Vec::new(),
@@ -1378,6 +1382,7 @@ impl LoweringContext {
         // first. Every other per-function set is cleared right here; this one
         // was simply missed.
         self.borrowed_locals.clear();
+        self.exception_hold_locals.clear();
         self.env_owned_locals.clear();
         self.owned_tuple_old_reads.clear();
         // Round 27: the same class as `borrowed_locals` above. A `*r` copy
@@ -1468,6 +1473,7 @@ impl LoweringContext {
             // function is lowered mid-function, and the WaitGroup smoke
             // tests segfault when those marks are lost).
             borrowed_locals: std::mem::take(&mut self.borrowed_locals),
+            exception_hold_locals: std::mem::take(&mut self.exception_hold_locals),
             env_owned_locals: std::mem::take(&mut self.env_owned_locals),
             global_load_temps: std::mem::take(&mut self.global_load_temps),
             own: std::mem::take(&mut self.own),
@@ -1522,6 +1528,7 @@ impl LoweringContext {
         self.param_locals = state.param_locals;
         self.partial_moved_locals = state.partial_moved_locals;
         self.borrowed_locals = state.borrowed_locals;
+        self.exception_hold_locals = state.exception_hold_locals;
         self.env_owned_locals = state.env_owned_locals;
         self.global_load_temps = state.global_load_temps;
         self.own = state.own;
@@ -1548,6 +1555,7 @@ struct FunctionState {
     fn_serial: u64,
     current_actor: Option<String>,
     borrowed_locals: std::collections::HashSet<u32>,
+    exception_hold_locals: Vec<u32>,
     owned_deref_temps: std::collections::HashSet<u32>,
     global_load_temps: std::collections::HashSet<u32>,
     own: own::OwnState,
@@ -2991,6 +2999,7 @@ pub fn lower_module_with_receivers(
                 // still reflects the function just lowered (ctx.reset() only
                 // runs at the START of the NEXT lower_function call).
                 func.attributes.non_owned_locals = ctx.borrowed_locals.iter().copied().collect();
+                func.attributes.exception_hold_locals = ctx.exception_hold_locals.clone();
                 functions.push(func);
             }
             ast::Decl::Impl {
@@ -3101,6 +3110,7 @@ pub fn lower_module_with_receivers(
                         // LEDGER item 44: restore non_owned_locals, see the
                         // matching comment at the top-level fn decl site above.
                         func.attributes.non_owned_locals = ctx.borrowed_locals.iter().copied().collect();
+                        func.attributes.exception_hold_locals = ctx.exception_hold_locals.clone();
                         functions.push(func);
                     }
                 }
@@ -3175,6 +3185,7 @@ pub fn lower_module_with_receivers(
                                     // LEDGER item 44: restore non_owned_locals, see the
                                     // matching comment at the top-level fn decl site above.
                                     func.attributes.non_owned_locals = ctx.borrowed_locals.iter().copied().collect();
+                                    func.attributes.exception_hold_locals = ctx.exception_hold_locals.clone();
                                     functions.push(func);
                                 }
                             }
@@ -6683,6 +6694,7 @@ pub fn lower_function(
                 .copied()
                 .chain(unowned_tuples)
                 .collect(),
+            exception_hold_locals: ctx.exception_hold_locals.clone(),
             ..MirAttributes::default()
         },
         source_file: None,
@@ -8092,7 +8104,7 @@ fn drop_join_block_temps(
     // exactly once, in order, before the current block; its instructions join
     // the straight-line sequence. A window with a cycle keeps the old two-block
     // sequence.
-    let spine = window_spine_blocks(ctx, start);
+    let spine = window_spine_blocks(ctx, start).unwrap_or_default();
     let mut confined: HashSet<u32> = HashSet::new();
     let serial = ctx.fn_serial;
     for id in cand_ids {
@@ -8307,10 +8319,14 @@ fn enclosing_stmt_temps(
             if !fresh_def {
                 if let Some(s) = si {
                     let sp = spine_insts.get_or_insert_with(|| {
-                        let spine = window_spine_blocks(ctx, s);
-                        if spine.is_empty() {
+                        // 1.4.1 verifier round 63 (V63-3): an empty spine (the
+                        // current block follows the start directly, `len(mk(i).tag)
+                        // + h(i)` past `mk`'s exception check) still has the
+                        // current block; read as "not reached", the field read
+                        // there leaked on the handler edge.
+                        let Some(spine) = window_spine_blocks(ctx, s) else {
                             return Vec::new();
-                        }
+                        };
                         spine
                             .iter()
                             .flat_map(|&b| ctx.blocks[b].instructions.iter())
@@ -8406,9 +8422,10 @@ fn enclosing_stmt_temps(
 }
 
 /// The finished blocks after `ctx.blocks[start]` that lie on every path from it
-/// to the (unfinished) current block, in execution order; empty when the window
-/// has a cycle or the current block is not reached.
-fn window_spine_blocks(ctx: &LoweringContext, start: usize) -> Vec<usize> {
+/// to the (unfinished) current block, in execution order; None when the window
+/// has a cycle or the current block is not reached (an empty spine: the
+/// current block follows the start directly).
+fn window_spine_blocks(ctx: &LoweringContext, start: usize) -> Option<Vec<usize>> {
     let cur = ctx.current_block;
     let idx: HashMap<u32, usize> = ctx.blocks.iter().enumerate().skip(start).map(|(i, b)| (b.id.0, i)).collect();
     let succs = |bid: u32| -> Vec<u32> {
@@ -8433,7 +8450,7 @@ fn window_spine_blocks(ctx: &LoweringContext, start: usize) -> Vec<usize> {
             stack.push((n, k + 1));
             let s = ss[k];
             match state.get(&s) {
-                Some(1) => return Vec::new(),
+                Some(1) => return None,
                 Some(_) => {}
                 None => {
                     state.insert(s, 1);
@@ -8464,7 +8481,7 @@ fn window_spine_blocks(ctx: &LoweringContext, start: usize) -> Vec<usize> {
     };
     let full = reach(None);
     if !full.contains_key(&cur.0) {
-        return Vec::new();
+        return None;
     }
     let mut spine: Vec<(usize, usize)> = Vec::new();
     for (i, b) in ctx.blocks.iter().enumerate().skip(start + 1) {
@@ -8474,7 +8491,7 @@ fn window_spine_blocks(ctx: &LoweringContext, start: usize) -> Vec<usize> {
         }
     }
     spine.sort();
-    spine.into_iter().map(|(_, i)| i).collect()
+    Some(spine.into_iter().map(|(_, i)| i).collect())
 }
 
 /// Does `inst` mention local `id`? Unmodelled instruction kinds say yes.
@@ -10528,10 +10545,37 @@ fn struct_slot_assigns_owned(ctx: &LoweringContext, slot: LocalId) -> bool {
         }
         true
     }
+    // 1.4.1 verifier round 63 (V63-1): only paths that run count. A `return` /
+    // `throw` arm (`?`'s `Err(e) => return Err(e)`) leaves its tail in a dead
+    // block no terminator reaches, whose placeholder write into the slot made
+    // `ok(i)?.tag` "not owned": the shared payload leaked one struct per call.
+    let reach = reachable_blocks(ctx);
     let mut seen = false;
-    ctx.blocks.iter().all(|b| block_ok(&b.instructions, slot, &mut seen))
-        && block_ok(&ctx.current_instructions, slot, &mut seen)
+    ctx.blocks
+        .iter()
+        .filter(|b| reach.contains(&b.id.0))
+        .all(|b| block_ok(&b.instructions, slot, &mut seen))
+        && (!reach.contains(&ctx.current_block.0) || block_ok(&ctx.current_instructions, slot, &mut seen))
         && seen
+}
+
+/// The ids of the current function's blocks reachable from its entry block
+/// (the lowest id), the block being lowered included when a reachable
+/// finished block jumps to it.
+fn reachable_blocks(ctx: &LoweringContext) -> HashSet<u32> {
+    let entry = ctx.blocks.iter().map(|b| b.id.0).chain(std::iter::once(ctx.current_block.0)).min().unwrap_or(0);
+    let mut reach: HashSet<u32> = HashSet::from([entry]);
+    let mut work = vec![entry];
+    while let Some(id) = work.pop() {
+        if let Some(b) = ctx.blocks.iter().find(|b| b.id.0 == id) {
+            for s in b.successors() {
+                if reach.insert(s.0) {
+                    work.push(s.0);
+                }
+            }
+        }
+    }
+    reach
 }
 
 fn struct_value_owned(ctx: &LoweringContext, e: &ast::Expr) -> bool {
@@ -16882,6 +16926,7 @@ fn lower_for(
             ));
     if iter_owned {
         ctx.loop_iter_drops.push(iter_local);
+        ctx.exception_hold_locals.push(iter_local.0);
     }
     // The loop variables are bound: box the `Box`-mode ones (G4 R49-3, R50-1).
     own::box_bindings_since(ctx, loop_scope_start);

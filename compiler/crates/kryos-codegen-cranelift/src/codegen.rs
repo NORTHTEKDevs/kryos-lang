@@ -9915,7 +9915,10 @@ fn exception_cleanup_locals(translator: &FuncTranslator) -> Vec<(u32, MirType)> 
         // exactly once and stay in the set. Worst case of skipping a temp is a
         // bounded leak if it was genuinely owned at an intra-statement throw --
         // memory-safe, unlike the double-free it replaces.
-        .filter(|l| l.name.is_some())
+        // Round 63 (V63-2): a `for` loop's iterable hold is the one unnamed
+        // temp kept: it owns a reference until the loop's exit `Drop`, which
+        // zeroes its exc slot, so a throw out of the body releases it once.
+        .filter(|l| l.name.is_some() || translator.mir_func.attributes.exception_hold_locals.contains(&l.id.0))
         .filter(|l| {
             matches!(
                 l.ty,

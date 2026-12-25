@@ -53,11 +53,12 @@ heap-bearing struct called statically, and the `|| -> dyn T { .. }` return
 mismatch, which named the enclosing function instead of the closure
 (`tests/diagnostics_gate.sh`).
 
-## By design (1 file here)
+## By design (2 files here)
 
 | File | Behaviour | Why it stays |
 |---|---|---|
 | `loud_deep_recursive_eq.kry` | structural `==` / `to_string` of a 1,000,000-deep recursive enum stops at the stack guard (rc 253; fine at 100,000) | fail-closed and documented (`kryos explain E0401`); making it iterative changes no result a program can rely on, only the depth limit |
+| `bd_actor_lifetime.kry` | an actor lives, with its thread and state, until `main` returns, even after its last handle is gone (verifier round 63, V63-4) | an actor handle is an uncounted id and a message may still be queued when the handle goes away; reclaiming earlier needs counted handles, a lifetime-semantics change. Documented in `docs/09-concurrency.md` (Actors) and CLAUDE.md gotcha #22 |
 
 `loud_deny_actor_forward.kry` (1.4.0: a function value forwarded through two
 same-named actor handlers inside `deny!(..)` was charged `all`) is fixed in

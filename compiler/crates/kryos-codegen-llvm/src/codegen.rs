@@ -171,6 +171,10 @@ pub struct LlvmCodegen {
     /// no store-into-aggregate, no AddrOf, etc.).  Cleared and recomputed per
     /// function by `compute_stackable_locals`.
     stackable_locals: HashSet<u32>,
+    /// Round 63: the function's exception-cleanup locals (each backed by a
+    /// `%_N.excl` slot) and the function they were computed for.
+    exc_cleanup_locals: Vec<(u32, MirType)>,
+    exc_cleanup_fn: String,
     /// `@copy` struct locals that solely own their value (kryos_mir::copy_own):
     /// their scope-exit Drop frees the cloned heap fields.
     owned_copy_locals: HashSet<u32>,
@@ -220,6 +224,8 @@ impl LlvmCodegen {
             current_fn_dbg_md: None,
             current_fn_loc_md: None,
             stackable_locals: HashSet::new(),
+            exc_cleanup_locals: Vec::new(),
+            exc_cleanup_fn: String::new(),
             owned_copy_locals: HashSet::new(),
             global_struct_ptrs: HashMap::new(),
         }
@@ -4168,6 +4174,21 @@ impl LlvmCodegen {
                 ));
             }
         }
+        // 1.4.1 round 63: the exception early return below
+        // (emit_post_call_exception_check) released nothing, so every owned
+        // local live at a call that threw out of a function with no `try`
+        // leaked on this backend. Each cleanup local gets a `%_N.excl` slot:
+        // null at entry, the value after each assignment, null after its Drop.
+        self.exc_cleanup_locals = if self.module_can_throw {
+            self.exception_cleanup_locals(func)
+        } else {
+            Vec::new()
+        };
+        self.exc_cleanup_fn = func.name.clone();
+        for (id, _) in self.exc_cleanup_locals.clone() {
+            self.emit_line(&format!("  %_{id}.excl = alloca ptr"));
+            self.emit_line(&format!("  store ptr null, ptr %_{id}.excl"));
+        }
         // For aggregate (byval) params: load the aggregate from the byval ptr
         // into the SSA value `%_N`, or into the alloca if mutable.
         for p in &func.params {
@@ -4504,6 +4525,7 @@ impl LlvmCodegen {
         match inst {
             Instruction::Assign { dest, value } => {
                 self.emit_assign(*dest, value, func)?;
+                self.mirror_exc_slot(*dest, func);
                 // Check the thread-local exception state after every user
                 // function call and return early to propagate the unwind
                 // toward the nearest try/catch up the call stack. Skipped
@@ -4539,6 +4561,9 @@ impl LlvmCodegen {
                 // do NOT call kryos_array_free on them.
                 if self.stackable_locals.contains(&local.0) {
                     return Ok(());
+                }
+                if self.exc_slot_of(*local, func) {
+                    self.emit_line(&format!("  store ptr null, ptr %_{}.excl", local.0));
                 }
                 let local_ty = func
                     .locals
@@ -12708,6 +12733,87 @@ impl LlvmCodegen {
         })
     }
 
+    /// Round 63: the locals the exception early return releases. The same set
+    /// as the Cranelift backend's `exception_cleanup_locals` (named or a `for`
+    /// loop's iterable hold, non-parameter, owned, of a droppable type, not an
+    /// `@copy` struct), restricted to the ones held as a plain pointer here.
+    /// Anything left out leaks on a throw; nothing in it is released twice,
+    /// because every `Drop` of it nulls its slot.
+    fn exception_cleanup_locals(&self, func: &MirFunction) -> Vec<(u32, MirType)> {
+        let attrs = &func.attributes;
+        let skip: HashSet<u32> = func
+            .params
+            .iter()
+            .map(|p| p.local.0)
+            .chain(attrs.non_owned_locals.iter().copied())
+            .chain(attrs.mutated_scalar_writeback_pairs.iter().map(|p| p.1))
+            .collect();
+        func.locals
+            .iter()
+            .filter(|l| !skip.contains(&l.id.0) && !self.stackable_locals.contains(&l.id.0))
+            .filter(|l| l.name.is_some() || attrs.exception_hold_locals.contains(&l.id.0))
+            .filter(|l| match &l.ty {
+                MirType::Str | MirType::Function { .. } | MirType::Array(_, _) | MirType::Enum(_) | MirType::Shared(_) => true,
+                MirType::Struct(name) => !self.copy_structs.contains(name),
+                _ => false,
+            })
+            .filter(|l| self.local_type(l.id) == "ptr")
+            .map(|l| (l.id.0, l.ty.clone()))
+            .collect()
+    }
+
+    fn exc_slot_of(&self, id: LocalId, func: &MirFunction) -> bool {
+        self.exc_cleanup_fn == func.name && self.exc_cleanup_locals.iter().any(|(l, _)| *l == id.0)
+    }
+
+    /// Keep a cleanup local's `%_N.excl` slot equal to its current value.
+    fn mirror_exc_slot(&mut self, id: LocalId, func: &MirFunction) {
+        if !self.exc_slot_of(id, func) {
+            return;
+        }
+        let op = Operand::Local(id);
+        if self.operand_type(&op, func) != "ptr" {
+            return;
+        }
+        let v = self.operand_to_llvm(&op, func);
+        self.emit_line(&format!("  store ptr {v}, ptr %_{}.excl", id.0));
+    }
+
+    /// Release one cleanup local's value on the exception early return
+    /// (the pointer cases of the `Instruction::Drop` arm).
+    fn emit_exc_cleanup_drop(&mut self, val: &str, ty: &MirType, func: &MirFunction) {
+        match ty {
+            MirType::Str => self.emit_line(&format!("  call void @kryos_string_free(ptr {val})")),
+            MirType::Array(elem, _) => {
+                let et = elem.as_ref().clone();
+                self.emit_array_drop(val, &et, func);
+            }
+            MirType::Function { .. } | MirType::Shared(_) => {
+                self.emit_line(&format!("  call void @kryos_arc_release(ptr {val})"));
+            }
+            MirType::Enum(name) => {
+                let name = name.clone();
+                self.emit_enum_drop(val, &name, func);
+            }
+            MirType::Struct(name) => {
+                let name = name.clone();
+                let uid = self.temp_counter;
+                self.temp_counter += 1;
+                let sh = self.next_temp();
+                let is_sh = self.next_temp();
+                self.emit_line(&format!("  {sh} = call i64 @kryos_struct_release_shared(ptr {val})"));
+                self.emit_line(&format!("  {is_sh} = icmp ne i64 {sh}, 0"));
+                self.emit_line(&format!("  br i1 {is_sh}, label %excsd_skip_{uid}, label %excsd_own_{uid}"));
+                self.emit_line(&format!("excsd_own_{uid}:"));
+                self.emit_struct_drop(val, &name, func);
+                self.emit_line(&format!("  call void @kryos_free(ptr {val})"));
+                self.emit_line(&format!("  br label %excsd_skip_{uid}"));
+                self.emit_line(&format!("excsd_skip_{uid}:"));
+            }
+            _ => {}
+        }
+    }
+
     /// Emit a pending-exception check after a user-function call: if the
     /// thread-local exception flag is set, return a default value so the
     /// exception keeps unwinding; `main`'s returns report it (see
@@ -12751,6 +12857,22 @@ impl LlvmCodegen {
                 (val_ty, val)
             };
             self.emit_line(&format!("  store {store_val_ty} {store_val}, ptr {real_ptr}"));
+        }
+        // Round 63: release the owned locals still live here, last first.
+        if self.exc_cleanup_fn == func.name {
+            for (id, ty) in self.exc_cleanup_locals.clone().iter().rev() {
+                let uid = self.temp_counter;
+                self.temp_counter += 1;
+                let v = self.next_temp();
+                let live = self.next_temp();
+                self.emit_line(&format!("  {v} = load ptr, ptr %_{id}.excl"));
+                self.emit_line(&format!("  {live} = icmp ne ptr {v}, null"));
+                self.emit_line(&format!("  br i1 {live}, label %excl_drop_{uid}, label %excl_skip_{uid}"));
+                self.emit_line(&format!("excl_drop_{uid}:"));
+                self.emit_exc_cleanup_drop(&v, ty, func);
+                self.emit_line(&format!("  br label %excl_skip_{uid}"));
+                self.emit_line(&format!("excl_skip_{uid}:"));
+            }
         }
         if func.name == "main" {
             self.emit_line("  call void @kryos_exception_report_uncaught_if_pending()");
