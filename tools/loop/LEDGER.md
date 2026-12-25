@@ -18297,3 +18297,34 @@ Gates: b96 RED (matrix pin expect + r33 LL segfault); b97 GREEN: 34 rc=0
 + ALLDONE, zero_holes 1235 PASS 0 FAIL, ownership matrix 410 rows x 3
 legs PASS, cargo 1198/0; unit 222/0; clippy rc=0; lint 0 HIGH.
 Clean-round counter: 0 of 2 (round 64 had findings).
+
+## Round 65 (2026-12-25) - exception-exit owners, part 2 (commit 74f3ce15)
+
+Verifier round 65 (K/verify65/report.md): 5 MEDIUM per-throw leaks, no crash,
+no wrong value, no double free. All reproduced before fixing.
+- V65-1 returned local leaked when a call before `return` threw (jit/cl regression
+  from round 64's dropped-required rule). Fix: ir::returned_local_ids; returned
+  locals count as owned in exception_cleanup_locals on both backends.
+- V65-2 `let mut` reassigned from a throwing call lost its old value. Cranelift:
+  mirror the cleanup slot after the exc check (deferred_mirror). LLVM: mutable
+  aggregate enum drop read %_N.addr already overwritten; store the slot value
+  back to .addr before emit_local_drop_value.
+- V65-3 temps in if/elif/while conditions and for iterables. Fix: with_cond_frame
+  around every cond lowering (both elif sites); the for frame spans the iter Assign.
+- V65-4 tuple/map/closure/shared/enum-ctor temps. Fix: type + fresh filters in
+  enclosing_stmt_temps; EnumVariant clone-slot borrow_only rule (mirrors items 45, 52).
+- V65-5 temp >2 frames deep. Fix: scan all frames of the current fn_serial.
+In-session: for-iterable frame first missed (call emitted at the Assign);
+LLVM enum .addr drop found by p03 m6/m56.
+Ruling: reverse the round-64 ruling that Cranelift mirror-before-check is safe -
+  it avoided double frees but leaked V65-2 - cost if wrong: none found, sweep clean.
+Ruling: returned locals are owned; param filter unchanged so returned borrowed
+  params are never freed (q1 m2/m3/m14/m17 balanced) - cost if wrong: double free, diag 0.
+Ruling: drop the 2-frame limit - compile time measured, lower.kry 31178 ms vs base
+  31680 ms - cost if wrong: compile time on deep nesting.
+Pin: ob_r65_throw_owners (3445; 6945 at 400), RED on 1.4.0 (arr 3301/2801,
+  str 7904/7003, box 400), GREEN now. Sweep full65b: 248 diag triples 0/0/0,
+  no leaks, no backend value divergence.
+Gate b98: gate_rc=0, 34 rc=0 + ALLDONE, zero_holes 1235 PASS 0 FAIL,
+  ownership-matrix 411 rows x 3 legs PASS, cargo 1198/0. Unit 222/0, clippy rc=0,
+  lint 0 HIGH. Clean-round counter: 0 of 2.
