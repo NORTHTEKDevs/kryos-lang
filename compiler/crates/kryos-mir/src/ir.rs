@@ -163,9 +163,24 @@ pub fn dropped_local_ids(func: &MirFunction) -> HashSet<u32> {
         .collect()
 }
 
+/// The locals some `return` of `func` hands to the caller. Such a local has
+/// no `Drop` (the return moves it out), yet the function owns it until that
+/// return, so a throw before it must release it (1.4.1 round 65: `let s =
+/// "s" + ..` then a throwing call then `return s` leaked one `s` per throw).
+pub fn returned_local_ids(func: &MirFunction) -> HashSet<u32> {
+    func.blocks
+        .iter()
+        .filter_map(|b| match &b.terminator {
+            Terminator::Return(Some(Operand::Local(l))) => Some(l.0),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Whether a local of type `ty` is one the exception early return of both
-/// backends releases (1.4.1 rounds 63-64): a heap kind, and only when
-/// `dropped` (the function drops it somewhere). MIR keeps a local's drops only
+/// backends releases (1.4.1 rounds 63-65): a heap kind, and only when
+/// `dropped` (the function drops it somewhere, or a `return` moves it out:
+/// `returned_local_ids`). MIR keeps a local's drops only
 /// where the function owns it (a tuple an escape shares keeps none,
 /// `strip_escaping_tuple_drops`; a `?` arm binding whose reference moved into
 /// the join slot has none), so a local with none is not ours: releasing it

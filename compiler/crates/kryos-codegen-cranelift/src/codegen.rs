@@ -3926,6 +3926,7 @@ fn translate_instruction<M: Module>(
                     }
                 }
             }
+            let mut deferred_mirror = None;
             if let Some(val) = val {
                 let var = translator.variables.get(&dest.0).copied().ok_or_else(|| {
                     CodegenError::Internal(format!("undefined local _{}", dest.0))
@@ -3973,7 +3974,16 @@ fn translate_instruction<M: Module>(
                     val
                 };
                 builder.def_var(var, coerced);
-                mirror_exc_slot(builder, translator, dest.0, coerced);
+                // Round 65 (V65-2): when this call gets the post-call check
+                // below, the dest's cleanup slot is filled only on its
+                // continue path, as on LLVM: a callee that threw returned
+                // 0, and the exception exit must still release what the
+                // slot held before (`s = f(..)` with `s` already owning).
+                if translator.next_is_mir_exc_check || !call_needs_exc_check(value) {
+                    mirror_exc_slot(builder, translator, dest.0, coerced);
+                } else {
+                    deferred_mirror = Some(coerced);
+                }
             }
 
             // After a function call, reload all borrowed locals from their
@@ -4094,6 +4104,9 @@ fn translate_instruction<M: Module>(
                     // Continue normal execution.
                     builder.switch_to_block(continue_block);
                     builder.seal_block(continue_block);
+                    if let Some(v) = deferred_mirror.take() {
+                        mirror_exc_slot(builder, translator, dest.0, v);
+                    }
                 }
             }
         }
@@ -9962,6 +9975,11 @@ fn exception_cleanup_locals(translator: &FuncTranslator) -> Vec<(u32, MirType)> 
         .chain(translator.mir_func.attributes.mutated_scalar_writeback_pairs.iter().map(|p| p.1))
         .collect();
 
+    // Round 65: a local a `return` moves out is owned until then, like one
+    // the function drops.
+    let mut owned = dropped.clone();
+    owned.extend(kryos_mir::ir::returned_local_ids(translator.mir_func));
+
     // Collect the locals we need to drop: non-parameter, droppable types.
     // @copy structs are excluded: they share field pointers with their source
     // and must not free those fields -- the original owner handles cleanup.
@@ -9986,7 +10004,7 @@ fn exception_cleanup_locals(translator: &FuncTranslator) -> Vec<(u32, MirType)> 
         .filter(|l| l.name.is_some() || translator.mir_func.attributes.exception_hold_locals.contains(&l.id.0))
         // Round 64: map, tuple and `dyn` locals the function drops (it is
         // their one owner) are released too (`exception_cleanup_kind`).
-        .filter(|l| kryos_mir::ir::exception_cleanup_kind(&l.ty, dropped.contains(&l.id.0)))
+        .filter(|l| kryos_mir::ir::exception_cleanup_kind(&l.ty, owned.contains(&l.id.0)))
         .filter(|l| match &l.ty {
             MirType::Struct(name) => !translator.copy_structs.contains(name),
             _ => true,

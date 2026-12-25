@@ -1,0 +1,202 @@
+// 1.4.1 verifier round 65: per-throw leaks on the exception early return of a
+// function with no `try`. V65-1: a local a `return` moves out, live at a
+// throwing call before that return. V65-2: a `let mut` local reassigned from
+// a call that throws keeps (and must release) its old value. V65-3: temps of
+// a throwing call in an `if` / `elif` / `while` condition or a `for` iterable.
+// V65-4: tuple, map-literal, closure, `shared` and enum-constructor temps
+// passed to a throwing call. V65-5: a temp three statement frames above it.
+struct In {
+    tag: str,
+    xs: [i64],
+}
+
+enum E {
+    A(In),
+    B(str, [i64]),
+}
+
+fn mk(i: i64) -> In {
+    return In { tag: "t" + to_string(i % 10), xs: [i, 2, 3] }
+}
+
+fn h(k: i64) -> i64 {
+    if k >= 0 {
+        throw "c" + to_string(k % 10)
+    }
+    return k
+}
+
+fn rs(i: i64, k: i64) -> str {
+    return "r" + to_string(h(k) + i)
+}
+
+fn tst(q: In, k: i64) -> i64 {
+    return h(k) + len(q.xs)
+}
+
+fn arr_t(q: In, k: i64) -> [i64] {
+    let n = h(k)
+    return [n, len(q.xs)]
+}
+
+fn tt(t: (str, i64), k: i64) -> i64 {
+    return h(k) + len(t.0)
+}
+
+fn tc(f: fn(i64) -> i64, k: i64) -> i64 {
+    return f(h(k))
+}
+
+fn tsh(s: shared In, k: i64) -> i64 {
+    return h(k) + 1
+}
+
+fn tm(m: map<str, str>, k: i64) -> i64 {
+    return h(k) + len(m)
+}
+
+fn te(e: E, k: i64) -> i64 {
+    return h(k) + 2
+}
+
+fn ts(s: str, n: i64) -> i64 {
+    return len(s) + n
+}
+
+fn ret_str(i: i64, k: i64) -> str {
+    let s = "s" + to_string(i % 10)
+    let r = h(k)
+    return s
+}
+
+fn ret_arr(i: i64, k: i64) -> [i64] {
+    let mut xs: [i64] = []
+    xs = push(xs, i)
+    let r = h(k)
+    return xs
+}
+
+fn reassign(i: i64, k: i64) -> i64 {
+    let mut s = "a" + to_string(i % 10)
+    s = rs(i, k)
+    return len(s)
+}
+
+fn reassign_struct(i: i64, k: i64) -> i64 {
+    let mut q = mk(i)
+    q = mk(tst(mk(i + 1), k))
+    return len(q.tag)
+}
+
+fn if_cond(i: i64, k: i64) -> i64 {
+    if tst(mk(i), k) > 0 {
+        return 1
+    } elif tst(mk(i + 1), k) > 0 {
+        return 2
+    }
+    return 3
+}
+
+fn while_cond(i: i64, k: i64) -> i64 {
+    let mut n = 0
+    while tst(mk(i), k) > 100 {
+        n = n + 1
+    }
+    return n
+}
+
+fn for_iter(i: i64, k: i64) -> i64 {
+    let mut n = 0
+    for x in arr_t(mk(i), k) {
+        n = n + x
+    }
+    return n
+}
+
+fn temps(i: i64, k: i64) -> i64 {
+    let s = "c" + to_string(i % 10)
+    let a = tt((to_string(i % 10) + "x", i), k)
+    let b = tc(|x: i64| x + len(s), k)
+    let c = tsh(shared(mk(i)), k)
+    let d = tm({"a": to_string(i % 10)}, k)
+    let e = te(E.A(mk(i)), k)
+    let f = te(E.B("b" + to_string(i % 10), [i]), k)
+    return a + b + c + d + e + f
+}
+
+fn deep(i: i64, k: i64) -> i64 {
+    let r = ts("a" + to_string(i % 10), {
+        let z = {
+            let y = h(k)
+            y
+        }
+        z
+    })
+    return r
+}
+
+fn round(i: i64) -> i64 {
+    let k = if i % 2 == 0 { i } else { 0 - 1 }
+    let mut t = 0
+    try {
+        t = t + len(ret_str(i, k))
+    } catch e {
+        t = t + len(e)
+    }
+    try {
+        t = t + len(ret_arr(i, k))
+    } catch e {
+        t = t + len(e)
+    }
+    try {
+        t = t + reassign(i, k)
+    } catch e {
+        t = t + len(e)
+    }
+    try {
+        t = t + reassign_struct(i, k)
+    } catch e {
+        t = t + len(e)
+    }
+    try {
+        t = t + if_cond(i, k)
+    } catch e {
+        t = t + len(e)
+    }
+    try {
+        t = t + while_cond(i, k)
+    } catch e {
+        t = t + len(e)
+    }
+    try {
+        t = t + for_iter(i, k)
+    } catch e {
+        t = t + len(e)
+    }
+    try {
+        t = t + temps(i, k)
+    } catch e {
+        t = t + len(e)
+    }
+    try {
+        t = t + deep(i, k)
+    } catch e {
+        t = t + len(e)
+    }
+    return t
+}
+
+fn main() {
+    let a = args()
+    let mut it = 10
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        tot = tot + round(i)
+        i = i + 1
+    }
+    println(tot)
+}

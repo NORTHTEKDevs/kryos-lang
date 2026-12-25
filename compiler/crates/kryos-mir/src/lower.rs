@@ -1145,10 +1145,11 @@ impl LoweringContext {
         // locals and holds only: the statement temps owned at the call (`mk(i)`
         // in `tst(mk(i), k)`, `b.tag` in `len(b.tag) + h(k)`) leaked once per
         // throw. Record them, as the try path's `abandoned` set, for that
-        // return. The innermost two statement frames only (enough for every
-        // shape measured; the outer ones span whole loop bodies and made this
-        // quadratic). A destination two calls share gets no list: its temps
-        // need not exist at the other call.
+        // return. Every statement frame of this function counts (round 65,
+        // V65-5: a temp three frames up, `ts("a" + .., { let z = { let y =
+        // h(k); y }; z })`, leaked under the old two-frame limit). A
+        // destination two calls share gets no list: its temps need not exist
+        // at the other call.
         if target.is_none() && is_unwind_source(&inst) {
             if let Instruction::Assign { dest, .. } = &inst {
                 let d = dest.0;
@@ -1158,7 +1159,9 @@ impl LoweringContext {
                     let mut exclude: Vec<LocalId> = vec![*dest];
                     exclude.extend(self.exception_hold_locals.iter().map(|l| LocalId(*l)));
                     let hi = self.stmt_frames.len();
-                    let temps = enclosing_stmt_temps(self, hi.saturating_sub(2), hi, self.locals.len(), &exclude, Some(&inst));
+                    let serial = self.fn_serial;
+                    let lo = self.stmt_frames.iter().position(|f| f.0 == serial).unwrap_or(hi);
+                    let temps = enclosing_stmt_temps(self, lo, hi, self.locals.len(), &exclude, Some(&inst));
                     self.exception_call_temps.push((d, temps.iter().map(|t| t.0).collect()));
                 }
             }
@@ -7368,7 +7371,7 @@ fn lower_block_as_value(ctx: &mut LoweringContext, stmts: &[ast::Stmt], result_l
             ..
         } => {
             // Lower an if-statement as a value-producing expression.
-            let cond_op = lower_expr_to_operand(ctx, condition);
+            let cond_op = with_cond_frame(ctx, |ctx| lower_expr_to_operand(ctx, condition));
             let then_bb = ctx.alloc_block();
             let else_bb = ctx.alloc_block();
             let merge_bb = ctx.alloc_block();
@@ -7389,7 +7392,7 @@ fn lower_block_as_value(ctx: &mut LoweringContext, stmts: &[ast::Stmt], result_l
             // Elif/else chain.
             if !elif_clauses.is_empty() {
                 for (i, (elif_cond, elif_body)) in elif_clauses.iter().enumerate() {
-                    let elif_cond_op = lower_expr_to_operand(ctx, elif_cond);
+                    let elif_cond_op = with_cond_frame(ctx, |ctx| lower_expr_to_operand(ctx, elif_cond));
                     let elif_then_bb = ctx.alloc_block();
                     let elif_else_bb = if i + 1 < elif_clauses.len() || else_block.is_some() {
                         ctx.alloc_block()
@@ -8226,6 +8229,18 @@ fn drop_enclosing_stmt_temps(ctx: &mut LoweringContext, ret_locals_mark: usize, 
     }
 }
 
+/// 1.4.1 verifier round 65 (V65-3): an `if` / `elif` / `while` condition and a
+/// `for` iterable are lowered inside a statement frame of their own, like a
+/// `let` value, so a call there that throws outside a `try` records the
+/// temps it leaves (`if tst(mk(i), k) > 0` leaked `mk(i)` once per throw).
+fn with_cond_frame<T>(ctx: &mut LoweringContext, f: impl FnOnce(&mut LoweringContext) -> T) -> T {
+    let frames_len = ctx.stmt_frames.len();
+    ctx.stmt_frames.push((ctx.fn_serial, ctx.current_block.0, ctx.current_instructions.len(), ctx.locals.len()));
+    let out = f(ctx);
+    ctx.stmt_frames.truncate(frames_len);
+    out
+}
+
 /// Is `func` a user (or stdlib `.kry`) function, a generic instance
 /// (`gerr___str`) included? Its parameters are borrows.
 fn is_user_fn(ctx: &LoweringContext, func: &str) -> bool {
@@ -8319,7 +8334,16 @@ fn enclosing_stmt_temps(
                 || returned == Some(id.0)
                 || exclude.contains(&id)
                 || chosen.contains(&id)
-                || !(struct_temp || matches!(l.ty, MirType::Str | MirType::Array(_, _) | MirType::Map { .. }))
+                || !(struct_temp
+                    || matches!(
+                        l.ty,
+                        MirType::Str
+                            | MirType::Array(_, _)
+                            | MirType::Map { .. }
+                            | MirType::Tuple(_)
+                            | MirType::Function { .. }
+                            | MirType::Shared(_)
+                    ))
             {
                 continue;
             }
@@ -8333,7 +8357,15 @@ fn enclosing_stmt_temps(
                     RValue::Use(Operand::Local(_)) if ctx.own.owned_temps.contains(&id.0) => true,
                     RValue::Call { func, .. } if struct_temp => is_user_fn(ctx, func),
                     RValue::CallIndirect { .. } if struct_temp => true,
+                    // Round 65 (V65-4): an enum constructor builds its own value
+                    // (`te(E.A(mk(i)), k)`); the payload moved into it is not
+                    // a temp of its own any more (its use is not a borrow).
+                    RValue::EnumVariant { .. } if struct_temp => true,
                     _ if struct_temp => false,
+                    // Round 65 (V65-4): a tuple, map literal, closure or `shared`
+                    // the statement built is its own allocation, released by the
+                    // statement-end `drop` like an array literal.
+                    RValue::Tuple(_) | RValue::Map(_) | RValue::Closure { .. } | RValue::ArcAlloc { .. } => true,
                     RValue::Array(_) | RValue::StringConcat(_) => true,
                     // `p + "zz"` on strings: a fresh concatenation.
                     RValue::BinOp { op: MirBinOp::Add, .. } => matches!(l.ty, MirType::Str),
@@ -8440,6 +8472,27 @@ fn enclosing_stmt_temps(
                             .iter()
                             .find(|x| x.id == *dest)
                             .is_some_and(|x| !matches!(x.ty, MirType::Function { .. } | MirType::DynTrait(_))),
+                        // Round 65 (V65-4): an enum constructor CLONES a payload
+                        // slot DECLARED `str` / array (both backends), so a temp
+                        // in only such slots keeps its own reference
+                        // (`te(E.B("b" + s, [i]), k)`); the statement-end pass
+                        // drops it under the same rule (LEDGER items 45, 52).
+                        // Any other slot moves the temp in.
+                        RValue::EnumVariant { enum_name, variant_idx, fields } => {
+                            let declared: Option<Vec<MirType>> = ctx
+                                .enum_defs
+                                .get(enum_name.as_str())
+                                .and_then(|variants| variants.get(*variant_idx as usize))
+                                .map(|v| v.fields.clone());
+                            fields.iter().enumerate().all(|(k, op)| {
+                                !matches!(op, Operand::Local(o) if *o == id)
+                                    || matches!(
+                                        (declared.as_ref().and_then(|f| f.get(k)), &l.ty),
+                                        (Some(MirType::Str), MirType::Str)
+                                            | (Some(MirType::Array(_, _)), MirType::Array(_, _))
+                                    )
+                            })
+                        }
                         _ => false,
                     },
                     _ => false,
@@ -16455,7 +16508,7 @@ fn lower_if(
     let cond_block_mark = ctx.next_block;
     let cond_locals_mark = ctx.locals.len();
     let cond_partial_moved = ctx.partial_moved_locals.clone();
-    let cond_op = lower_expr_to_operand(ctx, condition);
+    let cond_op = with_cond_frame(ctx, |ctx| lower_expr_to_operand(ctx, condition));
     // Round 29: the condition's `&<expr>` bindings live for the condition only
     // (a `while` condition runs once per iteration: `while rq(&p.q) > j`).
     flush_hidden_borrows(ctx, cond_locals_mark);
@@ -16499,7 +16552,7 @@ fn lower_if(
             let elif_block_mark = ctx.next_block;
             let elif_locals_mark = ctx.locals.len();
             let elif_partial_moved = ctx.partial_moved_locals.clone();
-            let elif_cond_op = lower_expr_to_operand(ctx, elif_cond);
+            let elif_cond_op = with_cond_frame(ctx, |ctx| lower_expr_to_operand(ctx, elif_cond));
             let elif_escaping = match &elif_cond_op {
                 Operand::Local(id) => Some(id.0),
                 _ => None,
@@ -16570,7 +16623,7 @@ fn lower_while(ctx: &mut LoweringContext, condition: &ast::Expr, body: &ast::Blo
     let cond_block_mark = ctx.next_block;
     let cond_locals_mark = ctx.locals.len();
     let cond_partial_moved = ctx.partial_moved_locals.clone();
-    let cond_op = lower_expr_to_operand(ctx, condition);
+    let cond_op = with_cond_frame(ctx, |ctx| lower_expr_to_operand(ctx, condition));
     // Round 29: the condition's `&<expr>` bindings live for the condition only
     // (a `while` condition runs once per iteration: `while rq(&p.q) > j`).
     flush_hidden_borrows(ctx, cond_locals_mark);
@@ -16683,6 +16736,11 @@ fn lower_for(
     let iter_block_mark = ctx.next_block;
     let iter_locals_mark = ctx.locals.len();
     let iter_partial_before = ctx.partial_moved_locals.clone();
+    // Round 65 (V65-3): the iterable is lowered, and its value assigned, in a
+    // statement frame of its own (`with_cond_frame`): the call producing it
+    // (`for x in arr_t(mk(i), k)`) is the emit that records its temps.
+    let iter_frames_len = ctx.stmt_frames.len();
+    ctx.stmt_frames.push((ctx.fn_serial, ctx.current_block.0, ctx.current_instructions.len(), ctx.locals.len()));
     let iter_rvalue = lower_expr_to_rvalue(ctx, iterable);
     // An owned iterable value (an `if` / `match` slot every path handed a
     // reference of its own) is the loop's to release, like a call result.
@@ -16699,6 +16757,7 @@ fn lower_for(
         dest: iter_local,
         value: iter_rvalue,
     });
+    ctx.stmt_frames.truncate(iter_frames_len);
     if iter_push_alias {
         let sink = ctx.alloc_temp(MirType::I64);
         ctx.emit(Instruction::Assign {
@@ -30798,7 +30857,7 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             let cond_block_mark = ctx.next_block;
             let cond_locals_mark = ctx.locals.len();
             let cond_partial_moved = ctx.partial_moved_locals.clone();
-            let cond_op = lower_expr_to_operand(ctx, condition);
+            let cond_op = with_cond_frame(ctx, |ctx| lower_expr_to_operand(ctx, condition));
             let cond_escaping = match &cond_op {
                 Operand::Local(id) => Some(id.0),
                 _ => None,

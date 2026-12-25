@@ -12632,11 +12632,14 @@ impl LlvmCodegen {
             .chain(attrs.non_owned_locals.iter().copied())
             .chain(attrs.mutated_scalar_writeback_pairs.iter().map(|p| p.1))
             .collect();
+        // Round 65: a local a `return` moves out is owned until then, too.
+        let mut owned = dropped.clone();
+        owned.extend(kryos_mir::ir::returned_local_ids(func));
         func.locals
             .iter()
             .filter(|l| !skip.contains(&l.id.0) && !self.stackable_locals.contains(&l.id.0))
             .filter(|l| l.name.is_some() || hold.contains(&l.id.0))
-            .filter(|l| kryos_mir::ir::exception_cleanup_kind(&l.ty, dropped.contains(&l.id.0)))
+            .filter(|l| kryos_mir::ir::exception_cleanup_kind(&l.ty, owned.contains(&l.id.0)))
             .filter(|l| match &l.ty {
                 MirType::Struct(name) => !self.copy_structs.contains(name) || self.owned_copy_locals.contains(&l.id.0),
                 _ => true,
@@ -12879,6 +12882,17 @@ impl LlvmCodegen {
                     self.emit_line(&format!("  br label %excl_drop_{uid}"));
                 }
                 self.emit_line(&format!("excl_drop_{uid}:"));
+                // Round 65 (V65-2, LLVM): a mutable aggregate enum's drop reads
+                // its `.addr` storage, which the throwing call's result already
+                // overwrote (`e = renum(..)`): release the slot's value, the one
+                // the local owned before that call. The function is returning,
+                // so nothing reads `.addr` after this.
+                if self.mutable_locals.contains(id)
+                    && lty.starts_with('{')
+                    && func.locals.iter().any(|l| l.id.0 == *id && matches!(l.ty, MirType::Enum(_)))
+                {
+                    self.emit_line(&format!("  store {lty} {v}, ptr %_{id}.addr"));
+                }
                 self.emit_local_drop_value(LocalId(*id), &v, func);
                 self.emit_line(&format!("  br label %excl_skip_{uid}"));
                 self.emit_line(&format!("excl_skip_{uid}:"));
