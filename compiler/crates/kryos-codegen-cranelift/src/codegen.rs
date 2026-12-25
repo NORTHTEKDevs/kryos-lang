@@ -3791,8 +3791,14 @@ pub fn translate_function<M: Module>(
                 8,
                 3,
             ));
-            let zero = builder.ins().iconst(types::I64, 0);
-            builder.ins().stack_store(zero, slot, 0);
+            // An owned parameter (round 64) is live from entry: its owner is
+            // taken before any call. Every other cleanup local starts dead.
+            let init = if param_ids.contains(&id) {
+                builder.use_var(translator.variables[&id])
+            } else {
+                builder.ins().iconst(types::I64, 0)
+            };
+            builder.ins().stack_store(init, slot, 0);
             translator.exc_slots.insert(id, slot);
         }
     }
@@ -4029,10 +4035,61 @@ fn translate_instruction<M: Module>(
                         }
                     };
                     let continue_block = builder.create_block();
+                    // Round 64: the unnamed statement temps owned at this call
+                    // (MIR's `exception_call_temps`) are released on this
+                    // call's own path into the shared exit block, which drops
+                    // named locals only.
+                    let temps: Vec<(u32, MirType)> = translator
+                        .mir_func
+                        .attributes
+                        .exception_call_temps
+                        .iter()
+                        .find(|(d, _)| *d == dest.0)
+                        .map(|(_, t)| t.clone())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|id| {
+                            translator
+                                .mir_func
+                                .locals
+                                .iter()
+                                .find(|l| l.id.0 == id)
+                                .map(|l| (id, l.ty.clone()))
+                        })
+                        .filter(|(id, ty)| {
+                            translator.variables.contains_key(id)
+                                && kryos_mir::ir::exception_cleanup_kind(ty, true)
+                        })
+                        .collect();
+                    let pending_target = if temps.is_empty() {
+                        exc_return_block
+                    } else {
+                        builder.create_block()
+                    };
 
                     builder
                         .ins()
-                        .brif(is_pending, exc_return_block, &[], continue_block, &[]);
+                        .brif(is_pending, pending_target, &[], continue_block, &[]);
+
+                    if !temps.is_empty() {
+                        builder.switch_to_block(pending_target);
+                        builder.seal_block(pending_target);
+                        for (id, ty) in temps.iter().rev() {
+                            let val = builder.use_var(translator.variables[id]);
+                            let zero = builder.ins().iconst(types::I64, 0);
+                            let nonnull = builder.ins().icmp(IntCC::NotEqual, val, zero);
+                            let do_drop = builder.create_block();
+                            let after = builder.create_block();
+                            builder.ins().brif(nonnull, do_drop, &[], after, &[]);
+                            builder.switch_to_block(do_drop);
+                            builder.seal_block(do_drop);
+                            emit_drop_for_value(val, ty, builder, translator, module)?;
+                            builder.ins().jump(after, &[]);
+                            builder.switch_to_block(after);
+                            builder.seal_block(after);
+                        }
+                        builder.ins().jump(exc_return_block, &[]);
+                    }
 
                     // Continue normal execution.
                     builder.switch_to_block(continue_block);
@@ -9870,11 +9927,19 @@ fn emit_exception_exit_block<M: Module>(
 /// The locals the exception early-return path drops: named, non-parameter,
 /// owned locals of a droppable type (see `emit_exception_cleanup_drops`).
 fn exception_cleanup_locals(translator: &FuncTranslator) -> Vec<(u32, MirType)> {
+    // Round 64 (V64-1): a parameter the function owns (MIR lists it in
+    // `exception_hold_locals`: a struct / enum param shared at entry, an
+    // async body's or spawn wrapper's arguments) is released like a local;
+    // every other param is the caller's.
+    // A param with no `Drop` at all (partly moved out) stays the caller's.
+    let holds = &translator.mir_func.attributes.exception_hold_locals;
+    let dropped = kryos_mir::ir::dropped_local_ids(translator.mir_func);
     let param_ids: std::collections::HashSet<u32> = translator
         .mir_func
         .params
         .iter()
         .map(|p| p.local.0)
+        .filter(|id| !(holds.contains(id) && dropped.contains(id)))
         .collect();
     // LEDGER item 44 exception-path class: a local bound from a shared/
     // borrowed source (an array/map index read, a match-destructure of a
@@ -9919,17 +9984,9 @@ fn exception_cleanup_locals(translator: &FuncTranslator) -> Vec<(u32, MirType)> 
         // temp kept: it owns a reference until the loop's exit `Drop`, which
         // zeroes its exc slot, so a throw out of the body releases it once.
         .filter(|l| l.name.is_some() || translator.mir_func.attributes.exception_hold_locals.contains(&l.id.0))
-        .filter(|l| {
-            matches!(
-                l.ty,
-                MirType::Str
-                    | MirType::Function { .. }
-                    | MirType::Struct(_)
-                    | MirType::Array(_, _)
-                    | MirType::Enum(_)
-                    | MirType::Shared(_)
-            )
-        })
+        // Round 64: map, tuple and `dyn` locals the function drops (it is
+        // their one owner) are released too (`exception_cleanup_kind`).
+        .filter(|l| kryos_mir::ir::exception_cleanup_kind(&l.ty, dropped.contains(&l.id.0)))
         .filter(|l| match &l.ty {
             MirType::Struct(name) => !translator.copy_structs.contains(name),
             _ => true,

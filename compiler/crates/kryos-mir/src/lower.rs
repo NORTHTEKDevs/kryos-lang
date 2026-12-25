@@ -391,6 +391,9 @@ pub struct LoweringContext {
     /// Round 63 (V63-2): every `loop_iter_drops` hold of the function being
     /// lowered, exported as `MirAttributes::exception_hold_locals`.
     exception_hold_locals: Vec<u32>,
+    /// Round 64: `MirAttributes::exception_call_temps` of the function being
+    /// lowered (filled by `emit`).
+    exception_call_temps: Vec<(u32, Vec<u32>)>,
     /// Return type of the function currently being lowered.  Used by `throw`
     /// outside a `try` block to emit a properly-typed early return.
     current_ret_ty: MirType,
@@ -793,6 +796,7 @@ impl LoweringContext {
             exit_path_drops: HashSet::new(),
             borrowed_locals: HashSet::new(),
             exception_hold_locals: Vec::new(),
+            exception_call_temps: Vec::new(),
             current_ret_ty: MirType::Void,
             current_self_type: None,
             current_impl_generics: Vec::new(),
@@ -1136,6 +1140,29 @@ impl LoweringContext {
             }
             None => Vec::new(),
         };
+        // 1.4.1 verifier round 64: outside a `try`, a call that throws returns
+        // through codegen's exception early return, which releases the named
+        // locals and holds only: the statement temps owned at the call (`mk(i)`
+        // in `tst(mk(i), k)`, `b.tag` in `len(b.tag) + h(k)`) leaked once per
+        // throw. Record them, as the try path's `abandoned` set, for that
+        // return. The innermost two statement frames only (enough for every
+        // shape measured; the outer ones span whole loop bodies and made this
+        // quadratic). A destination two calls share gets no list: its temps
+        // need not exist at the other call.
+        if target.is_none() && is_unwind_source(&inst) {
+            if let Instruction::Assign { dest, .. } = &inst {
+                let d = dest.0;
+                if let Some(e) = self.exception_call_temps.iter_mut().find(|(k, _)| *k == d) {
+                    e.1.clear();
+                } else {
+                    let mut exclude: Vec<LocalId> = vec![*dest];
+                    exclude.extend(self.exception_hold_locals.iter().map(|l| LocalId(*l)));
+                    let hi = self.stmt_frames.len();
+                    let temps = enclosing_stmt_temps(self, hi.saturating_sub(2), hi, self.locals.len(), &exclude, Some(&inst));
+                    self.exception_call_temps.push((d, temps.iter().map(|t| t.0).collect()));
+                }
+            }
+        }
         self.current_instructions.push(inst);
         if let Some(t) = target {
             emit_exception_check(self, t.result_local, t.check_block, &drops, &unwind, &abandoned);
@@ -1383,6 +1410,7 @@ impl LoweringContext {
         // was simply missed.
         self.borrowed_locals.clear();
         self.exception_hold_locals.clear();
+        self.exception_call_temps.clear();
         self.env_owned_locals.clear();
         self.owned_tuple_old_reads.clear();
         // Round 27: the same class as `borrowed_locals` above. A `*r` copy
@@ -1474,6 +1502,7 @@ impl LoweringContext {
             // tests segfault when those marks are lost).
             borrowed_locals: std::mem::take(&mut self.borrowed_locals),
             exception_hold_locals: std::mem::take(&mut self.exception_hold_locals),
+            exception_call_temps: std::mem::take(&mut self.exception_call_temps),
             env_owned_locals: std::mem::take(&mut self.env_owned_locals),
             global_load_temps: std::mem::take(&mut self.global_load_temps),
             own: std::mem::take(&mut self.own),
@@ -1529,6 +1558,7 @@ impl LoweringContext {
         self.partial_moved_locals = state.partial_moved_locals;
         self.borrowed_locals = state.borrowed_locals;
         self.exception_hold_locals = state.exception_hold_locals;
+        self.exception_call_temps = state.exception_call_temps;
         self.env_owned_locals = state.env_owned_locals;
         self.global_load_temps = state.global_load_temps;
         self.own = state.own;
@@ -1556,6 +1586,7 @@ struct FunctionState {
     current_actor: Option<String>,
     borrowed_locals: std::collections::HashSet<u32>,
     exception_hold_locals: Vec<u32>,
+    exception_call_temps: Vec<(u32, Vec<u32>)>,
     owned_deref_temps: std::collections::HashSet<u32>,
     global_load_temps: std::collections::HashSet<u32>,
     own: own::OwnState,
@@ -3000,6 +3031,7 @@ pub fn lower_module_with_receivers(
                 // runs at the START of the NEXT lower_function call).
                 func.attributes.non_owned_locals = ctx.borrowed_locals.iter().copied().collect();
                 func.attributes.exception_hold_locals = ctx.exception_hold_locals.clone();
+                func.attributes.exception_call_temps = ctx.exception_call_temps.clone();
                 functions.push(func);
             }
             ast::Decl::Impl {
@@ -3111,6 +3143,7 @@ pub fn lower_module_with_receivers(
                         // matching comment at the top-level fn decl site above.
                         func.attributes.non_owned_locals = ctx.borrowed_locals.iter().copied().collect();
                         func.attributes.exception_hold_locals = ctx.exception_hold_locals.clone();
+                        func.attributes.exception_call_temps = ctx.exception_call_temps.clone();
                         functions.push(func);
                     }
                 }
@@ -3186,6 +3219,7 @@ pub fn lower_module_with_receivers(
                                     // matching comment at the top-level fn decl site above.
                                     func.attributes.non_owned_locals = ctx.borrowed_locals.iter().copied().collect();
                                     func.attributes.exception_hold_locals = ctx.exception_hold_locals.clone();
+                                    func.attributes.exception_call_temps = ctx.exception_call_temps.clone();
                                     functions.push(func);
                                 }
                             }
@@ -6181,6 +6215,16 @@ pub fn lower_function(
             }
         }
     }
+    // Round 64 (V64-1): a `throw` statement releases these owned params
+    // (`owned_param_locals`), but the backends' exception early return after
+    // a call that threw skipped every param, leaking one struct per throw.
+    // Listing them as holds puts them in its cleanup set; their `Drop`s keep
+    // it from releasing one twice.
+    for p in ctx.owned_param_locals.clone() {
+        if !ctx.borrowed_locals.contains(&p.0) {
+            ctx.exception_hold_locals.push(p.0);
+        }
+    }
 
     // Consume staged closure-local re-registrations from the enclosing
     // frame. The outer Lambda case populated `pending_closure_regs` with
@@ -6695,6 +6739,7 @@ pub fn lower_function(
                 .chain(unowned_tuples)
                 .collect(),
             exception_hold_locals: ctx.exception_hold_locals.clone(),
+            exception_call_temps: ctx.exception_call_temps.clone(),
             ..MirAttributes::default()
         },
         source_file: None,
@@ -8281,6 +8326,11 @@ fn enclosing_stmt_temps(
             let is_def = |i: &Instruction| matches!(i, Instruction::Assign { dest, .. } if *dest == id);
             let fresh = |i: &Instruction| {
                 matches!(i, Instruction::Assign { dest, value } if *dest == id && match value {
+                    // 1.4.1 verifier round 64 (V64-5): the operand copy of an
+                    // owned join slot (a `?` result, `two(rq(i)?, rs(i)?)`'s first
+                    // argument) holds its own reference like a call result; the
+                    // second `?`'s `Err` exit leaked it.
+                    RValue::Use(Operand::Local(_)) if ctx.own.owned_temps.contains(&id.0) => true,
                     RValue::Call { func, .. } if struct_temp => is_user_fn(ctx, func),
                     RValue::CallIndirect { .. } if struct_temp => true,
                     _ if struct_temp => false,
@@ -12266,6 +12316,12 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                                 if matches!(block.stmts.last(),
                                                     Some(ast::Stmt::If { else_block: Some(_), .. })
                                                         | Some(ast::Stmt::Expr { expr: ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. }, .. })))
+                                                && slot_defs_all_owned(ctx, *src)
+                                        })
+                                        // Round 64 (V64-2): a bare `if` / `match` (the `?`
+                                        // desugar) whose every arm handed the slot an owned value.
+                                        || value.as_ref().is_some_and(|v| {
+                                            matches!(strip_value_blocks(v), ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
                                                 && slot_defs_all_owned(ctx, *src)
                                         })) =>
                                 {
@@ -27082,8 +27138,12 @@ fn lower_expr_to_operand(ctx: &mut LoweringContext, expr: &ast::Expr) -> Operand
                     Some(t) if is_owned_struct_ty(ctx, t) => {
                         struct_value_owned(ctx, expr) || slot.is_some_and(|s| struct_slot_assigns_owned(ctx, s))
                     }
+                    // Round 64 (V64-2): or every reachable def of the slot hands
+                    // it an owned value (`Ok(elen(rea(i)?))`: the arm's binding,
+                    // shared and moved in), which the AST walk cannot see.
                     Some(t) if is_owned_tuple_ty(ctx, t) || is_owned_enum_ty(ctx, t) => {
                         branch_value_is_fresh_in(expr, &ctx.enum_defs, &|x| is_value_read(ctx, x))
+                            || slot.is_some_and(|s| slot_defs_all_owned(ctx, s))
                     }
                     _ => false,
                 };
@@ -27884,7 +27944,16 @@ fn slot_defs_owned_by(ctx: &LoweringContext, l: LocalId, share_fn: &str) -> bool
 
 fn slot_defs_owned_depth(ctx: &LoweringContext, l: LocalId, share_fn: &str, depth: usize) -> bool {
     let mut n = 0usize;
-    let lists = ctx.blocks.iter().map(|b| &b.instructions).chain(std::iter::once(&ctx.current_instructions));
+    // Round 64 (V64-2): a def in a block nothing reaches (the dead block a
+    // diverging arm leaves, `Err(e) => { return Err(e) }` of the `?` desugar)
+    // never runs, so it cannot make the slot unowned.
+    let reach = reachable_blocks(ctx);
+    let lists = ctx
+        .blocks
+        .iter()
+        .filter(|b| reach.contains(&b.id.0))
+        .map(|b| &b.instructions)
+        .chain(std::iter::once(&ctx.current_instructions));
     for ins in lists {
         for (k, i) in ins.iter().enumerate() {
             let Instruction::Assign { dest, value } = i else { continue };
@@ -27904,6 +27973,16 @@ fn slot_defs_owned_depth(ctx: &LoweringContext, l: LocalId, share_fn: &str, dept
                         matches!(nx, Instruction::Assign { value: RValue::Call { func, args }, .. }
                             if func == share_fn && matches!(args.first(), Some(Operand::Local(x)) if *x == l))
                     })
+                        // 1.4.1 verifier round 64 (V64-2): a match arm's binding
+                        // shared right before it is copied into the slot (`Ok(v)
+                        // => v`, the `?` desugar: `share(_4)  _2 = _4`) and never
+                        // dropped after: that share is the slot's reference. Not
+                        // counted, `let e = rea(i)?` shared it again and one enum
+                        // leaked per call.
+                        || (k > 0
+                            && matches!(&ins[k - 1], Instruction::Assign { value: RValue::Call { func, args }, .. }
+                                if func == share_fn && matches!(args.first(), Some(Operand::Local(x)) if x == src))
+                            && !ins[k + 1..].iter().any(|nx| matches!(nx, Instruction::Drop { local } if local == src)))
                         // 1.4.1 verifier round 50 (V50-3): a block's result copied
                         // from the hidden slot of its tail `match` / `elif` chain
                         // (`_11 = _8`), every def of which is owned: the slot's

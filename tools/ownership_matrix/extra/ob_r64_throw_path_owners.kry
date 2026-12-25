@@ -1,0 +1,150 @@
+// 1.4.1 verifier round 64: per-throw leaks on the exception early return of a
+// function with no `try`. V64-1: a struct parameter the callee owns. V64-2: an
+// enum bound from a `?` result. V64-4: a map local. Statement temps live at the
+// throwing call (`tst(mk(i), k)`, `mk(i).go(k)`, `len(b.tag) + h(k)`). A named
+// `shared` handle and a mutating closure's capture live at the throw.
+use std::result::{Result, Ok, Err}
+
+struct In {
+    tag: str,
+    xs: [i64],
+}
+
+enum E {
+    A(In),
+    B(str, [i64]),
+}
+
+impl In {
+    fn go(self, k: i64) -> i64 {
+        return h(k) + len(self.xs)
+    }
+}
+
+fn mk(i: i64) -> In {
+    return In { tag: "t" + to_string(i % 10), xs: [i, 2, 3] }
+}
+
+fn h(k: i64) -> i64 {
+    if k >= 0 {
+        throw "c" + to_string(k % 10)
+    }
+    return k
+}
+
+fn use_q(q: In, k: i64) -> i64 {
+    return h(k) + len(q.tag)
+}
+
+fn rea(i: i64) -> Result<E, str> {
+    return Ok(E.A(In { tag: "e" + to_string(i % 10), xs: [i] }))
+}
+
+fn elen(e: E, k: i64) -> i64 {
+    let r = h(k)
+    match e {
+        E.A(q) => { return r + len(q.tag) }
+        E.B(s, ys) => { return r + len(s) + len(ys) }
+    }
+}
+
+fn via_q(i: i64, k: i64) -> Result<i64, str> {
+    let e = rea(i)?
+    return Ok(elen(e, k))
+}
+
+fn holds(i: i64, k: i64) -> i64 {
+    let mut m: map<str, str> = {}
+    m["k" + to_string(i % 10)] = "v" + to_string(i % 10)
+    let r = h(k)
+    return len(m) + r
+}
+
+fn tst(q: In, k: i64) -> i64 {
+    return h(k) + len(q.xs)
+}
+
+fn temps(i: i64, k: i64) -> i64 {
+    return tst(mk(i), k) + mk(i + 1).go(k)
+}
+
+fn field_temp(i: i64, k: i64) -> i64 {
+    let b = mk(i)
+    return len(b.tag) + h(k)
+}
+
+fn sh(i: i64, k: i64) -> i64 {
+    let s = shared(mk(i))
+    let r = h(k)
+    return len((*s).tag) + r
+}
+
+fn capt(k: i64) -> i64 {
+    let mut cnt = 0
+    let f = || {
+        cnt = cnt + 1
+        return cnt
+    }
+    let r = h(k)
+    return f() + r
+}
+
+fn round(i: i64) -> i64 {
+    let k = i % 2 - 1
+    let mut t = 0
+    try {
+        t = t + use_q(mk(i), k)
+    } catch e {
+        t = t + len(e)
+    }
+    try {
+        t = t + match via_q(i, k) {
+            Ok(v) => v,
+            Err(e) => len(e),
+        }
+    } catch e {
+        t = t + len(e)
+    }
+    try {
+        t = t + holds(i, k)
+    } catch e {
+        t = t + len(e)
+    }
+    try {
+        t = t + temps(i, k)
+    } catch e {
+        t = t + len(e)
+    }
+    try {
+        t = t + field_temp(i, k)
+    } catch e {
+        t = t + len(e)
+    }
+    try {
+        t = t + sh(i, k)
+    } catch e {
+        t = t + len(e)
+    }
+    try {
+        t = t + capt(k)
+    } catch e {
+        t = t + len(e)
+    }
+    return t
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let mut it = 10
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        tot = tot + round(i)
+        i = i + 1
+    }
+    println(tot)
+}

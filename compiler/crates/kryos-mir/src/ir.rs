@@ -151,6 +151,41 @@ pub fn collect_map_tuple_values(ty: &MirType, out: &mut Vec<MirType>) {
 /// one to its own when it lowers the call.
 pub const TUPLE_ELEM_DUP_KIND: i64 = 6;
 
+/// The locals some `Drop` instruction of `func` releases.
+pub fn dropped_local_ids(func: &MirFunction) -> HashSet<u32> {
+    func.blocks
+        .iter()
+        .flat_map(|b| b.instructions.iter())
+        .filter_map(|i| match i {
+            Instruction::Drop { local } => Some(local.0),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether a local of type `ty` is one the exception early return of both
+/// backends releases (1.4.1 rounds 63-64): a heap kind, and only when
+/// `dropped` (the function drops it somewhere). MIR keeps a local's drops only
+/// where the function owns it (a tuple an escape shares keeps none,
+/// `strip_escaping_tuple_drops`; a `?` arm binding whose reference moved into
+/// the join slot has none), so a local with none is not ours: releasing it
+/// freed the moved value twice (round 64, `let e = rea(i)?` then a throw).
+pub fn exception_cleanup_kind(ty: &MirType, dropped: bool) -> bool {
+    dropped
+        && matches!(
+            ty,
+            MirType::Str
+                | MirType::Function { .. }
+                | MirType::Struct(_)
+                | MirType::Array(_, _)
+                | MirType::Enum(_)
+                | MirType::Shared(_)
+                | MirType::Map { .. }
+                | MirType::Tuple(_)
+                | MirType::DynTrait(_)
+        )
+}
+
 /// A tuple whose array-element release is sound on both backends: every
 /// element a scalar, `str`, array, map, an owned struct or enum, a closure, or
 /// such a tuple (what a tuple local's
@@ -702,6 +737,13 @@ pub struct MirAttributes {
     /// exits, so codegen's exception early-return path releases them like a
     /// named local; every normal exit releases them with a `Drop`.
     pub exception_hold_locals: Vec<u32>,
+    /// 1.4.1 round 64: per call outside a `try` that can leave an exception
+    /// pending, keyed by the call's destination local: the statement
+    /// temporaries owned at that call (`enclosing_stmt_temps`: unnamed, defined
+    /// on every path to it, only borrowed so far). Codegen's exception early
+    /// return after that call releases them; the normal path's statement-end
+    /// drops do. A destination two calls share has no entry.
+    pub exception_call_temps: Vec<(u32, Vec<u32>)>,
     /// Set only on a compiler-generated actor `__dispatch` loop. Its aggregate
     /// arguments arrive as the mailbox boxes `ActorSend` allocated for them
     /// (LLVM): the handler copies each by `byval`, so the dispatch call

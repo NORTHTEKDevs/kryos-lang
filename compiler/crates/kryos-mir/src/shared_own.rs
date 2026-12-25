@@ -1665,11 +1665,17 @@ fn own_shared_refs_in(func: &mut MirFunction, callees: &Callees) {
     }
     func.locals.extend(new_locals);
     if changed {
-        // Cranelift's exception cleanup would release a named handle local on
-        // an unwind whatever its state; this pass owns their lifetimes.
+        // A json handle local (an integer handle, not a `shared` type) is
+        // outside the exception cleanup's type-directed drops; this pass owns
+        // its lifetime. A named `shared` local is not marked (1.4.1 round 64):
+        // under this pass's rule it owns exactly one reference from its def
+        // until it is overwritten or the function returns, and every release
+        // here is a `Drop`, which clears the local's exception slot on both
+        // backends - so the early return of a throw releases it like any
+        // other local (it leaked once per throw before).
         let mut set: HashSet<u32> = func.attributes.non_owned_locals.iter().copied().collect();
         for l in &ids {
-            if named.contains(l) && set.insert(*l) {
+            if named.contains(l) && !shared_ids.contains(l) && set.insert(*l) {
                 func.attributes.non_owned_locals.push(*l);
             }
         }
