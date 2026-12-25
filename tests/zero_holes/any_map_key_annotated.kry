@@ -1,0 +1,11 @@
+// V61-1: an any key in an annotated map<str, i64> literal
+// expect-check: E0110
+fn main() {
+    let a: any = 4096
+    let c = len(args()) > 100
+    let k = len(args())
+    let e: [i64] = []
+    let s: str = "hello"
+    let m: map<str, i64> = {"x": 1, a: 2}
+    println(len(m))
+}

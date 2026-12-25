@@ -835,6 +835,10 @@ enum AnyStore {
     /// literal elements) meeting the join's type, which the first arm set:
     /// `if c { xs } else { a }` with `a: any` typed the `any` as `[i64]`.
     Join,
+    /// V61-1: a map key (a later key of a map literal, or the key of `m[k]` /
+    /// `m[k] = v`) meeting the map's key type: an `any` key of a
+    /// `map<str, _>` came back out of `keys(m)` as a `str`.
+    Key,
 }
 
 /// What a store kind counts as an erasing flow.
@@ -879,6 +883,7 @@ impl AnyStore {
             AnyStore::Variant => "an enum variant payload",
             AnyStore::Cast => "a cast",
             AnyStore::Join => "an `if` / `match` arm or literal element joined with the others",
+            AnyStore::Key => "a map key",
         }
     }
 }
@@ -2243,6 +2248,11 @@ impl TypeChecker {
     /// `E0110`. Not `note_any_store`: the integer width rule of a join is
     /// `typed_int_join`'s.
     fn note_join_any(&mut self, joined: &Type, part: &Type, span: Span) {
+        self.note_join_kind(joined, part, span, AnyStore::Join);
+    }
+
+    /// `note_join_any` for a store kind other than a join (`AnyStore::Key`).
+    fn note_join_kind(&mut self, joined: &Type, part: &Type, span: Span, kind: AnyStore) {
         if self.current_self_type.is_none()
             && self.current_function_name.as_deref().is_some_and(is_stdlib_fn)
         {
@@ -2256,7 +2266,7 @@ impl TypeChecker {
             slot,
             val: part.clone(),
             span,
-            kind: AnyStore::Join,
+            kind,
             scope: self.current_any_scope,
         });
     }
@@ -2386,6 +2396,36 @@ impl TypeChecker {
                         kryos_errors::codes::E0100,
                     );
                 }
+            }
+        }
+        // V61-2: the program's own typed `enum Option` met a concrete `Option<i64>`
+        // slot (`fn f(o: Option<i64>)` given `mk() -> Option`): the slot reads the
+        // payload as an `i64`, so a `str` payload came out as its address. A slot
+        // whose payloads are exactly the declared ones (`Result<str, i64>` for
+        // `enum Result { Err(i64), Ok(str) }`) reads them right and stays legal.
+        let mut seen = std::collections::HashSet::new();
+        for (en, payloads, span) in std::mem::take(&mut self.engine.erased_typed) {
+            if !self.user_typed_prelude_enum(en) {
+                continue;
+            }
+            let wanted: &[&str] = if en == "Option" { &["Some"] } else { &["Ok", "Err"] };
+            let matches = self.env.lookup_enum(en).is_some_and(|d| {
+                payloads.len() == wanted.len()
+                    && wanted.iter().zip(payloads.iter()).all(|(v, p)| {
+                        d.variants
+                            .iter()
+                            .find(|(n, _)| n == v)
+                            .is_some_and(|(_, tys)| tys.len() == 1 && tys[0] == *p)
+                    })
+            });
+            if !matches && seen.insert(span) {
+                self.error_with_code(
+                    format!(
+                        "this `{en}` is the program's own `enum {en}`, whose payloads are typed, but this slot names `{en}<..>` with other payload types -- the slot would read the payload as the wrong type (a `str` prints as its address). Use the enum by its own name, or use std's `{en}` instead of declaring one"
+                    ),
+                    span,
+                    kryos_errors::codes::E0100,
+                );
             }
         }
     }
@@ -14104,6 +14144,8 @@ impl TypeChecker {
                         if let Err(diag) = self.engine.unify(key, &idx_ty, *span) {
                             self.diagnostics.push(diag);
                         }
+                        // V61-1: `m[a] = v` stored an `any` key into a `map<str, _>`.
+                        self.note_join_kind(key, &idx_ty, index.span(), AnyStore::Key);
                         *value.clone()
                     }
                     // String indexing: str[i] -> str (single character)
@@ -15939,6 +15981,7 @@ impl TypeChecker {
                         if let Err(diag) = self.engine.unify(&val_ty, &vt, *span) {
                             self.diagnostics.push(diag);
                         }
+                        self.note_join_kind(&key_ty, &kt, k.span(), AnyStore::Key);
                         self.note_join_any(&val_ty, &vt, v.span());
                     }
                     Type::Map {

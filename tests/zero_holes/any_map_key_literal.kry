@@ -1,0 +1,13 @@
+// V61-1: an any key of a map literal came back out of keys(m) as a str
+// expect-check: E0110
+fn main() {
+    let a: any = 4096
+    let c = len(args()) > 100
+    let k = len(args())
+    let e: [i64] = []
+    let s: str = "hello"
+    let m = {"x": 1, a: 2}
+    for kk in keys(m) {
+        println(len(kk))
+    }
+}

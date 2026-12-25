@@ -1,0 +1,18 @@
+// V61-2: a typed user Option passed to a non-generic Option<i64> parameter
+// expect-check: E0100
+enum Option {
+    Some(str),
+    None,
+}
+fn mk() -> Option {
+    return Some("a" + to_string(7))
+}
+fn f(o: Option<i64>) -> i64 {
+    match o {
+        Some(v) => return v,
+        None => return 0,
+    }
+}
+fn main() {
+    println(f(mk()))
+}

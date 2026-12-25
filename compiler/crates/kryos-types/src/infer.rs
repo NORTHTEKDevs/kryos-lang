@@ -228,6 +228,12 @@ pub struct InferenceEngine {
     pub any_met_off: bool,
     /// The payload vars a bare `Option` / `Result` met (see `note_erased`).
     pub erased_met: Vec<(u32, &'static str)>,
+    /// V61-2: where a bare `Option` / `Result` met a payload-bearing one whose
+    /// payloads are fully concrete (`Option<i64>`): no type var is left for
+    /// `erased_met`, so the meeting itself is recorded with those payloads
+    /// (`[inner]` / `[ok, err]`), which the checker compares with the
+    /// program's own declaration.
+    pub erased_typed: Vec<(&'static str, Vec<Type>, Span)>,
     /// The row vars that stand for the STORAGE of a container the declaration
     /// being checked was HANDED: the element row of an array / map / set
     /// parameter, a generic argument of a struct parameter, the target of a
@@ -424,6 +430,7 @@ impl InferenceEngine {
             any_met: Vec::new(),
             any_met_off: false,
             erased_met: Vec::new(),
+            erased_typed: Vec::new(),
             input_storage_cap_vars: std::collections::HashSet::new(),
             deferred_input_stores: HashMap::new(),
             lambda_input_cap_vars: std::collections::HashSet::new(),
@@ -2532,7 +2539,7 @@ impl InferenceEngine {
     /// met a payload-bearing one: the payload's type vars are bound to nothing,
     /// so they stand for that `any` (`any_met`) and, for the checker, for
     /// whatever `enum` of that name the program declares (`erased_met`).
-    fn note_erased(&mut self, en: &'static str, payloads: &[&Type]) {
+    fn note_erased(&mut self, en: &'static str, payloads: &[&Type], span: Span) {
         if self.any_met_off {
             return;
         }
@@ -2563,6 +2570,10 @@ impl InferenceEngine {
         let mut found = Vec::new();
         for p in payloads {
             vars(&self.resolve(p), &mut found);
+        }
+        if found.is_empty() {
+            let full = payloads.iter().map(|p| self.resolve(p)).collect();
+            self.erased_typed.push((en, full, span));
         }
         for v in found {
             self.any_met.push(v);
@@ -2724,7 +2735,7 @@ impl InferenceEngine {
                     self.unify_nd(ok, &generics[0], span)?;
                     self.unify_nd(err, &generics[1], span)?;
                 } else if generics.is_empty() {
-                    self.note_erased("Result", &[ok, err]);
+                    self.note_erased("Result", &[ok, err], span);
                 }
                 Ok(())
             }
@@ -2736,7 +2747,7 @@ impl InferenceEngine {
                 if generics.len() == 1 {
                     self.unify_nd(inner, &generics[0], span)?;
                 } else if generics.is_empty() {
-                    self.note_erased("Option", &[inner]);
+                    self.note_erased("Option", &[inner], span);
                 }
                 Ok(())
             }
@@ -2761,7 +2772,7 @@ impl InferenceEngine {
             {
                 let en = if n1 == "Option" { "Option" } else { "Result" };
                 let full: Vec<&Type> = g1.iter().chain(g2.iter()).collect();
-                self.note_erased(en, &full);
+                self.note_erased(en, &full, span);
                 Ok(())
             }
 
