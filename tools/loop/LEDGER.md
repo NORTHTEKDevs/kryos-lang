@@ -18328,3 +18328,37 @@ Pin: ob_r65_throw_owners (3445; 6945 at 400), RED on 1.4.0 (arr 3301/2801,
 Gate b98: gate_rc=0, 34 rc=0 + ALLDONE, zero_holes 1235 PASS 0 FAIL,
   ownership-matrix 411 rows x 3 legs PASS, cargo 1198/0. Unit 222/0, clippy rc=0,
   lint 0 HIGH. Clean-round counter: 0 of 2.
+
+
+## 1.4.1 verifier round 66 (2026-12-25) - commit 0ccf2715
+
+Verifier round 66 (K/verify66/report.md) found six bugs. All six are fixed on JIT, Cranelift AOT and LLVM AOT.
+- V66-6 (CRITICAL, pre-existing): wrong value and double free. `pickfirst([], "d" + s)` bound the generic T from the empty literal first (T = i64). Fix: `monomorphize` now binds arguments that hold an empty literal last.
+- V66-1 (CRITICAL, round-65 regression, LLVM only): after a field store into a by-value struct local, the exception cleanup slot still named the old field value, so a later throw released it a second time. Fix: `mirror_exc_slot` refreshes the slot after every StoreField.
+- V66-2 (CRITICAL, round-65 regression): shared_own released an unnamed shared temp after its last use, but that temp was still on a later call's exception_call_temps list. Fix: `drop_released_exception_temps` removes a temp that already has a Drop earlier in the same block.
+- V66-3/4/5 (MEDIUM, pre-existing leaks): these were struct-literal temps, str map-literal keys, a tuple/closure/shared call result left on the throw path. Fix: `enclosing_stmt_temps` now follows the statement-end pass (`drop_unescaped_str_temps_window`) for each of these shapes.
+- In-session finding 1: the V66-2 fix uncovered a leak (verify66 a5, mode 6) of the shared result read through `*h`. The old double release had been hiding it. Fixed by the Deref borrow rule.
+- In-session finding 2: gate b99 went red on tests/no_double_free.sh (conf_match_whole_subject ns_arr). The V66-5 retained-alias rule had counted a match subject's own retain as belonging to the alias, so it was released twice. Fixed by limiting the rule to an unnamed source. Gate b100 is green.
+
+Rulings:
+- Ruling: throw-path temp rules mirror the statement-end pass, shape for shape. Why: one definition of "this statement owns this temp" keeps the normal path and the throw path consistent. Cost if wrong: a leak on the throw path only.
+- Ruling: an argument that holds an empty literal binds T last. Why: `[]` carries no element type. Cost if wrong: a T left unbound is reported as an error, not silently miscompiled.
+- Ruling: a shared temp is filtered from an exception list only when a Drop for it comes earlier in the same block. A release in some other block keeps it on the list. Cost if wrong: a leak, never a double free.
+
+Pin: ownership-matrix row ob_r66_throw_owners prints 15870 (33170 at 400). 1.4.0 prints 2480, leaks, and FREE_DIAG reports 80 double/invalid frees at N=20.
+Sweep: 1419 backend runs over the round 64-66 probes, DIAG 0, no leaks, no backend divergence. The sweep was re-run after the b99 fix and its output is byte-identical.
+Gate b100: 34 rc=0 + ALLDONE. zero_holes 1235 PASS / 0 FAIL. ownership-matrix 412 rows x 3 legs PASS, 0 known red. no_double_free clean. cargo 1198 passed / 0 failed. Unit tests (kryos-types, kryos-mir) 222/0, clippy -D warnings rc=0, code-vibecode-lint 0 findings (0 HIGH).
+
+## 1.4.1 CLOSEOUT DECISION RECORD (2026-12-25)
+
+Decision (Kristian, owner): 1.4.1 ships after verifier round 66. The release does not wait for two consecutive clean adversarial verifier rounds. Round 67 was intentionally not started.
+
+Basis:
+- Every known issue and leak listed for 1.4.0 is fixed. tests/ownership_matrix/EXPECTED_RED.txt is empty.
+- Round 62 came back clean.
+- Every regression pin and test from all 66 rounds stays in the suite as the proving ground: the ownership matrix (412 rows x 3 legs), zero_holes (1235 fixtures), no_double_free, the mem gates and the conformance corpus.
+- tests/known_failures holds only two by-design entries, both documented in its README: loud_deep_recursive_eq (a 1,000,000-deep recursive enum ==/to_string stops at the stack guard, fails closed, E0401) and bd_actor_lifetime (an actor lives until main returns, V63-4).
+
+Remaining tail: the late rounds found corner cases in the split ownership lowering (lower.rs, lower/own.rs, shared_own.rs, copy_own.rs, dyn_own.rs). v1.5 Phase 1 handles these structurally, not with more per-shape patches: it replaces that layer with one Perceus-style ownership pass plus a static verify_ownership checker.
+
+Status: stopped before the merge to master, the v1.4.1 tag and the GitHub release, pending the owner's independent verification and go-ahead.
