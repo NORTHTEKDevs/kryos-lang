@@ -9053,6 +9053,12 @@ fn drop_unescaped_str_temps_window(
             // treats that value as the escape it is); the temps that built it
             // are cleaned like a field store's.
             | Instruction::ActorStateStore { .. }
+            // v1.5: `let w = W()` spawns the actor in the same statement that
+            // builds its zero state; without this arm the pass gave up and the
+            // array literal of a struct field's zero value (`P { xs: [] }`,
+            // copied into the struct) leaked once per actor. The spawn reads
+            // only the state pointer, never a candidate temp.
+            | Instruction::ActorSpawn { .. }
             | Instruction::Nop
             | Instruction::DebugLine(_) => {}
             _ => return,
@@ -30234,7 +30240,14 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     // boundary / borrow site).
                     let source_undropped = matches!(&op, Operand::Local(id)
                         if ctx.param_locals.contains(&id.0) || ctx.borrowed_locals.contains(&id.0));
-                    let is_bare_ident = matches!(e, ast::Expr::Identifier { .. }) && !source_undropped;
+                    // v1.5: a bare name of a FUNCTION (`H { f: setz }`) is not an
+                    // alias: it lowers to a fresh closure value the literal takes
+                    // over, like an inline lambda. Retaining it leaked one closure
+                    // block per construction (lk_fn_value_struct_field).
+                    let fn_name_value = matches!(e, ast::Expr::Identifier { name, .. }
+                        if find_local_by_name(ctx, name).is_none() && ctx.user_fn_names.contains(name));
+                    let is_bare_ident =
+                        matches!(e, ast::Expr::Identifier { .. }) && !source_undropped && !fn_name_value;
                     // A param or borrowed name (a read-only capture, a loop
                     // or match binding) is still released by its owner, and
                     // this struct's drop releases a map, closure or tuple

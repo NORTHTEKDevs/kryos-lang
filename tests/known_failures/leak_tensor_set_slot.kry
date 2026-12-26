@@ -1,0 +1,25 @@
+// LEAK (found 2026-12-26 by the v1.5 ownership verifier, tests/verify_ownership/BASELINE.txt):
+// every std::tensor tensor_set / tensor_scale call leaks one 1-element [f64].
+// std/tensor.kry f64_to_bits builds `let slot = [v]` and reads its bits through
+// arr_to_ptr; arr_to_ptr is deliberately not a borrowing call (its pointer points
+// INTO the argument), so the slot is never dropped.
+// Measured on Windows, ITERS = 100 / 1000:
+//   JIT  arr_new=103 / 1003, arr_dealloc=3 / 3
+//   LL   arr_new=1004 at 1000 (same growth)
+// Not fixed in Task 3: the alternative (the runtime's kryos_f64_to_bits extern) takes
+// an f64 argument, which the tensor.kry comment records as landing in the wrong
+// register; that needs a cross-platform check before it replaces the slot.
+// Run: kryos run tests/known_failures/leak_tensor_set_slot.kry 1000 with KRYOS_MEMSTATS=1
+use std::tensor::{tensor_from_data, tensor_set, tensor_get}
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let t = tensor_from_data([1.0, 2.0], [2])
+    let mut i = 0
+    while i < n {
+        tensor_set(t, 0, 3.0)
+        i = i + 1
+    }
+    println(to_string(tensor_get(t, 0)))
+}

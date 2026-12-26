@@ -26,6 +26,7 @@ pub mod liveness;
 pub mod lower;
 pub mod optimize;
 pub mod own_effects;
+pub mod verify_own;
 pub mod shared_own;
 
 // Re-export key types for convenience.

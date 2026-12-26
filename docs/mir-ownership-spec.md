@@ -1,6 +1,6 @@
 # MIR Ownership Specification (v1.5)
 
-Status: normative for `kryos-mir` from v1.5 Phase 1 on. Sections 4-5 were written from a read of the 1.4.1 code and are calibrated against real MIR by the verifier in report mode (Phase 1 Task 3); any correction is made here first, with a ledger ruling. It is the contract between lowering, the ownership pass, the verifier (`verify_ownership`) and the three native backends. It describes the MIR, not the language: the language rules (values are shared by ARC, parameters are borrows, value copies per CLAUDE.md #23) are unchanged. Evidence for the current behaviour lives in `docs/plans/v1.5-phase1-survey.md`.
+Status: normative for `kryos-mir` from v1.5 Phase 1 on. It is the contract between lowering, the ownership pass, the verifier (`verify_ownership`) and the three native backends. It describes the MIR, not the language: the language rules (values are shared by ARC, parameters are borrows, value copies per CLAUDE.md #23) are unchanged. Sections 3-4 record the conventions the 1.4.1 lowering actually follows, calibrated against the MIR of every compiling `tests/zero_holes` fixture by the verifier in report mode (Phase 1 Task 3, three sweeps: 678 -> 585 -> 76 findings as the table was corrected). Any later correction is made here first, with a ledger ruling. Evidence for backend behaviour lives in `docs/plans/v1.5-phase1-survey.md`.
 
 ## 1. Counted values
 
@@ -17,82 +17,87 @@ A MIR local is **counted** when its `MirType` is a heap handle with a reference 
 | `Struct`/`Enum` (with a counted field, or in `OWNED_STRUCTS`/`OWNED_ENUMS`) | calloc box (16-byte header: size class, extra-owner count); LLVM may keep an inline SSA aggregate in a local | `kryos_struct_release_shared` then field drops + `kryos_free` |
 | `Tuple` with a counted element | KryosArray (Cranelift) / inline aggregate (LLVM) | element drops |
 
-Every other type (`I*`, `U*`, `F*`, `Bool`, `Char`, `Void`, `Ptr`, `Ref`, all-scalar structs/tuples) is **plain**: it has no ownership state and the verifier ignores it.
+Every other type (`I*`, `U*`, `F*`, `Bool`, `Char`, `Void`, `Ptr`, `Ref`, all-scalar structs/tuples) is **plain**.
 
-## 2. Slot states
+The verifier currently TRACKS `Str`, `Array`, `Map` and `Function` (one representation on every backend). `Struct` / `Enum` / `Tuple` / `DynTrait` / `Shared` join once Tasks 4-5 unify their ABI.
 
-Per counted local, at each program point:
+## 2. Values, not locals
 
-- `Uninit` - never written on this path (the backend slot is zero).
-- `Owned` - holds one reference of its own; this function must release it or move it on every path.
-- `Borrowed` - aliases a reference another place keeps; this function must not release it.
-- `Moved` - its reference was transferred (into a container, a callee that sinks it, a channel, a return value).
-- `Dropped` - released by this function.
-- `Maybe` - paths disagree (the merge of two different states).
+Ownership belongs to VALUES. A counted local points at an abstract value, named by the instruction that produced it; several locals may point at one value (`_1 = _3` is an alias and takes no reference). Each value carries:
 
-A `Drop` of a slot that may be `Uninit` or already `Dropped` is legal: backends zero-initialize every counted slot and null it after a `Drop`, and lowering relies on that (lexical, path-insensitive scope drops). The verifier therefore rejects only **definite** violations (rule 6).
+- its **origin**: `Fresh` (allocated by this function, so every reference to it is accounted for here) or `Foreign` (it lives elsewhere too: a parameter, an element, a field, a payload);
+- **owned**: how many references this function holds to it (known count, or unknown);
+- **escaped**: it was passed to a call or stored, so something else may hold it;
+- **dead**: it is `Fresh`, never escaped, and its last reference was released.
+
+At a CFG join a local that points at different values, or a value whose facts differ, becomes **unknown**. Unknown never produces a finding. A `Drop` of a slot that may be uninitialized or already released is legal: backends zero-initialize every counted slot and null it after a `Drop`, and lowering relies on that (lexical, path-insensitive scope drops).
 
 ## 3. Function entry
 
-- Parameters: `Borrowed`, except a `Struct`/`Enum` parameter, which is `Owned` after the entry share the callee takes (CLAUDE.md #22: "a struct param is owned by the callee"), and the `Owned` sink parameters of compiler-generated functions (`__spawn_*` wrappers, actor handlers `actor_handler`, the `__dispatch` loop `actor_dispatch`).
-- Every other local: `Uninit`.
+Parameter conventions differ by function kind (plain function: borrowed; impl method and lambda parameters: some are dropped by the callee; actor handlers, `__spawn_*` wrappers and the actor `__dispatch` loop: owned sinks; struct parameters: owned after the entry share), so every parameter starts `Foreign` with an UNKNOWN count. Making the convention explicit per function kind is Task 6 work; until then the verifier checks nothing about parameter counts. Every other local starts uninitialized.
 
 ## 4. Effects
 
-Every instruction is a list of effects on locals (the table lives in `kryos-mir/src/own_effects.rs`; this section is its specification).
+The table lives in `kryos-mir/src/own_effects.rs`; this section is its specification.
 
 | MIR | Effect |
 |---|---|
-| `Assign{d, Use(Local(s))}` | `Read(s)`; `d` = `Borrowed` (an alias). A retain that follows (`retain_for_ty`, `STRUCT_SHARE_FN`) makes it `Owned`. |
-| `Assign{d, Call{f, args}}` | by call class (below); unclassified: `Read` on each local argument, `d` = `Maybe` (never produces a finding) |
-| `Assign{d, ConstString / Array / Map / Tuple / Struct / EnumVariant / Closure / StringConcat / ArcAlloc / MakeTraitObject}` | `d` = `Owned` (a fresh allocation); every local component is `Read`: the backends copy or retain components into the new value (Cranelift clones `str` fields, dups arrays, retains struct fields), so the component keeps its own state and an owned temp component is still released by the statement-end drops; Task 5 makes those copies explicit |
-| `Assign{d, Field / Index / EnumPayload / Deref}` | `Read(base)`; `d` = `Borrowed` |
-| `Assign{d, BinOp / UnOp / Cast / Const* scalar}` | `Read` operands; `d` plain |
-| `ArcRetain{p}` | `Retain(p)`: `Borrowed`/`Owned` -> `Owned` |
-| `ArcRelease{p}` | `Release(p)` -> `Dropped` |
-| `Drop{l}` | `Free(l)` -> `Dropped` |
-| `DropIfNe{old, new}` | `old` -> `Dropped` (released only if it differs from `new`); `Read(new)` |
-| `StoreField{obj, _, v}` / `StoreDeref{p, v}` | `Read(obj/p)`; an `Owned` `v` is `Moved` into the place |
-| `Send{_, v}` | `Read(v)` (the backend clones/dups the payload; the sender keeps its reference) |
-| `ActorSend{args}` / `Spawn{args}` | `Read` each (snapshot / dup / box taken by the backend) |
-| `Return(Some(Local(v)))` | an `Owned` `v` is `Moved` to the caller; a `Borrowed` `v` must have been retained or copied first (the lowering's return-retain) |
+| `Assign{d, Use(Local(s))}` | `d` aliases `s`'s value |
+| `Assign{d, Use(Constant)}` / `ConstString` | `d` unknown (a string literal is static, never released) |
+| `Assign{d, StringConcat / Array / Tuple / Struct / EnumVariant / Map / ArcAlloc / MakeTraitObject / Closure}` | `d` = a new `Fresh` value, owned 1 |
+| components of `Array` / `Tuple` / `ArcAlloc` | taken over (the literal holds the component's reference) |
+| fields of `Struct`, payloads of `EnumVariant`, keys of `Map` | a `str` / array component is COPIED (Cranelift clones / dups it, the holder keeps and later releases its own reference); any other component is taken over |
+| values of `Map` | taken over |
+| captures of `Closure` | read only (the env snapshots them, CLAUDE.md #11) |
+| `Assign{d, BinOp}` | `d` = `Fresh`, owned 1 (`str + str` is a fresh string; other BinOps have plain results) |
+| `Assign{d, Index}` | `d` = `Foreign`, owned 1 (the element read gives the reader its own reference) |
+| `Assign{d, Field "<digits>"}` (tuple element) | `d` = `Foreign`, owned 0 (an alias of the tuple's reference; lowering retains it explicitly when it keeps it) |
+| `Assign{d, Field <name>}` (struct field) | `d` unknown: Cranelift retains a `str` / array / map field on the read and LLVM does not, and lowering drops some reads and retains others. Task 5 makes the read's reference explicit. |
+| `Assign{d, EnumPayload / Deref}` | `d` unknown (a match may move the payload out; a capture-box read may take over the box's reference) |
+| `Assign{d, CallIndirect / VtableCall / Comptime}` | `d` unknown |
+| `ArcRetain{p}` / retain calls | +1 on `p`'s value |
+| `ArcRelease{p}` / `Drop{l}` / free calls | -1 on the value (rules 1, 2, 6) |
+| `DropIfNe{old, new}` / release-if-ne calls | if `old` and `new` are the same value: nothing; if `old` is `Fresh`: -1; if `old` is `Foreign`: count unknown (an overwrite releases the reference the overwritten PLACE held, which is not one of this function's) |
+| `StoreField{_, _, v}` / `StoreDeref{_, v}` / `ActorStateStore{v}` | the place takes over `v`'s reference |
+| `Send` / `ActorSend` / `Spawn` | read only (the backend snapshots / dups / boxes the payload) |
+| `Return(Some(v))` | the caller takes over one reference of `v`'s value |
 
-Runtime call classes (by exact symbol name):
+Runtime and user call classes (by exact callee name):
 
-- **retain** (`Retain(arg0)`): `kryos_string_retain`, `kryos_string_retain_opt`, `kryos_array_retain`, `kryos_array_retain_opt`, `kryos_map_retain`, `kryos_map_retain_opt`, `kryos_fn_retain`, `kryos_arc_retain`, `kryos_struct_retain`, `STRUCT_SHARE_FN` (`kryos_struct_share`, expanded per backend).
-- **release-if-ne** (`old = arg0`): every `kryos_*_release_if_ne` returned by `release_if_ne_fn`.
-- **free** (`Free(arg0)`): `kryos_string_free`, `kryos_array_free*`, `kryos_map_free*`, `kryos_arc_release`, `kryos_free`, `kryos_struct_release_shared`, `kryos_enum_box_release`, `kryos_tuple_release`, `kryos_dyn_drop`.
-- **producing-owned** (`d` = `Owned`): every runtime call that returns a fresh heap handle (string builders, `kryos_string_clone`, `kryos_array_dup`, `kryos_map_clone`, `kryos_map_snapshot`, `__kryos_vcopy_*` / `__kryos_pcopy_*` deep copies, and every user function returning a counted type: a callee returns an owned reference).
-- **consuming** (`Moved(arg_i)` for an `Owned` argument): `kryos_array_push*`, `kryos_array_set*`, `kryos_map_insert*`; Task 5 fixes which argument indices.
-- **borrowing**: every other call reads its arguments (`Read`).
+- **retain** (+1 on argument 0): `kryos_string_retain`, `kryos_string_retain_opt`, `kryos_array_retain`, `kryos_array_retain_opt`, `kryos_map_retain`, `kryos_map_retain_opt`, `kryos_fn_retain`, `kryos_arc_retain`, `kryos_arc_retain_i64`, `kryos_struct_retain`, `STRUCT_SHARE_FN` (`kryos_struct_share`, expanded per backend).
+- **release-if-ne** (argument 0 is the old value, argument 1 the new): every `kryos_*_release_if_ne`.
+- **free** (-1 on argument 0): `kryos_string_free`, `kryos_array_free*`, `kryos_map_free*`, `kryos_arc_release`, `kryos_arc_release_i64`, `kryos_free`, `kryos_struct_release_shared`, `kryos_enum_box_release`, `kryos_tuple_release`, `kryos_dyn_drop`.
+- **producing-owned** (`d` = `Fresh`, owned 1): `kryos_string_clone`, `kryos_array_dup`, `kryos_array_clone`, `kryos_map_clone`, `kryos_map_snapshot`, the `__kryos_vcopy_*` / `__kryos_pcopy_*` deep copies, and every function of the module (a callee returns an owned reference).
+- **taking over an argument**: `push` (argument 1; `d` aliases argument 0, the array it grew in place), `kryos_global_set` (argument 1), `kryos_array_set` / `kryos_map_insert` / `kryos_map_insert_str` (argument 2).
+- **everything else** reads its arguments; a counted destination is unknown.
+
+Any argument passed to a call is marked escaped.
 
 ## 5. Edges
 
 - Normal CFG successors of `Goto`, `Branch`, `Switch`.
-- `Return` ends the function: no local may remain `Owned` (rule 4) except the returned one.
-- **Exception edges.** A Kryos exception is a thread-local flag, not unwinding. After every call outside a `try` that can leave an exception pending, codegen synthesizes an early return that releases: every named non-parameter counted local not in `MirAttributes.non_owned_locals`, the loop holds in `exception_hold_locals`, and the statement temps listed for that call's destination in `exception_call_temps`. The verifier models this as an edge to a synthetic exit with exactly those releases (rule 5). Inside a `try`, the edge goes to the catch block lowering emitted.
+- `Return` ends the function.
+- **Exception edges.** A Kryos exception is a thread-local flag, not unwinding. After every call outside a `try` that can leave an exception pending, codegen synthesizes an early return that releases every named non-parameter counted local not in `MirAttributes.non_owned_locals`, the loop holds in `exception_hold_locals`, and the statement temps listed for that call's destination in `exception_call_temps`. These edges are NOT in the MIR; the verifier does not model them yet (`leak-on-throw` is reserved). Making them checkable is Task 7 work.
 - `throw` lowers to explicit MIR (drops, then `Return`).
-- `?` is desugared by the parser into `match` + `return Err(e)`: ordinary MIR, no special edge.
+- `?` is desugared by the parser into `match` + `return Err(e)`: ordinary MIR.
 - `break`/`continue`: ordinary `Goto`s with the loop-body drops lowering emitted before them.
 
 ## 6. Verifier rules
 
-`verify_ownership(f, m) -> Vec<OwnershipIce>` runs a forward dataflow over each function's CFG with the states of section 2 and the effects of section 4. It reports, per rule:
+`verify_ownership_module(m)` runs a forward dataflow over each function's CFG with the model of section 2 and the effects of section 4, and reports only DEFINITE violations:
 
-1. `use-after-drop` - a `Read` of a local that is DEFINITELY `Dropped` or `Moved` on every path reaching it.
-2. `double-drop` - a `Free`/`Release` of a local that is DEFINITELY `Dropped` (not `Maybe`) and was not rewritten in between.
-3. `join-disagree` - a block entered with the local DEFINITELY `Owned` on one predecessor and DEFINITELY `Dropped`/`Moved` on another, and a later definite `Free` or `Return` depends on it.
-4. `leak-on-return` - a `Return` reached with a local DEFINITELY `Owned` that is not the returned value.
-5. `leak-on-throw` - an exception edge reached with a local DEFINITELY `Owned` that the edge's release set (section 5) does not cover.
-6. `drop-borrowed` - a `Free`/`Release` of a local that is DEFINITELY `Borrowed` and never retained.
+1. `use-after-drop` - a read or retain of a dead value.
+2. `double-drop` - a release of a dead value.
+3. `drop-borrowed` - a release of a value whose known count is 0 (this function holds no reference to it).
+4. `leak-on-return` - a `Return` reached while this function holds a known, positive number of references to a value some local still points at (after the returned value's reference is handed to the caller).
+5. `leak-on-throw` - reserved (exception edges, section 5).
+6. `join-disagree` - reserved: a disagreement at a join becomes unknown today, so it surfaces only through rules 1-4 on later definite paths.
 
-`Maybe` never produces a finding. An unclassified call never produces a finding. These two rules keep the verifier sound against false ICEs while lowering is still path-insensitive; Phase 1 Task 7 tightens them as the ownership pass makes states definite.
-
-Modes (`KRYOS_VERIFY_OWNERSHIP`): `off`, `report` (stderr lines `kryos: ownership-verify: <rule> in <fn> bb<N>[<i>] _<l>: <msg>`), `deny` (compilation fails with `internal compiler error: ownership: ...`). The verifier runs on the final MIR, after the release optimizer, immediately before codegen and before the `--emit mir` return, so every backend sees verified MIR.
+Modes (`KRYOS_VERIFY_OWNERSHIP`): `off` (default until Task 7), `report` (stderr lines `kryos: ownership-verify: <rule> in <fn> bb<N>[<i>] _<l>: <msg>`), `deny` (compilation fails with `internal compiler error: ownership: ...`). The verifier runs on the final MIR (after the release optimizer, before codegen and before the `--emit-mir` return), so every backend sees verified MIR. `tests/verify_ownership_gate.sh` ratchets the report-mode findings of every zero_holes fixture and ownership-matrix program, debug and release MIR, against `tests/verify_ownership/BASELINE.txt`.
 
 ## 7. Target ABI (end of Phase 1)
 
 1. One box for aggregate container elements: a `Struct`/`Enum`/tuple value stored as an array element or a map value is a calloc box with `__kryos_drop_<T>` on every backend. `DropIfNe.via_map` is deleted.
-2. No backend-implicit ownership: a retain the backend used to add (Cranelift's store retain on `kryos_array_set`/`kryos_map_insert`, its field- and index-read retains) is either an explicit MIR retain or gone. `DropIfNe.retained_by_store` is deleted.
+2. No backend-implicit ownership: a retain the backend used to add (Cranelift's store retain on `kryos_array_set`/`kryos_map_insert`, its field- and index-read retains) is either an explicit MIR retain or gone. `DropIfNe.retained_by_store` is deleted. Struct field reads then have one classification in section 4.
 3. One ownership pass (`kryos_mir::ownership::run`) owns every MIR-level insertion of retains, releases and drops after lowering; the backends do not re-run ownership analysis.
-4. The exception-edge release sets stay side tables (they are MIR facts the verifier checks), until a later phase makes the exception edge explicit in MIR.
+4. The exception-edge release sets stay side tables until the verifier models them (section 5).

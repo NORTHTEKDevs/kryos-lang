@@ -13,12 +13,22 @@ pub enum OwnEffect {
     Retain(LocalId),
     /// The local's reference is released; the local is dead after this.
     Free(LocalId),
-    /// The OLD value in `old` is released unless it equals the new one.
-    ReleaseIfNe { old: LocalId },
-    /// `dest` holds a fresh reference of its own.
+    /// The OLD value in `old` is released unless it equals the value in `new`.
+    ReleaseIfNe { old: LocalId, new: Option<LocalId> },
+    /// `dest` holds a fresh allocation of its own.
     ProduceOwned(LocalId),
+    /// `dest` holds a new reference to a value that lives elsewhere too
+    /// (a retained field / element read).
+    ProduceShared(LocalId),
     /// `dest` aliases a reference another place keeps.
     ProduceBorrowed(LocalId),
+    /// `dest` is the same value as `src` (no reference is taken).
+    ProduceAlias { dest: LocalId, src: LocalId },
+    /// The local's reference moves into another holder (a store, the caller).
+    Consume(LocalId),
+    /// A struct literal field: copied when it is a `str` / array (the holder
+    /// keeps its reference), taken over otherwise. The verifier decides by type.
+    StructField(LocalId),
     /// `dest` is written, its ownership is not classified (never a finding).
     ProduceUnknown(LocalId),
     /// `dest` is written with a plain (uncounted) value.
@@ -160,7 +170,7 @@ fn assign_effects(dest: LocalId, rv: &RValue, is_user_fn: &dyn Fn(&str) -> bool)
             }
             (CallClass::ReleaseIfNe, Some(old)) => {
                 reads(&args.iter().skip(1).collect::<Vec<_>>(), &mut out);
-                out.push(OwnEffect::ReleaseIfNe { old });
+                out.push(OwnEffect::ReleaseIfNe { old, new: args.get(1).and_then(operand_local) });
                 out.push(OwnEffect::ProducePlain(dest));
                 return out;
             }
@@ -176,29 +186,81 @@ fn assign_effects(dest: LocalId, rv: &RValue, is_user_fn: &dyn Fn(&str) -> bool)
             }
             _ => {
                 reads(&args.iter().collect::<Vec<_>>(), &mut out);
+                // Calls that take over an argument's reference, and `push`,
+                // which returns the array it grew in place (CLAUDE.md #22).
+                match func.as_str() {
+                    "push" => {
+                        out.extend(args.get(1).and_then(operand_local).map(OwnEffect::Consume));
+                        match first {
+                            Some(a) => out.push(OwnEffect::ProduceAlias { dest, src: a }),
+                            None => out.push(OwnEffect::ProduceUnknown(dest)),
+                        }
+                        return out;
+                    }
+                    "kryos_global_set" => out.extend(args.get(1).and_then(operand_local).map(OwnEffect::Consume)),
+                    // The container takes over the stored value (argument 2).
+                    "kryos_array_set" | "kryos_map_insert" | "kryos_map_insert_str" => {
+                        out.extend(args.get(2).and_then(operand_local).map(OwnEffect::Consume))
+                    }
+                    _ => {}
+                }
                 out.push(OwnEffect::ProduceUnknown(dest));
                 return out;
             }
         }
     }
     reads(&rvalue_operands(rv), &mut out);
+    // Literal components (calibrated on the zero_holes corpus): an array,
+    // tuple, enum payload, map or box literal takes over each component's
+    // reference; a struct literal copies its `str` / array fields (Cranelift
+    // clones / dups them, lowering then releases the component) and takes
+    // over the rest; a closure snapshots its captures (CLAUDE.md #11).
+    match rv {
+        RValue::Array(_) | RValue::Tuple(_) | RValue::ArcAlloc { .. } => {
+            out.extend(rvalue_operands(rv).into_iter().filter_map(operand_local).map(OwnEffect::Consume));
+        }
+        // An enum payload follows the struct-field rule; a map literal copies
+        // its keys (the runtime copies a `str` key) and takes over its values.
+        RValue::Struct { .. } | RValue::EnumVariant { .. } => {
+            out.extend(rvalue_operands(rv).into_iter().filter_map(operand_local).map(OwnEffect::StructField));
+        }
+        RValue::Map(kv) => {
+            for (k, v) in kv {
+                out.extend(operand_local(k).map(OwnEffect::StructField));
+                out.extend(operand_local(v).map(OwnEffect::Consume));
+            }
+        }
+        _ => {}
+    }
     out.push(match rv {
-        RValue::Use(Operand::Local(_))
-        | RValue::Field { .. }
-        | RValue::Index { .. }
-        | RValue::EnumPayload { .. }
-        | RValue::Deref { .. } => OwnEffect::ProduceBorrowed(dest),
-        RValue::ConstString(_)
+        RValue::Use(Operand::Local(src)) => OwnEffect::ProduceAlias { dest, src: *src },
+        // A tuple element read (`t.0`) aliases the tuple's reference: lowering
+        // retains it explicitly when it keeps it.
+        RValue::Field { field, .. } if field.bytes().all(|b| b.is_ascii_digit()) => OwnEffect::ProduceBorrowed(dest),
+        // A named struct field read: Cranelift retains a `str` / array / map
+        // field on the read, LLVM does not, and lowering both drops and
+        // retains such reads depending on the site. Unclassified until Phase 1
+        // Task 5 makes the read's reference explicit in MIR.
+        RValue::Field { .. } => OwnEffect::ProduceUnknown(dest),
+        // An element read gives the reader a reference of its own.
+        RValue::Index { .. } => OwnEffect::ProduceShared(dest),
+        // A payload binding or a box read can take over the place's reference
+        // (a match that moves the payload out, a capture-box rebind): unclassified.
+        RValue::EnumPayload { .. } | RValue::Deref { .. } => OwnEffect::ProduceUnknown(dest),
+        // `str + str` is a fresh string; every other BinOp result is plain
+        // (the verifier only looks at counted destinations).
+        RValue::BinOp { .. } => OwnEffect::ProduceOwned(dest),
+        RValue::StringConcat(_)
         | RValue::Array(_)
         | RValue::Tuple(_)
         | RValue::Struct { .. }
         | RValue::EnumVariant { .. }
         | RValue::Closure { .. }
         | RValue::Map(_)
-        | RValue::StringConcat(_)
         | RValue::ArcAlloc { .. }
         | RValue::MakeTraitObject { .. } => OwnEffect::ProduceOwned(dest),
-        RValue::CallIndirect { .. } | RValue::VtableCall { .. } | RValue::Comptime(_) => {
+        // A string literal is static (never released); calls through a value are unclassified.
+        RValue::ConstString(_) | RValue::CallIndirect { .. } | RValue::VtableCall { .. } | RValue::Comptime(_) => {
             OwnEffect::ProduceUnknown(dest)
         }
         _ => OwnEffect::ProducePlain(dest),
@@ -216,10 +278,17 @@ pub fn inst_effects(inst: &Instruction, is_user_fn: &dyn Fn(&str) -> bool) -> Ve
         Instruction::Drop { local } => out.push(OwnEffect::Free(*local)),
         Instruction::DropIfNe { old, new, .. } => {
             reads(&[new], &mut out);
-            out.push(OwnEffect::ReleaseIfNe { old: *old });
+            out.push(OwnEffect::ReleaseIfNe { old: *old, new: operand_local(new) });
         }
-        Instruction::StoreField { object, value, .. } => reads(&[object, value], &mut out),
-        Instruction::StoreDeref { ptr, value } => reads(&[ptr, value], &mut out),
+        // The place takes over the stored reference.
+        Instruction::StoreField { object, value, .. } => {
+            reads(&[object, value], &mut out);
+            out.extend(operand_local(value).map(OwnEffect::Consume));
+        }
+        Instruction::StoreDeref { ptr, value } => {
+            reads(&[ptr, value], &mut out);
+            out.extend(operand_local(value).map(OwnEffect::Consume));
+        }
         Instruction::Spawn { args, .. } => reads(&args.iter().collect::<Vec<_>>(), &mut out),
         Instruction::Send { channel, value } => {
             out.push(OwnEffect::Read(*channel));
@@ -243,7 +312,8 @@ pub fn inst_effects(inst: &Instruction, is_user_fn: &dyn Fn(&str) -> bool) -> Ve
         }
         Instruction::ActorStateStore { state_ptr, value, .. } => {
             out.push(OwnEffect::Read(*state_ptr));
-            reads(&[value], &mut out);
+            // The actor state takes over the stored reference.
+            out.extend(operand_local(value).map(OwnEffect::Consume));
         }
         Instruction::Nop | Instruction::DebugLine(_) => {}
     }
@@ -297,7 +367,7 @@ mod tests {
     fn release_if_ne_releases_old() {
         assert_eq!(
             inst_effects(&call(9, "kryos_array_release_if_ne", &[1, 2]), &no_user),
-            vec![OwnEffect::Read(l(2)), OwnEffect::ReleaseIfNe { old: l(1) }, OwnEffect::ProducePlain(l(9))]
+            vec![OwnEffect::Read(l(2)), OwnEffect::ReleaseIfNe { old: l(1), new: Some(l(2)) }, OwnEffect::ProducePlain(l(9))]
         );
     }
 
@@ -322,15 +392,18 @@ mod tests {
     }
 
     #[test]
-    fn use_of_local_borrows() {
+    fn use_of_local_aliases() {
         let i = Instruction::Assign { dest: l(2), value: RValue::Use(Operand::Local(l(1))) };
-        assert_eq!(inst_effects(&i, &no_user), vec![OwnEffect::Read(l(1)), OwnEffect::ProduceBorrowed(l(2))]);
+        assert_eq!(inst_effects(&i, &no_user), vec![OwnEffect::Read(l(1)), OwnEffect::ProduceAlias { dest: l(2), src: l(1) }]);
     }
 
     #[test]
-    fn literal_is_owned_and_reads_components() {
+    fn literal_is_owned_and_takes_over_components() {
         let i = Instruction::Assign { dest: l(3), value: RValue::Array(vec![Operand::Local(l(1))]) };
-        assert_eq!(inst_effects(&i, &no_user), vec![OwnEffect::Read(l(1)), OwnEffect::ProduceOwned(l(3))]);
+        assert_eq!(
+            inst_effects(&i, &no_user),
+            vec![OwnEffect::Read(l(1)), OwnEffect::Consume(l(1)), OwnEffect::ProduceOwned(l(3))]
+        );
     }
 
     #[test]

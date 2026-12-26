@@ -925,6 +925,32 @@ fn compile_module_impl(
         }
     }
 
+    // 9e. Static ownership verifier (docs/mir-ownership-spec.md section 6) on
+    // the final MIR every backend and the MIR dump consume.
+    let verify_mode = kryos_mir::verify_own::verify_mode();
+    if verify_mode != kryos_mir::verify_own::VerifyMode::Off {
+        let ices = kryos_mir::verify_own::verify_ownership_module(&mir);
+        for ice in &ices {
+            eprintln!("kryos: ownership-verify: {ice}");
+        }
+        if verify_mode == kryos_mir::verify_own::VerifyMode::Deny && !ices.is_empty() {
+            diagnostics.push(Diagnostic::error(format!(
+                "internal compiler error: ownership: {} unbalanced MIR path(s); first: {}",
+                ices.len(),
+                ices[0]
+            )));
+            return CompileResult {
+                diagnostics,
+                source_map,
+                success: false,
+                output_path: None,
+                mir: Some(mir),
+                object_bytes: None,
+                llvm_ir: None,
+            };
+        }
+    }
+
     // 10. If only MIR dump is requested, we are done
     if config.output_type == OutputType::Mir {
         return CompileResult {

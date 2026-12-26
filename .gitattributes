@@ -2,3 +2,6 @@
 tests/wasm-probes/*.expect text eol=lf
 tests/harden-probes/*.expect text eol=lf
 tests/swa/*.out text eol=lf
+
+# Byte-exact fixtures: autocrlf must not rewrite them (t03 measures z09 size)
+tests/zero_holes/*.txt -text
