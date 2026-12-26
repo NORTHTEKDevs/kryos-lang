@@ -1622,6 +1622,7 @@ impl JitCompiler {
         jit_builder.symbol("kryos_arc_alloc", kryos_rt::arc::kryos_arc_alloc as *const u8);
         jit_builder.symbol("kryos_arc_ref_count", kryos_rt::arc::kryos_arc_ref_count as *const u8);
         jit_builder.symbol("kryos_arc_release", kryos_rt::arc::kryos_arc_release as *const u8);
+        jit_builder.symbol("kryos_enum_box_release", kryos_rt::arc::kryos_enum_box_release as *const u8);
         jit_builder.symbol("kryos_arc_retain", kryos_rt::arc::kryos_arc_retain as *const u8);
         jit_builder.symbol("kryos_fn_retain", kryos_rt::builtins::kryos_fn_retain as *const u8);
         jit_builder.symbol("kryos_dyn_drop", kryos_rt::builtins::kryos_dyn_drop as *const u8);
