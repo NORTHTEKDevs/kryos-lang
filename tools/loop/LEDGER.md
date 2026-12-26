@@ -18362,3 +18362,6 @@ Basis:
 Remaining tail: the late rounds found corner cases in the split ownership lowering (lower.rs, lower/own.rs, shared_own.rs, copy_own.rs, dyn_own.rs). v1.5 Phase 1 handles these structurally, not with more per-shape patches: it replaces that layer with one Perceus-style ownership pass plus a static verify_ownership checker.
 
 Status: stopped before the merge to master, the v1.4.1 tag and the GitHub release, pending the owner's independent verification and go-ahead.
+
+## v1.5 Phase 1 milestone: verifier landed (2026-12-26) - commit 5626c40b
+verify_ownership (report mode) + tests/verify_ownership_gate.sh ratchet in batch_gate; 1647-program sweep 678 -> 14 findings. Fixed: actor zero-state array leak, named-fn struct field closure leak. Open: std::tensor f64_to_bits slot leak (known_failures). Env: z09 fixture pinned -text; os_enum_enum_payload_fn LL exe blocked by Defender ML, listed EXPECTED_RED. Next: Task 4 unified container boxing (delete via_map).
