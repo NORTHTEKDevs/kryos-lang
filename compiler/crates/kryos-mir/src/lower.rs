@@ -8361,6 +8361,9 @@ fn enclosing_stmt_temps(
                     // (`te(E.A(mk(i)), k)`); the payload moved into it is not
                     // a temp of its own any more (its use is not a borrow).
                     RValue::EnumVariant { .. } if struct_temp => true,
+                    // Round 66 (V66-3): a struct literal is a fresh box the
+                    // statement-end pass releases (`tst(In { .. }, k)`).
+                    RValue::Struct { .. } if struct_temp => true,
                     _ if struct_temp => false,
                     // Round 65 (V65-4): a tuple, map literal, closure or `shared`
                     // the statement built is its own allocation, released by the
@@ -8398,6 +8401,23 @@ fn enclosing_stmt_temps(
                 })
             };
             let mut fresh_def = start_insts[inst_mark..].iter().any(fresh);
+            // Round 66 (V66-5): `t = x` right after a retain of `x` (a tuple
+            // field read, `len(idt((s, [i])).0)`) holds that retained reference
+            // of its own, which the statement-end pass drops.
+            if !fresh_def {
+                let w = &start_insts[inst_mark..];
+                fresh_def = w.windows(2).any(|p| {
+                    matches!((&p[0], &p[1]),
+                        (Instruction::Assign { value: RValue::Call { func, args }, .. },
+                         Instruction::Assign { dest, value: RValue::Use(Operand::Local(x)) })
+                        if *dest == id
+                            && func.contains("retain")
+                            && matches!(args.as_slice(), [Operand::Local(a)] if a == x)
+                            // A named source (`__msubj_2` of `match mka(i) { z if .. }`)
+                            // owns that retain itself and drops it.
+                            && ctx.locals.iter().any(|v| v.id == *x && v.name.is_none()))
+                });
+            }
             if !fresh_def {
                 if let Some(s) = si {
                     let sp = spine_insts.get_or_insert_with(|| {
@@ -8462,7 +8482,12 @@ fn enclosing_stmt_temps(
                         RValue::Call { func, .. } => BORROWING_CALL_ARGS.contains(&func.as_str()) || is_user_fn(ctx, func),
                         // A closure's parameters are borrows too (1.4.1 round 14),
                         // but not its callee operand (`f` itself is not a temp here).
-                        RValue::CallIndirect { args, .. } => args.iter().any(|a| matches!(a, Operand::Local(l) if *l == id)),
+                        // Round 66 (V66-5): calling a fresh closure temp borrows it
+                        // too (`idf(|x| ..)(1)`: the statement-end pass drops it).
+                        RValue::CallIndirect { args, .. } => {
+                            args.iter().any(|a| matches!(a, Operand::Local(l) if *l == id))
+                                || matches!(l.ty, MirType::Function { .. })
+                        }
                         RValue::BinOp { .. } => true,
                         // A field read of a struct temp (`g(mkp(s).xs)`) takes its
                         // own reference (own::rvalue_own), except a closure or
@@ -8492,6 +8517,28 @@ fn enclosing_stmt_temps(
                                             | (Some(MirType::Array(_, _)), MirType::Array(_, _))
                                     )
                             })
+                        }
+                        // Round 66 (V66-5): `*h` of a `shared` handle reads a copy
+                        // that takes its own reference (`lower_arc_alloc`'s doc);
+                        // the handle temp is only read (`len((*idsh(s)).tag)`).
+                        RValue::Deref { .. } => matches!(l.ty, MirType::Shared(_)),
+                        // Round 66 (V66-4): a map literal copies a str KEY (the
+                        // statement-end pass drops the temp, G4 round 42); a
+                        // temp that is also a value is moved in.
+                        RValue::Map(entries) => {
+                            let is_id = |o: &Operand| matches!(o, Operand::Local(x) if *x == id);
+                            matches!(l.ty, MirType::Str)
+                                && entries.iter().any(|(k, _)| is_id(k))
+                                && !entries.iter().any(|(_, v)| is_id(v))
+                        }
+                        // Round 66 (V66-3): a struct literal dups an array field,
+                        // clones a str field and (non-`@copy`) takes its own owner
+                        // of a struct / enum field, the statement-end pass's rule
+                        // (`drop_unescaped_str_temps_window`).
+                        RValue::Struct { name, .. } => {
+                            matches!(l.ty, MirType::Str | MirType::Array(_, _))
+                                || ((is_owned_struct_ty(ctx, &l.ty) || is_owned_enum_ty(ctx, &l.ty))
+                                    && !ctx.copy_structs.contains(name.as_str()))
                         }
                         _ => false,
                     },
@@ -37513,9 +37560,18 @@ fn monomorphize(ctx: &mut LoweringContext, func_name: &str, args: &[ast::Expr]) 
     let template_body = template.body.clone();
 
     let mut type_map: HashMap<String, MirType> = HashMap::new();
-    for (i, param) in template_params.iter().enumerate() {
-        if let (Some(param_ty), Some(arg_expr)) = (&param.ty, args.get(i)) {
-            extract_type_bindings_from_arg(ctx, param_ty, arg_expr, &generic_params, &mut type_map);
+    // 1.4.1 verifier round 66 (V66-6): an argument holding an empty literal
+    // carries no element type (`[]` reads as `[i64]`), so it binds only what
+    // the other arguments leave open. Bound first, `pickfirst([], "d" + s)`
+    // instantiated `T = i64`: the call borrowed a `str` as an integer, the
+    // statement released the concat, and the result was a freed string.
+    for empty_pass in [false, true] {
+        for (i, param) in template_params.iter().enumerate() {
+            if let (Some(param_ty), Some(arg_expr)) = (&param.ty, args.get(i)) {
+                if holds_empty_literal(arg_expr) == empty_pass {
+                    extract_type_bindings_from_arg(ctx, param_ty, arg_expr, &generic_params, &mut type_map);
+                }
+            }
         }
     }
     // Bind any UNBOUND generic param to the erased i64 slot IN THE MAP, not

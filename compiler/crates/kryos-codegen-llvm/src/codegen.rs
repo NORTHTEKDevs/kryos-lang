@@ -5480,6 +5480,17 @@ impl LlvmCodegen {
                         self.emit_line(&format!("  store i64 {val_i64}, ptr {field_ptr}"));
                     }
                 }
+                // 1.4.1 verifier round 66 (V66-1): a by-value struct local's
+                // cleanup slot holds a copy of the whole aggregate, taken at
+                // its last assignment. After a field store that copy still
+                // names the old field value (already released by the store's
+                // `release_if_ne`), so a later throw released it again and
+                // leaked the new one. Refresh the slot from the stored place.
+                if let Operand::Local(id) = object {
+                    if !self.global_struct_ptrs.contains_key(&id.0) {
+                        self.mirror_exc_slot(*id, func);
+                    }
+                }
             }
         }
         Ok(())

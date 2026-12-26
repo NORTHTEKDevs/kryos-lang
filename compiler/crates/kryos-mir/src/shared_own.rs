@@ -853,9 +853,53 @@ pub fn own_shared_refs(
     json_sig_fixpoint(functions, &mut callees);
     for func in functions.iter_mut() {
         own_shared_refs_in(func, &callees);
+        drop_released_exception_temps(func);
         release_overwritten_fields(func, struct_defs);
         release_overwritten_elements(func, &callees);
         guard_null_shared_derefs(func);
+    }
+}
+
+/// 1.4.1 verifier round 66 (V66-2): this pass releases an unnamed `shared`
+/// temp right after its last use (`two(tsh(shared(mk(i)), -1), h(k))` drops
+/// the arc after `tsh`). Lowering recorded the temp in the exception cleanup
+/// list of every later call of the statement (`h(k)`), so a throw there
+/// released the arc a second time. A temp already released earlier in the
+/// call's block leaves that call's list; a release anywhere else keeps it
+/// (the call precedes it, or it is on another path).
+fn drop_released_exception_temps(func: &mut MirFunction) {
+    if func.attributes.exception_call_temps.is_empty() {
+        return;
+    }
+    let shared_temps: HashSet<u32> = func
+        .locals
+        .iter()
+        .filter(|l| l.name.is_none() && matches!(l.ty, MirType::Shared(_)))
+        .map(|l| l.id.0)
+        .collect();
+    if shared_temps.is_empty() {
+        return;
+    }
+    let mut call_at: HashMap<u32, (usize, usize)> = HashMap::new();
+    let mut released: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
+    for (bi, b) in func.blocks.iter().enumerate() {
+        for (ii, inst) in b.instructions.iter().enumerate() {
+            match inst {
+                Instruction::Assign { dest, .. } => {
+                    call_at.entry(dest.0).or_insert((bi, ii));
+                }
+                Instruction::Drop { local } if shared_temps.contains(&local.0) => {
+                    released.entry(local.0).or_default().push((bi, ii));
+                }
+                _ => {}
+            }
+        }
+    }
+    for (d, temps) in func.attributes.exception_call_temps.iter_mut() {
+        let Some(&(db, di)) = call_at.get(d) else { continue };
+        temps.retain(|t| {
+            !released.get(t).is_some_and(|at| at.iter().any(|&(b, i)| b == db && i < di))
+        });
     }
 }
 
