@@ -1,0 +1,58 @@
+// 1.4.1 round 11 (finding 7): a statement that reads a tuple-typed global
+// holds it for the statement (a call in it may reassign the global); the
+// hold's release was stripped as a tuple escape, so every read leaked the
+// tuple the global held at that moment, and its next overwrite could not
+// free it.
+struct P { name: str, xs: [str] }
+let mut GT: (str, [str]) = ("g", ["g"])
+let mut GA: (i64, [str]) = (0, ["g"])
+let mut GN: ((str, [str]), P) = (("g", ["g"]), P { name: "g", xs: [] })
+fn bump(s: str) -> i64 {
+    GT = ("b" + s, ["c" + s])
+    return 1
+}
+fn run(mode: i64, s: str) -> i64 {
+    if mode == 1 {
+        GT = ("t" + s, ["x" + s])
+        GT = ("", [])
+        return len(GT.1)
+    } elif mode == 2 {
+        GT = ("t" + s, ["x" + s])
+        GT = ("u" + s, ["y" + s])
+        return len(GT.1) + len(GT.0)
+    } elif mode == 3 {
+        let e: [str] = ["x" + s]
+        GA = (1, e)
+        let n = len(GA.1)
+        return n + GA.0
+    } elif mode == 4 {
+        let t = GA
+        GA = (2, ["x" + s])
+        return t.0
+    } elif mode == 5 {
+        // a call in the reading statement reassigns the global
+        return len(GT.1) + bump(s) + len(GT.0)
+    } elif mode == 6 {
+        GN = (("n" + s, ["m" + s]), P { name: "p" + s, xs: ["q" + s] })
+        if len(GN.0.1) > 0 {
+            return len(GN.1.name) + len(GN.0.0)
+        }
+        return 0
+    }
+    return 0
+}
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut mode = 1
+    while mode <= 6 {
+        let mut i = 0
+        while i < n {
+            acc = acc + run(mode, to_string(i % 7))
+            i = i + 1
+        }
+        mode = mode + 1
+    }
+    println(to_string(acc))
+}

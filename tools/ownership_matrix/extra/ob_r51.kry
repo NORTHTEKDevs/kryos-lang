@@ -1,0 +1,148 @@
+// 1.4.1 verifier round 51: generic struct literals whose fields say nothing about
+// `T` or that no let / return hint reaches (`Some([])`, an argument, a nested
+// literal, a map of an empty array, an `if` / block value; V51-1..5), and fresh
+// tuple literals holding a bare `None()` / `Ok(..)` / `Err(..)` (destructured or
+// stored at an index; V51-6). Every call must balance.
+use std::option::{Option, Some, None}
+use std::result::{Result, Ok, Err}
+
+struct Q {
+    s: str,
+    xs: [i64],
+}
+
+enum EN {
+    A(Q),
+    B(str),
+}
+
+struct OA<T> {
+    xs: [T],
+}
+
+struct SO<T> {
+    o: Option<[T]>,
+}
+
+struct W<T> {
+    inner: OA<T>,
+}
+
+struct MP<T> {
+    m: map<str, [T]>,
+}
+
+fn mk(i: i64) -> Q {
+    return Q { s: "q" + to_string(i % 10), xs: [i, 1] }
+}
+
+fn ev(e: EN) -> i64 {
+    return match e {
+        EN.A(q) => q.xs[0] + len(q.s),
+        EN.B(s) => len(s),
+    }
+}
+
+fn ov(o: Option<Q>) -> i64 {
+    return match o {
+        Some(q) => q.xs[0] + len(q.s),
+        None() => 0,
+    }
+}
+
+fn rv(r: Result<Q, str>) -> i64 {
+    return match r {
+        Ok(q) => q.xs[0] + len(q.s),
+        Err(s) => len(s),
+    }
+}
+
+fn d_none(i: i64) -> i64 {
+    let (e, o) = (EN.A(mk(i)), None())
+    return ev(e) + ov(o)
+}
+
+fn d_ok(i: i64) -> i64 {
+    let (k, n) = (Ok(mk(i)), 1)
+    return rv(k) + n
+}
+
+fn d_err(i: i64) -> i64 {
+    let (e, r) = (EN.A(mk(i)), Err("e"))
+    return ev(e) + rv(r)
+}
+
+fn st(i: i64) -> i64 {
+    let mut xs = [(EN.B("x"), Some(mk(i)))]
+    xs[0] = (EN.B("yy"), None())
+    let t = xs[0]
+    return ev(t.0) + ov(t.1)
+}
+
+fn g_some<T>(v: T) -> T {
+    let mut g = SO { o: Some([]) }
+    g.o = Some([v])
+    return match g.o {
+        Some(xs) => xs[0],
+        None() => v,
+    }
+}
+
+fn first<T>(g: OA<T>, v: T) -> T {
+    let mut h = g
+    h.xs.push(v)
+    return h.xs[len(h.xs) - 1]
+}
+
+fn g_arg<T>(v: T) -> T {
+    return first(OA { xs: [] }, v)
+}
+
+fn g_nest<T>(v: T) -> T {
+    let mut w = W { inner: OA { xs: [] } }
+    w.inner.xs.push(v)
+    return w.inner.xs[0]
+}
+
+fn g_map<T>(v: T) -> T {
+    let mut g = MP { m: {"k": []} }
+    let mut xs = g.m["k"]
+    xs.push(v)
+    g.m["k"] = xs
+    return g.m["k"][0]
+}
+
+fn g_if<T>(v: T, c: bool) -> T {
+    let mut g = if c {
+        OA { xs: [] }
+    } else {
+        OA { xs: [] }
+    }
+    g.xs.push(v)
+    return g.xs[0]
+}
+
+fn g_blk<T>(v: T) -> T {
+    let mut g = {
+        OA { xs: [] }
+    }
+    g.xs.push(v)
+    return g.xs[0]
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut i = 0
+    while i < it {
+        total = total + d_none(i) + d_ok(i) + d_err(i) + st(i)
+        total = total + g_some(mk(i)).xs[0] + g_arg(mk(i)).xs[0] + g_nest(mk(i)).xs[0]
+        total = total + g_map(mk(i)).xs[0] + g_if(mk(i), i % 2 == 0).xs[0] + g_blk(mk(i)).xs[0]
+        i = i + 1
+    }
+    println(total)
+}

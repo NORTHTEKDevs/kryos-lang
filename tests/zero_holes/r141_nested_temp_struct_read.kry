@@ -1,0 +1,45 @@
+// expect-out: nm0 | 2 | x0 | 4 | nm1 | 42 | 42
+// 1.4.1 verifier round 9: a struct / enum value read through a nested map
+// held only by a call result (`mkp(s)["a"]["p"]`, `mka(s)[0]["p"]`) was a
+// borrow of the inner map, freed before use (wrong values, a panic, a double
+// free). The value is now the reader's own reference.
+struct P {
+    name: str,
+    xs: [str],
+}
+struct Q {
+    name: str,
+    n: i64,
+}
+enum E {
+    A(str),
+    B(P),
+}
+fn mkp(s: str) -> map<str, map<str, P>> {
+    return {"a": {"p": P { name: "nm" + s, xs: ["x" + s, "y"] }}}
+}
+fn mke(s: str) -> map<str, map<str, E>> {
+    return {"a": {"e": E.B(P { name: "en" + s, xs: ["q"] }), "f": E.A("fa" + s)}}
+}
+fn mka(s: str) -> [map<str, Q>] {
+    return [{"p": Q { name: "nm" + s, n: 42 }}]
+}
+fn run(s: str) -> i64 {
+    let mut acc = 0
+    match mke(s)["a"]["e"] {
+        E.A(x) => { acc = acc + 1000 }
+        E.B(p) => { acc = acc + len(p.name) + len(p.xs) }
+    }
+    return acc
+}
+fn main() {
+    let p = mkp("0")["a"]["p"]
+    println(p.name)
+    println(len(p.xs))
+    println(p.xs[0])
+    println(run("0"))
+    let q = mka("1")[0]["p"]
+    println(q.name)
+    println(q.n)
+    println(mka("2")[0]["p"].n)
+}

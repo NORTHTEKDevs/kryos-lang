@@ -1,0 +1,35 @@
+// 1.4.1 verifier round 40 (V40-4): inside a method of a generic impl
+// instantiated at `str`, a closure building and returning the generic struct
+// was typed as returning `Box<i64>` (the impl's `T` erased to the i64 slot even
+// in the instance): LLVM returned an all-zero struct ("0 0").
+// expect-out: 22 3 | 14 2 | 10 5
+
+struct Box<T> {
+    v: T,
+    n: i64,
+}
+
+impl<T> Box<T> {
+    fn twice(self: Box<T>) -> Box<T> {
+        let g = |b: Box<T>| Box { v: b.v, n: b.n * 2 }
+        return g(self)
+    }
+
+    fn twice_let(self: Box<T>) -> Box<T> {
+        let g = |b: Box<T>| Box { v: b.v, n: b.n * 2 }
+        let r = g(self)
+        return r
+    }
+}
+
+fn main() {
+    let bx = Box { v: "abc", n: 11 }
+    let t = bx.twice()
+    println("{t.n} {len(t.v)}")
+    let by = Box { v: "xy", n: 7 }
+    let u = by.twice_let()
+    println("{u.n} {len(u.v)}")
+    let bz = Box { v: 5, n: 5 }
+    let w = bz.twice()
+    println("{w.n} {w.v}")
+}

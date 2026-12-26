@@ -1,0 +1,23 @@
+// expect-rc: 98
+// expect-err: shared value that was never set
+// Verifier round 27: writing through a never-assigned `shared` field of an actor's
+// zero-initialized state (`self.p.h.v = 4`, through a state struct) segfaulted.
+use std::chan::{Channel, new_channel, send_val, receive}
+struct In { v: i64 }
+struct P { s: str, h: shared In }
+
+actor A {
+    p: P
+
+    fn go(self, reply: Channel) {
+        self.p.h.v = 4
+        send_val(reply, 1)
+    }
+}
+
+fn main() {
+    let ac = A()
+    let reply = new_channel()
+    ac.go(reply)
+    println(to_string(receive(reply)))
+}

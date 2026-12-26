@@ -1,0 +1,132 @@
+// 1.4.1 verifier round 11 (finding 5): every actor message leaked its heap
+// arguments (str / array / map / closure / shared / enum / tuple / Option /
+// struct), and an array message shared its elements with the sender (a later
+// sender write freed what the handler read). Nine argument kinds, the sender
+// mutating or dropping its copy right after the send.
+// actor message ownership: every heap argument kind, sender mutates/drops after send
+use std::chan::{Channel, new_channel, send_val, receive}
+use std::option::{Option, Some, None}
+struct In { xs: [str], t: str }
+struct S { name: str, inner: In }
+enum E { A(str), B([str]) }
+
+fn mk(i: i64) -> S { return S { name: "nm-{i}", inner: In { xs: ["a{i}", "b{i}"], t: "t-{i}" } } }
+
+actor Sink {
+    bad: i64
+    fn arr(self, xs: [str], i: i64, reply: Channel) {
+        if xs[1] != "b{i}" || len(xs) != 2 {
+            self.bad = self.bad + 1
+        }
+        send_val(reply, self.bad)
+    }
+    fn mp(self, m: map<str, str>, i: i64, reply: Channel) {
+        if m["k"] != "v{i}" {
+            self.bad = self.bad + 1
+        }
+        send_val(reply, self.bad)
+    }
+    fn clo(self, f: fn(i64) -> str, i: i64, reply: Channel) {
+        if f(i) != "c{i}" {
+            self.bad = self.bad + 1
+        }
+        send_val(reply, self.bad)
+    }
+    fn sh(self, h: shared In, i: i64, reply: Channel) {
+        if h.t != "t-{i}" {
+            self.bad = self.bad + 1
+        }
+        send_val(reply, self.bad)
+    }
+    fn en(self, e: E, i: i64, reply: Channel) {
+        let ok = match e {
+            E.A(s) => s == "e{i}",
+            E.B(xs) => xs[0] == "e{i}",
+        }
+        if !ok {
+            self.bad = self.bad + 1
+        }
+        send_val(reply, self.bad)
+    }
+    fn tup(self, t: (str, [str]), i: i64, reply: Channel) {
+        if t.0 != "p{i}" || t.1[0] != "q{i}" {
+            self.bad = self.bad + 1
+        }
+        send_val(reply, self.bad)
+    }
+    fn opt(self, o: Option<S>, i: i64, reply: Channel) {
+        let ok = match o {
+            Some(s) => s.inner.xs[1] == "b{i}",
+            None() => false,
+        }
+        if !ok {
+            self.bad = self.bad + 1
+        }
+        send_val(reply, self.bad)
+    }
+    fn two(self, a: S, b: S, i: i64, reply: Channel) {
+        if a.inner.t != "t-{i}" || b.name != "nm-{i}" {
+            self.bad = self.bad + 1
+        }
+        send_val(reply, self.bad)
+    }
+    fn st(self, s: str, t: str, i: i64, reply: Channel) {
+        if s != "s{i}" || t != "lit" {
+            self.bad = self.bad + 1
+        }
+        send_val(reply, self.bad)
+    }
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut bad = 0
+    let mut i = 0
+    let sk = Sink()
+    let reply = new_channel()
+    let mut mode = 1
+    while mode <= 9 {
+    i = 0
+    while i < n {
+        if mode == 1 {
+            let mut xs = ["a{i}", "b{i}"]
+            sk.arr(xs, i, reply)
+            xs[1] = "zz"
+            xs = push(xs, "more")
+        } elif mode == 2 {
+            let mut m = {"k": "v{i}"}
+            sk.mp(m, i, reply)
+            m["k"] = "changed"
+        } elif mode == 3 {
+            let tag = "c"
+            let f = |k: i64| tag + to_string(k)
+            sk.clo(f, i, reply)
+        } elif mode == 4 {
+            let h: shared In = shared(In { xs: ["x"], t: "t-{i}" })
+            sk.sh(h, i, reply)
+        } elif mode == 5 {
+            let e = if i % 2 == 0 { E.A("e{i}") } else { E.B(["e{i}"]) }
+            sk.en(e, i, reply)
+        } elif mode == 6 {
+            let mut t = ("p{i}", ["q{i}"])
+            sk.tup(t, i, reply)
+            t.1[0] = "gone"
+        } elif mode == 7 {
+            sk.opt(Some(mk(i)), i, reply)
+        } elif mode == 8 {
+            let mut s = mk(i)
+            sk.two(s, mk(i), i, reply)
+            s.inner.t = "gone"
+            s = mk(i + 1)
+        } elif mode == 9 {
+            sk.st("s" + to_string(i), "lit", i, reply)
+        }
+        bad = bad + receive(reply)
+        i = i + 1
+    }
+        mode = mode + 1
+    }
+    println("bad={bad}")
+}

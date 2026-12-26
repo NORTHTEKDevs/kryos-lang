@@ -1,0 +1,16 @@
+// expect-check: E0110
+// Verifier round 27: `r.n = v` through `&mut P` stored `v` over the caller's struct
+// handle (JIT / CL: a forged pointer, an arbitrary memory read with no capability;
+// LL: dropped). `*r` is a copy; write the whole value through `*r`.
+struct P {
+    s: str
+    n: i64
+}
+fn wr(r: &mut P, v: i64) {
+    r.n = v
+}
+fn main() {
+    let mut p = P { s: "abc", n: 5 }
+    wr(&mut p, 2147353196)
+    println(to_string(p.n))
+}

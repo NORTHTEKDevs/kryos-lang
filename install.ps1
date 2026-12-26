@@ -60,7 +60,8 @@ $arch = if ([System.Environment]::Is64BitOperatingSystem) { "x86_64" } else {
 # (2026-11-03: v1.3.0 published; the filter resolves to it live.)
 # (2026-12-13: v1.4.0 cut as a public preview (GitHub pre-release); the
 # filter reads the full release list, pre-releases included, so it resolves to it.)
-$FALLBACK_VERSION = "v1.4.0"
+# (2026-12-25: v1.4.1 published; the filter resolves to it live.)
+$FALLBACK_VERSION = "v1.4.1"
 if ($env:KRYOS_VERSION) {
     $TAG = $env:KRYOS_VERSION
     Write-Host "Installing pinned version: $TAG"

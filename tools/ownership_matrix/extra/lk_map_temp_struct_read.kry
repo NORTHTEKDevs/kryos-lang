@@ -1,0 +1,92 @@
+// Leak / use-after-free row (1.4.1 verifier round 9): a struct or enum value read
+// through a nested map held only by a call result (mkp(s)["a"]["p"], a match on
+// mke(s)["a"]["e"], a generic body). The value stays valid and the inner map is
+// released once (it leaked in 1.4.0; a round-8 rewrite freed it before use).
+struct P {
+    name: str,
+    xs: [str],
+}
+enum E {
+    A(str),
+    B(P),
+}
+fn mkp(s: str) -> map<str, map<str, P>> {
+    return {"a": {"p": P { name: "nm" + s, xs: ["x" + s, "y"] }}}
+}
+fn mke(s: str) -> map<str, map<str, E>> {
+    return {"a": {"e": E.B(P { name: "en" + s, xs: ["q"] }), "f": E.A("fa" + s)}}
+}
+fn mkf(s: str) -> map<str, map<str, fn(i64) -> i64>> {
+    let t = "cap" + s
+    return {"a": {"f": |x: i64| -> i64 { return x + len(t) }}}
+}
+fn mk3(s: str) -> map<str, map<str, map<str, str>>> {
+    return {"a": {"b": {"c": "deep" + s}}}
+}
+fn ga<V>(m: map<str, map<str, V>>, k: str) -> V {
+    return m["a"][k]
+}
+fn gb<V>(m: map<str, [map<str, V>]>) -> V {
+    return m["a"][0]["k"]
+}
+fn run(mode: i64, s: str) -> i64 {
+    let mut acc = 0
+    if mode == 1 {
+        let p = mkp(s)["a"]["p"]
+        acc = acc + len(p.name) + len(p.xs[0])
+    } elif mode == 2 {
+        acc = acc + len(mkp(s)["a"]["p"].xs[1]) + len(mkp(s)["a"]["p"].name)
+    } elif mode == 3 {
+        match mke(s)["a"]["e"] {
+            E.A(x) => { acc = acc + len(x) }
+            E.B(p) => { acc = acc + len(p.name) + len(p.xs) }
+        }
+        match mke(s)["a"]["f"] {
+            E.A(x) => { acc = acc + len(x) }
+            E.B(p) => { acc = acc + 100 }
+        }
+    } elif mode == 4 {
+        let f = mkf(s)["a"]["f"]
+        acc = acc + f(1) + mkf(s)["a"]["f"](2)
+    } elif mode == 5 {
+        let d = mk3(s)["a"]["b"]["c"]
+        let m = mk3(s)["a"]["b"]
+        acc = acc + len(d) + len(m["c"])
+    } elif mode == 6 {
+        let mm: map<str, map<str, P>> = mkp(s)
+        let p = ga(mm, "p")
+        let am: map<str, [map<str, str>]> = {"a": [{"k": "gk" + s}]}
+        acc = acc + len(p.name) + len(gb(am)) + len(ga(mk3(s), "b")["c"])
+    } elif mode == 7 {
+        let mm: map<str, map<str, i64>> = {"a": {"lim": 3}}
+        let mut i = 0
+        while i < mm["a"]["lim"] {
+            i = i + 1
+        }
+        let ms: map<str, map<str, str>> = {"a": {"s": "abc" + s}}
+        while len(ms["a"]["s"]) > i + 10 {
+            i = i + 1
+        }
+        acc = acc + i
+    } elif mode == 8 {
+        let mm: map<str, map<str, str>> = {"a": {"p": "one" + s}}
+        let x = mm["a"]["p"] + mm["a"]["p"] + "{mm["a"]["p"]}"
+        acc = acc + len(x)
+    } elif mode == 9 {
+        acc = acc + 0
+    }
+    return acc
+}
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        acc = acc + run(1, s) + run(2, s) + run(3, s) + run(6, s)
+        i = i + 1
+    }
+    println(acc)
+}

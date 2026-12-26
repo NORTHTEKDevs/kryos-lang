@@ -1,0 +1,32 @@
+// 1.4.1 verifier round 43 (V43-1): a struct global assigned a block or match
+// value whose branch binds the global's own name (`G = { let G = ..; G }`,
+// `G = match o { Some(G) => G, .. }`) kept its old value on every backend: the
+// per-branch rewrite stored into the shadowing binding.
+// expect-out: 1 block | 2 match | 3 local
+use std::option::{Option, Some, None}
+
+struct Q {
+    s: str,
+}
+
+let mut G = Q { s: "old" }
+
+fn main() {
+    G = {
+        let G = Q { s: "block" }
+        G
+    }
+    println("1 {G.s}")
+    let o: Option<Q> = Some(Q { s: "match" })
+    G = match o {
+        Some(G) => G,
+        None() => Q { s: "none" },
+    }
+    println("2 {G.s}")
+    let mut h = Q { s: "h0" }
+    h = match o {
+        Some(h) => Q { s: "local" },
+        None() => Q { s: "none" },
+    }
+    println("3 {h.s}")
+}

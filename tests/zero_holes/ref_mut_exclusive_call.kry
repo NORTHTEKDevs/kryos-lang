@@ -1,0 +1,23 @@
+// expect-check: E0110
+// Verifier round 28 (finding 5): `&mut x` is exclusive (language reference 2.4),
+// but `f(&p, &mut p)` compiled: the shared reference saw the store made through
+// the exclusive one. A second `&x` / `&mut x` of the same variable beside a
+// `&mut x` in one call is E0110; two shared `&p` stay legal.
+struct P {
+    n: i64
+}
+
+fn f(a: &P, b: &mut P) -> i64 {
+    *b = P { n: 5 }
+    return (*a).n
+}
+
+fn ok(a: &P, b: &P) -> i64 {
+    return (*a).n + (*b).n
+}
+
+fn main() {
+    let mut p = P { n: 1 }
+    println(to_string(ok(&p, &p)))
+    println(to_string(f(&p, &mut p)))
+}

@@ -1,0 +1,21 @@
+// expect-check: E0509
+// 1.4.1 verifier round 18: every type-declaring form with `___` in its name
+// is reserved, not only structs (the compiler names generic instances
+// `Base___Args`). Here an enum named like an instance of the generic enum.
+enum E<T> {
+    A(T),
+    B,
+}
+
+enum E___i64 {
+    A(i64),
+    B,
+}
+
+fn main() {
+    let x = E___i64.A(3)
+    match x {
+        E___i64.A(n) => println(to_string(n)),
+        E___i64.B => println("b"),
+    }
+}

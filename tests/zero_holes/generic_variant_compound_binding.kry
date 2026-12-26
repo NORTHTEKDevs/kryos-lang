@@ -1,0 +1,97 @@
+// expect-out: abc 7 | abc 7 | abc 7 | 9
+// 1.4.1 verifier round 49 (V49-2, V49-3, V49-4): a generic struct literal
+// binds `T` from a partly-open variant even when an earlier field is an empty
+// `[]` / `{}`, when the variant's payload mentions the param inside a compound
+// (`L([A])`), and when another generic enum declares a variant of the same
+// name. Each bound `T = i64` before: LLVM read the payload back as zero and
+// every backend leaked it.
+use std::result::{Result, Ok, Err}
+
+struct P {
+    s: str,
+    n: i64,
+}
+
+struct EA<T> {
+    xs: [T],
+    r: Result<T, i64>,
+}
+
+struct EM<T> {
+    m: map<str, T>,
+    r: Result<T, i64>,
+}
+
+enum Two<A, B> {
+    L([A]),
+    R(B),
+}
+
+struct SA<T> {
+    w: Two<T, i64>,
+}
+
+enum K1<A, B> {
+    X(A),
+    Z(B),
+}
+
+enum K2<A, B> {
+    W(A),
+    X(B),
+}
+
+struct SC<T> {
+    k: K2<i64, T>,
+}
+
+fn f_arr<T>(v: T) -> T {
+    let g = EA { xs: [], r: Ok(v) }
+    return match g.r {
+        Ok(e) => e,
+        Err(n) => v,
+    }
+}
+
+fn f_map<T>(v: T) -> T {
+    let g = EM { m: {}, r: Ok(v) }
+    return match g.r {
+        Ok(e) => e,
+        Err(n) => v,
+    }
+}
+
+fn f_two<T>(v: T) -> T {
+    let g = SA { w: Two.L([v]) }
+    return match g.w {
+        Two.L(xs) => xs[0],
+        Two.R(n) => v,
+    }
+}
+
+fn f_k<T>(v: T) -> T {
+    let g = SC { k: K2.X(v) }
+    return match g.k {
+        K2.W(n) => v,
+        K2.X(e) => e,
+    }
+}
+
+fn show(p: P) {
+    println(p.s + " " + to_string(p.n))
+}
+
+fn main() {
+    let p = P { s: "abc", n: 7 }
+    show(f_arr(p))
+    show(f_map(p))
+    show(f_two(p))
+    let mut total = 0
+    let mut i = 0
+    while i < 3 {
+        let q = f_k(P { s: "g" + to_string(i), n: i })
+        total = total + q.n + len(q.s)
+        i = i + 1
+    }
+    println(total)
+}

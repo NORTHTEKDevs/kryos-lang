@@ -1,0 +1,52 @@
+// expect-out: -9223372036854775808 | 9223372036854775807 | -2 | 0 | 18446744073709551615 | 18446744073709551614 | 7 | 1 | 1 | 9223372036854775805
+// 1.4.1: 64-bit wrapping_add/sub/mul are emitted as the plain LLVM op (the
+// runtime helper made the opt-out 4x slower than the trapping `+`). The values
+// at the edges must still wrap exactly, signed and unsigned, on every backend;
+// operands come through parameters so nothing is constant-folded.
+fn wa(a: i64, b: i64) -> i64 {
+    return wrapping_add(a, b)
+}
+
+fn ws(a: i64, b: i64) -> i64 {
+    return wrapping_sub(a, b)
+}
+
+fn wm(a: i64, b: i64) -> i64 {
+    return wrapping_mul(a, b)
+}
+
+fn ua(a: u64, b: u64) -> u64 {
+    return wrapping_add(a, b)
+}
+
+fn us(a: u64, b: u64) -> u64 {
+    return wrapping_sub(a, b)
+}
+
+fn um(a: u64, b: u64) -> u64 {
+    return wrapping_mul(a, b)
+}
+
+fn main() {
+    let mx = 9223372036854775807
+    let mn = 0 - mx - 1
+    println(to_string(wa(mx, 1)))
+    println(to_string(ws(mn, 1)))
+    println(to_string(wm(mx, 2)))
+    let umax: u64 = 18446744073709551615
+    let one: u64 = 1
+    let zero: u64 = 0
+    println(to_string(ua(umax, one)))
+    println(to_string(us(zero, one)))
+    println(to_string(um(umax, 2)))
+    println(to_string(wa(3, 4)))
+    println(to_string(ws(4, 3)))
+    println(to_string(wm(1, 1)))
+    let mut acc = 0
+    let mut i = 0
+    while i < 3 {
+        acc = wrapping_add(acc, mx)
+        i = i + 1
+    }
+    println(to_string(acc))
+}

@@ -1,0 +1,43 @@
+// Leak row (1.4.1 verifier round 2): a local struct whose field is a tuple holding a `shared`
+// handle (and a str) was never released at scope end once the shared element was read through
+// the field (`h.t.1.v`): the read of `h.t` marked `h` moved. Overwrite already released it.
+struct Cell {
+    v: i64,
+}
+struct HS {
+    t: (str, shared Cell),
+}
+struct HB {
+    t: (bool, shared Cell),
+}
+struct HT {
+    t: ((str, [str]), shared Cell),
+}
+@capabilities(all)
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < iters {
+        let t = to_string(i)
+        let a = HS { t: ("a" + t, shared(Cell { v: i })) }
+        acc = acc + a.t.1.v
+        let c = shared(Cell { v: 1 })
+        let b = HS { t: ("b" + t, c) }
+        acc = acc + b.t.1.v + c.v
+        let d = HB { t: (true, shared(Cell { v: 2 })) }
+        acc = acc + d.t.1.v
+        let e = HT { t: (("a" + t, ["b" + t]), shared(Cell { v: 3 })) }
+        acc = acc + e.t.1.v + len(e.t.0.1)
+        let mut g = HS { t: ("a" + t, shared(Cell { v: 4 })) }
+        g.t = ("b" + t, shared(Cell { v: 5 }))
+        let s = g.t.1
+        acc = acc + g.t.1.v + s.v
+        i = i + 1
+    }
+    println(acc)
+}

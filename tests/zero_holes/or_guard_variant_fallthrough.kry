@@ -1,0 +1,36 @@
+// 1.4.1 verifier round 38 (V38-8): an or-pattern arm of enum variants with a
+// guard did not fall through when the guard was false: the match panicked
+// ("ended without returning a value") on every backend. It is one arm per
+// alternative now.
+// expect-out: 3000 | 1000 | 2000 | 7 | 9
+// free-diag: 1
+
+enum Color {
+    Red,
+    Blue,
+    Green,
+}
+
+fn a4(c: Color, n: i64) -> i64 {
+    return match c {
+        Color.Red | Color.Blue if n > 5 => 1000,
+        Color.Red => 2000,
+        Color.Blue => 3000,
+        Color.Green => 4000,
+    }
+}
+
+fn b(c: Color, n: i64) -> i64 {
+    return match c {
+        Red | Green if n > 5 => 7,
+        _ => 9,
+    }
+}
+
+fn main() {
+    println(to_string(a4(Color.Blue, 3)))
+    println(to_string(a4(Color.Blue, 9)))
+    println(to_string(a4(Color.Red, 1)))
+    println(to_string(b(Color.Green, 8)))
+    println(to_string(b(Color.Green, 1)))
+}

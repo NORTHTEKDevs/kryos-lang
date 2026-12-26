@@ -1,0 +1,53 @@
+// expect-out: 7 | 3 | 9
+// 1.4.1 verifier round 49 (V49-1, V49-5): a block whose value is one of its
+// own annotated generic locals (`let e: E<Q> = ..`) is typed as the instance
+// `E<Q>`, not the template `E`. As a match subject picking between two such
+// locals it was copied without a share and freed twice (index panic, double
+// free on every backend); as a `let w = { .. }` value of a generic struct it
+// panicked on JIT / Cranelift and failed to build on LLVM.
+struct Q {
+    s: str,
+    xs: [i64],
+}
+
+enum E<T> {
+    A(T),
+    B(str),
+}
+
+struct Bx<T> {
+    v: T,
+}
+
+fn mk(i: i64) -> Q {
+    return Q { s: "q" + to_string(i), xs: [i, 1] }
+}
+
+fn pick(i: i64) -> i64 {
+    return match {
+        let e: E<Q> = E.A(mk(i))
+        let f: E<Q> = E.B("bb" + to_string(i))
+        if i % 2 == 0 {
+            e
+        } else {
+            f
+        }
+    } {
+        E.A(q) => q.xs[0] + len(q.s) - 2,
+        E.B(s) => len(s),
+    }
+}
+
+fn boxed() -> i64 {
+    let w = {
+        let b: Bx<Q> = Bx { v: mk(7) }
+        b
+    }
+    return w.v.xs[0] + len(w.v.s)
+}
+
+fn main() {
+    println(pick(6) + 1)
+    println(pick(1))
+    println(boxed())
+}

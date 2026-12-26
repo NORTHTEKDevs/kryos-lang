@@ -1,0 +1,65 @@
+// V58-3: std's erased `Option` stub (a bare `-> Option`) had no ownership
+// rule: stored in a struct field, returned through a parameter, pushed or
+// bound by name, each value's box leaked on Cranelift (1.4.0 too). It is now
+// owned like a non-generic enum.
+// Per iteration: even i adds 5 + 5 + 1 + 5, odd i adds 1000 + 1000 + 1 + 1000.
+use std::option::{Option, Some, None}
+
+struct W {
+    o: Option,
+}
+
+fn mb(i: i64) -> Option {
+    if i % 2 == 0 {
+        return Some(i)
+    }
+    return None
+}
+
+fn wrap(o: Option) -> W {
+    return W { o: o }
+}
+
+fn pass(o: Option) -> Option {
+    return o
+}
+
+fn keep(xs: [Option], o: Option) -> [Option] {
+    let mut ys = xs
+    ys = push(ys, o)
+    return ys
+}
+
+fn tag(o: Option) -> i64 {
+    return match o {
+        Some(_) => 5,
+        None => 1000,
+    }
+}
+
+fn f(i: i64) -> i64 {
+    let w = wrap(mb(i))
+    let mut t = tag(w.o)
+    t = t + tag(pass(mb(i)))
+    let ys = keep([], mb(i))
+    t = t + len(ys)
+    let o = mb(i)
+    let w2 = wrap(o)
+    t = t + tag(w2.o)
+    return t
+}
+
+fn main() {
+    let a = args()
+    let mut n = 200
+    if len(a) > 1 {
+        n = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut i = 0
+    while i < n {
+        total = total + f(i)
+        i = i + 1
+    }
+    println(total)
+}

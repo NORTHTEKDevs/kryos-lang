@@ -1,0 +1,25 @@
+// 1.4.1 verifier round 43 (V43-3): an unannotated actor message parameter that
+// takes its type from a generic caller's `T` is E0100, like a function's
+// (round 42): the handler is compiled once with an integer slot, so
+// `len(to_string(x))` measured a printed address (13 / 15 for 6 / 5).
+// expect-check: E0100
+use std::chan::{Channel, new_channel, send_val, receive}
+
+actor A {
+    n: i64
+    fn show(self, x, reply: Channel) {
+        send_val(reply, len(to_string(x)))
+    }
+}
+
+fn g<T>(a: A, x: T, r: Channel) -> i64 {
+    a.show(x, r)
+    return receive(r)
+}
+
+fn main() {
+    let a = A()
+    let r = new_channel()
+    println(g(a, [1, 2], r))
+    println(g(a, "hello", r))
+}

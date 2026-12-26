@@ -1,0 +1,81 @@
+// V57-1: user enums named Option / Result with std's variant names and arity
+// but heap payloads (str, a struct, an array), returned through bare
+// `Option` / `Result` signatures, passed on, compared and stored.
+// Per iteration: ov(mk) + ov(o) + (o == p) + rv(rk) + len(ys) + w.o probe.
+
+struct P {
+    name: str,
+}
+
+enum Option {
+    Some(str),
+    None,
+}
+
+enum Result {
+    Ok(P),
+    Err([i64]),
+}
+
+struct W {
+    o: Option,
+}
+
+fn mk(i: i64) -> Option {
+    if i % 2 == 0 {
+        return Some("a" + to_string(i % 10))
+    }
+    return None
+}
+
+fn ov(o: Option) -> i64 {
+    return match o {
+        Some(s) => len(s),
+        None => 9,
+    }
+}
+
+fn rk(i: i64) -> Result {
+    if i % 3 == 0 {
+        return Ok(P { name: "n" + to_string(i % 10) })
+    }
+    return Err([i, i + 1])
+}
+
+fn rv(r: Result) -> i64 {
+    return match r {
+        Ok(p) => len(p.name),
+        Err(xs) => len(xs) * 10,
+    }
+}
+
+fn f(i: i64) -> i64 {
+    let mut t = ov(mk(i))
+    let o = mk(i)
+    let p = mk(i)
+    t = t + ov(o)
+    if o == p {
+        t = t + 100
+    }
+    t = t + rv(rk(i))
+    let ys = [mk(i), mk(i + 1)]
+    t = t + len(ys)
+    let w = W { o: mk(i) }
+    t = t + ov(w.o)
+    return t
+}
+
+fn main() {
+    let a = args()
+    let mut n = 200
+    if len(a) > 1 {
+        n = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut i = 0
+    while i < n {
+        total = total + f(i)
+        i = i + 1
+    }
+    println(total)
+}

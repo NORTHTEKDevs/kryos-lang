@@ -1,0 +1,64 @@
+// 1.4.1 verifier round 12: inside an actor handler, `let old = self.s` on a
+// `str` state field (also an array / map field) took a reference that was
+// never released, one per message, whether or not the field was then
+// overwritten. `old` must still read the value it had before the overwrite.
+use std::chan::{Channel, new_channel, send_val, receive}
+
+actor St {
+    s: str
+    xs: [str]
+    m: map<str, str>
+    bad: i64
+
+    fn put(self, i: i64, reply: Channel) {
+        self.s = "p{i}"
+        self.xs = ["x{i}"]
+        self.m = {"k": "m{i}"}
+        send_val(reply, 0)
+    }
+
+    fn keep(self, i: i64, reply: Channel) {
+        let old = self.s
+        send_val(reply, len(old))
+    }
+
+    fn swap(self, i: i64, reply: Channel) {
+        let old = self.s
+        self.s = "q{i}"
+        if old == self.s {
+            self.bad = self.bad + 1
+        }
+        send_val(reply, len(old) + len(self.s))
+    }
+
+    fn swap_arr(self, i: i64, reply: Channel) {
+        let old = self.xs
+        let om = self.m
+        self.xs = ["y{i}"]
+        self.m = {"k": "n{i}"}
+        send_val(reply, len(old[0]) + len(om["k"]) + self.bad)
+    }
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let k = St()
+    let r = new_channel()
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let j = i % 7
+        k.put(j, r)
+        acc = acc + receive(r)
+        k.keep(j, r)
+        acc = acc + receive(r)
+        k.swap(j, r)
+        acc = acc + receive(r)
+        k.swap_arr(j, r)
+        acc = acc + receive(r)
+        i = i + 1
+    }
+    println(to_string(acc))
+}

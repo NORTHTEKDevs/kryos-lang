@@ -1,0 +1,48 @@
+struct Sq {
+    s: i64,
+    tag: str,
+}
+
+fn mk(i: i64) -> Sq {
+    let q: Sq = Sq { s: 1, tag: "m" + to_string(i) }
+    return q
+}
+
+fn round(i: i64, mode: i64) -> i64 {
+    let mut d: Sq = Sq { s: 2, tag: "d" + to_string(i) }
+    if mode == 0 {
+        d = mk(i)
+    }
+    if mode == 1 {
+        try {
+            d = mk(i)
+        } catch err {
+            println(err)
+        }
+    }
+    if mode == 2 {
+        try {
+            println("")
+        } catch err {
+            println(err)
+        }
+    }
+    return d.s + len(d.tag)
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let mut it = 10
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mode = 1
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        tot = tot + round(i, mode)
+        i = i + 1
+    }
+    println(tot)
+}

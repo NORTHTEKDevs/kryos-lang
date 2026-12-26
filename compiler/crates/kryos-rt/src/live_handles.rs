@@ -103,6 +103,50 @@ impl LiveHandles {
         }
     }
 
+    /// Whether `id` is live and not free-pending. Never panics.
+    pub fn is_live(&self, id: usize) -> bool {
+        matches!(self.map().get(&id), Some(e) if e.pending_free.is_none())
+    }
+
+    /// Like `pin`, but `None` (instead of a panic) for a handle that is not
+    /// live.
+    pub fn try_pin<T>(&'static self, id: usize) -> Option<Pinned<T>> {
+        let addr = {
+            let mut map = self.map();
+            match map.get_mut(&id) {
+                Some(e) if e.pending_free.is_none() => {
+                    e.users += 1;
+                    e.addr
+                }
+                _ => return None,
+            }
+        };
+        Some(Pinned { table: self, id, addr, _t: PhantomData })
+    }
+
+    /// Like `free`, but a handle that is not live (already freed, or freed
+    /// by another thread meanwhile) is left alone and reported as `false`.
+    pub fn try_free(&self, id: usize, destroy: fn(usize)) -> bool {
+        let run_now = {
+            let mut map = self.map();
+            match map.get_mut(&id) {
+                Some(e) if e.pending_free.is_none() => {
+                    if e.users == 0 {
+                        map.remove(&id).map(|e| e.addr)
+                    } else {
+                        e.pending_free = Some(destroy);
+                        None
+                    }
+                }
+                _ => return false,
+            }
+        };
+        if let Some(addr) = run_now {
+            destroy(addr);
+        }
+        true
+    }
+
     fn unpin(&self, id: usize) {
         let deferred = {
             let mut map = self.map();

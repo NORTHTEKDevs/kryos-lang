@@ -1,0 +1,39 @@
+// 1.4.1 verifier round 13: overwriting an array of closures (`fs = []`,
+// `GF = []`) freed the array but not the closures in it when nothing else
+// held the array: the untyped release frees only the buffer.
+let mut GF: [fn() -> str] = []
+
+fn mkf(s: str) -> fn() -> str {
+    let q = "f" + s
+    return || q + "!"
+}
+
+fn local_clear(s: str) -> i64 {
+    let mut fs: [fn() -> str] = []
+    push(fs, mkf(s))
+    push(fs, mkf(s + "b"))
+    let n = len(fs[0]()) + len(fs[1]())
+    fs = []
+    return n + len(fs)
+}
+
+fn global_clear(s: str) -> i64 {
+    push(GF, mkf(s))
+    let n = len(GF[0]())
+    GF = []
+    return n
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        acc = acc + local_clear(s) + global_clear(s)
+        i = i + 1
+    }
+    println(to_string(acc))
+}

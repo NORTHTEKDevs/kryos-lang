@@ -4,7 +4,7 @@
 # JIT (`kryos run`), Cranelift AOT (`kryos build`) and LLVM AOT (`kryos build --release`). Per leg:
 #   value        stdout at ITERS=200 equals <row>.expect
 #   double-free  a KRYOS_FREE_DIAG=1 run prints no KRYOS-FREE-DIAG line
-#   leak         KRYOS_MEMSTATS=1 live counts (arr_new-arr_dealloc, str_new-str_dealloc) at
+#   leak         KRYOS_MEMSTATS=1 + KRYOS_ALLOC_STATS=1 live counts (arr, str, arc, box) at
 #                ITERS=200 and ITERS=400 are equal (nothing grows with the iteration count)
 #   build / nomemstats   the leg did not produce a program / its runtime never reported
 # Ratchet: tests/ownership_matrix/EXPECTED_RED.txt lists known-red `<row> <leg> <class>` lines.
@@ -15,16 +15,20 @@ prefix="${1:-}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 K="${KRYOS_BIN:-$root/compiler/target/release/kryos}"; [ -x "$K" ] || K="$root/compiler/target/release/kryos.exe"
 export KRYOS_STDLIB_DIR="${KRYOS_STDLIB_DIR:-$root/compiler/stdlib}" NO_COLOR=1
-unset KRYOS_FREE_DIAG KRYOS_MEMSTATS
+unset KRYOS_FREE_DIAG KRYOS_MEMSTATS KRYOS_ALLOC_STATS
 red_file="$root/tests/ownership_matrix/EXPECTED_RED.txt"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 python "$root/tools/ownership_matrix/gen.py" "$tmp/rows" >/dev/null || { echo "FAIL: generator"; exit 1; }
 total_rows=$(ls "$tmp/rows"/*.kry | wc -l)
 
-live() { # last [memstats] line -> "arr_live str_live"
-  grep '^\[memstats\] arr_new=' "$1" | tail -1 |
+live() { # last [memstats] line + [alloc-stats] arc/box lines -> "arr_live str_live arc_live box_live"
+  local ms arc box
+  ms=$(grep '^\[memstats\] arr_new=' "$1" | tail -1 |
     sed -E 's/.*arr_new=([0-9]+) arr_freeCALL=[0-9]+ arr_dealloc=([0-9]+).*str_new=([0-9]+) str_freeCALL=[0-9]+ str_dealloc=([0-9]+).*/\1 \2 \3 \4/' |
-    awk 'NF==4 { print $1-$2, $3-$4 }'
+    awk 'NF==4 { print $1-$2, $3-$4 }')
+  arc=$(grep '^\[alloc-stats\] arc ' "$1" | tail -1 | sed -E 's/.*live=(-?[0-9]+).*/\1/')
+  box=$(grep '^\[alloc-stats\] box ' "$1" | tail -1 | sed -E 's/.*live=(-?[0-9]+).*/\1/')
+  [ -n "$ms" ] && [ -n "$arc" ] && [ -n "$box" ] && echo "$ms $arc $box"
 }
 
 run_row() { # $1 = row file; prints one "<row> <leg> <class>" line per red result, "<row> <leg> ok" otherwise
@@ -43,11 +47,11 @@ run_row() { # $1 = row file; prints one "<row> <leg> <class>" line per red resul
     # The value is judged on a normal run: KRYOS_FREE_DIAG quarantines freed blocks, which hides a
     # use-after-free's wrong value (the freed buffer is never recycled under it).
     KRYOS_FREE_DIAG=1 runit 200 >/dev/null 2>"$w/e.$leg"
-    got=$(KRYOS_MEMSTATS=1 runit 200 2>"$w/m2.$leg" | tr -d '\r' | head -3 | paste -sd'|')
+    got=$(KRYOS_MEMSTATS=1 KRYOS_ALLOC_STATS=1 runit 200 2>"$w/m2.$leg" | tr -d '\r' | head -3 | paste -sd'|')
     local bad=0
     if [ "$got" != "$exp" ]; then echo "$row $leg value"; bad=1; fi
     if grep -q "KRYOS-FREE-DIAG" "$w/e.$leg"; then echo "$row $leg double-free"; bad=1; fi
-    KRYOS_MEMSTATS=1 runit 400 >/dev/null 2>"$w/m4.$leg"
+    KRYOS_MEMSTATS=1 KRYOS_ALLOC_STATS=1 runit 400 >/dev/null 2>"$w/m4.$leg"
     l2=$(live "$w/m2.$leg"); l4=$(live "$w/m4.$leg")
     if [ -z "$l2" ] || [ -z "$l4" ]; then echo "$row $leg nomemstats"; bad=1
     elif [ "$l2" != "$l4" ]; then echo "$row $leg leak"; bad=1; fi

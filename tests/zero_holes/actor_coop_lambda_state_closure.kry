@@ -1,0 +1,26 @@
+// 1.4.1 verifier round 40 (V40-2): a closure that writes the actor's state,
+// called from a closure literal handed to `coop_spawn` (`coop_spawn(|| f())`),
+// ran on the thread calling `coop_run` and raced the actor's handlers (lost
+// updates). The literal task is a thread body like a `spawn` block. Rejected.
+// expect-check: E0110
+
+actor A {
+    cnt: i64
+
+    fn go(self, reply: i64) {
+        let f = || {
+            cnt = cnt + 1
+        }
+        coop_spawn(|| f())
+        send(reply, 1)
+    }
+}
+
+@capabilities(all)
+fn main() {
+    let a = A()
+    let ch = chan()
+    a.go(ch)
+    let _ = recv(ch)
+    coop_run()
+}

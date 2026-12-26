@@ -1,0 +1,17 @@
+// V59-1: an any read back through a generic impl method is still any
+// expect-check: E0110
+struct Box<T> {
+    v: T,
+}
+
+impl<T> Box<T> {
+    fn get(self) -> T {
+        return self.v
+    }
+}
+
+fn main() {
+    let a: any = 4096
+    let b = Box { v: a }
+    println(len(b.get()))
+}

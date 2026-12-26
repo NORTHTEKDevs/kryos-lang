@@ -1,0 +1,59 @@
+// 1.4.1 verifier round 14: a closure called with a nested struct field
+// (`f(w.h.c)`) marked `w` partially moved, so `w` was never dropped and leaked
+// whole per call on Cranelift. A closure borrows its arguments like a named
+// function.
+struct C {
+    t: str,
+}
+struct H {
+    c: C,
+    k: str,
+}
+struct W {
+    h: H,
+    k: str,
+}
+
+fn mk(s: str) -> W {
+    return W { h: H { c: C { t: "c" + s }, k: "hk" }, k: "k" }
+}
+
+fn w_lambda(s: str) -> str {
+    let w = mk(s)
+    let f = |q: C| -> str { return q.t + "#" }
+    return f(w.h.c)
+}
+
+fn w_let(s: str) -> str {
+    let w = mk(s)
+    let f = |q: C| -> str { return q.t + "#" }
+    let r = f(w.h.c)
+    return r
+}
+
+fn w_keep(s: str) -> str {
+    let w = mk(s)
+    let f = |q: C| -> H { return H { c: q, k: "z" } }
+    let h = f(w.h.c)
+    return h.c.t
+}
+
+fn w_whole(s: str) -> str {
+    let w = mk(s)
+    let f = |q: H| -> C { return q.c }
+    return f(w.h).t
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        acc = acc + len(w_lambda(s)) + len(w_let(s)) + len(w_keep(s)) + len(w_whole(s))
+        i = i + 1
+    }
+    println(to_string(acc))
+}

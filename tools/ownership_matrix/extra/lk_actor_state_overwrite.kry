@@ -1,0 +1,73 @@
+// 1.4.1 round 11: an actor handler overwriting a struct / enum / tuple state
+// field never released the old value (LLVM also leaked the box of every
+// store), and a statement reading actor state (`self.last != "s{i}"`)
+// leaked all its temps. One field kind per mode.
+use std::chan::{Channel, new_channel, send_val, receive}
+struct In { xs: [str], t: str }
+enum E { A(str), B([str]) }
+
+actor St {
+    last: str
+    xs: [str]
+    t: (str, [str])
+    e: E
+    p: In
+    fn m1(self, s: str, reply: Channel) {
+        self.last = s
+        send_val(reply, len(self.last))
+    }
+    fn m2(self, xs: [str], reply: Channel) {
+        self.xs = xs
+        send_val(reply, len(self.xs))
+    }
+    fn m3(self, t: (str, [str]), reply: Channel) {
+        self.t = t
+        send_val(reply, len(self.t.1))
+    }
+    fn m4(self, e: E, reply: Channel) {
+        self.e = e
+        send_val(reply, 1)
+    }
+    fn m5(self, p: In, reply: Channel) {
+        self.p = p
+        send_val(reply, len(self.p.t))
+    }
+    fn m6(self, i: i64, reply: Channel) {
+        let mut bad = 0
+        if self.last != "s{i}" { bad = bad + 1 }
+        send_val(reply, bad)
+    }
+}
+
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let k = St()
+    let r = new_channel()
+    let mut acc = 0
+    let mut i = 0
+    let mut mode = 1
+    while mode <= 6 {
+    i = 0
+    while i < n {
+        if mode == 1 {
+            k.m1("s{i}", r)
+        } elif mode == 2 {
+            k.m2(["x{i}", "y{i}"], r)
+        } elif mode == 3 {
+            k.m3(("u", ["t{i}"]), r)
+        } elif mode == 4 {
+            let e = if i % 2 == 0 { E.A("e{i}") } else { E.B(["e{i}"]) }
+            k.m4(e, r)
+        } elif mode == 5 {
+            k.m5(In { xs: ["q{i}"], t: "w{i}" }, r)
+        } else {
+            k.m6(i, r)
+        }
+        acc = acc + receive(r)
+        i = i + 1
+    }
+        mode = mode + 1
+    }
+    println(to_string(acc))
+}

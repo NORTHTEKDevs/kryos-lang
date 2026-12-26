@@ -1,0 +1,57 @@
+// Leak row (1.4.1, verifier round 1 findings 1 and 2): the statement temporaries
+// of a `?` statement and of a try-body statement must be released on BOTH
+// paths. The early-exit fix released them on the Err / throw path but then
+// leaked them on the success path (3 arrays per call), and a `p + "zz"` string
+// temporary leaked on the Err path. Alternates Ok / Err and throw / no throw.
+use std::result::{Result, Ok, Err}
+fn chk(i: i64) -> Result<i64, str> {
+    if i % 2 == 0 {
+        return Err("e")
+    }
+    return Ok(1)
+}
+fn f(i: i64, p: str) -> Result<i64, str> {
+    let n = len([i, i] + [1]) + len(p + "zz") + chk(i)?
+    return Ok(n)
+}
+fn g(i: i64, p: str) -> Result<i64, str> {
+    return Ok(len(p + "zz") + chk(i)?)
+}
+fn boom(i: i64) -> i64 {
+    if i % 2 == 0 {
+        throw "b"
+    }
+    return 1
+}
+fn run(i: i64) -> i64 {
+    let mut r = 0
+    try {
+        r = len([i, i] + [1]) + boom(i)
+    } catch e {
+        r = 7
+    }
+    return r
+}
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let p = "p" + to_string(1234)
+    let mut i = 0
+    let mut tot = 0
+    while i < iters {
+        match f(i, p) {
+            Ok(v) => { tot = tot + v }
+            Err(e) => { tot = tot + 1 }
+        }
+        match g(i, p) {
+            Ok(v) => { tot = tot + v }
+            Err(e) => { tot = tot + 1 }
+        }
+        tot = tot + run(i)
+        i = i + 1
+    }
+    println(tot)
+}

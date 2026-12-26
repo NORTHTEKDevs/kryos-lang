@@ -1,0 +1,27 @@
+// expect-out: 9 | 9 | 12
+// Verifier round 29 (finding 6): `let mut h = shared In {..}; bump(&mut h)`
+// passed check and ran on JIT and Cranelift, but the LLVM build failed ("use of
+// undefined value") because the `shared` retain / release named the SSA value
+// of a local that lives in a stack slot once its address is taken.
+struct In {
+    v: i64
+}
+
+fn bump(r: &mut shared In) {
+    *r = shared In { v: 9 }
+}
+
+fn read(r: &shared In) -> i64 {
+    return (*r).v
+}
+
+fn main() {
+    let mut h = shared In { v: 1 }
+    bump(&mut h)
+    println(to_string(h.v))
+    let g = h
+    println(to_string(g.v))
+    let mut k = shared In { v: 12 }
+    println(to_string(read(&k)))
+    k = shared In { v: 3 }
+}

@@ -1,0 +1,41 @@
+// 1.4.1 verifier round 16: a struct returned by a call and matched with a
+// struct pattern (`match mkp(s) { P { t, xs } => .. }`) was never released;
+// the same value bound by `let` first was.
+struct P {
+    t: str,
+    xs: [str],
+}
+
+fn mkp(s: str) -> P {
+    return P { t: s + "p", xs: [s + "x"] }
+}
+
+fn idp(p: P) -> P {
+    return p
+}
+
+fn ret(s: str) -> str {
+    match idp(mkp(s)) {
+        P { t, xs } => { return t + xs[0] }
+    }
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        match mkp(s) {
+            P { t, xs } => { acc = acc + len(t) + len(xs) }
+        }
+        match mkp(s) {
+            P { t: t, xs: _ } => { acc = acc + len(t) }
+        }
+        acc = acc + len(ret(s))
+        i = i + 1
+    }
+    println(to_string(acc))
+}

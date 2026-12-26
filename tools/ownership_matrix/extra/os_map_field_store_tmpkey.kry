@@ -1,0 +1,44 @@
+// Verifier round 24 (crash): `m[key].f = v` with a computed key on a missing
+// entry wrote through a null entry (the default insert only ran for a plain
+// name or literal key), and so did a map reached through a struct field
+// (`o.m[k].f = v`); `m[key].f += v` evaluated the key twice.
+struct R { s: i64, w: str, xs: [i64] }
+struct O { m: map<str, R> }
+
+fn kk(c: [i64], t: str) -> str {
+    c[0] = c[0] + 1
+    return t
+}
+
+fn one(i: i64) -> i64 {
+    let mut m: map<str, R> = {}
+    m["a"] = R { s: 1, w: "x", xs: [1] }
+    let k = "z" + to_string(i)
+    m[k + "b"].s = 5
+    m[k + "b"].w = "w" + k
+    m[k + "c"].xs = [4, 5]
+    m["a" + ""].s = 7
+    let c = [0]
+    m[kk(c, "a")].s += 2
+    m[kk(c, k + "d")].s += 3
+    let mut o = O { m: {} }
+    o.m[k].s = 4
+    o.m[k + "e"].w = "v"
+    let n = m[k + "b"].s + len(m[k + "b"].w) + len(m[k + "c"].xs) + m["a"].s + m[k + "d"].s
+    return n + len(m) + c[0] * 10 + o.m[k].s + len(o.m[k + "e"].w) + len(o.m)
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut t = 0
+    let mut n = 0
+    while n < it {
+        t = t + one(n % 7)
+        n = n + 1
+    }
+    println(t)
+}

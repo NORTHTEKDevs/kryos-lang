@@ -1,0 +1,51 @@
+// expect-out: 1200 | 2002 | U200 | 3005 | F2.5
+// 1.4.1 verifier round 3 finding 3: `self` inside `impl Trait for u8` / `impl Trait for f64`
+// was an unbound type variable, so `self as i64` was rejected as a cast from a generic
+// (E0100 "cannot cast `?T23` to `i64`"). In an impl for a concrete builtin type `self` has
+// that type; the cast rule for a real generic parameter is unchanged.
+trait Num {
+    fn wide(self) -> i64
+}
+trait Sh {
+    fn sh(self) -> str
+}
+impl Num for u8 {
+    fn wide(self) -> i64 {
+        return (self as i64) + 1000
+    }
+}
+impl Num for f64 {
+    fn wide(self) -> i64 {
+        return (self as i64) + 2000
+    }
+}
+impl Num for i64 {
+    fn wide(self) -> i64 {
+        return 3000 + self
+    }
+}
+impl Sh for u8 {
+    fn sh(self) -> str {
+        return "U" + to_string(self as i64)
+    }
+}
+impl Sh for f64 {
+    fn sh(self) -> str {
+        let h: f64 = self / 2.0
+        return "F" + to_string(h)
+    }
+}
+fn m<T: Num>(x: T) -> i64 {
+    return x.wide()
+}
+fn s<T: Sh>(x: T) -> str {
+    return x.sh()
+}
+fn main() {
+    let b: u8 = 200
+    println(m(b))
+    println(m(2.75))
+    println(s(b))
+    println(m(5))
+    println(s(5.0))
+}

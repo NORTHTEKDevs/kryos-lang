@@ -1,0 +1,26 @@
+// expect-out: 6 | 2000
+// free-diag: 1
+// 1.4.1 verifier round 36 (V36-7): the V35-7 ambiguity check rejected
+// `apply(5)` in a handler even when a local `apply` shadowed both the state
+// field and the global function (a false E0110). Only a call where the field
+// is the visible binding is ambiguous.
+fn apply(x: i64) -> i64 {
+    return x * 1000
+}
+
+actor A {
+    apply: fn(str) -> str
+
+    fn go(self, reply: i64) {
+        let apply = |x: i64| x + 1
+        send(reply, apply(5))
+    }
+}
+
+fn main() {
+    let a = A()
+    let ch = chan()
+    a.go(ch)
+    println(to_string(recv(ch)))
+    println(to_string(apply(2)))
+}

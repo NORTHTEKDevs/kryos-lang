@@ -1,0 +1,56 @@
+// 1.4.1 verifier round 14: a global `str` assigned from an element read
+// (`GS = xs[0]` twice) kept one reference per repeat, and one assigned from a
+// map read (`GS = mm["k"]`) was retained twice and leaked on every store.
+let mut GS: str = ""
+let mut GA: [str] = []
+
+fn w_elem(s: str) -> str {
+    let xs = ["a" + s, "b" + s]
+    GS = xs[0]
+    GS = xs[0]
+    return GS
+}
+
+fn w_map_once(s: str) -> str {
+    let mm = {"k": "m" + s}
+    GS = mm["k"]
+    return GS
+}
+
+fn w_map_twice(s: str) -> str {
+    let mm = {"k": "n" + s}
+    GS = mm["k"]
+    GS = mm["k"]
+    return GS
+}
+
+fn w_mixed(s: str) -> str {
+    let xs = ["c" + s, "d" + s]
+    let mm = {"k": "o" + s}
+    GS = xs[0]
+    GS = xs[1]
+    GS = mm["k"]
+    return GS
+}
+
+fn w_arr(s: str) -> i64 {
+    let ma = {"k": ["q" + s]}
+    GA = ma["k"]
+    GA = ma["k"]
+    return len(GA[0])
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        acc = acc + len(w_elem(s)) + len(w_map_once(s)) + len(w_map_twice(s))
+        acc = acc + len(w_mixed(s)) + w_arr(s)
+        i = i + 1
+    }
+    println(to_string(acc) + " " + GS)
+}

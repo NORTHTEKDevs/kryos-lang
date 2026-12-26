@@ -1,0 +1,43 @@
+// 1.4.1 Task 1 regression pin: a named function returning an enum read out of
+// a map parameter must not snapshot-copy it (maps keep their shared rule).
+// The value here reaches the map that holds it, so a deep copy never ended
+// (stack overflow; examples/showcase/minilisp.kry).
+// expect-out: made | defined | looked up | #<closure>
+enum V {
+    I(i64),
+    C([str], [V], [map<str, V>]),
+}
+
+fn mk(ps: [str], body: [V], chain: [map<str, V>]) -> V {
+    return V.C(ps, body, chain)
+}
+
+fn lookup(chain: [map<str, V>], name: str) -> V {
+    let frame = chain[0]
+    return frame[name]
+}
+
+fn define(chain: [map<str, V>], name: str, val: V) {
+    let frame = chain[0]
+    frame[name] = val
+}
+
+fn show(v: V) -> str {
+    match v {
+        V.I(n) => return to_string(n),
+        V.C(p, b, e) => return "#<closure>",
+    }
+}
+
+fn main() {
+    let g: map<str, V> = {}
+    let mut chain: [map<str, V>] = []
+    chain = push(chain, g)
+    let c = mk(["x"], [V.I(1)], chain)
+    println("made")
+    define(chain, "sq", c)
+    println("defined")
+    let v = lookup(chain, "sq")
+    println("looked up")
+    println(show(v))
+}

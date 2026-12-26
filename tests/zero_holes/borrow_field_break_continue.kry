@@ -1,0 +1,137 @@
+// expect-out: x0 A0 | 0 | 0 | 0 | 0 | 0 | 0
+// Verifier round 30 (finding 1): a `break` or `continue` inside a statement
+// holding a hidden field borrow (`match ra(&p.xs) { 3 => { break } .. }`)
+// dropped the hidden `__borrow_N` slot on the jump without zeroing it, and the
+// loop statement's own end-of-statement flush dropped it again: `p.xs` was
+// freed while `p` still held it, a later read returned the next allocation's
+// contents (`A0` for `x0`) and `p`'s drop freed it a second time. Every
+// backend now keeps the field alive and frees it once.
+use std::option::{Option, Some, None}
+
+fn ra(a: &[str]) -> i64 { return len(*a) }
+fn rs(a: &str) -> i64 { return len(*a) }
+fn op(a: &[str]) -> Option<i64> { return Some(len(*a)) }
+
+struct P { xs: [str], s: str }
+
+fn mk(n: i64) -> P { return P { xs: ["x" + to_string(n), "yy", "zzz"], s: "s" + to_string(n) } }
+
+fn chk(p: P, n: i64) -> i64 {
+    let q = ["A" + to_string(n), "B" + to_string(n), "C" + to_string(n)]
+    let q2 = "Z" + to_string(n)
+    if p.xs[0] != "x" + to_string(n) { return 1000 }
+    if p.s != "s" + to_string(n) { return 1000 }
+    return len(q) + len(q2) - len(q2) - 3
+}
+
+fn show(n: i64) -> str {
+    let p = mk(n)
+    let mut i = 0
+    while true {
+        i = i + 1
+        match ra(&p.xs) {
+            3 => { break }
+            _ => { i = i + 1 }
+        }
+    }
+    let q = ["A" + to_string(n), "B" + to_string(n)]
+    return p.xs[0] + " " + q[0]
+}
+
+fn brk_match(n: i64) -> i64 {
+    let p = mk(n)
+    while true {
+        match rs(&p.s) {
+            _ => { break }
+        }
+    }
+    return chk(p, n)
+}
+
+fn cont_match(n: i64) -> i64 {
+    let p = mk(n)
+    let mut i = 0
+    while i < 3 {
+        i = i + 1
+        match ra(&p.xs) {
+            3 => { continue }
+            _ => { i = i + 1 }
+        }
+    }
+    return chk(p, n)
+}
+
+fn for_brk(n: i64) -> i64 {
+    let p = mk(n)
+    for k in [1, 2, 3] {
+        match ra(&p.xs) + k {
+            4 => { break }
+            _ => {}
+        }
+    }
+    return chk(p, n)
+}
+
+fn for_cont(n: i64) -> i64 {
+    let p = mk(n)
+    let mut t = 0
+    for k in [1, 2, 3] {
+        match ra(&p.xs) + k {
+            4 => { continue }
+            _ => { t = t + 1 }
+        }
+    }
+    return chk(p, n) + t - 2
+}
+
+fn nested_twice(n: i64) -> i64 {
+    let p = mk(n)
+    let mut o = 0
+    while o < 2 {
+        o = o + 1
+        let mut i = 0
+        while i < 5 {
+            i = i + 1
+            match rs(&p.s) + i {
+                4 => { break }
+                _ => {}
+            }
+        }
+    }
+    return chk(p, n)
+}
+
+fn while_let_brk(n: i64) -> i64 {
+    let p = mk(n)
+    while let Some(x) = op(&p.xs) {
+        if x == 3 { break }
+    }
+    return chk(p, n)
+}
+
+fn main() {
+    let out = show(0)
+    let mut a = 0
+    let mut b = 0
+    let mut c = 0
+    let mut d = 0
+    let mut e = 0
+    let mut f = 0
+    let mut n = 0
+    while n < 20 {
+        a = a + brk_match(n)
+        b = b + cont_match(n)
+        c = c + for_brk(n)
+        d = d + for_cont(n)
+        e = e + nested_twice(n)
+        f = f + while_let_brk(n)
+        n = n + 1
+    }
+    println(out)
+    println(a)
+    println(b)
+    println(c)
+    println(d)
+    println(e)
+    println(f)
+}

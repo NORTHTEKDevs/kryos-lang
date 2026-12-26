@@ -1,0 +1,41 @@
+// 1.4.1 verifier round 29 (finding 5): a store through `&mut fn(..)` never
+// released the closure the place held: `*r = *r`, `*r = *q` and `*r = fn ..`
+// leaked one closure env and its captured string per store.
+fn same(r: &mut fn(i64) -> i64) {
+    *r = *r
+}
+fn copy(r: &mut fn(i64) -> i64, q: &fn(i64) -> i64) {
+    *r = *q
+}
+fn fresh(r: &mut fn(i64) -> i64, s: str) {
+    *r = fn(x: i64) -> i64 { return x + len(s) }
+}
+fn named(r: &mut fn(i64) -> i64, g: fn(i64) -> i64) {
+    *r = g
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        let s = "c" + to_string(i % 10)
+        let k = i % 7
+        let mut f = fn(x: i64) -> i64 { return x + k + len(s) }
+        let g = fn(x: i64) -> i64 { return x * 2 + len(s) }
+        same(&mut f)
+        tot = tot + f(1)
+        copy(&mut f, &g)
+        tot = tot + f(1)
+        fresh(&mut f, s)
+        tot = tot + f(1)
+        named(&mut f, g)
+        tot = tot + f(2)
+        i = i + 1
+    }
+    println(tot)
+}

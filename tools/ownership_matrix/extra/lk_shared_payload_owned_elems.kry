@@ -1,0 +1,45 @@
+// Leak row (1.4.1 verifier round 2): a `shared` array / map payload whose elements own memory
+// leaked the elements on every backend: the arc's drop thunk gave a struct / enum / tuple element
+// kind 'i' (never freed) and freed a nested array one level deep only. Arrays of arrays, of
+// tuples, of structs and of enums, and maps of arrays, of tuples and of structs.
+struct S {
+    s: str,
+}
+enum E {
+    B(str),
+    C,
+}
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < iters {
+        let t = to_string(i)
+        let h1 = shared([["a" + t], ["b" + t]])
+        acc = acc + len(*h1)
+        let h2 = shared([("a" + t, 1)])
+        acc = acc + len(*h2)
+        let h3 = shared([S { s: "a" + t }])
+        acc = acc + len(*h3)
+        let h4 = shared([E.B("a" + t), E.C])
+        acc = acc + len(*h4)
+        let mut m5: map<str, [str]> = {}
+        m5["k"] = ["v" + t]
+        let h5 = shared(m5)
+        acc = acc + len(*h5)
+        let mut m6: map<str, (str, str)> = {}
+        m6["k"] = ("v" + t, "w" + t)
+        let h6 = shared(m6)
+        acc = acc + len(*h6)
+        let mut m7: map<i64, S> = {}
+        m7[i] = S { s: "v" + t }
+        let h7 = shared(m7)
+        acc = acc + len(*h7)
+        i = i + 1
+    }
+    println(acc)
+}

@@ -1,0 +1,39 @@
+// 1.4.1 verifier round 38 (V38-9): an alias of a handler's `self` captured by
+// a `coop_spawn` / `spawn` body lost its actor type (`me.bumpn(..)` linked a
+// bare `bumpn`). The capture travels as the actor's id, so the body sends the
+// actor a message (state reads through it stay E0110 there).
+// expect-out: 9
+
+actor A {
+    cnt: i64
+
+    fn bumpn(self, n: i64) {
+        cnt = cnt + n
+    }
+
+    fn go(self, reply: i64) {
+        let me = self
+        coop_spawn({
+            me.bumpn(2)
+        })
+        spawn {
+            me.bumpn(4)
+            send(reply, 1)
+        }
+    }
+
+    fn get(self, reply: i64) {
+        send(reply, cnt)
+    }
+}
+
+fn main() {
+    let a = A()
+    let ch = chan()
+    a.go(ch)
+    let _ = recv(ch)
+    a.bumpn(3)
+    coop_run()
+    a.get(ch)
+    println(to_string(recv(ch)))
+}

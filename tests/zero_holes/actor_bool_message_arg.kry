@@ -1,0 +1,37 @@
+// 1.4.1 verifier round 39 (V39-6): a `bool` message argument was handed to
+// the i64 mailbox unwidened: a literal failed the Cranelift verifier, and a
+// variable or comparison failed the LLVM build too.
+// expect-out: 1 | 2 | 1 | 2 | -3
+
+actor A {
+    cnt: i64
+
+    fn go(self, flag: bool, reply: i64) {
+        if flag {
+            send(reply, 1)
+        } else {
+            send(reply, 2)
+        }
+    }
+
+    fn neg(self, x: i32, reply: i64) {
+        send(reply, x as i64)
+    }
+}
+
+fn main() {
+    let a = A()
+    let ch = chan()
+    a.go(true, ch)
+    println(to_string(recv(ch)))
+    a.go(false, ch)
+    println(to_string(recv(ch)))
+    let t = len(args()) < 100
+    a.go(t, ch)
+    println(to_string(recv(ch)))
+    a.go(len(args()) > 100, ch)
+    println(to_string(recv(ch)))
+    let n: i32 = -3
+    a.neg(n, ch)
+    println(to_string(recv(ch)))
+}

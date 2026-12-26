@@ -1,0 +1,75 @@
+// expect-out: 1 | 1 | 1 | 1 | 1 | 0 | 1 | 1 | 1 | 1 | 1 | 1
+// free-diag: 1
+// 1.4.1 Task 4d: a struct coerced into a `dyn` at a call argument or as the
+// value of an `if` / `match` / block is the trait object's own copy, like
+// `let d: dyn T = p` (Task 3). On JIT / Cranelift the trait object shared
+// the struct's box, so a later write to the struct showed through it.
+struct P { n: i64, a: [i64] }
+trait Show { fn show(self) -> i64 }
+impl Show for P { fn show(self) -> i64 { return self.n * self.a[0] } }
+fn keep(d: dyn Show) -> dyn Show { return d }
+fn keep2(d: dyn Show) -> dyn Show {
+    let x = d
+    return x
+}
+fn twice(d: dyn Show) -> dyn Show { return keep(d) }
+
+struct H { p: P }
+
+fn main() {
+    let mut b = P { n: 1, a: [1] }
+    let db = keep(b)
+    b.n = 9
+    println(db.show())
+    let mut e = P { n: 1, a: [1] }
+    let de = keep(e)
+    e = P { n: 9, a: [9] }
+    println(de.show())
+    let mut a = P { n: 1, a: [1] }
+    let da = keep2(a)
+    a.a[0] = 9
+    println(da.show())
+    let mut c = P { n: 1, a: [1] }
+    let dc = twice(c)
+    c.n = 9
+    println(dc.show())
+    let mut h = H { p: P { n: 1, a: [1] } }
+    let dh = keep(h.p)
+    h.p.n = 9
+    println(dh.show())
+    let mut p = P { n: 0, a: [1] }
+    let mut bad = 0
+    for i in 0..100000 {
+        let d = keep(p)
+        p.n = i + 1
+        if d.show() != i { bad = bad + 1 }
+    }
+    println(bad)
+    let mut f = P { n: 1, a: [1] }
+    let df: dyn Show = if true { f } else { P { n: 0, a: [0] } }
+    f.n = 9
+    println(df.show())
+    let mut g = P { n: 1, a: [1] }
+    let dg: dyn Show = match 0 { 0 => g, _ => P { n: 0, a: [0] } }
+    g.n = 9
+    println(dg.show())
+    let mut k = P { n: 1, a: [1] }
+    let dk: dyn Show = { k }
+    k.n = 9
+    println(dk.show())
+    let mut u = P { n: 1, a: [1] }
+    let x = if true { u } else { P { n: 0, a: [0] } }
+    u.n = 9
+    println(x.n)
+    let r = P { n: 1, a: [1] }
+    let dr = keep(r)
+    println(dr.show())
+    let mut q = P { n: 1, a: [1] }
+    let kk = Kp { z: 0 }
+    let dq = kk.take(q)
+    q.n = 9
+    println(dq.show())
+}
+
+struct Kp { z: i64 }
+impl Kp { fn take(self, d: dyn Show) -> dyn Show { return d } }

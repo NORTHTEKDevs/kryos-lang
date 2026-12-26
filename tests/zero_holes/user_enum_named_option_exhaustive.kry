@@ -1,0 +1,46 @@
+// expect-out: 30 | 7 | 20 | 10 | 7
+// V56-1: a match covering every variant of a user enum named Option (no std
+// import, no `Some` variant) was rejected E0112 "missing variant `Some`":
+// exhaustiveness used std's fixed {None, Some} set instead of the declaration.
+
+struct P {
+    s: str,
+    n: i64,
+}
+
+enum Option {
+    Val(P),
+    Nada,
+    None,
+}
+
+enum V {
+    Z,
+    Some(P),
+}
+
+fn ov(o: Option) -> i64 {
+    return match o {
+        Option.Val(p) => p.n + len(p.s),
+        Option.Nada => 20,
+        Option.None => 30,
+    }
+}
+
+fn vv(v: V) -> i64 {
+    return match v {
+        V.Z => 10,
+        V.Some(p) => p.n + len(p.s),
+    }
+}
+
+fn main() {
+    let p = P { s: "ab", n: 5 }
+    println(ov(None))
+    println(vv(Some(p)))
+    println(ov(Nada))
+    let (z, k) = (Z, 0)
+    println(vv(z) + k)
+    let q = P { s: "cd", n: 5 }
+    println(ov(Val(q)))
+}

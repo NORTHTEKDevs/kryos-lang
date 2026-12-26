@@ -1,0 +1,35 @@
+// expect-check: E0507
+// The `file_read` value is bound before the block, so only the call charge can reject it.
+// 1.4.1: the qualified handlers are not order-dependent. B1.go (declared second, never
+// forwards) and A1.go (declared first, calls its argument): handing A1.go `file_read`
+// inside `deny!(fs:read)` is rejected, also when a call to B1.go with the same value
+// sits outside the block.
+fn rd() -> str {
+    return file_read("x")
+}
+actor A1 {
+    n: i64
+
+    fn go(self, f: fn() -> str) {
+        println(f())
+    }
+}
+actor B1 {
+    n: i64
+
+    fn go(self, f: fn() -> str) {
+        println("b")
+    }
+}
+@capabilities(fs:read)
+fn main() {
+    let a = A1()
+    let b = B1()
+    b.go(rd)
+    let g: fn() -> str = rd
+    deny!(fs:read) {
+        b.go(g)
+        a.go(g)
+        sleep(200)
+    }
+}

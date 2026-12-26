@@ -1,0 +1,73 @@
+// 1.4.1 round 11 (finding 9): a struct-typed field replaced through an
+// array element or a nested index (`a[0].q = v`, `a[0][0].q = v`,
+// `mm["a"]["p"].q = v`, `s.items[0].q = v`, a global array) is owned by the
+// element's box: the replaced value was never released (one whole `Q` per
+// store).
+struct Q {
+    t: str,
+    ys: [str],
+}
+struct P {
+    q: Q,
+    name: str,
+}
+struct S {
+    items: [P],
+}
+let mut GP: [P] = []
+fn mkq(s: str) -> Q {
+    return Q { t: "t" + s, ys: ["y" + s] }
+}
+fn run(mode: i64, s: str) -> i64 {
+    if mode == 1 {
+        let mut a: [P] = [P { q: mkq(s), name: "n" }]
+        a[0].q = mkq("z" + s)
+        return len(a[0].q.t)
+    } elif mode == 2 {
+        let mut a: [[P]] = [[P { q: mkq(s), name: "n" }]]
+        a[0][0].q = mkq("z" + s)
+        return len(a[0][0].q.t)
+    } elif mode == 3 {
+        let mut mm: map<str, map<str, P>> = {"a": {"p": P { q: mkq(s), name: "n" }}}
+        mm["a"]["p"].q = mkq("z" + s)
+        return len(mm["a"]["p"].q.t)
+    } elif mode == 4 {
+        let mut st = S { items: [P { q: mkq(s), name: "n" }] }
+        st.items[0].q = mkq("z" + s)
+        return len(st.items[0].q.t)
+    } elif mode == 5 {
+        if len(GP) == 0 {
+            GP = push(GP, P { q: mkq(s), name: "g" })
+        }
+        GP[0].q = mkq("z" + s)
+        return len(GP[0].q.t)
+    } elif mode == 6 {
+        // the old value read before the store stays valid
+        let mut a: [P] = [P { q: mkq(s), name: "n" }]
+        let keep = a[0].q
+        a[0].q = mkq("z" + s)
+        let q2 = Q { t: "w", ys: [] }
+        a[0].q = q2
+        return len(keep.t) + len(a[0].q.t) + len(q2.t)
+    } elif mode == 7 {
+        let mut m: map<str, [P]> = {"k": [P { q: mkq(s), name: "n" }]}
+        m["k"][0].q = mkq("z" + s)
+        return len(m["k"][0].q.t)
+    }
+    return 0
+}
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut mode = 1
+    while mode <= 7 {
+        let mut i = 0
+        while i < n {
+            acc = acc + run(mode, to_string(i % 7))
+            i = i + 1
+        }
+        mode = mode + 1
+    }
+    println(to_string(acc))
+}

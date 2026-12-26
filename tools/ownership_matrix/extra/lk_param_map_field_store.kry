@@ -1,0 +1,56 @@
+// Leak row (1.4.1 verifier round 4 finding 2): an index store into a MAP field of a struct
+// PARAMETER or `self` (`s.m[1] = v`, `self.m["k"] = v`, `self.m["k"] = "lit"`) leaked the map and
+// everything in it on all backends. Cause: the parameter's entry copy (`__kryos_pcopy_S`) rebuilt
+// the struct with `S { m: v.m }`, and a struct literal retained a map FIELD read that the read
+// had already retained. The same literal written by hand (`S { m: s.m }`, `T { m: s.m, n: 1 }`)
+// leaked the same way. Writes through the map stay visible to the caller (map values are shared).
+struct S {
+    m: map<i64, str>,
+}
+struct T {
+    m: map<i64, str>,
+    n: i64,
+}
+struct K {
+    m: map<str, str>,
+    a: [str],
+}
+impl K {
+    fn mset(self, v: str) {
+        self.m["k"] = v
+    }
+    fn mset_lit(self) {
+        self.m["k"] = "lit"
+    }
+}
+fn put(s: S, v: str) {
+    s.m[1] = v
+}
+fn cp(s: S) -> T {
+    return T { m: s.m, n: 1 }
+}
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < iters {
+        let s = S { m: {} }
+        put(s, "v" + to_string(i % 10))
+        acc = acc + len(s.m[1])
+        let s2 = S { m: s.m }
+        let t = cp(s)
+        acc = acc + len(s2.m) + len(t.m) + t.n
+        let k = K { m: {}, a: ["z"] }
+        k.mset("w" + to_string(i % 10))
+        k.mset("x" + to_string(i % 10))
+        acc = acc + len(k.m["k"])
+        k.mset_lit()
+        acc = acc + len(k.m["k"]) + len(k.a)
+        i = i + 1
+    }
+    println(acc)
+}

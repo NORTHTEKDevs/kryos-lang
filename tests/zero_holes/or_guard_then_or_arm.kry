@@ -1,0 +1,27 @@
+// 1.4.1 verifier round 39 (V39-4): a guarded or-arm of variants followed by
+// the same or-arm unguarded panicked "no arm matched" on JIT and Cranelift
+// and failed to build on LLVM (duplicate switch case) when the guard was false.
+// expect-out: 2 | 2 | 5 | 1 | 1
+
+enum Shape {
+    Circle(i64),
+    Dot,
+    Line,
+}
+
+fn classify(s: Shape, g: bool) -> i64 {
+    match s {
+        Dot | Line if g => return 1
+        Dot | Line => return 2
+        Circle(r) => return r
+    }
+}
+
+fn main() {
+    let g = len(args()) > 100
+    println(to_string(classify(Shape.Dot, g)))
+    println(to_string(classify(Shape.Line, g)))
+    println(to_string(classify(Shape.Circle(5), g)))
+    println(to_string(classify(Shape.Dot, !g)))
+    println(to_string(classify(Shape.Line, !g)))
+}

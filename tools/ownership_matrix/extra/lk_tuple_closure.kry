@@ -1,0 +1,28 @@
+// Leak row (1.4.1, verifier finding 4): a tuple holding a closure was never released (all
+// backends), in an enum payload and as a plain local: 1 arc + 1 str per value. A closure element
+// is owned like any other element.
+enum H {
+    T((fn(i64) -> i64, str)),
+    N,
+}
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut i = 0
+    let mut acc = 0
+    while i < iters {
+        let k = i
+        let h = H.T((|x| x + k, "s" + to_string(i)))
+        let t = (|x: i64| x + 1, "t" + to_string(i))
+        acc = acc + len(t.1)
+        acc = acc + match h {
+            H.T(p) => len(p.1),
+            H.N => 0,
+        }
+        i = i + 1
+    }
+    println(acc)
+}

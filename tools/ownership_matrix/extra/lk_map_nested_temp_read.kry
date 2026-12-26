@@ -1,0 +1,38 @@
+// 1.4.1 round 8: nested reads through a map held only by a call result (mk()["a"]["p"])
+// and element reads out of a map value (mw["w"][0]) are owned and released once.
+struct T {
+    tags: [str]
+}
+
+fn mk(s: str) -> map<str, map<str, str>> {
+    let mut inner: map<str, str> = {}
+    inner["p"] = "v" + s
+    let mut m: map<str, map<str, str>> = {}
+    m["a"] = inner
+    return m
+}
+
+fn mka(s: str) -> map<str, [T]> {
+    let mut m: map<str, [T]> = {}
+    m["w"] = [T { tags: ["t" + s, "u"] }]
+    return m
+}
+
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut total = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i)
+        let v = mk(s)["a"]["p"]
+        total = total + len(v)
+        total = total + len(mka(s)["w"][0].tags)
+        let mw = mka(s)
+        let e = mw["w"][0]
+        total = total + len(e.tags[0])
+        total = total + len(mw["w"][0].tags[1])
+        i = i + 1
+    }
+    println(total)
+}

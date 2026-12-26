@@ -1,0 +1,32 @@
+// expect-out: Red | 10 | Blue | 20
+// free-diag: 1
+// 1.4.1 verifier round 36 (V36-9): on the LLVM backend an enum actor-message
+// parameter reached the handler as the address of its message box, read as
+// the tag (`Color.Red` matched as `Blue`, printed garbage). The dispatch now
+// loads the enum out of the box and releases the box.
+enum Color {
+    Red,
+    Blue,
+}
+
+actor A {
+    n: i64
+
+    fn go(self, c: Color, reply: i64) {
+        println(to_string(c))
+        let t = match c {
+            Color.Red => 10,
+            Color.Blue => 20,
+        }
+        send(reply, t)
+    }
+}
+
+fn main() {
+    let a = A()
+    let ch = chan()
+    a.go(Color.Red, ch)
+    println(to_string(recv(ch)))
+    a.go(Color.Blue, ch)
+    println(to_string(recv(ch)))
+}

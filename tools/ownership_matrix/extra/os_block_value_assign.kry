@@ -1,0 +1,56 @@
+// 1.4.1 verifier round 41 (V41-5): assigning a block value (`h.q = { mkq(i) }`,
+// `h.t = { mkt(i) }`, `lq = { .. }`) to a struct field or a local shared the
+// block's fresh result into the slot, leaking one value per store on every
+// backend. The block now assigns its tail value itself.
+struct Q {
+    s: str,
+    xs: [i64],
+}
+
+struct H {
+    q: Q,
+    t: (str, [i64]),
+}
+
+fn mkq(i: i64) -> Q {
+    return Q { s: "q" + to_string(i), xs: [i] }
+}
+
+fn mkt(i: i64) -> (str, [i64]) {
+    return ("t" + to_string(i), [i, i])
+}
+
+fn round(i: i64) -> i64 {
+    let keep = Q { s: "keep", xs: [1, 2] }
+    let mut h = H { q: Q { s: "a", xs: [0] }, t: ("b", [0]) }
+    h.q = { mkq(i) }
+    h.t = {
+        let k = i + 1
+        mkt(k)
+    }
+    let mut lq = Q { s: "l", xs: [] }
+    lq = {
+        let q = mkq(i * 2)
+        q
+    }
+    let mut lt = ("x", [0])
+    lt = { mkt(i) }
+    h.q = { keep }
+    return len(h.q.s) + len(h.q.xs) + len(h.t.0) + len(h.t.1) + len(lq.s) + len(lt.1) + len(keep.s)
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let mut it = 10
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        tot = tot + round(i)
+        i = i + 1
+    }
+    println(tot)
+}

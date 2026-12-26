@@ -1,0 +1,16 @@
+// V61-1: an any key stored into a struct's map field through a parameter
+// expect-check: E0110
+struct P {
+    m: map<str, i64>,
+}
+fn put(p: P, a: any) {
+    p.m[a] = 2
+}
+fn main() {
+    let a: any = 4096
+    let p = P { m: {"x": 1} }
+    put(p, a)
+    for kk in keys(p.m) {
+        println(len(kk))
+    }
+}

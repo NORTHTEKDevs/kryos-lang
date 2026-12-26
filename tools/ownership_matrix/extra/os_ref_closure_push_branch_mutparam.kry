@@ -1,0 +1,53 @@
+// 1.4.1 verifier round 33 (findings 5 and 6): a callee pushing a branch
+// value of its closure parameters (`push(GA, if c { h } else { g })`) kept
+// the branch temporary's own retain and never released it, and a callee
+// taking `&mut` of its closure parameter (`setf(&mut g)`) leaked a closure
+// on every call.
+let mut GA: [fn(i64) -> i64] = []
+
+fn setf(r: &mut fn(i64) -> i64) {
+    *r = |x: i64| x * 100
+}
+fn b2(g: fn(i64) -> i64, h: fn(i64) -> i64) -> i64 {
+    GA = push(GA, if len(GA) > 100 { h } else { g })
+    return 1
+}
+fn cb(g: fn(i64) -> i64) -> i64 {
+    setf(&mut g)
+    return g(1)
+}
+fn b7(g: fn(i64) -> i64, c: bool) -> i64 {
+    let mut xs: [fn(i64) -> i64] = []
+    xs = push(xs, match c { true => g, false => |x: i64| x })
+    xs = push(xs, if c { g } else { |x: i64| x + 3 })
+    return len(xs)
+}
+
+fn round(i: i64) -> i64 {
+    let d = "d" + to_string(i * 7919)
+    let g = |x: i64| x + len(d)
+    let h = |x: i64| x + 1
+    let r = b2(g, h) + cb(g) + b7(g, i % 2 == 0)
+    let mut v = 0
+    for f in GA {
+        v = v + f(1000)
+    }
+    GA = []
+    return r + v - len(d)
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        tot = tot + round(i)
+        i = i + 1
+    }
+    println(tot)
+}

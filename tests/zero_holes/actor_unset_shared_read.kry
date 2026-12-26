@@ -1,0 +1,23 @@
+// expect-rc: 98
+// expect-err: shared value that was never set
+// Verifier round 27: an actor's state is zero-initialized, so a `shared` field that
+// was never assigned is a null handle; reading through it (`self.h.v`) segfaulted on
+// every backend. It panics now, like a call through a null function value.
+use std::chan::{Channel, new_channel, send_val, receive}
+struct In { v: i64 }
+
+actor A {
+    h: shared In,
+    n: i64
+
+    fn go(self, reply: Channel) {
+        send_val(reply, self.h.v + self.n)
+    }
+}
+
+fn main() {
+    let ac = A()
+    let reply = new_channel()
+    ac.go(reply)
+    println(to_string(receive(reply)))
+}

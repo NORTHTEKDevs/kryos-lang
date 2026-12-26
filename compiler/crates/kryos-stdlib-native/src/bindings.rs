@@ -80,10 +80,10 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Crypto: SHA-256 / SHA-512 / random_bytes — handle-based wrappers
+// Crypto: SHA-256 / SHA-512 / random_bytes - handle-based wrappers
 // ---------------------------------------------------------------------------
 
-/// `sha256(s: str) -> str` — hex-encoded SHA-256 digest of the input string.
+/// `sha256(s: str) -> str` - hex-encoded SHA-256 digest of the input string.
 #[cfg(feature = "crypto")]
 #[no_mangle]
 pub extern "C" fn kryos_sha256_ks(input_handle: i64) -> i64 {
@@ -96,7 +96,7 @@ pub extern "C" fn kryos_sha256_ks(input_handle: i64) -> i64 {
     str_to_handle(&hex_encode(&out))
 }
 
-/// `sha512(s: str) -> str` — hex-encoded SHA-512 digest.
+/// `sha512(s: str) -> str` - hex-encoded SHA-512 digest.
 #[cfg(feature = "crypto")]
 #[no_mangle]
 pub extern "C" fn kryos_sha512_ks(input_handle: i64) -> i64 {
@@ -109,7 +109,7 @@ pub extern "C" fn kryos_sha512_ks(input_handle: i64) -> i64 {
     str_to_handle(&hex_encode(&out))
 }
 
-/// `random_bytes(n: i64) -> str` — n cryptographically-secure random bytes, hex-encoded.
+/// `random_bytes(n: i64) -> str` - n cryptographically-secure random bytes, hex-encoded.
 #[cfg(feature = "crypto")]
 #[no_mangle]
 pub extern "C" fn kryos_random_bytes_ks(n: i64) -> i64 {
@@ -129,7 +129,7 @@ pub extern "C" fn kryos_random_bytes_ks(n: i64) -> i64 {
 // Regex: handle-based wrappers + helpers
 // ---------------------------------------------------------------------------
 
-/// `regex_new(pattern: str) -> i64` — opaque handle (regex pointer cast to i64).
+/// `regex_new(pattern: str) -> i64` - opaque handle (regex pointer cast to i64).
 /// Returns 0 if the pattern is invalid.
 #[no_mangle]
 pub extern "C" fn kryos_regex_new_ks(pattern_handle: i64) -> i64 {
@@ -153,7 +153,7 @@ pub extern "C" fn kryos_regex_is_match_ks(re_handle: i64, text_handle: i64) -> i
     }
 }
 
-/// `regex_find(re: i64, text: str) -> str` — first match, empty string if none.
+/// `regex_find(re: i64, text: str) -> str` - first match, empty string if none.
 #[no_mangle]
 pub extern "C" fn kryos_regex_find_ks(re_handle: i64, text_handle: i64) -> i64 {
     if re_handle == 0 {
@@ -167,7 +167,7 @@ pub extern "C" fn kryos_regex_find_ks(re_handle: i64, text_handle: i64) -> i64 {
     }
 }
 
-/// `regex_find_pos(re: i64, text: str, from: i64) -> i64` — start byte offset of the
+/// `regex_find_pos(re: i64, text: str, from: i64) -> i64` - start byte offset of the
 /// next match in `text` at or after `from`, or -1 if no match. Out-of-range `from`
 /// returns -1.
 #[no_mangle]
@@ -187,7 +187,7 @@ pub extern "C" fn kryos_regex_find_pos_ks(re_handle: i64, text_handle: i64, from
     }
 }
 
-/// `regex_find_end(re: i64, text: str, from: i64) -> i64` — end byte offset of the
+/// `regex_find_end(re: i64, text: str, from: i64) -> i64` - end byte offset of the
 /// next match in `text` at or after `from`, or -1 if no match.
 #[no_mangle]
 pub extern "C" fn kryos_regex_find_end_ks(re_handle: i64, text_handle: i64, from: i64) -> i64 {
@@ -224,7 +224,7 @@ pub extern "C" fn kryos_regex_replace_all_ks(
     str_to_handle(&result)
 }
 
-/// `regex_drop(re: i64)` — frees the compiled regex.
+/// `regex_drop(re: i64)` - frees the compiled regex.
 #[no_mangle]
 pub extern "C" fn kryos_regex_drop_ks(re_handle: i64) {
     if re_handle == 0 {
@@ -234,7 +234,7 @@ pub extern "C" fn kryos_regex_drop_ks(re_handle: i64) {
 }
 
 // ---------------------------------------------------------------------------
-// HTTP / HTTPS request — universal client built on stdlib + (optionally) rustls
+// HTTP / HTTPS request - universal client built on stdlib + (optionally) rustls
 // ---------------------------------------------------------------------------
 
 /// Parse a URL into (scheme, host, port, path). Defaults to http://.
@@ -273,7 +273,8 @@ fn parse_url(url: &str) -> (String, String, u16, String) {
     )
 }
 
-fn split_status_headers_body(buf: &[u8]) -> (i64, String, Vec<u8>) {
+/// Status, header text and the byte offset where the body starts.
+fn split_status_headers_body(buf: &[u8]) -> (i64, String, usize) {
     // Find end-of-headers.
     let hdr_end = buf
         .windows(4)
@@ -298,12 +299,7 @@ fn split_status_headers_body(buf: &[u8]) -> (i64, String, Vec<u8>) {
             headers.push('\n');
         }
     }
-    let body = if hdr_end <= buf.len() {
-        buf[hdr_end..].to_vec()
-    } else {
-        Vec::new()
-    };
-    (status, headers, body)
+    (status, headers, hdr_end.min(buf.len()))
 }
 
 fn build_request(method: &str, host: &str, path: &str, headers: &str, body: &str) -> Vec<u8> {
@@ -398,13 +394,25 @@ pub extern "C" fn kryos_http_request_ks(
         None => return crate::json::kryos_json_null(),
     };
 
-    let (status, hdrs, body_bytes) = split_status_headers_body(&buf);
-    let body_str = kryos_rt::string::utf8_or_panic(&body_bytes).to_owned();
+    // The body moves from the receive buffer into its JSON node: the bytes
+    // after the head are shifted down in place and validated, never copied.
+    // Before (1.4.1 verifier round 4) the body was copied three times (a
+    // `to_vec`, a `to_owned`, a Kryos string the JSON node copied again and
+    // nobody freed): ~5x the body at peak, plus a body-sized leak per call.
+    let (status, hdrs, body_at) = split_status_headers_body(&buf);
+    let mut body = buf;
+    body.drain(..body_at);
+    // The read loop's doubling left up to 2x the body reserved; a shrink is
+    // normally done in place by the allocator.
+    body.shrink_to_fit();
+    kryos_rt::string::utf8_or_panic(&body);
+    // SAFETY: validated as UTF-8 on the line above (it panics otherwise).
+    let body_str = unsafe { String::from_utf8_unchecked(body) };
 
     // Build JSON: { status: int, headers: str, body: str }
     let status_node = crate::json::kryos_json_number(status as f64);
-    let headers_node = crate::json::kryos_json_string(str_to_handle(&hdrs));
-    let body_node = crate::json::kryos_json_string(str_to_handle(&body_str));
+    let headers_node = crate::json::json_string_owned(hdrs);
+    let body_node = crate::json::json_string_owned(body_str);
 
     let keys_handle = build_str_array(&["status", "headers", "body"]);
     let vals_handle = build_i64_array(&[status_node, headers_node, body_node]);
@@ -416,7 +424,7 @@ pub extern "C" fn kryos_http_request_ks(
     obj
 }
 
-/// `https_get(url: str) -> str` — body only, empty on failure. Convenience.
+/// `https_get(url: str) -> str` - body only, empty on failure. Convenience.
 #[no_mangle]
 pub extern "C" fn kryos_https_get_ks(url_handle: i64) -> i64 {
     let url = unsafe { handle_to_str(url_handle) };
@@ -444,16 +452,75 @@ fn do_http_request(
     request: &[u8],
     timeout: std::time::Duration,
 ) -> Option<Vec<u8>> {
-    use std::io::{Read, Write};
+    use std::io::Write;
     let addr = format!("{host}:{port}");
     let sock_addr = addr.to_socket_addrs().ok()?.next()?;
     let mut stream = std::net::TcpStream::connect_timeout(&sock_addr, timeout).ok()?;
     stream.set_read_timeout(Some(timeout)).ok();
     stream.set_write_timeout(Some(timeout)).ok();
     stream.write_all(request).ok()?;
+    read_response_capped(&mut stream, Some(std::time::Instant::now() + timeout))
+}
+
+/// The most bytes one HTTP response may carry (head and body).
+pub(crate) const HTTP_RESPONSE_MAX: usize = 256 << 20;
+
+/// Read a response to its end, failing (`None`) past `HTTP_RESPONSE_MAX`
+/// bytes or after `deadline` (1.4.1: `read_to_end` had no total size or time
+/// cap, so a hostile server could exhaust the client's memory, or keep it
+/// waiting forever by trickling one byte per read timeout).
+pub(crate) fn read_response_capped(
+    r: &mut impl std::io::Read,
+    deadline: Option<std::time::Instant>,
+) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).ok()?;
-    Some(buf)
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        if deadline.is_some_and(|d| std::time::Instant::now() > d) {
+            return None;
+        }
+        let n = match r.read(&mut chunk) {
+            Ok(0) => return Some(buf),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        if buf.len() + n > HTTP_RESPONSE_MAX {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+#[cfg(test)]
+mod response_cap_tests {
+    use super::*;
+
+    /// An endless response that never allocates more than one chunk itself.
+    struct Endless;
+    impl std::io::Read for Endless {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            b.fill(b'x');
+            Ok(b.len())
+        }
+    }
+
+    #[test]
+    fn an_endless_response_stops_at_the_cap() {
+        assert!(read_response_capped(&mut Endless, None).is_none());
+    }
+
+    #[test]
+    fn an_endless_response_stops_at_the_deadline() {
+        let d = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        assert!(read_response_capped(&mut Endless, Some(d)).is_none());
+    }
+
+    #[test]
+    fn a_small_response_is_read_whole() {
+        let mut r: &[u8] = b"HTTP/1.1 200 OK\r\n\r\nhi";
+        assert_eq!(read_response_capped(&mut r, None).as_deref(), Some(&b"HTTP/1.1 200 OK\r\n\r\nhi"[..]));
+    }
 }
 
 #[cfg(all(feature = "tls", not(feature = "http2")))]
@@ -476,7 +543,7 @@ fn do_https_request(
 ) -> Option<Vec<u8>> {
     use rustls::pki_types::ServerName;
     use rustls::{ClientConfig, ClientConnection, StreamOwned};
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::sync::Arc;
 
     ensure_crypto_provider();
@@ -498,16 +565,14 @@ fn do_https_request(
     let conn = ClientConnection::new(cfg, server_name).ok()?;
     let mut tls = StreamOwned::new(conn, tcp);
     tls.write_all(request).ok()?;
-    let mut buf = Vec::new();
-    tls.read_to_end(&mut buf).ok()?;
-    Some(buf)
+    read_response_capped(&mut tls, Some(std::time::Instant::now() + timeout))
 }
 
 // ---------------------------------------------------------------------------
 // Helpers: build KryosArray<str> / KryosArray<i64> from Rust slices.
 //
 // These wrap kryos_rt::array primitives. We deliberately don't depend on the
-// exact layout — instead we reuse json.rs's array builders by going through
+// exact layout - instead we reuse json.rs's array builders by going through
 // json_array (which takes a KryosArray<i64> handle). For string keys we need a
 // KryosArray<str> built via array push.
 // ---------------------------------------------------------------------------
@@ -534,7 +599,7 @@ fn build_i64_array(items: &[i64]) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// WASM v0.4 web builtins — native shims
+// WASM v0.4 web builtins - native shims
 //
 // Under the WASM backend these are host imports satisfied by the JS runner.
 // Under cranelift/LLVM (native), they're best-effort fallbacks: dom/canvas
@@ -584,10 +649,10 @@ pub extern "C" fn kryos_fetch_text_ks(url: i64) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// SHA-1 (legacy) + Base64 — needed for WebSocket handshakes and binary I/O.
+// SHA-1 (legacy) + Base64 - needed for WebSocket handshakes and binary I/O.
 // ---------------------------------------------------------------------------
 
-/// `sha1_hex(s: str) -> str` — hex-encoded SHA-1 digest of the input string.
+/// `sha1_hex(s: str) -> str` - hex-encoded SHA-1 digest of the input string.
 #[cfg(feature = "crypto")]
 #[no_mangle]
 pub extern "C" fn kryos_sha1_hex_ks(input_handle: i64) -> i64 {
@@ -600,7 +665,7 @@ pub extern "C" fn kryos_sha1_hex_ks(input_handle: i64) -> i64 {
     str_to_handle(&hex_encode(&out))
 }
 
-/// `sha1_base64(s: str) -> str` — base64-encoded SHA-1 digest (WebSocket handshake).
+/// `sha1_base64(s: str) -> str` - base64-encoded SHA-1 digest (WebSocket handshake).
 #[cfg(feature = "crypto")]
 #[no_mangle]
 pub extern "C" fn kryos_sha1_base64_ks(input_handle: i64) -> i64 {
@@ -670,7 +735,7 @@ fn base64_decode(input: &str) -> Vec<u8> {
     out
 }
 
-/// `base64_encode(s: str) -> str` — encode the raw bytes of `s` as base64.
+/// `base64_encode(s: str) -> str` - encode the raw bytes of `s` as base64.
 #[no_mangle]
 pub extern "C" fn kryos_base64_encode_ks(input_handle: i64) -> i64 {
     let raw = unsafe { handle_to_raw(input_handle) };
@@ -691,7 +756,7 @@ pub extern "C" fn kryos_base64_encode_ks(input_handle: i64) -> i64 {
     str_to_handle(&base64_encode(&bytes))
 }
 
-/// `base64_decode(s: str) -> str` — decode base64 back to a (possibly binary) string.
+/// `base64_decode(s: str) -> str` - decode base64 back to a (possibly binary) string.
 /// Note: non-UTF8 byte sequences are passed through via UTF-8 lossy conversion.
 #[no_mangle]
 pub extern "C" fn kryos_base64_decode_ks(input_handle: i64) -> i64 {
@@ -708,7 +773,7 @@ pub extern "C" fn kryos_base64_decode_ks(input_handle: i64) -> i64 {
 // Byte primitives: `chr` and `byte_at` (for binary protocols implemented in Kryos)
 // ---------------------------------------------------------------------------
 
-/// `chr(n: i64) -> str` — returns a 1-codepoint string containing the byte
+/// `chr(n: i64) -> str` - returns a 1-codepoint string containing the byte
 /// value `n & 0xff`. We use U+0000..U+00FF (latin-1) so a round trip through
 /// `byte_at` recovers the original byte.
 #[no_mangle]
@@ -719,7 +784,7 @@ pub extern "C" fn kryos_chr_ks(n: i64) -> i64 {
     str_to_handle(&s)
 }
 
-/// `byte_at(s: str, idx: i64) -> i64` — returns the i-th unit of `s`.
+/// `byte_at(s: str, idx: i64) -> i64` - returns the i-th unit of `s`.
 ///
 /// A unit is one Unicode codepoint (its full scalar value, matching
 /// `char_code` and the documented "CODEPOINT of the i-th CHARACTER" contract;
@@ -746,10 +811,10 @@ pub extern "C" fn kryos_byte_at_ks(input_handle: i64, idx: i64) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// HTTP/2 client — reqwest-backed, ALPN h2 with HTTP/1.1 fallback (Gap C)
+// HTTP/2 client - reqwest-backed, ALPN h2 with HTTP/1.1 fallback (Gap C)
 // ---------------------------------------------------------------------------
 
-/// `http2_get(url: str) -> str` — GET request, returns body. Empty string on error.
+/// `http2_get(url: str) -> str` - GET request, returns body. Empty string on error.
 #[no_mangle]
 pub extern "C" fn kryos_http2_get_ks(url_handle: i64) -> i64 {
     let url = unsafe { handle_to_str(url_handle) };
@@ -757,7 +822,7 @@ pub extern "C" fn kryos_http2_get_ks(url_handle: i64) -> i64 {
     str_to_handle(&result)
 }
 
-/// `http2_post(url: str, body: str) -> str` — POST with body, returns response body.
+/// `http2_post(url: str, body: str) -> str` - POST with body, returns response body.
 #[no_mangle]
 pub extern "C" fn kryos_http2_post_ks(url_handle: i64, body_handle: i64) -> i64 {
     let url = unsafe { handle_to_str(url_handle) };
@@ -785,7 +850,7 @@ pub extern "C" fn kryos_http2_request_ks(
 }
 
 // ---------------------------------------------------------------------------
-// Crypto: HMAC / Ed25519 / PBKDF2 — handle-based wrappers (ring-backed)
+// Crypto: HMAC / Ed25519 / PBKDF2 - handle-based wrappers (ring-backed)
 // ---------------------------------------------------------------------------
 
 /// Decode a hex string into bytes. Returns None on odd length / bad digit.
@@ -810,7 +875,7 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// `hmac_sha256(key: str, data: str) -> str` — hex-encoded HMAC-SHA256 tag.
+/// `hmac_sha256(key: str, data: str) -> str` - hex-encoded HMAC-SHA256 tag.
 #[cfg(feature = "crypto")]
 #[no_mangle]
 pub extern "C" fn kryos_hmac_sha256_ks(key_handle: i64, data_handle: i64) -> i64 {
@@ -821,7 +886,7 @@ pub extern "C" fn kryos_hmac_sha256_ks(key_handle: i64, data_handle: i64) -> i64
     str_to_handle(&hex_encode(tag.as_ref()))
 }
 
-/// `ed25519_generate() -> str` — hex-encoded PKCS#8 v2 keypair document.
+/// `ed25519_generate() -> str` - hex-encoded PKCS#8 v2 keypair document.
 /// Empty string on RNG failure.
 #[cfg(feature = "crypto")]
 #[no_mangle]
@@ -833,7 +898,7 @@ pub extern "C" fn kryos_ed25519_generate_ks() -> i64 {
     }
 }
 
-/// `ed25519_public(pkcs8_hex: str) -> str` — hex of the 32-byte public key.
+/// `ed25519_public(pkcs8_hex: str) -> str` - hex of the 32-byte public key.
 #[cfg(feature = "crypto")]
 #[no_mangle]
 pub extern "C" fn kryos_ed25519_public_ks(pkcs8_handle: i64) -> i64 {
@@ -848,7 +913,7 @@ pub extern "C" fn kryos_ed25519_public_ks(pkcs8_handle: i64) -> i64 {
     }
 }
 
-/// `ed25519_sign(pkcs8_hex: str, msg: str) -> str` — hex of the 64-byte signature.
+/// `ed25519_sign(pkcs8_hex: str, msg: str) -> str` - hex of the 64-byte signature.
 #[cfg(feature = "crypto")]
 #[no_mangle]
 pub extern "C" fn kryos_ed25519_sign_ks(pkcs8_handle: i64, msg_handle: i64) -> i64 {
@@ -863,7 +928,7 @@ pub extern "C" fn kryos_ed25519_sign_ks(pkcs8_handle: i64, msg_handle: i64) -> i
     }
 }
 
-/// `ed25519_verify(pub_hex: str, msg: str, sig_hex: str) -> i64` — 1 valid, 0 not.
+/// `ed25519_verify(pub_hex: str, msg: str, sig_hex: str) -> i64` - 1 valid, 0 not.
 #[cfg(feature = "crypto")]
 #[no_mangle]
 pub extern "C" fn kryos_ed25519_verify_ks(pub_handle: i64, msg_handle: i64, sig_handle: i64) -> i64 {
@@ -880,7 +945,7 @@ pub extern "C" fn kryos_ed25519_verify_ks(pub_handle: i64, msg_handle: i64, sig_
     }
 }
 
-/// `pbkdf2_sha256(password: str, salt_hex: str, iters: i64) -> str` — hex of
+/// `pbkdf2_sha256(password: str, salt_hex: str, iters: i64) -> str` - hex of
 /// the 32-byte derived key. Iterations clamped to [1_000, 10_000_000].
 #[cfg(feature = "crypto")]
 #[no_mangle]
@@ -905,7 +970,7 @@ pub extern "C" fn kryos_pbkdf2_sha256_ks(pw_handle: i64, salt_handle: i64, iters
     str_to_handle(&hex_encode(&out))
 }
 
-/// `hex_to_base64url(hex: str) -> str` — re-encode hex-encoded bytes as
+/// `hex_to_base64url(hex: str) -> str` - re-encode hex-encoded bytes as
 /// unpadded base64url (RFC 4648 §5). Empty string on malformed hex.
 /// Binary-safe bridge for JWT/DKIM signatures (Kryos strings are UTF-8, so
 /// raw signature bytes travel as hex and re-encode here).
@@ -932,7 +997,7 @@ pub extern "C" fn kryos_hex_to_b64url_ks(hex_handle: i64) -> i64 {
     str_to_handle(&out)
 }
 
-/// `base64url_to_hex(b64url: str) -> str` — decode unpadded base64url to
+/// `base64url_to_hex(b64url: str) -> str` - decode unpadded base64url to
 /// hex-encoded bytes. Empty string on malformed input.
 #[cfg(feature = "crypto")]
 #[no_mangle]

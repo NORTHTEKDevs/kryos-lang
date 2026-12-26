@@ -1,0 +1,30 @@
+// 1.4.1 verifier round 42 (V42-3): a free generic's type parameter named like
+// a real struct (`fn f<U>` beside `struct U`). Monomorphizing the generic
+// struct `Bx<X> { x: X, u: U }` inside f's instance resolved the field `u: U`
+// through f's binding instead of the struct: JIT/Cranelift read mistyped
+// memory (printed 7), LLVM failed to build. Field types are now resolved in
+// the struct's own scope.
+// expect-out: 9 | 9
+struct U {
+    a: i64,
+    b: str,
+}
+
+struct Bx<X> {
+    x: X,
+    u: U,
+}
+
+fn mku(k: i64) -> U {
+    return U { a: k, b: "u" + to_string(k) }
+}
+
+fn f<U>(v: U) -> i64 {
+    let b = Bx { x: v, u: mku(7) }
+    return b.u.a + len(b.u.b)
+}
+
+fn main() {
+    println(to_string(f(5)))
+    println(to_string(f("s")))
+}

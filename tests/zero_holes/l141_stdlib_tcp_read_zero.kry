@@ -1,0 +1,19 @@
+// expect-out: read0 0
+// 1.4.1: `TcpStream.read(0)` asks for "up to 0 bytes", which is "" -- the same
+// as `File.read(0)` and `read_stdin(0)` (l141_stdlib_read_zero). It handed a
+// null 0-byte buffer to the native receive instead. Loopback only: the
+// client connects to a listener on 127.0.0.1 and reads before anything is
+// sent, so no byte can arrive and the result never depends on timing.
+use std::net::{bind, connect}
+
+@capabilities(net)
+fn main() {
+    let ln = bind("127.0.0.1", 47913)
+    let c = connect("127.0.0.1", 47913)
+    try {
+        let s = c.read(0)
+        println("read0 " + to_string(len(s)))
+    } catch e {
+        println(e)
+    }
+}

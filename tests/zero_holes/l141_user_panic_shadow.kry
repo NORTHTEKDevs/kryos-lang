@@ -1,0 +1,17 @@
+// expect-out: 9 | 7
+// 1.4.1: a program function named `panic` returns, so its arm is a value arm.
+fn panic(s: str) -> i64 {
+    return 9
+}
+fn main() {
+    let v = match 0 {
+        0 => panic("z"),
+        _ => 7,
+    }
+    println(v)
+    let w = match 1 {
+        0 => panic("z"),
+        _ => 7,
+    }
+    println(w)
+}

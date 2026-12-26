@@ -1,0 +1,46 @@
+// 1.4.1 verifier round 39 (V39-1): a generic impl method first instantiated
+// while an actor handler was being lowered took the handler's actor context,
+// so its own `self` (a struct) was turned into an actor id: a segfault when
+// passed on (`peek(self)`), an internal error on a field read (`self.v`).
+// expect-out: 42 | 9 | 5 | 7
+
+struct Wrap<T> {
+    v: T,
+}
+
+fn peek<T>(w: Wrap<T>) -> T {
+    return w.v
+}
+
+impl<T> Wrap<T> {
+    fn via(self: Wrap<T>) -> T {
+        return peek(self)
+    }
+
+    fn get(self: Wrap<T>) -> T {
+        return self.v
+    }
+}
+
+actor A {
+    cnt: i64
+
+    fn go(self, reply: i64) {
+        let w = Wrap { v: 41 }
+        let s = Wrap { v: "abcdefgh" }
+        send(reply, w.via() + 1)
+        send(reply, len(s.get()) + 1)
+    }
+}
+
+fn main() {
+    let a = A()
+    let ch = chan()
+    a.go(ch)
+    println(to_string(recv(ch)))
+    println(to_string(recv(ch)))
+    let w2 = Wrap { v: 5 }
+    println(to_string(w2.via()))
+    let w3 = Wrap { v: "1234567" }
+    println(to_string(len(w3.get())))
+}

@@ -1,0 +1,50 @@
+use std::option::{Option, Some, None}
+use std::result::{Result, Ok, Err}
+
+enum Color {
+    Red,
+    Blue,
+}
+
+struct P {
+    name: str,
+    xs: [i64],
+}
+
+enum Msg {
+    Txt(str),
+    Arr([i64]),
+    Pt(P),
+    Nest(Color),
+    Nil,
+}
+
+fn go(m: Msg, reply: i64) {
+        let t = match m {
+            Msg.Txt(s) => len(s),
+            Msg.Arr(xs) => len(xs),
+            Msg.Pt(p) => len(p.name),
+            Msg.Nest(k) => 7,
+            Msg.Nil => 9,
+        }
+        send(reply, t)
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let mut it = 10
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let ch = chan()
+    let mut sum = 0
+    let mut i = 0
+    while i < it {
+        let v0 = Msg.Nest(Color.Blue)
+        go(v0, ch)
+        sum = sum + recv(ch)
+        i = i + 1
+    }
+    println(sum)
+}

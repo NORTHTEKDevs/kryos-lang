@@ -1,0 +1,34 @@
+// expect-out: 3005 | 4007 | 12
+// 1.4.1 verifier round 3 finding 4: a trait method named like a builtin (`len`, `abs`)
+// implemented for i64 was checked as that builtin, with no `self` bound: E0102
+// "undefined variable `self`" in the impl body. The body's `self` is bound now; the
+// call-site rule is unchanged (method syntax on a builtin receiver with a same-named
+// builtin stays E0107, see docs/19-language-reference.md), so the method is reached
+// through a type parameter, and `len(s)` is still the builtin.
+trait Num {
+    fn len(self) -> i64
+}
+trait Ab {
+    fn abs(self) -> i64
+}
+impl Num for i64 {
+    fn len(self) -> i64 {
+        return 3000 + self
+    }
+}
+impl Ab for i64 {
+    fn abs(self) -> i64 {
+        return 4000 + self
+    }
+}
+fn m<T: Num>(x: T) -> i64 {
+    return x.len()
+}
+fn a<T: Ab>(x: T) -> i64 {
+    return x.abs()
+}
+fn main() {
+    println(m(5))
+    println(a(7))
+    println(len("hello") + len([1, 2, 3, 4, 5, 6, 7]))
+}

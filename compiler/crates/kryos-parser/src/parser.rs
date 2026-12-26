@@ -1429,7 +1429,13 @@ impl Parser {
         self.rec_depth += 1;
         let lbrace = self.expect(TokenKind::LBrace);
         let start = lbrace.span;
+        // V49-8: inside a block a struct literal is unambiguous again; the
+        // flag a `match` / `if` / `for` head set must not reach its statements
+        // (`match { let b = Bx { v: 7 }  b.v } { .. }` was E0102 on `Bx`).
+        let prev_no_struct = self.no_struct_literal;
+        self.no_struct_literal = false;
         let stmts = self.parse_block_stmts();
+        self.no_struct_literal = prev_no_struct;
         let rbrace = self.expect(TokenKind::RBrace);
         self.rec_depth -= 1;
         self.nest_depth -= 1;
@@ -2558,7 +2564,7 @@ impl Parser {
                 }
                 seen_lbracket_chain = true;
                 self.advance();
-                let index = self.parse_expr();
+                let index = self.parse_expr_delimited();
                 let rbracket = self.expect(TokenKind::RBracket);
                 let start = lhs.span();
                 lhs = Expr::IndexAccess {
@@ -3012,16 +3018,23 @@ impl Parser {
                 }
 
                 // Consume alternating interp blocks and string parts.
+                // The span runs to the last token of the string, so a range
+                // test on it (a match arm's variant mask, V37-1) covers the
+                // interpolated expressions.
+                let mut end_span = start_span;
                 while self.check(TokenKind::InterpStart) {
                     self.advance(); // consume InterpStart '{'
                     let expr = self.parse_expr();
+                    end_span = expr.span();
                     parts.push(StringPart::Expr(Box::new(expr)));
                     if self.check(TokenKind::InterpEnd) {
+                        end_span = self.peek().span;
                         self.advance(); // consume InterpEnd '}'
                     }
                     // Next StringPart (text after interpolation).
                     if self.check(TokenKind::StringPart) {
                         let text = self.peek().text.clone();
+                        end_span = self.peek().span;
                         self.advance();
                         if !text.is_empty() {
                             parts.push(StringPart::Literal(text));
@@ -3031,7 +3044,7 @@ impl Parser {
 
                 Expr::InterpolatedString {
                     parts,
-                    span: start_span,
+                    span: start_span.merge(end_span),
                 }
             }
             TokenKind::Char => {
@@ -3693,7 +3706,7 @@ impl Parser {
         let mut elements = Vec::new();
 
         while !self.check(TokenKind::RBracket) && !self.at_end() {
-            elements.push(self.parse_expr());
+            elements.push(self.parse_expr_delimited());
             if !self.check(TokenKind::RBracket) {
                 self.expect(TokenKind::Comma);
             }
@@ -3717,7 +3730,7 @@ impl Parser {
             };
         }
 
-        let first = self.parse_expr();
+        let first = self.parse_expr_delimited();
 
         if self.check(TokenKind::Comma) {
             // Tuple literal
@@ -3726,7 +3739,7 @@ impl Parser {
                 if self.check(TokenKind::RParen) {
                     break;
                 }
-                elements.push(self.parse_expr());
+                elements.push(self.parse_expr_delimited());
             }
             let rparen = self.expect(TokenKind::RParen);
             Expr::TupleLiteral {
@@ -3759,7 +3772,17 @@ impl Parser {
     fn parse_map_or_block_expr(&mut self) -> Expr {
         let lbrace = self.expect(TokenKind::LBrace);
         let start = lbrace.span;
+        // V49-8: past the `{` a struct literal is unambiguous again; the flag
+        // a `match` / `if` / `while` head set must not reach the block's
+        // statements (`match { let b = Bx { v: 7 }  b.v } { .. }` was E0102).
+        let prev_no_struct = self.no_struct_literal;
+        self.no_struct_literal = false;
+        let e = self.parse_map_or_block_body(start);
+        self.no_struct_literal = prev_no_struct;
+        e
+    }
 
+    fn parse_map_or_block_body(&mut self, start: Span) -> Expr {
         // Empty map/block
         if self.check(TokenKind::RBrace) {
             let rbrace = self.expect(TokenKind::RBrace);
@@ -3846,10 +3869,22 @@ impl Parser {
         }
     }
 
+    /// An expression inside `( )` or `[ ]`. The closing delimiter ends it, so
+    /// a struct literal is unambiguous there again even inside an `if` /
+    /// `while` / `for` / `match` head (1.4.1 verifier round 50, V50-5:
+    /// `if gv(Bx { v: 5 }) == 5 {` and `for b in [Bx { v: 1 }] {` were E0009).
+    fn parse_expr_delimited(&mut self) -> Expr {
+        let prev_no_struct = self.no_struct_literal;
+        self.no_struct_literal = false;
+        let e = self.parse_expr();
+        self.no_struct_literal = prev_no_struct;
+        e
+    }
+
     fn parse_arg_list(&mut self) -> Vec<Expr> {
         let mut args = Vec::new();
         while !self.check(TokenKind::RParen) && !self.at_end() {
-            args.push(self.parse_expr());
+            args.push(self.parse_expr_delimited());
             if !self.check(TokenKind::RParen) {
                 self.expect(TokenKind::Comma);
             }

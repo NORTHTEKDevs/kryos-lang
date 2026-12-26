@@ -1,0 +1,118 @@
+// 1.4.1 round 11 (finding 2): a field two levels below a call result
+// (`mkr(s).p.q`) stored into a map / array element, a field or a global:
+// the call result was kept (its alias walk gave up at the store) and leaked
+// whole on every store. `junk()` reuses freed memory after the store, so a
+// premature free shows as a wrong value (each mismatch adds 1000000).
+use std::option::{Option, Some, None}
+struct Q {
+    t: str,
+    ys: [str],
+}
+struct P {
+    q: Q,
+    name: str,
+}
+struct R {
+    p: P,
+}
+struct H {
+    q: Q,
+    k: i64,
+}
+let mut GQ: Q = Q { t: "g", ys: ["g"] }
+fn chk(a: str, b: str) -> i64 {
+    if a == b {
+        return 0
+    }
+    return 1000000
+}
+fn mkq(s: str) -> Q {
+    return Q { t: "t" + s, ys: ["y" + s, "z" + s] }
+}
+fn mkr(s: str) -> R {
+    return R { p: P { q: mkq(s), name: "n" + s } }
+}
+fn junk() -> i64 {
+    let a = mkr("ZZZZZZ")
+    let b = mkr("WWWWWW")
+    return chk(a.p.q.t, "tZZZZZZ") + chk(b.p.q.ys[1], "zWWWWWW")
+}
+fn run(mode: i64, s: str) -> i64 {
+    let mut acc = 0
+    if mode == 1 {
+        let mut m: map<str, Q> = {}
+        m["k"] = mkr(s).p.q
+        acc = acc + junk()
+        acc = acc + chk(m["k"].t, "t" + s) + chk(m["k"].ys[1], "z" + s)
+    } elif mode == 2 {
+        let mut a: [Q] = [mkq("o")]
+        a[0] = mkr(s).p.q
+        acc = acc + junk()
+        acc = acc + chk(a[0].t, "t" + s) + chk(a[0].ys[1], "z" + s)
+    } elif mode == 3 {
+        let mut h = H { q: mkq("o"), k: 1 }
+        h.q = mkr(s).p.q
+        acc = acc + junk()
+        acc = acc + chk(h.q.t, "t" + s) + chk(h.q.ys[1], "z" + s)
+    } elif mode == 4 {
+        GQ = mkr(s).p.q
+        acc = acc + junk()
+        acc = acc + chk(GQ.t, "t" + s) + chk(GQ.ys[1], "z" + s)
+    } elif mode == 5 {
+        let mut a: [Q] = []
+        a = push(a, mkr(s).p.q)
+        acc = acc + junk()
+        acc = acc + chk(a[0].t, "t" + s) + chk(a[0].ys[1], "z" + s)
+    } elif mode == 6 {
+        let h = H { q: mkr(s).p.q, k: 2 }
+        let o = Some(mkr(s).p.q)
+        let tp = (mkr(s).p.q, 3)
+        acc = acc + junk()
+        acc = acc + chk(h.q.t, "t" + s) + chk(tp.0.ys[1], "z" + s)
+        match o {
+            Some(q) => {
+                acc = acc + chk(q.ys[0], "y" + s)
+            }
+            None() => {
+                acc = acc + 7000000
+            }
+        }
+    } elif mode == 7 {
+        let a = [mkr(s).p.q, mkr(s).p.q]
+        let m = {"a": mkr(s).p.q}
+        acc = acc + junk()
+        acc = acc + chk(a[1].t, "t" + s) + chk(m["a"].ys[1], "z" + s)
+    } elif mode == 8 {
+        let mut m: map<str, Q> = {"k": mkq("o")}
+        m["k"] = mkr(s).p.q
+        m["j"] = mkr(s).p.q
+        let mut a: [Q] = [mkq("o"), mkq("p")]
+        a[1] = mkr(s).p.q
+        acc = acc + junk()
+        acc = acc + chk(m["k"].t, "t" + s) + chk(m["j"].ys[1], "z" + s) + chk(a[1].ys[0], "y" + s) + chk(a[0].t, "to")
+    } elif mode == 9 {
+        let mut h = H { q: mkq("o"), k: 1 }
+        let mut hs: [H] = [H { q: mkq("o"), k: 1 }]
+        let mut mh: map<str, H> = {"a": H { q: mkq("o"), k: 1 }}
+        hs[0].q = mkr(s).p.q
+        mh["a"].q = mkr(s).p.q
+        acc = acc + junk()
+        acc = acc + chk(hs[0].q.t, "t" + s) + chk(mh["a"].q.ys[1], "z" + s)
+    }
+    return acc
+}
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut mode = 1
+    while mode <= 9 {
+        let mut i = 0
+        while i < n {
+            acc = acc + run(mode, to_string(i % 7))
+            i = i + 1
+        }
+        mode = mode + 1
+    }
+    println(to_string(acc))
+}

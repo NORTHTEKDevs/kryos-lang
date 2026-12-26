@@ -1,0 +1,72 @@
+// expect-out: abc | abc | abc | abc | 16
+// 1.4.1 verifier round 50 (V50-2): a generic struct literal whose param only
+// an empty field mentions (`OA { xs: [] }`, fixed by a later push, or
+// `OB { o: None() }`, fixed by a later field store), or whose empty field is
+// nested (`[[]]`, `([], 1)`) beside the field that does fix it, bound `T` to
+// i64: the LLVM build read the struct payload back as an i64 (empty strings,
+// 0) and leaked it.
+use std::result::{Result, Ok, Err}
+use std::option::{Option, Some, None}
+
+struct P {
+    s: str,
+    n: i64,
+}
+
+struct OA<T> {
+    xs: [T],
+}
+
+struct OB<T> {
+    o: Option<T>,
+}
+
+struct NN<T> {
+    xss: [[T]],
+    r: Result<T, i64>,
+}
+
+struct TT<T> {
+    t: ([T], i64),
+    r: Result<T, i64>,
+}
+
+fn f_only<T>(v: T) -> T {
+    let mut g = OA { xs: [] }
+    g.xs.push(v)
+    return g.xs[0]
+}
+
+fn f_none<T>(v: T) -> T {
+    let mut g = OB { o: None() }
+    g.o = Some(v)
+    return match g.o {
+        Some(x) => x,
+        None() => v,
+    }
+}
+
+fn f_nn<T>(v: T) -> T {
+    let g = NN { xss: [[]], r: Ok(v) }
+    return match g.r {
+        Ok(e) => e,
+        Err(n) => v,
+    }
+}
+
+fn f_tt<T>(v: T) -> T {
+    let g = TT { t: ([], 1), r: Ok(v) }
+    return match g.r {
+        Ok(e) => e,
+        Err(n) => v,
+    }
+}
+
+fn main() {
+    let p = P { s: "abc", n: 4 }
+    println(f_only(p).s)
+    println(f_none(p).s)
+    println(f_nn(p).s)
+    println(f_tt(p).s)
+    println(f_only(p).n + f_none(p).n + f_nn(p).n + f_tt(p).n)
+}

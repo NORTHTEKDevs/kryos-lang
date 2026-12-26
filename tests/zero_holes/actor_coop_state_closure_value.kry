@@ -1,0 +1,45 @@
+// 1.4.1 verifier round 39 (V39-2): a closure VALUE that writes the actor's
+// state through `self` was accepted by `coop_spawn(f)` and ran on the thread
+// calling `coop_run`, racing the actor's handlers (lost updates). The thread
+// rule now treats state reached through `self` as shared, and a function
+// value handed to `coop_spawn` like a closure used in a `spawn` body.
+// expect-check: E0110
+
+actor A {
+    cnt: i64
+
+    fn bumpn(self, n: i64) {
+        let mut i = 0
+        while i < n {
+            cnt = cnt + 1
+            i = i + 1
+        }
+    }
+
+    fn go(self, reply: i64) {
+        let f = || {
+            let mut i = 0
+            while i < 1000 {
+                self.cnt = self.cnt + 1
+                i = i + 1
+            }
+        }
+        coop_spawn(f)
+        send(reply, 1)
+    }
+
+    fn get(self, reply: i64) {
+        send(reply, cnt)
+    }
+}
+
+fn main() {
+    let a = A()
+    let ch = chan()
+    a.go(ch)
+    let _ = recv(ch)
+    a.bumpn(1000)
+    coop_run()
+    a.get(ch)
+    println(to_string(recv(ch)))
+}

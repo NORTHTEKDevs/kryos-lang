@@ -1,0 +1,11 @@
+// expect-check: E0110
+// Verifier round 27: `(*r)[0] = 9` through `&mut [i64]` stored into the copy `*r`
+// gives, so the write was silently lost. Write the whole value through `*r`.
+fn wa(r: &mut [i64]) {
+    (*r)[0] = 9
+}
+fn main() {
+    let mut xs = [1, 2, 3]
+    wa(&mut xs)
+    println(to_string(xs[0]))
+}

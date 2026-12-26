@@ -1,0 +1,43 @@
+// Verifier round 26 (leak): in an actor handler, `self.p = if c { self.m["a"] }
+// else { self.p }` (or a fresh struct in the other arm) left the join slot
+// unowned: `self.m["a"]` was not seen as a named place, so its arm was a
+// borrowed tail and the other arm's value was never dropped.
+use std::chan::{Channel, new_channel, send_val, receive}
+
+struct R { s: i64, w: str, xs: [i64] }
+
+actor B {
+    p: R
+    m: map<str, R>
+    fn init(self) {
+        self.p = R { s: 1, w: "pp", xs: [1, 2] }
+        self.m["a"] = R { s: 1, w: "ma", xs: [3] }
+    }
+    fn go(self, k: str, i: i64, reply: Channel) {
+        self.p = if i % 2 == 0 { self.m["a"] } else { self.p }
+        let n1 = len(self.p.w)
+        self.p = if i % 3 == 0 { self.m["a"] } else { R { s: 0, w: "n" + k, xs: [] } }
+        self.m[k] = if i % 2 == 0 { self.p } else { self.m["a"] }
+        send_val(reply, n1 + len(self.p.w) + len(self.m))
+    }
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let b = B()
+    b.init()
+    let reply = new_channel()
+    let mut t = 0
+    let mut i = 0
+    while i < it {
+        b.go("k" + to_string(i % 3), i, reply)
+        t = t + receive(reply)
+        i = i + 1
+    }
+    println(t)
+}

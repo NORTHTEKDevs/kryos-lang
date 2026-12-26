@@ -1,0 +1,30 @@
+// Verifier round 26 (leak): `m[k] = if c { p } else { m["a"] }` shared the
+// named arm into the join slot but borrowed the map-read arm, so nothing
+// dropped the slot and the named arm's reference leaked (one struct per run).
+struct R { s: i64, w: str, xs: [i64] }
+
+fn one(i: i64) -> i64 {
+    let c = i % 2 == 0
+    let p = R { s: 1, w: "pp" + to_string(i), xs: [1, 2] }
+    let mut m: map<str, R> = {"a": R { s: 1, w: "ma", xs: [3] }}
+    m["z"] = if c { p } else { m["a"] }
+    m["y"] = if c { m["a"] } else { p }
+    m["x"] = if c { m["nope"] } else { p }
+    let x = if c { m["q"] } else { m["a"] }
+    return len(m["z"].w) + len(m["y"].w) + len(m["x"].w) + len(x.w)
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut t = 0
+    let mut n = 0
+    while n < it {
+        t = t + one(n % 4)
+        n = n + 1
+    }
+    println(t)
+}

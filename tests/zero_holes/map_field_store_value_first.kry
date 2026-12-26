@@ -1,0 +1,57 @@
+// expect-out: simple 0 computed 0 | nested simple 0 nested computed 0 | G 1 1 3 | G2 0 | d1 len 1 n 3 mi 0 s 0 | d2 len 1 n 0 mi 1 s 4 | d3 len 1 n 3 mi 0 s 0
+// free-diag: 1
+// Verifier round 27: in `m[k].f = v` the missing-entry fill ran before the value.
+// A value that removed the entry (`G["a"].n = dela()`) left the store a null entry
+// (segfault on every backend, also when the entry existed), and a value reading
+// the map saw the inserted default (`m["a"].n = len(m)` stored 1, while
+// `m[id("a")].n = len(m)` stored 0). The value is evaluated first, then the fill.
+struct In { s: i64 }
+struct R { m: map<str, In>, n: i64 }
+
+let mut G: map<str, R> = {}
+
+fn id(k: str) -> str { return k }
+fn wipe() -> i64 {
+    G = {}
+    return 3
+}
+fn cnt() -> i64 { return len(G) }
+fn dela() -> i64 {
+    map_delete(G, "a")
+    return 3
+}
+fn deli() -> i64 {
+    map_delete(G["a"].m, "i")
+    return 4
+}
+fn show(tag: str) {
+    println(tag + " len " + to_string(len(G)) + " n " + to_string(G["a"].n) + " mi " + to_string(len(G["a"].m)) + " s " + to_string(G["a"].m["i"].s))
+}
+
+fn main() {
+    let mut m1: map<str, R> = {}
+    m1["a"].n = len(m1)
+    let mut m2: map<str, R> = {}
+    m2[id("a")].n = len(m2)
+    let mut m3: map<str, R> = {}
+    m3["a"].m["i"].s = len(m3) * 10 + len(m3["a"].m)
+    let mut m4: map<str, R> = {}
+    m4[id("a")].m[id("i")].s = len(m4) * 10 + len(m4["a"].m)
+    println("simple " + to_string(m1["a"].n) + " computed " + to_string(m2["a"].n))
+    println("nested simple " + to_string(m3["a"].m["i"].s) + " nested computed " + to_string(m4["a"].m["i"].s))
+    G["a"].m["i"].s = wipe()
+    println("G " + to_string(len(G)) + " " + to_string(len(G["a"].m)) + " " + to_string(G["a"].m["i"].s))
+    G = {}
+    G["b"].n = cnt()
+    println("G2 " + to_string(G["b"].n))
+    G = {}
+    G["a"].n = dela()
+    show("d1")
+    G = {}
+    G["a"].m["i"].s = deli()
+    show("d2")
+    G = {}
+    G["a"] = R { m: {}, n: 1 }
+    G["a"].n = dela()
+    show("d3")
+}

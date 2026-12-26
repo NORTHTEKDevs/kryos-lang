@@ -1,0 +1,32 @@
+// expect-out: v0 | v1 | v2 | ok
+// 1.4.1 verifier round 18: a scalar-alias field lets a generic getter's
+// receiver drop, but an alias that shares its name with the struct's type
+// parameter (`type T = i64` beside `struct Bx<T>`) must not: `v: T` is the
+// parameter, so for `Bx<str>` the getter returns a heap value out of `self`.
+type T = i64
+
+struct Bx<T> {
+    v: T,
+    tag: str,
+}
+
+impl<T> Bx<T> {
+    fn get(self) -> T {
+        return self.v
+    }
+}
+
+fn main() {
+    let mut i = 0
+    let mut out: [str] = []
+    while i < 3 {
+        let b: Bx<str> = Bx { v: "v" + to_string(i), tag: "t" }
+        let g = b.get()
+        out = push(out, g)
+        i = i + 1
+    }
+    for s in out {
+        println(s)
+    }
+    println("ok")
+}

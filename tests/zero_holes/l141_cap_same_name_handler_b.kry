@@ -1,0 +1,31 @@
+// expect-check: E0507
+// 1.4.1: P.go and Q.go share a name; the capability checker charges them per actor
+// (actor_qualify.rs). A `file_read` function value handed to the handler that calls it,
+// inside `deny!(fs:read)`, stays rejected whichever same-named handler is declared first.
+fn rd() -> str {
+    return file_read("secret.txt")
+}
+actor Q {
+    n: i64
+
+    fn go(k: i64, f: fn() -> str) {
+        println(to_string(k))
+    }
+}
+actor P {
+    n: i64
+
+    fn go(self, f: fn() -> str) {
+        println(f())
+    }
+}
+@capabilities(fs:read)
+fn main() {
+    let p = P()
+    let q = Q()
+    deny!(fs:read) {
+        p.go(rd)
+        sleep(200)
+    }
+    q.go(1, rd)
+}

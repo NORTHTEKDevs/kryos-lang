@@ -1,0 +1,32 @@
+// expect-out: via: safe
+// 1.4.1 control for l141_cap_actor_same_name_forward.kry: the same two-actor forward
+// with distinct handler names is accepted and runs.
+fn safe() -> str {
+    return "safe"
+}
+actor A1 {
+    n: i64
+
+    fn fwd(self, b: B1, f: fn() -> str) {
+        b.go(f)
+    }
+}
+actor B1 {
+    n: i64
+
+    fn go(self, f: fn() -> str) {
+        println("via: " + via(f))
+    }
+}
+@capabilities(fs:read)
+fn main() {
+    let a = A1()
+    let b = B1()
+    deny!(fs:read) {
+        a.fwd(b, safe)
+        sleep(200)
+    }
+}
+fn via(f: fn() -> str) -> str {
+    return f()
+}

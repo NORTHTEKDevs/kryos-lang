@@ -1,0 +1,31 @@
+// expect-out: 7 | 3
+// Verifier round 28 (finding 6): an enum variant named like an actor (`enum E {
+// A(str) }` beside `actor A`) passed `kryos check`, but the lowering typed `A()`
+// as the enum, so `ac.go(..)` called a missing function `go` and the build failed
+// on every backend. The actor wins, as in the type checker.
+use std::chan::{Channel, new_channel, send_val, receive}
+
+enum E {
+    A(str),
+    B(i64),
+}
+
+actor A {
+    n: i64
+
+    fn go(self, mode: i64, reply: Channel) {
+        send_val(reply, mode + 4)
+    }
+}
+
+fn main() {
+    let ac = A()
+    let reply = new_channel()
+    ac.go(3, reply)
+    println(to_string(receive(reply)))
+    let e = E.A("abc")
+    match e {
+        E.A(s) => println(to_string(len(s))),
+        E.B(n) => println(to_string(n)),
+    }
+}

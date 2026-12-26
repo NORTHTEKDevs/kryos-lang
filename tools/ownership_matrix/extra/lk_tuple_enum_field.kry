@@ -1,0 +1,30 @@
+// Leak row (1.4.1, verifier finding 3): a struct field that is a tuple holding an enum element
+// leaks the old value on overwrite (all backends). Control with (str, i64) was flat.
+enum F {
+    B(str),
+    C,
+}
+struct W {
+    t: (F, i64),
+}
+fn flen(f: F) -> i64 {
+    return match f {
+        F.B(s) => len(s),
+        F.C => 0,
+    }
+}
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut w = W { t: (F.C, 0) }
+    let mut i = 0
+    while i < iters {
+        w.t = (F.B("c" + to_string(i)), i)
+        i = i + 1
+    }
+    println(w.t.1)
+    println(flen(w.t.0))
+}

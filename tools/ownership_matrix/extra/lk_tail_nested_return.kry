@@ -1,0 +1,78 @@
+// 1.4.1 verifier round 16: a function whose body ends in a value expression
+// (a tail `match`) lowered that tail with no statement frame, so a `return`
+// nested in it (inside a struct-pattern match in an arm) did not release the
+// tail's temporaries: `olen(gn(mkp(s)))` leaked a whole `P` per call.
+use std::option::{Option, Some, None}
+
+struct P {
+    t: str,
+    xs: [str],
+}
+
+fn mkp(s: str) -> P {
+    return P { t: s + "p", xs: [s + "x"] }
+}
+
+fn idp(p: P) -> P {
+    return p
+}
+
+fn gn(p: P) -> str {
+    return p.t
+}
+
+fn olen(s: str) -> Option<i64> {
+    if len(s) > 0 {
+        return Some(len(s))
+    }
+    return None()
+}
+
+fn named(s: str) -> str {
+    match olen(gn(mkp(s))) {
+        Some(n) => {
+            let q = mkp(s)
+            match q {
+                P { t, xs } => { return t + xs[0] }
+            }
+        }
+        None() => { return "" }
+    }
+}
+
+fn called(s: str) -> str {
+    match olen(gn(mkp(s))) {
+        Some(n) => {
+            match idp(mkp(s)) {
+                P { t, xs } => { return t + xs[0] }
+            }
+        }
+        None() => { return "" }
+    }
+}
+
+fn wrapped(s: str) -> P {
+    match olen(gn(mkp(s))) {
+        Some(n) => {
+            match Some(idp(mkp(s))) {
+                Some(p) => { return p }
+                None() => { return mkp("z") }
+            }
+        }
+        None() => { return mkp("n") }
+    }
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        acc = acc + len(named(s)) + len(called(s)) + len(wrapped(s).t)
+        i = i + 1
+    }
+    println(to_string(acc))
+}

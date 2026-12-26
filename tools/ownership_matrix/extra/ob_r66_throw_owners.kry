@@ -1,0 +1,155 @@
+// 1.4.1 verifier round 66: values live at a call that throws out of a
+// function with no `try`. V66-1 (LLVM): a field stored into a struct local
+// before the throw (the cleanup slot named the old field). V66-2: a `shared`
+// temp already released after an earlier call of the statement. V66-3: a
+// struct-literal temp. V66-4: a computed map-literal key. V66-5: a tuple /
+// closure / shared call result. V66-6: a generic call whose `[]` argument
+// decided `T` before the default (`pickfirst([], "d" + s)` returned a freed
+// string).
+struct In {
+    tag: str,
+    xs: [i64],
+}
+
+struct W {
+    inner: In,
+    n: i64,
+}
+
+fn mk(i: i64) -> In {
+    return In { tag: "t" + to_string(i % 10), xs: [i, 2, 3] }
+}
+
+fn h(k: i64) -> i64 {
+    if k >= 0 {
+        throw "c" + to_string(k % 10)
+    }
+    return k
+}
+
+fn two(a: i64, b: i64) -> i64 {
+    return a + b
+}
+
+fn tst(q: In, k: i64) -> i64 {
+    return h(k) + len(q.xs)
+}
+
+fn tm(m: map<str, str>, k: i64) -> i64 {
+    return h(k) + len(m)
+}
+
+fn tsh(s: shared In, k: i64) -> i64 {
+    return h(k) + len((*s).tag)
+}
+
+fn idt(t: (str, [i64])) -> (str, [i64]) {
+    return t
+}
+
+fn idf(f: fn(i64) -> i64) -> fn(i64) -> i64 {
+    return f
+}
+
+fn idsh(s: shared In) -> shared In {
+    return s
+}
+
+fn pickfirst<T>(xs: [T], dflt: T) -> T {
+    if len(xs) == 0 {
+        return dflt
+    }
+    return xs[0]
+}
+
+fn field_str(i: i64, k: i64) -> i64 {
+    let mut q = mk(i)
+    q.tag = "n" + to_string(i)
+    let r = h(k)
+    return len(q.tag) + r
+}
+
+fn field_nested(i: i64, k: i64) -> i64 {
+    let mut w = W { inner: mk(i), n: 0 }
+    w.inner = mk(i + 1)
+    w.inner.tag = "m" + to_string(i)
+    let r = h(k)
+    return len(w.inner.tag) + r
+}
+
+fn shared_temp(i: i64, k: i64) -> i64 {
+    return two(tsh(shared(mk(i)), 0 - 1), h(k))
+}
+
+fn struct_lit(i: i64, k: i64) -> i64 {
+    return tst(In { tag: "x" + to_string(i), xs: [1, 2] }, k)
+}
+
+fn map_key(i: i64, k: i64) -> i64 {
+    return tm({"k" + to_string(i): "w"}, k)
+}
+
+fn results(i: i64, k: i64) -> i64 {
+    let s = "c" + to_string(i)
+    let a = two(len(idt(("a" + to_string(i), [i])).0), h(0 - 1))
+    let b = two(idf(|x: i64| x + len(s))(1), h(0 - 1))
+    let c = two(len((*idsh(shared(mk(i)))).tag), h(k))
+    return a + b + c
+}
+
+fn generic_default(i: i64) -> i64 {
+    let s = pickfirst([], "dflt" + to_string(i))
+    let t: str = pickfirst([], to_string(i))
+    return len(s) * 10 + len(t)
+}
+
+fn round(i: i64) -> i64 {
+    let k = if i % 2 == 0 { i } else { 0 - 1 }
+    let mut t = generic_default(i)
+    try {
+        t = t + field_str(i, k)
+    } catch e {
+        t = t + len(e)
+    }
+    try {
+        t = t + field_nested(i, k)
+    } catch e {
+        t = t + len(e)
+    }
+    try {
+        t = t + shared_temp(i, k)
+    } catch e {
+        t = t + len(e)
+    }
+    try {
+        t = t + struct_lit(i, k)
+    } catch e {
+        t = t + len(e)
+    }
+    try {
+        t = t + map_key(i, k)
+    } catch e {
+        t = t + len(e)
+    }
+    try {
+        t = t + results(i, k)
+    } catch e {
+        t = t + len(e)
+    }
+    return t
+}
+
+fn main() {
+    let a = args()
+    let mut it = 10
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        tot = tot + round(i)
+        i = i + 1
+    }
+    println(tot)
+}

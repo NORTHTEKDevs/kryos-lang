@@ -1,0 +1,87 @@
+// 1.4.1 verifier round 45 (V45-1): a match arm block that rebinds the payload
+// through a tuple destructure and ends in a field of it
+// (`Some(x) => { let (x, k) = (x, 1)  x.q }`), passed straight to a call, counted
+// the root as owned by the block. The callee's release freed the payload's
+// field under it on JIT / Cranelift: the read-back saw it emptied and later
+// iterations read corrupted memory (4 instead of 24). The same for a
+// destructure of an outer tuple variable and a nested tuple pattern.
+// expect-out: 24 | 24 | 24
+use std::option::{Option, Some, None}
+
+struct Q {
+    s: str,
+    xs: [i64],
+}
+
+struct H {
+    q: Q,
+    n: i64,
+}
+
+fn mkh(i: i64) -> H {
+    return H { q: Q { s: "m" + to_string(i), xs: [i, i] }, n: 2 }
+}
+
+fn sink(q: Q) -> i64 {
+    return len(q.s) + len(q.xs)
+}
+
+fn same(i: i64) -> i64 {
+    let o: Option<H> = Some(mkh(i))
+    let a = sink(match o {
+        Some(x) => {
+            let (x, k) = (x, 1)
+            x.q
+        },
+        None() => mkh(0).q,
+    })
+    return match o {
+        Some(x) => a + len(x.q.xs) + len(x.q.s),
+        None() => 0,
+    }
+}
+
+fn tvar(i: i64) -> i64 {
+    let o: Option<H> = Some(mkh(i))
+    let t = (mkh(i), 1)
+    let a = sink(match o {
+        Some(x) => {
+            let (y, k) = t
+            y.q
+        },
+        None() => mkh(0).q,
+    })
+    let (z, w) = t
+    return a + len(z.q.xs) + len(z.q.s)
+}
+
+fn nest(i: i64) -> i64 {
+    let o: Option<H> = Some(mkh(i))
+    let a = sink(match o {
+        Some(x) => {
+            let ((y, k), j) = ((x, 1), 2)
+            y.q
+        },
+        None() => mkh(0).q,
+    })
+    return match o {
+        Some(x) => a + len(x.q.xs) + len(x.q.s),
+        None() => 0,
+    }
+}
+
+fn main() {
+    let mut a = 0
+    let mut b = 0
+    let mut c = 0
+    let mut n = 0
+    while n < 3 {
+        a = a + same(n)
+        b = b + tvar(n)
+        c = c + nest(n)
+        n = n + 1
+    }
+    println(a)
+    println(b)
+    println(c)
+}

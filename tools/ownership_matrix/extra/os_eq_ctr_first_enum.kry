@@ -1,0 +1,39 @@
+// Verifier round 22 (leak): the first `==` in the program is on `[Tr]`, so the
+// recursive enum's eq helper is lowered while the container helper it calls is
+// not yet registered; the payload arrays it reads were never dropped.
+enum Tr {
+    Leaf(str),
+    Node([Tr]),
+}
+
+fn mke(i: i64) -> Tr {
+    return Tr.Node([Tr.Leaf("l" + to_string(i)), Tr.Node([Tr.Leaf("m")])])
+}
+
+fn arrs(i: i64) -> bool {
+    let x = [mke(i)]
+    let y = [mke(i)]
+    return x == y
+}
+
+fn one(i: i64) -> bool {
+    let x = mke(i)
+    let y = mke(i + 1)
+    return x == y
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut t = 0
+    let mut n = 0
+    while n < it {
+        if arrs(n) { t = t + 1 }
+        if one(n) { t = t + 2 }
+        n = n + 1
+    }
+    println(t)
+}

@@ -1,0 +1,44 @@
+// 1.4.1 verifier round 28 (finding 1): a tuple read through a reference
+// (`len((*r).0)` with `r: &(str, [i64])`, `(*r).0` of `&(i64, str)`) took a share of
+// the caller's tuple whose release was stripped as an escape: one whole tuple leaked
+// per call. `*r = ((*r).1, (*r).0)` and `*r = ((*r).0, v)` with a `shared` element
+// leaked the same way.
+struct In { v: i64 }
+
+fn rd(r: &(str, [i64])) -> i64 {
+    return len((*r).0)
+}
+
+fn rdi(r: &(i64, str)) -> i64 {
+    return (*r).0
+}
+
+fn swp(r: &mut (str, str)) {
+    *r = ((*r).1, (*r).0)
+}
+
+fn keep0(r: &mut (shared In, str), i: i64) {
+    *r = ((*r).0, "s" + to_string(i))
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        let t = ("a" + to_string(i % 10), [1, 2])
+        let u = (i % 7, "b" + to_string(i))
+        let mut s = ("x" + to_string(i % 10), "yy")
+        let mut h = (shared In { v: 2 }, "t")
+        tot = tot + rd(&t) + rdi(&u)
+        swp(&mut s)
+        keep0(&mut h, i % 10)
+        tot = tot + len(s.0) * 10 + len(s.1) + h.0.v + len(h.1)
+        i = i + 1
+    }
+    println(tot)
+}

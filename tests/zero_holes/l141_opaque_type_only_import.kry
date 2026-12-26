@@ -1,0 +1,10 @@
+// expect-check: E0505
+// 1.4.1 verifier round 5 finding 2: importing ONLY an @opaque stdlib type (no function of its
+// module) left the module's file unmarked as stdlib, so the struct was not opaque and a literal
+// with a forged handle compiled. A struct literal of a stdlib handle is E0505 however it is
+// imported.
+use std::string::{StringBuilder}
+fn main() {
+    let sb = StringBuilder { buf: 65537 }
+    println(sb.build())
+}

@@ -1,0 +1,130 @@
+// expect-out: 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 50000
+// free-diag: 1
+// 1.4.1 verifier round 2 (F1-F4): a parameter (or `self`, or a closure capture)
+// that reaches the return through a local -- a `dyn` binding, `Some(p)` / `Ok(p)`,
+// a tuple destructure, a `match` on a variant or tuple holding it -- shared the
+// caller's struct, so a later caller write showed through the returned value.
+use std::option::{Option, Some, None}
+struct S { a: [i64] }
+struct H { s: S }
+trait T { fn val(self) -> i64 }
+impl T for S { fn val(self) -> i64 { return self.a[0] } }
+impl S {
+    fn as_dyn(self) -> dyn T {
+        let d: dyn T = self
+        return d
+    }
+}
+fn keep(d: dyn T) -> dyn T { return d }
+fn dyn_let(p: S) -> dyn T {
+    let d: dyn T = p
+    return d
+}
+fn dyn_field(h: H) -> dyn T {
+    let d: dyn T = h.s
+    return d
+}
+fn dyn_if(p: S, c: bool) -> dyn T {
+    let d: dyn T = if c { p } else { S { a: [0] } }
+    return d
+}
+fn dyn_arg(p: S) -> dyn T { return keep(p) }
+fn opt_let(p: S) -> Option<S> {
+    let o = Some(p)
+    return o
+}
+fn res_let(p: S) -> Result<S, str> {
+    let r: Result<S, str> = Ok(p)
+    return r
+}
+fn match_some(p: S) -> S {
+    match Some(p) {
+        Some(x) => return x,
+        None() => return S { a: [0] },
+    }
+}
+fn destr(p: S) -> S {
+    let (x, y) = (p, 1)
+    return x
+}
+fn destr_tail(p: S) -> S {
+    let (x, y) = (p, 1)
+    x
+}
+fn match_tuple(p: S) -> S {
+    match (p, 1) {
+        (x, _) => return x,
+    }
+}
+fn opt_val(o: Option<S>) -> i64 {
+    match o {
+        Some(x) => return x.a[0],
+        None() => return -1,
+    }
+}
+fn res_val(r: Result<S, str>) -> i64 {
+    match r {
+        Ok(x) => return x.a[0],
+        Err(e) => return -1,
+    }
+}
+fn main() {
+    let mut s = S { a: [1] }
+    let f = || {
+        let d: dyn T = s
+        return d
+    }
+    let g = || keep(s)
+    let c = |p: S| {
+        let (x, y) = (p, 1)
+        return x
+    }
+    let z1 = f()
+    let z2 = g()
+    let z3 = dyn_let(s)
+    let z4 = dyn_if(s, true)
+    let z5 = dyn_arg(s)
+    let z6 = s.as_dyn()
+    let z7 = opt_let(s)
+    let z8 = res_let(s)
+    let z9 = match_some(s)
+    let z10 = destr(s)
+    let z11 = destr_tail(s)
+    let z12 = match_tuple(s)
+    let z13 = c(s)
+    let mut h = H { s: S { a: [1] } }
+    let z14 = dyn_field(h)
+    s.a[0] = 9
+    h.s.a[0] = 9
+    println(z1.val())
+    println(z2.val())
+    println(z3.val())
+    println(z4.val())
+    println(z5.val())
+    println(z6.val())
+    println(opt_val(z7))
+    println(res_val(z8))
+    println(z9.a[0])
+    println(z10.a[0])
+    println(z11.a[0])
+    println(z12.a[0])
+    println(z13.a[0])
+    println(z14.val())
+    // A write through the returned value does not reach the caller's binding.
+    let s2 = S { a: [1] }
+    let mut r2 = destr(s2)
+    r2.a[0] = 9
+    println(s2.a[0])
+    let mut r3 = match_some(s2)
+    r3.a[0] = 9
+    println(s2.a[0])
+    // In a loop: the copies are released (free-diag clean, totals unchanged).
+    let mut t = 0
+    let mut i = 0
+    while i < 100000 {
+        let q = S { a: [1] }
+        t = t + dyn_let(q).val() + opt_val(opt_let(q)) + match_some(q).a[0] + destr(q).a[0] + dyn_if(q, i % 2 == 0).val() - 4
+        i = i + 1
+    }
+    println(t)
+}

@@ -1,0 +1,28 @@
+// V60-2: a typed user Option stored in a generic struct field read back by a method
+// expect-check: E0100
+enum Option {
+    Some(str),
+    None,
+}
+
+fn mk() -> Option {
+    return Some("a" + to_string(7))
+}
+
+struct H<T> {
+    o: Option<T>,
+}
+
+impl<T> H<T> {
+    fn get(self) -> T {
+        match self.o {
+            Some(v) => return v,
+            None => panic("none"),
+        }
+    }
+}
+
+fn main() {
+    let h = H { o: mk() }
+    println(h.get())
+}

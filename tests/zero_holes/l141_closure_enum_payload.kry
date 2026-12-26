@@ -1,0 +1,55 @@
+// 1.4.1 leak_closure_enum_payload: a closure bound out of an enum payload (`H.F(f) => ..`)
+// is an alias on every backend; called, returned and stored, it stays alive and is
+// released once.
+// free-diag: 1
+// expect-out: 2 | 3 | 5 | 7 | done
+
+enum H {
+    F(fn() -> i64),
+    N,
+}
+
+fn call_it(h: H) -> i64 {
+    return match h {
+        H.F(f) => f(),
+        H.N => 0,
+    }
+}
+
+fn take(h: H) -> fn() -> i64 {
+    match h {
+        H.F(f) => { return f },
+        H.N => { return || 0 },
+    }
+}
+
+// A call through a function value read out of a payload needs `all` (the callee is unknown).
+@capabilities(all)
+fn main() {
+    let xs = [1, 2]
+    let h = H.F(|| len(xs))
+    println(call_it(h))
+    let ys = [1, 2, 3]
+    let g = take(H.F(|| len(ys)))
+    println(g())
+    let mut keep: [fn() -> i64] = []
+    let zs = [1, 2, 3, 4, 5]
+    match H.F(|| len(zs)) {
+        H.F(f) => { keep = push(keep, f) },
+        H.N => {},
+    }
+    println(keep[0]())
+    let mut i = 0
+    let mut last = 0
+    while i < 100 {
+        let ws = [i, 1, 2, 3, 4, 5, 6]
+        let hh = H.F(|| len(ws))
+        last = match hh {
+            H.F(f) => f(),
+            H.N => 0,
+        }
+        i = i + 1
+    }
+    println(last)
+    println("done")
+}

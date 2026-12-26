@@ -1,0 +1,17 @@
+// expect-check: E0100
+// V58-2: a program-declared `enum Option { Some(str), None }` handed to std `unwrap<T>` was
+// read as std's erased `Option`: `println` printed the str's heap address and the payload leaked.
+use std::option::{unwrap}
+
+enum Option {
+    Some(str),
+    None,
+}
+
+fn mk() -> Option {
+    return Some("a" + to_string(7))
+}
+
+fn main() {
+    println(unwrap(mk()))
+}

@@ -1,0 +1,21 @@
+// expect-out: 5 true 1 2 v
+// free-diag: 1
+// Verifier round 26: the "" read from a missing `map<_, str>` entry is a
+// null handle. As a map key it hashed differently from "" (lookups missed an
+// existing "" entry) and inserting it wrote through null (segfault).
+struct W { w: str }
+
+fn main() {
+    let nk: map<str, str> = {"k0": "a"}
+    let a1 = nk["zz"]
+    let mut m2: map<str, i64> = {"": 5}
+    let got = m2[a1]
+    let has = contains(m2, a1)
+    m2[nk["zz"]] = 1
+    let mut m3: map<str, i64> = {}
+    m3[a1] = 2
+    let mut mm: map<str, map<str, W>> = {}
+    let k = "k" + to_string(1)
+    mm[nk[k]][nk[k] + "x"].w = "v"
+    println("{got} {has} {m2[""]} {m3[""]} {mm[""]["x"].w}")
+}

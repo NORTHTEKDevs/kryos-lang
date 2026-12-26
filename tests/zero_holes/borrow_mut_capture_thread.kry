@@ -1,0 +1,39 @@
+// expect-out: 3 t1 | 3 1
+// free-diag: 1
+// 1.4.1 verifier round 34 (F4): since round 33 a closure that takes `&mut x`
+// of a captured `x` captures it by move (its own copy), like one that does
+// `x = ..`. The thread-sharing check still called it a by-reference capture,
+// so running it in `spawn` was rejected (E0110) while the `x = x + ..` form
+// was accepted. Both are accepted now; the thread works on its own copy and
+// the outer variable keeps its value.
+fn sets(r: &mut str) {
+    *r = *r + "!"
+}
+
+fn grow(r: &mut [i64]) {
+    *r = push(*r, 7)
+}
+
+fn main() {
+    let ch = chan()
+    let mut t = "t" + to_string(1)
+    let sp = || {
+        sets(&mut t)
+        len(t)
+    }
+    spawn {
+        send(ch, sp())
+    }
+    println(to_string(recv(ch)) + " " + t)
+    let mut xs: [i64] = [1, 2]
+    let gp = || {
+        grow(&mut xs)
+        len(xs)
+    }
+    spawn {
+        send(ch, gp())
+    }
+    let n = recv(ch)
+    xs[0] = 1
+    println(to_string(n) + " " + to_string(xs[0]))
+}

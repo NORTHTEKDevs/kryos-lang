@@ -114,6 +114,21 @@ pub fn reserved_name_diagnostics(module: &Module) -> Vec<Diagnostic> {
                 .with_label(span, "here")
                 .with_code(kryos_errors::codes::E0509),
             );
+        } else if what != "function" && what != "global" && name.contains("___") {
+            // 1.4.1 verifier round 18: the compiler names a generic type's
+            // instance `Base___Args` (`Bx___i64`) and the lowering and both
+            // backends recover the base by splitting at `___`. A user type of
+            // that name was lowered as the instance: `c.rd()` on a user
+            // `Bx___i64` ran the generic `Bx<T>.rd` (a file read the
+            // capability checker charged to the user's pure method), or a
+            // getter read the wrong field and crashed.
+            diags.push(
+                Diagnostic::error(format!(
+                    "{what} name `{name}` is reserved -- `___` in a type name belongs to the compiler's names for generic instances (rename it; see `kryos explain E0509`)"
+                ))
+                .with_label(span, "here")
+                .with_code(kryos_errors::codes::E0509),
+            );
         }
     }
     diags
@@ -177,6 +192,12 @@ pub struct TypeChecker {
     /// type the local (its own inference defaults an empty array's element to
     /// i64, which mis-types `X[i].field` / aggregate elements on AOT).
     resolved_let_types: std::collections::HashMap<Span, Type>,
+    /// The enclosing generic function's parameter names (with their type-variable ids) for a
+    /// `resolved_let_types` entry recorded inside a generic body: at export its element type is
+    /// still the body's rigid variable, named back to `T` here so the MIR can substitute each
+    /// instantiation (1.4.1 round 6: an untyped `let mut buf = []` in a generic fn was typed
+    /// `[i64]` and its `str` / struct elements leaked).
+    let_type_gnames: std::collections::HashMap<Span, Vec<(Vec<u32>, String)>>,
     /// Every OTHER unannotated, non-destructuring `let` that has an initializer,
     /// keyed by the Let span. Resolved at end-of-check; only the ones whose type
     /// is (or contains) a concrete `Result<T, E>` are exported (merged into the
@@ -222,6 +243,10 @@ pub struct TypeChecker {
     /// id of the scope binding it, id of the scope the reference lives in).
     /// While the reference's scope is open the variable is not reassigned.
     live_borrows: Vec<(String, u64, u64)>,
+    /// Round 29: reference variables bound by `let r = &x` / `&mut x` -- (r,
+    /// id of the scope binding r, x, mutable) -- so the same-call exclusivity
+    /// check sees `f(&p, r)` with `let r = &mut p`.
+    ref_var_targets: Vec<(String, u64, String, u64, bool)>,
     /// Ownership rounds T / U (MS-3, F4): bodies that can outlive the frame
     /// they are written in (a closure, a `spawn`, a `parallel for` body):
     /// (env depth at entry -- a variable bound at a lower index is outside --,
@@ -361,13 +386,25 @@ pub struct TypeChecker {
     /// G4 round 28: requirements noted on a type still open outside a generic
     /// body (an unannotated parameter, a closure parameter, `let xs = []`),
     /// judged against what it resolved to once checking is done.
-    late_reqs: Vec<(Type, GenReqKind, Span)>,
+    /// The last item names the function the operation is in (V41-1).
+    late_reqs: Vec<(Type, GenReqKind, Span, String)>,
     flushing_reqs: bool,
     /// G4 round 28: unannotated parameters of named functions / methods and
     /// their types, exported so MIR types them (they were all `i64`).
     named_param_vars: Vec<(Span, Type)>,
     /// G4 round 29: the unannotated actor message parameters among them.
     actor_param_vars: Vec<(Span, Type)>,
+    /// 1.4.1 rounds 42-43 (V42-2, V43-2..4): every unannotated parameter
+    /// (function, method, actor handler, closure) with the rigid type-parameter
+    /// ids its own body owns, the parameter name and its owner, judged once
+    /// checking is done (`check_unannotated_params_from_generics`).
+    unannot_param_sites: Vec<(Span, Type, Vec<u32>, String, String)>,
+    /// 1.4.1 verifier round 44 (V44-1): the sites found to mention a foreign
+    /// type parameter at ANY point of the reporting pass (scanned after each
+    /// declaration). A later caller can bind that parameter to a concrete
+    /// type (`f(u)` in `fn g<U>`, then `f(2)`), so the end state alone missed
+    /// it. (parameter, owner, span)
+    unannot_param_flagged: Vec<(String, String, Span)>,
     /// G4 round 29: every unannotated `let`'s type, judged once checking is done.
     let_f32_checks: Vec<(Span, Type)>,
     /// G4 round 30: the scope depth outside each enclosing threaded `parallel for` body.
@@ -596,6 +633,15 @@ pub struct TypeChecker {
     /// LEDGER item 6: what each call-site type var was bound to through the
     /// arguments (see `AnyWitness`).
     any_witnesses: Vec<AnyWitness>,
+    /// V58-1: call-site type vars an argument met only with `any` (an `any`
+    /// value, or the erased payload of a bare `Option` / `Result`). The unifier
+    /// binds nothing there, so the call's `T` result stayed an unbound var that
+    /// `report_any_operands` did not count as `any`.
+    any_met_vars: Vec<u32>,
+    /// V59-2: the V58-2 candidates (callee, parameter type at the call,
+    /// argument type, span), judged at the end of the check: an argument whose
+    /// type is still a var at the call (`|o| unwrap(o)`) is known by then.
+    prelude_escapes: Vec<(String, Type, Type, Span)>,
     /// LEDGER item 6: the entry of `any_scopes` for the body being checked.
     current_any_scope: Option<usize>,
     /// LEDGER item 6: the closure body being checked was typed from the bare
@@ -638,6 +684,15 @@ pub struct TypeChecker {
     /// `resolve_actor_self_field_invoke_caps`); this is the same rule applied
     /// to the row.
     current_actor_fn_state_fields: std::collections::HashSet<String>,
+    /// 1.4.1 verifier round 36 (V36-7): the env scope index that holds a
+    /// handler's state fields, parameters and top-level `let`s (they share one
+    /// scope), and the state field names a parameter or such a `let` has
+    /// rebound. A bare call to a name in that set is a call to the local, not
+    /// an ambiguous field/function call. Round 36 (V36-3): every state field
+    /// name of the actor, for the thread-body check (`check_thread_actor_state`).
+    actor_handler_scope: Option<usize>,
+    actor_handler_shadowed: std::collections::HashSet<String>,
+    actor_handler_state_fields: std::collections::HashSet<String>,
     /// The actor whose handler body is being checked (G4-V6). Only its own
     /// handlers may read or destructure its state; a user `impl`/trait block
     /// on the actor type sets `current_self_type` but not this.
@@ -776,6 +831,14 @@ enum AnyStore {
     /// `v as any`. A `bool`/`f64`/`f32` is CONVERTED by the cast (`2.5 as any` is `2`,
     /// like `2.5 as i64`), so only a `str` handle, which the cast reinterprets, counts.
     Cast,
+    /// V60-1: a later arm / element of a join (`if` / `match` arms, array and map
+    /// literal elements) meeting the join's type, which the first arm set:
+    /// `if c { xs } else { a }` with `a: any` typed the `any` as `[i64]`.
+    Join,
+    /// V61-1: a map key (a later key of a map literal, or the key of `m[k]` /
+    /// `m[k] = v`) meeting the map's key type: an `any` key of a
+    /// `map<str, _>` came back out of `keys(m)` as a `str`.
+    Key,
 }
 
 /// What a store kind counts as an erasing flow.
@@ -819,6 +882,8 @@ impl AnyStore {
             AnyStore::Field => "a struct field",
             AnyStore::Variant => "an enum variant payload",
             AnyStore::Cast => "a cast",
+            AnyStore::Join => "an `if` / `match` arm or literal element joined with the others",
+            AnyStore::Key => "a map key",
         }
     }
 }
@@ -1439,6 +1504,7 @@ impl TypeChecker {
             lambda_expected_types: std::collections::HashMap::new(),
             resolved_lambda_params: std::collections::HashMap::new(),
             resolved_let_types: std::collections::HashMap::new(),
+            let_type_gnames: std::collections::HashMap::new(),
             exported_expr_types: Vec::new(),
             ref_lets: Vec::new(),
             ref_assigns: Vec::new(),
@@ -1447,6 +1513,7 @@ impl TypeChecker {
             ref_generic: Vec::new(),
             ref_closures: Vec::new(),
             live_borrows: Vec::new(),
+            ref_var_targets: Vec::new(),
             ref_frames: Vec::new(),
             fn_tys_by_span: std::collections::HashMap::new(),
             ranges: std::collections::HashMap::new(),
@@ -1492,6 +1559,8 @@ impl TypeChecker {
             flushing_reqs: false,
             named_param_vars: Vec::new(),
             actor_param_vars: Vec::new(),
+            unannot_param_sites: Vec::new(),
+            unannot_param_flagged: Vec::new(),
             let_f32_checks: Vec::new(),
             parallel_for_depths: Vec::new(),
             pw_facts: std::collections::HashSet::new(),
@@ -1562,12 +1631,17 @@ impl TypeChecker {
             any_binops: Vec::new(),
             pending_casts: Vec::new(),
             any_witnesses: Vec::new(),
+            any_met_vars: Vec::new(),
+            prelude_escapes: Vec::new(),
             current_any_scope: None,
             any_ret_exempt: false,
             lambda_bridge: std::collections::HashSet::new(),
             pending_cap_var_ids: Vec::new(),
             cap_accum_stack: Vec::new(),
             current_actor_fn_state_fields: std::collections::HashSet::new(),
+            actor_handler_scope: None,
+            actor_handler_shadowed: std::collections::HashSet::new(),
+            actor_handler_state_fields: std::collections::HashSet::new(),
             current_actor_handler: None,
             dump_fn_effects: std::env::var("KRYOS_DUMP_FN_EFFECTS")
                 .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
@@ -1802,14 +1876,27 @@ impl TypeChecker {
         if let Err(mut diag) = self.unify_no_dyn(ret, ty, sp) {
             if let Some(ref fn_name) = self.current_function_name {
                 let (e, f) = (self.engine.resolve(ret), self.engine.resolve(ty));
-                diag = Diagnostic::error(format!(
-                    "function `{fn_name}` declared to return `{e}`, but body evaluates to `{f}`"
-                ))
-                .with_code(kryos_errors::codes::E0100)
-                .with_label(sp, format!("expected `{e}`, found `{f}`"));
+                diag = Diagnostic::error(Self::return_mismatch_msg(self.lambda_depth > 0, fn_name, &e, &f))
+                    .with_code(kryos_errors::codes::E0100)
+                    .with_label(sp, format!("expected `{e}`, found `{f}`"));
             }
             self.diagnostics.push(diag);
         }
+    }
+
+    /// The E0100 text for a returned value that does not fit the declared return type. Inside a
+    /// closure it names the closure, not the enclosing function (1.4.1: `|| -> dyn T { return s }`
+    /// in `main` said "function `main` declared to return `dyn T`").
+    fn return_mismatch_msg(in_closure: bool, fn_name: &str, expected: &Type, found: &Type) -> String {
+        if !in_closure {
+            return format!("function `{fn_name}` declared to return `{expected}`, but body evaluates to `{found}`");
+        }
+        let hint = if matches!(expected, Type::DynTrait { .. }) {
+            "; a closure's return value is not boxed into `dyn`: bind it first (`let d: dyn Trait = value`) and return that"
+        } else {
+            ""
+        };
+        format!("closure (in `{fn_name}`) declared to return `{expected}`, but it returns `{found}`{hint}")
     }
 
     /// The statements that yield a body's implicit value (see `fn_tail_stmts`):
@@ -2112,6 +2199,12 @@ impl TypeChecker {
             return;
         }
         let slot = self.engine.resolve(slot);
+        // V60-2: a generic struct field / enum payload (`H { o: mk() }` with `o:
+        // Option<T>`) hands its `T` to every method and field read of the value,
+        // so a typed user `enum Option` stored there escapes like a call argument.
+        if matches!(kind, AnyStore::Field | AnyStore::Variant) && Self::mentions_var(&slot) {
+            self.prelude_escapes.push(("a generic field or payload".to_string(), slot.clone(), val.clone(), span));
+        }
         // A generic struct/enum value coerced to `dyn Trait` puts the impl's methods for THAT
         // instantiation into the vtable (`go(W { v: "hi" })` with `fn go(s: dyn Sink)`), so
         // the stores in the impl's bodies are judged under it, like a call through a bound.
@@ -2143,6 +2236,35 @@ impl TypeChecker {
         self.any_events.push(AnyEvent {
             slot,
             val: val.clone(),
+            span,
+            kind,
+            scope: self.current_any_scope,
+        });
+    }
+
+    /// V60-1: a later join part `part` meets the join type `joined` (the first
+    /// arm's / element's). Judged like a store by `report_any_flows`, so an `any`
+    /// arm in a heap-typed join (and a `str` arm in an `any`-typed one) is
+    /// `E0110`. Not `note_any_store`: the integer width rule of a join is
+    /// `typed_int_join`'s.
+    fn note_join_any(&mut self, joined: &Type, part: &Type, span: Span) {
+        self.note_join_kind(joined, part, span, AnyStore::Join);
+    }
+
+    /// `note_join_any` for a store kind other than a join (`AnyStore::Key`).
+    fn note_join_kind(&mut self, joined: &Type, part: &Type, span: Span, kind: AnyStore) {
+        if self.current_self_type.is_none()
+            && self.current_function_name.as_deref().is_some_and(is_stdlib_fn)
+        {
+            return;
+        }
+        let slot = self.engine.resolve(joined);
+        if !Self::type_has_any(&slot) && !Self::type_has_any(&self.engine.resolve(part)) {
+            return;
+        }
+        self.any_events.push(AnyEvent {
+            slot,
+            val: part.clone(),
             span,
             kind,
             scope: self.current_any_scope,
@@ -2199,6 +2321,246 @@ impl TypeChecker {
         };
         self.note_any_store(param_ty, arg_ty, span, AnyStore::Arg { root, str_ok });
         self.note_arg_witnesses(param_ty, arg_ty, span);
+        if self.current_self_type.is_none()
+            && self.current_function_name.as_deref().is_some_and(is_stdlib_fn)
+        {
+            return;
+        }
+        let (p, a) = (self.engine.resolve(param_ty), self.engine.resolve(arg_ty));
+        Self::any_met_positions(&p, &a, &mut self.any_met_vars);
+        // V58-2: std's generic helpers read an `Option` / `Result` payload as
+        // the erased `any` of std's own layout. A program that declares its own
+        // typed `enum Option { Some(str), .. }` hands them a different type.
+        // Only where the payload's type var leaves the parameter (the return
+        // type or another parameter, a callback included): `is_some` and
+        // `display` read it inside std and stay correct.
+        // V59-2: also a generic function of the program's own (`fn un<T>(o:
+        // Option<T>) -> T`), judged at the end of the check (`prelude_escapes`).
+        if let Some((name, idx)) = callee {
+            if self.env.lookup_var(name).is_none() {
+                let escapes = |sig: &FunctionSig, tp: &Type| {
+                    let mut own = Vec::new();
+                    Self::push_vars(tp, &mut own);
+                    let mut rest = Vec::new();
+                    Self::push_vars_deep(&sig.ret, &mut rest);
+                    for (j, (_, t)) in sig.params.iter().enumerate() {
+                        if j != idx {
+                            Self::push_vars_deep(t, &mut rest);
+                        }
+                    }
+                    own.iter().any(|v| rest.contains(v))
+                };
+                let leaves = self.env.lookup_function(name).is_some_and(|sig| {
+                    sig.params.get(idx).is_some_and(|(_, tp)| escapes(sig, tp))
+                });
+                if leaves && Self::mentions_var(&p) {
+                    self.prelude_escapes.push((name.to_string(), p, arg_ty.clone(), span));
+                }
+            }
+        } else if Self::mentions_var(&p) {
+            // V60-2: a method (`w.take(mk())` with `take(self, o: Option<T>) -> T`)
+            // or a call through a function value: its signature is not looked up
+            // by name, so its generic parameter counts as leaving (fail-closed).
+            self.prelude_escapes.push(("this method".to_string(), p, arg_ty.clone(), span));
+        }
+    }
+
+    /// V58-2 / V59-2: report the recorded `prelude_escapes` whose argument
+    /// turned out to be the program's own typed `enum Option` / `enum Result`.
+    fn report_prelude_escapes(&mut self) {
+        // A payload var a bare `Option` / `Result` met anywhere (`f(mk())`
+        // with `f = |o| unwrap(o)`: the bare value meets `unwrap`'s
+        // `Option<T>` at the closure call, not at `unwrap`'s).
+        let erased: Vec<(u32, &'static str)> = self
+            .engine
+            .erased_met
+            .clone()
+            .into_iter()
+            .filter_map(|(v, en)| match self.engine.resolve(&Type::Var(v)) {
+                Type::Var(r) => Some((r, en)),
+                _ => None,
+            })
+            .collect();
+        for (name, p, a, span) in std::mem::take(&mut self.prelude_escapes) {
+            let a = self.engine.resolve(&a);
+            let mut pv = Vec::new();
+            Self::push_vars(&self.engine.resolve(&p), &mut pv);
+            let via_var = erased.iter().find(|(v, _)| pv.contains(v)).map(|(_, en)| *en);
+            if let Some(en) = Self::erased_prelude_position(&p, &a).or(via_var) {
+                if self.user_typed_prelude_enum(en) {
+                    self.error_with_code(
+                        format!(
+                            "this `{en}` is the program's own `enum {en}`, whose payloads are typed, not the generic `{en}<..>` that `{name}` takes -- `{name}` would read the payload as an untyped `any` (a `str` prints as its address and is never freed). Match the enum's variants directly, or use std's `{en}` instead of declaring one"
+                        ),
+                        span,
+                        kryos_errors::codes::E0100,
+                    );
+                }
+            }
+        }
+        // V61-2: the program's own typed `enum Option` met a concrete `Option<i64>`
+        // slot (`fn f(o: Option<i64>)` given `mk() -> Option`): the slot reads the
+        // payload as an `i64`, so a `str` payload came out as its address. A slot
+        // whose payloads are exactly the declared ones (`Result<str, i64>` for
+        // `enum Result { Err(i64), Ok(str) }`) reads them right and stays legal.
+        let mut seen = std::collections::HashSet::new();
+        for (en, payloads, span) in std::mem::take(&mut self.engine.erased_typed) {
+            if !self.user_typed_prelude_enum(en) {
+                continue;
+            }
+            let wanted: &[&str] = if en == "Option" { &["Some"] } else { &["Ok", "Err"] };
+            let matches = self.env.lookup_enum(en).is_some_and(|d| {
+                payloads.len() == wanted.len()
+                    && wanted.iter().zip(payloads.iter()).all(|(v, p)| {
+                        d.variants
+                            .iter()
+                            .find(|(n, _)| n == v)
+                            .is_some_and(|(_, tys)| tys.len() == 1 && tys[0] == *p)
+                    })
+            });
+            if !matches && seen.insert(span) {
+                self.error_with_code(
+                    format!(
+                        "this `{en}` is the program's own `enum {en}`, whose payloads are typed, but this slot names `{en}<..>` with other payload types -- the slot would read the payload as the wrong type (a `str` prints as its address). Use the enum by its own name, or use std's `{en}` instead of declaring one"
+                    ),
+                    span,
+                    kryos_errors::codes::E0100,
+                );
+            }
+        }
+    }
+
+    /// V58-1: the call-site type vars of parameter `p` that the argument `a`
+    /// fills only with `any` -- an `any` at that position, or the erased payload
+    /// of a bare `Option` / `Result` (no type arguments) where `p` names them.
+    fn any_met_positions(p: &Type, a: &Type, out: &mut Vec<u32>) {
+        let erased_enum = |a: &Type, n: &str| {
+            matches!(a, Type::Enum { name, generics } if name == n && generics.is_empty())
+        };
+        match (p, a) {
+            (Type::Var(v), Type::Error) => out.push(*v),
+            (Type::Var(_), _) => {}
+            (_, Type::Error) => Self::push_vars(p, out),
+            (Type::Option { inner }, a) if erased_enum(a, "Option") => Self::push_vars(inner, out),
+            (Type::Result { ok, err }, a) if erased_enum(a, "Result") => {
+                Self::push_vars(ok, out);
+                Self::push_vars(err, out);
+            }
+            (Type::Enum { name, generics }, a)
+                if !generics.is_empty() && (name == "Option" || name == "Result") && erased_enum(a, name) =>
+            {
+                for g in generics {
+                    Self::push_vars(g, out);
+                }
+            }
+            (Type::Array { element: s, .. }, Type::Array { element: v, .. })
+            | (Type::Set { element: s }, Type::Set { element: v })
+            | (Type::Option { inner: s }, Type::Option { inner: v })
+            | (Type::Shared { inner: s }, Type::Shared { inner: v })
+            | (Type::Weak { inner: s }, Type::Weak { inner: v })
+            | (Type::Reference { inner: s, .. }, Type::Reference { inner: v, .. }) => {
+                Self::any_met_positions(s, v, out)
+            }
+            (Type::Tuple { elements: s }, Type::Tuple { elements: v }) if s.len() == v.len() => {
+                for (x, y) in s.iter().zip(v.iter()) {
+                    Self::any_met_positions(x, y, out);
+                }
+            }
+            (Type::Map { key: sk, value: sv }, Type::Map { key: vk, value: vv }) => {
+                Self::any_met_positions(sk, vk, out);
+                Self::any_met_positions(sv, vv, out);
+            }
+            (Type::Result { ok: so, err: se }, Type::Result { ok: vo, err: ve }) => {
+                Self::any_met_positions(so, vo, out);
+                Self::any_met_positions(se, ve, out);
+            }
+            (Type::Struct { name: x, generics: s }, Type::Struct { name: y, generics: v })
+            | (Type::Enum { name: x, generics: s }, Type::Enum { name: y, generics: v })
+                if x == y && s.len() == v.len() =>
+            {
+                for (g, h) in s.iter().zip(v.iter()) {
+                    Self::any_met_positions(g, h, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Every type variable `ty` mentions (outside a function type).
+    fn push_vars(ty: &Type, out: &mut Vec<u32>) {
+        match ty {
+            Type::Var(v) => out.push(*v),
+            Type::Array { element, .. }
+            | Type::Set { element }
+            | Type::Option { inner: element }
+            | Type::Reference { inner: element, .. }
+            | Type::Shared { inner: element }
+            | Type::Weak { inner: element }
+            | Type::Pointer { inner: element, .. } => Self::push_vars(element, out),
+            Type::Tuple { elements } => elements.iter().for_each(|e| Self::push_vars(e, out)),
+            Type::Map { key, value } => {
+                Self::push_vars(key, out);
+                Self::push_vars(value, out);
+            }
+            Type::Result { ok, err } => {
+                Self::push_vars(ok, out);
+                Self::push_vars(err, out);
+            }
+            Type::Struct { generics, .. } | Type::Enum { generics, .. } => {
+                generics.iter().for_each(|g| Self::push_vars(g, out))
+            }
+            _ => {}
+        }
+    }
+
+    /// `push_vars`, also through function types (a callback's parameters and
+    /// return).
+    fn push_vars_deep(ty: &Type, out: &mut Vec<u32>) {
+        if let Type::Function { params, ret, .. } = ty {
+            for p in params {
+                Self::push_vars_deep(p, out);
+            }
+            Self::push_vars_deep(ret, out);
+        } else {
+            Self::push_vars(ty, out);
+        }
+    }
+
+    /// V58-2: where the parameter `p` names a generic `Option` / `Result`
+    /// (mentioning a type var) and the argument `a` is the bare enum of that
+    /// name, the enum's name.
+    fn erased_prelude_position(p: &Type, a: &Type) -> Option<&'static str> {
+        let bare = |a: &Type, n: &str| matches!(a, Type::Enum { name, generics } if name == n && generics.is_empty());
+        match (p, a) {
+            (Type::Option { .. }, a) if Self::mentions_var(p) && bare(a, "Option") => Some("Option"),
+            (Type::Result { .. }, a) if Self::mentions_var(p) && bare(a, "Result") => Some("Result"),
+            (Type::Enum { name, generics }, a)
+                if !generics.is_empty() && Self::mentions_var(p) && bare(a, name) =>
+            {
+                match name.as_str() {
+                    "Option" => Some("Option"),
+                    "Result" => Some("Result"),
+                    _ => None,
+                }
+            }
+            (Type::Array { element: s, .. }, Type::Array { element: v, .. })
+            | (Type::Option { inner: s }, Type::Option { inner: v }) => Self::erased_prelude_position(s, v),
+            (Type::Tuple { elements: s }, Type::Tuple { elements: v }) if s.len() == v.len() => {
+                s.iter().zip(v.iter()).find_map(|(x, y)| Self::erased_prelude_position(x, y))
+            }
+            (Type::Map { value: s, .. }, Type::Map { value: v, .. }) => Self::erased_prelude_position(s, v),
+            _ => None,
+        }
+    }
+
+    /// V58-2: the program declares its own non-generic `enum Option` / `enum
+    /// Result` with a payload that is not `any` (std's own declaration is
+    /// `Some(any)` / `Ok(any), Err(any)`, which MIR builds with std's layout).
+    fn user_typed_prelude_enum(&self, name: &str) -> bool {
+        self.env.lookup_enum(name).is_some_and(|d| {
+            d.generic_params.is_empty()
+                && d.variants.iter().any(|(_, tys)| tys.iter().any(|t| !t.is_error()))
+        })
     }
 
     /// Is a call to the plain name `name` a call to a polymorphic builtin or to
@@ -2699,6 +3061,68 @@ impl TypeChecker {
             .any(|id| self.engine.resolve(&Type::Var(*id)) == Type::Var(root))
     }
 
+    /// Does `t` mention a rigid type parameter that is not one of `own`
+    /// (compared by resolved root)?
+    fn mentions_foreign_rigid_var(&self, t: &Type, own: &[u32]) -> bool {
+        let rec = |x: &Type| self.mentions_foreign_rigid_var(x, own);
+        match self.engine.resolve(t) {
+            v @ Type::Var(_) => {
+                self.is_rigid_var(&v) && !own.iter().any(|id| self.engine.resolve(&Type::Var(*id)) == v)
+            }
+            Type::Array { element, .. } | Type::Set { element } => rec(&element),
+            Type::Tuple { elements } => elements.iter().any(rec),
+            Type::Map { key, value } => rec(&key) || rec(&value),
+            Type::Option { inner }
+            | Type::Reference { inner, .. }
+            | Type::Shared { inner }
+            | Type::Weak { inner }
+            | Type::Pointer { inner, .. } => rec(&inner),
+            Type::Result { ok, err } => rec(&ok) || rec(&err),
+            Type::Struct { generics, .. } | Type::Enum { generics, .. } => generics.iter().any(rec),
+            Type::Function { params, ret, .. } => params.iter().any(rec) || rec(&ret),
+            _ => false,
+        }
+    }
+
+    /// Record every unannotated-parameter site whose type mentions a foreign
+    /// type parameter now. Run after each declaration of the reporting pass
+    /// (1.4.1 verifier round 44, V44-1): a later declaration's call can bind
+    /// that type parameter to a concrete type, hiding the earlier generic use.
+    fn scan_unannotated_params(&mut self) {
+        let mut hits: Vec<(String, String, Span)> = Vec::new();
+        for (span, t, own, pname, owner) in &self.unannot_param_sites {
+            if !self.unannot_param_flagged.iter().any(|(_, _, s)| s == span)
+                && !hits.iter().any(|(_, _, s)| s == span)
+                && self.mentions_foreign_rigid_var(t, own)
+            {
+                hits.push((pname.clone(), owner.clone(), *span));
+            }
+        }
+        self.unannot_param_flagged.extend(hits);
+    }
+
+    /// 1.4.1 verifier rounds 42-43 (V42-2, V43-2..4): an unannotated
+    /// parameter whose type joined ANOTHER generic body's type parameter
+    /// (`fn gcont<T>(xs: T) { hcont(xs) }`, a generic impl's method called
+    /// from `fn g<U>`, an actor message, a module-level closure). Its owner is
+    /// lowered once (or once per its OWN type parameters), with that
+    /// parameter as an i64 slot, so `contains`, `==`, `<` and `to_string` ran
+    /// on the raw handle (wrong values on every backend). Fail closed: the
+    /// parameter needs a type or its owner a type parameter.
+    fn check_unannotated_params_from_generics(&mut self) {
+        self.scan_unannotated_params();
+        let found = std::mem::take(&mut self.unannot_param_flagged);
+        for (pname, owner, span) in found {
+            self.error_with_code(
+                format!(
+                    "parameter `{pname}` of {owner} has no type annotation and takes its type from another function's generic type parameter; {owner} is compiled without that type parameter, so it cannot handle each instantiation. Annotate `{pname}` or give the function a type parameter (`fn f<T>({pname}: T)`)"
+                ),
+                span,
+                kryos_errors::codes::E0100,
+            );
+        }
+    }
+
     /// G4 round 5: indexing or iterating a bare type parameter `T`. Its body is
     /// checked once, so nothing judged the operation against each
     /// instantiation: `f(7)`, `f("ab")` or `f(any)` read the value as an array.
@@ -2736,7 +3160,22 @@ impl TypeChecker {
         }
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
-        let is_any = |t: &Type| matches!(t, Type::Error);
+        // V58-1: a var an argument filled only with `any`, still unbound at
+        // the end, is that `any` (`len(idt(a))`, `len(unwrap(bare_option))`).
+        let mut met_raw = std::mem::take(&mut self.any_met_vars);
+        met_raw.append(&mut self.engine.any_met);
+        let met: std::collections::HashSet<u32> = met_raw
+            .into_iter()
+            .filter_map(|v| match self.engine.resolve(&Type::Var(v)) {
+                Type::Var(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        let is_any = |t: &Type| match t {
+            Type::Error => true,
+            Type::Var(v) => met.contains(v),
+            _ => false,
+        };
         for (ty, span, what) in operands {
             if is_any(&self.engine.resolve(&ty)) && seen.insert(span) {
                 out.push(Self::any_operand_diag(&what, span));
@@ -3486,6 +3925,17 @@ impl TypeChecker {
 
     /// Type-check an entire module.
     pub fn check_module(&mut self, module: &Module) {
+        USER_DIVERGER_FNS.with(|c| {
+            let mut c = c.borrow_mut();
+            c.clear();
+            for d in &module.declarations {
+                if let Decl::Function { name, .. } = d {
+                    if matches!(name.as_str(), "panic" | "exit" | "abort") {
+                        c.insert(name.clone());
+                    }
+                }
+            }
+        });
         {
             let gl: Vec<(&str, &Expr)> = module
                 .declarations
@@ -3985,6 +4435,7 @@ impl TypeChecker {
         for (i, decl) in module.declarations.iter().enumerate() {
             self.engine.set_current_decl(Some(i));
             self.check_decl(decl);
+            self.scan_unannotated_params();
         }
         self.engine.set_current_decl(None);
         // A reference that precedes the declaration it names reads the callee's
@@ -4067,6 +4518,7 @@ impl TypeChecker {
         self.check_map_key_types();
         self.derive_dispatch_reqs();
         self.check_generic_instantiations();
+        self.check_unannotated_params_from_generics();
         self.check_deferred_indexes();
         self.export_lambda_param_types();
 
@@ -4513,6 +4965,28 @@ impl TypeChecker {
                         );
                     }
                 }
+                // 1.4.1 verifier round 41: a trait method this block inherits
+                // (a default it does not override) named like one of the
+                // actor's handlers mangles to the handler's symbol too
+                // (`B__ping`: an internal duplicate definition at codegen).
+                if let Some(tn) = trait_name.as_ref().filter(|_| self.actor_names.contains(target.as_str())) {
+                    let inherited: Vec<String> = self
+                        .env
+                        .lookup_trait(tn)
+                        .map(|t| t.methods.iter().map(|m| m.name.clone()).collect())
+                        .unwrap_or_default();
+                    for mname in inherited {
+                        if !block_methods.contains(mname.as_str()) && self.env.lookup_method(target, &mname).is_some() {
+                            self.error_with_code(
+                                format!(
+                                    "actor `{target}` has a handler named `{mname}`, and `impl {tn} for {target}` inherits trait `{tn}`'s default method of the same name; both mangle to the same symbol. Rename one"
+                                ),
+                                *impl_span,
+                                kryos_errors::codes::E0110,
+                            );
+                        }
+                    }
+                }
 
                 // Bring the impl's own type parameters (`impl<T> Box<T>`) into
                 // scope as fresh type vars so method signatures that mention
@@ -4570,7 +5044,7 @@ impl TypeChecker {
                         generics: self_generics,
                     })
                 } else {
-                    None
+                    builtin_impl_target(target)
                 };
 
                 self.current_self_type = impl_target_ty.clone();
@@ -5181,6 +5655,9 @@ impl TypeChecker {
         "kryos_ffi_cstr",
         "kryos_ffi_strlen",
         "kryos_ffi_string_from_ptr",
+        // Takes a KryosString handle (like `kryos_buf_write_str`), used by
+        // `std::string`'s StringBuilder; user code calling it needs `ffi`.
+        "kryos_buf_append_live",
     ];
 
     /// A type an `extern` signature may use to describe a raw C-ABI-
@@ -5360,7 +5837,7 @@ impl TypeChecker {
         }
         if ids.is_empty() {
             if self.rigid_generic_ids.is_empty() || self.flushing_reqs {
-                self.late_reqs.push((Type::Var(root), kind, op_span));
+                self.late_reqs.push((Type::Var(root), kind, op_span, fn_name));
             } else {
                 self.deferred_generic_reqs.push((Type::Var(root), kind, op_span));
             }
@@ -5571,6 +6048,29 @@ impl TypeChecker {
     /// another generic body passes the requirement on to that body's own
     /// parameter, so this runs to a fixpoint before judging concrete types.
     fn check_generic_instantiations(&mut self) {
+        // 1.4.1 verifier round 41 (V41-1): a requirement noted outside a
+        // generic body (`len(q)` on an unannotated parameter) whose type later
+        // joined a generic body's own parameter (`fn pvia<T>(v: T) { pu(v) }`)
+        // stays an open variable, which the late check skips: `pvia(4096)` read
+        // address 4096. It becomes that parameter's requirement, judged at each
+        // instantiation like one written in the generic body itself.
+        for (t, kind, sp, fn_name) in self.late_reqs.clone() {
+            let Type::Var(root) = self.engine.resolve(&t) else { continue };
+            let mut ids: Vec<u32> = self
+                .all_rigid_ids
+                .iter()
+                .copied()
+                .filter(|id| self.engine.resolve(&Type::Var(*id)) == Type::Var(root))
+                .collect();
+            ids.sort_unstable();
+            let req = GenReq { kind, op_span: sp, fn_name };
+            for id in ids {
+                let v = self.generic_reqs.entry(id).or_default();
+                if !v.contains(&req) {
+                    v.push(req.clone());
+                }
+            }
+        }
         let insts = std::mem::take(&mut self.generic_insts);
         loop {
             let mut changed = false;
@@ -6274,6 +6774,39 @@ impl TypeChecker {
         self.current_function_name.clone().or_else(|| self.sh_global_ctx.clone())
     }
 
+    /// 1.4.1 verifier round 36 (V36-3): actor state used inside a `spawn` or
+    /// `parallel for` body started in a handler. The thread body is checked as
+    /// working on copies of what it names, but a bare state field (or `self`)
+    /// lowers to the actor's own state: the thread wrote it while the handler
+    /// did (an accepted data race, `cnt = cnt + 1` lost updates). Rejected.
+    fn check_thread_actor_state(&mut self, name: &str, span: Span) {
+        if !self
+            .ref_frames
+            .iter()
+            .any(|(_, k)| *k == "spawn" || *k == "parallel for" || *k == "coop_spawn task")
+        {
+            return;
+        }
+        if self.is_actor_state_ref(name) {
+            self.error_with_code(
+                format!("`{name}` is this actor's state, and a `spawn` / `parallel for` body or `coop_spawn` task runs on another thread, so using it there races with the actor's handlers; copy the value into a `let` before the thread starts, or send the result back to the actor as a message"),
+                span,
+                kryos_errors::codes::E0110,
+            );
+        }
+    }
+
+    /// Whether `name`, resolved here, is the handler's actor state: `self` or a
+    /// bare state field not rebound by a parameter or handler-level `let` (V36-3).
+    fn is_actor_state_ref(&self, name: &str) -> bool {
+        let Some(h) = self.actor_handler_scope else { return false };
+        if self.env.var_depth(name) != Some(h) {
+            return false;
+        }
+        name == "self"
+            || (self.actor_handler_state_fields.contains(name) && !self.actor_handler_shadowed.contains(name))
+    }
+
     /// G4 round 36: a closure that rebinds a capture of type `t` owns a real copy of it - a
     /// value with no shared state, or an array of such values (the move copies the array; a
     /// map is not copied and a nested container shares its inner values).
@@ -6418,7 +6951,7 @@ impl TypeChecker {
     fn check_late_reqs(&mut self) {
         self.check_parallel_indirect_writes();
         let mut seen = std::collections::HashSet::new();
-        for (t, kind, sp) in std::mem::take(&mut self.late_reqs) {
+        for (t, kind, sp, _) in std::mem::take(&mut self.late_reqs) {
             // Ordering has its own late check (`check_pending_order`).
             if matches!(kind, GenReqKind::Ordered(_)) {
                 continue;
@@ -6527,9 +7060,32 @@ impl TypeChecker {
             // `|x: dyn Sh| H { d: x }` with an i64 return while the caller used
             // the struct return ABI (LLVM: segfault).
             resolved.push(ret.and_then(|t| {
-                let r = self.engine.resolve(&t);
+                // V40-4: generic variables named as in the parameters above,
+                // so a generic aggregate return (`Box<T>`) is exported for MIR
+                // to substitute per instantiation, not dropped (an i64 return).
+                let r = name_generic_vars(&self.engine.resolve(&t), &roots);
                 if matches!(r, Type::Struct { .. } | Type::Tuple { .. }) {
                     concrete_type_to_type_expr(&r)
+                } else if matches!(r, Type::Result { .. } | Type::Option { .. } | Type::Enum { .. }) {
+                    // V53-1: an enum return (`|x| Ok(x + k)`). With an i64 return
+                    // the LLVM closure call leaked the boxed result. A constructor
+                    // slot nothing fixes (the `Err` above) takes i64, as for a let.
+                    let open: std::collections::HashSet<u32> = self
+                        .bridge_open_vars
+                        .iter()
+                        .filter_map(|v| match self.engine.resolve(&Type::Var(*v)) {
+                            Type::Var(root) => Some(root),
+                            _ => None,
+                        })
+                        .collect();
+                    concrete_type_to_type_expr(&default_open_vars(&r, &open))
+                } else if let Type::Shared { inner } = &r {
+                    // 1.4.1 verifier round 4: a `shared` return (`|| pop(a)`,
+                    // `|| shared(..)`). With an i64 return the ownership pass
+                    // read the result as a borrow and retained it again
+                    // (leak); the typed form returns an owned reference.
+                    concrete_type_to_type_expr(inner)
+                        .map(|i| TypeExpr::Shared { inner: Box::new(i), span: Span::DUMMY })
                 } else if matches!(r, Type::Void) {
                     // G4 round 32: a closure that returns nothing (a bare
                     // `return`); MIR otherwise gave it an i64 return and the
@@ -6686,6 +7242,8 @@ impl TypeChecker {
                 }
 
                 self.current_function_name = Some(name.clone());
+                // V59-1: std's own bodies move `any` through their generics.
+                self.engine.any_met_off = is_stdlib_fn(name);
                 self.seed_tail_lambda_expected(body);
                 if let Some(s) = &sig {
                     // The rows of what the body returns are the UNION of every
@@ -6706,6 +7264,19 @@ impl TypeChecker {
                     self.rigid_generic_ids.extend(s.generic_var_ids.iter().copied());
                 }
                 self.all_rigid_ids.extend(self.rigid_generic_ids.iter().copied());
+                if let Some(s) = &sig {
+                    for p in params.iter().filter(|p| p.ty.is_none() && p.name != "self") {
+                        if let Some((_, t)) = s.params.iter().find(|(n, _)| n == &p.name) {
+                            self.unannot_param_sites.push((
+                                p.span,
+                                t.clone(),
+                                self.rigid_generic_ids.clone(),
+                                p.name.clone(),
+                                format!("`{name}`"),
+                            ));
+                        }
+                    }
+                }
                 let prev_gnames = std::mem::replace(
                     &mut self.current_generic_names,
                     generics
@@ -6760,6 +7331,7 @@ impl TypeChecker {
                 self.engine
                     .end_store_effects(sig.as_ref().map(|s| s.own_cap_var));
                 self.current_function_name = None;
+                self.engine.any_met_off = false;
 
                 // Check for missing return in non-void functions.
                 if let Some(ref ret) = self.current_return_type {
@@ -6819,6 +7391,16 @@ impl TypeChecker {
                         let ft = self.resolve_type_expr(&sf.ty);
                         self.env.define_var_mut(sf.name.clone(), ft);
                     }
+                    // V36-7: see `actor_handler_scope`.
+                    self.actor_handler_scope = Some(self.env.depth() - 1);
+                    self.actor_handler_state_fields =
+                        state_fields.iter().map(|sf| sf.name.clone()).collect();
+                    self.actor_handler_shadowed = h
+                        .params
+                        .iter()
+                        .filter(|p| self.actor_handler_state_fields.contains(&p.name))
+                        .map(|p| p.name.clone())
+                        .collect();
                     // Bind params from the REGISTERED signature, not by
                     // re-resolving `p.ty` here. `register_decl` already resolved
                     // the same `TypeExpr` to build the handler's `FunctionSig`,
@@ -6856,6 +7438,14 @@ impl TypeChecker {
                         if p.name != "self" && p.ty.is_none() {
                             self.named_param_vars.push((p.span, pty.clone()));
                             self.actor_param_vars.push((p.span, pty.clone()));
+                            // V43-3: an actor has no type parameters of its own.
+                            self.unannot_param_sites.push((
+                                p.span,
+                                pty.clone(),
+                                Vec::new(),
+                                p.name.clone(),
+                                format!("`{name}.{}`", h.name),
+                            ));
                         }
                         self.env.define_var(p.name.clone(), pty);
                     }
@@ -6924,6 +7514,9 @@ impl TypeChecker {
                     self.current_function_name = prev_fn;
                     self.current_return_type = prev_ret;
                     self.env.pop_scope();
+                    self.actor_handler_scope = None;
+                    self.actor_handler_shadowed.clear();
+                    self.actor_handler_state_fields.clear();
                 }
                 self.current_self_type = prev_self;
                 self.current_actor_handler = prev_actor_handler;
@@ -6988,7 +7581,11 @@ impl TypeChecker {
                         generics: body_self_generics,
                     })
                 } else {
-                    None
+                    // `impl Num for u8`: the body's `self` is a `u8` (1.4.1
+                    // verifier round 3: it was an unbound variable, so `self as
+                    // i64` was E0100, and a method named like a builtin (`len`)
+                    // was checked as that builtin with no `self` at all, E0102).
+                    builtin_impl_target(target)
                 };
 
                 self.current_self_type = target_ty.clone();
@@ -7413,6 +8010,34 @@ impl TypeChecker {
                             self.rigid_generic_ids.extend(impl_body_tv_ids.iter().copied());
                             self.rigid_generic_ids.extend(sig.generic_var_ids.iter().copied());
                             self.all_rigid_ids.extend(self.rigid_generic_ids.iter().copied());
+                            // V43-2: an unannotated parameter may carry this
+                            // method's own (impl or method) type parameters, or
+                            // the target definition's; any other generic's is
+                            // judged at the end of checking.
+                            {
+                                let mut own = self.rigid_generic_ids.clone();
+                                if let Some(d) = self.env.lookup_struct(target) {
+                                    own.extend(d.generic_var_ids.iter().copied());
+                                } else if let Some(d) = self.env.lookup_enum(target) {
+                                    own.extend(d.generic_var_ids.iter().copied());
+                                }
+                                for gp in m_generics {
+                                    if let Some(Type::Var(id)) = self.env.lookup_var(&gp.name) {
+                                        own.push(*id);
+                                    }
+                                }
+                                for p in m_params.iter().filter(|p| p.ty.is_none() && p.name != "self") {
+                                    if let Some((_, t)) = sig.params.iter().find(|(n, _)| n == &p.name) {
+                                        self.unannot_param_sites.push((
+                                            p.span,
+                                            t.clone(),
+                                            own.clone(),
+                                            p.name.clone(),
+                                            format!("`{target}.{mname}`"),
+                                        ));
+                                    }
+                                }
+                            }
                             // G4 round 13: one alias group per impl type parameter.
                             let alias_def_ids: Vec<u32> = self
                                 .env
@@ -8020,6 +8645,33 @@ impl TypeChecker {
                         // bits (silent miscompile).
                         Some(Expr::MapLiteral { entries, .. }) => entries.is_empty(),
                         Some(Expr::Block { .. }) => true,
+                        // V46-5: an uninitialized `let mut x` (typed by a later
+                        // assignment). The MIR defaulted it to i64, so `x.q`
+                        // was an ICE, and a block tail naming it resolved to an
+                        // outer `x` of another type.
+                        None => pattern.is_none(),
+                        // 1.4.1 verifier round 50 (V50-2): a struct literal with
+                        // an empty container field (`OA { xs: [] }`, `[[]]`,
+                        // `([], 1)`): a generic param only that field mentions is
+                        // fixed by later uses, which the MIR cannot see.
+                        Some(Expr::StructLiteral { fields, .. }) => {
+                            fn empty_lit(e: &Expr) -> bool {
+                                match e {
+                                    Expr::ArrayLiteral { elements, .. } => elements.iter().all(empty_lit),
+                                    Expr::MapLiteral { entries, .. } => entries.is_empty(),
+                                    Expr::TupleLiteral { elements, .. } => elements.iter().any(empty_lit),
+                                    Expr::NoneLiteral { .. } => true,
+                                    Expr::FnCall { callee, args, .. } if args.is_empty() => {
+                                        matches!(callee.as_ref(), Expr::Identifier { name, .. } if name == "None")
+                                    }
+                                    Expr::MethodCall { object, method, args, .. } if args.is_empty() && method == "None" => {
+                                        matches!(object.as_ref(), Expr::Identifier { name, .. } if name == "Option")
+                                    }
+                                    _ => false,
+                                }
+                            }
+                            pattern.is_none() && fields.iter().any(|(_, fe)| empty_lit(fe))
+                        }
                         _ => false,
                     };
                     if record {
@@ -8030,6 +8682,11 @@ impl TypeChecker {
                             .insert(*span, (final_ty.clone(), self.generic_scope_depth > 0))
                         {
                             self.let_collisions.push((*span, prev));
+                        }
+                        // V52-1/2: name the body's rigid vars back to `T` at export, so a
+                        // generic-body `let a = Ok(v)` / `let e = GE.A(..)` exports too.
+                        if !self.current_generic_names.is_empty() {
+                            self.let_type_gnames.insert(*span, self.current_generic_names.clone());
                         }
                     }
 
@@ -8106,9 +8763,33 @@ impl TypeChecker {
                 } else {
                     self.env.define_var(name.clone(), final_ty);
                 }
+                // V36-7: a handler-level `let` rebinding a state field.
+                if pattern.is_none()
+                    && self.actor_handler_scope == Some(self.env.depth() - 1)
+                    && self.actor_handler_state_fields.contains(name.as_str())
+                {
+                    self.actor_handler_shadowed.insert(name.clone());
+                }
                 if let Some((bn, sid)) = ref_borrow_target {
                     let here = self.env.current_scope_id();
                     self.live_borrows.push((bn, sid, here));
+                }
+                // Round 29: remember what a reference variable points at
+                // (`let r = &mut p`, or a copy `let r2 = r`).
+                if pattern.is_none() {
+                    let target = match value.as_ref() {
+                        Some(Expr::Borrow { inner, mutable: m, .. }) => match inner.as_ref() {
+                            Expr::Identifier { name: bn, .. } => {
+                                self.env.var_scope_id(bn).map(|bsid| (bn.clone(), bsid, *m))
+                            }
+                            _ => None,
+                        },
+                        Some(Expr::Identifier { name: src, .. }) => self.ref_var_target(src),
+                        _ => None,
+                    };
+                    if let (Some((bn, bsid, m)), Some(rsid)) = (target, self.env.var_scope_id(name)) {
+                        self.ref_var_targets.push((name.clone(), rsid, bn, bsid, m));
+                    }
                 }
             }
             Stmt::Assign {
@@ -8117,6 +8798,16 @@ impl TypeChecker {
                 span,
                 op,
             } => {
+                // V36-3: a write to actor state from a thread body.
+                {
+                    let mut root = target;
+                    while let Expr::FieldAccess { object, .. } | Expr::IndexAccess { object, .. } = root {
+                        root = object;
+                    }
+                    if let Expr::Identifier { name, span: rsp } = root {
+                        self.check_thread_actor_state(name, *rsp);
+                    }
+                }
                 // Ownership round T (MS-3): a reference variable is never
                 // reassigned (judged in `report_ref_escapes`).
                 if let Expr::Identifier { name, .. } = target {
@@ -8151,6 +8842,30 @@ impl TypeChecker {
                     if !matches!(root, Expr::Identifier { .. } | Expr::Deref { .. }) {
                         self.error_with_code(
                             "this assignment stores into a temporary value (the result of a call or a literal), so the write is lost; bind the value to a `let mut` variable and assign through it"
+                                .to_string(),
+                            *span,
+                            kryos_errors::codes::E0110,
+                        );
+                    }
+                    // Verifier round 27: a field / element store whose place goes
+                    // through a reference (`r.f = v`, `(*r).f = v`, `(*r)[i] = v`,
+                    // `r.xs[0] = v`). `*r` is a copy, so the store went into it
+                    // and was lost (LLVM), or wrote through the caller's value
+                    // (JIT / Cranelift), and `r.f = v` stored `v` over the
+                    // caller's struct handle: a forged pointer, an arbitrary
+                    // memory read with no capability. A `shared` handle's
+                    // `(*h).f = v` is a real place and stays legal.
+                    let base = match root {
+                        Expr::Deref { inner, .. } => inner.as_ref(),
+                        other => other,
+                    };
+                    let through_ref = matches!(base, Expr::Identifier { name, .. }
+                        if self.env.lookup_var(name).cloned().is_some_and(|t| {
+                            matches!(self.engine.resolve(&t), Type::Reference { .. })
+                        }));
+                    if through_ref {
+                        self.error_with_code(
+                            "a field or element cannot be assigned through a reference: `*r` is a copy of the value, so the write would be lost -- copy it out, change the copy and store the whole value back: `let mut c = *r` / `c.f = v` / `*r = c`"
                                 .to_string(),
                             *span,
                             kryos_errors::codes::E0110,
@@ -8312,9 +9027,7 @@ impl TypeChecker {
                     if let Err(mut diag) = unified {
                         // Enhance error message with function context.
                         if let Some(ref fn_name) = self.current_function_name {
-                            let msg = format!(
-                                "function `{fn_name}` declared to return `{expected}`, but body evaluates to `{ret_ty}`"
-                            );
+                            let msg = Self::return_mismatch_msg(self.lambda_depth > 0, fn_name, &expected, &ret_ty);
                             diag = Diagnostic::error(msg)
                                 .with_code(kryos_errors::codes::E0100)
                                 .with_label(
@@ -8386,7 +9099,11 @@ impl TypeChecker {
                         if args.len() == 2
                             && matches!(callee.as_ref(), Expr::Identifier { name, .. } if name == "range"));
                 // Infer the iterable type and determine element type.
-                if matches!(iterable, Expr::RangeExpr { .. }) {
+                if matches!(iterable, Expr::RangeExpr { .. })
+                    || matches!(iterable, Expr::FnCall { callee, args, .. }
+                        if args.len() == 2
+                            && matches!(callee.as_ref(), Expr::Identifier { name, .. } if name == "range"))
+                {
                     self.for_range_spans.insert(iterable.span());
                 }
                 let raw_iter_ty = self.infer_expr(iterable);
@@ -8819,6 +9536,72 @@ impl TypeChecker {
                             self.check_arm_variant_typo(elem, et);
                         }
                     }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 1.4.1 verifier round 37 (V37-4): a bare match-arm pattern naming an
+    /// enum variant (`Red => ..`, also as an or-alternative) is a tag test in
+    /// lowering, so against a subject of a concrete non-enum type (`n: i64`)
+    /// it read the value as an enum and crashed. It is `E0100`, like the
+    /// qualified `Color.Red` there, and so against a type parameter `T`
+    /// (V38-1). Nested positions (a tuple element) are typed in lowering and
+    /// stay bindings.
+    fn check_arm_variant_on_non_enum(&mut self, pattern: &Pattern, subject_ty: &Type) {
+        match pattern {
+            Pattern::Ident { name, span, .. } => {
+                if self.env.find_enum_by_variant(name).is_none() {
+                    return;
+                }
+                let resolved = self.engine.resolve(subject_ty);
+                let non_enum = matches!(
+                    resolved,
+                    Type::I8
+                        | Type::I16
+                        | Type::I32
+                        | Type::I64
+                        | Type::I128
+                        | Type::U8
+                        | Type::U16
+                        | Type::U32
+                        | Type::U64
+                        | Type::U128
+                        | Type::F32
+                        | Type::F64
+                        | Type::Bool
+                        | Type::Char
+                        | Type::Str
+                        | Type::USize
+                        | Type::ISize
+                        | Type::Array { .. }
+                        | Type::Tuple { .. }
+                        | Type::Map { .. }
+                        | Type::Set { .. }
+                        | Type::Struct { .. }
+                        | Type::Function { .. }
+                ) || matches!(resolved, Type::Var(id) if self.rigid_generic_ids.contains(&id));
+                // V38-1: a type parameter `T` is not known to be an enum in the
+                // generic body; each instantiation lowered the arm as a tag test.
+                if non_enum {
+                    let what = if matches!(resolved, Type::Var(_)) {
+                        "a type parameter, not known to be an enum".to_string()
+                    } else {
+                        format!("type `{resolved}`")
+                    };
+                    self.error_with_code(
+                        format!(
+                            "pattern `{name}` matches an enum variant, but this value has {what}; rename the binding"
+                        ),
+                        *span,
+                        kryos_errors::codes::E0100,
+                    );
+                }
+            }
+            Pattern::Or { patterns, .. } => {
+                for alt in patterns {
+                    self.check_arm_variant_on_non_enum(alt, subject_ty);
                 }
             }
             _ => {}
@@ -10601,7 +11384,20 @@ impl TypeChecker {
             }
             return vec![open];
         }
-        edef.generic_var_ids.iter().map(|_| self.engine.fresh_var()).collect()
+        let g = edef.generic_var_ids.iter().map(|_| self.engine.fresh_var()).collect();
+        self.open_variant_generics(g)
+    }
+
+    /// V52-4: a user generic enum's variant leaves the parameters its payload does not mention
+    /// open, like the other slot of `Ok` / `Err`; one nothing ever constrains gets the same i64
+    /// slot at export (`default_open_vars`). A constrained one resolves and is untouched.
+    fn open_variant_generics(&mut self, generics: Vec<Type>) -> Vec<Type> {
+        for g in &generics {
+            if let Type::Var(id) = g {
+                self.bridge_open_vars.push(*id);
+            }
+        }
+        generics
     }
 
     fn stdlib_bridge_generics(
@@ -10690,6 +11486,14 @@ impl TypeChecker {
     /// Tag OR-ed into the file id under which an `if` / `match` value's generic-enum instance
     /// type is exported, keyed by its condition / subject span (ownership round K).
     pub const JOIN_TYPE_FILE: u32 = 1 << 27;
+
+    /// Tag OR-ed into the file id under which a generic struct literal's checked instance type
+    /// is exported, keyed by the literal's span (V51-1..5).
+    pub const STRUCT_LIT_FILE: u32 = 1 << 26;
+
+    /// Tag OR-ed into the file id under which a tuple literal holding a bare `Ok` / `Err` /
+    /// `None` constructor has its checked type exported, keyed by the literal's span (V51-6).
+    pub const TUPLE_LIT_FILE: u32 = 1 << 25;
 
     /// The map key of an exported record for the expression at `sp` under `tag`.
     pub fn export_key(tag: u32, sp: Span) -> Span {
@@ -11069,9 +11873,67 @@ impl TypeChecker {
         }
     }
 
+    /// A constructor whose type arguments its payload may not fix (`Ok` / `Err` / `None`, a user
+    /// generic enum's variant), at the top or inside another constructor's arguments (V51-6, V52-3/4).
+    fn ctor_leaves_open_slot(&self, e: &Expr) -> bool {
+        let generic_enum_variant = |ty: &str, v: &str| {
+            self.env.lookup_enum(ty).is_some_and(|d| {
+                !d.generic_var_ids.is_empty() && d.variants.iter().any(|(n, _)| n == v)
+            })
+        };
+        // V54-2: the std `Result` / `Option` constructors in every spelling (`Option.None`,
+        // `Option::None`, `Result::Ok(p)`, `Option::Some(p)`), not only `Result.Ok(..)`.
+        let std_ctor = |ty: &str, v: &str, args: &[Expr]| match (ty, v) {
+            ("Result", "Ok" | "Err") | ("Option", "None") => true,
+            ("Option", "Some") => args.iter().any(|a| self.ctor_leaves_open_slot(a)),
+            _ => false,
+        };
+        let qualified = |ty: &str, v: &str, args: &[Expr]| std_ctor(ty, v, args) || generic_enum_variant(ty, v);
+        match e {
+            Expr::NoneLiteral { .. } => true,
+            Expr::FnCall { callee, args, .. } => {
+                let open = matches!(callee.as_ref(), Expr::Identifier { name, .. } if name == "Ok" || name == "Err" || name == "None");
+                let ctor = open || matches!(callee.as_ref(), Expr::Identifier { name, .. } if name == "Some");
+                open || (ctor && args.iter().any(|a| self.ctor_leaves_open_slot(a)))
+            }
+            Expr::MethodCall { object, method, args, .. } => match object.as_ref() {
+                Expr::Identifier { name, .. } => qualified(name, method, args),
+                _ => false,
+            },
+            Expr::StaticMethodCall { type_name, method, args, .. } => qualified(type_name, method, args),
+            // V53-4: a nullary variant `G1.Z` (field access) / `L::Nil` (one qualified identifier).
+            Expr::FieldAccess { object, field, .. } => {
+                matches!(object.as_ref(), Expr::Identifier { name, .. } if qualified(name, field, &[]))
+            }
+            Expr::Identifier { name, .. } => match name.split_once("::") {
+                Some((ty, v)) => qualified(ty, v, &[]),
+                // A bare nullary variant (`Nil`, `None`), unless a variable of that name shadows it.
+                None => {
+                    self.env.lookup_var(name).is_none()
+                        && (name == "None"
+                            || self
+                                .env
+                                .find_enum_by_variant(name)
+                                .is_some_and(|d| !d.generic_var_ids.is_empty()))
+                }
+            },
+            // V53-3: an open-slot constructor inside an array / map / tuple literal.
+            Expr::ArrayLiteral { elements, .. } | Expr::TupleLiteral { elements, .. } => {
+                elements.iter().any(|a| self.ctor_leaves_open_slot(a))
+            }
+            Expr::MapLiteral { entries, .. } => entries
+                .iter()
+                .any(|(k, v)| self.ctor_leaves_open_slot(k) || self.ctor_leaves_open_slot(v)),
+            _ => false,
+        }
+    }
+
     fn record_let_type(&mut self, span: Span, ty: Type) {
         if let Some(prev) = self.resolved_let_types.insert(span, ty) {
             self.let_type_collisions.push((span, prev));
+        }
+        if !self.current_generic_names.is_empty() {
+            self.let_type_gnames.insert(span, self.current_generic_names.clone());
         }
     }
 
@@ -12181,6 +13043,17 @@ impl TypeChecker {
         }
     }
 
+    /// Round 29: what the reference variable `name` in scope points at:
+    /// (target, id of the scope binding the target, mutable).
+    fn ref_var_target(&self, name: &str) -> Option<(String, u64, bool)> {
+        let sid = self.env.var_scope_id(name)?;
+        self.ref_var_targets
+            .iter()
+            .rev()
+            .find(|(r, rsid, ..)| r == name && *rsid == sid)
+            .map(|(_, _, bn, bsid, m)| (bn.clone(), *bsid, *m))
+    }
+
     pub fn infer_expr(&mut self, expr: &Expr) -> Type {
         // Ownership round U (F2): `f(&x, { x = .. })` -- the reference an
         // argument takes is held for the whole call.
@@ -12194,6 +13067,38 @@ impl TypeChecker {
                             self.live_borrows.push((name.clone(), sid, here));
                         }
                     }
+                }
+            }
+            // Round 28: `&mut x` is exclusive (language reference 2.4): a
+            // second `&x` / `&mut x` of the same variable in one call is E0110.
+            // Round 29: a reference variable argument counts as a borrow of
+            // what it points at (`let r = &mut p; f(&p, r)`).
+            let borrowed: Vec<(String, Option<u64>, bool, Span)> = args
+                .iter()
+                .filter_map(|a| match a {
+                    Expr::Borrow { inner, mutable, span } => match inner.as_ref() {
+                        Expr::Identifier { name, .. } => {
+                            Some((name.clone(), self.env.var_scope_id(name), *mutable, *span))
+                        }
+                        _ => None,
+                    },
+                    Expr::Identifier { name, span } => {
+                        self.ref_var_target(name).map(|(bn, bsid, m)| (bn, Some(bsid), m, *span))
+                    }
+                    _ => None,
+                })
+                .collect();
+            for (i, (name, sid, mutable, span)) in borrowed.iter().enumerate() {
+                let clash = borrowed
+                    .iter()
+                    .enumerate()
+                    .any(|(j, (n2, s2, m2, _))| j != i && n2 == name && s2 == sid && (*mutable || *m2));
+                if clash && *mutable {
+                    self.error_with_code(
+                        format!("`&mut {name}` is exclusive: this call also borrows `{name}` in another argument -- pass one reference, or copy the value for the other"),
+                        *span,
+                        kryos_errors::codes::E0110,
+                    );
                 }
             }
         }
@@ -12653,13 +13558,21 @@ impl TypeChecker {
                 // (`pr(Ok("a"))` binds `T = Result<str, _>`): the MIR instantiates
                 // the callee from the argument's type, which for a constructor
                 // with an open parameter it types as the payload-less stub.
+                // 1.4.1 (leak): a `Ok(..)` / `Err(..)` argument of any function, too. Its
+                // other parameter is open, so the MIR typed the temporary as the erased
+                // stub, which the temporary-drop pass cannot release (`pr(Ok(s))` leaked
+                // the boxed struct on every call).
                 else if let Expr::Identifier { name, .. } = callee.as_ref() {
-                    if self
+                    let generic = self
                         .env
                         .lookup_function(name)
-                        .is_some_and(|sig| !sig.generic_var_ids.is_empty())
-                    {
-                        for arg in args {
+                        .is_some_and(|sig| !sig.generic_var_ids.is_empty());
+                    let result_ctor = |a: &Expr| {
+                        matches!(a, Expr::FnCall { callee, .. }
+                            if matches!(callee.as_ref(), Expr::Identifier { name, .. } if name == "Ok" || name == "Err"))
+                    };
+                    if generic || args.iter().any(result_ctor) {
+                        for arg in args.iter().filter(|a| generic || result_ctor(a)) {
                             if call_shaped(arg) {
                                 if let Some((aty, in_generic)) =
                                     self.call_types.get(&arg.span()).cloned()
@@ -12771,9 +13684,21 @@ impl TypeChecker {
 
             // Identifier lookup.
             Expr::Identifier { name, span } => {
+                self.check_thread_actor_state(name, *span);
                 if let (Some(f), Some(d)) = (self.sh_fname(), self.env.var_depth(name)) {
-                    let ty = self.env.lookup_var(name).cloned().unwrap_or(Type::Error);
-                    let m = self.env.is_mutable(name);
+                    // V36-3: actor state is never a closure's own copy (lowering
+                    // reaches it through `self`), so a closure using it shares
+                    // state for the thread rule, like a captured map.
+                    let state = self.is_actor_state_ref(name);
+                    let ty = if state {
+                        Type::Error
+                    } else {
+                        self.env.lookup_var(name).cloned().unwrap_or(Type::Error)
+                    };
+                    // V39-2: `Type::Error` alone is not a shared type, so a
+                    // closure reaching the state through `self` (`self.cnt = ..`)
+                    // was judged to own what it captured; mark it shared.
+                    let m = self.env.is_mutable(name) || state;
                     self.sh_refs.push((f, name.clone(), d, *span));
                     self.sh_ref_info.push((ty, m));
                 } else if !self.sh_callees.contains(&(span.file_id, span.start)) && self.env.lookup_function(name).is_some() {
@@ -13219,6 +14144,8 @@ impl TypeChecker {
                         if let Err(diag) = self.engine.unify(key, &idx_ty, *span) {
                             self.diagnostics.push(diag);
                         }
+                        // V61-1: `m[a] = v` stored an `any` key into a `map<str, _>`.
+                        self.note_join_kind(key, &idx_ty, index.span(), AnyStore::Key);
                         *value.clone()
                     }
                     // String indexing: str[i] -> str (single character)
@@ -13336,6 +14263,51 @@ impl TypeChecker {
                         }
                     }
                 }
+                // 1.4.1: the builtin `range(a, b)` exists only as a `for` loop header (the
+                // lowering turns it into a counter loop); used as a value it named a function
+                // no backend defines, so the program passed `check` and failed to link.
+                if let Expr::Identifier { name: cname, .. } = callee.as_ref() {
+                    if cname == "range"
+                        && !self.for_range_spans.contains(span)
+                        && self.env.lookup_var("range").is_none()
+                        && self
+                            .env
+                            .lookup_function("range")
+                            .is_some_and(|s| s.own_cap_var == self.builtin_cap_var)
+                    {
+                        self.error_with_code(
+                            "`range(a, b)` without an import is only allowed as the iterable of a `for` loop; for an array of the values add `use std::iter::{range}`"
+                                .to_string(),
+                            *span,
+                            kryos_errors::codes::E0110,
+                        );
+                    }
+                    // 1.4.1 verifier round 35 (V35-7): inside an actor handler a
+                    // bare call to a name that is both a function-typed state field
+                    // and a function or builtin is ambiguous. This checker typed it
+                    // as the field while the capability check and the lowering call
+                    // the function (`apply("hi")` with a `fn(str) -> str` field and
+                    // a global `fn apply(x: i64)` passed a string as an integer).
+                    // Rejected rather than resolved either way.
+                    // A local of that name visible here (a parameter, a
+                    // handler-level `let`, or a binding in an inner scope) is
+                    // what the call means, and is not ambiguous (V36-7).
+                    let field_visible = self.actor_handler_scope.is_some()
+                        && self.env.var_depth(cname) == self.actor_handler_scope
+                        && !self.actor_handler_shadowed.contains(cname.as_str());
+                    if field_visible
+                        && self.current_actor_fn_state_fields.contains(cname.as_str())
+                        && self.env.lookup_function(cname).is_some()
+                    {
+                        self.error_with_code(
+                            format!(
+                                "`{cname}(..)` in an actor handler is ambiguous: `{cname}` is both a state field and a function; rename one of them"
+                            ),
+                            *span,
+                            kryos_errors::codes::E0110,
+                        );
+                    }
+                }
                 // Extract callee name for attribute checks.
                 let callee_name_str = match callee.as_ref() {
                     Expr::Identifier { name, .. } => Some(name.clone()),
@@ -13439,7 +14411,7 @@ impl TypeChecker {
                                 let generics = if fresh_generics.is_empty() {
                                     self.stdlib_bridge_generics(&edef.name, cname, &arg_tys)
                                 } else {
-                                    fresh_generics
+                                    self.open_variant_generics(fresh_generics)
                                 };
                                 return Type::Enum {
                                     name: edef.name.clone(),
@@ -13710,7 +14682,26 @@ impl TypeChecker {
                                 } else {
                                     self.seed_slot(arg, param_ty);
                                 }
+                                // 1.4.1 verifier round 37 (V37-3): a `coop_spawn` task runs later,
+                                // on the thread that calls `coop_run`, so like a `spawn` body it is a
+                                // frame of its own (actor state and outside references are checked).
+                                let is_coop = matches!(&callee_name_str, Some(n) if n == "coop_spawn");
+                                if is_coop {
+                                    self.ref_frames.push((self.env.depth(), "coop_spawn task"));
+                                    // V39-2: a function VALUE handed to `coop_spawn` (`coop_spawn(f)`)
+                                    // runs on the thread that calls `coop_run`, like a closure used in
+                                    // a `spawn` body: the shared-closure thread rule applies to it.
+                                    // V40-2: so does a closure LITERAL task - its body is the
+                                    // thread body, so a state-sharing closure it calls
+                                    // (`coop_spawn(|| f())`) crosses like one named in a `spawn`.
+                                    if let Some(f) = self.sh_fname() {
+                                        self.sh_threads.push((f, arg.span(), self.env.depth()));
+                                    }
+                                }
                                 let arg_ty = self.infer_call_arg(arg);
+                                if is_coop {
+                                    self.ref_frames.pop();
+                                }
                                 // LEDGER root R4 (spawn family). MIR `lower_coop_spawn` RUNS a
                                 // closure-literal argument's body on the cooperative task, so like
                                 // `spawn <lambda>` its row is charged to the enclosing frame (a plain
@@ -13720,6 +14711,30 @@ impl TypeChecker {
                                 {
                                     if let Type::Function { caps, .. } = self.engine.resolve(&arg_ty) {
                                         self.accumulate_caps(&caps);
+                                    }
+                                }
+                                // 1.4.1 verifier round 38 (V38-3): a function VALUE argument
+                                // (`coop_spawn(t)`) is now called by the task (it was evaluated and
+                                // never run), so its capabilities are charged like a call's, and one
+                                // that takes parameters has nothing to be called with.
+                                if matches!(&callee_name_str, Some(n) if n == "coop_spawn")
+                                    && !matches!(
+                                        arg,
+                                        Expr::Lambda { .. }
+                                            | Expr::Block { .. }
+                                            | Expr::FnCall { .. }
+                                            | Expr::MethodCall { .. }
+                                    )
+                                {
+                                    if let Type::Function { params, caps, .. } = self.engine.resolve(&arg_ty) {
+                                        self.accumulate_caps(&caps);
+                                        if !params.is_empty() {
+                                            self.error_with_code(
+                                                "a `coop_spawn` task is called with no arguments, but this function takes parameters; pass `|| f(..)`".to_string(),
+                                                arg.span(),
+                                                kryos_errors::codes::E0110,
+                                            );
+                                        }
                                     }
                                 }
                                 // G4 round 12: the builtin `min` / `max` compares the raw 64-bit
@@ -13788,11 +14803,23 @@ impl TypeChecker {
                                     }
                                     _ => true,
                                 };
+                                // V59-1 follow-up: a polymorphic builtin's / the bridge's bare
+                                // `any` parameter is a sink -- the argument flows INTO it, no
+                                // `any` comes out -- so it does not make the argument's var `any`
+                                // (`|a, k| contains(a, k)`, `len(y)` on a still-open var).
+                                let sink = !indirect
+                                    && matches!(param_ty, Type::Error)
+                                    && matches!(callee.as_ref(), Expr::Identifier { name, .. } if self.callee_is_bridge(name));
+                                let prev_off = self.engine.any_met_off;
+                                if sink {
+                                    self.engine.any_met_off = true;
+                                }
                                 let unified = if indirect {
                                     self.unify_no_dyn(param_ty, &arg_ty, arg.span())
                                 } else {
                                     self.engine.unify(param_ty, &arg_ty, arg.span())
                                 };
+                                self.engine.any_met_off = prev_off;
                                 if let Err(diag) = unified {
                                     self.diagnostics.push(diag);
                                 }
@@ -13984,6 +15011,20 @@ impl TypeChecker {
                 let obj_ty = self.infer_expr(object);
                 self.note_any_operand(&obj_ty, *span, &format!("the receiver of `.{method}()`"));
                 let obj_ty = self.engine.resolve(&obj_ty);
+                // 1.4.1: the receiver's struct / actor, so the capability check can
+                // tell same-named actor handlers apart (actor_qualify.rs).
+                self.builtin_sugar.note_receiver(
+                    SugarKey {
+                        decl: self.cur_decl_addr,
+                        span: *span,
+                        method: method.clone(),
+                        nargs: args.len(),
+                    },
+                    match &obj_ty {
+                        Type::Struct { name, .. } => Some(name.clone()),
+                        _ => None,
+                    },
+                );
 
                 // Builtin method sugar: `xs.len()` on a builtin receiver is the call
                 // `len(xs)` of the global builtin (builtin_methods.rs). Only a
@@ -14007,7 +15048,16 @@ impl TypeChecker {
                 // `Showable::show(self) -> str` is in scope. Each impl resolves
                 // the actual function during monomorphization in MIR lowering.
                 if let Type::Var(id) = &obj_ty {
-                    if let Some(bounds) = self.generic_var_bounds.get(id).cloned() {
+                    // V53-2: a fresh var unified with `T` (an `Ok(v)` slot meeting a
+                    // `Result<T, T>` annotation) can become the root; the bounds
+                    // stay keyed by `T`'s own id, so look them up through it.
+                    let bounds = self.generic_var_bounds.get(id).cloned().or_else(|| {
+                        self.generic_var_bounds
+                            .iter()
+                            .find(|(k, _)| self.engine.resolve(&Type::Var(**k)) == Type::Var(*id))
+                            .map(|(_, b)| b.clone())
+                    });
+                    if let Some(bounds) = bounds {
                         for trait_name in &bounds {
                             if let Some(trait_def) =
                                 self.env.lookup_trait(trait_name).cloned()
@@ -14344,7 +15394,7 @@ impl TypeChecker {
                             let generics = if fresh_generics.is_empty() {
                                 self.stdlib_bridge_generics(tname, method, &arg_tys)
                             } else {
-                                fresh_generics
+                                self.open_variant_generics(fresh_generics)
                             };
                             return Type::Enum {
                                 name: tname.clone(),
@@ -14677,7 +15727,7 @@ impl TypeChecker {
                         let generics = if fresh_generics.is_empty() {
                             self.stdlib_bridge_generics(type_name, method, &arg_tys)
                         } else {
-                            fresh_generics
+                            self.open_variant_generics(fresh_generics)
                         };
                         return Type::Enum {
                             name: type_name.clone(),
@@ -14873,6 +15923,7 @@ impl TypeChecker {
                                     self.diagnostics.push(diag);
                                 }
                             }
+                            self.note_join_any(&first_ty, &elem_ty, elem.span());
                             // the widest literal type wins: `[5, 18446744073709551615]` is `[u64]`
                             let erv = Some(self.rv_at(elem.span()));
                             first_ty = self.widen_join(&first_ty, &elem_ty, &erv);
@@ -14894,9 +15945,20 @@ impl TypeChecker {
                     }
                 }
             }
-            Expr::TupleLiteral { elements, .. } => Type::Tuple {
-                elements: elements.iter().map(|e| self.infer_expr(e)).collect(),
-            },
+            Expr::TupleLiteral { elements, span } => {
+                let ty = Type::Tuple {
+                    elements: elements.iter().map(|e| self.infer_expr(e)).collect(),
+                };
+                // V51-6: a bare `Ok(..)` / `Err(..)` / `None()` element leaves its other type
+                // argument to the context; the MIR typed it (and so the tuple) as the generic stub,
+                // which no ownership rule releases. Export the tuple's checked type.
+                // V52-3/4: also a constructor nested in another (`Some(None())`) and a user
+                // generic enum's variant (`GE.A(p)` leaves `GE<T, U>`'s `U` to the context).
+                if elements.iter().any(|e| self.ctor_leaves_open_slot(e)) {
+                    self.record_let_type(Self::export_key(Self::TUPLE_LIT_FILE, *span), ty.clone());
+                }
+                ty
+            }
             Expr::MapLiteral { entries, span } => {
                 if entries.is_empty() {
                     Type::Map {
@@ -14919,6 +15981,8 @@ impl TypeChecker {
                         if let Err(diag) = self.engine.unify(&val_ty, &vt, *span) {
                             self.diagnostics.push(diag);
                         }
+                        self.note_join_kind(&key_ty, &kt, k.span(), AnyStore::Key);
+                        self.note_join_any(&val_ty, &vt, v.span());
                     }
                     Type::Map {
                         key: Box::new(key_ty),
@@ -15073,6 +16137,13 @@ impl TypeChecker {
                             kryos_errors::codes::E0100,
                         );
                     }
+                    // V51-1..5: the literal's instance type, resolved at end-of-check and read by the
+                    // MIR, which otherwise guesses the type arguments from the field expressions
+                    // (an empty or nested field fixes nothing there, so `T` fell back to i64).
+                    if !fresh_generics.is_empty() {
+                        let lit_ty = Type::Struct { name: name.clone(), generics: fresh_generics.clone() };
+                        self.record_let_type(Self::export_key(Self::STRUCT_LIT_FILE, *span), lit_ty);
+                    }
                     Type::Struct {
                         name: name.clone(),
                         generics: fresh_generics,
@@ -15151,6 +16222,21 @@ impl TypeChecker {
                         }
                     })
                     .collect();
+                // V43-4: a closure is lowered with the type parameters of the
+                // body it sits in; any other generic's parameter reaching an
+                // unannotated parameter (a module-level `let SHOW = |v| ..`
+                // called from `fn g<T>`) is judged at the end of checking.
+                for (p, t) in params.iter().zip(param_types.iter()) {
+                    if p.ty.is_none() {
+                        self.unannot_param_sites.push((
+                            p.span,
+                            t.clone(),
+                            self.rigid_generic_ids.clone(),
+                            p.name.clone(),
+                            "this closure".to_string(),
+                        ));
+                    }
+                }
 
                 let ret = if let Some(t) = ret_ty.as_ref() {
                     self.resolve_type_expr(t)
@@ -15388,6 +16474,7 @@ impl TypeChecker {
                                     self.diagnostics.push(diag);
                                 }
                             }
+                            self.note_join_any(&joined, &else_ty, *span);
                             let else_rv = self.block_rv(else_blk);
                             let mut out = self.widen_join(&joined, &else_ty, &else_rv);
                             let before = self.diagnostics.len();
@@ -15531,6 +16618,7 @@ impl TypeChecker {
                 for arm in arms {
                     self.env.push_scope();
                     self.check_arm_variant_typo(&arm.pattern, &subject_ty);
+                    self.check_arm_variant_on_non_enum(&arm.pattern, &subject_ty);
                     self.bind_pattern(&arm.pattern, &subject_ty);
                     // The guard is an expression like any other, typed with the pattern's
                     // bindings in scope: an undefined name is an error, it must be `bool`, and
@@ -15564,6 +16652,7 @@ impl TypeChecker {
                                 self.diagnostics.push(diag);
                             }
                         }
+                        self.note_join_any(&first, &arm_ty, arm.body.span());
                         let arv = Some(self.rv_at(arm.body.span()));
                         result_ty = Some(self.widen_join(&first, &arm_ty, &arv));
                     } else {
@@ -15726,6 +16815,15 @@ impl TypeChecker {
                         *bspan,
                         kryos_errors::codes::E0110,
                     );
+                }
+                // 1.4.1 verifier round 34 (F4): `&mut x` rebinds `x` like `x = ..`
+                // (the MIR lowering captures it by move since round 33), so the
+                // thread-sharing check sees the same kind of write (`sh_marks` 2).
+                if *mutable {
+                    if let Expr::Identifier { span: rs, .. } = inner.as_ref() {
+                        let e = self.sh_marks.entry((rs.file_id, rs.start)).or_insert(0);
+                        *e = (*e).max(2);
+                    }
                 }
                 let inner_ty = self.infer_expr(inner);
                 Type::Reference {
@@ -16351,6 +17449,17 @@ impl TypeChecker {
 
 // ── Public API ───────────────────────────────────────────────────────
 
+/// The type `self` has in an impl for a builtin scalar or `str`
+/// (`impl Num for u8`); `None` for any other target name.
+fn builtin_impl_target(target: &str) -> Option<Type> {
+    match target {
+        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" | "bool" | "char" | "str" => {
+            Type::from_name(target)
+        }
+        _ => None,
+    }
+}
+
 /// Type-check a module, returning all diagnostics found.
 /// True when `ty` is a type whose un-annotated closure param we want to flow
 /// into MIR rather than defaulting to i64: pointer/heap-represented types
@@ -16729,12 +17838,44 @@ pub fn type_check_elaborated(
     std::collections::HashMap<Span, Vec<Option<TypeExpr>>>,
     std::collections::HashMap<Span, TypeExpr>,
 ) {
+    let (d, lp, lt, _) = type_check_elaborated_receivers(module);
+    (d, lp, lt)
+}
+
+/// [`type_check_elaborated`], plus each method call's resolved receiver, for
+/// [`crate::actor_qualify::check_capabilities_qualified`]. Every pipeline that
+/// runs the capability check on the module it type-checked should use this
+/// pair, so same-named actor handlers are charged separately.
+pub fn type_check_elaborated_receivers(
+    module: &mut Module,
+) -> (
+    Vec<Diagnostic>,
+    std::collections::HashMap<Span, Vec<Option<TypeExpr>>>,
+    std::collections::HashMap<Span, TypeExpr>,
+    crate::actor_qualify::MethodReceivers,
+) {
     pad_impl_generics(module);
     let (mut diagnostics, lambda_params, let_types, sugar) = type_check_full(module);
     write_back_param_types(module, &let_types);
     diagnostics.extend(generic_trait_diags(module));
     diagnostics.extend(crate::builtin_methods::elaborate_builtin_methods(module, &sugar));
-    (diagnostics, lambda_params, let_types)
+    // Declaration addresses are stable from the check to here (nothing above
+    // adds or removes a declaration); key the receivers by index instead.
+    let index: std::collections::HashMap<usize, usize> = module
+        .declarations
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d as *const Decl as usize, i))
+        .collect();
+    let receivers = sugar
+        .receivers()
+        .iter()
+        .filter_map(|(k, v)| {
+            let i = *index.get(&k.decl)?;
+            Some(((i, k.span, k.method.clone(), k.nargs), v.clone()))
+        })
+        .collect();
+    (diagnostics, lambda_params, let_types, receivers)
 }
 
 /// G4 round 28: give each unannotated parameter of a named function or method
@@ -19717,6 +20858,7 @@ fn type_check_with_lambda_params_inner(
     checker.judge_deferred_global_any();
     checker.report_any_flows();
     checker.judge_pending_casts();
+    checker.report_prelude_escapes();
     checker.report_any_operands();
     checker.report_ref_escapes();
 
@@ -19734,15 +20876,6 @@ fn type_check_with_lambda_params_inner(
     // Resolve recorded empty-array let bindings through the (now fully unified)
     // engine and convert to TypeExpr for the MIR. Only keep those whose element
     // resolved to a concrete (non-var) type.
-    let let_types: std::collections::HashMap<Span, TypeExpr> = checker
-        .resolved_let_types
-        .iter()
-        .filter_map(|(span, ty)| {
-            let resolved = checker.engine.resolve(ty);
-            concrete_type_to_type_expr(&resolved).map(|te| (*span, te))
-        })
-        .collect();
-    let mut let_types = let_types;
     let open_roots: std::collections::HashSet<u32> = checker
         .bridge_open_vars
         .clone()
@@ -19752,14 +20885,46 @@ fn type_check_with_lambda_params_inner(
             _ => None,
         })
         .collect();
+    // Resolve a recorded type; inside a generic body name its rigid vars back to `T` FIRST (an
+    // open slot unified with `T` shares its root), then give the open `Ok` / `Err` / `None` /
+    // variant slots nothing constrains the MIR's i64 slot (V52-1). `None` in a generic body
+    // with no recorded names: rigid and open vars cannot be told apart, so nothing is defaulted.
+    let export_resolve = |span: &Span, ty: &Type, in_generic: bool| -> Type {
+        let mut resolved = checker.engine.resolve(ty);
+        let gnames = checker.let_type_gnames.get(span);
+        if let Some(gnames) = gnames {
+            let roots: Vec<(u32, String)> = gnames
+                .iter()
+                .flat_map(|(ids, n)| {
+                    ids.iter()
+                        .filter_map(|id| match checker.engine.resolve(&Type::Var(*id)) {
+                            Type::Var(r) => Some((r, n.clone())),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            resolved = name_generic_vars(&resolved, &roots);
+        }
+        if !in_generic || gnames.is_some() {
+            resolved = default_open_vars(&resolved, &open_roots);
+        }
+        resolved
+    };
+    let let_types: std::collections::HashMap<Span, TypeExpr> = checker
+        .resolved_let_types
+        .iter()
+        .filter_map(|(span, ty)| {
+            let resolved = export_resolve(span, ty, false);
+            concrete_type_to_type_expr(&resolved).map(|te| (*span, te))
+        })
+        .collect();
+    let mut let_types = let_types;
     for (span, (ty, in_generic)) in checker.resolved_result_lets.iter() {
         if let_types.contains_key(span) {
             continue;
         }
-        let mut resolved = checker.engine.resolve(ty);
-        if !*in_generic {
-            resolved = default_open_vars(&resolved, &open_roots);
-        }
+        let resolved = export_resolve(span, ty, *in_generic);
         if !exports_checker_type(&resolved, &checker.actor_names) {
             continue;
         }
@@ -20338,7 +21503,9 @@ fn expr_diverges(expr: &Expr) -> bool {
         Expr::MatchExpr { arms, .. } => {
             !arms.is_empty() && arms.iter().all(|a| expr_diverges(&a.body))
         }
-        _ => false,
+        // 1.4.1: a `panic(..)` / `exit(..)` / `abort()` arm or branch never yields a value, like
+        // `throw`, so it no longer forces the join to `void`.
+        _ => is_diverging_builtin_call(expr),
     }
 }
 
@@ -20347,10 +21514,15 @@ fn is_diverging_builtin_call(expr: &Expr) -> bool {
     matches!(expr, Expr::FnCall { callee, .. }
         if matches!(&**callee, Expr::Identifier { name, span }
             if matches!(name.as_str(), "panic" | "exit" | "abort")
+                && !USER_DIVERGER_FNS.with(|c| c.borrow().contains(name.as_str()))
                 && !LOCAL_DIVERGER_CALLS.with(|c| c.borrow().contains(&(span.file_id, span.start)))))
 }
 
 thread_local! {
+    /// `panic` / `exit` / `abort` declared as functions by the program: a user function
+    /// shadows the builtin and returns, so its call does not diverge (1.4.1).
+    static USER_DIVERGER_FNS: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
     /// Callee spans of calls to `panic` / `exit` / `abort` that name a local or parameter (a
     /// function value that returns), recorded as they are inferred (ownership round J).
     static LOCAL_DIVERGER_CALLS: std::cell::RefCell<std::collections::HashSet<(u32, u32)>> =

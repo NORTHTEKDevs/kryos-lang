@@ -1,0 +1,12 @@
+// expect-check: E0506
+// 1.4.1 verifier round 6 finding 1: importing any std::tensor function put the module's
+// private `extern { fn kryos_tensor_zeros }` in reach; calling it from user code under
+// deny!(all) compiled and dereferenced address 4096. A stdlib native used from user code
+// needs `ffi`, exactly like one the user declares.
+use std::tensor::{tensor_zeros}
+fn main() {
+    deny!(all) {
+        let t = kryos_tensor_zeros(4096, 1)
+        println(t)
+    }
+}

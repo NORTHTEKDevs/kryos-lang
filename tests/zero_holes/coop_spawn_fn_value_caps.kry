@@ -1,0 +1,18 @@
+// expect-check: E0110
+// 1.4.1 verifier round 38 (V38-3): a function value handed to `coop_spawn`
+// is called by the task, so its capabilities are charged at the
+// `coop_spawn` like a call's. Under `deny!(fs:write)` the writer made
+// elsewhere is rejected (it was charged nothing, and never ran).
+@capabilities(fs:write)
+fn make_writer() -> fn() -> i64 {
+    return || file_write("coop_spawn_fn_value_caps.txt", "x")
+}
+
+@capabilities(fs:write)
+fn main() {
+    let w = make_writer()
+    deny!(fs:write) {
+        coop_spawn(w)
+    }
+    coop_run()
+}

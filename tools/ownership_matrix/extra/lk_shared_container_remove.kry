@@ -1,0 +1,59 @@
+// Leak row (1.4.1 verifier round 3 finding 1): a bare `shared` handle held as a MAP VALUE or
+// ARRAY ELEMENT leaked (handle + payload) when the container let go of it: `map_delete`
+// (statement and `m = map_delete(m, k)`), a map overwrite `m[k] = shared(..)`, `pop(a)` as a
+// statement and `let p = pop(a)`, also through struct fields (`r.m[..]`, `r.a`). A handle
+// read out before the removal stays valid (refcount, not free). All backends.
+struct Cell {
+    v: i64,
+}
+struct Reg {
+    m: map<str, shared Cell>,
+    a: [shared [str]],
+}
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut c = 0
+    let mut i = 0
+    while i < iters {
+        let t = to_string(i)
+        let mut m: map<str, shared Cell> = {}
+        m["a"] = shared(Cell { v: 1 })
+        map_delete(m, "a")
+        m["b"] = shared(Cell { v: 2 })
+        m["b"] = shared(Cell { v: 3 })
+        c = c + m["b"].v
+        let x = m["b"]
+        map_delete(m, "b")
+        c = c + x.v + len(m)
+        let mut mi: map<i64, shared str> = {}
+        mi[i] = shared("x" + t)
+        mi = map_delete(mi, i)
+        let ms: map<str, shared [str]> = {}
+        let s = shared(["y" + t])
+        ms["k"] = s
+        ms["k"] = s
+        map_delete(ms, "k")
+        c = c + len(*s) + len(mi)
+        let mut a: [shared [str]] = [shared(["p" + t]), shared(["q" + t])]
+        pop(a)
+        let p: shared [str] = pop(a)
+        c = c + len(*p) + len(a)
+        let h = shared(Cell { v: 4 })
+        let mut ha: [shared Cell] = [h, h]
+        pop(ha)
+        c = c + h.v
+        let mut r = Reg { m: {}, a: [] }
+        r.m["x"] = shared(Cell { v: 5 })
+        r.m["x"] = shared(Cell { v: 6 })
+        push(r.a, shared(["s" + t]))
+        push(r.a, shared(["u" + t]))
+        pop(r.a)
+        c = c + r.m["x"].v + len(r.a)
+        i = i + 1
+    }
+    println(c)
+}

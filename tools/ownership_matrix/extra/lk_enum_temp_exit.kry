@@ -1,0 +1,62 @@
+// 1.4.1 verifier round 16: an enum returned by a user call and used as a
+// temporary argument in a statement left early (`match olen(ename(mke(s)))`
+// with returning arms) was not released on that exit.
+use std::option::{Option, Some, None}
+
+enum E {
+    A(str),
+    B([str]),
+}
+
+fn mke(s: str) -> E {
+    if len(s) > 0 {
+        return E.A(s + "a")
+    }
+    return E.B([s])
+}
+
+fn ename(e: E) -> str {
+    match e {
+        E.A(t) => { return t }
+        E.B(xs) => { return xs[0] }
+    }
+}
+
+fn olen(s: str) -> Option<i64> {
+    if len(s) > 0 {
+        return Some(len(s))
+    }
+    return None()
+}
+
+fn early(s: str) -> i64 {
+    match olen(ename(mke(s))) {
+        Some(n) => { return n }
+        None() => { return 0 }
+    }
+}
+
+fn brk(s: str) -> i64 {
+    let mut i = 0
+    while i < 3 {
+        match olen(ename(mke(s + "q"))) {
+            Some(n) => { break }
+            None() => { i = i + 1 }
+        }
+    }
+    return i + 1
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        acc = acc + early(s) + brk(s)
+        i = i + 1
+    }
+    println(to_string(acc))
+}

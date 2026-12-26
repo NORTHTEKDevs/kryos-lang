@@ -1,0 +1,9 @@
+// expect-check: E0506
+// 1.4.1 verifier round 6 finding 1: `kryos_env_get` from std::process's private extern block
+// took raw addresses under `process` alone (arbitrary read/write). It needs `ffi` too.
+use std::process::{env_get}
+@capabilities(process)
+fn main() {
+    let x = kryos_env_get(4096, 4, 8192, 8)
+    println(x)
+}

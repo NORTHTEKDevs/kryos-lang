@@ -1,0 +1,16 @@
+// expect-check: E0110
+// Verifier round 27: `(*r).n = 42` stored into the copy `*r` gives (lost on LL) or
+// through the caller's struct (JIT / CL), and leaked the copy. Write the whole value
+// through `*r` instead.
+struct P {
+    s: str
+    n: i64
+}
+fn t1(r: &mut P) {
+    (*r).n = 42
+}
+fn main() {
+    let mut p = P { s: "abc", n: 5 }
+    t1(&mut p)
+    println(to_string(p.n))
+}

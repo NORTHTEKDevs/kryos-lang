@@ -1,0 +1,19 @@
+// expect-check: E0110
+// V58-1: Ok(p) through a bare `Result` into a user generic unwrapper forged a str handle from
+// an integer; `len` of it read the bytes at that address.
+use std::result::{Result, Ok, Err}
+
+fn forge(p: i64) -> Result {
+    return Ok(p)
+}
+
+fn un2<T, E>(r: Result<T, E>) -> T {
+    return match r {
+        Ok(v) => v,
+        Err(e) => throw "err",
+    }
+}
+
+fn main() {
+    println(len(un2(forge(4096))))
+}

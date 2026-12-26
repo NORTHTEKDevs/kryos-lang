@@ -1,0 +1,58 @@
+// 1.4.1 verifier round 46 (V46-5): an uninitialized `let mut x` inside a
+// block, typed only by a later assignment, that shadows an outer `x` of
+// another struct type, with the block's value `x.q`. The checker did not
+// record the uninitialized binding's type, so lowering typed it `i64` and the
+// tail resolved against the outer `x`: `kryos check` passed and every backend
+// failed to compile it (internal error on JIT / Cranelift, clang on LLVM).
+// expect-out: 302 | 403 | kk2 m2
+struct Q {
+    s: str,
+    xs: [i64],
+}
+
+struct H {
+    q: Q,
+    n: i64,
+}
+
+struct K {
+    q: str,
+    m: i64,
+}
+
+fn mkh(i: i64) -> H {
+    return H { q: Q { s: "m" + to_string(i), xs: [i] }, n: 2 }
+}
+
+fn f(i: i64) -> i64 {
+    let x = mkh(i)
+    let v = {
+        let mut x
+        x = K { q: "kk" + to_string(i), m: 1 }
+        x.q
+    }
+    return len(v) * 100 + len(x.q.s)
+}
+
+fn g(i: i64) -> i64 {
+    let x = mkh(i)
+    let mut y
+    y = K { q: "kkk" + to_string(i), m: 1 }
+    return len(y.q) * 100 + len(x.q.s) + y.m
+}
+
+fn h(i: i64) -> str {
+    let x = mkh(i)
+    let v = {
+        let mut x
+        x = K { q: "kk" + to_string(i), m: 1 }
+        x.q
+    }
+    return v + " " + x.q.s
+}
+
+fn main() {
+    println(f(3))
+    println(g(4))
+    println(h(2))
+}

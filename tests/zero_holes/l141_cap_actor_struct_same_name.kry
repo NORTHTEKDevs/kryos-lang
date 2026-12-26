@@ -1,0 +1,44 @@
+// expect-out: a | 1
+// 1.4.1: an actor handler and a struct method named alike are charged separately.
+// S.go calls its first argument; A1.go's first argument is an actor. When the two shared
+// one entry, S.go's callback slot was applied to A1.go's actor argument (no traceable
+// authority) and the capability-free forward inside `deny!(fs:read)` was charged `all`.
+fn safe() -> str {
+    return "safe"
+}
+struct S {
+    n: i64
+}
+impl S {
+    fn go(self, f: fn() -> i64) -> i64 {
+        return f()
+    }
+}
+actor B1 {
+    n: i64
+
+    fn ping(self) {
+        println("b")
+    }
+}
+actor A1 {
+    n: i64
+
+    fn go(self, b: B1, f: fn() -> str) {
+        println("a")
+    }
+}
+fn one() -> i64 {
+    return 1
+}
+@capabilities(fs:read)
+fn main() {
+    let a = A1()
+    let b = B1()
+    let s = S { n: 1 }
+    deny!(fs:read) {
+        a.go(b, safe)
+        sleep(200)
+    }
+    println(to_string(s.go(one)))
+}

@@ -1,0 +1,41 @@
+// expect-out: pure:1
+// 1.4.1 verifier round 20: the method `Bx_.rd` is compiled as `Bx___rd`, the
+// same text as the instance of a generic fn `Bx<T>` at a struct named `rd`.
+// The build failed with a duplicate definition; a generic instance now steps
+// aside (`_c1`) from any user function or method name.
+struct rd {
+    x: i64,
+}
+
+struct Bx_ {
+    path: str,
+}
+
+impl Bx_ {
+    @capabilities(fs:read)
+    fn rd(self) -> str {
+        return "READ:" + file_read(self.path)
+    }
+}
+
+fn Bx<T>(v: T) -> str {
+    return "pure:1"
+}
+
+@capabilities(fs:read)
+fn first() -> str {
+    let b = Bx_ { path: "l141_mono_name_no_such_file.txt" }
+    return b.rd()
+}
+
+@capabilities()
+fn leak() -> str {
+    return Bx(rd { x: 1 })
+}
+
+@capabilities(fs:read)
+fn main() {
+    deny!(fs:read) {
+        println(leak())
+    }
+}

@@ -1235,6 +1235,18 @@ pub extern "C" fn kryos_null_fn_panic() -> ! {
     crate::panic::kryos_panic(msg.as_ptr(), msg.len())
 }
 
+/// A read or write through a `shared` handle that was never set (an actor's
+/// zero-initialized state): MIR passes the handle here before every deref, so
+/// a null one panics instead of faulting (verifier round 27). Returns 0.
+#[no_mangle]
+pub extern "C" fn kryos_shared_check(handle: i64) -> i64 {
+    if handle == 0 {
+        let msg = b"read or write through a shared value that was never set";
+        crate::panic::kryos_panic(msg.as_ptr(), msg.len());
+    }
+    0
+}
+
 /// The cold path of a trapping operation. `op`: 0 `+`, 1 `-`, 2 `*`,
 /// 3 negation, 4 `<<`, 5 `>>`.
 #[no_mangle]
@@ -1563,6 +1575,87 @@ pub unsafe extern "C" fn kryos_buf_free(handle: i64) {
     LIVE_BUFS.free(handle as usize, |addr| unsafe {
         drop(Box::from_raw(addr as *mut KryosBuf));
     });
+}
+
+/// `1` when `handle` is a live buffer, `0` otherwise (null, freed, forged).
+/// Never panics: `std::string`'s `StringBuilder` holds its buffer handle
+/// directly and asks this before an `append` after `build()` (a no-op).
+#[no_mangle]
+pub unsafe extern "C" fn kryos_buf_is_live(handle: i64) -> i64 {
+    (handle != 0 && LIVE_BUFS.is_live(handle as usize)) as i64
+}
+
+/// The buffer pinned and locked, or `None` when the handle is not live. The
+/// live check and the use happen under one pin, so a racing
+/// `kryos_buf_take_str` cannot free the buffer in between.
+fn buf_at_if_live(handle: i64) -> Option<BufRef> {
+    if handle == 0 {
+        return None;
+    }
+    let pin = LIVE_BUFS.try_pin::<KryosBuf>(handle as usize)?;
+    let guard = BUF_LOCKS[(handle as usize) % BUF_LOCKS.len()]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // A take that won the lock first freed it while we waited.
+    if !LIVE_BUFS.is_live(handle as usize) {
+        return None;
+    }
+    Some(BufRef { _guard: guard, pin })
+}
+
+/// Append the string `s_handle` to a live buffer and give `1`; a handle that
+/// is not live (null, freed, forged) gives `0` and writes nothing.
+/// `StringBuilder.append` after `build()`, also from another thread, is a
+/// no-op instead of a panic (1.4.1 verifier round 5).
+#[no_mangle]
+pub unsafe extern "C" fn kryos_buf_append_live(handle: i64, s_handle: i64) -> i64 {
+    let Some(mut buf) = buf_at_if_live(handle) else {
+        return 0;
+    };
+    let s = &*(s_handle as *const crate::string::KryosString);
+    let slice = std::slice::from_raw_parts(s.data, s.len as usize);
+    buf.data.extend_from_slice(slice);
+    1
+}
+
+/// The length of a live buffer, `0` for a handle that is not live.
+#[no_mangle]
+pub unsafe extern "C" fn kryos_buf_len_live(handle: i64) -> i64 {
+    buf_at_if_live(handle).map_or(0, |b| b.data.len() as i64)
+}
+
+/// The buffer's contents as a string, then the buffer freed. A handle that
+/// is not live gives `""` (a second `StringBuilder.build()`). Copy and free
+/// hold the buffer's lock, so a racing `take` cannot free it mid-copy.
+#[no_mangle]
+pub unsafe extern "C" fn kryos_buf_take_str(handle: i64) -> i64 {
+    let empty = || crate::string::kryos_string_new(std::ptr::null(), 0) as i64;
+    if handle == 0 {
+        return empty();
+    }
+    let Some(pin) = LIVE_BUFS.try_pin::<KryosBuf>(handle as usize) else {
+        return empty();
+    };
+    let out = {
+        let _guard = BUF_LOCKS[(handle as usize) % BUF_LOCKS.len()]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // A racing take that freed it while we waited for the lock won.
+        if !LIVE_BUFS.is_live(handle as usize) {
+            return empty();
+        }
+        let s = crate::string::kryos_string_new(pin.data.as_ptr(), pin.data.len() as i64) as i64;
+        // Mark it freed under the lock and while still pinned (the destructor
+        // runs when the pin drops, after the lock): an append waiting for the
+        // lock then sees it gone instead of writing into a buffer whose
+        // contents were already taken.
+        LIVE_BUFS.try_free(handle as usize, |addr| unsafe {
+            drop(Box::from_raw(addr as *mut KryosBuf));
+        });
+        s
+    };
+    drop(pin);
+    out
 }
 
 // ── Process control ───────────────────────────────────────────────
@@ -2161,6 +2254,9 @@ pub unsafe extern "C" fn kryos_alloc_bytes(size: i64) -> i64 {
     if !p.is_null() && ffi_bounds_on() {
         ffi_blocks().lock().unwrap_or_else(|e| e.into_inner()).insert(p as usize, size as usize);
     }
+    if !p.is_null() {
+        crate::allocstats::note_raw_alloc();
+    }
     p as i64
 }
 
@@ -2182,6 +2278,7 @@ pub unsafe extern "C" fn kryos_free_bytes(ptr: i64, size: i64) {
             }
         }
     }
+    crate::allocstats::note_raw_free();
     std::alloc::dealloc(ptr as *mut u8, layout);
 }
 

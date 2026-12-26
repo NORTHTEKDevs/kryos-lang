@@ -1,0 +1,5 @@
+// expect-check: E0505
+// 1.4.1: `str_byte_len` reads the length word at an integer handle, so user code needs `ffi`.
+fn main() {
+    println(str_byte_len(4096))
+}

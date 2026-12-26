@@ -74,6 +74,76 @@ pub fn is_nothrow_copy_helper(name: &str) -> bool {
     name.starts_with("__kryos_vcopy_") || name.starts_with("__kryos_pcopy_")
 }
 
+/// The per-type helper a backend emits to release one tuple map value whose
+/// elements the runtime's flat tuple kinds cannot describe (an enum, a struct,
+/// a closure, a nested tuple), passed to `kryos_map_free_with`. Named by an
+/// FNV-1a hash of the type so every use of one tuple type shares one helper.
+pub fn mapval_tuple_drop_name(ty: &MirType) -> String {
+    let h = format!("{ty:?}")
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    format!("__kryos_mapval_tdrop_{h:016x}")
+}
+
+/// A map value that is itself a map whose values need a per-type release
+/// (a struct, an enum or a tuple, also one more map level down). The
+/// runtime's packed map kinds name such a value only as "a box": freeing the
+/// outer map released each inner struct's box but not what it owns (a map of
+/// maps of structs with a map field leaked every inner map, 1.4.1 verifier
+/// round 6). Such a value is released through a per-type helper named by
+/// [`mapval_tuple_drop_name`] that drops it like a local of its type.
+///
+/// An ARRAY map value whose elements own memory beyond a flat `str` (a
+/// struct, an enum, a tuple, a closure, a nested array or map) takes the same
+/// helper: the runtime's array kinds free one level only and cannot run a
+/// struct's drop, so `map<str, [T]>` leaked every element box and its fields
+/// and `map<str, [[str]]>` every inner string (1.4.1 verifier round 7).
+pub fn map_value_map_needs_typed_drop(ty: &MirType) -> bool {
+    match ty {
+        MirType::Map { value, .. } => match value.as_ref() {
+            MirType::Struct(_) | MirType::Enum(_) | MirType::Tuple(_) => true,
+            inner @ (MirType::Map { .. } | MirType::Array(_, _)) => map_value_map_needs_typed_drop(inner),
+            _ => false,
+        },
+        MirType::Array(e, _) => matches!(
+            e.as_ref(),
+            MirType::Struct(_)
+                | MirType::Enum(_)
+                | MirType::Tuple(_)
+                | MirType::Function { .. }
+                | MirType::Shared(_)
+                | MirType::Array(_, _)
+                | MirType::Map { .. }
+        ),
+        _ => false,
+    }
+}
+
+/// Every tuple type that is the value type of a map somewhere inside `ty`,
+/// and every map-typed map value [`map_value_map_needs_typed_drop`] accepts.
+pub fn collect_map_tuple_values(ty: &MirType, out: &mut Vec<MirType>) {
+    match ty {
+        MirType::Map { key, value } => {
+            if (matches!(value.as_ref(), MirType::Tuple(_)) || map_value_map_needs_typed_drop(value))
+                && !out.contains(value)
+            {
+                out.push(value.as_ref().clone());
+            }
+            collect_map_tuple_values(key, out);
+            collect_map_tuple_values(value, out);
+        }
+        MirType::Array(e, _) | MirType::Shared(e) | MirType::Ptr(e) | MirType::Ref { inner: e, .. } => {
+            collect_map_tuple_values(e, out)
+        }
+        MirType::Tuple(es) => es.iter().for_each(|e| collect_map_tuple_values(e, out)),
+        MirType::Function { params, ret } => {
+            params.iter().for_each(|e| collect_map_tuple_values(e, out));
+            collect_map_tuple_values(ret, out);
+        }
+        _ => {}
+    }
+}
+
 /// `kryos_array_dup` element kind for an array of tuples. A tuple element is a
 /// refcounted KryosArray on Cranelift (the dup retains it like any array
 /// header, kind 1) but a `kryos_calloc` box on LLVM (an owner-count retain,
@@ -81,8 +151,59 @@ pub fn is_nothrow_copy_helper(name: &str) -> bool {
 /// one to its own when it lowers the call.
 pub const TUPLE_ELEM_DUP_KIND: i64 = 6;
 
+/// The locals some `Drop` instruction of `func` releases.
+pub fn dropped_local_ids(func: &MirFunction) -> HashSet<u32> {
+    func.blocks
+        .iter()
+        .flat_map(|b| b.instructions.iter())
+        .filter_map(|i| match i {
+            Instruction::Drop { local } => Some(local.0),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The locals some `return` of `func` hands to the caller. Such a local has
+/// no `Drop` (the return moves it out), yet the function owns it until that
+/// return, so a throw before it must release it (1.4.1 round 65: `let s =
+/// "s" + ..` then a throwing call then `return s` leaked one `s` per throw).
+pub fn returned_local_ids(func: &MirFunction) -> HashSet<u32> {
+    func.blocks
+        .iter()
+        .filter_map(|b| match &b.terminator {
+            Terminator::Return(Some(Operand::Local(l))) => Some(l.0),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether a local of type `ty` is one the exception early return of both
+/// backends releases (1.4.1 rounds 63-65): a heap kind, and only when
+/// `dropped` (the function drops it somewhere, or a `return` moves it out:
+/// `returned_local_ids`). MIR keeps a local's drops only
+/// where the function owns it (a tuple an escape shares keeps none,
+/// `strip_escaping_tuple_drops`; a `?` arm binding whose reference moved into
+/// the join slot has none), so a local with none is not ours: releasing it
+/// freed the moved value twice (round 64, `let e = rea(i)?` then a throw).
+pub fn exception_cleanup_kind(ty: &MirType, dropped: bool) -> bool {
+    dropped
+        && matches!(
+            ty,
+            MirType::Str
+                | MirType::Function { .. }
+                | MirType::Struct(_)
+                | MirType::Array(_, _)
+                | MirType::Enum(_)
+                | MirType::Shared(_)
+                | MirType::Map { .. }
+                | MirType::Tuple(_)
+                | MirType::DynTrait(_)
+        )
+}
+
 /// A tuple whose array-element release is sound on both backends: every
-/// element a scalar, `str`, array, map, an owned struct or such a tuple (what a tuple local's
+/// element a scalar, `str`, array, map, an owned struct or enum, a closure, or
+/// such a tuple (what a tuple local's
 /// Drop releases without any ownership context). An array of such tuples owns
 /// each element once: the literal / `push` stores one reference, a copy
 /// retains it (`TUPLE_ELEM_DUP_KIND`), the array's last drop releases it.
@@ -107,6 +228,12 @@ pub fn tuple_array_elem_releasable(elem: &MirType) -> bool {
             | MirType::Map { .. } => true,
             MirType::Tuple(_) => tuple_array_elem_releasable(e),
             MirType::Struct(n) => owned_struct_registered(n),
+            // A shareable enum element (1.4.1): owned by the tuple like a
+            // tuple local's, so a container's overwrite / drop releases it.
+            MirType::Enum(n) => owned_enum_registered(n),
+            // A closure or `shared` element: an arc the tuple owns (the literal
+            // retains it).
+            MirType::Function { .. } | MirType::Shared(_) => true,
             _ => false,
         })
 }
@@ -169,6 +296,120 @@ pub fn recursive_drop_types(
 static OWNED_STRUCTS: std::sync::RwLock<Option<std::collections::HashSet<String>>> =
     std::sync::RwLock::new(None);
 
+/// The kryos-rt drop thunk (`kryos_arc_drop_*`) a `shared` block registers when
+/// its 8-byte payload slot holds a heap handle of type `ty`; None when the
+/// payload is a scalar or is released another way (a struct / enum box has its
+/// own `__kryos_arc_drop_<T>`). Both codegens call it at `RValue::ArcAlloc`.
+/// A closure capture box (`__capbox_N` / `__capvar_N`) is an ArcAlloc too, but
+/// it holds the captured variable's value without owning it: no payload drop.
+pub fn arc_alloc_is_capture_box(dest_name: Option<&str>) -> bool {
+    dest_name.is_some_and(|n| n.starts_with("__capbox_") || n.starts_with("__capvar_"))
+}
+
+/// Every name `arc_payload_drop_fn` can return (the LLVM module declares them).
+pub const ARC_PAYLOAD_DROP_FNS: &[&str] = &[
+    "kryos_arc_drop_str",
+    "kryos_arc_drop_arc",
+    "kryos_arc_drop_arr",
+    "kryos_arc_drop_arr_str",
+    "kryos_arc_drop_arr_arr",
+    "kryos_arc_drop_arr_map",
+    "kryos_arc_drop_arr_arc",
+    "kryos_arc_drop_map_ii",
+    "kryos_arc_drop_map_is",
+    "kryos_arc_drop_map_ia",
+    "kryos_arc_drop_map_im",
+    "kryos_arc_drop_map_if",
+    "kryos_arc_drop_map_si",
+    "kryos_arc_drop_map_ss",
+    "kryos_arc_drop_map_sa",
+    "kryos_arc_drop_map_sm",
+    "kryos_arc_drop_map_sf",
+];
+
+/// An element the flat `kryos_arc_drop_*` thunks release completely: a
+/// scalar, a str, or an arc (closure / `shared` / `dyn`). Any other element
+/// (a nested array or map, a tuple, a struct, an enum) owns memory those
+/// thunks never reach.
+fn arc_payload_flat_elem(t: &MirType) -> bool {
+    matches!(
+        t,
+        MirType::I8
+            | MirType::I16
+            | MirType::I32
+            | MirType::I64
+            | MirType::U8
+            | MirType::U16
+            | MirType::U32
+            | MirType::U64
+            | MirType::F32
+            | MirType::F64
+            | MirType::Bool
+            | MirType::Char
+            | MirType::Str
+            | MirType::Function { .. }
+            | MirType::Shared(_)
+            | MirType::DynTrait(_)
+    )
+}
+
+/// The backend-emitted typed drop (`__kryos_arc_tdrop_<hash>`) of a `shared`
+/// array / map payload whose elements own memory: it releases the payload
+/// handle the way a local of that type is dropped (1.4.1 verifier round 2:
+/// `shared([["a"]])`, `shared([(s, 1)])`, `shared([S {..}])`, `shared(m)` of a
+/// map of tuples / structs / arrays leaked the elements). Named by an FNV-1a
+/// hash of the type, like `mapval_tuple_drop_name`.
+pub fn arc_payload_typed_drop(ty: &MirType) -> Option<String> {
+    let typed = match ty {
+        MirType::Array(e, _) => !arc_payload_flat_elem(e),
+        MirType::Map { value, .. } => !arc_payload_flat_elem(value),
+        _ => false,
+    };
+    typed.then(|| {
+        let h = format!("{ty:?}")
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+        format!("__kryos_arc_tdrop_{h:016x}")
+    })
+}
+
+pub fn arc_payload_drop_fn(ty: &MirType) -> Option<&'static str> {
+    if arc_payload_typed_drop(ty).is_some() {
+        return None;
+    }
+    let elem_kind = |t: &MirType| match t {
+        MirType::Str => 's',
+        MirType::Array(..) => 'a',
+        MirType::Map { .. } => 'm',
+        MirType::Function { .. } | MirType::Shared(_) | MirType::DynTrait(_) => 'f',
+        _ => 'i',
+    };
+    Some(match ty {
+        MirType::Str => "kryos_arc_drop_str",
+        MirType::Function { .. } | MirType::Shared(_) | MirType::DynTrait(_) => "kryos_arc_drop_arc",
+        MirType::Array(e, _) => match elem_kind(e) {
+            's' => "kryos_arc_drop_arr_str",
+            'a' => "kryos_arc_drop_arr_arr",
+            'm' => "kryos_arc_drop_arr_map",
+            'f' => "kryos_arc_drop_arr_arc",
+            _ => "kryos_arc_drop_arr",
+        },
+        MirType::Map { key, value } => match (matches!(**key, MirType::Str), elem_kind(value)) {
+            (false, 'i') => "kryos_arc_drop_map_ii",
+            (false, 's') => "kryos_arc_drop_map_is",
+            (false, 'a') => "kryos_arc_drop_map_ia",
+            (false, 'm') => "kryos_arc_drop_map_im",
+            (false, _) => "kryos_arc_drop_map_if",
+            (true, 'i') => "kryos_arc_drop_map_si",
+            (true, 's') => "kryos_arc_drop_map_ss",
+            (true, 'a') => "kryos_arc_drop_map_sa",
+            (true, 'm') => "kryos_arc_drop_map_sm",
+            (true, _) => "kryos_arc_drop_map_sf",
+        },
+        _ => return None,
+    })
+}
+
 pub fn register_owned_structs(owned: &[String], not_owned: &[String]) {
     if let Ok(mut g) = OWNED_STRUCTS.write() {
         let set = g.get_or_insert_with(std::collections::HashSet::new);
@@ -189,6 +430,30 @@ fn owned_struct_registered(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The enum analog of `OWNED_STRUCTS` (lowering's `is_owned_enum_ty`).
+static OWNED_ENUMS: std::sync::RwLock<Option<std::collections::HashSet<String>>> =
+    std::sync::RwLock::new(None);
+
+pub fn register_owned_enums(owned: &[String], not_owned: &[String]) {
+    if let Ok(mut g) = OWNED_ENUMS.write() {
+        let set = g.get_or_insert_with(std::collections::HashSet::new);
+        for n in not_owned {
+            set.remove(n);
+        }
+        for n in owned {
+            set.insert(n.clone());
+        }
+    }
+}
+
+fn owned_enum_registered(name: &str) -> bool {
+    OWNED_ENUMS
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.contains(name)))
+        .unwrap_or(false)
+}
+
 /// An array whose overwrite releases its elements through the backends'
 /// type-directed array drop (`Instruction::DropIfNe` on the array local): an
 /// array of releasable tuples, or of structs / enums, whose elements are
@@ -196,10 +461,19 @@ fn owned_struct_registered(name: &str) -> bool {
 /// of the array retains every element). The untyped `kryos_array_release_if_ne`
 /// frees only the header and buffer, so `xs = []` over `[Struct]` leaked every
 /// element box (LEDGER item A10).
+///
+/// 1.4.1 round 8: also an array of arrays of `str` / maps, and an array of
+/// maps (`[[str]]`, `[map<str, str>]`): the kind-based release frees one
+/// level, so the inner strings / map entries leaked on `m[k] = []`.
+///
+/// 1.4.1 round 13: also an array of closures (`GF = []` over `[fn() -> str]`
+/// released no closure when nothing else held the array).
 pub fn array_overwrite_elem_releasable(elem: &MirType) -> bool {
     match elem {
-        MirType::Struct(_) | MirType::Enum(_) => true,
-        MirType::Array(inner, _) => array_overwrite_elem_releasable(inner),
+        MirType::Struct(_) | MirType::Enum(_) | MirType::Map { .. } | MirType::Function { .. } => true,
+        MirType::Array(inner, _) => {
+            matches!(inner.as_ref(), MirType::Str | MirType::Map { .. }) || array_overwrite_elem_releasable(inner)
+        }
         _ => tuple_array_elem_releasable(elem),
     }
 }
@@ -473,6 +747,33 @@ pub struct MirAttributes {
     /// (further up the call stack) later dropped it normally, one
     /// "kryos_free: double free ... ignored" per unwound stack frame.
     pub non_owned_locals: Vec<u32>,
+    /// 1.4.1 round 63 (V63-2): the unnamed iterable holds of `for x in ..`
+    /// loops (`loop_iter_drops`). They are owned and live until the loop
+    /// exits, so codegen's exception early-return path releases them like a
+    /// named local; every normal exit releases them with a `Drop`.
+    pub exception_hold_locals: Vec<u32>,
+    /// 1.4.1 round 64: per call outside a `try` that can leave an exception
+    /// pending, keyed by the call's destination local: the statement
+    /// temporaries owned at that call (`enclosing_stmt_temps`: unnamed, defined
+    /// on every path to it, only borrowed so far). Codegen's exception early
+    /// return after that call releases them; the normal path's statement-end
+    /// drops do. A destination two calls share has no entry.
+    pub exception_call_temps: Vec<(u32, Vec<u32>)>,
+    /// Set only on a compiler-generated actor `__dispatch` loop. Its aggregate
+    /// arguments arrive as the mailbox boxes `ActorSend` allocated for them
+    /// (LLVM): the handler copies each by `byval`, so the dispatch call
+    /// releases the box afterwards (1.4.1 round 11, finding 5).
+    pub actor_dispatch: bool,
+    /// Set on an actor message handler (`Actor__handler`): every heap
+    /// argument is the message's own (its snapshot copy, or a reference
+    /// `ActorSend` codegen took), so the handler releases it on return.
+    pub actor_handler: bool,
+    /// (callee, argument index) pairs of calls in this function whose callee
+    /// only reads scalar / `str` fields of that `@copy` struct parameter
+    /// (set by `copy_own::drop_overwritten_copies`): passing an owned `@copy`
+    /// local there is a borrow, so the caller still frees it (1.4.1 leak
+    /// copy_struct_call).
+    pub copy_borrow_calls: Vec<(String, usize)>,
 }
 
 /// A single MIR function.

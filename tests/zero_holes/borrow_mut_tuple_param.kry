@@ -1,0 +1,39 @@
+// expect-out: pt a1b1 T2U2 zzzzzzzzzzzzzzzzzz7 | pn x1y1 N2y1
+// free-diag: 1
+// 1.4.1 verifier round 34 (F1): `&mut` of a TUPLE parameter and a store
+// through it (`*r = (..)`) released the CALLER's tuple: the caller then read
+// whatever was allocated next, and the free diagnostics reported a double
+// free on all three backends. The parameter is the body's own `let mut` now.
+fn sett(r: &mut (str, str)) {
+    *r = ("T" + to_string(2), "U" + to_string(2))
+}
+
+fn pt(t: (str, str)) -> str {
+    sett(&mut t)
+    return t.0 + t.1
+}
+
+fn setn(r: &mut (str, str), b: str) {
+    *r = ("N" + to_string(2), b)
+}
+
+fn pn(t: (str, str)) -> str {
+    let mut i = 0
+    while i < 3 {
+        if i == 1 {
+            setn(&mut t, t.1)
+        }
+        i = i + 1
+    }
+    return t.0 + t.1
+}
+
+fn main() {
+    let t = ("a" + to_string(1), "b" + to_string(1))
+    let rt = pt(t)
+    let j3 = ("zzzzzzzzzzzzzzzzzz" + to_string(7), "yyyyyyyyyyyyyyyyyyyy" + to_string(7))
+    println("pt " + t.0 + t.1 + " " + rt + " " + j3.0)
+    let u = ("x" + to_string(1), "y" + to_string(1))
+    let ru = pn(u)
+    println("pn " + u.0 + u.1 + " " + ru)
+}

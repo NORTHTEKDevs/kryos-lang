@@ -25,5 +25,16 @@ nbody (1.39x) and binary_trees (1.84x).
 binary_trees was 1.42x at 1.0.0-rc.2: most of the slowdown is a memory leak,
 because its `shared` nodes are never freed (LEDGER item 137).
 
+**fib since 1.4 (overflow traps).** From 1.4, `+ - *` trap on overflow, and
+fib(40) on LLVM is 1.6x to 1.7x Rust's default release build (1.4.1 re-measure,
+2026-12-14, 5 runs each, same machine: Kryos 0.378-0.401s, `rustc -O` 0.243-0.256s).
+The cost is the check itself, not Kryos codegen. `rustc -O -C overflow-checks=on`
+runs the same program in 0.381-0.398s, level with Kryos. With the checked add,
+LLVM can no longer turn the second recursive call into an accumulator loop.
+Kryos keeps the trap. The explicit opt-out is `wrapping_add`, and since 1.4.1 a
+64-bit wrapping add, sub or mul compiles to the plain LLVM instruction instead
+of a runtime call. fib written with `wrapping_add` / `wrapping_sub` takes
+0.249-0.257s, level with `rustc -O`; before 1.4.1 it took 1.69-1.73s.
+
 See [`../BENCHMARKS.md`](../BENCHMARKS.md) for full methodology, per-benchmark
 analysis, spreads, the Cranelift column, and startup floors.

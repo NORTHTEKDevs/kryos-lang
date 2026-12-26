@@ -1,0 +1,41 @@
+// 1.4.1 verifier round 38 (V38-7): on LLVM an array literal of a plain enum
+// boxed each element with `kryos_calloc` and the drop stub released it with
+// `kryos_arc_release`, which ignores such a box: one box leaked per element.
+enum Color {
+    Red,
+    Blue,
+    Green,
+}
+
+fn cv(c: Color) -> i64 {
+    return match c {
+        Color.Red => 1,
+        Color.Blue => 2,
+        Color.Green => 3,
+    }
+}
+
+fn round(i: i64) -> i64 {
+    let cs: [Color] = [Color.Red, Color.Green]
+    let mut ds: [Color] = []
+    ds = push(ds, Color.Blue)
+    ds = push(ds, cs[1])
+    let c = pop(ds)
+    return len(cs) + cv(c) + cv(cs[0])
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let mut it = 10
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        tot = tot + round(i)
+        i = i + 1
+    }
+    println(tot)
+}

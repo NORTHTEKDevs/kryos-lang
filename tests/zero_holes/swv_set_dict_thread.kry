@@ -1,0 +1,24 @@
+// expect-out: true | false | 3 | 1 | 2 | 9 | false
+// free-diag: 1
+// 1.4.1 Task 4e: std::collections Set.add / Dict.set share the parent's map
+// (documented with the push rule, CLAUDE.md #22). The supported form threads
+// one binding (`s = s.add(v)`, `d = d.set(k, v)`); pin that it stays right.
+use std::collections::{Set, Dict}
+fn main() {
+    let mut s: Set<i64> = Set.new()
+    s = s.add(1)
+    s = s.add(2)
+    s = s.add(2)
+    s = s.add(3)
+    println(s.contains(2))
+    println(s.contains(4))
+    println(s.len())
+    let mut d: Dict<str, i64> = Dict.new()
+    d = d.set("x", 1)
+    println(d.get("x"))
+    d = d.set("y", 2)
+    println(d.len())
+    d = d.set("x", 9)
+    println(d.get("x"))
+    println(d.contains("z"))
+}

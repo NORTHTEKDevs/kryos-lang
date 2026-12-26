@@ -1,0 +1,35 @@
+// expect-check: E0507
+// The `file_read` value is bound before the block, so only the call charge can reject it.
+// 1.4.1 attack twin of l141_cap_actor_same_name_forward: with the handlers qualified per
+// actor, forwarding a `file_read` function value through A1.go into B1.go (same name)
+// inside `deny!(fs:read)` stays rejected.
+fn rd() -> str {
+    return file_read("x")
+}
+actor A1 {
+    n: i64
+
+    fn go(self, b: B1, f: fn() -> str) {
+        b.go(f)
+    }
+}
+actor B1 {
+    n: i64
+
+    fn go(self, f: fn() -> str) {
+        println("via: " + via(f))
+    }
+}
+@capabilities(fs:read)
+fn main() {
+    let a = A1()
+    let b = B1()
+    let g: fn() -> str = rd
+    deny!(fs:read) {
+        a.go(b, g)
+        sleep(200)
+    }
+}
+fn via(f: fn() -> str) -> str {
+    return f()
+}

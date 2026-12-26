@@ -1,0 +1,31 @@
+// 1.4.1 verifier round 39 (V39-5): a struct with an actor-typed field,
+// declared before the actor, treated the field as a struct pointer: a send
+// through it (`h.who.bump(4)`) crashed on JIT and Cranelift and failed to
+// build on LLVM. Declared after the actor it worked.
+// expect-out: 4
+
+struct Holder {
+    who: A,
+    k: i64,
+}
+
+actor A {
+    cnt: i64
+
+    fn bump(self, n: i64) {
+        cnt = cnt + n
+    }
+
+    fn get(self, reply: i64) {
+        send(reply, cnt)
+    }
+}
+
+fn main() {
+    let a = A()
+    let ch = chan()
+    let h = Holder { who: a, k: 3 }
+    h.who.bump(4)
+    a.get(ch)
+    println(to_string(recv(ch)))
+}

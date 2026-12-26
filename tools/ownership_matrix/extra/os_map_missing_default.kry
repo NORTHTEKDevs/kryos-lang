@@ -1,0 +1,63 @@
+// Verifier round 23 (leak): reading a MISSING key of a struct / tuple / enum
+// valued map builds a fresh default value (`__kryos_default_T()`), which was
+// handled as a borrow of the map's entry and never released.
+use std::option::{Option, Some, None}
+
+struct R { s: i64 }
+struct V { xs: [i64], m: map<str, i64>, w: str }
+
+fn opt(e: map<str, Option<str>>, k: str) -> i64 {
+    match e[k] {
+        Some(x) => { return len(x) },
+        None() => { return 0 },
+    }
+}
+
+fn one(i: i64) -> i64 {
+    let mut e: map<str, Option<str>> = {}
+    e["a"] = Some("xyz")
+    if opt(e, "zz" + to_string(i)) + opt(e, "a") != 3 {
+        return -1000
+    }
+    let mut m: map<str, R> = {}
+    m["a"] = R { s: i }
+    let k = "z" + to_string(i)
+    let mut q: map<str, V> = {}
+    q["a"] = V { xs: [i], m: {}, w: "w" }
+    let mut p: map<str, ([i64], str)> = {}
+    let mut ri: map<i64, R> = {}
+    ri[1] = R { s: i }
+    let mut n = m[k].s + m["a"].s + ri[i + 5].s
+    let r = m[k]
+    n = n + r.s
+    n = n + len(q[k].xs) + len(q[k].m) + len(q[k].w) + len(q["a"].xs)
+    let tp = p[k]
+    n = n + len(tp.0) + len(tp.1)
+    let mut v = q[k]
+    v.xs = [1, 2, 3]
+    n = n + len(v.xs) + len(q)
+    // A loop condition reads once per iteration; a `for` iterable once.
+    let mut c = 0
+    while m[k].s == 0 && c < 3 {
+        c = c + 1
+    }
+    for x in [m[k].s, 1] {
+        n = n + x
+    }
+    return n + c
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut t = 0
+    let mut n = 0
+    while n < it {
+        t = t + one(n % 5)
+        n = n + 1
+    }
+    println(t)
+}

@@ -1,0 +1,59 @@
+// 1.4.1 round 11 (finding 6): a container element / map value overwritten
+// by a value whose inferred type has holes (an empty literal below the top
+// level, an `if` value, a generic instance) released the replaced value by
+// the new value's type: `[[]]` is `[[i64]]`, so the old element's strings
+// leaked. The slot's own type describes it.
+use std::option::{Option, Some, None}
+struct Bx<T> {
+    v: T,
+}
+fn cnt(o: Option<[str]>) -> i64 {
+    match o {
+        Some(xs) => return len(xs),
+        None() => return 0,
+    }
+}
+fn run(mode: i64, s: str) -> i64 {
+    if mode == 1 {
+        let mut a: [[[str]]] = [[["x" + s]]]
+        a[0] = [[]]
+        return len(a[0])
+    } elif mode == 2 {
+        let mut m: map<str, map<str, [str]>> = {"k": {"a": ["x" + s]}}
+        m["k"] = {"a": []}
+        return len(m["k"])
+    } elif mode == 3 {
+        let mut a: [Bx<(str, [str])>] = [Bx { v: ("t" + s, ["x" + s]) }]
+        a[0] = Bx { v: ("", []) }
+        let mut b: [Bx<[str]>] = [Bx { v: ["y" + s] }]
+        b[0] = Bx { v: [] }
+        return len(a) + len(b)
+    } elif mode == 4 {
+        let mut b: [Option<[str]>] = [Some(["x" + s])]
+        b[0] = if len(s) > 0 { Some([]) } else { None() }
+        return cnt(b[0])
+    } elif mode == 5 {
+        let mut m: map<str, [[str]]> = {"k": [["x" + s], ["y" + s]]}
+        m["k"] = match len(s) {
+            0 => [[]],
+            _ => [[], []],
+        }
+        return len(m["k"])
+    }
+    return 0
+}
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut mode = 1
+    while mode <= 5 {
+        let mut i = 0
+        while i < n {
+            acc = acc + run(mode, to_string(i % 7))
+            i = i + 1
+        }
+        mode = mode + 1
+    }
+    println(to_string(acc))
+}

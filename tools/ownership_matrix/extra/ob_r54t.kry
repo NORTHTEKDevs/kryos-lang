@@ -1,0 +1,29 @@
+// 1.4.1 verifier round 54 (V54-3): a tuple element bound out of a fresh tuple literal
+// (`let (u, z) = ((P {..}, s), 2)`) took no reference of its own: the outer tuple's release
+// freed it under the binding (JIT / CL read freed memory). The binding now holds and releases it.
+struct P {
+    s: str,
+    n: i64,
+}
+
+fn f(i: i64) -> i64 {
+    let (u, z) = ((P { s: "a" + to_string(i % 10), n: i }, "q" + to_string(i)), 2)
+    let (q, r) = u
+    let (t, k) = (([i, 1], "w" + to_string(i)), 3)
+    return q.n + len(q.s) + len(r) + z + len(t.0) + len(t.1) + k
+}
+
+fn main() {
+    let a = args()
+    let mut n = 200
+    if len(a) > 1 {
+        n = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut i = 0
+    while i < n {
+        total = total + f(i)
+        i = i + 1
+    }
+    println(total)
+}

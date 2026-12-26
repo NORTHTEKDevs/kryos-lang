@@ -326,14 +326,16 @@ struct KeyEvent {
 fn read_key() -> KeyEvent {
     let buf = alloc(8)
     let n = kryos_stdin_read(buf, 8)
-    if n < 0 {
-        throw "term error: could not read key"
-    }
-    if n == 0 {
+    if n <= 0 {
+        free_bytes(buf, 8)
+        if n < 0 {
+            throw "term error: could not read key"
+        }
         return KeyEvent { code: 0, char: "", is_special: true }
     }
 
     let raw = buf_to_str(buf, n)
+    free_bytes(buf, 8)
     let first_byte = char_code(raw[0])
 
     // Check for escape sequences (arrow keys, function keys, etc.)

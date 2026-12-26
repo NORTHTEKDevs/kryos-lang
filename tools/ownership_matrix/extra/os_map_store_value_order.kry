@@ -1,0 +1,44 @@
+// Verifier round 25 (silent value change): in `m[f()].s = G` the value is
+// read before the key, like every other value of a hoisted map field store;
+// a plain name was left in place and read the global the key call had
+// changed. Each iteration contributes 10 + 10 + 3 = 23 when the order holds.
+struct R { s: i64, w: str }
+struct H { r: R }
+
+let mut G = 10
+let mut GS = "g"
+
+fn bump(t: str) -> str {
+    G = G + 1
+    GS = GS + "+"
+    return t
+}
+
+fn one(i: i64) -> i64 {
+    let k = "z" + to_string(i)
+    let mut m: map<str, R> = {}
+    m[k] = R { s: 0, w: "" }
+    G = 10
+    GS = "g"
+    m[bump(k)].s = G
+    m[bump(k)].w = GS
+    let mut mh: map<str, H> = {}
+    G = 10
+    mh[bump(k)].r.s = G
+    return m[k].s + mh[k].r.s + len(m[k].w) + len(GS) - 3
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut t = 0
+    let mut n = 0
+    while n < it {
+        t = t + one(n % 7)
+        n = n + 1
+    }
+    println(t)
+}

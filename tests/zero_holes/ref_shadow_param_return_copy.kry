@@ -1,0 +1,41 @@
+// expect-out: s1 q | s2 q | s3 q
+// free-diag: 1
+// Verifier round 33 (finding 4): a reference to a parameter re-bound under
+// its own name (`let r = &w; let r = r`) lost the caller origin, so a value
+// returned through it (`(*r).xs`, `*r`) aliased the caller's storage and a
+// write through the result changed the caller's value. Round 32 covered
+// `let r = &w` and `let q = r`; the shadowing form keeps the origin now.
+struct W {
+    xs: [str],
+}
+
+fn s1(w: W) -> [str] {
+    let r = &w
+    let r = r
+    return (*r).xs
+}
+fn s2(w: W) -> W {
+    let r = &w
+    let r = r
+    return *r
+}
+fn s3(a: [str]) -> [str] {
+    let r = &a
+    let r = r
+    return *r
+}
+
+fn main() {
+    let w1 = W { xs: ["q"] }
+    let mut c1 = s1(w1)
+    c1[0] = "CHANGED"
+    println("s1 " + w1.xs[0])
+    let w2 = W { xs: ["q"] }
+    let mut c2 = s2(w2)
+    c2.xs[0] = "CHANGED"
+    println("s2 " + w2.xs[0])
+    let a3 = ["q"]
+    let mut c3 = s3(a3)
+    c3[0] = "CHANGED"
+    println("s3 " + a3[0])
+}

@@ -1,0 +1,12 @@
+// expect-out: x | c | x | x | x
+// 1.4.1 verifier round 8: `println(ch)` of a `char` printed its code point (`120`) while
+// `to_string(ch)` and `"{ch}"` printed the character.
+fn main() {
+    let ch: char = 'x'
+    println(ch)
+    println('c')
+    print(ch)
+    println("")
+    println(to_string(ch))
+    println("{ch}")
+}

@@ -1,0 +1,62 @@
+// 1.4.1 verifier round 42 (V42-1): a block value stored into a struct-typed
+// field of an owned local, with a named or `if` tail (`h.q = { let r = mk(i); r }`,
+// `g.q = { g.n = 5; g.q }`, `h.q = { if .. { mk(i) } else { mk(i + 1) } }`,
+// `t.0 = { let r = mk(i); r }`), leaked one stored struct per store: the
+// owned-path field write took the store before the per-block rewrite.
+struct Q {
+    s: str,
+    xs: [i64],
+}
+
+struct H {
+    q: Q,
+    n: i64,
+}
+
+fn mk(i: i64) -> Q {
+    return Q { s: "m" + to_string(i), xs: [i, i] }
+}
+
+fn round(i: i64) -> i64 {
+    let mut h = H { q: mk(1), n: 0 }
+    h.q = {
+        let r = mk(i)
+        r
+    }
+    let mut g = H { q: mk(i), n: 0 }
+    g.q = {
+        g.n = 5
+        g.q
+    }
+    let mut f = H { q: mk(2), n: 0 }
+    f.q = {
+        let k = i % 2
+        if k == 0 {
+            mk(i)
+        } else {
+            mk(i + 10)
+        }
+    }
+    let mut t = (mk(3), 7)
+    t.0 = {
+        let r = mk(i + 100)
+        r
+    }
+    return len(h.q.s) + len(g.q.s) + g.n + len(f.q.s) + len(f.q.xs) + len(t.0.s) + t.1
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let mut it = 10
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        tot = tot + round(i)
+        i = i + 1
+    }
+    println(tot)
+}

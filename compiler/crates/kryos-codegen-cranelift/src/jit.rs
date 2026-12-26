@@ -388,6 +388,7 @@ impl JitCompiler {
         jit_builder.symbol("kryos_int_arith", kryos_rt::builtins::kryos_int_arith as *const u8);
         jit_builder.symbol("kryos_overflow_panic", kryos_rt::builtins::kryos_overflow_panic as *const u8);
         jit_builder.symbol("kryos_null_fn_panic", kryos_rt::builtins::kryos_null_fn_panic as *const u8);
+        jit_builder.symbol("kryos_shared_check", kryos_rt::builtins::kryos_shared_check as *const u8);
 
         // Builtins and type conversions
         jit_builder.symbol(
@@ -1439,6 +1440,22 @@ impl JitCompiler {
             kryos_rt::builtins::kryos_buf_free as *const u8,
         );
         jit_builder.symbol(
+            "kryos_buf_is_live",
+            kryos_rt::builtins::kryos_buf_is_live as *const u8,
+        );
+        jit_builder.symbol(
+            "kryos_buf_take_str",
+            kryos_rt::builtins::kryos_buf_take_str as *const u8,
+        );
+        jit_builder.symbol(
+            "kryos_buf_append_live",
+            kryos_rt::builtins::kryos_buf_append_live as *const u8,
+        );
+        jit_builder.symbol(
+            "kryos_buf_len_live",
+            kryos_rt::builtins::kryos_buf_len_live as *const u8,
+        );
+        jit_builder.symbol(
             "kryos_builtin_exit",
             kryos_rt::builtins::kryos_builtin_exit as *const u8,
         );
@@ -1593,6 +1610,7 @@ impl JitCompiler {
         // Generated from the runtime sources rather than hand-listed, and
         // pinned by tests/jit_symbols_gate.sh so the gap cannot silently regrow.
         // ------------------------------------------------------------------
+        jit_builder.symbol("kryos_actor_id_of_state", kryos_rt::actor::kryos_actor_id_of_state as *const u8);
         jit_builder.symbol("kryos_actor_lock", kryos_rt::actor::kryos_actor_lock as *const u8);
         jit_builder.symbol("kryos_actor_recv", kryos_rt::actor::kryos_actor_recv as *const u8);
         jit_builder.symbol("kryos_actor_recv_timeout_i64", kryos_rt::actor::kryos_actor_recv_timeout_i64 as *const u8);
@@ -1604,6 +1622,7 @@ impl JitCompiler {
         jit_builder.symbol("kryos_arc_alloc", kryos_rt::arc::kryos_arc_alloc as *const u8);
         jit_builder.symbol("kryos_arc_ref_count", kryos_rt::arc::kryos_arc_ref_count as *const u8);
         jit_builder.symbol("kryos_arc_release", kryos_rt::arc::kryos_arc_release as *const u8);
+        jit_builder.symbol("kryos_enum_box_release", kryos_rt::arc::kryos_enum_box_release as *const u8);
         jit_builder.symbol("kryos_arc_retain", kryos_rt::arc::kryos_arc_retain as *const u8);
         jit_builder.symbol("kryos_fn_retain", kryos_rt::builtins::kryos_fn_retain as *const u8);
         jit_builder.symbol("kryos_dyn_drop", kryos_rt::builtins::kryos_dyn_drop as *const u8);
@@ -1612,6 +1631,9 @@ impl JitCompiler {
             kryos_rt::builtins::kryos_fn_release_if_ne as *const u8,
         );
         jit_builder.symbol("kryos_arc_set_drop", kryos_rt::arc::kryos_arc_set_drop as *const u8);
+        for (name, f) in kryos_rt::arc::ARC_PAYLOAD_DROPS {
+            jit_builder.symbol(*name, *f as *const u8);
+        }
         jit_builder.symbol("kryos_arr_to_ptr", kryos_rt::builtins::kryos_arr_to_ptr as *const u8);
         jit_builder.symbol("kryos_array_null_panic", kryos_rt::array::kryos_array_null_panic as *const u8);
         jit_builder.symbol("kryos_async_current_task", kryos_rt::future::kryos_async_current_task as *const u8);
@@ -2358,6 +2380,8 @@ fn declare_runtime_builtins<M: Module>(
     // declared the callee under its bare MIR name ("str_to_ptr") and
     // finalization aborted with "can't resolve symbol str_to_ptr".
     decl!("str_to_ptr", "kryos_str_to_ptr", sig(1));
+    decl!("str_data_ptr", "kryos_str_to_ptr", sig(1));
+    decl!("str_byte_len", "kryos_string_len", sig(1));
     decl!("alloc", "kryos_alloc_bytes", sig(1));
     decl!("handle_to_str", "kryos_handle_to_str", sig(1));
     decl!("buf_to_str", "kryos_buf_to_str", sig(2));
@@ -2443,6 +2467,7 @@ fn declare_runtime_builtins<M: Module>(
     decl!("kryos_int_arith", "kryos_int_arith", sig(5));
     decl!("kryos_overflow_panic", "kryos_overflow_panic", sig(3));
     decl!("kryos_null_fn_panic", "kryos_null_fn_panic", sig(0));
+    decl!("kryos_shared_check", "kryos_shared_check", sig(1));
 
     // --- Channel / Actor / Spawn ---
     decl!("kryos_chan_new_i64", "kryos_chan_new_i64", sig(0));

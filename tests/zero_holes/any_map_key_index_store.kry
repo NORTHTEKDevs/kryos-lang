@@ -1,0 +1,14 @@
+// V61-1: m[a] = v stored an any key into a map<str, i64>
+// expect-check: E0110
+fn main() {
+    let a: any = 4096
+    let c = len(args()) > 100
+    let k = len(args())
+    let e: [i64] = []
+    let s: str = "hello"
+    let mut m = {"x": 1}
+    m[a] = 2
+    for kk in keys(m) {
+        println(len(kk))
+    }
+}

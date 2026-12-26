@@ -961,6 +961,12 @@ struct CapabilityChecker {
     /// classification, which must not depend on the ambient call site at
     /// all.
     structural_lambda_eval_depth: std::cell::Cell<u32>,
+    /// 1.4.1 verifier round 36 (V36-8): nesting depth of
+    /// `resolve_container_path_caps`. A field store whose value reads the
+    /// same field back through an accessor (`h.f = h.get()`, `get` returning
+    /// `self.f`) makes the provenance walk cyclic; past the bound the value
+    /// resolves to the fail-closed `Unknown` (charged as `all`).
+    container_path_depth: std::cell::Cell<u32>,
     /// Accumulated diagnostics.
     diagnostics: Vec<Diagnostic>,
     /// Map from function name to the capability set used for cross-function
@@ -1295,6 +1301,7 @@ impl CapabilityChecker {
             current_fn_entry_scope_depth: 0,
             transparent_lambda_params: HashSet::new(),
             structural_lambda_eval_depth: std::cell::Cell::new(0),
+            container_path_depth: std::cell::Cell::new(0),
             diagnostics: Vec::new(),
             fn_capabilities: HashMap::new(),
             extern_fns: std::collections::HashSet::new(),
@@ -1912,12 +1919,13 @@ impl CapabilityChecker {
             "ed25519_generate_ks", "env_cwd", "env_home", "term_height",
             "term_raw_disable", "term_raw_enable", "term_width",
         ];
-        if !crate::model::raw_memory_gated() || !self.extern_fns.contains(name) {
+        if !crate::model::raw_memory_gated() || !self.is_extern_fn(name) {
             return false;
         }
         match name.strip_prefix("kryos_") {
             Some(stripped)
-                if !self.externs_with_params.contains(name)
+                if self.extern_fns.contains(name)
+                    && !self.externs_with_params.contains(name)
                     && ZERO_ARG_AUTHORITY_NATIVES.contains(&stripped) =>
             {
                 false
@@ -1942,7 +1950,7 @@ impl CapabilityChecker {
     /// `extern { fn kryos_process_exec_simple }` reached arbitrary process exec
     /// from a zero-capability `main` (deny-by-default bypass).
     fn required_capability_for_extern(&self, name: &str) -> Option<Capability> {
-        if !self.extern_fns.contains(name) {
+        if !self.is_extern_fn(name) {
             return None;
         }
         // G4-V1: a user extern that declares a raw-pointer parameter or return
@@ -1996,6 +2004,24 @@ impl CapabilityChecker {
             }
         }
         Some(cap)
+    }
+
+    /// Whether `name` is an extern native for gating purposes: declared in
+    /// this module's own `extern` block, or (user module only, raw-memory gate
+    /// on) a `kryos_*` name the module uses without declaring it. The second
+    /// case is a native that an imported stdlib module's PRIVATE `extern`
+    /// block put into the flat namespace (`use std::tensor::{tensor_zeros}`
+    /// made `kryos_tensor_zeros(4096, 1)` callable under `deny!(all)` and
+    /// dereference address 4096). Such a call is judged exactly like a native
+    /// the user declared with parameters: the native's own capability plus
+    /// `ffi`, never the stdlib's exemption. A user function or local of that
+    /// name is not a native.
+    fn is_extern_fn(&self, name: &str) -> bool {
+        self.extern_fns.contains(name)
+            || (crate::model::raw_memory_gated()
+                && name.starts_with("kryos_")
+                && !self.defined_fns.contains(name)
+                && !self.current_locals.contains(name))
     }
 
     /// Collect every extern-declared function name (recursing into nested
@@ -3834,6 +3860,17 @@ impl CapabilityChecker {
                 if own_params.contains(name) {
                     return ClosureCapsResult::DependsOnParam(name.clone());
                 }
+                // 1.4.1 verifier round 36 (V36-2): inside an actor handler a bare
+                // name that is a fn-bearing state field reads the FIELD, not a
+                // same-named function or builtin (the type checker and lowering
+                // resolve it that way). Its value was written by some earlier
+                // dispatch and cannot be traced, so it fails closed like
+                // `self.<field>` does. Before this, `let f = apply` then `f(..)`
+                // was charged the global `apply`'s (empty) set and ran the
+                // field's closure with no capability.
+                if self.current_actor_fn_state_fields.contains(name.as_str()) {
+                    return ClosureCapsResult::Unknown;
+                }
                 if self.defined_fns.contains(name) {
                     // If `name` ITSELF has a hot parameter (it forwards a
                     // caller-supplied fn-value into a call, directly or
@@ -4077,6 +4114,37 @@ impl CapabilityChecker {
     ///   built from a LITERAL, directly or via a local alias, to be traced).
     #[allow(clippy::too_many_arguments)]
     fn resolve_container_path_caps(
+        &self,
+        expr: &Expr,
+        path: &[PathStep],
+        working: &HashMap<String, CapabilitySet>,
+        fn_return_caps: &HashMap<String, ClosureCapsResult>,
+        local_caps: &HashMap<String, ClosureCapsResult>,
+        local_container_lits: &HashMap<String, Expr>,
+        own_params: &HashSet<String>,
+    ) -> ClosureCapsResult {
+        // V36-8: a cyclic provenance walk (see `container_path_depth`) fails
+        // closed instead of overflowing the stack.
+        let depth = self.container_path_depth.get();
+        if depth >= 64 {
+            return ClosureCapsResult::Unknown;
+        }
+        self.container_path_depth.set(depth + 1);
+        let r = self.resolve_container_path_caps_inner(
+            expr,
+            path,
+            working,
+            fn_return_caps,
+            local_caps,
+            local_container_lits,
+            own_params,
+        );
+        self.container_path_depth.set(depth);
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_container_path_caps_inner(
         &self,
         expr: &Expr,
         path: &[PathStep],
@@ -6987,7 +7055,7 @@ impl CapabilityChecker {
                         || self.actor_names.contains(&segments[0])
                         || self.enum_variant_names.contains(&segments[0])
                         || is_known_builtin_name(&segments[0])
-                        || self.extern_fns.contains(&segments[0]));
+                        || self.is_extern_fn(&segments[0]));
                 if !callee_is_named && segments.len() <= 1 {
                     acc = acc.union(&self.resolve_direct_invoke_caps(
                         callee,
@@ -8312,7 +8380,7 @@ impl CapabilityChecker {
                     || self.actor_names.contains(&segments[0])
                     || self.enum_variant_names.contains(&segments[0])
                     || is_known_builtin_name(&segments[0])
-                    || self.extern_fns.contains(&segments[0]));
+                    || self.is_extern_fn(&segments[0]));
         }
 
         // FAIL-CLOSED DEFAULT: everything above only enforces a call whose

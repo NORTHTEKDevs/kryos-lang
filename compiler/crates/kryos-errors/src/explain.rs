@@ -1289,6 +1289,13 @@ Erroneous code:
 
 Fix: rename it (any name without the `kryos_` / `__` prefix).
 
+A type name (struct, enum, trait, actor, type alias) containing `___` is
+reserved too: the compiler names a generic type's instances `Base___Args`
+(`Bx<i64>` is `Bx___i64`), and a user type of such a name was compiled as
+that instance, running the generic type's methods instead of its own.
+
+    struct Bx___i64 { v: i64 }   // E0509
+
 Not affected: `extern { fn kryos_...() }` blocks that declare real runtime
 natives (see E0508 and the capability rules for those) and local variables.
 A compiler-only pseudo-call such as `kryos_struct_share` cannot be declared

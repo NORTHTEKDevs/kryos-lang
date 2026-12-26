@@ -1,0 +1,64 @@
+// Leak row (1.4.1 verifier round 4 finding 1): a `shared` handle returned by a call whose
+// result is DISCARDED leaked (handle + payload) on all backends: a statement call of a function
+// typed `-> shared T` (`mk(i)`, `mks(i)`; a user function named `pop` is row
+// lk_discard_shared_user_pop), and a closure WITHOUT a
+// return annotation that returns a handle (`|| { pop(a) }` then `f()`, `let y: shared [str] =
+// g()` with `g = || pop(a)`, `|| shared([..])`, `|| a[0]`), also through a closure value held in
+// a struct field. The typed closure forms were already clean and stay as controls.
+struct Cell {
+    v: i64,
+}
+struct Hold {
+    f: fn() -> shared [str],
+}
+fn mk(i: i64) -> shared Cell {
+    return shared(Cell { v: i })
+}
+fn mks(i: i64) -> shared [str] {
+    return shared(["s" + to_string(i)])
+}
+@capabilities(all)
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < iters {
+        let t = to_string(i % 10)
+        mk(i)
+        mks(i)
+        let _ = mks(i)
+        let mut a: [shared [str]] = [shared(["a" + t]), shared(["b" + t]), shared(["c" + t])]
+        let f = || {
+            pop(a)
+        }
+        f()
+        let g = || pop(a)
+        let y: shared [str] = g()
+        acc = acc + len(*y) + len(a)
+        let h = || shared(["z" + t])
+        let y2: shared [str] = h()
+        acc = acc + len(*y2)
+        let k = || {
+            shared(["w" + t])
+        }
+        k()
+        let e = || a[0]
+        let y3: shared [str] = e()
+        acc = acc + len(*y3)
+        let typed = || -> shared [str] { return shared(["q" + t]) }
+        typed()
+        let y4 = typed()
+        acc = acc + len(*y4)
+        let hd = Hold { f: || shared(["v" + t]) }
+        let hf = hd.f
+        hf()
+        let y5: shared [str] = hf()
+        acc = acc + len(*y5)
+        i = i + 1
+    }
+    println(acc)
+}

@@ -16,10 +16,10 @@ use crate::env::EnumDef;
 ///
 /// Returns a list of warnings for any missing cases.
 ///
-/// * `subject_type_name` — `"bool"`, `"i64"`, `"str"`, or enum name.
-/// * `patterns` — the patterns from the match arms.
-/// * `enum_def` — if the subject is an enum, its definition (variant list).
-/// * `span` — the span of the overall match expression, used for diagnostics.
+/// * `subject_type_name` - `"bool"`, `"i64"`, `"str"`, or enum name.
+/// * `patterns` - the patterns from the match arms.
+/// * `enum_def` - if the subject is an enum, its definition (variant list).
+/// * `span` - the span of the overall match expression, used for diagnostics.
 pub fn check_exhaustive(
     subject_type_name: &str,
     patterns: &[&Pattern],
@@ -34,9 +34,15 @@ pub fn check_exhaustive(
             }
             check_bool(patterns, span)
         }
-        // Builtin Option/Result have fixed variant sets but no user EnumDef.
-        "Option" => check_variant_exhaustive(patterns, &["None", "Some"], span),
-        "Result" => check_variant_exhaustive(patterns, &["Ok", "Err"], span),
+        // Builtin Option/Result have fixed variant sets but no user EnumDef. A
+        // program's own enum named `Option` / `Result` is checked against its
+        // declared variants (V56-1: `Val | Nada | None` drew "missing `Some`").
+        "Option" if enum_def.is_none() => {
+            check_variant_exhaustive(patterns, &["None", "Some"], span)
+        }
+        "Result" if enum_def.is_none() => {
+            check_variant_exhaustive(patterns, &["Ok", "Err"], span)
+        }
         _ if enum_def.is_some() => {
             let variants: Vec<&str> = enum_def
                 .unwrap()

@@ -1,0 +1,37 @@
+// Verifier round 22 (leak): the first `==` in the program is on `[Rk]`, so the
+// container eq helper is built first and the element helper `__kryos_eq_Rk` is
+// lowered while the container helper is not yet registered. Its `kids` field
+// reads were never dropped, so every later `==` on `Rk` (array or value) leaked.
+struct Rk { v: str, kids: [Rk] }
+
+fn mkr(i: i64) -> Rk {
+    return Rk { v: "r" + to_string(i), kids: [Rk { v: "k", kids: [] }] }
+}
+
+fn arrs(i: i64) -> bool {
+    let x = [mkr(i)]
+    let y = [mkr(i + 1)]
+    return x == y
+}
+
+fn one(i: i64) -> bool {
+    let x = mkr(i)
+    let y = mkr(i)
+    return x == y
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut t = 0
+    let mut n = 0
+    while n < it {
+        if arrs(n) { t = t + 1 }
+        if one(n) { t = t + 2 }
+        n = n + 1
+    }
+    println(t)
+}

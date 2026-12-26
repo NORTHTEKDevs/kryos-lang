@@ -1,0 +1,35 @@
+// Verifier round 25 (leak): in an actor handler, a store through a computed
+// key followed by a read through a computed key leaked one string per message:
+// the state store read as mentioning every local, which kept the read's
+// temporaries out of the statement-end cleanup.
+use std::chan::{Channel, new_channel, send_val, receive}
+struct R { s: i64, w: str }
+
+actor Bx {
+    m: map<str, R>
+    fn put(self, k: str, reply: Channel) {
+        self.m[k + "t"].w = "r"
+        self.m[k + "t"].w += "u" + k
+        self.m[k + "s"].w = "r" + k
+        self.m[k + "s"].w = self.m[k + "s"].w + "u" + k
+        send_val(reply, len(self.m[k + "t"].w) + len(self.m[k + "s"].w))
+    }
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let b = Bx()
+    let reply = new_channel()
+    let mut t = 0
+    let mut n = 0
+    while n < it {
+        b.put("z" + to_string(n % 7), reply)
+        t = t + receive(reply)
+        n = n + 1
+    }
+    println(t)
+}

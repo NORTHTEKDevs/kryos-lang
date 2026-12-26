@@ -67,6 +67,13 @@ pub extern "C" fn kryos_actor_spawn(entry_fn: extern "C" fn(*mut u8), state_ptr:
         };
         reg.insert(actor_id, entry.clone());
     }
+    if !state_ptr.is_null() {
+        let mut ids = match state_ids().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        ids.insert(state_ptr as usize, actor_id);
+    }
 
     // Convert the raw pointer to usize so the closure is Send.
     // extern "C" fn pointers are Copy + Send, but *mut u8 is not Send.
@@ -113,6 +120,32 @@ pub extern "C" fn kryos_actor_spawn(entry_fn: extern "C" fn(*mut u8), state_ptr:
     }
 
     actor_id
+}
+
+/// Actor id by state pointer. Inside a handler `self` is the actor's STATE
+/// pointer, not its id, so `self.m(..)` (a message to the actor itself) maps
+/// one to the other here. Sending to the state pointer as an id found no actor
+/// and dropped the message silently (1.4.1 round 11: a self-relay hung its
+/// sender forever).
+static STATE_IDS: OnceLock<Mutex<HashMap<usize, u64>>> = OnceLock::new();
+
+fn state_ids() -> &'static Mutex<HashMap<usize, u64>> {
+    STATE_IDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The id of the actor whose state is `state`, 0 when there is none. An actor
+/// with no state fields has a null state; its handlers run on its own thread,
+/// so the calling thread's actor id is its id.
+#[no_mangle]
+pub extern "C" fn kryos_actor_id_of_state(state: i64) -> i64 {
+    if state == 0 {
+        return CURRENT_ACTOR_ID.get() as i64;
+    }
+    let ids = match state_ids().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    ids.get(&(state as usize)).copied().unwrap_or(0) as i64
 }
 
 /// Join handles for every spawned actor thread, drained by `kryos_actor_wait_all`.

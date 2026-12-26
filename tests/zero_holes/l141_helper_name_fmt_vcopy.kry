@@ -1,0 +1,38 @@
+// expect-out: [X__Y { s: "a3" }]+(X { n: 3 }, Y { m: 4 })+a3,a3z/3,4
+// 1.4.1 verifier round 21: the to_string and value-copy helpers were named
+// from the type's text with every non-alphanumeric character turned into `_`,
+// so `[X__Y]` and `(X, Y)` both got `__kryos_fmt__X__Y_` and
+// `__kryos_vcopy__X__Y_`: one type's helper ran on the other (SIGSEGV, stack
+// overflow, LLVM build failure).
+struct X__Y { s: str }
+struct X { n: i64 }
+struct Y { m: i64 }
+fn show_arr(i: i64) -> str {
+    let a = [X__Y { s: "a" + to_string(i) }]
+    return to_string(a)
+}
+fn show_tup(i: i64) -> str {
+    let t = (X { n: i }, Y { m: i + 1 })
+    return to_string(t)
+}
+fn copy_arr(i: i64) -> str {
+    let a = [X__Y { s: "a" + to_string(i) }]
+    let mut b = a
+    b[0].s = b[0].s + "z"
+    return a[0].s + "," + b[0].s
+}
+fn copy_tup(i: i64) -> str {
+    let t = (X { n: i }, Y { m: i + 1 })
+    let mut u = t
+    u.0.n = 77
+    return to_string(t.0.n) + "," + to_string(t.1.m)
+}
+fn main() {
+    let mut r = ""
+    let mut i = 0
+    while i < 4 {
+        r = show_arr(i) + "+" + show_tup(i) + "+" + copy_arr(i) + "/" + copy_tup(i)
+        i = i + 1
+    }
+    println(r)
+}

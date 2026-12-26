@@ -1,0 +1,54 @@
+// 1.4.1 verifier round 16: an actor closure state field assigned from a field
+// of a local struct (`let h = mk(..)` then `self.f = h.f`) leaked the whole
+// struct per message, and one assigned from an `if` joining closure field
+// reads (`self.f = if c { mk(i).f } else { mk("o").f }`) leaked a closure per
+// message.
+use std::chan::{Channel, new_channel, send_val, receive}
+
+struct H {
+    f: fn(str) -> str,
+    t: str,
+}
+
+fn mk(s: str) -> H {
+    let tag = "x" + s
+    return H { f: |x: str| -> str { return x + tag }, t: "t" + s }
+}
+
+actor St {
+    f: fn(str) -> str
+    fn local(self, i: i64, reply: Channel) {
+        let h = mk("{i}")
+        self.f = h.f
+        send_val(reply, len(h.t))
+    }
+    fn join(self, i: i64, reply: Channel) {
+        self.f = if i % 2 == 0 { mk("{i}").f } else { mk("o").f }
+        send_val(reply, 1)
+    }
+    fn keep(self, i: i64, reply: Channel) {
+        self.f = if i % 3 == 0 { mk("{i}").f } else { self.f }
+        send_val(reply, 2)
+    }
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let st = St()
+    let ch = new_channel()
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let k = i % 7
+        st.local(k, ch)
+        acc = acc + receive(ch)
+        st.join(k, ch)
+        acc = acc + receive(ch)
+        st.keep(k, ch)
+        acc = acc + receive(ch)
+        i = i + 1
+    }
+    println(to_string(acc))
+}

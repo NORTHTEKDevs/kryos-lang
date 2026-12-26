@@ -1,0 +1,88 @@
+// 1.4.1 verifier round 12: a `throw` inside an arm of a match on an
+// `Option` field of a single-field struct (`match p.o`, `match mkp(s).p.o`)
+// failed to compile on LLVM (the unwind clear of the struct local was
+// built with the field typed `i64`), and must release everything it holds.
+use std::option::{Option, Some, None}
+
+struct In {
+    t: str,
+    xs: [str],
+}
+
+struct P {
+    o: Option<In>,
+}
+
+struct R {
+    p: P,
+}
+
+fn mkp(s: str) -> P {
+    return P { o: Some(In { t: "o" + s, xs: ["ox" + s] }) }
+}
+
+fn mkr(s: str) -> R {
+    return R { p: mkp(s) }
+}
+
+fn named_throw(s: str) -> str {
+    let p = mkp(s)
+    match p.o {
+        Some(i) => {
+            throw "T" + i.t
+        }
+        None() => {
+            return "n"
+        }
+    }
+    return "z"
+}
+
+fn rooted_throw(s: str) -> str {
+    match mkr(s).p.o {
+        Some(i) => {
+            throw "U" + i.xs[0]
+        }
+        None() => {
+            return "n"
+        }
+    }
+    return "z"
+}
+
+fn catch_named(s: str) -> i64 {
+    try {
+        let r = named_throw(s)
+        return 1000000
+    } catch (e) {
+        if e == "To" + s {
+            return 1
+        }
+    }
+    return 1000000
+}
+
+fn catch_rooted(s: str) -> i64 {
+    try {
+        let r = rooted_throw(s)
+        return 1000000
+    } catch (e) {
+        if e == "Uox" + s {
+            return 2
+        }
+    }
+    return 1000000
+}
+
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        acc = acc + catch_named(s) + catch_rooted(s)
+        i = i + 1
+    }
+    println(to_string(acc))
+}

@@ -1,0 +1,99 @@
+// 1.4.1 verifier round 48 (V48-1): the round-47 fix inferred T through a
+// generic enum field of a struct literal only when the variant bound every
+// param of its enum. `Ok(v)` for a `Result<T, i64>` field leaves the enum's E
+// open, so it inferred as the bare `Result` template and T fell back to i64:
+// `RI { r: Ok(v) }` with T = a struct was `RI<i64>`, LLVM read the payload
+// back as zero and every backend leaked it. T is now bound through the
+// constructor's own argument (any position: `Err(v)` for `Result<str, T>`).
+// expect-out: abc1 7 | abc1 7 | abc1 7 | abc1 7 | abc1 7 | x 9
+use std::result::{Result, Ok, Err}
+
+struct P {
+    s: str,
+    n: i64,
+}
+
+struct RS<T> {
+    r: Result<T, str>,
+}
+
+struct RI<T> {
+    r: Result<T, i64>,
+}
+
+struct RB<T> {
+    r: Result<T, bool>,
+}
+
+struct RP<T> {
+    r: Result<str, T>,
+}
+
+struct RQ<T> {
+    a: i64,
+    r: Result<T, i64>,
+}
+
+fn f_rs<T>(v: T) -> T {
+    let g = RS { r: Ok(v) }
+    return match g.r {
+        Ok(e) => e,
+        Err(n) => v,
+    }
+}
+
+fn f_ri<T>(v: T) -> T {
+    let g = RI { r: Ok(v) }
+    return match g.r {
+        Ok(e) => e,
+        Err(n) => v,
+    }
+}
+
+fn f_rb<T>(v: T) -> T {
+    let g = RB { r: Ok(v) }
+    return match g.r {
+        Ok(e) => e,
+        Err(n) => v,
+    }
+}
+
+fn f_rp<T>(v: T) -> T {
+    let g = RP { r: Err(v) }
+    return match g.r {
+        Ok(e) => v,
+        Err(n) => n,
+    }
+}
+
+fn f_rq<T>(v: T) -> T {
+    let g = RQ { a: 1, r: Ok(v) }
+    return match g.r {
+        Ok(e) => e,
+        Err(n) => v,
+    }
+}
+
+fn f_tup<T>(v: T) -> T {
+    let g = RI { r: Ok(v) }
+    return match g.r {
+        Ok(e) => e,
+        Err(n) => v,
+    }
+}
+
+fn show(p: P) -> str {
+    return p.s + " " + to_string(p.n)
+}
+
+fn main() {
+    let s = "abc" + to_string(len(args()))
+    let p = P { s: s, n: 7 }
+    println(show(f_rs(p)))
+    println(show(f_ri(p)))
+    println(show(f_rb(p)))
+    println(show(f_rp(p)))
+    println(show(f_rq(p)))
+    let t = f_tup(("x", 9))
+    println(t.0 + " " + to_string(t.1))
+}

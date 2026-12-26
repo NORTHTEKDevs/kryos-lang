@@ -1,0 +1,72 @@
+// 1.4.1 verifier round 29 (finding 4): a borrow of a field passed as a call
+// argument (`ra(&p.xs)`, `rs(&p.q.s)`) leaked the field value per call (the field
+// read was retained into an unnamed temp nothing released), and a borrow of a
+// struct-typed field (`rq(&p.q)`) marked `p` as moved out, so the whole `p`
+// leaked, even when the borrow sat in a branch that never ran. Also covers a
+// borrow of a call result, one in a loop condition and one on the right of `&&`.
+struct Q { s: str }
+struct P { s: str, xs: [str], q: Q }
+
+fn mk(i: i64) -> P {
+    return P { s: "ab" + to_string(i % 10), xs: ["x" + to_string(i % 10), "yy"], q: Q { s: "qq" + to_string(i % 10) } }
+}
+
+fn ra(a: &[str]) -> i64 { return len(*a) }
+fn rs(a: &str) -> i64 { return len(*a) }
+fn rq(a: &Q) -> i64 { return len(a.s) }
+
+fn f1(i: i64) -> i64 {
+    let p = mk(i)
+    return ra(&p.xs)
+}
+fn f2(i: i64) -> i64 {
+    let p = mk(i)
+    return rs(&p.q.s) + rq(&p.q)
+}
+fn f3(i: i64, b: bool) -> i64 {
+    let p = mk(i)
+    if b { return rq(&p.q) }
+    return len(p.s)
+}
+fn f4(i: i64) -> i64 {
+    let p = mk(i)
+    let k = rq(&p.q) + ra(&p.xs)
+    return k + len(p.s) + len(p.q.s)
+}
+fn f5(i: i64) -> i64 {
+    let mut t = 0
+    let mut j = 0
+    while j < 3 {
+        let p = mk(i + j)
+        t = t + rs(&p.s) + rq(&p.q)
+        j = j + 1
+    }
+    return t
+}
+fn f6(i: i64) -> i64 {
+    return ra(&mk(i).xs) + rs(&("z" + to_string(i)))
+}
+fn f7(i: i64) -> i64 {
+    let p = mk(i)
+    let mut j = 0
+    while rq(&p.q) > j && j < 2 {
+        j = j + 1
+    }
+    if j > 0 && ra(&p.xs) == 2 { return j + 1 }
+    return j
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        tot = tot + f1(i) + f2(i) + f3(i, false) + f3(i, true) + f4(i) + f5(i) + f6(i) + f7(i)
+        i = i + 1
+    }
+    println(tot)
+}

@@ -1,0 +1,50 @@
+// expect-out: 100 | 100 | 200 | 13 | 10 | 100 | 200 | 12 | 12
+// Verifier round 29 (finding 1): a `let mut f` bound to a capturing lambda was
+// called through a direct call to that lambda even after its value changed
+// through `setf(&mut f)`, `qf(&mut f, &g)` or a reassignment inside a loop
+// (`f(5)` gave 9 instead of 100; the loop kept calling the first lambda).
+// Captures stay by reference (the last two lines).
+fn qf(r: &mut fn(i64) -> i64, q: &fn(i64) -> i64) { *r = *q }
+fn setf(r: &mut fn(i64) -> i64) { *r = fn(x: i64) -> i64 { return 100 } }
+fn ap(f: fn(i64) -> i64, x: i64) -> i64 { return f(x) }
+fn u1(i: i64) -> i64 {
+    let mut f = fn(x: i64) -> i64 { return x + 1 + i }
+    setf(&mut f)
+    return f(5)
+}
+fn u2(i: i64) -> i64 {
+    let mut f = fn(x: i64) -> i64 { return x + 1 + i }
+    setf(&mut f)
+    return ap(f, 5)
+}
+fn u3(i: i64) -> i64 {
+    let mut f = fn(x: i64) -> i64 { return x + 1 + i }
+    f = fn(x: i64) -> i64 { return 200 }
+    return f(5)
+}
+fn u4(i: i64) -> i64 {
+    let mut f = fn(x: i64) -> i64 { return x + 1 + i }
+    let g = fn(x: i64) -> i64 { return x * 2 + i }
+    qf(&mut f, &g)
+    return f(5)
+}
+fn main() {
+    println(to_string(u1(3)))
+    println(to_string(u2(3)))
+    println(to_string(u3(3)))
+    println(to_string(u4(3)))
+    let mut x = 1
+    let mut k = 0
+    let mut h = |y: i64| y * 2 + x
+    x = 10
+    while k < 3 {
+        println(to_string(h(k)))
+        h = |y: i64| y * 100
+        k = k + 1
+    }
+    let s = "ab"
+    let mut f = |y: i64| y + x + len(s)
+    println(to_string(f(0)))
+    let g = f
+    println(to_string(g(0)))
+}

@@ -1,0 +1,54 @@
+// 1.4.1 verifier round 38 (V38-2): inside a `coop_spawn` / `spawn` body in a
+// match arm testing `Red`, a module-level `let Red = 78` won over the variant
+// (the body is lowered as its own function, which dropped the arm's masks):
+// 78 was passed as a `Color` (segfault; LLVM looped). The masks reach every
+// body lowered from inside the arm now, like a lambda's (V37-2).
+// expect-out: start | coop red | b | 3 | 78
+// free-diag: 1
+
+enum Color {
+    Red,
+    Blue,
+}
+
+fn name(c: Color) -> str {
+    match c {
+        Color.Red => return "red",
+        Color.Blue => return "blue",
+    }
+}
+
+let Red = 78
+
+fn b(c: Color) -> str {
+    return match c {
+        Red => {
+            coop_spawn({
+                println("coop " + name(Red))
+            })
+            coop_run()
+            "b"
+        },
+        _ => "o",
+    }
+}
+
+fn b2(c: Color) -> str {
+    return match c {
+        Red => {
+            let ch = chan()
+            spawn {
+                send(ch, len(name(Red)))
+            }
+            to_string(recv(ch))
+        },
+        _ => "o",
+    }
+}
+
+fn main() {
+    println("start")
+    println(b(Color.Red))
+    println(b2(Color.Red))
+    println(to_string(Red))
+}

@@ -1,0 +1,14 @@
+// V59-1: an any returned by a callback through a generic fn is still any
+// expect-check: E0110
+fn ap<T>(f: fn() -> T) -> T {
+    return f()
+}
+
+fn g() -> any {
+    let a: any = 4096
+    return a
+}
+
+fn main() {
+    println(len(ap(g)))
+}

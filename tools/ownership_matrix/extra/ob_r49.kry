@@ -1,0 +1,159 @@
+// 1.4.1 verifier round 49: V49-1 (a match subject block picking between two
+// of its own generic-enum locals: double free), V49-5 (a block value that is
+// its own generic struct local), V49-2/3/4 (a generic struct literal binding
+// T through `[]`-first fields, a compound variant payload, a variant name two
+// generic enums share) and V49-6 (`Some(Err(v))` stored into a generic
+// struct literal leaked the Option temp per call) and V49-7 (below).
+use std::option::{Option, Some, None}
+use std::result::{Result, Ok, Err}
+
+struct P {
+    s: str,
+    n: i64,
+}
+
+struct Q {
+    s: str,
+    xs: [i64],
+}
+
+enum E<T> {
+    A(T),
+    B(str),
+}
+
+struct Bx<T> {
+    v: T,
+}
+
+struct EA<T> {
+    xs: [T],
+    r: Result<T, i64>,
+}
+
+enum Two<A, B> {
+    L([A]),
+    R(B),
+}
+
+struct SA<T> {
+    w: Two<T, i64>,
+}
+
+enum K1<A, B> {
+    X(A),
+    Z(B),
+}
+
+enum K2<A, B> {
+    W(A),
+    X(B),
+}
+
+struct SC<T> {
+    k: K2<i64, T>,
+}
+
+struct SE<T> {
+    o: Option<Result<str, T>>,
+}
+
+fn mk(i: i64) -> Q {
+    return Q { s: "q" + to_string(i % 10), xs: [i, 1] }
+}
+
+fn pick(i: i64) -> i64 {
+    return match {
+        let e: E<Q> = E.A(mk(i))
+        let f: E<Q> = E.B("bb" + to_string(i % 10))
+        if i % 2 == 0 {
+            e
+        } else {
+            f
+        }
+    } {
+        E.A(q) => q.xs[0] + len(q.s) - 2,
+        E.B(s) => len(s),
+    }
+}
+
+fn boxed(i: i64) -> i64 {
+    let w = {
+        let b: Bx<Q> = Bx { v: mk(i) }
+        b
+    }
+    return w.v.xs[0] + len(w.v.s)
+}
+
+fn f_arr<T>(v: T) -> T {
+    let g = EA { xs: [], r: Ok(v) }
+    return match g.r {
+        Ok(e) => e,
+        Err(n) => v,
+    }
+}
+
+fn f_two<T>(v: T) -> T {
+    let g = SA { w: Two.L([v]) }
+    return match g.w {
+        Two.L(xs) => xs[0],
+        Two.R(n) => v,
+    }
+}
+
+fn f_k<T>(v: T) -> T {
+    let g = SC { k: K2.X(v) }
+    return match g.k {
+        K2.W(n) => v,
+        K2.X(e) => e,
+    }
+}
+
+fn g_inf<T>(v: T) -> T {
+    let g = SE { o: Some(Err(v)) }
+    return match g.o {
+        Some(r) => match r {
+            Ok(s) => v,
+            Err(e) => e,
+        },
+        None() => v,
+    }
+}
+
+// V49-7: an `Option<P>` parameter moved into `Ok(v)` and returned again from
+// the `Err` arm: the whole match value was copied and never released.
+fn reuse(v: Option<P>) -> Option<P> {
+    let r: Result<Option<P>, i64> = Ok(v)
+    return match r {
+        Ok(e) => e,
+        Err(n) => v,
+    }
+}
+
+fn val(p: P) -> i64 {
+    return p.n + len(p.s)
+}
+
+fn val_o(o: Option<P>) -> i64 {
+    return match o {
+        Some(q) => q.n + len(q.s),
+        None() => 0,
+    }
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut n = 0
+    while n < it {
+        let p = P { s: "g" + to_string(n), n: n }
+        total = total + val(f_arr(p)) + val(f_two(p)) + val(f_k(p)) + val(g_inf(p))
+        total = total + pick(n) + boxed(n) + val_o(reuse(Some(p)))
+        n = n + 1
+    }
+    println(total)
+}

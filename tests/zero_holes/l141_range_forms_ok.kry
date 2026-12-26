@@ -1,0 +1,11 @@
+// expect-out: 0 | 1 | 2 | 3 | 2
+use std::iter::{range}
+// 1.4.1: the `for` header form and the imported function both still work.
+fn main() {
+    for i in range(0, 3) {
+        println(i)
+    }
+    println(len(range(0, 3)))
+    let d = range(5, 3)
+    println(len(d))
+}

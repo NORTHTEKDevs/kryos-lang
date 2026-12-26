@@ -1,0 +1,16 @@
+// 1.4.1 verifier round 43 (V43-4): a module-level closure with an unannotated
+// parameter, called from a generic function with its `T`, is E0100: the
+// closure is compiled once with an integer slot (`to_string` printed an
+// address on every backend). A closure inside the generic body is unaffected.
+// expect-check: E0100
+let SHOW = |v| to_string(v)
+
+fn g<T>(x: T) -> str {
+    return SHOW(x)
+}
+
+@capabilities(all)
+fn main() {
+    println(g([1, 2]))
+    println(g("hey"))
+}

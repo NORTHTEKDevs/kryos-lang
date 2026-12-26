@@ -1,0 +1,53 @@
+// Leak row (1.4.1 verifier round 2): a thrown runtime string built from a call temporary
+// (`throw "i" + to_string(i)`) leaked that temporary once per caught throw on every backend
+// (inside a try, and thrown out of a callee), because the statement-end temp drop never runs on
+// a throw. A constant or interpolated message was already flat.
+fn boom(i: i64) -> i64 {
+    if i % 2 == 0 {
+        throw "b" + to_string(i)
+    }
+    return 1
+}
+fn deep(i: i64) -> i64 {
+    if len(to_string(i)) > 0 {
+        if i % 3 == 0 {
+            throw to_string(i) + "!" + to_string(i * 2)
+        }
+    }
+    return 2
+}
+fn inl(i: i64) -> i64 {
+    let mut r = 0
+    try {
+        if i % 2 == 0 {
+            throw "i" + to_string(i)
+        }
+        r = 1
+    } catch e {
+        r = len(e)
+    }
+    return r
+}
+fn callee(i: i64) -> i64 {
+    let mut r = 0
+    try {
+        r = boom(i) + deep(i)
+    } catch e {
+        r = len(e)
+    }
+    return r
+}
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < iters {
+        acc = acc + inl(i) + callee(i)
+        i = i + 1
+    }
+    println(acc)
+}

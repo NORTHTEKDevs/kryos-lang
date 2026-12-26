@@ -15,9 +15,12 @@
 //!
 //! `live` is allocs - frees; a program whose arc and box blocks are all
 //! released ends at 0 for both kinds ("arc/box balanced"). That is NOT "no
-//! leak": strings, arrays, maps, raw `alloc()` and the libc-malloc'd Range
-//! are not counted here (see the older KRYOS_MEMSTATS diagnostic, and the
-//! RSS-based tests/mem_*_gate.sh gates, for those). A negative `live` means
+//! leak": strings, arrays, maps and the libc-malloc'd Range are not counted
+//! here. A third line, `[alloc-stats] raw allocs=N frees=M live=L`, counts
+//! raw `alloc()` blocks against `free_bytes` (1.4.1); a caller-owned block
+//! (`std::crypto::random_bytes`, `sha256_raw`) the program keeps is live.
+//! (See the older KRYOS_MEMSTATS diagnostic, and the RSS-based
+//! tests/mem_*_gate.sh gates, for strings, arrays and maps.) A negative `live` means
 //! more frees than allocs, i.e. an over-release / double free.
 //!
 //! Enabling: only explicit truthy values turn the report on -- `1`, `true`,
@@ -134,6 +137,31 @@ pub fn note_box_free() {
     }
 }
 
+static RAW_ALLOCS: AtomicU64 = AtomicU64::new(0);
+static RAW_FREES: AtomicU64 = AtomicU64::new(0);
+
+/// A raw `alloc()` block (`kryos_alloc_bytes`). Reported on its own
+/// `[alloc-stats] raw` line, so the arc/box lines keep their meaning.
+#[inline]
+pub fn note_raw_alloc() {
+    if on() {
+        RAW_ALLOCS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A `free_bytes` that releases a raw `alloc()` block.
+#[inline]
+pub fn note_raw_free() {
+    if on() {
+        RAW_FREES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Raw block snapshot: (allocs, frees).
+pub fn raw_snapshot() -> (u64, u64) {
+    (RAW_ALLOCS.load(Ordering::Relaxed), RAW_FREES.load(Ordering::Relaxed))
+}
+
 /// Force the counters on without touching the process environment or
 /// registering the exit hook. For the isolated integration test binary
 /// (tests/allocstats.rs) only; not part of the runtime ABI.
@@ -177,6 +205,13 @@ pub fn report() {
     }
     use std::io::Write;
     let mut text = format_report(snapshot());
+    let (ra, rf) = raw_snapshot();
+    text.push_str(&format!(
+        "[alloc-stats] raw allocs={} frees={} live={}\n",
+        ra,
+        rf,
+        ra as i128 - rf as i128
+    ));
     if crate::free_diag() {
         text.push_str(
             "[alloc-stats] free_diag=on: arc/box counts are NOT meaningful (quarantine skips drop_fn)\n",

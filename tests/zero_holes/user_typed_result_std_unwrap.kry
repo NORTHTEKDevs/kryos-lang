@@ -1,0 +1,16 @@
+// expect-check: E0100
+// V58-2: the same for a program-declared typed `Result` handed to std `unwrap<T, E>`.
+use std::result::{unwrap}
+
+enum Result {
+    Ok(str),
+    Err(str),
+}
+
+fn mk() -> Result {
+    return Ok("a" + to_string(7))
+}
+
+fn main() {
+    println(unwrap(mk()))
+}

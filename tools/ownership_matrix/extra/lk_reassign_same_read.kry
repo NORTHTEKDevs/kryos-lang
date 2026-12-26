@@ -1,0 +1,74 @@
+// 1.4.1 verifier round 13: reassigning a str / array local with the SAME
+// element, struct-field or map value (`out = xs[0]` twice) kept one reference
+// per assignment: the read retains, and the old value was released only when
+// the handle changed.
+struct In {
+    t: str,
+}
+
+fn w_elem(s: str) -> str {
+    let xs = ["a" + s]
+    let mut out = ""
+    out = xs[0]
+    out = xs[0]
+    return out
+}
+
+fn w_field(s: str) -> str {
+    let i = In { t: "b" + s }
+    let mut out = ""
+    out = i.t
+    out = i.t
+    return out
+}
+
+fn w_let_elem(s: str) -> str {
+    let xs = ["c" + s]
+    let mut out = xs[0]
+    out = xs[0]
+    return out
+}
+
+fn w_map(s: str) -> str {
+    let m = {"k": "d" + s}
+    let mut out = ""
+    out = m["k"]
+    out = m["k"]
+    return out
+}
+
+fn w_arr(s: str) -> str {
+    let xs = [["e" + s]]
+    let mut out: [str] = []
+    out = xs[0]
+    out = xs[0]
+    return out[0]
+}
+
+fn w_loop(s: str) -> i64 {
+    let xs = ["f" + s, "g" + s]
+    let mut out = ""
+    let mut k = 0
+    let mut n = 0
+    while k < 6 {
+        out = xs[k % 2]
+        n = n + len(out)
+        k = k + 1
+    }
+    return n
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        acc = acc + len(w_elem(s)) + len(w_field(s)) + len(w_let_elem(s))
+        acc = acc + len(w_map(s)) + len(w_arr(s)) + w_loop(s)
+        i = i + 1
+    }
+    println(to_string(acc))
+}

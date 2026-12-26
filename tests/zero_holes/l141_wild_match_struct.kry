@@ -1,0 +1,14 @@
+// expect-out: 3 | 2
+// 1.4.1 verifier L1: a `_`-only match on a struct with an array field built invalid LLVM IR.
+struct S { xs: [i64], n: i64 }
+fn main() {
+    let s = S { xs: [1, 2], n: 3 }
+    match s {
+        _ => {}
+    }
+    println(s.n)
+    let k = match s {
+        _ => len(s.xs),
+    }
+    println(k)
+}

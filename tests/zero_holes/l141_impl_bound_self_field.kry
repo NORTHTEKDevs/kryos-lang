@@ -1,0 +1,23 @@
+// expect-out: 3 | 10
+// 1.4.1 loud_impl_bound_self_field_link: the erased vtable copy named an undefined `sh`.
+trait Sh {
+    fn sh(self) -> i64
+}
+struct A { n: i64 }
+struct Box<T> { v: T }
+impl Sh for A {
+    fn sh(self) -> i64 {
+        return self.n
+    }
+}
+impl<T: Sh> Sh for Box<T> {
+    fn sh(self) -> i64 {
+        return self.v.sh()
+    }
+}
+fn main() {
+    let b = Box { v: A { n: 3 } }
+    println(b.sh())
+    let c = Box { v: Box { v: A { n: 10 } } }
+    println(c.sh())
+}

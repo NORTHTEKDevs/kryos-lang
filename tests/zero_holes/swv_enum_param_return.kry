@@ -1,0 +1,71 @@
+// expect-out: 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 7 | 100000
+// free-diag: 1
+// 1.4.1 Task 4g: an enum holding a struct / tuple / array that a function
+// returns out of a parameter is the caller's own copy, like a struct: a
+// later write to the original no longer shows through the returned value.
+use std::option::{Option, Some, None}
+use std::result::{Result, Ok, Err}
+struct S { a: [i64] }
+struct W { o: Option<S> }
+enum E { A(S), B(i64) }
+fn pass_o(o: Option<S>) -> Option<S> { return o }
+fn tail_o(o: Option<S>) -> Option<S> { o }
+fn pass_r(r: Result<S, str>) -> Result<S, str> { return r }
+fn pass_e(e: E) -> E { return e }
+fn pass_oo(o: Option<Option<S>>) -> Option<Option<S>> { return o }
+fn pass_w(w: W) -> W { return w }
+fn pass_xs(xs: [Option<S>]) -> [Option<S>] { return xs }
+fn pick(c: bool, o: Option<S>) -> Option<S> {
+    if c { return o }
+    return None()
+}
+fn f1(p: S) -> Option<S> { return pass_o(Some(p)) }
+fn f2(p: S) -> Option<S> { return tail_o(Some(p)) }
+fn f3(p: S) -> Result<S, str> { return pass_r(Ok(p)) }
+fn f4(p: S) -> E { return pass_e(E.A(p)) }
+fn f5(p: S) -> Option<Option<S>> { return pass_oo(Some(Some(p))) }
+fn f6(p: S) -> W { return pass_w(W { o: Some(p) }) }
+fn f7(p: S) -> [Option<S>] { return pass_xs([Some(p)]) }
+fn f8(p: S) -> Option<S> { return pick(true, Some(p)) }
+fn oa(o: Option<S>) -> i64 {
+    match o { Some(x) => { return x.a[0] }, None() => { return -1 }, }
+}
+fn main() {
+    let mut s = S { a: [1] }
+    let r1 = f1(s)
+    let r2 = f2(s)
+    let r3 = f3(s)
+    let r4 = f4(s)
+    let r5 = f5(s)
+    let r6 = f6(s)
+    let r7 = f7(s)
+    let r8 = f8(s)
+    let mut t = S { a: [1] }
+    let q1 = pass_o(Some(t))
+    let q2 = pass_e(E.A(t))
+    s.a[0] = 9
+    t.a[0] = 9
+    println(oa(r1))
+    println(oa(r2))
+    match r3 { Ok(x) => println(x.a[0]), Err(e) => println(e), }
+    match r4 { E.A(x) => println(x.a[0]), E.B(n) => println(n), }
+    match r5 { Some(i) => println(oa(i)), None() => println(-1), }
+    println(oa(r6.o))
+    println(oa(r7[0]))
+    println(oa(r8))
+    println(oa(q1))
+    match q2 { E.A(x) => println(x.a[0]), E.B(n) => println(n), }
+    // the original is still the caller's: its own write shows
+    println(s.a[0] - 8)
+    println(t.a[0] - 8)
+    // a plain enum is not copied and still works
+    match pass_e(E.B(7)) { E.A(x) => println(x.a[0]), E.B(n) => println(n), }
+    let mut total = 0
+    let mut i = 0
+    while i < 100000 {
+        let u = S { a: [1] }
+        total = total + oa(pass_o(Some(u)))
+        i = i + 1
+    }
+    println(total)
+}

@@ -1,0 +1,79 @@
+// expect-out: 147 | 7 | 147 | 21 | 14
+// 1.4.1 verifier round 54 (V54-1): a module-level `let` named like an enum variant (`Red`
+// beside `enum E { Red }`, `Nil` beside a generic `L<T>.Nil`) used as a tuple or array
+// element was taken for a fresh variant and moved in without a retain: the call freed the
+// global, a double free / use-after-free on every backend.
+struct P {
+    s: str,
+    n: i64,
+}
+
+enum E {
+    Red,
+    Blue,
+}
+
+enum L<T> {
+    Cons(T, L<T>),
+    Nil,
+}
+
+enum Q {
+    W(P),
+    Z,
+}
+
+let Red: Q = Q.W(P { s: "qq", n: 5 })
+let Nil: Q = Q.W(P { s: "rr", n: 5 })
+
+fn pv(p: P) -> i64 {
+    return p.n + len(p.s)
+}
+
+fn qv(q: Q) -> i64 {
+    return match q {
+        Q.W(p) => pv(p),
+        Q.Z => 0,
+    }
+}
+
+fn tup() -> i64 {
+    let (a, k) = (Red, 0)
+    return qv(a) + k
+}
+
+fn arr() -> i64 {
+    let xs = [Red]
+    return qv(xs[0])
+}
+
+fn nil_tup() -> i64 {
+    let (a, k): (Q, i64) = (Nil, 0)
+    return qv(a) + k
+}
+
+fn main() {
+    let mut t = 0
+    let mut i = 0
+    while i < 21 {
+        t = t + tup()
+        i = i + 1
+    }
+    println(t)
+    println(qv(Red))
+    t = 0
+    i = 0
+    while i < 21 {
+        t = t + arr()
+        i = i + 1
+    }
+    println(t)
+    t = 0
+    i = 0
+    while i < 3 {
+        t = t + nil_tup()
+        i = i + 1
+    }
+    println(t)
+    println(qv(Red) + qv(Nil))
+}

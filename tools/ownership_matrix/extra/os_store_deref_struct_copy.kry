@@ -1,0 +1,56 @@
+// Verifier round 26: `*r = <struct read from a named place>` through `&mut P`
+// shared the source with the caller's variable (a later `p.s = ..` /
+// `p.xs[0] = ..` reached it: the whole struct on JIT / CL, its arrays on LL),
+// and the struct the place held before was never released (one per store).
+struct P { s: str, xs: [i64] }
+struct O { p: P }
+
+fn from_map(r: &mut P, m: map<str, P>) {
+    *r = m["k0"]
+}
+fn from_arr(r: &mut P, xs: [P]) {
+    *r = xs[0]
+}
+fn from_field(r: &mut P, o: O) {
+    *r = o.p
+}
+fn from_param(r: &mut P, q: P) {
+    *r = q
+}
+
+fn one(i: i64) -> i64 {
+    let mp: map<str, P> = {"k0": P { s: "p" + to_string(i), xs: [i, 1] }}
+    let xs = [P { s: "a" + to_string(i), xs: [i] }]
+    let o = O { p: P { s: "f" + to_string(i), xs: [i] } }
+    let q = P { s: "q" + to_string(i), xs: [i] }
+    let mut p = P { s: "z" + to_string(i), xs: [9] }
+    from_map(&mut p, mp)
+    p.s = "CHANGED"
+    p.xs[0] = 77
+    let a = len(mp["k0"].s) * 100 + mp["k0"].xs[0]
+    from_arr(&mut p, xs)
+    p.xs[0] = 77
+    let b = len(xs[0].s) * 100 + xs[0].xs[0]
+    from_field(&mut p, o)
+    p.s = "CHANGED"
+    let c = len(o.p.s) * 100 + o.p.xs[0]
+    from_param(&mut p, q)
+    p.xs[0] = 77
+    let d = len(q.s) * 100 + q.xs[0]
+    return a + b + c + d + len(p.s)
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut t = 0
+    let mut n = 0
+    while n < it {
+        t = t + one(3)
+        n = n + 1
+    }
+    println(t)
+}

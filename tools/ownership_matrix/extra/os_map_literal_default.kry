@@ -1,0 +1,26 @@
+// Verifier round 24 (leak): a missing-key read of a struct-valued map LITERAL
+// (`{"a": R {..}}[k].s`) whose type no local, field, return or global names
+// got no statement holder, so its default leaked once per read.
+struct R { s: i64, xs: [i64] }
+
+fn one(i: i64) -> i64 {
+    let k = "z" + to_string(i)
+    let mut n = {"a": R { s: 1, xs: [1] }}[k].s + {"a": R { s: 2, xs: [i] }}["a"].s
+    n = n + len({"a": R { s: 1, xs: [1, 2] }}[k + "q"].xs)
+    return n
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut t = 0
+    let mut n = 0
+    while n < it {
+        t = t + one(n % 7)
+        n = n + 1
+    }
+    println(t)
+}

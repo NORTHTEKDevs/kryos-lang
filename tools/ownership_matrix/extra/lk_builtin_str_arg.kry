@@ -1,0 +1,33 @@
+// Leak row (1.4.1 verifier round 7 prep): the builtins `int`, `float` and `str_byte_len` only
+// READ their string argument but were not listed as borrowing, so lowering treated the
+// argument as consumed and never released an owned local passed to them (`return int(n)`,
+// `let v = int(n)`): one string per call on every backend. `std::json`'s number parser leaked
+// its digit substring on every number.
+fn num(s: str) -> i64 {
+    let n = substr(s, 0, 1)
+    return int(n)
+}
+@capabilities(ffi)
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < iters {
+        let t = to_string(i % 10)
+        let n = t + "1"
+        acc = acc + int(n)
+        let v = int(n)
+        acc = acc + v + len(n)
+        let f = t + ".5"
+        acc = acc + int(float(f))
+        acc = acc + num(t + "z")
+        let b = t + "abc"
+        acc = acc + str_byte_len(b)
+        i = i + 1
+    }
+    println(acc)
+}

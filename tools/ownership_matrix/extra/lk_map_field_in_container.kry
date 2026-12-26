@@ -1,0 +1,52 @@
+// Leak row (1.4.1 verifier round 5 finding 1): a struct with a MAP field leaked the map's keys and
+// values on the Cranelift backends (JIT and `kryos build`) whenever the struct was released through
+// its `__kryos_drop_<T>` helper: an array element (`[mk(t)]`, `push(arr, s)`), a `shared` box, a map
+// value, a field of another struct in a container, an enum payload in a container. The helper freed
+// a map field with the type-erased `kryos_map_free` (entries buffer only); LLVM was clean.
+struct S {
+    m: map<str, str>,
+}
+struct W {
+    s: S,
+    n: i64,
+}
+enum E {
+    A(map<str, str>),
+    B(S),
+    C(i64),
+}
+fn mk(t: str) -> S {
+    let mut m: map<str, str> = {}
+    m["k"] = "v" + t
+    return S { m: m }
+}
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < iters {
+        let t = to_string(i % 10)
+        let a1 = [mk(t)]
+        acc = acc + len(a1[0].m["k"])
+        let mut a2: [S] = []
+        a2 = push(a2, mk(t))
+        acc = acc + len(a2)
+        let sh = shared(mk(t))
+        acc = acc + len(sh.m)
+        let mut mm: map<str, S> = {}
+        mm["x"] = mk(t)
+        acc = acc + len(mm)
+        let ws = [W { s: mk(t), n: 1 }]
+        acc = acc + ws[0].n
+        let mut em: map<str, str> = {}
+        em["e"] = "w" + t
+        let es = [E.A(em), E.B(mk(t)), E.C(3)]
+        acc = acc + len(es)
+        i = i + 1
+    }
+    println(acc)
+}

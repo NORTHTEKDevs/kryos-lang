@@ -1,0 +1,16 @@
+// expect-check: E0107
+// 1.4.1 verifier round 3 finding 4 guard: binding `self` in the body of `impl Num for i64
+// { fn len(self) .. }` leaves the call-site rule alone -- method syntax on a builtin
+// receiver whose type declares a same-named method is still E0107 (docs/19, 3.2.1).
+trait Num {
+    fn len(self) -> i64
+}
+impl Num for i64 {
+    fn len(self) -> i64 {
+        return 3000 + self
+    }
+}
+fn main() {
+    let x: i64 = 5
+    println(x.len())
+}

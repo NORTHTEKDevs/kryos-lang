@@ -1,0 +1,56 @@
+// 1.4.1 leak_tuple_enum_element: a tuple holding an enum element is owned and released like
+// any other tuple; copied, returned, stored and taken apart, each holder keeps its own value.
+// free-diag: 1
+// expect-out: 3 | n1 | 7 | 2 | b | 5 | done
+use std::option::{Option, Some, None}
+
+enum E {
+    A(str),
+    B([i64]),
+}
+
+struct W {
+    t: (E, i64),
+}
+
+fn mk(i: i64) -> (Option<str>, str, E) {
+    return (Some("n" + to_string(i)), "s", E.B([i, i, i]))
+}
+
+fn blen(e: E) -> i64 {
+    return match e {
+        E.A(s) => len(s),
+        E.B(xs) => len(xs),
+    }
+}
+
+fn main() {
+    let t = mk(1)
+    let u = t
+    println(blen(u.2))
+    match t.0 {
+        Some(s) => println(s),
+        None() => println("none"),
+    }
+    let mut m: map<str, (E, i64)> = {}
+    m["k"] = (E.A("abcdefg"), 1)
+    let got = m["k"]
+    println(blen(got.0))
+    let w = W { t: (E.B([1, 2]), 9) }
+    println(blen(w.t.0))
+    let mut arr: [(E, i64)] = []
+    arr = push(arr, (E.A("b"), 2))
+    match arr[0].0 {
+        E.A(s) => println(s),
+        E.B(_) => println("?"),
+    }
+    let (e2, n2) = (E.A("hello"), 3)
+    println(blen(e2) + n2 - 3)
+    let mut i = 0
+    while i < 50 {
+        let tt = (Some(i), "x" + to_string(i), [i])
+        let cp = tt
+        i = i + len(cp.2)
+    }
+    println("done")
+}

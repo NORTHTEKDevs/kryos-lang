@@ -155,8 +155,16 @@ argument, produced by a block / `if` / `match`, or assigned to an existing
 reference variable is `E0110`. A closure, `spawn` or `parallel for` body that
 names a reference from outside it is `E0110`, and so is `&G` of a
 module-level value (bind it to a local first). While a `let` reference to
-`x` is in scope, or a call argument is `&x`, assigning `x` is `E0110`.
-`*r` gives an independent copy of the value. A generic type parameter cannot
+`x` is in scope, or a call argument is `&x`, assigning `x` is `E0110`. A call
+that passes `&mut x` may not pass `x` by reference in another argument (`f(&x,
+&mut x)` is `E0110`).
+`*r` gives an independent copy of the value, so a field or element store
+through a reference (`r.f = v`, `(*r).f = v`, `(*r)[0] = v`) is `E0110`: copy
+the value out, change the copy and store it back with `*r = c`. The copy is
+shallow for arrays and maps, as for a struct parameter: an array or map
+reached through a reference is the caller's own, so `push(r.xs, v)`, `pop`,
+`map_delete(r.m, k)` and a function that writes the array it is passed change
+the caller's value (through `&T` as well). A generic type parameter cannot
 be a reference: a generic call whose `T` binds to a reference, or to a type
 holding one, is `E0110` at the call (pass the value; parameters are borrows
 already). `&mut` borrows only a variable by name: `&mut xs[0]`, `&mut p.f`
@@ -579,12 +587,14 @@ cannot be observed. Precisely, on both backends:
   `Some(s)` or `o = Option.Some(t)`, a later write to `t` / `s` does not
   show through the payload (all constructor spellings: `Some(x)`,
   `E.A(x)`, `Option.Some(x)`, `E::A(x)`).
-- Known gap (post-1.4, value-semantics aliasing): a PARAMETER the callee
-  stores into a struct, array or enum literal it returns
-  (`fn mk(t: (i64, [i64])) -> W { return W { t: t } }`, `[t]`, `E.A(t)`)
-  still shares the caller's arrays, so a later caller write to `t.1[0]`
-  shows through the returned value. Copy it in the caller
-  (`mk(t)` after `let u = t`) if both sides are written.
+- A parameter the callee returns inside a struct, tuple, array or enum
+  literal (`fn mk(t: (i64, [i64])) -> W { W { t: t } }`, `[t]`, `E.A(t)`,
+  with or without `return`) is a copy: a later caller write to `t.1[0]`
+  does not show through the returned value.
+- An `Option`, `Result` or enum holding a struct, tuple or array that a
+  callee returns out of a parameter (`fn pass(o: Option<S>) -> Option<S>
+  { return o }`) is a copy too, and so is such an enum held inside a
+  copied struct, tuple or array.
 - `str` is immutable and shared. Map values are not covered by the copy
   rule.
 

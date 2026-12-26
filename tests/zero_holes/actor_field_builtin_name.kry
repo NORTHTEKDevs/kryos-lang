@@ -1,0 +1,33 @@
+// expect-out: 2 | 7 | 3
+// 1.4.1 verifier round 34 (F3): an actor state field named like a builtin
+// function (`log`, `len`) and read by its bare name in a handler passed
+// `kryos check`, then lowered to a function value: Cranelift panicked in
+// codegen and the LLVM build failed on an undefined `@log_env`. A bare
+// field name resolves to the field, as the type checker resolves it.
+actor Acc {
+    log: i64
+    abs: i64
+
+    fn add(self, n: i64, reply: i64) {
+        log = log + n
+        abs = abs + 1
+        send(reply, log)
+    }
+
+    fn count(self, reply: i64) {
+        send(reply, abs)
+    }
+}
+
+fn main() {
+    let ac = Acc()
+    let ch = chan()
+    ac.add(2, ch)
+    println(to_string(recv(ch)))
+    ac.add(5, ch)
+    println(to_string(recv(ch)))
+    ac.add(0, ch)
+    let _ = recv(ch)
+    ac.count(ch)
+    println(to_string(recv(ch)))
+}

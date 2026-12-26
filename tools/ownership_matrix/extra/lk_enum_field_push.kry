@@ -1,0 +1,46 @@
+// Leak row (1.4.1 verifier round 7 prep): `push(xs, r.value)` of an ENUM read out of a struct
+// field (or an array element) pushed a deep copy of the enum and then took one more share on
+// that copy, so every push left one reference behind (the enum box on Cranelift, its heap
+// payload everywhere). `std::json::parse` hit it for every parsed array element and leaked
+// the whole parsed tree. A struct field already moved its copy in.
+use std::json::{parse}
+enum J {
+    Int(i64),
+    S(str),
+}
+struct R {
+    value: J,
+    n: i64,
+}
+fn mk(t: str) -> R {
+    return R { value: J.S("s" + t), n: 1 }
+}
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < iters {
+        let t = to_string(i % 10)
+        let r = R { value: J.S("s" + t), n: 1 }
+        let mut xs: [J] = []
+        xs = push(xs, r.value)
+        let r2 = mk(t)
+        xs = push(xs, r2.value)
+        let mut ys: [J] = []
+        ys = push(ys, xs[0])
+        ys = push(ys, xs[1])
+        match ys[1] {
+            J.S(s) => { acc = acc + len(s) }
+            J.Int(n) => { acc = acc + n }
+        }
+        acc = acc + len(xs) + len(ys)
+        let v = parse("[\"a" + t + "\", {{\"k\": [true, \"x\"]}}]")
+        acc = acc + 1
+        i = i + 1
+    }
+    println(acc)
+}

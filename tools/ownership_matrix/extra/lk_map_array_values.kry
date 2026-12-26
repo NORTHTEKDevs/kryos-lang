@@ -1,0 +1,45 @@
+// Leak row (1.4.1 verifier round 7, finding 8): a map whose values are arrays of values that
+// own memory. The runtime freed an array map value one level deep and could not run a
+// struct's drop, so `map<str, [T]>` leaked every element box and its fields, `map<str, [U]>`
+// every box, and `map<str, [[str]]>` every inner string, on every backend, even when the map
+// was only built and read.
+struct T {
+    tags: [str],
+}
+struct U {
+    n: i64,
+}
+enum E {
+    A(str),
+    B(i64),
+}
+fn total(m: map<str, [T]>) -> i64 {
+    let xs = m["v"]
+    return len(xs) + len(xs[0].tags)
+}
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < iters {
+        let s = to_string(i % 7)
+        let mt: map<str, [T]> = {"v": [T { tags: ["z" + s] }]}
+        let mu: map<str, [U]> = {"v": [U { n: i }]}
+        let mn: map<str, [[str]]> = {"v": [["y" + s]]}
+        let me: map<str, [E]> = {"v": [E.A("x" + s), E.B(2)]}
+        let mp: map<str, [(str, i64)]> = {"v": [("p" + s, 3)]}
+        let mut mm: map<str, map<str, [T]>> = {}
+        mm["o"] = mt
+        let mut mw: map<str, [T]> = {}
+        mw["w"] = [T { tags: ["w" + s] }]
+        mw["w"] = [T { tags: ["v" + s, "u"] }]
+        acc = acc + len(mt["v"]) + len(mu["v"]) + len(mn["v"][0]) + len(me["v"]) + len(mp["v"])
+        acc = acc + len(mm["o"]) + total(mt) + len(mw["w"][0].tags)
+        i = i + 1
+    }
+    println(acc)
+}

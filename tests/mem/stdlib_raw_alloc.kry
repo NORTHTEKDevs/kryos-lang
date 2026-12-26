@@ -1,0 +1,48 @@
+// Raw `alloc()` balance of the stdlib wrappers (1.4.1). Each of these
+// allocated a scratch buffer (or a StringBuilder cell) and never freed it;
+// tests/mem_raw_alloc_gate.sh requires `[alloc-stats] raw ... live=0`.
+// RAW_MODE=canary keeps one caller-owned `random_bytes` block, so the gate
+// proves the raw counter is not blind (live=1).
+use std::crypto::{sha256, sha512, random_hex, random_int, random_bool, uuid_v4, random_bytes, hmac_sha256}
+use std::process::{env_get_or, env_has}
+use std::os::{home_dir}
+use std::db::{open_memory, execute, query, step, col_text, finalize, close}
+use std::fmt::{format}
+use std::term::{read_key}
+use std::string::{string_builder}
+
+@capabilities(crypto, process, db, term, fs:read)
+fn main() {
+    if env_get("RAW_MODE") == "canary" {
+        let kept = random_bytes(4)
+        println(if kept != 0 { "canary" } else { "bad" })
+        return
+    }
+    let mut i = 0
+    let mut acc = 0
+    while i < 10 {
+        acc = acc + len(sha256("a")) + len(sha512("b")) + len(random_hex(4))
+        acc = acc + random_int(1, 6) + (if random_bool() { 1 } else { 0 }) + len(uuid_v4())
+        acc = acc + len(env_get_or("KRYOS_NO_SUCH_VAR_X", "d")) + len(env_get_or("PATH", "d"))
+        acc = acc + (if env_has("PATH") { 1 } else { 0 }) + len(home_dir())
+        acc = acc + len(format("x {0} y", ["z"]))
+        // hmac_sha256 leaked its 32-byte inner digest per call (round 6);
+        // a key over 64 bytes takes the hashed-key path.
+        acc = acc + len(hmac_sha256("key", "m")) + len(hmac_sha256(sha512("k"), "m"))
+        let sb = string_builder()
+        acc = acc + len(sb.append("q").build())
+        let conn = open_memory()
+        execute(conn, "CREATE TABLE t(v)")
+        execute(conn, "INSERT INTO t VALUES ('cafe')")
+        let cur = query(conn, "SELECT v FROM t")
+        while step(cur) {
+            acc = acc + len(col_text(cur, 0))
+        }
+        finalize(cur)
+        close(conn)
+        let k = read_key()
+        acc = acc + k.code
+        i = i + 1
+    }
+    println(if acc > 0 { "ok" } else { "bad" })
+}

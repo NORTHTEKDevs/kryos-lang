@@ -1,0 +1,42 @@
+// Verifier round 26 (leak): overwriting a `shared` field of a struct held in
+// a map or array (`hm[k].h = sh`) never released the old handle: the store
+// writes through the `*S` the getter returned, which the shared-handle pass
+// skipped (a local struct `o.h = sh` released it).
+struct In { s: i64, w: str }
+struct H { h: shared In, n: i64 }
+
+fn f(k: str) -> str {
+    return k + "f"
+}
+
+fn one(i: i64) -> i64 {
+    let k = "k" + to_string(i % 2)
+    let kf = k + "f"
+    let mut hm: map<str, H> = {}
+    hm[kf] = H { h: shared(In { s: 0, w: "" }), n: 0 }
+    let sh = shared(In { s: 3, w: "sh" })
+    hm[f(k)].h = sh
+    hm[kf].h = sh
+    hm[k + "f"].h = shared(In { s: 4, w: "x" })
+    let mut miss: map<str, H> = {}
+    miss[k + "g"].h = sh
+    let mut hs = [H { h: shared(In { s: 1, w: "a" }), n: 0 }]
+    hs[0].h = sh
+    sh.s = 5
+    return hm[kf].h.s + miss[k + "g"].h.s + hs[0].h.s
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut t = 0
+    let mut n = 0
+    while n < it {
+        t = t + one(n % 5)
+        n = n + 1
+    }
+    println(t)
+}

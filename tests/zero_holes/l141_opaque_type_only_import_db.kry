@@ -1,0 +1,8 @@
+// expect-check: E0505
+// 1.4.1 verifier round 5 finding 2 (second module): `use std::db::{Connection}` alone, then a
+// forged `Connection { handle: .. }` literal. Must be E0505 like when a function is imported too.
+use std::db::{Connection}
+fn main() {
+    let c = Connection { handle: 4096 }
+    println("forged")
+}

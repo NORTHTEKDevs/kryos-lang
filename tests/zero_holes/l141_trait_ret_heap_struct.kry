@@ -1,0 +1,17 @@
+// expect-out: 8
+// 1.4.1 verifier L2: a trait method returning a struct with an array field built invalid LLVM IR.
+struct P { xs: [i64], n: i64 }
+trait Mk {
+    fn mk(self) -> P
+}
+struct A { k: i64 }
+impl Mk for A {
+    fn mk(self) -> P {
+        return P { xs: [self.k], n: self.k }
+    }
+}
+fn main() {
+    let a = A { k: 4 }
+    let p = a.mk()
+    println(p.n + p.xs[0])
+}

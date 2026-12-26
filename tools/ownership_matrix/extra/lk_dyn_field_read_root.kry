@@ -1,0 +1,89 @@
+// 1.4.1 round 11 (finding 3): a struct field read coerced to `dyn` (an
+// argument of a `dyn Tl` parameter) off a call result (`dynt(mkp(s).q)`) or
+// two levels below a named local (`dynt(r.p.q)`): the trait object owns its
+// own reference, but the root struct was kept and leaked whole.
+struct Q {
+    t: str,
+    ys: [str],
+}
+struct P {
+    q: Q,
+    name: str,
+}
+struct R {
+    p: P,
+}
+trait Tl {
+    fn tl(self) -> str
+}
+impl Tl for Q {
+    fn tl(self) -> str {
+        return self.t
+    }
+}
+trait Tn {
+    fn tn(self) -> i64
+}
+impl Tn for Q {
+    fn tn(self) -> i64 {
+        return len(self.t)
+    }
+}
+fn dynt(x: dyn Tl) -> str {
+    return x.tl()
+}
+fn dynn(x: dyn Tn) -> i64 {
+    return x.tn()
+}
+fn mkq(s: str) -> Q {
+    return Q { t: "t" + s, ys: ["y" + s] }
+}
+fn mkp(s: str) -> P {
+    return P { q: mkq(s), name: "n" + s }
+}
+fn mkr(s: str) -> R {
+    return R { p: mkp(s) }
+}
+fn run(mode: i64, s: str) -> i64 {
+    if mode == 1 {
+        let p = mkp(s)
+        return len(dynt(p.q))
+    } elif mode == 2 {
+        return len(dynt(mkp(s).q))
+    } elif mode == 3 {
+        let r = mkr(s)
+        return len(dynt(r.p.q))
+    } elif mode == 4 {
+        let p = mkp(s)
+        return dynn(p.q)
+    } elif mode == 5 {
+        return dynn(mkp(s).q)
+    } elif mode == 6 {
+        let p = mkp(s)
+        let v = dynt(p.q)
+        return len(v)
+    } elif mode == 7 {
+        let q = mkq(s)
+        let v = dynt(q)
+        return len(v)
+    } elif mode == 8 {
+        let v = dynt(mkq(s))
+        return len(v)
+    }
+    return 0
+}
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut mode = 1
+    while mode <= 8 {
+        let mut i = 0
+        while i < n {
+            acc = acc + run(mode, to_string(i % 7))
+            i = i + 1
+        }
+        mode = mode + 1
+    }
+    println(to_string(acc))
+}

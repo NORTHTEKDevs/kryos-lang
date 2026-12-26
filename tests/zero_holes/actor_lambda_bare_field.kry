@@ -1,0 +1,48 @@
+// expect-out: 6 | 106 | 2 | 11 | 207 | 3 | 107 | 3
+// free-diag: 1
+// 1.4.1 verifier round 35 (V35-1): a bare actor state field read inside a lambda
+// in a handler is `self.<field>`. The lambda did not capture `self`, so a plain
+// field read 0, a field named like a global read the global, a field named like a
+// function read that function's address, and a field named `log` crashed the compiler.
+let mut total = 100
+
+fn scale(x: i64) -> i64 {
+    return x
+}
+
+actor A {
+    cnt: i64
+    total: i64
+    log: i64
+    scale: i64
+
+    fn go(self, n: i64, reply: i64) {
+        cnt = cnt + n
+        total = total + 1
+        log = log + 1
+        let f = |x: i64| x + cnt + scale
+        let g = |x: i64| x + total + log * 100
+        let h = || {
+            let k = |y: i64| y + log
+            k(1)
+        }
+        send(reply, f(1))
+        send(reply, g(5))
+        send(reply, h())
+    }
+}
+
+fn main() {
+    let a = A()
+    let ch = chan()
+    let mut i = 0
+    while i < 2 {
+        a.go(5, ch)
+        println(to_string(recv(ch)))
+        println(to_string(recv(ch)))
+        println(to_string(recv(ch)))
+        i = i + 1
+    }
+    println(to_string(total + scale(7)))
+    println(to_string(len([1, 2, 3])))
+}

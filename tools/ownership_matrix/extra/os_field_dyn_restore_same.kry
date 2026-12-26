@@ -1,0 +1,52 @@
+// 1.4.1 verifier round 35 (V35-4): re-storing into a trait-object field the
+// object it already holds (`dd.sh = q`) skipped the old release (same handle)
+// while the store took a reference: the whole object leaked per store.
+trait Sh {
+    fn area(self) -> i64
+}
+
+struct Sq {
+    s: i64,
+    tag: str,
+}
+
+impl Sh for Sq {
+    fn area(self) -> i64 {
+        return self.s * self.s + len(self.tag)
+    }
+}
+
+struct D {
+    sh: dyn Sh,
+}
+
+fn round(i: i64) -> i64 {
+    let d = "d" + to_string(i * 7919)
+    let q: dyn Sh = Sq { s: 2, tag: d }
+    let q2: dyn Sh = Sq { s: 3, tag: "x" }
+    let mut dd = D { sh: q }
+    dd.sh = q
+    let mut r = dd.sh.area()
+    dd.sh = q2
+    r = r + dd.sh.area()
+    dd.sh = q
+    dd.sh = q
+    r = r + dd.sh.area()
+    return r - len(d)
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        tot = tot + round(i)
+        i = i + 1
+    }
+    println(tot)
+}

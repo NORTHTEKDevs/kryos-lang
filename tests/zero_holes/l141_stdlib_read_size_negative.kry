@@ -1,0 +1,15 @@
+// expect-out: io error: read size must not be negative
+// 1.4.1 verifier round 3 finding 5: the stdlib read wrappers (`TcpStream.read`,
+// `TlsStream.read_chunk`, `File.read`, `read_stdin`) handed a caller-given size straight to
+// `alloc`; the builtin `tcp_recv` clamps to 16 MiB. They now reject a negative size and
+// clamp to 16 MiB. A negative size is the safe observable (no large allocation): before,
+// it fell through to the native read with a null buffer and reported a read failure.
+use std::io::{read_stdin}
+fn main() {
+    try {
+        let s = read_stdin(-1)
+        println("read " + to_string(len(s)))
+    } catch e {
+        println(e)
+    }
+}

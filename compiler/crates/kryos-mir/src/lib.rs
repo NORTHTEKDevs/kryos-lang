@@ -6,14 +6,14 @@
 //! terminator (branch, return, switch, etc.).
 //!
 //! **Key types:**
-//! - [`ir::MirModule`] — a lowered module containing functions
-//! - [`ir::MirFunction`] — a function's CFG, locals, and parameters
-//! - [`ir::BasicBlock`] — straight-line instructions + terminator
-//! - [`ir::Instruction`] — assignments, ARC ops, drops
-//! - [`ir::Terminator`] — branches, returns, switches
+//! - [`ir::MirModule`] - a lowered module containing functions
+//! - [`ir::MirFunction`] - a function's CFG, locals, and parameters
+//! - [`ir::BasicBlock`] - straight-line instructions + terminator
+//! - [`ir::Instruction`] - assignments, ARC ops, drops
+//! - [`ir::Terminator`] - branches, returns, switches
 //!
 //! **Passes:**
-//! - [`lower::lower_module`] — AST -> MIR lowering
+//! - [`lower::lower_module`] - AST -> MIR lowering
 
 pub mod async_lower;
 pub mod consteval;
@@ -31,6 +31,6 @@ pub mod shared_own;
 pub use debug_lines::{set_debug_line_resolver, DebugLineResolver};
 pub use ir::*;
 pub use lower::{
-    lower_function, lower_module, lower_module_with_lambda_params, lower_resolved_type,
-    lower_type_expr,
+    lower_function, lower_module, lower_module_with_lambda_params, lower_module_with_receivers,
+    lower_resolved_type, lower_type_expr,
 };

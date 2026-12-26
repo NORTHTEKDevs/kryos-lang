@@ -330,6 +330,9 @@ pub const RAW_MEMORY_BUILTINS: &[&str] = &[
     "handle_to_str", "buf_to_str", "mem_copy", "mem_read_byte", "mem_write_byte",
     "mem_read_i64", "mem_write_i64", "str_data_ptr", "str_from_bytes",
     "syscall1", "syscall2", "syscall3", "syscall6",
+    // 1.4.1: `str_byte_len` accepts an integer handle and reads the length
+    // word at that address; it links now, so it is gated like `str_data_ptr`.
+    "str_byte_len",
 ];
 
 /// Run `f` with raw-memory gating enabled. Restores the previous value.

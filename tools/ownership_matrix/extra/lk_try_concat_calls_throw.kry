@@ -1,0 +1,40 @@
+// 1.4.1 verifier round 15: inside a `try`, the argument `id(s) + id(s)` of a
+// call that throws kept the second `id` result: it is defined after the first
+// call's exception check (another block), so the handler edge did not
+// release it.
+fn id(v: str) -> str {
+    return v
+}
+
+fn thrower(s: str) -> i64 {
+    if len(s) > 1 {
+        throw "t" + s
+    }
+    return 1
+}
+
+fn run(m: i64, s: str) -> i64 {
+    let mut r = 0
+    try {
+        if m == 0 { r = thrower(id(s) + id(s)) }
+        if m == 1 { r = thrower(id(s) + id(s + "w") + id(s)) }
+        if m == 2 { r = thrower(to_upper(s) + id(s)) }
+    } catch e {
+        r = len(e)
+    }
+    return r
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        acc = acc + run(i % 3, s)
+        i = i + 1
+    }
+    println(to_string(acc))
+}

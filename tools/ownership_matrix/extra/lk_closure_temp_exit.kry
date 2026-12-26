@@ -1,0 +1,65 @@
+// 1.4.1 verifier round 14: an exit out of a match on a local closure's result
+// (`match olen(f(s + "p")) { Some(n) => { return n } .. }`) released neither
+// the closure's result nor its temporary argument (2 strings per call).
+use std::option::{Option, Some, None}
+
+struct P {
+    t: str,
+}
+
+fn olen(s: str) -> Option<i64> {
+    if len(s) > 1 {
+        return Some(len(s))
+    }
+    return None()
+}
+
+fn w_fn(s: str) -> i64 {
+    let f = |x: str| -> str { return x + "m" }
+    match olen(f(s + "p")) {
+        Some(n) => { return n }
+        None() => { return 0 }
+    }
+}
+
+impl P {
+    fn m(self, s: str) -> i64 {
+        let f = |x: str| -> str { return x + "m" }
+        match olen(f(s + self.t)) {
+            Some(n) => { return n }
+            None() => { return 0 }
+        }
+    }
+}
+
+fn w_loop(s: str) -> i64 {
+    let f = |x: str| -> str { return x + "m" }
+    let mut k = 0
+    let mut n = 0
+    while k < 3 {
+        k = k + 1
+        match olen(f(s + "q")) {
+            Some(v) => {
+                n = n + v
+                continue
+            }
+            None() => { break }
+        }
+    }
+    return n
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let p = P { t: "t" }
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        acc = acc + w_fn(s) + p.m(s) + w_loop(s)
+        i = i + 1
+    }
+    println(to_string(acc))
+}

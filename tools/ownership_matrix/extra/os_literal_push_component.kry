@@ -1,0 +1,49 @@
+// 1.4.1 verifier round 35 (V35-8, found while confirming V35-6): a `push(..)`
+// call used directly as a tuple or array literal component (`("y", push(ys, i))`,
+// `[push(ys, i)]`, also stored through `*r = ("x", push(ys, 3))`) took a second
+// reference on top of the one its lowering already took: one array per evaluation.
+fn mk(i: i64, mode: i64) -> i64 {
+    let xs: [i64] = [1, 2]
+    let ys = xs
+    if mode == 0 {
+        let t = ("y", push(ys, i))
+        return len(t.1)
+    }
+    if mode == 1 {
+        let w = [push(ys, i)]
+        return len(w[0]) * 2
+    }
+    let t = (push(ys, i), 1)
+    return len(t.0) * 3
+}
+
+fn seta(r: &mut (str, [i64]), i: i64) {
+    let xs: [i64] = [1, 2]
+    let ys = xs
+    if true {
+        *r = ("x", push(ys, i))
+    }
+}
+
+fn round(i: i64) -> i64 {
+    let s = "a" + to_string(i * 7919)
+    let mut t = (s, [1])
+    seta(&mut t, i)
+    return mk(i, i % 3) + len(t.0) + len(t.1)
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        tot = tot + round(i)
+        i = i + 1
+    }
+    println(tot)
+}

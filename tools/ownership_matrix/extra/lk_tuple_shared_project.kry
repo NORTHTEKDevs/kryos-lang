@@ -1,0 +1,30 @@
+// Leak row (1.4.1 verifier round 2): projecting the `shared` element out of a temporary tuple
+// (`mk(i).1`, `mk(i).1.v`) leaked the whole temporary (its str and the shared cell) on every
+// backend. A str element projection (`mk(i).0`) and a named tuple were already released.
+struct Cell {
+    v: i64,
+}
+fn mk(i: i64) -> (str, shared Cell) {
+    return ("m" + to_string(i), shared(Cell { v: i }))
+}
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < iters {
+        let e = mk(i).1
+        acc = acc + e.v
+        acc = acc + mk(1).1.v
+        let s = mk(i).0
+        acc = acc + len(s)
+        let t = mk(2)
+        let f = t.1
+        acc = acc + f.v + t.1.v
+        i = i + 1
+    }
+    println(acc)
+}

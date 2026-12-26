@@ -1,0 +1,142 @@
+// 1.4.1 verifier round 53: open-slot constructors the round-52 tuple check did not see.
+// V53-3 an array / map literal of an open-slot constructor inside a tuple (`([Ok(p)], 1)`,
+// `({"a": Ok(p)}, 1)`, `([GE2.A(p)], 1)`); V53-4 a nullary generic-enum variant in a tuple
+// (`(G1.Z, 1)`, `(L.Nil, 1)`, `(L::Nil, 1)`, `(Nil, 1)`), also stored and reassigned; V53-1 a capturing
+// closure with an unannotated Result / Option return (LLVM). Each shape returns n + len(s).
+use std::option::{Option, Some, None}
+use std::result::{Result, Ok, Err}
+
+struct P {
+    s: str,
+    n: i64,
+}
+
+enum GE2<T, U> {
+    A(T),
+    B(U),
+}
+
+enum G1<T> {
+    A(T),
+    Z,
+}
+
+enum L<T> {
+    Cons(T, L<T>),
+    Nil,
+}
+
+fn pv(p: P) -> i64 {
+    return p.n + len(p.s)
+}
+
+fn mk(i: i64) -> P {
+    return P { s: "p" + to_string(i % 10), n: i }
+}
+
+fn sumlist(l: L<P>) -> i64 {
+    return match l {
+        L.Cons(h, t) => pv(h) + sumlist(t),
+        L.Nil => 0,
+    }
+}
+
+fn arr_ok(p: P) -> i64 {
+    let (xs, k) = ([Ok(p)], 1)
+    return match xs[0] {
+        Ok(x) => pv(x) + k - 1,
+        Err(_) => 1000,
+    }
+}
+
+fn map_ok(p: P) -> i64 {
+    let (m, k) = ({"a": Ok(p)}, 1)
+    return match m["a"] {
+        Ok(x) => pv(x) + k - 1,
+        Err(_) => 1000,
+    }
+}
+
+fn arr_ge(p: P) -> i64 {
+    let (xs, k) = ([GE2.A(p)], 1)
+    return match xs[0] {
+        GE2.A(x) => pv(x) + k - 1,
+        GE2.B(_) => 1000,
+    }
+}
+
+fn g1_tup(p: P) -> i64 {
+    let (z, k) = (G1.Z, 1)
+    return pv(p) + k - 1
+}
+
+fn g1_re(p: P) -> i64 {
+    let (z, k) = (G1.Z, 1)
+    let mut g: G1<P> = z
+    g = G1.A(p)
+    return match g {
+        G1.A(x) => pv(x) + k - 1,
+        G1.Z => 1000,
+    }
+}
+
+fn l_tup(p: P) -> i64 {
+    let (z, k) = (L.Nil, 1)
+    return pv(p) + k - 1
+}
+
+fn l_colon(p: P) -> i64 {
+    let (z, k) = (L::Nil, 1)
+    return pv(p) + k - 1
+}
+
+fn l_bare(p: P) -> i64 {
+    let (z, k) = (Nil, 1)
+    return pv(p) + k - 1
+}
+
+fn l_re(p: P) -> i64 {
+    let (z, k) = (L.Nil, 1)
+    let mut l: L<P> = z
+    l = L.Cons(p, L.Nil)
+    return sumlist(l) + k - 1
+}
+
+// V53-1: a capturing closure whose unannotated return is a Result / Option.
+fn clos_ok(p: P) -> i64 {
+    let k = p.n
+    let f = |x: i64| Ok(x + k)
+    return match f(len(p.s)) {
+        Ok(x) => x,
+        Err(y) => y,
+    }
+}
+
+fn clos_some(p: P) -> i64 {
+    let k = p.n
+    let f = |x: i64| {
+        return Some(x + k)
+    }
+    let o = f(len(p.s))
+    return match o {
+        Some(x) => x,
+        None() => 0,
+    }
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut total = 0
+    let mut i = 0
+    while i < it {
+        total = total + arr_ok(mk(i)) + map_ok(mk(i)) + arr_ge(mk(i)) + g1_tup(mk(i))
+        total = total + g1_re(mk(i)) + l_tup(mk(i)) + l_colon(mk(i)) + l_re(mk(i))
+        total = total + clos_ok(mk(i)) + clos_some(mk(i)) + l_bare(mk(i))
+        i = i + 1
+    }
+    println(total)
+}

@@ -654,7 +654,10 @@ the shape beside the corpus at the end of 4.1.
   runs. They are a limitation, not a bypass today: a toolchain that resolved the
   symbols (the self-hosted compiler's runtime does) would give a zero-capability
   program raw memory and syscalls, and the Rust toolchain's checker would still
-  accept it. The other nine names were not executed.
+  accept it. The other nine names were not executed. 1.4.1: `str_data_ptr` and
+  `str_byte_len` now link on all three backends, and both need `ffi` in user
+  code (`E0505` without it; the run claim above now fails at that check, before
+  any link; pinned by `tests/zero_holes/l141_str_byte_len*.kry`).
 - **The body of a trait default method is type-checked and its `deny!` blocks are judged**
   (LEDGER item 122, closed 2026-11-26). `let x: i64 = "not an int"` in one is rejected,
   E0100 in default and strict (claims.tsv S44-trait-default-body-checked-default, -strict;

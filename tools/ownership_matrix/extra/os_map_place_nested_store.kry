@@ -1,0 +1,38 @@
+// Verifier round 25 (crash): a field store through a missing key wrote through
+// a null entry when the map was an array element (`os[0].m[k].s = 5`) or an
+// entry of another map (`mm[k]["x"].s`, `mm[k + "f"]["y" + k].s`). Every
+// computed index on the place is bound first, and the missing entry gets the
+// value type's default before the store.
+struct R { s: i64, w: str }
+struct O { m: map<str, R> }
+
+fn one(i: i64) -> i64 {
+    let k = "z" + to_string(i)
+    let mut os = [O { m: {} }, O { m: {} }]
+    os[0].m["a"] = R { s: 1, w: "a" }
+    os[0].m[k].s = 5
+    os[0].m[k + "x"].s = 6
+    os[i % 2].m[k + "y"].w = "w" + k
+    let mut mm: map<str, map<str, R>> = {}
+    mm[k]["x"].s = 3
+    mm["o"]["x"].s = 2
+    mm[k + "f"]["y" + k].s = 4
+    mm[k + "f"]["y" + k].w += "q" + k
+    return len(os[0].m) + len(os[1].m) + os[0].m[k].s + os[0].m[k + "x"].s + len(os[i % 2].m[k + "y"].w)
+        + len(mm) + mm[k]["x"].s + mm["o"]["x"].s + mm[k + "f"]["y" + k].s + len(mm[k + "f"]["y" + k].w)
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut t = 0
+    let mut n = 0
+    while n < it {
+        t = t + one(n % 7)
+        n = n + 1
+    }
+    println(t)
+}

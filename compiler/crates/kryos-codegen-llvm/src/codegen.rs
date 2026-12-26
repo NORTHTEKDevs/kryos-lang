@@ -58,6 +58,15 @@ pub struct LlvmCodegen {
     string_constants: HashMap<String, String>,
     /// Counter for generating unique temporaries (`%t0`, `%t1`, ...).
     temp_counter: u32,
+    /// Enums whose payload drop `emit_tuple_drop` is expanding inline right
+    /// now: a recursive enum reached again through its own tuple payload
+    /// (`enum E { A((bool, E)), B }`) is left alone at the inner level (a
+    /// leak, never a free) instead of recursing forever while emitting IR.
+    /// Deeper levels call the enum's `__kryos_mapval_drop_<E>` (1.4.1).
+    tuple_enum_drop_stack: Vec<String>,
+    /// Tuple map-value drop helpers (`__kryos_mapval_tdrop_<T>`) a map free
+    /// referenced: (name, tuple type, emitted yet). Emitted with the footer.
+    mapval_tuple_drops: Vec<(String, MirType, bool)>,
     /// v1.4 decision 2: the trapping context of the integer `+ - * << >>`
     /// about to be emitted -- (result slot's (bits, unsigned), the operation's
     /// signedness by its wider operand, the left operand's own width). Set by
@@ -162,6 +171,10 @@ pub struct LlvmCodegen {
     /// no store-into-aggregate, no AddrOf, etc.).  Cleared and recomputed per
     /// function by `compute_stackable_locals`.
     stackable_locals: HashSet<u32>,
+    /// Round 63: the function's exception-cleanup locals (each backed by a
+    /// `%_N.excl` slot) and the function they were computed for.
+    exc_cleanup_locals: Vec<(u32, MirType)>,
+    exc_cleanup_fn: String,
     /// `@copy` struct locals that solely own their value (kryos_mir::copy_own):
     /// their scope-exit Drop frees the cloned heap fields.
     owned_copy_locals: HashSet<u32>,
@@ -181,6 +194,8 @@ impl LlvmCodegen {
             cur_emit_fn: String::new(),
             string_constants: HashMap::new(),
             temp_counter: 0,
+            tuple_enum_drop_stack: Vec::new(),
+            mapval_tuple_drops: Vec::new(),
             pending_arith: None,
             pending_neg_unsigned: None,
             string_counter: 0,
@@ -209,6 +224,8 @@ impl LlvmCodegen {
             current_fn_dbg_md: None,
             current_fn_loc_md: None,
             stackable_locals: HashSet::new(),
+            exc_cleanup_locals: Vec::new(),
+            exc_cleanup_fn: String::new(),
             owned_copy_locals: HashSet::new(),
             global_struct_ptrs: HashMap::new(),
         }
@@ -426,6 +443,7 @@ impl LlvmCodegen {
         self.emit_type_drop_helpers();
         self.emit_enum_dup_field_helpers();
         self.emit_arc_drop_helpers();
+        self.emit_mapval_tuple_drops();
 
         // Emit C-compatible main() wrapper if needed.
         if has_void_main {
@@ -622,6 +640,7 @@ impl LlvmCodegen {
         self.emit_type_drop_helpers();
         self.emit_enum_dup_field_helpers();
         self.emit_arc_drop_helpers();
+        self.emit_mapval_tuple_drops();
         if has_void_main {
             self.emit_main_wrapper();
         }
@@ -834,7 +853,11 @@ impl LlvmCodegen {
         self.emit_line("declare void @kryos_free(ptr)");
         self.emit_line("declare void @kryos_arc_retain(ptr)");
         self.emit_line("declare void @kryos_arc_release(ptr)");
+        self.emit_line("declare void @kryos_enum_box_release(ptr)");
         self.emit_line("declare void @kryos_arc_set_drop(ptr, ptr)");
+        for thunk in kryos_mir::ir::ARC_PAYLOAD_DROP_FNS {
+            self.emit_line(&format!("declare void @{thunk}(ptr)"));
+        }
         self.emit_line("declare i64 @kryos_arc_alloc_i64(i64)");
         // Reassignment releases (leak fix): free the OLD value of a mutable
         // heap local when a new, DIFFERENT handle is stored over it.
@@ -1242,6 +1265,7 @@ impl LlvmCodegen {
         // Generator: tests/parity/gen_decls.py. Regenerate when adding new
         // runtime exports.
         self.emit_line("; Auto-generated runtime symbol declarations (M3 Class A')");
+        self.emit_line("declare i64 @kryos_actor_id_of_state(i64)");
         self.emit_line("declare i32 @kryos_actor_lock(i64)");
         self.emit_line("declare i32 @kryos_actor_recv(ptr, i64)");
         self.emit_line("declare i64 @kryos_actor_recv_timeout_i64(i64)");
@@ -1283,6 +1307,10 @@ impl LlvmCodegen {
         self.emit_line("declare void @kryos_async_wake(i64)");
         self.emit_line("declare void @kryos_async_yield_now()");
         self.emit_line("declare void @kryos_buf_free(i64)");
+        self.emit_line("declare i64 @kryos_buf_is_live(i64)");
+        self.emit_line("declare i64 @kryos_buf_take_str(i64)");
+        self.emit_line("declare i64 @kryos_buf_append_live(i64, i64)");
+        self.emit_line("declare i64 @kryos_buf_len_live(i64)");
         self.emit_line("declare i64 @kryos_buf_get_byte(i64, i64)");
         self.emit_line("declare i64 @kryos_buf_len(i64)");
         self.emit_line("declare i64 @kryos_buf_contents_to_str(i64)");
@@ -1338,6 +1366,7 @@ impl LlvmCodegen {
         self.emit_line("declare i64 @kryos_int_arith(i64, i64, i64, i64, i64)");
         self.emit_line("declare void @kryos_overflow_panic(i64, i64, i64) noreturn cold");
         self.emit_line("declare void @kryos_null_fn_panic() noreturn cold");
+        self.emit_line("declare i64 @kryos_shared_check(i64)");
         self.emit_line("declare i64 @kryos_checked_add_i64(i64, i64)");
         self.emit_line("declare i64 @kryos_checked_mul_i64(i64, i64)");
         self.emit_line("declare i64 @kryos_checked_sub_i64(i64, i64)");
@@ -2051,6 +2080,7 @@ impl LlvmCodegen {
             }
 
             // Append user args (already i64 in the thunk's parameter list).
+            let mut arg_boxes: Vec<String> = Vec::new();
             for i in 0..*user_params {
                 let idx = cap_types.len() + i;
                 let expected_ty = underlying_params
@@ -2096,6 +2126,13 @@ impl LlvmCodegen {
                     } else {
                         call_args.push(format!("ptr byval({expected_ty}) {p}"));
                     }
+                    // 1.4.1 (leak closure_struct_param_llvm): the caller's box
+                    // (CallIndirect's aggregate-arg arm, a fresh
+                    // kryos_arc_alloc) is only read here -- loaded by value or
+                    // copied by `byval` -- so it is released after the call.
+                    // An erased (`i64` / `ptr`) param keeps the pointer as the
+                    // value itself and is not released.
+                    arg_boxes.push(p);
                 } else {
                     let coerced = self.coerce_value(&raw, "i64", &expected_ty);
                     call_args.push(format!("{expected_ty} {coerced}"));
@@ -2161,23 +2198,23 @@ impl LlvmCodegen {
                 self.emit_line(&format!("  call void @{func_name}({sret_args})"));
                 let i = self.next_temp();
                 self.emit_line(&format!("  {i} = ptrtoint ptr {buf} to i64"));
-                self.emit_closure_thunk_return(mutated_slot, lock_slot, &i);
+                self.emit_closure_thunk_return(mutated_slot, lock_slot, &arg_boxes, &i);
             } else if underlying_ret == "void" {
                 self.emit_line(&format!(
                     "  call void @{func_name}({arg_list})"
                 ));
-                self.emit_closure_thunk_return(mutated_slot, lock_slot, "0");
+                self.emit_closure_thunk_return(mutated_slot, lock_slot, &arg_boxes, "0");
             } else {
                 let r = self.next_temp();
                 self.emit_line(&format!(
                     "  {r} = call {underlying_ret} @{func_name}({arg_list})"
                 ));
                 if underlying_ret == "i64" {
-                    self.emit_closure_thunk_return(mutated_slot, lock_slot, &r);
+                    self.emit_closure_thunk_return(mutated_slot, lock_slot, &arg_boxes, &r);
                 } else if underlying_ret == "ptr" {
                     let i = self.next_temp();
                     self.emit_line(&format!("  {i} = ptrtoint ptr {r} to i64"));
-                    self.emit_closure_thunk_return(mutated_slot, lock_slot, &i);
+                    self.emit_closure_thunk_return(mutated_slot, lock_slot, &arg_boxes, &i);
                 } else if underlying_ret.starts_with('{')
                     || underlying_ret.starts_with('%')
                     || underlying_ret.starts_with('[')
@@ -2199,10 +2236,10 @@ impl LlvmCodegen {
                     self.emit_line(&format!("  store {underlying_ret} {r}, ptr {buf}"));
                     let i = self.next_temp();
                     self.emit_line(&format!("  {i} = ptrtoint ptr {buf} to i64"));
-                    self.emit_closure_thunk_return(mutated_slot, lock_slot, &i);
+                    self.emit_closure_thunk_return(mutated_slot, lock_slot, &arg_boxes, &i);
                 } else {
                     let coerced = self.coerce_value(&r, &underlying_ret, "i64");
-                    self.emit_closure_thunk_return(mutated_slot, lock_slot, &coerced);
+                    self.emit_closure_thunk_return(mutated_slot, lock_slot, &arg_boxes, &coerced);
                 }
             }
             self.emit_line("}");
@@ -2227,8 +2264,12 @@ impl LlvmCodegen {
         &mut self,
         mutated_slot: Option<u32>,
         lock_slot: Option<u32>,
+        arg_boxes: &[String],
         val: &str,
     ) {
+        for b in arg_boxes {
+            self.emit_line(&format!("  call void @kryos_arc_release(ptr {b})"));
+        }
         if let Some(slot) = mutated_slot {
             let slot_ptr = self.next_temp();
             self.emit_line(&format!(
@@ -2339,19 +2380,17 @@ impl LlvmCodegen {
             // Emit the call.  If the method uses sret, it returns void at the
             // ABI level - we load the aggregate, then widen its first slot to
             // i64 for the uniform dyn return.
-            if let Some((slot, agg)) = sret_slot {
+            if let Some((slot, _)) = sret_slot {
                 self.emit_line(&format!(
                     "  call void @{method_name}({arg_list})"
                 ));
-                // Load the first i64 of the aggregate as a best-effort return.
-                let loaded = self.next_temp();
-                self.emit_line(&format!(
-                    "  {loaded} = load {agg}, ptr {slot}"
-                ));
+                // Load the first 8 bytes of the aggregate as a best-effort
+                // return. Read as an i64 whatever the first field's type: an
+                // `extractvalue` of a `ptr` (array) field returned as i64 was
+                // invalid IR (1.4.1). A dyn call of an aggregate-returning
+                // method is rejected at check time, so this is not observed.
                 let first = self.next_temp();
-                self.emit_line(&format!(
-                    "  {first} = extractvalue {agg} {loaded}, 0"
-                ));
+                self.emit_line(&format!("  {first} = load i64, ptr {slot}"));
                 self.emit_line(&format!("  ret i64 {first}"));
             } else if ret_ty_llvm == "void" {
                 self.emit_line(&format!(
@@ -2559,6 +2598,9 @@ impl LlvmCodegen {
 
         // Enum drop helpers.
         for (name, variants) in &enum_defs {
+            // A tuple payload counts (1.4.1 round 10, finding 10): an array
+            // element or field `Option<(str, [str])>` dropped through this
+            // helper leaked the tuple, its leaves and the enum box.
             let has_droppable = variants.iter().any(|v| {
                 v.fields.iter().any(|f| {
                     matches!(
@@ -2569,6 +2611,7 @@ impl LlvmCodegen {
                             | MirType::Function { .. }
                             | MirType::Enum(_)
                             | MirType::Shared(_)
+                            | MirType::Tuple(_)
                             | MirType::Map { .. }
                     )
                 })
@@ -2596,16 +2639,17 @@ impl LlvmCodegen {
             self.emit_line("entry:");
 
             if !has_droppable {
-                // Stub: enum has no droppable fields. Release the arc-allocated
-                // buffer (matches the path used by `array_push` for aggregate
-                // elements, which routes through `kryos_arc_alloc`).
+                // Stub: enum has no droppable fields. Release the buffer, which
+                // is an ARC block on some paths and a `kryos_calloc` box on
+                // others (an array literal's element): `kryos_arc_release`
+                // alone ignored the latter, one box leaked per element (V38-7).
                 let nck = self.next_temp();
                 self.emit_line(&format!("  {nck} = icmp eq ptr %ptr, null"));
                 self.emit_line(&format!(
                     "  br i1 {nck}, label %stub_ret_{name}, label %stub_rel_{name}"
                 ));
                 self.emit_line(&format!("stub_rel_{name}:"));
-                self.emit_line("  call void @kryos_arc_release(ptr %ptr)");
+                self.emit_line("  call void @kryos_enum_box_release(ptr %ptr)");
                 self.emit_line(&format!("  br label %stub_ret_{name}"));
                 self.emit_line(&format!("stub_ret_{name}:"));
                 self.emit_line("  ret void");
@@ -2671,6 +2715,7 @@ impl LlvmCodegen {
                                 | MirType::Function { .. }
                                 | MirType::Enum(_)
                                 | MirType::Shared(_)
+                                | MirType::Tuple(_)
                                 | MirType::Map { .. }
                         )
                     })
@@ -2746,6 +2791,39 @@ impl LlvmCodegen {
                             self.emit_line(&format!("  {fval} = load ptr, ptr {fgep}"));
                             self.emit_line(&format!("  store ptr {fval}, ptr %edrop_slot_{uid}"));
                         }
+                        // A tuple payload box: the last owner releases its
+                        // leaves and frees it (as emit_enum_drop_inner does).
+                        MirType::Tuple(ref tes) => {
+                            let tty = self.sig_ty_to_llvm(fty);
+                            if tty.starts_with('{') {
+                                let tes = tes.clone();
+                                self.emit_line(&format!("  {fval} = load ptr, ptr {fgep}"));
+                                let sh = self.next_temp();
+                                let is_sh = self.next_temp();
+                                let tu = self.temp_counter;
+                                self.temp_counter += 1;
+                                let own = format!("etup_own_{tu}");
+                                let end = format!("etup_end_{tu}");
+                                self.emit_line(&format!("  {sh} = call i64 @kryos_struct_release_shared(ptr {fval})"));
+                                self.emit_line(&format!("  {is_sh} = icmp ne i64 {sh}, 0"));
+                                self.emit_line(&format!("  br i1 {is_sh}, label %{end}, label %{own}"));
+                                self.emit_line(&format!("{own}:"));
+                                let dummy = MirFunction {
+                                    name: String::new(),
+                                    params: Vec::new(),
+                                    ret_ty: MirType::I64,
+                                    blocks: Vec::new(),
+                                    locals: Vec::new(),
+                                    attributes: MirAttributes::default(),
+                                    source_file: None,
+                                    source_line: 0,
+                                };
+                                self.emit_tuple_drop(&fval, &tty, &tes, &dummy);
+                                self.emit_line(&format!("  call void @kryos_free(ptr {fval})"));
+                                self.emit_line(&format!("  br label %{end}"));
+                                self.emit_line(&format!("{end}:"));
+                            }
+                        }
                         MirType::Struct(ref n) | MirType::Enum(ref n)
                             // Skip a nested field whose type is an UNRESOLVED
                             // generic placeholder (e.g. `Result<U, E>`
@@ -2759,7 +2837,13 @@ impl LlvmCodegen {
                             => {
                                 let nested = format!("__kryos_drop_{n}");
                                 self.emit_line(&format!("  {fval} = load ptr, ptr {fgep}"));
-                                self.emit_line(&format!("  call void @{nested}(ptr {fval})"));
+                                // V37-9: a plain enum's payload box is a
+                                // `kryos_calloc` box the ARC stub ignores.
+                                if matches!(*fty, MirType::Enum(_)) && self.enum_is_plain(n) {
+                                    self.emit_line(&format!("  call void @kryos_free(ptr {fval})"));
+                                } else {
+                                    self.emit_line(&format!("  call void @{nested}(ptr {fval})"));
+                                }
                             }
                         _ => {}
                     }
@@ -2919,6 +3003,98 @@ impl LlvmCodegen {
         }
     }
 
+    /// The `__kryos_mapval_tdrop_<T>` helpers `emit_map_free` referenced: one
+    /// reference to a tuple map value (an arc box holding the inline tuple),
+    /// released like a replaced one (`DropIfNe` via_map): the last owner drops
+    /// the elements, then the box. A helper's body can reference another.
+    fn emit_mapval_tuple_drops(&mut self) {
+        let dummy = MirFunction {
+            name: String::new(),
+            params: Vec::new(),
+            ret_ty: MirType::I64,
+            blocks: Vec::new(),
+            locals: Vec::new(),
+            attributes: MirAttributes::default(),
+            source_file: None,
+            source_line: 0,
+        };
+        while let Some(i) = self.mapval_tuple_drops.iter().position(|(_, _, done)| !done) {
+            self.mapval_tuple_drops[i].2 = true;
+            let (name, ty) = (self.mapval_tuple_drops[i].0.clone(), self.mapval_tuple_drops[i].1.clone());
+            // A `shared` array / map payload's typed drop
+            // (`kryos_mir::ir::arc_payload_typed_drop`): run by the arc's last
+            // release, it drops the handle in the 8-byte slot the way a local
+            // of that type is dropped; the arc frees the block itself.
+            if let MirType::Shared(payload) = &ty {
+                self.emit_line(&format!("define internal void @{name}(ptr %ptr) {{"));
+                self.emit_line("entry:");
+                match payload.as_ref() {
+                    MirType::Array(e, _) => {
+                        self.emit_line("  %h = load ptr, ptr %ptr");
+                        let e = e.as_ref().clone();
+                        self.emit_array_drop("%h", &e, &dummy);
+                    }
+                    MirType::Map { key, value } => {
+                        self.emit_line("  %h = load i64, ptr %ptr");
+                        let (k, v) = (key.as_ref().clone(), value.as_ref().clone());
+                        self.emit_map_free("%h", &k, &v);
+                    }
+                    _ => {}
+                }
+                self.emit_line("  ret void");
+                self.emit_line("}");
+                self.emit_blank();
+                continue;
+            }
+            // An array map value whose elements own memory (same predicate):
+            // released like an array local of its type, each element dropped.
+            if let MirType::Array(e, _) = &ty {
+                self.emit_line(&format!("define internal void @{name}(ptr %ptr) {{"));
+                self.emit_line("entry:");
+                let e = e.as_ref().clone();
+                self.emit_array_drop("%ptr", &e, &dummy);
+                self.emit_line("  ret void");
+                self.emit_line("}");
+                self.emit_blank();
+                continue;
+            }
+            // A map-of-structs (or enums / tuples) map value
+            // (`kryos_mir::ir::map_value_map_needs_typed_drop`): released like
+            // a map local of its type, so each inner value gets its own drop.
+            if let MirType::Map { key, value } = &ty {
+                self.emit_line(&format!("define internal void @{name}(ptr %ptr) {{"));
+                self.emit_line("entry:");
+                self.emit_line("  %h = ptrtoint ptr %ptr to i64");
+                let (k, v) = (key.as_ref().clone(), value.as_ref().clone());
+                self.emit_map_free("%h", &k, &v);
+                self.emit_line("  ret void");
+                self.emit_line("}");
+                self.emit_blank();
+                continue;
+            }
+            let MirType::Tuple(tes) = &ty else { continue };
+            let tty = self.sig_ty_to_llvm(&ty);
+            self.emit_line(&format!("define internal void @{name}(ptr %ptr) {{"));
+            self.emit_line("entry:");
+            self.emit_line("  %isnull = icmp eq ptr %ptr, null");
+            self.emit_line("  br i1 %isnull, label %done, label %body");
+            self.emit_line("body:");
+            self.emit_line("  %rc = call i64 @kryos_arc_ref_count(ptr %ptr)");
+            self.emit_line("  %last = icmp sle i64 %rc, 1");
+            self.emit_line("  br i1 %last, label %elems, label %rel");
+            self.emit_line("elems:");
+            self.emit_tuple_drop("%ptr", &tty, tes, &dummy);
+            self.emit_line("  br label %rel");
+            self.emit_line("rel:");
+            self.emit_line("  call void @kryos_arc_release(ptr %ptr)");
+            self.emit_line("  br label %done");
+            self.emit_line("done:");
+            self.emit_line("  ret void");
+            self.emit_line("}");
+            self.emit_blank();
+        }
+    }
+
     /// Emit per-struct "arc drop" helpers: `__kryos_arc_drop_<Struct>(ptr)`
     /// drops the struct's heap-owning fields (recursively releasing `Shared`
     /// children, dropping inline `Option<Shared>` payloads, etc.) WITHOUT
@@ -2964,12 +3140,21 @@ impl LlvmCodegen {
             // map-insert boxing); `kryos_map_free_with` releases each one
             // through this: the fields, then the box -- the same sequence a
             // map-slot overwrite (DropIfNe via_map) uses.
+            // 1.4.1: the fields go only with the box's LAST reference. A box
+            // shared by two maps (a `spawn` map snapshot retains its struct
+            // values) had its fields freed once per map.
             self.emit_line(&format!("define internal void @__kryos_mapval_drop_{name}(ptr %ptr) {{"));
             self.emit_line("entry:");
             self.emit_line("  %isnull = icmp eq ptr %ptr, null");
             self.emit_line("  br i1 %isnull, label %done, label %body");
             self.emit_line("body:");
+            self.emit_line("  %rc = call i64 @kryos_arc_ref_count(ptr %ptr)");
+            self.emit_line("  %last = icmp sle i64 %rc, 1");
+            self.emit_line("  br i1 %last, label %fields, label %rel");
+            self.emit_line("fields:");
             self.emit_line(&format!("  call void @{drop_name}(ptr %ptr)"));
+            self.emit_line("  br label %rel");
+            self.emit_line("rel:");
             self.emit_line("  call void @kryos_arc_release(ptr %ptr)");
             self.emit_line("  br label %done");
             self.emit_line("done:");
@@ -2997,7 +3182,13 @@ impl LlvmCodegen {
             self.emit_line("  %isnull = icmp eq ptr %ptr, null");
             self.emit_line("  br i1 %isnull, label %done, label %body");
             self.emit_line("body:");
+            self.emit_line("  %rc = call i64 @kryos_arc_ref_count(ptr %ptr)");
+            self.emit_line("  %last = icmp sle i64 %rc, 1");
+            self.emit_line("  br i1 %last, label %payload, label %rel");
+            self.emit_line("payload:");
             self.emit_enum_drop_payload("%ptr", &name, &dummy);
+            self.emit_line("  br label %rel");
+            self.emit_line("rel:");
             self.emit_line("  call void @kryos_arc_release(ptr %ptr)");
             self.emit_line("  br label %done");
             self.emit_line("done:");
@@ -3704,6 +3895,16 @@ impl LlvmCodegen {
                         self.mutable_locals.insert(id.0);
                     }
                 }
+                // 1.4.1 round 32: a local whose `&mut` is taken is written
+                // through the reference, so it lives in its alloca. A
+                // single-assign `let x` got the temp-copy AddrOf path: the
+                // write landed in the copy (`inc(&mut x)` left x at 1), and a
+                // `str` store through it freed the text the local still read
+                // and dropped again (a double free). JIT and Cranelift
+                // already wrote the local itself.
+                if let Instruction::Assign { value: RValue::AddrOf { local, mutable: true }, .. } = inst {
+                    self.mutable_locals.insert(local.0);
+                }
             }
         }
 
@@ -3973,6 +4174,25 @@ impl LlvmCodegen {
                 ));
             }
         }
+        // 1.4.1 round 63: the exception early return below
+        // (emit_post_call_exception_check) released nothing, so every owned
+        // local live at a call that threw out of a function with no `try`
+        // leaked on this backend. Each cleanup local gets a `%_N.excl` slot of
+        // its own type holding its value after each assignment, and a
+        // `%_N.exf` flag: false at entry and after its Drop (round 64: the
+        // slot was a `ptr`, so struct and enum aggregates had none).
+        self.exc_cleanup_locals = if self.module_can_throw {
+            self.exception_cleanup_locals(func)
+        } else {
+            Vec::new()
+        };
+        self.exc_cleanup_fn = func.name.clone();
+        for (id, _) in self.exc_cleanup_locals.clone() {
+            let lty = self.local_type(LocalId(id));
+            self.emit_line(&format!("  %_{id}.excl = alloca {lty}"));
+            self.emit_line(&format!("  %_{id}.exf = alloca i1"));
+            self.emit_line(&format!("  store i1 false, ptr %_{id}.exf"));
+        }
         // For aggregate (byval) params: load the aggregate from the byval ptr
         // into the SSA value `%_N`, or into the alloca if mutable.
         for p in &func.params {
@@ -3991,6 +4211,12 @@ impl LlvmCodegen {
                         "  %_{} = load {agg}, ptr %_{}_arg",
                         p.local.0, p.local.0
                     ));
+                }
+                // A spawn wrapper's aggregate arrives in the arc box `Spawn`
+                // allocated for it; the value now lives in `%_N`, so the box
+                // is released here (1.4.1: one box leaked per capture).
+                if name.starts_with("__spawn_") || name.starts_with("__coopspawn_") {
+                    self.emit_line(&format!("  call void @kryos_arc_release(ptr %_{}_arg)", p.local.0));
                 }
             }
         }
@@ -4021,6 +4247,12 @@ impl LlvmCodegen {
                     ));
                 }
             }
+        }
+        // Round 64: a parameter the function owns (an `exception_hold_locals`
+        // entry: its owner is taken at entry, before any call) is live from
+        // here, so a throw out of a later call releases it.
+        for param in &func.params {
+            self.mirror_exc_slot(param.local, func);
         }
 
         // Defensive zero-init pass for locals referenced as Operands but
@@ -4309,23 +4541,32 @@ impl LlvmCodegen {
                 // only when the MIR placed its own check right after this
                 // call (throwing call inside a try) - that check routes to
                 // the catch block instead (mirrors the Cranelift backend).
+                // The dest's cleanup slot is filled only after the check
+                // (1.4.1): a call that threw produced no value, and its
+                // exception exit must release what the slot held before.
                 if self.module_can_throw
                     && !self.next_is_mir_exc_check
                     && post_call_exception_check_applies(value)
                 {
-                    self.emit_post_call_exception_check(func);
+                    self.emit_post_call_exception_check(*dest, func);
                 }
+                self.mirror_exc_slot(*dest, func);
             }
             Instruction::ArcRetain { ptr } => {
                 // Stack-promoted arrays must not be retain'd (they are not refcounted).
+                // Round 29: through `operand_to_llvm`, so a local kept in a stack
+                // slot (address-taken: `bump(&mut h)` with `h` shared) is loaded;
+                // `%_N` was undefined for it and the LLVM build failed.
                 if !self.stackable_locals.contains(&ptr.0) {
-                    self.emit_line(&format!("  call void @kryos_arc_retain(ptr %_{})", ptr.0));
+                    let v = self.operand_to_llvm(&Operand::Local(*ptr), func);
+                    self.emit_line(&format!("  call void @kryos_arc_retain(ptr {v})"));
                 }
             }
             Instruction::ArcRelease { ptr } => {
                 // Stack-promoted arrays must not be release'd (they are stack memory).
                 if !self.stackable_locals.contains(&ptr.0) {
-                    self.emit_line(&format!("  call void @kryos_arc_release(ptr %_{})", ptr.0));
+                    let v = self.operand_to_llvm(&Operand::Local(*ptr), func);
+                    self.emit_line(&format!("  call void @kryos_arc_release(ptr {v})"));
                 }
             }
             Instruction::Drop { local } => {
@@ -4334,11 +4575,9 @@ impl LlvmCodegen {
                 if self.stackable_locals.contains(&local.0) {
                     return Ok(());
                 }
-                let local_ty = func
-                    .locals
-                    .iter()
-                    .find(|l| l.id == *local)
-                    .map(|l| l.ty.clone());
+                if self.exc_slot_of(*local, func) {
+                    self.emit_line(&format!("  store i1 false, ptr %_{}.exf", local.0));
+                }
                 let val = if self.mutable_locals.contains(&local.0) {
                     // Load using the local's actual LLVM type, not always `ptr`.
                     // Aggregate locals (enum/struct stored in alloca) must be
@@ -4354,145 +4593,7 @@ impl LlvmCodegen {
                 } else {
                     format!("%_{}", local.0)
                 };
-                match local_ty.as_ref() {
-                    Some(MirType::Str) => {
-                        self.emit_line(&format!("  call void @kryos_string_free(ptr {val})"));
-                    }
-                    Some(MirType::Array(ref elem_ty, _)) => {
-                        let et = elem_ty.as_ref().clone();
-                        self.emit_array_drop(&val, &et, func);
-                    }
-                    Some(MirType::Function { .. }) | Some(MirType::Shared(_)) => {
-                        self.emit_line(&format!("  call void @kryos_arc_release(ptr {val})"));
-                    }
-                    // A trait object is an ARC fat box; the last release runs
-                    // `kryos_dyn_drop`, which releases the data it owns.
-                    Some(MirType::DynTrait(_)) => {
-                        let local_llvm = self.local_type(*local);
-                        let p = self.coerce_value(&val, &local_llvm, "ptr");
-                        self.emit_line(&format!("  call void @kryos_arc_release(ptr {p})"));
-                    }
-                    Some(MirType::Map { key, value }) => {
-                        // A map local is already an i64 handle (MirType::Map -> i64),
-                        // so pass it straight to free; ptrtoint-ing it would treat an
-                        // i64 as a ptr and fail LLVM verification.
-                        //
-                        // `kryos_map_free` alone is type-erased: it frees the
-                        // entries buffer + header but has no idea an occupied
-                        // entry's key/value i64 is actually a heap pointer
-                        // (e.g. the string `kryos_map_insert_str` deep-copies
-                        // per key) -- that content leaked unconditionally.
-                        // Route through the type-aware free whenever key or
-                        // value is heap-typed; scalar-only maps keep calling
-                        // the plain free (identical codegen to before).
-                        let (key, value) = (key.as_ref().clone(), value.as_ref().clone());
-                        self.emit_map_free(&val, &key, &value);
-                    }
-                    Some(MirType::Struct(name)) => {
-                        // @copy structs are passed by value and share field pointers;
-                        // do not free them here -- the original owner will free.
-                        if self.copy_structs.contains(name) {
-                            // An @copy struct that solely owns its value
-                            // (copy_own): free the str fields it cloned. Only
-                            // an in-register aggregate carries them here.
-                            let local_llvm = self.local_type(*local);
-                            if self.owned_copy_locals.contains(&local.0)
-                                && local_llvm.starts_with('%')
-                            {
-                                let agg = local_llvm;
-                                let buf = self.next_temp();
-                                self.emit_line(&format!("  {buf} = alloca {agg}"));
-                                self.emit_line(&format!("  store {agg} {val}, ptr {buf}"));
-                                let name = name.clone();
-                                self.emit_struct_drop(&buf, &name, func);
-                                // A drop on a path where the local is stale
-                                // (declared in one arm, dropped at the join or
-                                // at the end of a loop body) must free nothing.
-                                if self.mutable_locals.contains(&local.0) {
-                                    self.emit_line(&format!(
-                                        "  store {agg} zeroinitializer, ptr %_{}.addr",
-                                        local.0
-                                    ));
-                                }
-                            }
-                        } else {
-                            let local_llvm = self.local_type(*local);
-                            if local_llvm.starts_with('%') {
-                                // SSA aggregate struct value - spill to alloca to
-                                // give emit_struct_drop a ptr; do not free the alloca.
-                                let agg = local_llvm;
-                                let buf = self.next_temp();
-                                self.emit_line(&format!("  {buf} = alloca {agg}"));
-                                self.emit_line(&format!("  store {agg} {val}, ptr {buf}"));
-                                self.emit_struct_drop(&buf, name, func);
-                            } else {
-                                // Boxed struct: honor the owner count like
-                                // `__kryos_drop_<T>` does, or a box another
-                                // owner retained (STRUCT_SHARE_FN) has its
-                                // fields freed under that owner.
-                                let uid = self.temp_counter;
-                                self.temp_counter += 1;
-                                let sh = self.next_temp();
-                                let is_sh = self.next_temp();
-                                self.emit_line(&format!(
-                                    "  {sh} = call i64 @kryos_struct_release_shared(ptr {val})"
-                                ));
-                                self.emit_line(&format!("  {is_sh} = icmp ne i64 {sh}, 0"));
-                                self.emit_line(&format!(
-                                    "  br i1 {is_sh}, label %sdrop_skip_{uid}, label %sdrop_own_{uid}"
-                                ));
-                                self.emit_line(&format!("sdrop_own_{uid}:"));
-                                self.emit_struct_drop(&val, name, func);
-                                self.emit_line(&format!("  call void @kryos_free(ptr {val})"));
-                                self.emit_line(&format!("  br label %sdrop_skip_{uid}"));
-                                self.emit_line(&format!("sdrop_skip_{uid}:"));
-                            }
-                        }
-                    }
-                    Some(MirType::Tuple(elems)) => {
-                        // MIR keeps a tuple's Drop only where the tuple has
-                        // one owner (strip_escaping_tuple_drops).
-                        let local_llvm = self.local_type(*local);
-                        if local_llvm.starts_with('{') {
-                            let buf = self.next_temp();
-                            self.emit_line(&format!("  {buf} = alloca {local_llvm}"));
-                            self.emit_line(&format!("  store {local_llvm} {val}, ptr {buf}"));
-                            let elems = elems.clone();
-                            self.emit_tuple_drop(&buf, &local_llvm, &elems, func);
-                        }
-                    }
-                    Some(MirType::Enum(name)) => {
-                        // emit_enum_drop expects a ptr to enum data.
-                        // - If the local is held as an SSA aggregate (or as
-                        //   storage backing an alloca, i.e. mutable), the
-                        //   buffer is stack-allocated - drop the payload but
-                        //   do NOT free the buffer.
-                        // - Otherwise the enum is heap-allocated via malloc
-                        //   and the buffer itself must be freed.
-                        let local_llvm = self.local_type(*local);
-                        if local_llvm.starts_with('{') {
-                            // Aggregate value. If this is a mutable local, the
-                            // buffer is already %_N.addr (stack); otherwise spill.
-                            if self.mutable_locals.contains(&local.0) {
-                                let buf = format!("%_{}.addr", local.0);
-                                self.emit_enum_drop_payload(&buf, name, func);
-                            } else {
-                                let max = self.enum_max_fields(name);
-                                let agg = self.enum_llvm_type(name, max);
-                                let buf = self.next_temp();
-                                self.emit_line(&format!("  {buf} = alloca {agg}"));
-                                self.emit_line(&format!("  store {agg} {val}, ptr {buf}"));
-                                self.emit_enum_drop_payload(&buf, name, func);
-                            }
-                        } else {
-                            // Heap-allocated enum via malloc - free after drop.
-                            self.emit_enum_drop(&val, name, func);
-                        }
-                    }
-                    _ => {
-                        self.emit_line("  ; drop (no-op)");
-                    }
-                }
+                self.emit_local_drop_value(*local, &val, func);
             }
             Instruction::DropIfNe { old, new, ty, via_map, .. } => {
                 // Guarded drop for an overwritten container slot / struct
@@ -4746,6 +4847,24 @@ impl LlvmCodegen {
                                 self.emit_line(&format!("  {ci} = ptrtoint ptr {cl} to i64"));
                                 ci
                             }
+                            // 1.4.1: an unnamed map argument of a spawn-block
+                            // wrapper is the thread snapshot MIR just made for
+                            // it (deep, owned by nobody else); the parent
+                            // releases its reference after the spawn, so the
+                            // thread takes one. A second, shallow snapshot here
+                            // shared the deep one's value boxes, which both maps
+                            // then freed.
+                            Some(MirType::Map { .. })
+                                if spawn_fn.starts_with("__spawn_")
+                                    && matches!(arg, Operand::Local(id) if func
+                                        .locals
+                                        .iter()
+                                        .any(|l| l.id == *id && l.name.is_none())) =>
+                            {
+                                let cl = self.next_temp();
+                                self.emit_line(&format!("  {cl} = call i64 @kryos_map_clone(i64 {val})"));
+                                cl
+                            }
                             Some(MirType::Map { key, value }) => {
                                 // A real SNAPSHOT, not kryos_map_clone (a
                                 // retain): a map shared with an OS thread
@@ -4819,6 +4938,23 @@ impl LlvmCodegen {
                                     "  {buf} = call ptr @kryos_arc_alloc(i64 {size_i64}, i64 8)"
                                 ));
                                 self.emit_line(&format!("  store {agg} {boxed_val}, ptr {buf}"));
+                                // A tuple / enum is copied by value: the box
+                                // shares every heap leaf with the spawning
+                                // frame's value, so each leaf gets one more
+                                // reference for the thread (released by the
+                                // wrapper's drop of the parameter), and the
+                                // frame releases its own (1.4.1).
+                                match t {
+                                    MirType::Tuple(elems) if agg.starts_with('{') => {
+                                        let elems = elems.clone();
+                                        self.emit_tuple_share(&buf, &agg, &elems);
+                                    }
+                                    MirType::Enum(n) if agg.starts_with('{') => {
+                                        let n = n.clone();
+                                        self.emit_enum_share_payload(&buf, &n);
+                                    }
+                                    _ => {}
+                                }
                                 let t2 = self.next_temp();
                                 self.emit_line(&format!("  {t2} = ptrtoint ptr {buf} to i64"));
                                 t2
@@ -4978,10 +5114,14 @@ impl LlvmCodegen {
                             ));
                             (cloned, true)
                         }
-                        Some(MirType::Array(_, _)) => {
+                        // 1.4.1 round 11 (finding 5): the message's array takes
+                        // its own reference to every element, so the sender may
+                        // release its snapshot (a shallow clone shared them).
+                        Some(MirType::Array(elem, _)) => {
                             let cloned = self.next_temp();
+                            let kind = array_dup_kind(elem.as_ref());
                             self.emit_line(&format!(
-                                "  {cloned} = call ptr @kryos_array_clone(ptr {val})"
+                                "  {cloned} = call ptr @kryos_array_dup(ptr {val}, i64 {kind})"
                             ));
                             (cloned, true)
                         }
@@ -5035,6 +5175,22 @@ impl LlvmCodegen {
                         // is invalid as an i64 call argument).
                         let t = self.next_temp();
                         self.emit_line(&format!("  {t} = bitcast double {send_val} to i64"));
+                        t
+                    } else if let ty @ ("i1" | "i8" | "i16" | "i32") = self.operand_type(arg, func).as_str() {
+                        // V39-6: a `bool` (i1) or narrow integer message
+                        // argument is widened to the mailbox's i64 slot (an
+                        // `i1` variable as an i64 call argument failed to build).
+                        // V40-3: by the value's own signedness, as Cranelift
+                        // does - an unannotated handler parameter reached
+                        // through a generic is a full i64 and sees the slot as
+                        // is (a sign-extended `u8` 200 read as -56).
+                        let t = self.next_temp();
+                        let signed = matches!(
+                            arg_ty,
+                            Some(MirType::I8 | MirType::I16 | MirType::I32)
+                        );
+                        let op = if signed { "sext" } else { "zext" };
+                        self.emit_line(&format!("  {t} = {op} {ty} {send_val} to i64"));
                         t
                     } else {
                         send_val
@@ -5144,9 +5300,13 @@ impl LlvmCodegen {
                         self.emit_line(&format!(
                             "  {size_i64} = ptrtoint ptr {size_ptr} to i64"
                         ));
+                        // A `kryos_calloc` box, like a global's: an owned
+                        // struct / enum / tuple slot's overwrite releases the
+                        // old box through the same `DropIfNe` (1.4.1 round 11;
+                        // the arc box was never freed, one per store).
                         let buf = self.next_temp();
                         self.emit_line(&format!(
-                            "  {buf} = call ptr @kryos_arc_alloc(i64 {size_i64}, i64 8)"
+                            "  {buf} = call ptr @kryos_calloc(i64 1, i64 {size_i64})"
                         ));
                         self.emit_line(&format!("  store {agg} {val}, ptr {buf}"));
                         let t = self.next_temp();
@@ -5318,6 +5478,17 @@ impl LlvmCodegen {
                             self.coerce_value(&val, &val_ty, "i64")
                         };
                         self.emit_line(&format!("  store i64 {val_i64}, ptr {field_ptr}"));
+                    }
+                }
+                // 1.4.1 verifier round 66 (V66-1): a by-value struct local's
+                // cleanup slot holds a copy of the whole aggregate, taken at
+                // its last assignment. After a field store that copy still
+                // names the old field value (already released by the store's
+                // `release_if_ne`), so a later throw released it again and
+                // leaked the new one. Refresh the slot from the stored place.
+                if let Operand::Local(id) = object {
+                    if !self.global_struct_ptrs.contains_key(&id.0) {
+                        self.mirror_exc_slot(*id, func);
                     }
                 }
             }
@@ -5559,11 +5730,19 @@ impl LlvmCodegen {
         func: &MirFunction,
     ) {
         let mut arg_parts: Vec<String> = Vec::new();
+        // Mailbox boxes of an actor dispatch call (see
+        // `MirAttributes::actor_dispatch`), released after the call.
+        let mut mailbox_boxes: Vec<String> = Vec::new();
 
         // Allocate sret buffer if returning aggregate.
         let sret_buf = if let Some(ref agg) = ret_agg {
             let buf = self.next_temp();
             self.emit_line(&format!("  {buf} = alloca {agg}"));
+            // A callee that throws returns without writing its result, so the
+            // buffer is zeroed at every call (1.4.1): the result read after an
+            // unwinding call is a null value the exception cleanup skips, never
+            // the previous call's or uninitialized contents.
+            self.emit_line(&format!("  store {agg} zeroinitializer, ptr {buf}"));
             arg_parts.push(format!("ptr sret({agg}) {buf}"));
             Some((buf, agg.clone()))
         } else {
@@ -5631,6 +5810,9 @@ impl LlvmCodegen {
                         t
                     };
                     arg_parts.push(format!("ptr byval({agg_ty}) {p}"));
+                    if func.attributes.actor_dispatch {
+                        mailbox_boxes.push(p);
+                    }
                 }
             } else {
                 let expected_ty = callee_param_types
@@ -5638,6 +5820,17 @@ impl LlvmCodegen {
                     .and_then(|pts| pts.get(i))
                     .cloned()
                     .unwrap_or_else(|| actual_ty.clone());
+                if func.attributes.actor_dispatch && actual_ty == "i64" && expected_ty.starts_with('{') {
+                    // A by-value enum message argument: load it out of the
+                    // mailbox box `ActorSend` allocated, then release the box.
+                    let p = self.next_temp();
+                    self.emit_line(&format!("  {p} = inttoptr i64 {val} to ptr"));
+                    let v = self.next_temp();
+                    self.emit_line(&format!("  {v} = load {expected_ty}, ptr {p}"));
+                    arg_parts.push(format!("{expected_ty} {v}"));
+                    mailbox_boxes.push(p);
+                    continue;
+                }
                 let coerced = self.coerce_value(&val, &actual_ty, &expected_ty);
                 arg_parts.push(format!("{expected_ty} {coerced}"));
             }
@@ -5750,6 +5943,9 @@ impl LlvmCodegen {
                 "  %_{} = call {dest_ty} @{fname}({arg_list})",
                 dest.0
             ));
+        }
+        for b in &mailbox_boxes {
+            self.emit_line(&format!("  call void @kryos_arc_release(ptr {b})"));
         }
     }
 
@@ -6187,6 +6383,32 @@ impl LlvmCodegen {
                 // MIR names (see kryos-rt `kryos_tuple_box_release_if_ne`).
                 let box_release = "kryos_tuple_box_release_if_ne".to_string();
                 let fname = if fname == "kryos_tuple_handle_release_if_ne" { &box_release } else { fname };
+                // `wrapping_add/sub/mul` on a 64-bit type is the plain LLVM op
+                // (two's complement wraps the same signed or unsigned), not a
+                // runtime call: the explicit opt-out of the overflow trap must
+                // not be slower than the trap (fib with wrapping_add ran 4x
+                // slower than with `+`). Narrow widths keep the runtime helper.
+                if fname == "kryos_int_arith" && args.len() == 5 {
+                    if let (Operand::Constant(Constant::Int(k @ 0..=2)), Operand::Constant(Constant::Int(64))) =
+                        (&args[0], &args[3])
+                    {
+                        let op = ["add", "sub", "mul"][*k as usize];
+                        let a = self.operand_to_llvm(&args[1], func);
+                        let a_ty = self.operand_type(&args[1], func);
+                        let a = self.coerce_value(&a, &a_ty, "i64");
+                        let b = self.operand_to_llvm(&args[2], func);
+                        let b_ty = self.operand_type(&args[2], func);
+                        let b = self.coerce_value(&b, &b_ty, "i64");
+                        if is_mutable {
+                            let t = self.next_temp();
+                            self.emit_line(&format!("  {t} = {op} i64 {a}, {b}"));
+                            self.emit_line(&format!("  store i64 {t}, ptr %_{}.addr", dest.0));
+                        } else {
+                            self.emit_line(&format!("  %_{} = {op} i64 {a}, {b}", dest.0));
+                        }
+                        return Ok(());
+                    }
+                }
                 // `type_of` is resolved at COMPILE TIME from the argument's
                 // static MIR type, exactly like the Cranelift backend. It was
                 // routed to the runtime `kryos_builtin_type_of(i64)`, which only
@@ -6289,6 +6511,9 @@ impl LlvmCodegen {
                             "  {handle_ptr} = inttoptr i64 {handle_i64} to ptr"
                         ));
                         self.emit_line(&format!("  call void @{print_fn}(ptr {handle_ptr})"));
+                        // The formatted text is this call's own temporary
+                        // (1.4.1: `println(n)` leaked one string per call).
+                        self.emit_line(&format!("  call void @kryos_string_free(ptr {handle_ptr})"));
                     }
                 } else if fname == "__kryos_struct_index_clone" && args.len() == 1 {
                     // Synthetic marker MIR lowering inserts for `push(dest_arr,
@@ -6524,6 +6749,24 @@ impl LlvmCodegen {
                             ));
                             self.emit_line(&format!("  store {actual_ty} {val}, ptr {heap_ptr}"));
                             heap_i64
+                        } else if func.attributes.actor_dispatch
+                            && actual_ty == "i64"
+                            && expected_ty.starts_with('{')
+                        {
+                            // 1.4.1 verifier round 36 (V36-9): a by-value enum
+                            // message argument arrives as the mailbox box
+                            // `ActorSend` allocated (see `emit_aggregate_call`'s
+                            // twin arm). This path (a handler with no byval
+                            // parameter) passed the box ADDRESS as the enum's
+                            // tag, so `Color.Red` matched as `Blue` on --release.
+                            // Load the value, then release the box: the value is
+                            // copied out, the box holds nothing else.
+                            let p = self.next_temp();
+                            self.emit_line(&format!("  {p} = inttoptr i64 {val} to ptr"));
+                            let v = self.next_temp();
+                            self.emit_line(&format!("  {v} = load {expected_ty}, ptr {p}"));
+                            self.emit_line(&format!("  call void @kryos_arc_release(ptr {p})"));
+                            v
                         } else {
                             self.coerce_value(&val, &actual_ty, &expected_ty)
                         };
@@ -7845,6 +8088,8 @@ impl LlvmCodegen {
                                 "mutex_drop" => "kryos_mutex_drop",
                                 // Low-level FFI helpers (v2.3.4)
                                 "str_to_ptr" => "kryos_str_to_ptr",
+                                "str_data_ptr" => "kryos_str_to_ptr",
+                                "str_byte_len" => "kryos_string_len",
                                 "arr_to_ptr" => "kryos_arr_to_ptr",
                                 "buf_to_str" => "kryos_buf_to_str",
                                 // Byte-buffer builtins (self-host codegen uses
@@ -8002,9 +8247,15 @@ impl LlvmCodegen {
                                 // unbox even a SINGLE-field aggregate dest --
                                 // generic coercion's single-field arm would
                                 // rebuild it BY VALUE from the box handle.
+                                // Round 21: an array element is boxed the same
+                                // way (the `RValue::Index` read unboxes it), and
+                                // the field-store old-value read calls
+                                // `kryos_array_get` directly: a one-field struct
+                                // was rebuilt with the element pointer as its
+                                // field, so the field release freed the box.
                                 let coerced = if matches!(
                                     runtime_fname,
-                                    "kryos_map_get" | "kryos_map_get_str"
+                                    "kryos_map_get" | "kryos_map_get_str" | "kryos_array_get"
                                 ) && (dest_ty.starts_with('{')
                                     || dest_ty.starts_with('%'))
                                 {
@@ -8378,7 +8629,7 @@ impl LlvmCodegen {
                     } else if let Some(name) = dest_ty.strip_prefix('%') {
                         self.struct_defs.get(name).and_then(|fs| {
                             if fs.len() == 1 {
-                                fs.first().map(|(_, t)| mir_type_to_llvm(t))
+                                fs.first().map(|(_, t)| self.sig_ty_to_llvm(t))
                             } else {
                                 None
                             }
@@ -8783,6 +9034,32 @@ impl LlvmCodegen {
                     self.emit_line(&format!(
                         "  store {store_ty} {store_val}, ptr {target_name}"
                     ));
+                    // A str / array / map / closure payload: the arc owns that
+                    // handle and releases it with its last reference (not a
+                    // closure capture box, which only mirrors its variable).
+                    if let Operand::Local(inner_id) = inner {
+                        let inner_mir = func.locals.iter().find(|l| l.id == *inner_id).map(|l| l.ty.clone());
+                        let dest_name = func.locals.iter().find(|l| l.id == dest).and_then(|l| l.name.as_deref());
+                        let thunk = inner_mir.as_ref().and_then(|t| {
+                            kryos_mir::ir::arc_payload_drop_fn(t).map(str::to_string).or_else(|| {
+                                // An array / map payload whose elements own
+                                // memory: its typed drop helper (emitted with
+                                // the map tuple-value drops).
+                                let name = kryos_mir::ir::arc_payload_typed_drop(t)?;
+                                if !self.mapval_tuple_drops.iter().any(|(n, _, _)| *n == name) {
+                                    self.mapval_tuple_drops.push((name.clone(), MirType::Shared(Box::new(t.clone())), false));
+                                }
+                                Some(name)
+                            })
+                        });
+                        if let Some(thunk) = thunk {
+                            if !kryos_mir::ir::arc_alloc_is_capture_box(dest_name) {
+                                self.emit_line(&format!(
+                                    "  call void @kryos_arc_set_drop(ptr {target_name}, ptr @{thunk})"
+                                ));
+                            }
+                        }
+                    }
                 }
 
                 if is_mutable {
@@ -9683,12 +9960,25 @@ impl LlvmCodegen {
                 // Wrap<T>` registers once under the generic base. Retry under the
                 // demangled base so the fat-pointer function slots are
                 // initialized (else an uninitialized fn pointer -> SIGSEGV).
+                // 1.4.1 round 20: not `split("___")` (`Bx____i64` is `Bx_<i64>`,
+                // not `Bx`); more than one candidate base is a compile error.
                 if method_names.is_empty() {
-                    if let Some(base) = concrete_type.split("___").next() {
-                        if base != concrete_type {
+                    let bases: Vec<String> = self
+                        .trait_vtables
+                        .keys()
+                        .filter(|(b, t)| t == trait_name && concrete_type.starts_with(&format!("{b}___")))
+                        .map(|(b, _)| b.clone())
+                        .collect();
+                    if bases.len() > 1 {
+                        return Err(CodegenError::UnsupportedOperation(format!(
+                            "no vtable for `{concrete_type}` as `dyn {trait_name}`, and its name reads as an instance of more than one generic type"
+                        )));
+                    }
+                    if let Some(base) = bases.first() {
+                        {
                             method_names = self
                                 .trait_vtables
-                                .get(&(base.to_string(), trait_name.clone()))
+                                .get(&(base.clone(), trait_name.clone()))
                                 .cloned()
                                 .unwrap_or_default();
                         }
@@ -11244,6 +11534,11 @@ impl LlvmCodegen {
                     then_block.0, else_block.0
                 ));
             }
+            Terminator::Switch { targets, default, .. } if targets.is_empty() => {
+                // A match with only a `_` arm (1.4.1: on a struct with an array
+                // field the subject is a `ptr`, and `switch i64 %ptr` was invalid IR).
+                self.emit_line(&format!("  br label %bb{}", default.0));
+            }
             Terminator::Switch {
                 value,
                 targets,
@@ -11653,6 +11948,27 @@ impl LlvmCodegen {
                 self.emit_line(&format!("  {tmp} = bitcast double {value} to i64"));
                 self.track_type(&tmp, "i64");
             }
+            // f32 in a uniform i64 slot (a `_dyn` vtable thunk's parameter or
+            // return, a trait object's data word): its 32 bits, zero-extended,
+            // like `double`'s bitcast. Without these arms the value went into
+            // the IR untouched (`call @f32__wide(float %u0)` with an i64 %u0)
+            // and clang rejected any program with `impl Trait for f32`
+            // (1.4.1 verifier round 4).
+            ("i64", "float") if self.actual_type(value).is_some_and(|t| t == "float") => {
+                return value.to_string();
+            }
+            ("i64", "float") => {
+                let bits = self.next_temp();
+                self.emit_line(&format!("  {bits} = trunc i64 {value} to i32"));
+                self.emit_line(&format!("  {tmp} = bitcast i32 {bits} to float"));
+                self.track_type(&tmp, "float");
+            }
+            ("float", "i64") => {
+                let bits = self.next_temp();
+                self.emit_line(&format!("  {bits} = bitcast float {value} to i32"));
+                self.emit_line(&format!("  {tmp} = zext i32 {bits} to i64"));
+                self.track_type(&tmp, "i64");
+            }
             // Integer width changes - used by `fn -> i32` returns and i32
             // arithmetic that the rest of the codegen carries as i64.
             ("i64", "i32") => {
@@ -11865,11 +12181,14 @@ impl LlvmCodegen {
                     self.emit_line(&format!("  {tmp} = load {to}, ptr {src}"));
                     self.track_type(&tmp, to);
                 } else {
+                    // The field's type as the struct declares it
+                    // (emit_struct_type_decls uses sig_ty_to_llvm): an enum
+                    // field is `{ i64, i64 }` there, not `i64` (1.4.1 round 12).
                     let f0ty = if let Some(name) = to.strip_prefix('%') {
                         self.struct_defs
                             .get(name)
                             .and_then(|fields| fields.first())
-                            .map(|(_, t)| mir_type_to_llvm(t))
+                            .map(|(_, t)| self.sig_ty_to_llvm(t))
                             .unwrap_or_else(|| "i64".to_string())
                     } else {
                         "i64".to_string()
@@ -12300,12 +12619,221 @@ impl LlvmCodegen {
         })
     }
 
+    /// Rounds 63-64: the locals the exception early return releases - the
+    /// set the Cranelift backend's `exception_cleanup_locals` releases. Owned
+    /// (not borrowed, not a written-back capture), named or a hold MIR lists
+    /// in `exception_hold_locals` (a `for` loop's iterable, a parameter the
+    /// function owns), of a releasable type. A map, tuple or `dyn` counts
+    /// only where the function itself drops it: MIR keeps those drops only
+    /// where the function is the one owner. An `@copy` struct counts where
+    /// its `Drop` frees something (`owned_copy_locals`).
+    /// Each gets a `%_N.excl` slot of its own LLVM type, struct and enum
+    /// aggregates included, and a `%_N.exf` live flag that every `Drop`
+    /// clears, so nothing is released twice.
+    fn exception_cleanup_locals(&self, func: &MirFunction) -> Vec<(u32, MirType)> {
+        let attrs = &func.attributes;
+        let hold: HashSet<u32> = attrs.exception_hold_locals.iter().copied().collect();
+        let dropped = kryos_mir::ir::dropped_local_ids(func);
+        // A param with no `Drop` at all (partly moved out) stays the caller's.
+        let skip: HashSet<u32> = func
+            .params
+            .iter()
+            .map(|p| p.local.0)
+            .filter(|id| !(hold.contains(id) && dropped.contains(id)))
+            .chain(attrs.non_owned_locals.iter().copied())
+            .chain(attrs.mutated_scalar_writeback_pairs.iter().map(|p| p.1))
+            .collect();
+        // Round 65: a local a `return` moves out is owned until then, too.
+        let mut owned = dropped.clone();
+        owned.extend(kryos_mir::ir::returned_local_ids(func));
+        func.locals
+            .iter()
+            .filter(|l| !skip.contains(&l.id.0) && !self.stackable_locals.contains(&l.id.0))
+            .filter(|l| l.name.is_some() || hold.contains(&l.id.0))
+            .filter(|l| kryos_mir::ir::exception_cleanup_kind(&l.ty, owned.contains(&l.id.0)))
+            .filter(|l| match &l.ty {
+                MirType::Struct(name) => !self.copy_structs.contains(name) || self.owned_copy_locals.contains(&l.id.0),
+                _ => true,
+            })
+            .filter(|l| !matches!(self.local_type(l.id).as_str(), "void" | ""))
+            .map(|l| (l.id.0, l.ty.clone()))
+            .collect()
+    }
+
+    fn exc_slot_of(&self, id: LocalId, func: &MirFunction) -> bool {
+        self.exc_cleanup_fn == func.name && self.exc_cleanup_locals.iter().any(|(l, _)| *l == id.0)
+    }
+
+    /// Keep a cleanup local's `%_N.excl` slot equal to its current value and
+    /// mark it live.
+    fn mirror_exc_slot(&mut self, id: LocalId, func: &MirFunction) {
+        if !self.exc_slot_of(id, func) {
+            return;
+        }
+        let op = Operand::Local(id);
+        let lty = self.local_type(id);
+        let oty = self.operand_type(&op, func);
+        if oty == "void" {
+            return;
+        }
+        let v = self.operand_to_llvm(&op, func);
+        let v = if oty == lty { v } else { self.coerce_value(&v, &oty, &lty) };
+        self.emit_line(&format!("  store {lty} {v}, ptr %_{}.excl", id.0));
+        self.emit_line(&format!("  store i1 true, ptr %_{}.exf", id.0));
+    }
+
+    /// Release a local's value `val` by its MIR type: the body of the
+    /// `Instruction::Drop` arm, also run for each live cleanup local by the
+    /// exception early return (1.4.1 round 64, so both release alike).
+    fn emit_local_drop_value(&mut self, local: LocalId, val: &str, func: &MirFunction) {
+        let local_ty = func.locals.iter().find(|l| l.id == local).map(|l| l.ty.clone());
+        match local_ty.as_ref() {
+            Some(MirType::Str) => {
+                self.emit_line(&format!("  call void @kryos_string_free(ptr {val})"));
+            }
+            Some(MirType::Array(ref elem_ty, _)) => {
+                let et = elem_ty.as_ref().clone();
+                self.emit_array_drop(val, &et, func);
+            }
+            Some(MirType::Function { .. }) | Some(MirType::Shared(_)) => {
+                self.emit_line(&format!("  call void @kryos_arc_release(ptr {val})"));
+            }
+            // A trait object is an ARC fat box; the last release runs
+            // `kryos_dyn_drop`, which releases the data it owns.
+            Some(MirType::DynTrait(_)) => {
+                let local_llvm = self.local_type(local);
+                let p = self.coerce_value(val, &local_llvm, "ptr");
+                self.emit_line(&format!("  call void @kryos_arc_release(ptr {p})"));
+            }
+            Some(MirType::Map { key, value }) => {
+                // A map local is already an i64 handle (MirType::Map -> i64),
+                // so pass it straight to free; ptrtoint-ing it would treat an
+                // i64 as a ptr and fail LLVM verification.
+                //
+                // `kryos_map_free` alone is type-erased: it frees the
+                // entries buffer + header but has no idea an occupied
+                // entry's key/value i64 is actually a heap pointer
+                // (e.g. the string `kryos_map_insert_str` deep-copies
+                // per key) -- that content leaked unconditionally.
+                // Route through the type-aware free whenever key or
+                // value is heap-typed; scalar-only maps keep calling
+                // the plain free (identical codegen to before).
+                let (key, value) = (key.as_ref().clone(), value.as_ref().clone());
+                self.emit_map_free(val, &key, &value);
+            }
+            Some(MirType::Struct(name)) => {
+                // @copy structs are passed by value and share field pointers;
+                // do not free them here -- the original owner will free.
+                if self.copy_structs.contains(name) {
+                    // An @copy struct that solely owns its value
+                    // (copy_own): free the str fields it cloned. Only
+                    // an in-register aggregate carries them here.
+                    let local_llvm = self.local_type(local);
+                    if self.owned_copy_locals.contains(&local.0)
+                        && local_llvm.starts_with('%')
+                    {
+                        let agg = local_llvm;
+                        let buf = self.next_temp();
+                        self.emit_line(&format!("  {buf} = alloca {agg}"));
+                        self.emit_line(&format!("  store {agg} {val}, ptr {buf}"));
+                        let name = name.clone();
+                        self.emit_struct_drop(&buf, &name, func);
+                        // A drop on a path where the local is stale
+                        // (declared in one arm, dropped at the join or
+                        // at the end of a loop body) must free nothing.
+                        if self.mutable_locals.contains(&local.0) {
+                            self.emit_line(&format!(
+                                "  store {agg} zeroinitializer, ptr %_{}.addr",
+                                local.0
+                            ));
+                        }
+                    }
+                } else {
+                    let local_llvm = self.local_type(local);
+                    if local_llvm.starts_with('%') {
+                        // SSA aggregate struct value - spill to alloca to
+                        // give emit_struct_drop a ptr; do not free the alloca.
+                        let agg = local_llvm;
+                        let buf = self.next_temp();
+                        self.emit_line(&format!("  {buf} = alloca {agg}"));
+                        self.emit_line(&format!("  store {agg} {val}, ptr {buf}"));
+                        self.emit_struct_drop(&buf, name, func);
+                    } else {
+                        // Boxed struct: honor the owner count like
+                        // `__kryos_drop_<T>` does, or a box another
+                        // owner retained (STRUCT_SHARE_FN) has its
+                        // fields freed under that owner.
+                        let uid = self.temp_counter;
+                        self.temp_counter += 1;
+                        let sh = self.next_temp();
+                        let is_sh = self.next_temp();
+                        self.emit_line(&format!(
+                            "  {sh} = call i64 @kryos_struct_release_shared(ptr {val})"
+                        ));
+                        self.emit_line(&format!("  {is_sh} = icmp ne i64 {sh}, 0"));
+                        self.emit_line(&format!(
+                            "  br i1 {is_sh}, label %sdrop_skip_{uid}, label %sdrop_own_{uid}"
+                        ));
+                        self.emit_line(&format!("sdrop_own_{uid}:"));
+                        self.emit_struct_drop(val, name, func);
+                        self.emit_line(&format!("  call void @kryos_free(ptr {val})"));
+                        self.emit_line(&format!("  br label %sdrop_skip_{uid}"));
+                        self.emit_line(&format!("sdrop_skip_{uid}:"));
+                    }
+                }
+            }
+            Some(MirType::Tuple(elems)) => {
+                // MIR keeps a tuple's Drop only where the tuple has
+                // one owner (strip_escaping_tuple_drops).
+                let local_llvm = self.local_type(local);
+                if local_llvm.starts_with('{') {
+                    let buf = self.next_temp();
+                    self.emit_line(&format!("  {buf} = alloca {local_llvm}"));
+                    self.emit_line(&format!("  store {local_llvm} {val}, ptr {buf}"));
+                    let elems = elems.clone();
+                    self.emit_tuple_drop(&buf, &local_llvm, &elems, func);
+                }
+            }
+            Some(MirType::Enum(name)) => {
+                // emit_enum_drop expects a ptr to enum data.
+                // - If the local is held as an SSA aggregate (or as
+                //   storage backing an alloca, i.e. mutable), the
+                //   buffer is stack-allocated - drop the payload but
+                //   do NOT free the buffer.
+                // - Otherwise the enum is heap-allocated via malloc
+                //   and the buffer itself must be freed.
+                let local_llvm = self.local_type(local);
+                if local_llvm.starts_with('{') {
+                    // Aggregate value. If this is a mutable local, the
+                    // buffer is already %_N.addr (stack); otherwise spill.
+                    if self.mutable_locals.contains(&local.0) {
+                        let buf = format!("%_{}.addr", local.0);
+                        self.emit_enum_drop_payload(&buf, name, func);
+                    } else {
+                        let max = self.enum_max_fields(name);
+                        let agg = self.enum_llvm_type(name, max);
+                        let buf = self.next_temp();
+                        self.emit_line(&format!("  {buf} = alloca {agg}"));
+                        self.emit_line(&format!("  store {agg} {val}, ptr {buf}"));
+                        self.emit_enum_drop_payload(&buf, name, func);
+                    }
+                } else {
+                    // Heap-allocated enum via malloc - free after drop.
+                    self.emit_enum_drop(val, name, func);
+                }
+            }
+            _ => {
+                self.emit_line("  ; drop (no-op)");
+            }
+        }
+    }
+
     /// Emit a pending-exception check after a user-function call: if the
     /// thread-local exception flag is set, return a default value so the
     /// exception keeps unwinding; `main`'s returns report it (see
     /// emit_terminator). Labels are derived from the temp counter so they
     /// are unique within the function.
-    fn emit_post_call_exception_check(&mut self, func: &MirFunction) {
+    fn emit_post_call_exception_check(&mut self, dest: LocalId, func: &MirFunction) {
         let chk = self.next_temp();
         let pend = self.next_temp();
         let id = chk.trim_start_matches('%').to_string();
@@ -12343,6 +12871,78 @@ impl LlvmCodegen {
                 (val_ty, val)
             };
             self.emit_line(&format!("  store {store_val_ty} {store_val}, ptr {real_ptr}"));
+        }
+        // Rounds 63-64: release the owned locals still live here, last first,
+        // exactly as their `Drop` would (emit_local_drop_value).
+        if self.exc_cleanup_fn == func.name {
+            for (id, _) in self.exc_cleanup_locals.clone().iter().rev() {
+                let uid = self.temp_counter;
+                self.temp_counter += 1;
+                let live = self.next_temp();
+                self.emit_line(&format!("  {live} = load i1, ptr %_{id}.exf"));
+                self.emit_line(&format!("  br i1 {live}, label %excl_chk_{uid}, label %excl_skip_{uid}"));
+                self.emit_line(&format!("excl_chk_{uid}:"));
+                let lty = self.local_type(LocalId(*id));
+                let v = self.next_temp();
+                self.emit_line(&format!("  {v} = load {lty}, ptr %_{id}.excl"));
+                if lty == "ptr" {
+                    let nn = self.next_temp();
+                    self.emit_line(&format!("  {nn} = icmp ne ptr {v}, null"));
+                    self.emit_line(&format!("  br i1 {nn}, label %excl_drop_{uid}, label %excl_skip_{uid}"));
+                } else {
+                    self.emit_line(&format!("  br label %excl_drop_{uid}"));
+                }
+                self.emit_line(&format!("excl_drop_{uid}:"));
+                // Round 65 (V65-2, LLVM): a mutable aggregate enum's drop reads
+                // its `.addr` storage, which the throwing call's result already
+                // overwrote (`e = renum(..)`): release the slot's value, the one
+                // the local owned before that call. The function is returning,
+                // so nothing reads `.addr` after this.
+                if self.mutable_locals.contains(id)
+                    && lty.starts_with('{')
+                    && func.locals.iter().any(|l| l.id.0 == *id && matches!(l.ty, MirType::Enum(_)))
+                {
+                    self.emit_line(&format!("  store {lty} {v}, ptr %_{id}.addr"));
+                }
+                self.emit_local_drop_value(LocalId(*id), &v, func);
+                self.emit_line(&format!("  br label %excl_skip_{uid}"));
+                self.emit_line(&format!("excl_skip_{uid}:"));
+            }
+        }
+        // Round 64: the unnamed statement temps owned at this call (MIR's
+        // `exception_call_temps`), skipping any the slot loop above releases.
+        let temps: Vec<u32> = func
+            .attributes
+            .exception_call_temps
+            .iter()
+            .find(|(d, _)| *d == dest.0)
+            .map(|(_, t)| t.clone())
+            .unwrap_or_default();
+        for id in temps.iter().rev() {
+            if self.exc_cleanup_fn == func.name
+                && self.exc_cleanup_locals.iter().any(|(l, _)| l == id)
+            {
+                continue;
+            }
+            let op = Operand::Local(LocalId(*id));
+            let lty = self.operand_type(&op, func);
+            if lty == "void" || lty.is_empty() {
+                continue;
+            }
+            let v = self.operand_to_llvm(&op, func);
+            let uid = self.temp_counter;
+            self.temp_counter += 1;
+            if lty == "ptr" {
+                let nn = self.next_temp();
+                self.emit_line(&format!("  {nn} = icmp ne ptr {v}, null"));
+                self.emit_line(&format!("  br i1 {nn}, label %exct_drop_{uid}, label %exct_skip_{uid}"));
+            } else {
+                self.emit_line(&format!("  br label %exct_drop_{uid}"));
+            }
+            self.emit_line(&format!("exct_drop_{uid}:"));
+            self.emit_local_drop_value(LocalId(*id), &v, func);
+            self.emit_line(&format!("  br label %exct_skip_{uid}"));
+            self.emit_line(&format!("exct_skip_{uid}:"));
         }
         if func.name == "main" {
             self.emit_line("  call void @kryos_exception_report_uncaught_if_pending()");
@@ -12445,6 +13045,39 @@ impl LlvmCodegen {
     /// Mirror of MIR's `struct_is_shareable`: no Enum field anywhere inside.
     fn struct_shareable(&self, name: &str) -> bool {
         self.shareable_walk(name, false, 0)
+    }
+
+    /// 1.4.1 verifier round 37 (V37-9): an enum none of whose variants holds a
+    /// droppable field. Its `__kryos_drop_<name>` is the ARC-box stub, so a
+    /// `kryos_calloc` payload box of it (an enum's enum payload) is freed with
+    /// `kryos_free` instead (the stub ignored it: one box leaked per value).
+    fn enum_is_plain(&self, name: &str) -> bool {
+        self.enum_defs.get(name).is_some_and(|vs| {
+            vs.iter().all(|v| {
+                v.fields.iter().all(|f| {
+                    !matches!(
+                        f,
+                        MirType::Str
+                            | MirType::Array(_, _)
+                            | MirType::Struct(_)
+                            | MirType::Function { .. }
+                            | MirType::Enum(_)
+                            | MirType::Shared(_)
+                            | MirType::Tuple(_)
+                            | MirType::Map { .. }
+                    )
+                })
+            })
+        })
+    }
+
+    /// 1.4.1 verifier round 38 (V38-6): an enum whose LLVM type is one word
+    /// (`{ i64 }`, payload-less variants only). Its value sits in a tuple's
+    /// i64 slot BY VALUE (the tag), like `coerce_value` stores and the
+    /// `RValue::Field` unboxing reads it, never as a box pointer.
+    fn enum_slot_by_value(&self, name: &str) -> bool {
+        let lt = self.sig_ty_to_llvm(&MirType::Enum(name.to_string()));
+        lt.starts_with('{') && !lt.contains(',')
     }
 
     /// Mirror of MIR's `shareable_enum_walk`: no Enum payload; struct
@@ -12981,6 +13614,37 @@ impl LlvmCodegen {
             }
             _ => None,
         };
+        // A tuple value the tuple owns whole (`tuple_array_elem_releasable`, the
+        // predicate MIR's overwrite release uses) holding an enum, struct,
+        // closure, `shared` value or nested tuple, a heap element beside a
+        // narrower-than-8-byte one (`(str, bool)`), an array / map element
+        // (the flat kinds free it shallowly, leaking its own strings) or only
+        // scalars (no kind at all, so the box itself leaked): the flat kinds
+        // cannot describe it, so it was left in the map (1.4.1). Released by
+        // a per-type helper.
+        let value_drop_fn = value_drop_fn.or_else(|| match value {
+            MirType::Tuple(tes)
+                if kryos_mir::ir::tuple_array_elem_releasable(value)
+                    && (tuple_value_kinds.is_none()
+                        || tes.iter().any(|t| matches!(t, MirType::Array(_, _) | MirType::Map { .. }))) =>
+            {
+                let name = kryos_mir::ir::mapval_tuple_drop_name(value);
+                if !self.mapval_tuple_drops.iter().any(|(n, _, _)| *n == name) {
+                    self.mapval_tuple_drops.push((name.clone(), value.clone(), false));
+                }
+                Some(name)
+            }
+            // A map value that is a map of structs / enums / tuples: the packed
+            // kinds free each inner value as a bare box (1.4.1 verifier round 6).
+            MirType::Map { .. } | MirType::Array(_, _) if kryos_mir::ir::map_value_map_needs_typed_drop(value) => {
+                let name = kryos_mir::ir::mapval_tuple_drop_name(value);
+                if !self.mapval_tuple_drops.iter().any(|(n, _, _)| *n == name) {
+                    self.mapval_tuple_drops.push((name.clone(), value.clone(), false));
+                }
+                Some(name)
+            }
+            _ => None,
+        });
         if let Some(drop_fn) = value_drop_fn {
             self.emit_line(&format!(
                 "  call void @kryos_map_free_with(i64 {val}, i64 {key_kind}, ptr @{drop_fn})"
@@ -13026,7 +13690,9 @@ impl LlvmCodegen {
                     let (mk, mv) = (key.as_ref().clone(), value.as_ref().clone());
                     self.emit_map_free(&v, &mk, &mv);
                 }
-                MirType::Shared(_) if slot == "ptr" => {
+                // A closure element is an arc the tuple owns one reference to
+                // (1.4.1: it was never released).
+                MirType::Shared(_) | MirType::Function { .. } if slot == "ptr" => {
                     let v = self.next_temp();
                     self.emit_line(&format!("  {v} = load ptr, ptr {gep}"));
                     self.emit_line(&format!("  call void @kryos_arc_release(ptr {v})"));
@@ -13038,6 +13704,48 @@ impl LlvmCodegen {
                 MirType::Tuple(inner) if slot.starts_with('{') => {
                     let inner = inner.clone();
                     self.emit_tuple_drop(&gep, &slot, &inner, func);
+                }
+                // An inline `{ tag, words.. }` enum element (1.4.1), released like a
+                // struct's inline enum field.
+                MirType::Enum(n)
+                    if (slot.starts_with('{') || slot == format!("%{n}"))
+                        && !self.tuple_enum_drop_stack.contains(n) =>
+                {
+                    let n = n.clone();
+                    self.tuple_enum_drop_stack.push(n.clone());
+                    self.emit_enum_drop_payload(&gep, &n, func);
+                    self.tuple_enum_drop_stack.pop();
+                }
+                // A payload-less enum's tag sits in the slot by value: nothing
+                // to release (V38-6: the tag was released as a box pointer).
+                MirType::Enum(n) if slot == "i64" && self.enum_slot_by_value(n) => {}
+                // A tuple literal boxes its enum element (kryos_arc_alloc_i64): each
+                // holder owns one reference to the box and to each payload leaf.
+                MirType::Enum(n) if slot == "i64" && !self.tuple_enum_drop_stack.contains(n) => {
+                    let n = n.clone();
+                    self.tuple_enum_drop_stack.push(n.clone());
+                    let (v, p) = (self.next_temp(), self.next_temp());
+                    self.emit_line(&format!("  {v} = load i64, ptr {gep}"));
+                    self.emit_line(&format!("  {p} = inttoptr i64 {v} to ptr"));
+                    let (nn, l_body, l_done) = (self.next_temp(), format!("tup_enum_drop_{}", self.temp_counter), format!("tup_enum_done_{}", self.temp_counter));
+                    self.temp_counter += 1;
+                    self.emit_line(&format!("  {nn} = icmp eq ptr {p}, null"));
+                    self.emit_line(&format!("  br i1 {nn}, label %{l_done}, label %{l_body}"));
+                    self.emit_line(&format!("{l_body}:"));
+                    self.emit_enum_drop_payload(&p, &n, func);
+                    self.emit_line(&format!("  call void @kryos_arc_release(ptr {p})"));
+                    self.emit_line(&format!("  br label %{l_done}"));
+                    self.emit_line(&format!("{l_done}:"));
+                    self.tuple_enum_drop_stack.pop();
+                }
+                // The same boxed element of an enum already being dropped
+                // inline (`A((bool, E))` two levels deep): the out-of-line
+                // helper does the same release, recursing at run time.
+                MirType::Enum(n) if slot == "i64" && self.enum_defs.contains_key(n) => {
+                    let (v, p) = (self.next_temp(), self.next_temp());
+                    self.emit_line(&format!("  {v} = load i64, ptr {gep}"));
+                    self.emit_line(&format!("  {p} = inttoptr i64 {v} to ptr"));
+                    self.emit_line(&format!("  call void @__kryos_mapval_drop_{n}(ptr {p})"));
                 }
                 _ => {}
             }
@@ -13071,7 +13779,7 @@ impl LlvmCodegen {
                     let t = self.next_temp();
                     self.emit_line(&format!("  {t} = call i64 @kryos_map_retain_opt(i64 {v})"));
                 }
-                MirType::Shared(_) if slot == "ptr" => {
+                MirType::Shared(_) | MirType::Function { .. } if slot == "ptr" => {
                     let v = self.next_temp();
                     self.emit_line(&format!("  {v} = load ptr, ptr {gep}"));
                     self.emit_line(&format!("  call void @kryos_arc_retain(ptr {v})"));
@@ -13083,6 +13791,25 @@ impl LlvmCodegen {
                 MirType::Tuple(inner) if slot.starts_with('{') => {
                     let inner = inner.clone();
                     self.emit_tuple_share(&gep, &slot, &inner);
+                }
+                MirType::Enum(n) if slot.starts_with('{') || slot == format!("%{n}") => {
+                    let n = n.clone();
+                    self.emit_enum_share_payload(&gep, &n);
+                }
+                MirType::Enum(n) if slot == "i64" && !self.enum_slot_by_value(n) => {
+                    let n = n.clone();
+                    let (v, p) = (self.next_temp(), self.next_temp());
+                    self.emit_line(&format!("  {v} = load i64, ptr {gep}"));
+                    self.emit_line(&format!("  {p} = inttoptr i64 {v} to ptr"));
+                    let (nn, l_body, l_done) = (self.next_temp(), format!("tup_enum_sh_{}", self.temp_counter), format!("tup_enum_shd_{}", self.temp_counter));
+                    self.temp_counter += 1;
+                    self.emit_line(&format!("  {nn} = icmp eq ptr {p}, null"));
+                    self.emit_line(&format!("  br i1 {nn}, label %{l_done}, label %{l_body}"));
+                    self.emit_line(&format!("{l_body}:"));
+                    self.emit_enum_share_payload(&p, &n);
+                    self.emit_line(&format!("  call void @kryos_arc_retain(ptr {p})"));
+                    self.emit_line(&format!("  br label %{l_done}"));
+                    self.emit_line(&format!("{l_done}:"));
                 }
                 _ => {}
             }
@@ -13330,7 +14057,13 @@ impl LlvmCodegen {
                         MirType::Enum(name) => {
                             self.emit_line(&format!("  {fv} = load ptr, ptr {gep}"));
                             let inner = name.clone();
-                            self.emit_line(&format!("  call void @__kryos_drop_{inner}(ptr {fv})"));
+                            // 1.4.1 verifier round 37 (V37-9): an enum payload is a
+                            // `kryos_calloc` box (see `enum_is_plain`).
+                            if self.enum_is_plain(&inner) {
+                                self.emit_line(&format!("  call void @kryos_free(ptr {fv})"));
+                            } else {
+                                self.emit_line(&format!("  call void @__kryos_drop_{inner}(ptr {fv})"));
+                            }
                         }
                         MirType::Shared(_) => {
                             self.emit_line(&format!("  {fv} = load ptr, ptr {gep}"));

@@ -1,0 +1,68 @@
+// 1.4.1 verifier round 36 (V36-6): an `if` / `match` value naming a `dyn`
+// local (`if c { q } else { r }`, `{ let z: dyn Sh = ..  z }`) marked the local
+// moved while the dyn pass still retained the slot's copy, and a trait-object
+// field store into an array element (`ds[0].sh = c`) never released the old
+// object: one trait object leaked per branch or store.
+trait Sh {
+    fn area(self) -> i64
+}
+
+struct Sq {
+    s: i64,
+    tag: str,
+}
+
+impl Sh for Sq {
+    fn area(self) -> i64 {
+        return self.s * self.s + len(self.tag)
+    }
+}
+
+struct D {
+    sh: dyn Sh,
+}
+
+fn round(i: i64) -> i64 {
+    let tq = "q" + to_string(i * 7919)
+    let q: dyn Sh = Sq { s: 2, tag: tq }
+    let c: dyn Sh = Sq { s: 1, tag: "c" + to_string(i) }
+    let e: dyn Sh = if i % 2 == 0 { q } else { c }
+    let mut r = e.area()
+    let m: dyn Sh = match i % 3 {
+        0 => q,
+        1 => { c },
+        _ => q,
+    }
+    r = r + m.area()
+    let n: dyn Sh = if i % 2 == 0 {
+        let z: dyn Sh = Sq { s: 3, tag: "z" + to_string(i) }
+        z
+    } else {
+        c
+    }
+    r = r + n.area()
+    let mut d = D { sh: c }
+    d.sh = if i % 2 == 1 { q } else { c }
+    r = r + d.sh.area()
+    let mut ds = [D { sh: q }, D { sh: c }]
+    ds[0].sh = c
+    ds[1].sh = ds[0].sh
+    r = r + ds[0].sh.area() + ds[1].sh.area()
+    return r - len(tq)
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        tot = tot + round(i)
+        i = i + 1
+    }
+    println(tot)
+}

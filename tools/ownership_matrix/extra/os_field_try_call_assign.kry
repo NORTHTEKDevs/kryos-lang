@@ -1,0 +1,78 @@
+// 1.4.1 verifier round 40 (V40-5): reassigning a struct FIELD of tuple,
+// struct or Option type from a call inside `try` shared the call's fresh
+// result (the exception check had split the block the scan read), leaking one
+// value per successful store. Outside `try` it was balanced.
+use std::option::{Option, Some, None}
+
+struct Q {
+    s: str,
+    xs: [i64],
+}
+
+struct H {
+    t: (str, [i64]),
+    q: Q,
+    o: Option<str>,
+}
+
+fn mkt(i: i64) -> (str, [i64]) {
+    if i % 2 == 0 {
+        throw "even"
+    }
+    return ("m" + to_string(i), [i, i])
+}
+
+fn mkq(i: i64) -> Q {
+    if i % 3 == 0 {
+        throw "three"
+    }
+    return Q { s: "q" + to_string(i), xs: [i] }
+}
+
+fn mko(i: i64) -> Option<str> {
+    if i % 5 == 0 {
+        throw "five"
+    }
+    return Some("o" + to_string(i))
+}
+
+fn round(i: i64) -> i64 {
+    let mut h = H { t: ("h", [0]), q: Q { s: "hq", xs: [0, 0, 0] }, o: Some("x") }
+    try {
+        h.t = mkt(i)
+    } catch e {
+        let _ = e
+    }
+    try {
+        h.q = mkq(i)
+    } catch e {
+        let _ = e
+    }
+    try {
+        h.o = mko(i)
+    } catch e {
+        let _ = e
+    }
+    let mut r = len(h.t.0) + len(h.t.1) + len(h.q.s) + len(h.q.xs)
+    match h.o {
+        Some(s) => { r = r + len(s) }
+        None() => { r = r + 100 }
+    }
+    return r
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let mut it = 10
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        tot = tot + round(i)
+        i = i + 1
+    }
+    println(tot)
+}

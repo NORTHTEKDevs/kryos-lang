@@ -171,6 +171,28 @@ fn compile_nonexistent_file_fails() {
 // check_source tests
 // ---------------------------------------------------------------------------
 
+// 1.4.1 verifier round 17: `A._go` and `A_.go` must not be merged by the
+// capability checker's per-actor qualification (both read `A___go`). The
+// attack control is tests/zero_holes/l141_cap_actor_underscore_names_attack.kry.
+#[test]
+fn check_actor_underscore_handler_names_are_not_merged() {
+    let src = include_str!("fixtures/actor_underscore_names.kry");
+    let (diags, _source_map) = check_source(src, "actor_underscore_names.kry");
+    let errors: Vec<_> = diags.iter().filter(|d| d.is_error()).collect();
+    assert!(errors.is_empty(), "expected no errors, got: {errors:?}");
+}
+
+#[test]
+fn check_actor_underscore_handler_attack_is_rejected() {
+    let src = include_str!("../../../../tests/zero_holes/l141_cap_actor_underscore_names_attack.kry");
+    let (diags, _source_map) = check_source(src, "attack.kry");
+    // check_source runs permissive mode, where the deny! block reports it.
+    assert!(
+        diags.iter().any(|d| d.is_error() && d.message.contains("`fs:read` is denied in this block")),
+        "expected the deny! rejection, got: {diags:?}"
+    );
+}
+
 #[test]
 fn check_valid_source_no_diagnostics() {
     let (diags, _source_map) = check_source(VALID_SOURCE, "test_valid.kry");

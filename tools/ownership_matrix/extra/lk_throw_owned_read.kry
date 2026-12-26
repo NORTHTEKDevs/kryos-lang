@@ -1,0 +1,66 @@
+// 1.4.1 verifier round 13: throwing an element or struct-field read
+// (`throw xs[0]`, `throw c.t`, `throw c.xs[0]` after a field store) kept one
+// string per throw: the read already holds a reference of its own, and the
+// throw retained it again for the catch.
+struct Cn {
+    t: str,
+    xs: [str],
+}
+
+fn elem(xs: [str]) -> str {
+    try {
+        throw xs[0]
+    } catch (e) {
+        return e
+    }
+    return ""
+}
+
+fn field(c: Cn) -> str {
+    try {
+        throw c.t
+    } catch (e) {
+        return e
+    }
+    return ""
+}
+
+fn stored(c: Cn) -> str {
+    try {
+        c.t = c.t + "t"
+        c.xs = [c.t]
+        throw c.xs[0]
+    } catch (e) {
+        return e + c.t
+    }
+    return ""
+}
+
+fn out_elem(xs: [str]) -> str {
+    throw xs[0]
+}
+
+fn outer(xs: [str]) -> str {
+    try {
+        return out_elem(xs)
+    } catch (e) {
+        return e
+    }
+    return ""
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        let c = Cn { t: "c" + s, xs: ["x" + s] }
+        acc = acc + len(elem(c.xs)) + len(field(c)) + len(stored(c)) + len(outer(c.xs))
+        acc = acc + len(c.t) + len(c.xs[0])
+        i = i + 1
+    }
+    println(to_string(acc))
+}

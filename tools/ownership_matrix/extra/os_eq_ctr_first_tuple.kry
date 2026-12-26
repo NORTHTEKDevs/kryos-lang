@@ -1,0 +1,36 @@
+// Verifier round 22 (leak): the first `==` in the program is on `[Tp]`, whose
+// field is a tuple holding `[Tp]`; the tuple and struct eq helpers were lowered
+// while the container helper was not yet registered and leaked what they read.
+struct Tp { p: (str, [Tp]) }
+
+fn mkt(i: i64) -> Tp {
+    return Tp { p: ("t" + to_string(i), [Tp { p: ("u", []) }]) }
+}
+
+fn arrs(i: i64) -> bool {
+    let x = [mkt(i)]
+    let y = [mkt(i)]
+    return x == y
+}
+
+fn one(i: i64) -> bool {
+    let x = mkt(i)
+    let y = mkt(i)
+    return x == y
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut t = 0
+    let mut n = 0
+    while n < it {
+        if arrs(n) { t = t + 1 }
+        if one(n) { t = t + 2 }
+        n = n + 1
+    }
+    println(t)
+}

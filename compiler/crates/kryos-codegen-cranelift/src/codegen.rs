@@ -121,7 +121,13 @@ fn tuple_release_kinds(tes: &[MirType]) -> i64 {
     tes.iter().take(16).enumerate().fold(0i64, |acc, (k, t)| {
         let kind = match t {
             MirType::Str => 1,
-            MirType::Array(_, _) => 2,
+            // An array of str / arrays / maps releases its elements too.
+            MirType::Array(e, _) => match e.as_ref() {
+                MirType::Str => 5,
+                MirType::Array(_, _) => 6,
+                MirType::Map { .. } => 7,
+                _ => 2,
+            },
             MirType::Map { .. } => 3,
             MirType::Shared(_) => 4,
             _ => 0,
@@ -629,6 +635,8 @@ pub fn compile_module_with_options(
     let mut drop_wrappers: Vec<(FuncId, FuncId)> = Vec::new();
     let rec_drop_types = kryos_mir::ir::recursive_drop_types(&module.struct_defs, &module.enum_defs);
     let mut arc_drop_ids: Vec<(String, FuncId)> = Vec::new();
+    let mut map_tuple_drop_ids: Vec<(MirType, FuncId)> = Vec::new();
+    let mut arc_typed_drop_ids: Vec<(MirType, FuncId)> = Vec::new();
     {
         let call_conv = object_module.isa().default_call_conv();
         let has_heap_fields = |fields: &[(String, MirType)]| -> bool {
@@ -643,6 +651,11 @@ pub fn compile_module_with_options(
                         | MirType::Shared(_)
                         | MirType::DynTrait(_)
                         | MirType::Tuple(_)
+                        // A map field needs the helper too: without one an
+                        // array element / `shared` box / map value of the
+                        // struct was freed with a bare `kryos_free` and the
+                        // map leaked (1.4.1 verifier round 5).
+                        | MirType::Map { .. }
                 )
             })
         };
@@ -680,6 +693,7 @@ pub fn compile_module_with_options(
                             | MirType::Enum(_)
                             | MirType::Shared(_)
                             | MirType::Tuple(_)
+                            | MirType::Map { .. }
                     )
                 })
             });
@@ -724,6 +738,61 @@ pub fn compile_module_with_options(
             let id = object_module.declare_function(&thunk_name, Linkage::Local, &sig)?;
             arc_drop_ids.push((name.clone(), id));
             func_ids.insert(thunk_name, id);
+        }
+        // A map whose tuple values hold an element the flat
+        // `kryos_map_free_tuple_values` kinds cannot name (an enum, a struct, a
+        // closure, ...): one typed value-drop helper per such tuple type, for
+        // `kryos_map_free_with` (1.4.1: those values leaked with the map).
+        let mut tys: Vec<MirType> = Vec::new();
+        for f in &module.functions {
+            f.locals.iter().for_each(|l| kryos_mir::ir::collect_map_tuple_values(&l.ty, &mut tys));
+        }
+        for fields in module.struct_defs.values() {
+            fields.iter().for_each(|(_, t)| kryos_mir::ir::collect_map_tuple_values(t, &mut tys));
+        }
+        for vs in module.enum_defs.values() {
+            vs.iter().for_each(|v| v.fields.iter().for_each(|t| kryos_mir::ir::collect_map_tuple_values(t, &mut tys)));
+        }
+        let mut named: Vec<(String, MirType)> = tys
+            .into_iter()
+            .filter(|t| map_tuple_value_needs_typed_drop(t) || kryos_mir::ir::map_value_map_needs_typed_drop(t))
+            .map(|t| (kryos_mir::ir::mapval_tuple_drop_name(&t), t))
+            .collect();
+        named.sort_by(|a, b| a.0.cmp(&b.0));
+        named.dedup_by(|a, b| a.0 == b.0);
+        for (name, t) in named {
+            let mut sig = Signature::new(call_conv);
+            sig.params.push(AbiParam::new(types::I64)); // tuple handle
+            let id = object_module.declare_function(&name, Linkage::Local, &sig)?;
+            func_ids.insert(name, id);
+            map_tuple_drop_ids.push((t, id));
+        }
+        // A `shared` array / map payload whose elements own memory
+        // (`kryos_mir::ir::arc_payload_typed_drop`): one typed drop per
+        // payload type an `arc_alloc` stores, registered as the arc's drop.
+        let mut payloads: Vec<(String, MirType)> = Vec::new();
+        for f in &module.functions {
+            for b in &f.blocks {
+                for inst in &b.instructions {
+                    let Instruction::Assign { value: RValue::ArcAlloc { inner: Operand::Local(id) }, .. } = inst else {
+                        continue;
+                    };
+                    let Some(t) = f.locals.iter().find(|l| l.id == *id).map(|l| &l.ty) else { continue };
+                    if let Some(name) = kryos_mir::ir::arc_payload_typed_drop(t) {
+                        if !payloads.iter().any(|(n, _)| *n == name) {
+                            payloads.push((name, t.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        payloads.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, t) in payloads {
+            let mut sig = Signature::new(call_conv);
+            sig.params.push(AbiParam::new(types::I64)); // arc user ptr
+            let id = object_module.declare_function(&name, Linkage::Local, &sig)?;
+            func_ids.insert(name, id);
+            arc_typed_drop_ids.push((t, id));
         }
     }
 
@@ -1123,6 +1192,13 @@ pub fn compile_module_with_options(
             &sig_i64_i64,
         )?;
         func_ids.insert("str_to_ptr".to_string(), str_to_ptr_id);
+        func_ids.insert("str_data_ptr".to_string(), str_to_ptr_id);
+        let str_byte_len_id = object_module.declare_function(
+            "kryos_string_len",
+            Linkage::Import,
+            &sig_i64_i64,
+        )?;
+        func_ids.insert("str_byte_len".to_string(), str_byte_len_id);
 
         // arr_to_ptr(arr) -> i64  (identity on the array handle; same shape)
         let arr_to_ptr_id = object_module.declare_function(
@@ -2205,7 +2281,12 @@ pub fn compile_module_with_options(
                 for (i, cap_ty) in cap_types.iter().enumerate() {
                     let offset = ((i + 1) * 8) as i32;
                     if let Some(ct) = cap_ty {
-                        if ty_holds_tuple(ct) {
+                        // An array of maps (at any row depth) goes through the
+                        // scope-end drop too: the element-free paths below free
+                        // each map untyped, and once the capture holds a map's
+                        // last reference (`a[0] = {..}` after the closure was
+                        // made) its str keys and values leaked (1.4.1 round 9).
+                        if ty_holds_tuple(ct) || array_holds_map(ct) {
                             let val = builder.ins().load(types::I64, MemFlags::new(), env_ptr, offset);
                             emit_drop_for_value(val, ct, &mut builder, &mut dropper_tr, &mut object_module)?;
                             continue;
@@ -2515,6 +2596,7 @@ pub fn compile_module_with_options(
                                     | MirType::Enum(_)
                                     | MirType::Shared(_)
                                     | MirType::Tuple(_)
+                                    | MirType::Map { .. }
                             )
                         })
                         .collect();
@@ -2658,6 +2740,95 @@ pub fn compile_module_with_options(
         let mut ctx = Context::for_function(cl_func);
         object_module
             .define_function(drop_id, &mut ctx)
+            .map_err(CodegenError::Module)?;
+    }
+
+    // Map tuple-value drop helpers: one reference to the tuple handle, released
+    // by the same typed tuple drop a tuple local gets.
+    for (tuple_ty, helper_id) in &map_tuple_drop_ids {
+        let mut sig = Signature::new(object_module.isa().default_call_conv());
+        sig.params.push(AbiParam::new(types::I64));
+        let mut cl_func = Function::with_name_signature(UserFuncName::user(0, helper_id.as_u32()), sig);
+        {
+            let mut builder = FunctionBuilder::new(&mut cl_func, &mut fb_ctx);
+            let entry = builder.create_block();
+            builder.append_block_params_for_function_params(entry);
+            builder.switch_to_block(entry);
+            let val = builder.block_params(entry)[0];
+            let helper_fn = dummy_helper_fn("mapval_tuple");
+            let mut tr = FuncTranslator {
+                mir_func: &helper_fn,
+                variables: HashMap::new(),
+                blocks: HashMap::new(),
+                func_refs: HashMap::new(),
+                func_ids: &func_ids,
+                string_counter: &mut global_str_counter,
+                string_constants: &mut global_string_constants,
+                struct_defs: &module.struct_defs,
+                enum_defs: &module.enum_defs,
+                borrow_slots: HashMap::new(),
+                mir_module_trait_methods: &module.trait_vtables,
+                next_is_mir_exc_check: false,
+                copy_structs: &module.copy_structs,
+                user_func_names: &user_func_names,
+                closure_needs_lock: &closure_needs_lock_set,
+                owned_copy_locals: HashSet::new(),
+                exc_exit_block: None,
+                exc_slots: HashMap::new(),
+            };
+            emit_drop_for_value(val, tuple_ty, &mut builder, &mut tr, &mut object_module)?;
+            builder.ins().return_(&[]);
+            builder.seal_all_blocks();
+            builder.finalize();
+        }
+        let mut ctx = Context::for_function(cl_func);
+        object_module
+            .define_function(*helper_id, &mut ctx)
+            .map_err(CodegenError::Module)?;
+    }
+
+    // `shared` array / map payload typed drops: the handle in the arc's slot,
+    // released the way a local of that type is (the arc frees the block).
+    for (payload_ty, helper_id) in &arc_typed_drop_ids {
+        let mut sig = Signature::new(object_module.isa().default_call_conv());
+        sig.params.push(AbiParam::new(types::I64));
+        let mut cl_func = Function::with_name_signature(UserFuncName::user(0, helper_id.as_u32()), sig);
+        {
+            let mut builder = FunctionBuilder::new(&mut cl_func, &mut fb_ctx);
+            let entry = builder.create_block();
+            builder.append_block_params_for_function_params(entry);
+            builder.switch_to_block(entry);
+            let slot = builder.block_params(entry)[0];
+            let val = builder.ins().load(types::I64, MemFlags::new(), slot, 0);
+            let helper_fn = dummy_helper_fn("arc_payload");
+            let mut tr = FuncTranslator {
+                mir_func: &helper_fn,
+                variables: HashMap::new(),
+                blocks: HashMap::new(),
+                func_refs: HashMap::new(),
+                func_ids: &func_ids,
+                string_counter: &mut global_str_counter,
+                string_constants: &mut global_string_constants,
+                struct_defs: &module.struct_defs,
+                enum_defs: &module.enum_defs,
+                borrow_slots: HashMap::new(),
+                mir_module_trait_methods: &module.trait_vtables,
+                next_is_mir_exc_check: false,
+                copy_structs: &module.copy_structs,
+                user_func_names: &user_func_names,
+                closure_needs_lock: &closure_needs_lock_set,
+                owned_copy_locals: HashSet::new(),
+                exc_exit_block: None,
+                exc_slots: HashMap::new(),
+            };
+            emit_drop_for_value(val, payload_ty, &mut builder, &mut tr, &mut object_module)?;
+            builder.ins().return_(&[]);
+            builder.seal_all_blocks();
+            builder.finalize();
+        }
+        let mut ctx = Context::for_function(cl_func);
+        object_module
+            .define_function(*helper_id, &mut ctx)
             .map_err(CodegenError::Module)?;
     }
 
@@ -3620,8 +3791,14 @@ pub fn translate_function<M: Module>(
                 8,
                 3,
             ));
-            let zero = builder.ins().iconst(types::I64, 0);
-            builder.ins().stack_store(zero, slot, 0);
+            // An owned parameter (round 64) is live from entry: its owner is
+            // taken before any call. Every other cleanup local starts dead.
+            let init = if param_ids.contains(&id) {
+                builder.use_var(translator.variables[&id])
+            } else {
+                builder.ins().iconst(types::I64, 0)
+            };
+            builder.ins().stack_store(init, slot, 0);
             translator.exc_slots.insert(id, slot);
         }
     }
@@ -3749,6 +3926,7 @@ fn translate_instruction<M: Module>(
                     }
                 }
             }
+            let mut deferred_mirror = None;
             if let Some(val) = val {
                 let var = translator.variables.get(&dest.0).copied().ok_or_else(|| {
                     CodegenError::Internal(format!("undefined local _{}", dest.0))
@@ -3796,7 +3974,16 @@ fn translate_instruction<M: Module>(
                     val
                 };
                 builder.def_var(var, coerced);
-                mirror_exc_slot(builder, translator, dest.0, coerced);
+                // Round 65 (V65-2): when this call gets the post-call check
+                // below, the dest's cleanup slot is filled only on its
+                // continue path, as on LLVM: a callee that threw returned
+                // 0, and the exception exit must still release what the
+                // slot held before (`s = f(..)` with `s` already owning).
+                if translator.next_is_mir_exc_check || !call_needs_exc_check(value) {
+                    mirror_exc_slot(builder, translator, dest.0, coerced);
+                } else {
+                    deferred_mirror = Some(coerced);
+                }
             }
 
             // After a function call, reload all borrowed locals from their
@@ -3858,14 +4045,68 @@ fn translate_instruction<M: Module>(
                         }
                     };
                     let continue_block = builder.create_block();
+                    // Round 64: the unnamed statement temps owned at this call
+                    // (MIR's `exception_call_temps`) are released on this
+                    // call's own path into the shared exit block, which drops
+                    // named locals only.
+                    let temps: Vec<(u32, MirType)> = translator
+                        .mir_func
+                        .attributes
+                        .exception_call_temps
+                        .iter()
+                        .find(|(d, _)| *d == dest.0)
+                        .map(|(_, t)| t.clone())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|id| {
+                            translator
+                                .mir_func
+                                .locals
+                                .iter()
+                                .find(|l| l.id.0 == id)
+                                .map(|l| (id, l.ty.clone()))
+                        })
+                        .filter(|(id, ty)| {
+                            translator.variables.contains_key(id)
+                                && kryos_mir::ir::exception_cleanup_kind(ty, true)
+                        })
+                        .collect();
+                    let pending_target = if temps.is_empty() {
+                        exc_return_block
+                    } else {
+                        builder.create_block()
+                    };
 
                     builder
                         .ins()
-                        .brif(is_pending, exc_return_block, &[], continue_block, &[]);
+                        .brif(is_pending, pending_target, &[], continue_block, &[]);
+
+                    if !temps.is_empty() {
+                        builder.switch_to_block(pending_target);
+                        builder.seal_block(pending_target);
+                        for (id, ty) in temps.iter().rev() {
+                            let val = builder.use_var(translator.variables[id]);
+                            let zero = builder.ins().iconst(types::I64, 0);
+                            let nonnull = builder.ins().icmp(IntCC::NotEqual, val, zero);
+                            let do_drop = builder.create_block();
+                            let after = builder.create_block();
+                            builder.ins().brif(nonnull, do_drop, &[], after, &[]);
+                            builder.switch_to_block(do_drop);
+                            builder.seal_block(do_drop);
+                            emit_drop_for_value(val, ty, builder, translator, module)?;
+                            builder.ins().jump(after, &[]);
+                            builder.switch_to_block(after);
+                            builder.seal_block(after);
+                        }
+                        builder.ins().jump(exc_return_block, &[]);
+                    }
 
                     // Continue normal execution.
                     builder.switch_to_block(continue_block);
                     builder.seal_block(continue_block);
+                    if let Some(v) = deferred_mirror.take() {
+                        mirror_exc_slot(builder, translator, dest.0, v);
+                    }
                 }
             }
         }
@@ -4177,6 +4418,26 @@ fn translate_instruction<M: Module>(
             let ptr_val = translate_operand(ptr, builder, translator, module)?;
             let val = translate_operand(value, builder, translator, module)?;
             builder.ins().store(MemFlags::new(), val, ptr_val, 0);
+            // Round 29: the pointer may be an address-taken local's borrow slot
+            // (`r = &mut v; if c { *r = 7 }`). Its SSA variable was reloaded only
+            // after calls, so a later `v` read the stale value. Reload every
+            // borrowed local from its slot, as after a call.
+            let borrowed: Vec<(u32, cranelift_codegen::ir::StackSlot)> =
+                translator.borrow_slots.iter().map(|(&id, &slot)| (id, slot)).collect();
+            for (local_id, slot) in borrowed {
+                if let Some(&var) = translator.variables.get(&local_id) {
+                    let cl_ty = translator
+                        .mir_func
+                        .locals
+                        .iter()
+                        .find(|l| l.id.0 == local_id)
+                        .and_then(|l| mir_type_to_cl(&l.ty).ok().flatten())
+                        .unwrap_or(types::I64);
+                    let reloaded = builder.ins().stack_load(cl_ty, slot, 0);
+                    builder.def_var(var, reloaded);
+                    mirror_exc_slot(builder, translator, local_id, reloaded);
+                }
+            }
         }
         Instruction::Nop => {}
         Instruction::DebugLine(line) => {
@@ -4269,6 +4530,24 @@ fn translate_instruction<M: Module>(
                             )?;
                             let k = builder.ins().iconst(types::I64, elem_kind);
                             let c = builder.ins().call(f, &[val, k]);
+                            builder.inst_results(c)[0]
+                        }
+                        // 1.4.1: an unnamed map argument of a spawn-block
+                        // wrapper is the thread snapshot MIR just made for it
+                        // (deep, owned by nobody else); the parent releases its
+                        // reference after the spawn, so the thread takes one.
+                        // A second, shallow snapshot here shared the deep one's
+                        // value boxes, which both maps then freed.
+                        Some(MirType::Map { .. })
+                            if func.starts_with("__spawn_")
+                                && matches!(arg_op, Operand::Local(id) if translator
+                                    .mir_func
+                                    .locals
+                                    .iter()
+                                    .any(|l| l.id == *id && l.name.is_none())) =>
+                        {
+                            let f = ensure_func_ref_with_args("kryos_map_clone", builder, translator, module, 1)?;
+                            let c = builder.ins().call(f, &[val]);
                             builder.inst_results(c)[0]
                         }
                         Some(MirType::Map { key, value }) => {
@@ -4373,6 +4652,22 @@ fn translate_instruction<M: Module>(
                                 module,
                                 &mut visiting,
                             )?
+                        }
+                        // A tuple (a refcounted array handle; a thread
+                        // snapshot or a float box built for this spawn): the
+                        // thread takes its own reference, released by the
+                        // wrapper when it returns, so the spawning frame can
+                        // release its own (1.4.1).
+                        Some(MirType::Tuple(_)) => {
+                            let f = ensure_func_ref_with_args(
+                                "kryos_array_retain_opt",
+                                builder,
+                                translator,
+                                module,
+                                1,
+                            )?;
+                            builder.ins().call(f, &[val]);
+                            val
                         }
                         _ => val,
                     };
@@ -4546,15 +4841,19 @@ fn translate_instruction<M: Module>(
                         let c = builder.ins().call(f, &[val, k]);
                         builder.inst_results(c)[0]
                     }
-                    Some(MirType::Array(_, _)) => {
+                    // 1.4.1 round 11 (finding 5): the message's array takes
+                    // its own reference to every element, so the sender may
+                    // release its snapshot (a shallow clone shared them).
+                    Some(MirType::Array(elem, _)) => {
                         let f = ensure_func_ref_with_args(
-                            "kryos_array_clone",
+                            "kryos_array_dup",
                             builder,
                             translator,
                             module,
-                            1,
+                            2,
                         )?;
-                        let c = builder.ins().call(f, &[val]);
+                        let k = builder.ins().iconst(types::I64, array_dup_kind(elem));
+                        let c = builder.ins().call(f, &[val, k]);
                         builder.inst_results(c)[0]
                     }
                     Some(MirType::Map { .. }) => {
@@ -4584,8 +4883,23 @@ fn translate_instruction<M: Module>(
                 // The mailbox carries raw i64 slots; an f64 message argument
                 // (literal or local) must be bit-reinterpreted, not passed as
                 // f64 into the i64-signature send (verifier error).
-                let send_val = if builder.func.dfg.value_type(send_val) == types::F64 {
+                // V39-6: a `bool` (i8) or narrower integer is widened likewise
+                // (a `true` literal reached the send as i8: verifier error).
+                let vt = builder.func.dfg.value_type(send_val);
+                let send_val = if vt == types::F64 {
                     builder.ins().bitcast(types::I64, MemFlags::new(), send_val)
+                } else if vt == types::F32 {
+                    let w = builder.ins().bitcast(types::I32, MemFlags::new(), send_val);
+                    builder.ins().uextend(types::I64, w)
+                } else if vt.is_int() && vt.bits() < 64 {
+                    // V40-3: widen by the value's signedness. An unannotated
+                    // handler parameter reached through a generic is a full
+                    // i64 and reads the slot as is (`i8` -100 printed 156).
+                    if matches!(arg_ty, Some(MirType::I8 | MirType::I16 | MirType::I32)) {
+                        builder.ins().sextend(types::I64, send_val)
+                    } else {
+                        builder.ins().uextend(types::I64, send_val)
+                    }
                 } else {
                     send_val
                 };
@@ -5165,6 +5479,11 @@ fn translate_rvalue<M: Module>(
                     let call = builder.ins().call(to_str_ref, &[val]);
                     let handle = builder.inst_results(call)[0];
                     builder.ins().call(print_ref, &[handle]);
+                    // The formatted text is this call's own temporary
+                    // (1.4.1: `println(n)` leaked one string per call).
+                    let free_ref =
+                        ensure_func_ref_with_args("kryos_string_free", builder, translator, module, 1)?;
+                    builder.ins().call(free_ref, &[handle]);
                 }
                 return Ok(None);
             }
@@ -6763,6 +7082,27 @@ fn translate_rvalue<M: Module>(
                     let thunk_addr = builder.ins().func_addr(types::I64, thunk_ref);
                     builder.ins().call(set_drop_ref, &[ptr, thunk_addr]);
                 }
+            } else if let Some(thunk) = inner_ty
+                .as_ref()
+                .and_then(|t| {
+                    kryos_mir::ir::arc_payload_drop_fn(t)
+                        .map(str::to_string)
+                        // An array / map payload whose elements own memory.
+                        .or_else(|| kryos_mir::ir::arc_payload_typed_drop(t).filter(|n| translator.func_ids.contains_key(n)))
+                })
+                .filter(|_| {
+                    let dest_name = dest.and_then(|d| translator.mir_func.locals.iter().find(|l| l.id == d)).and_then(|l| l.name.as_deref());
+                    dest.is_some() && !kryos_mir::ir::arc_alloc_is_capture_box(dest_name)
+                })
+            {
+                let thunk = thunk.as_str();
+                // A str / array / map / closure payload: the arc owns that
+                // handle and releases it with its last reference.
+                let set_drop_ref =
+                    ensure_func_ref_with_args("kryos_arc_set_drop", builder, translator, module, 2)?;
+                let thunk_ref = ensure_func_ref_with_args(thunk, builder, translator, module, 1)?;
+                let thunk_addr = builder.ins().func_addr(types::I64, thunk_ref);
+                builder.ins().call(set_drop_ref, &[ptr, thunk_addr]);
             }
             Ok(Some(ptr))
         }
@@ -6936,34 +7276,11 @@ fn translate_rvalue<M: Module>(
             // LLVM. Each MIR call site that needs the binding to survive
             // independently (lower_match's Ident-bind, `let`/reassignment
             // "share" rules, etc.) already retains explicitly where needed.
-            let payload_mir_ty = translator
-                .enum_defs
-                .get(enum_name.as_str())
-                .and_then(|variants| variants.get(*variant_idx as usize))
-                .and_then(|variant| variant.fields.get(*field_idx as usize))
-                .cloned();
-            #[allow(clippy::single_match)]
-            match payload_mir_ty {
-                // A `shared` payload read is an ALIAS (as on the LLVM backend): the
-                // shared-handle ownership pass retains it where the bind keeps it.
-                Some(MirType::Function { .. }) => {
-                    let retain_ref = ensure_func_ref_with_args(
-                        "kryos_arc_retain",
-                        builder,
-                        translator,
-                        module,
-                        1,
-                    )?;
-                    builder.ins().call(retain_ref, &[val]);
-                }
-                // Struct/Enum payloads are malloc'd and freed with free(), not
-                // ARC. We leave the pointer shared and rely on the destructure
-                // not explicitly dropping -- the enum's own Drop will free.
-                // Reading the same enum twice from the same variant works since
-                // we no longer zero the slot; nested mutation through both
-                // aliases would clash, but Kryos doesn't expose that.
-                _ => {}
-            }
+            // Every payload read is an ALIAS, as on the LLVM backend: the MIR
+            // retains where a binding keeps it. A function payload used to be
+            // retained here too, and nothing released that reference, so a
+            // closure bound by `E.F(f) => ..` leaked with its captures on both
+            // Cranelift backends (1.4.1, leak_closure_enum_payload).
             // Widen bools back to i64 for consistency with the rest of codegen.
             let val = if cl_ty == types::I8 {
                 builder.ins().uextend(types::I64, val)
@@ -7406,12 +7723,26 @@ fn translate_rvalue<M: Module>(
             // method list, the fat pointer's function slot was left as
             // uninitialized malloc memory, and the vtable call jumped through
             // garbage -> SIGSEGV. Retry under the demangled base name.
+            // 1.4.1 round 20: not `split("___")` (`Bx____i64` is `Bx_<i64>`,
+            // not `Bx`); every generic base the name can be read as is a
+            // candidate, and more than one is a compile error, never a guess.
             if method_names.is_empty() {
-                if let Some(base) = concrete_type.split("___").next() {
-                    if base != concrete_type {
+                let bases: Vec<&String> = translator
+                    .mir_module_trait_methods
+                    .keys()
+                    .filter(|(b, t)| t == trait_name && concrete_type.starts_with(&format!("{b}___")))
+                    .map(|(b, _)| b)
+                    .collect();
+                if bases.len() > 1 {
+                    return Err(CodegenError::UnsupportedOperation(format!(
+                        "no vtable for `{concrete_type}` as `dyn {trait_name}`, and its name reads as an instance of more than one generic type"
+                    )));
+                }
+                if let Some(base) = bases.first() {
+                    {
                         method_names = translator
                             .mir_module_trait_methods
-                            .get(&(base.to_string(), trait_name.clone()))
+                            .get(&((*base).clone(), trait_name.clone()))
                             .cloned()
                             .unwrap_or_default();
                     }
@@ -8964,6 +9295,13 @@ fn emit_drop_for_value<M: Module>(
                 }
                 _ => None,
             };
+            // A tuple value the flat kinds cannot describe: its typed helper.
+            let value_drop_fn = value_drop_fn.or_else(|| {
+                let name = kryos_mir::ir::mapval_tuple_drop_name(value);
+                ((map_tuple_value_needs_typed_drop(value) || kryos_mir::ir::map_value_map_needs_typed_drop(value))
+                    && translator.func_ids.contains_key(&name))
+                .then_some(name)
+            });
             if let Some(kinds) = tuple_value_kinds.filter(|_| value_drop_fn.is_none()) {
                 let free_ref =
                     ensure_func_ref_with_args("kryos_map_free_tuple_values", builder, translator, module, 4)?;
@@ -9276,6 +9614,22 @@ fn emit_drop_for_value<M: Module>(
                 let idx = builder.ins().iconst(types::I64, i as i64);
                 let c = builder.ins().call(get_ref, &[val, idx]);
                 let elem = builder.inst_results(c)[0];
+                // An enum / struct element goes through its named drop helper:
+                // a type whose payload or field holds this tuple type again
+                // (`A((bool, E))`) would re-enter this arm forever at codegen time.
+                let named = match ety {
+                    MirType::Enum(n) => Some(n),
+                    MirType::Struct(n) if !translator.copy_structs.contains(n) => Some(n),
+                    _ => None,
+                };
+                if let Some(n) = named {
+                    let dn = format!("__kryos_drop_{n}");
+                    if translator.func_ids.contains_key(&dn) {
+                        let r = ensure_func_ref(&dn, builder, translator, module)?;
+                        builder.ins().call(r, &[elem]);
+                        continue;
+                    }
+                }
                 emit_drop_for_value(elem, ety, builder, translator, module)?;
             }
             let free_ref =
@@ -9411,6 +9765,13 @@ fn emit_drop_for_value<M: Module>(
                             // the real data depth) instead of at Rust compile time.
                             // A tuple payload is a refcounted handle the variant owns
                             // one reference to (same release as the drop helper).
+                            // An element the flat kinds cannot name (an enum, a
+                            // struct, a closure, a nested tuple) takes the typed
+                            // tuple drop, as the `__kryos_drop_<T>` helper does.
+                            if field_needs_typed_drop(field_ty) {
+                                emit_drop_for_value(field_val, field_ty, builder, translator, module)?;
+                                continue;
+                            }
                             if let MirType::Tuple(tes) = *field_ty {
                                 let kv = builder.ins().iconst(types::I64, tuple_release_kinds(tes));
                                 let rel = ensure_void_func_ref(
@@ -9579,11 +9940,19 @@ fn emit_exception_exit_block<M: Module>(
 /// The locals the exception early-return path drops: named, non-parameter,
 /// owned locals of a droppable type (see `emit_exception_cleanup_drops`).
 fn exception_cleanup_locals(translator: &FuncTranslator) -> Vec<(u32, MirType)> {
+    // Round 64 (V64-1): a parameter the function owns (MIR lists it in
+    // `exception_hold_locals`: a struct / enum param shared at entry, an
+    // async body's or spawn wrapper's arguments) is released like a local;
+    // every other param is the caller's.
+    // A param with no `Drop` at all (partly moved out) stays the caller's.
+    let holds = &translator.mir_func.attributes.exception_hold_locals;
+    let dropped = kryos_mir::ir::dropped_local_ids(translator.mir_func);
     let param_ids: std::collections::HashSet<u32> = translator
         .mir_func
         .params
         .iter()
         .map(|p| p.local.0)
+        .filter(|id| !(holds.contains(id) && dropped.contains(id)))
         .collect();
     // LEDGER item 44 exception-path class: a local bound from a shared/
     // borrowed source (an array/map index read, a match-destructure of a
@@ -9606,6 +9975,11 @@ fn exception_cleanup_locals(translator: &FuncTranslator) -> Vec<(u32, MirType)> 
         .chain(translator.mir_func.attributes.mutated_scalar_writeback_pairs.iter().map(|p| p.1))
         .collect();
 
+    // Round 65: a local a `return` moves out is owned until then, like one
+    // the function drops.
+    let mut owned = dropped.clone();
+    owned.extend(kryos_mir::ir::returned_local_ids(translator.mir_func));
+
     // Collect the locals we need to drop: non-parameter, droppable types.
     // @copy structs are excluded: they share field pointers with their source
     // and must not free those fields -- the original owner handles cleanup.
@@ -9624,18 +9998,13 @@ fn exception_cleanup_locals(translator: &FuncTranslator) -> Vec<(u32, MirType)> 
         // exactly once and stay in the set. Worst case of skipping a temp is a
         // bounded leak if it was genuinely owned at an intra-statement throw --
         // memory-safe, unlike the double-free it replaces.
-        .filter(|l| l.name.is_some())
-        .filter(|l| {
-            matches!(
-                l.ty,
-                MirType::Str
-                    | MirType::Function { .. }
-                    | MirType::Struct(_)
-                    | MirType::Array(_, _)
-                    | MirType::Enum(_)
-                    | MirType::Shared(_)
-            )
-        })
+        // Round 63 (V63-2): a `for` loop's iterable hold is the one unnamed
+        // temp kept: it owns a reference until the loop's exit `Drop`, which
+        // zeroes its exc slot, so a throw out of the body releases it once.
+        .filter(|l| l.name.is_some() || translator.mir_func.attributes.exception_hold_locals.contains(&l.id.0))
+        // Round 64: map, tuple and `dyn` locals the function drops (it is
+        // their one owner) are released too (`exception_cleanup_kind`).
+        .filter(|l| kryos_mir::ir::exception_cleanup_kind(&l.ty, owned.contains(&l.id.0)))
         .filter(|l| match &l.ty {
             MirType::Struct(name) => !translator.copy_structs.contains(name),
             _ => true,
@@ -9713,15 +10082,56 @@ fn emit_exception_cleanup_drops<M: Module>(
 /// type-directed drop a local's scope end uses.
 fn field_needs_typed_drop(t: &MirType) -> bool {
     match t {
+        // A map field / payload: the bare `kryos_map_free` frees the entries
+        // buffer only, so every heap key and value leaked whenever the owner
+        // was released through `__kryos_drop_<T>` (an array element, a
+        // `shared` box, a map value); `emit_drop_for_value` frees by kind
+        // (1.4.1 verifier round 5).
+        MirType::Map { .. } => true,
         MirType::Tuple(es) => es.iter().any(|e| {
             !matches!(e, MirType::Str | MirType::Map { .. }) && mir_type_holds_heap(e)
         }),
         MirType::Array(e, _) => {
-            ty_holds_tuple(e) && !kryos_mir::ir::tuple_array_elem_releasable(e)
+            // `[map<..>]` (any row depth): the untyped element free releases
+            // each map's entries buffer only, leaking its keys and values
+            // (1.4.1 verifier round 10, finding 5: a `shared` struct's
+            // `[map]` field).
+            array_holds_map(t)
+                || ty_holds_tuple(e) && !kryos_mir::ir::tuple_array_elem_releasable(e)
                 || matches!(e.as_ref(), MirType::Array(i, _) if ty_holds_tuple(i))
+                // `kryos_array_free_tuples`' flat kinds name no struct / enum /
+                // closure / nested-tuple element: those tuples take the typed drop.
+                || matches!(e.as_ref(), MirType::Tuple(es)
+                    if es.iter().any(|x| matches!(x, MirType::Struct(_) | MirType::Enum(_) | MirType::Tuple(_) | MirType::Function { .. })))
         }
         _ => false,
     }
+}
+
+/// A map tuple value the tuple owns whole (`tuple_array_elem_releasable`, the
+/// predicate MIR's overwrite release uses) with an element
+/// `kryos_map_free_tuple_values`' flat kinds cannot release (they name str /
+/// array / map only; a closure was even given an array kind): released
+/// through `__kryos_mapval_tdrop_<T>`. The flat kinds free an array / map
+/// element shallowly (its own strings leaked), and an all-scalar tuple has no
+/// kind at all (the tuple handle leaked), so only tuples of `str` beside
+/// scalars keep the flat path (1.4.1).
+fn map_tuple_value_needs_typed_drop(t: &MirType) -> bool {
+    let MirType::Tuple(es) = t else { return false };
+    let flat = es.iter().any(|e| matches!(e, MirType::Str))
+        && es.iter().all(|e| {
+            !matches!(
+                e,
+                MirType::Array(_, _)
+                    | MirType::Map { .. }
+                    | MirType::Struct(_)
+                    | MirType::Enum(_)
+                    | MirType::Tuple(_)
+                    | MirType::Function { .. }
+                    | MirType::Shared(_)
+            )
+        });
+    kryos_mir::ir::tuple_array_elem_releasable(t) && !flat
 }
 
 fn mir_type_holds_heap(t: &MirType) -> bool {
@@ -9768,6 +10178,14 @@ fn ty_holds_tuple(t: &MirType) -> bool {
 /// drop function for an array whose element is itself an array, or None when
 /// the element is not one or ends in something the chain cannot release (a
 /// tuple), which keeps the one-level release.
+/// `[map<..>]`, `[[map<..>]]`, ...: an array whose leaf elements are maps.
+fn array_holds_map(t: &MirType) -> bool {
+    match t {
+        MirType::Array(e, _) => matches!(e.as_ref(), MirType::Map { .. }) || array_holds_map(e),
+        _ => false,
+    }
+}
+
 fn array_free_chain(
     elem: &MirType,
     func_ids: &HashMap<String, FuncId>,

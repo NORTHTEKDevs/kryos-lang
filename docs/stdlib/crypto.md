@@ -75,6 +75,8 @@ Return `n` cryptographically random bytes as a raw pointer. Sourced from the OS 
 
 **Note:** The return type is `ptr`. For most use cases, prefer `random_hex` (returns a hex string) or `random_int` (returns a typed integer).
 
+**Ownership:** the returned block belongs to the caller, who releases it with `free_bytes(p, n)` (which needs `ffi`). The same holds for the 32 bytes of `sha256_raw` and the 64 bytes of `sha512_raw`. Every other function in this module frees its own scratch buffer.
+
 ---
 
 ### random_hex

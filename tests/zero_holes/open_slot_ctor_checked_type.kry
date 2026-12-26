@@ -1,0 +1,126 @@
+// expect-out: 230 | 230 | 230 | 230 | 230 | 230 | 230 | 230
+// 1.4.1 verifier round 52 (V52-1..4): the checker's type, open Ok/Err/None/variant slots
+// defaulted to the MIR's i64 slot, for tuple literals and generic-body lets (LLVM printed 0,
+// crashed, or JIT/Cranelift hit an ICE). Each line is sum(n + len(s)) over 20 values.
+use std::option::{Option, Some, None}
+use std::result::{Result, Ok, Err}
+
+struct P {
+    s: str,
+    n: i64,
+}
+
+struct OA<T> {
+    xs: [T],
+}
+
+enum GE<T> {
+    A(OA<T>),
+    Z(i64),
+}
+
+enum GE2<T, U> {
+    A(T),
+    B(U),
+}
+
+fn pv(p: P) -> i64 {
+    return p.n + len(p.s)
+}
+
+fn ov(o: Option<P>) -> i64 {
+    return match o {
+        Some(q) => pv(q),
+        None() => 0,
+    }
+}
+
+fn g_ok<T>(v: T) -> T {
+    let (a, b) = (Ok(v), 1)
+    return match a {
+        Ok(x) => x,
+        Err(_) => v,
+    }
+}
+
+fn g_plain<T>(v: T) -> T {
+    let a = Ok(v)
+    return match a {
+        Ok(x) => x,
+        Err(_) => v,
+    }
+}
+
+fn c_ok(v: P) -> P {
+    let (a, b) = (Ok(v), 1)
+    return match a {
+        Ok(x) => x,
+        Err(_) => v,
+    }
+}
+
+fn c_err(v: P) -> P {
+    let (a, b) = (Err(v), 1)
+    return match a {
+        Ok(_) => v,
+        Err(x) => x,
+    }
+}
+
+fn g_enum<T>(v: T) -> T {
+    let e = GE.A(OA { xs: [v] })
+    let mut o = OA { xs: [] }
+    o = match e {
+        GE.A(x) => x,
+        GE.Z(_) => o,
+    }
+    return o.xs[0]
+}
+
+fn g_gen<T>(v: T) -> T {
+    let e = GE.A(OA { xs: [v] })
+    return match e {
+        GE.A(x) => x.xs[0],
+        GE.Z(_) => v,
+    }
+}
+
+fn optopt(p: P) -> i64 {
+    let (o, q) = (Some(None()), p)
+    let inner: i64 = match o {
+        Some(x) => ov(x),
+        None() => 100,
+    }
+    return inner + pv(q)
+}
+
+fn ge(p: P) -> i64 {
+    let (e, k) = (GE2.A(p), 1)
+    let v: i64 = match e {
+        GE2.A(x) => pv(x),
+        GE2.B(z) => z,
+    }
+    return v + k - 1
+}
+
+fn mk(i: i64) -> P {
+    return P { s: "p" + to_string(i % 10), n: i }
+}
+fn main() {
+    let mut t = [0, 0, 0, 0, 0, 0, 0, 0]
+    let mut i = 0
+    while i < 20 {
+        t[0] = t[0] + pv(g_ok(mk(i)))
+        t[1] = t[1] + pv(g_plain(mk(i)))
+        t[2] = t[2] + pv(c_ok(mk(i)))
+        t[3] = t[3] + pv(c_err(mk(i)))
+        t[4] = t[4] + pv(g_enum(mk(i)))
+        t[5] = t[5] + pv(g_gen(mk(i)))
+        t[6] = t[6] + optopt(mk(i))
+        t[7] = t[7] + ge(mk(i))
+        i = i + 1
+    }
+    for v in t {
+        println(v)
+    }
+}

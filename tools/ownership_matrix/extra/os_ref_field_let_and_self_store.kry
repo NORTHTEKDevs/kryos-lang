@@ -1,0 +1,52 @@
+// 1.4.1 verifier round 28 (findings 2 and 3): `let s = r.s` through `r: &P` bound
+// the retained field read as a non-owning alias (one string leaked per call; the
+// `(*r).s` spelling did not leak), and `*r = *r` through `&mut [T]` (any element
+// type: str, struct, tuple, nested array) released the old array only when it was
+// a different handle, so the reference the read took leaked the whole array.
+struct P { s: str, n: i64 }
+
+fn k(r: &P) -> i64 {
+    let s = r.s
+    return len(s)
+}
+
+fn same_t(r: &mut [(str, i64)]) {
+    *r = *r
+}
+
+fn same_p(r: &mut [P]) {
+    *r = *r
+}
+
+fn same_s(r: &mut [str]) {
+    *r = *r
+}
+
+fn same_a(r: &mut [[i64]]) {
+    *r = *r
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        let p = P { s: "ab" + to_string(i % 10), n: i }
+        let mut xs = [("x" + to_string(i % 10), 1), ("y", 2)]
+        let mut ps = [P { s: "p" + to_string(i % 10), n: 1 }]
+        let mut ss = ["s" + to_string(i % 10)]
+        let mut aa = [[i % 5, 1], [2]]
+        tot = tot + k(&p)
+        same_t(&mut xs)
+        same_p(&mut ps)
+        same_s(&mut ss)
+        same_a(&mut aa)
+        tot = tot + len(xs[0].0) + len(ps[0].s) + len(ss[0]) + aa[0][0] + len(xs)
+        i = i + 1
+    }
+    println(tot)
+}

@@ -1,0 +1,69 @@
+// Leak row (1.4.1 verifier round 8, findings 3/4): a direct `spawn f(..)` whose arguments
+// were not all names or literals (`a.b`, `xs[0]`, `mk(s)`, `a.xs`, `arrs[0]`, `m["k"]`, an
+// enum literal) took the raw Spawn path: the thread's copy of every heap argument leaked on
+// all three backends, and on LLVM an enum-literal argument arrived as a garbage value.
+struct A {
+    b: str,
+    xs: [str],
+}
+enum E {
+    X(str),
+    Y(i64),
+}
+fn mk(s: str) -> str {
+    return "m" + s
+}
+fn ws(ch: i64, x: str) {
+    send(ch, len(x))
+}
+fn wa(ch: i64, xs: [str]) {
+    send(ch, len(xs) + len(xs[0]))
+}
+fn wst(ch: i64, a: A) {
+    send(ch, len(a.b) + len(a.xs))
+}
+fn we(ch: i64, e: E) {
+    match e {
+        E.X(s) => { send(ch, len(s)) }
+        E.Y(v) => { send(ch, v) }
+    }
+}
+fn run(s: str) -> i64 {
+    let ch = chan()
+    let a = A { b: "b" + s, xs: ["c" + s] }
+    let xs = ["x" + s, "y"]
+    let arrs = [A { b: "d" + s, xs: ["e"] }]
+    let mut m: map<str, [str]> = {}
+    m["k"] = ["v" + s]
+    spawn ws(ch, a.b)
+    spawn ws(ch, xs[0])
+    spawn ws(ch, mk(s))
+    spawn wa(ch, a.xs)
+    spawn wst(ch, arrs[0])
+    spawn wa(ch, arrs[0].xs)
+    spawn ws(ch, xs[0] + mk(s))
+    spawn wa(ch, m["k"])
+    spawn we(ch, E.X("hello" + s))
+    spawn we(ch, E.Y(7))
+    let mut acc = 0
+    let mut j = 0
+    while j < 10 {
+        acc = acc + recv(ch)
+        j = j + 1
+    }
+    return acc + len(a.b) + len(xs) + len(arrs) + len(m)
+}
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < iters {
+        acc = acc + run(to_string(i % 10))
+        i = i + 1
+    }
+    println(acc)
+}

@@ -1,0 +1,16 @@
+// expect-out: 1 | 1
+// 1.4.1 loud_self_default_llvm_build: `Self` in a generic impl method is the instantiation.
+trait Sz {
+    fn sz(self) -> i64 {
+        let s: Self = self
+        return 1
+    }
+}
+struct Box<T> { v: T }
+impl<T> Sz for Box<T> {}
+fn main() {
+    let b = Box { v: "x" }
+    println(b.sz())
+    let c = Box { v: 5 }
+    println(c.sz())
+}

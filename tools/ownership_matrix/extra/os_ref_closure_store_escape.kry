@@ -1,0 +1,51 @@
+// 1.4.1 verifier round 30 (finding 2): a callee that stores a closure
+// parameter through `&mut fn(..)` AND returns it (`*r = g; return g`), puts it
+// in a returned struct, captures it in a returned closure, or stores it on a
+// branch only, leaked the closure and its captured string on every call: the
+// caller's release was removed as if the parameter escaped without a
+// reference of its own. (The struct field is not called: a call through a
+// closure read from a field needs every capability, a fail-closed ruling.)
+struct H { f: fn(i64) -> i64 }
+
+fn ret(r: &mut fn(i64) -> i64, g: fn(i64) -> i64) -> fn(i64) -> i64 {
+    *r = g
+    return g
+}
+fn in_struct(r: &mut fn(i64) -> i64, g: fn(i64) -> i64) -> H {
+    *r = g
+    return H { f: g }
+}
+fn captured(r: &mut fn(i64) -> i64, g: fn(i64) -> i64) -> fn(i64) -> i64 {
+    *r = g
+    return fn(x: i64) -> i64 { return g(x) + 1 }
+}
+fn on_branch(r: &mut fn(i64) -> i64, g: fn(i64) -> i64, b: bool) -> fn(i64) -> i64 {
+    if b { *r = g }
+    return g
+}
+
+fn main() {
+    let a = args()
+    let mut it = 200
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        let s = "c" + to_string(i % 10)
+        let d = "d" + to_string(i % 10) + "dd"
+        let mut f = fn(x: i64) -> i64 { return x + len(s) }
+        let g = fn(x: i64) -> i64 { return x * 2 + len(d) }
+        let k = ret(&mut f, g)
+        tot = tot + f(1) + k(1) + g(1)
+        let h = in_struct(&mut f, g)
+        tot = tot + 2
+        let c = captured(&mut f, g)
+        tot = tot + c(3)
+        let e = on_branch(&mut f, g, i % 2 == 0)
+        tot = tot + e(4) + f(5)
+        i = i + 1
+    }
+    println(tot)
+}

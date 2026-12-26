@@ -1,0 +1,63 @@
+// expect-out: [I42] | [I42][I42] | [Shi][Shi] | {I7} | I5 | Sok
+// 1.4.1 verifier round 2 finding 6: a trait method on a builtin type (`impl Sh for i64`,
+// `impl Sh for str`) reached through a type parameter stayed an unresolved bare `sh` call:
+// the instantiation at T = i64 (same name as the erased placeholder) or T = str got the
+// erased-copy panic stub, and a generic fn `g<T: Sh>` failed to link.
+trait Sh {
+    fn sh(self) -> str
+}
+
+trait Desc {
+    fn desc(self) -> str
+    fn twice(self) -> str {
+        return self.desc() + self.desc()
+    }
+}
+
+impl Sh for i64 {
+    fn sh(self) -> str {
+        return "I" + to_string(self)
+    }
+}
+
+impl Sh for str {
+    fn sh(self) -> str {
+        return "S" + self
+    }
+}
+
+struct Bx<T> {
+    v: T,
+}
+
+impl<T: Sh> Desc for Bx<T> {
+    fn desc(self) -> str {
+        return "[" + self.v.sh() + "]"
+    }
+}
+
+struct Cx<T> {
+    v: T,
+}
+
+impl<T: Sh> Cx<T> {
+    fn show(self) -> str {
+        return "{" + self.v.sh() + "}"
+    }
+}
+
+fn g<T: Sh>(x: T) -> str {
+    return x.sh()
+}
+
+fn main() {
+    let p = Bx { v: 42 }
+    println(p.desc())
+    println(p.twice())
+    let q = Bx { v: "hi" }
+    println(q.twice())
+    let c = Cx { v: 7 }
+    println(c.show())
+    println(g(5))
+    println(g("ok"))
+}

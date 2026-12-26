@@ -1,0 +1,41 @@
+// 1.4.1 swv: f64 map keys 0.0 and -0.0 are one key (IEEE 0.0 == -0.0); 1.4.0 compared the bit patterns.
+// expect-out: 1 | 2 | true | true | 0 | 1 | 7 | 0 | 1 | 1 | 3 | 1 | 1
+struct K { m: map<f64, i64> }
+fn neg_zero() -> f64 { return 0.0 * (0.0 - 1.0) }
+fn put<T>(m: map<f64, T>, k: f64, v: T) { m[k] = v }
+fn main() {
+    let z = 0.0
+    let nz = neg_zero()
+    let mut m: map<f64, i64> = {}
+    m[z] = 1
+    m[nz] = 2
+    println(len(m))
+    println(m[z])
+    println(contains(m, nz))
+    println(contains(m, -0.0))
+    map_delete(m, nz)
+    println(len(m))
+    let mut m2: map<f64, i64> = {}
+    m2[-0.0] = 7
+    println(len(m2))
+    println(m2[0.0])
+    let ks = map_keys(m2)
+    println(ks[0])
+    let lit: map<f64, i64> = {0.0: 1, -0.0: 2}
+    println(len(lit))
+    let mut k = K { m: {} }
+    k.m[nz] = 1
+    k.m[z] = 3
+    println(len(k.m))
+    println(k.m[nz])
+    let mut g: map<f64, str> = {}
+    put(g, z, "a")
+    put(g, nz, "b")
+    println(len(g))
+    let mut big: map<f64, i64> = {}
+    for i in 0..100000 {
+        big[nz] = i
+        big[z] = i
+    }
+    println(len(big))
+}

@@ -1,0 +1,59 @@
+// 1.4.1 verifier round 48 (V48-2): a match subject that is a block whose
+// value is its own generic local (`match { let e: E<Q> = ..  e } { .. }`) is
+// bound to a synthesized `let` that has no exported type, so it was typed as
+// the template `E`: the payload read erased to i64 (LLVM failed to build,
+// "extractvalue operand must be aggregate type") and JIT / Cranelift leaked
+// the payload once per match. The subject now takes the local's instance type.
+// expect-out: 3 m3 | 0 | 5 m5 | n7
+use std::option::{Option, Some, None}
+
+struct Q {
+    s: str,
+    xs: [i64],
+}
+
+enum E<T> {
+    A(T),
+    B(str),
+}
+
+fn mk(i: i64) -> Q {
+    return Q { s: "m" + to_string(i), xs: [i, 1] }
+}
+
+fn subj(i: i64) -> str {
+    return match {
+        let e: E<Q> = if i > 0 { E.A(mk(i)) } else { E.B("x") }
+        e
+    } {
+        E.A(q) => to_string(q.xs[0]) + " " + q.s,
+        E.B(s) => "0",
+    }
+}
+
+fn osubj(i: i64) -> str {
+    return match {
+        let o: Option<Q> = Some(mk(i))
+        o
+    } {
+        Some(q) => to_string(q.xs[0]) + " " + q.s,
+        None() => "none",
+    }
+}
+
+fn psubj(i: i64) -> str {
+    return match {
+        let e: E<str> = E.A("n" + to_string(i))
+        e
+    } {
+        E.A(s) => s,
+        E.B(s) => s,
+    }
+}
+
+fn main() {
+    println(subj(3))
+    println(subj(0))
+    println(osubj(5))
+    println(psubj(7))
+}

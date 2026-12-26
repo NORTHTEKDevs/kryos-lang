@@ -100,9 +100,15 @@ pub fn check_source(source: &str, file_uri: &str) -> (Vec<Value>, kryos_errors::
     // The elaborating entry point rewrites the builtin method calls it accepts
     // into the ordinary calls they mean, so the ownership and capability passes
     // below judge exactly what the driver pipeline does.
-    all_diags.extend(kryos_types::type_check_elaborated(&mut module).0);
+    let receivers = kryos_types::type_check_elaborated_receivers(&mut module);
+    all_diags.extend(receivers.0);
+    let receivers = receivers.3;
     all_diags.extend(kryos_ownership::analyze_ownership(&module).errors);
-    all_diags.extend(kryos_capabilities::check_capabilities(&module, false));
+    all_diags.extend(kryos_types::check_capabilities_qualified(
+        &module,
+        &receivers,
+        kryos_capabilities::CapabilityMode::Permissive,
+    ));
     // Surface functions that --strict-capabilities would reject (unannotated
     // functions that use capability-gated builtins) as warnings.
     all_diags.extend(crate::cap_surface::strict_mode_warnings(&module));

@@ -1,0 +1,42 @@
+// 1.4.1 verifier round 37 (V37-2): a lambda inside a match arm testing a
+// variant sees the arm's variant mask, so a module-level `let` named like the
+// variant does not replace it there (it passed 78 as a `Color`: segfault).
+// expect-out: red | red | 78
+// free-diag: 1
+
+enum Color {
+    Red,
+    Blue,
+}
+
+fn name(c: Color) -> str {
+    match c {
+        Color.Red => return "red",
+        Color.Blue => return "blue",
+    }
+}
+
+let Red = 78
+
+fn b(c: Color) -> str {
+    return match c {
+        Red => {
+            let f = || name(Red)
+            f()
+        },
+        _ => "o",
+    }
+}
+
+fn b2(c: Color) -> str {
+    return match c {
+        Red => (|| name(Red))(),
+        _ => "o",
+    }
+}
+
+fn main() {
+    println(b(Color.Red))
+    println(b2(Color.Red))
+    println(to_string(Red))
+}

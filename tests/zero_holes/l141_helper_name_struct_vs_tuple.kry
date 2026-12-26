@@ -1,0 +1,19 @@
+// expect-out: true false
+// 1.4.1 verifier round 21: a struct named `tuple_2_str_str` got the `==`
+// helper `__kryos_eq_tuple_2_str_str`, the name of the `(str, str)` tuple
+// helper, so comparing two tuples ran the struct's body (`true` for
+// ("a1", "b") == ("a1", "c")).
+struct tuple_2_str_str { n: i64, m: i64 }
+fn first(i: i64) -> bool {
+    let p = tuple_2_str_str { n: i, m: 2 }
+    let q = tuple_2_str_str { n: i, m: 2 }
+    return p == q
+}
+fn second(i: i64) -> bool {
+    let p = ("a" + to_string(i), "b")
+    let q = ("a" + to_string(i), "c")
+    return p == q
+}
+fn main() {
+    println(to_string(first(1)) + " " + to_string(second(1)))
+}

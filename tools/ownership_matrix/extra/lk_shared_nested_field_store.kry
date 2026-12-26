@@ -1,0 +1,88 @@
+// 1.4.1 verifier round 10 finding 9: a nested store through a `shared` handle
+// (`sh.inn.t = v`, `sh.mid.inn = v`, `o.sh.inn.t = v`, `hs[0].inn.t = v`) wrote the updated
+// field into the arc header (Cranelift/JIT segfault, LLVM wrong value + leaked arc). It now
+// writes through the handle like the direct `sh.inn = v` store.
+struct In {
+    t: str,
+    n: i64,
+}
+struct Mid {
+    inn: In,
+    k: i64,
+}
+struct B {
+    mid: Mid,
+    inn: In,
+}
+struct O {
+    sh: shared B,
+    z: i64,
+}
+fn chk(a: str, b: str) -> i64 {
+    if a == b {
+        return 1
+    }
+    return 1000000
+}
+fn mkb(s: str) -> B {
+    return B { mid: Mid { inn: In { t: "j" + s, n: 1 }, k: 2 }, inn: In { t: "i" + s, n: 3 } }
+}
+fn setp(sh: shared B, s: str) {
+    sh.inn.t = "p" + s
+}
+fn run(mode: i64, s: str) -> i64 {
+    if mode == 1 {
+        let sh: shared B = shared(mkb(s))
+        sh.mid.inn.t = "d" + s
+        return chk(sh.mid.inn.t, "d" + s)
+    } elif mode == 2 {
+        let sh: shared B = shared(mkb(s))
+        setp(sh, s)
+        return chk(sh.inn.t, "p" + s)
+    } elif mode == 3 {
+        let o = O { sh: shared(mkb(s)), z: 1 }
+        o.sh.inn.t = "o" + s
+        return chk(o.sh.inn.t, "o" + s)
+    } elif mode == 4 {
+        let o = O { sh: shared(mkb(s)), z: 1 }
+        o.sh.inn = In { t: "q" + s, n: 9 }
+        return chk(o.sh.inn.t, "q" + s)
+    } elif mode == 5 {
+        let hs: [shared B] = [shared(mkb(s))]
+        hs[0].inn.t = "h" + s
+        return chk(hs[0].inn.t, "h" + s)
+    } elif mode == 6 {
+        let sh: shared B = shared(mkb(s))
+        sh.mid.inn.n = 42
+        sh.mid.k = 7
+        if sh.mid.inn.n + sh.mid.k == 49 {
+            return chk(sh.mid.inn.t, "j" + s)
+        }
+        return 1000000
+    } elif mode == 7 {
+        let sh: shared B = shared(mkb(s))
+        let f = || {
+            sh.inn.t = "c" + s
+        }
+        f()
+        return chk(sh.inn.t, "c" + s)
+    }
+    return 0
+}
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        let mut m = 1
+        while m <= 7 {
+            acc = acc + run(m, s)
+            m = m + 1
+        }
+        i = i + 1
+    }
+    println(acc)
+}

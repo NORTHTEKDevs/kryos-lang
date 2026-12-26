@@ -1,0 +1,31 @@
+// expect-check: E0110
+// Verifier round 29 (finding 7): the round-28 `&mut` exclusivity check was
+// bypassed by binding one of the borrows first: `let r = &mut p; f(&p, r)` and
+// `let r = &p; f(r, &mut p)` compiled, and the shared reference saw the store
+// made through the exclusive one. A reference variable argument now counts as a
+// borrow of what it points at.
+struct P {
+    n: i64
+}
+
+fn f(a: &P, b: &mut P) -> i64 {
+    *b = P { n: 5 }
+    return (*a).n
+}
+
+fn g(a: &mut P, b: &P) -> i64 {
+    *a = P { n: 7 }
+    return (*b).n
+}
+
+fn main() {
+    let mut p = P { n: 1 }
+    let r = &mut p
+    println(to_string(f(&p, r)))
+}
+
+fn other() -> i64 {
+    let mut q = P { n: 1 }
+    let s = &q
+    return g(&mut q, s)
+}

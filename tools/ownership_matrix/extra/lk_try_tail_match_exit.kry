@@ -1,0 +1,76 @@
+// 1.4.1 verifier round 14: a `match` that is the LAST statement of a `try`
+// body pushed no statement frame, so a `throw` or `return` in its arms left
+// its temporaries (`id(p.t)`'s field read) unreleased.
+use std::option::{Option, Some, None}
+
+struct P {
+    t: str,
+}
+
+fn olen(s: str) -> Option<i64> {
+    if len(s) > 1 {
+        return Some(len(s))
+    }
+    return None()
+}
+
+fn id(v: str) -> str {
+    return v
+}
+
+fn gid<T>(v: T) -> T {
+    return v
+}
+
+fn w_throw(s: str) -> i64 {
+    try {
+        let p = P { t: "t" + s }
+        match olen(id(p.t)) {
+            Some(n) => { throw "n" }
+            None() => { return 0 }
+        }
+    } catch e {
+        return len(e)
+    }
+    return 0
+}
+
+fn w_generic(s: str) -> i64 {
+    try {
+        let p = P { t: "g" + s }
+        match olen(gid(p.t)) {
+            Some(n) => { throw "nn" }
+            None() => { return 0 }
+        }
+    } catch e {
+        return len(e)
+    }
+    return 0
+}
+
+fn w_return(s: str) -> i64 {
+    let p = P { t: "r" + s }
+    try {
+        match olen(id(p.t + "!")) {
+            Some(n) => { return n }
+            None() => { return 0 }
+        }
+    } catch e {
+        return len(e)
+    }
+    return 0
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        acc = acc + w_throw(s) + w_generic(s) + w_return(s)
+        i = i + 1
+    }
+    println(to_string(acc))
+}

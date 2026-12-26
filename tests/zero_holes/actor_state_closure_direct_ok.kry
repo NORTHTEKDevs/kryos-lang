@@ -1,0 +1,33 @@
+// 1.4.1 verifier round 39 (V39-2 control): a closure that uses the actor's
+// state and is only called on the handler's own thread (directly, through a
+// parameter that is only called, or by an iterator helper) stays legal.
+// expect-out: 623
+
+use std::iter::{for_each}
+
+fn twice(g: fn()) {
+    g()
+    g()
+}
+
+actor A {
+    cnt: i64
+
+    fn go(self, reply: i64) {
+        let f = || {
+            cnt = cnt + 1
+        }
+        f()
+        twice(f)
+        twice(|| { self.cnt = self.cnt + 10 })
+        for_each([1, 2, 3], |x: i64| { cnt = cnt + x * 100 })
+        send(reply, cnt)
+    }
+}
+
+fn main() {
+    let a = A()
+    let ch = chan()
+    a.go(ch)
+    println(to_string(recv(ch)))
+}

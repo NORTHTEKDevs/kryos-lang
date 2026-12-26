@@ -1,0 +1,39 @@
+// 1.4.1 verifier round 37 (V37-1): an interpolated string as a match-arm
+// body. The variant mask of the arm must cover the names inside the braces,
+// so `Red` there is the variant, not the same-named parameter.
+// expect-out: other | aredb | o | Red
+// free-diag: 1
+
+enum Color {
+    Red,
+    Blue,
+}
+
+fn name(c: Color) -> str {
+    match c {
+        Red => return "red",
+        Blue => return "blue",
+    }
+}
+
+fn code(c: Color, Red: i64) -> str {
+    match c {
+        Red => return "a{name(Red)}b",
+        _ => return "other",
+    }
+}
+
+fn code2(c: Color, Red: i64) -> str {
+    let s = match c {
+        Red => "{Red}",
+        _ => "o",
+    }
+    return s
+}
+
+fn main() {
+    println(code(Color.Blue, 50))
+    println(code(Color.Red, 50))
+    println(code2(Color.Blue, 50))
+    println(code2(Color.Red, 50))
+}

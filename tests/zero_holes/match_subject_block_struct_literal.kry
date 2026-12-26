@@ -1,0 +1,32 @@
+// expect-out: 1 | 8 | 3
+// 1.4.1 verifier round 49 (V49-8): a struct literal inside a block in a
+// `match` / `if` / `while` head is unambiguous again (the head's
+// no-struct-literal rule stops at the block's `{`). It was E0102 on `Bx`.
+struct Bx {
+    v: i64,
+}
+
+fn main() {
+    let r = match {
+        let b = Bx { v: 7 }
+        b.v
+    } {
+        7 => 1,
+        _ => 0,
+    }
+    println(r)
+    if {
+        let c = Bx { v: 8 }
+        c.v > 0
+    } {
+        println(8)
+    }
+    let mut n = 0
+    while {
+        let d = Bx { v: 3 }
+        n < d.v
+    } {
+        n = n + 1
+    }
+    println(n)
+}

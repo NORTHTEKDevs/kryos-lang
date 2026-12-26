@@ -1,0 +1,105 @@
+// 1.4.1 verifier round 12: a match on a chain rooted at a call that goes
+// through an index (`match mkr(s).es[0]`, `match mks(s)[0].p.o`,
+// `if let .. = mkr(s).es[0]`, a `dyn` receiver's `d.make(s)[0].p.o`) leaked
+// the whole call result when an arm returned.
+use std::option::{Option, Some, None}
+
+struct In {
+    t: str,
+    xs: [str],
+}
+
+enum E {
+    A(str),
+    C(In, str),
+}
+
+struct P {
+    o: Option<In>,
+}
+
+struct R {
+    p: P,
+    es: [E],
+}
+
+trait Maker {
+    fn make(self, s: str) -> [R]
+}
+
+struct Mz {
+    tag: str,
+}
+
+impl Maker for Mz {
+    fn make(self, s: str) -> [R] {
+        return [mkr(self.tag + s)]
+    }
+}
+
+fn mkr(s: str) -> R {
+    return R { p: P { o: Some(In { t: "o" + s, xs: ["ox" + s] }) }, es: [E.C(In { t: "c" + s, xs: ["cx" + s] }, "d" + s)] }
+}
+
+fn mks(s: str) -> [R] {
+    return [mkr(s), mkr(s + "b")]
+}
+
+fn m1(s: str) -> str {
+    match mkr(s).es[0] {
+        E.C(i, d) => {
+            return i.t + d
+        }
+        _ => {
+            return "?"
+        }
+    }
+    return "z"
+}
+
+fn m3(s: str) -> In {
+    match mks(s)[0].p.o {
+        Some(i) => {
+            return i
+        }
+        None() => {
+            return In { t: "", xs: [] }
+        }
+    }
+    return In { t: "z", xs: [] }
+}
+
+fn m5(s: str) -> str {
+    if let E.C(i, d) = mkr(s).es[0] {
+        return d + i.xs[0]
+    }
+    return "?"
+}
+
+fn m8(d: dyn Maker, s: str) -> In {
+    match d.make(s)[0].p.o {
+        Some(i) => {
+            return i
+        }
+        None() => {
+            return In { t: "", xs: [] }
+        }
+    }
+    return In { t: "z", xs: [] }
+}
+
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let d: dyn Maker = Mz { tag: "z" }
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        let r3 = m3(s)
+        let r8 = m8(d, s)
+        acc = acc + len(m1(s)) + len(m5(s)) + len(r3.t) + len(r3.xs[0]) + len(r8.t) + len(r8.xs[0])
+        i = i + 1
+    }
+    println(to_string(acc))
+}

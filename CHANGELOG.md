@@ -6,6 +6,1136 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-25
+
+1.4.1 fixes every known issue of the 1.4.0 public preview: the silent wrong
+values, the leaks and the valid programs that failed loudly. It also fixes
+every bug found by the 66 adversarial verifier rounds that followed. Round 62
+came back clean. On 2026-12-25 the project chose to ship after round 66
+instead of waiting for two consecutive clean rounds. 1.5 replaces the split
+ownership lowering with one ownership pass and a static checker, and every
+regression pin of the 66 rounds stays in the test suite. Two behaviours stay
+by design (`tests/known_failures/`): the stack guard on a 1,000,000-deep
+recursive enum `==` / `to_string`, and an actor living until `main` returns.
+
+### Changed
+
+- LLVM `fib(40)` (1.6x to 1.7x Rust's default release build since 1.4) was
+  re-measured. Rust with overflow checks on (`-C overflow-checks=on`) takes the
+  same time as Kryos (0.38-0.40s vs 0.38-0.40s). The gap is the cost of the 1.4
+  overflow trap, which stops LLVM's accumulator rewrite, and the trap stays.
+  The opt-out is faster now: on LLVM a 64-bit `wrapping_add` / `wrapping_sub` /
+  `wrapping_mul` is the plain instruction, not a runtime call. fib written with
+  them went from 1.7s to 0.25s, level with Rust. See `benchmarks/RESULTS.md`
+  and `tests/zero_holes/l141_wrapping64.kry`.
+- `tests/known_failures/swv_map_alias.kry` is no longer listed as a defect:
+  a map shared by `let mut m2 = m` (a write through `m2` is seen through `m`)
+  is the behaviour the language reference documents (section 7.2, "Map
+  values are not covered by the copy rule."). It is pinned on all three
+  backends by `tests/zero_holes/swv_map_alias_shared.kry`.
+
+### Fixed
+
+- The stdlib frees its raw scratch buffers on every path: `std::crypto`
+  (`sha256`, `sha512`, `random_hex`, `random_int`, `random_bool`,
+  `uuid_v4`), `std::process` (`env_get`, `env_get_or`, `env_has`), the
+  `std::os` environment reads, `db.col_text`, `std::fmt` replace and
+  `term.read_key` (10 calls each left 180 raw buffers live; now 0).
+  `StringBuilder` holds its runtime buffer handle directly (no 8-byte cell
+  per builder); `build()` still empties it. `TcpStream.read(0)` and
+  `TlsStream.read_chunk(0)` return `""`. `KRYOS_ALLOC_STATS=1` reports a
+  `raw` line for `alloc`/`free_bytes`, pinned by
+  `tests/mem_raw_alloc_gate.sh`. `sha256_raw`, `sha512_raw` and
+  `random_bytes` return a caller-owned buffer (documented).
+- Verifier round 8: a `@copy` struct is a value again where a callee writes it.
+  A method writing `self`, a function or a closure writing a `@copy` parameter's
+  array field (`self.xs[0] = v`, `c.xs = push(c.xs, v)`) changed the caller's
+  value in the 1.4.1 previews; the written parameter is now the callee's deep
+  copy, as in 1.4.0. A map literal's values (`{"x": e}`) are the literal's own
+  copies (later writes to `e` showed through on JIT / Cranelift, and LLVM
+  disagreed). Pinned by `tests/zero_holes/r141_copy_value_independent.kry`.
+- Verifier round 8, `spawn`: a direct `spawn f(..)` whose arguments are not all
+  names or literals (`a.b`, `xs[0]`, `mk(s)`, `m["k"]`, `E.X("s")`) no longer
+  leaks them, and on LLVM an enum-literal argument no longer arrives as a
+  garbage value (a crash when read in a loop). Pinned by `lk_spawn_complex_args`
+  and `tests/zero_holes/r141_spawn_enum_literal_arg.kry`.
+- Verifier round 8, maps: a lookup through a map value that is itself a map or
+  array (`mm["a"]["p"]`, `am["k"][0]["p"]`, `xs[0]["t"]`, `mk()["a"]["p"]`) no
+  longer leaks the inner value; storing `[]` or `{}` into a slot of nested
+  containers (`[[str]]`, `[map<str, str>]`) releases the whole old value, not
+  just its first level; and `m = put(m, ..)` with a function that returns its
+  own map parameter no longer leaks the map. Pinned by `lk_map_overwrite_call`
+  and `lk_map_nested_temp_read`.
+- Verifier round 9: a struct or enum value read through a nested map held only
+  by a call result (`mk()["a"]["p"]`, `match mk()["a"]["e"]`, `mka()[0]["p"]`)
+  is valid and the inner map is released once. A round-8 preview freed the
+  inner map before the value was used (wrong values, a panic, a double free);
+  1.4.0 leaked it. Pinned by `lk_map_temp_struct_read` and
+  `tests/zero_holes/r141_nested_temp_struct_read.kry`.
+- Verifier round 9, leaks: `to_string(t)` on a `str` (bound, returned, stored or
+  reassigned as `u = "{u}"`), `let x = sh.xs` from a `shared` struct, a struct
+  literal field taken from an element or map value (`H { m: a[0] }`), an
+  element overwrite with an empty literal inside a tuple (`a[0] = ("", [])`),
+  and an element overwrite of an array of maps a closure has captured (`kryos
+  run` and debug builds) no longer leak. Pinned by `lk_to_string_str`,
+  `lk_shared_field_read`, `lk_struct_map_field_read` and
+  `lk_elem_overwrite_tuple_capture`.
+- Verifier round 10: a struct read out of a call result's element or map value
+  and assigned to an existing variable or a global (`q = mk(s)["p"].q`,
+  `q = mka(s)[0].q`) keeps its value. A round-9 preview freed it with the
+  temporary (wrong values on release builds, a double free on `kryos run`), and
+  1.4.0 had the same fault for the array form. An `elif` condition that builds a
+  heap value (`elif q.ys[1] != "z"`, `elif len(mk(s)) > 0`) no longer leaks it on
+  every evaluation. Pinned by `lk_assign_field_of_temp_index` and
+  `lk_elif_cond_temps`.
+- Verifier round 10, batch B: a nested field store through a `shared` handle
+  (`sh.inn.t = v`, `sh.mid.inn = v`, `o.sh.inn.t = v`, `hs[0].inn.t = v`) writes
+  the field; it wrote into the handle's header instead (a crash on `kryos run`
+  and debug builds, a wrong value and a leaked handle on release builds).
+  Overwriting a struct field of a `shared` struct (`sh.inn = In { .. }`) releases
+  the old value. A reassignment whose new value is the old string with a
+  reference of its own (`G = "{G}"`, `u = v` after `let v = to_string(u)`,
+  `w.s = to_string(w.s)`, `w.s = "{w.s}"`, `w.s = t.0`) releases the old
+  reference. On `kryos run` and debug builds an array of maps held by a `shared`
+  struct, a struct array element, a map value or an enum payload releases the
+  maps' keys and values. Pinned by `lk_shared_nested_field_store`,
+  `lk_shared_field_overwrite`, `lk_same_handle_reassign` and
+  `lk_drop_helper_array_of_maps`.
+- Verifier round 10, batch B2: an element or map-value store whose value holds an
+  empty literal below its top level (`a[0] = (("", []), 2)`, `Some([])` into
+  `[Option<[str]>]`, `E.A([])`) releases the value it replaces. On release
+  builds an enum with a tuple payload (`Option<(str, [str])>`, a user enum
+  `A((str, [str]))`) held in an array, map or struct releases the tuple and its
+  contents. A field chain two or more levels deep rooted at a call's result
+  (`mkr(s).p.q.t`, `mkm(s)["a"]["p"].q.ys[1]`, `mkr(s).p.q.first()`, an
+  `if` / `match` arm `mkr(s).p.q`) releases that result; it leaked whole on every
+  evaluation. Pinned by `lk_empty_literal_nested_slot`,
+  `lk_enum_tuple_payload_drop` and `lk_temp_root_field_chain`.
+- Verifier round 11, actors: a handler that sends a message to its own actor
+  (`self.relay(..)`) delivers it. The message used to be dropped silently and a
+  sender waiting on the reply hung forever. Actor messages release their
+  arguments: every str, array, map, closure, `shared`, enum, tuple, `Option` or
+  struct argument used to leak. An array message is the handler's own copy: a
+  later write by the sender freed the elements the handler was reading. Copying
+  an array of strings, arrays or maps updates the element reference counts
+  atomically; under threads a plain update lost counts, leaving a string either
+  freed while in use or never freed. A handler that overwrites a closure,
+  `shared`, struct, enum or tuple state field releases the old value; it leaked
+  one per message, and release builds also leaked the box of every aggregate
+  store. Storing a field's value into another field (`self.q = self.p`) makes
+  an independent copy. A statement that reads actor state (`if self.last !=
+  "s{i}"`) releases its temporaries. On release builds, calling a closure held
+  in actor state (`self.f(i)`) compiles; it was invalid IR. Pinned by
+  `lk_actor_message_args`, `lk_actor_self_send`, `lk_actor_state_overwrite`
+  and `lk_actor_state_alias`.
+- Verifier round 11: a store through a `shared` handle reached by a field or a
+  map value (`sh.sub.inn.t = v`, `ms["a"].inn.t = v`) writes the shared value.
+  It crashed or wrote a copy. Pinned by `lk_shared_nested_store_via_field`.
+- Verifier round 11: a field chain rooted at a call's result releases that
+  result when the field it reads is stored into a global, a struct literal or a
+  container slot (`g = mkp(s).q`, `H { q: mkp(s).q }`, `a[0] = mkr(s).p.q`),
+  coerced to a `dyn`, used as an enum payload (`Some(mkp(s).q)`), bound from a
+  `@copy`, enum or `Option` field (`let c = mkr(s).p.c`, `let o = mkr(s).p.o`),
+  passed to a function (`etxt(mkr(s).p.e)`) or matched on (`match mkr(s).p.e {
+  .. }`, also when an arm returns). Each leaked the whole call result. A field
+  store through an array element (`a[0].q = mkq()`) releases the replaced
+  value. A `str` field store whose value comes from an `if` / `match` releases
+  the old string on every path. A container element whose type came from an
+  empty literal (`[[]]`) is released with all of its strings when overwritten.
+  A tuple read through a global (`g.0`) is released after the statement.
+  Pinned by `lk_call_root_field_store`, `lk_call_root_depth2_store`,
+  `lk_dyn_field_read_root`, `lk_call_chain_field_kinds`,
+  `lk_call_root_match_exit`, `lk_struct_field_store_via_element`,
+  `lk_str_field_same_handle`, `lk_nested_empty_literal_slot` and
+  `lk_tuple_global_read`.
+- Verifier round 12: on release builds, a `throw` inside an arm of a match on
+  an enum field of a one-field struct (`let p = mkp(s); match p.o { .. }`,
+  `match mkp(s).p.o { .. }`) compiles; it was invalid IR. A match whose
+  subject goes through an index (`match r.es[0]`, `match mkr(s).es[0]`,
+  `match mks(s)[0].p.o`, `if let .. = mkr(s).es[0]`) releases what it read
+  when an arm returns. A match on an enum field whose enum has a closure
+  variant releases the struct. In an actor handler, `let old = self.s` on a
+  `str`, array or map state field releases its reference. The `Err` exit of
+  `?` releases a temporary argument of the failing call (`fails("o" + s)?`,
+  `fails(i.t + "!")?`). Pinned by `lk_call_root_match_throw`,
+  `lk_call_root_index_match_exit`, `lk_match_fn_variant_field`,
+  `lk_actor_state_str_let` and `lk_try_exit_call_arg`.
+- Verifier round 13: reassigning a local with the same element, field or map
+  value (`out = xs[0]` twice) releases its previous reference. A struct
+  parameter with a nested struct field and a closure field, copied at entry,
+  releases the caller's struct. An exit out of a match on a call with a
+  temporary argument releases the temporary in every arm, for a generic
+  callee, through `to_upper` or a user call, and on `break`, `continue` and
+  `throw`. A `let (a, b) = w.t` no longer adds a reference to the next `let`.
+  `throw xs[0]` / `throw c.t` release the value. Overwriting an array of
+  closures (`fs = []`) releases the closures. Pinned by
+  `lk_reassign_same_read`, `lk_pcopy_nested_fn_field`,
+  `lk_match_call_temp_exit`, `lk_let_share_carryover`,
+  `lk_throw_owned_read` and `lk_fn_array_overwrite`.
+- Verifier round 14: a closure called with a nested struct field (`f(w.h.c)`)
+  releases `w`. An exit out of a match on a local closure's result
+  (`match olen(f(s + "p"))`) releases the result and its temporary argument.
+  A `match` that ends a `try` body releases its temporaries when an arm
+  throws or returns. Reassigning a closure local, a global `str` or an actor
+  `str` state field from the same field, element or map read twice releases
+  the previous reference, and a global or actor `str` assigned from a map read
+  (`GS = mm["k"]`) is no longer retained twice. Pinned by
+  `lk_closure_nested_field_arg`, `lk_closure_temp_exit`,
+  `lk_try_tail_match_exit`, `lk_reassign_same_fn_field`,
+  `lk_global_same_read` and `lk_actor_state_same_read`.
+- Verifier round 15: a global or actor-state closure assigned from a struct
+  field (`GF = mk(s).f`, `GF = GH.f`, `self.f = self.h.f`) takes its own
+  reference; before, freeing the struct left the global calling a freed
+  closure. A closure global releases the closure it replaces (`GF = fs[0]`,
+  `GF = g`). A method of a generic impl that returns a scalar field
+  (`Set.len()`, `List.len()`) releases its receiver, so the `std::collections`
+  types no longer leak. A struct returned by a call and used as a temporary in
+  a statement that is left early (`match olen(gn(mkp(s)))` with returning
+  arms) is released. Inside `try`, every call result in the argument of a
+  throwing call (`thrower(id(s) + id(s))`) is released. `return L2.new()` in a
+  generic impl builds the declared return type's instance (`clear()` leaked
+  an array per call on LLVM). Pinned by `lk_global_fn_field_read`,
+  `lk_actor_state_fn_field`, `lk_generic_method_scalar_field`,
+  `lk_struct_temp_exit`, `lk_try_concat_calls_throw` and
+  `lk_generic_ctor_return`.
+- Verifier round 16: an actor closure state field assigned from a field of
+  a local struct (`let h = mk(..)` then `self.f = h.f`) no longer leaks the
+  struct, and one assigned from an `if` joining closure reads no longer leaks
+  a closure per message. A closure global assigned from a parameter (`fn
+  setg(f) { GF = f }`, also through a closure's capture) or a local
+  reassigned from one no longer keeps the caller from releasing its closure,
+  and one assigned from a map or tuple read (`GF = mf["k"]`, `GF = t.0`) no
+  longer takes a second reference. A struct returned by a call and matched
+  with a struct pattern (`match mkp(s) { P { t, xs } => .. }`) is released.
+  An enum returned by a call and used as a temporary in a statement left
+  early is released, as a struct already was. A generic method returning a
+  `T` field releases its receiver when `T` is a scalar (`Bx<i64>.get()`). A
+  `return` nested in a function's tail expression releases the tail's
+  temporaries. Pinned by `lk_actor_state_fn_join`,
+  `lk_global_fn_param_store`, `lk_match_call_struct`, `lk_enum_temp_exit`,
+  `lk_generic_scalar_getter` and `lk_tail_nested_return`.
+- Two actors with a handler of the same name are charged separately by the
+  capability checker (it keyed handlers by bare name, so a function value
+  forwarded through `A1.go` into `B1.go` inside `deny!(..)` was charged `all`;
+  1.4.0 known failure `loud_deny_actor_forward`). The checker runs on a copy
+  of the module whose same-named handlers, and the calls the type checker
+  resolved to them, are qualified per actor; a name with any call whose
+  receiver did not resolve keeps the old over-charging entry. Diagnostics
+  name the handler `Actor.handler`. Pinned by
+  `tests/zero_holes/l141_cap_actor_same_name_forward.kry` and
+  `l141_cap_actor_struct_same_name.kry`; a `file_read` value forwarded
+  through the same names stays rejected
+  (`l141_cap_actor_same_name_{forward,field,reverse}_attack.kry`,
+  `l141_cap_actor_struct_same_name_attack.kry`).
+  Handler and actor names with a leading or trailing `_` are not qualified
+  (`A._go` and `A_.go` both read `A___go` and were merged).
+- Verifier round 17: a generic method returning a `self` field of concrete
+  heap type (`fn tg(self) -> str { return self.tag }` in `impl<T> Bx<T>`, also
+  `-> [str]`, `-> map<..>`, `-> P`) used the type-erased copy, where the field
+  is an i64 slot: it was returned unretained (freed with the receiver: empty
+  strings, wrong values; round 15 made the JIT drop the receiver too) or, for
+  a struct on LLVM, zeroed. Such getters are now compiled per receiver type.
+  Pinned by `tests/zero_holes/l141_generic_heap_field_getter.kry` and the
+  ownership-matrix row `lk_generic_heap_field_getter`.
+- Verifier round 18: a type name containing `___` is reserved (`E0509`). The
+  compiler names a generic type's instances `Base___Args`, and a user type of
+  such a name (`struct Bx___i64` beside `struct Bx<T>`) was compiled as that
+  instance: a method call on it ran the generic type's method instead of the
+  user's (inside `deny!(fs:read)` the capability checker charged the user's
+  pure method while the program read a file), or read the wrong field and
+  crashed. Pinned by `tests/zero_holes/l141_reserved_mono_type_name_{cap,kinds}.kry`.
+  Also: a generic getter of a field declared through a scalar alias
+  (`type Id = i64`, `id: Id`) leaked its receiver on every call (JIT and
+  Cranelift); pinned by the ownership-matrix row `lk_generic_alias_scalar_getter`
+  and `l141_generic_alias_shadow_param.kry`.
+- Verifier round 19: two different generic instances no longer share a
+  compiled name. A generic free function named `Bx__rd<T>` and the method
+  `rd` of `impl<T> Bx<T>`, both used at `i64`, compiled to one function: the
+  pure method call ran the free function's body (a file read the capability
+  checker never charged) or crashed. `P<X_Y, Z>` and `P<X, Y_Z>` (and
+  `Result<User_Rec, Ec>` beside `Result<User, Rec_Ec>`) shared one layout:
+  str fields printed as addresses, crashed, or leaked. Pinned by
+  `tests/zero_holes/l141_mono_name_*.kry` and the ownership-matrix row
+  `lk_mono_name_multiarg`.
+- Verifier round 20: the compiler no longer recovers a generic instance's
+  base type by splitting its compiled name, which misread names whose types
+  end or start in `_`. `Bx__q<T>.rd` and `Bx<T>.q__rd` compiled to one method;
+  a method of `Bx<(i64, i64)>` resolved to the never-built generic `Bx_`; a
+  `dyn` made from a `Bx_<i64>` called `Bx`'s methods, and printing it named it
+  `Bx`. Each ran another type's body (two of them a file read inside
+  `deny!(fs:read)` from a pure function) or crashed. A generic instance whose
+  name equals a user function or method (`Bx___rd` is `Bx_.rd`) now gets its
+  own name instead of a duplicate-definition error. Pinned by
+  `tests/zero_holes/l141_mono_name_*.kry`.
+- Verifier round 21: each compiler-made helper (`==`, `to_string`, value
+  copy, map default, narrowing and the rest) now has its own name per type.
+  The names were built from the type's text with punctuation turned into `_`,
+  so `(X_Y, Z)` and `(X, Y_Z)`, `[X__Y]` and `(X, Y)`, or a struct named
+  `tuple_2_str_str` and the tuple `(str, str)` shared one helper: `==` gave
+  the wrong answer, printing or copying crashed, or the release build failed.
+  Separately, on the release (LLVM) backend a field store into an element of
+  an array of one-field structs (`b[0].s = b[0].s + "z"`) freed the element,
+  printing an empty or garbled string, crashing, or freeing it twice. Pinned
+  by `tests/zero_holes/l141_helper_name_*.kry` and
+  `tests/zero_holes/l141_arr_elem_field_store.kry`.
+- Verifier round 22: `==` on a recursive struct, enum or tuple type
+  (`struct Rk { v: str, kids: [Rk] }`) no longer leaks when the program's
+  first `==` on it compares arrays (`[Rk] == [Rk]`). From then on every `==`
+  on that type leaked the nested arrays it read, on all three backends; the
+  result was right. Pinned by the ownership-matrix rows
+  `tools/ownership_matrix/extra/os_eq_ctr_first_*.kry`.
+- Verifier round 23: two leaks in reads of a map whose values are structs,
+  enums or tuples, on all three backends (the values were right). A key that
+  is a temporary string (`m[ks[0]]`, `m["a" + t]`) was never released, so
+  printing such a map (`to_string(m)`, `"{m}"`) leaked a string per entry.
+  Reading a missing key builds a default value, which was never released
+  (one value per read, also in a `while` condition, a `for` iterable and a
+  `match` subject). Pinned by the ownership-matrix rows
+  `tools/ownership_matrix/extra/os_map_tmpkey_read.kry` and
+  `os_map_missing_default.kry`.
+- Verifier round 24: two crashes and two leaks around maps, on all three
+  backends. A field store through a missing key with a computed key
+  (`m[k + "b"].s = 5`), or through a map held in a struct field
+  (`o.m[k].s = 4`), wrote through a null entry and crashed; it now inserts the
+  default entry first, as a named key always did. `m[f()].s += v` evaluated
+  `f()` twice; it now runs once. Reading a missing key of a
+  `map<_, shared S>` crashed; it now reads a fresh `shared` default. A
+  `keys(m)` result used without a name (`len(keys(m))`, `keys(m)[0]`) leaked
+  one array per use, and a missing-key read on a struct-valued map literal
+  (`{"a": R {..}}[k].s`) leaked its default. Pinned by the ownership-matrix
+  rows `tools/ownership_matrix/extra/os_map_field_store_tmpkey.kry`,
+  `os_map_shared_default.kry`, `os_keys_tmp.kry` and
+  `os_map_literal_default.kry`.
+- Verifier round 25: a field store through a missing key no longer crashes
+  when the map is an array element or an entry of another map
+  (`os[0].m[k].s = 5`, `mm[k]["x"].s = 3`, `mm[k + "f"]["y" + k].s = 4`):
+  every computed index on the place is evaluated once, in order, and the
+  missing entry gets its default first. In `m[f()].s = G` the value is read
+  before the key again when it is a plain name (the round-24 change read `G`
+  after `f()` ran, so a key call that changed `G` changed the stored value).
+  A field store through a `map<_, shared S>` entry (`sm["a"].c = 3`, also
+  through a struct field) leaked the next statement's field read, and in an
+  actor handler a store and a read through a computed key leaked one string
+  per message. Pinned by the ownership-matrix rows
+  `tools/ownership_matrix/extra/os_shared_store_then_read.kry`,
+  `os_map_place_nested_store.kry`, `os_map_store_value_order.kry` and
+  `os_actor_tmpkey_store_read.kry`.
+- Verifier round 26: a field store through a missing entry of a map that is
+  itself a missing entry (`mm[k]["x"].s = 3` with `k` absent) fills the outer
+  entry first instead of crashing, and a missing entry whose struct has a
+  function field gets a default that panics when called (`call through a null
+  function value`) instead of a null pointer. A map with an empty `str` key
+  read through a default `str` (a null handle) hashed it apart from `""` and
+  could crash on insert. A compound assignment through a map place
+  (`m[f()].s += v`, `m[f()][g()] += v`) ran each key expression twice; it now
+  runs it once, keys before the value. `*r = s` with `r: &mut S` shared `s`
+  instead of copying it and never released the old struct. A store into a
+  `shared` field of a map entry or array element (`m["a"].h = sh`,
+  `hs[0].h = sh`) leaked the old handle, and an `if` / `match` that joined a
+  map read with another value (`p = if c { m["a"] } else { p }`, also on
+  `self.m[k]` in an actor handler) leaked one struct per evaluation. Pinned by
+  `tests/zero_holes/map_missing_str_default_key.kry`,
+  `map_field_store_missing_outer.kry` and `map_compound_index_once.kry` and the
+  ownership-matrix rows `tools/ownership_matrix/extra/os_store_deref_struct_copy.kry`,
+  `os_map_entry_shared_field_store.kry`, `os_join_map_read_arm.kry` and
+  `os_actor_join_map_read_arm.kry`.
+- Verifier round 27: a field or element store through a reference
+  (`r.n = v`, `(*r).n = v`, `(*r)[0] = v` with `r: &mut P`) wrote through a
+  forged handle (an arbitrary memory read and write with no capability); it is
+  now `E0110`, since `*r` is a copy (store the whole value back with
+  `*r = c`). Reading a field through a reference in two functions freed the
+  value twice. A tuple stored or replaced through a reference (`*r = (a, b)`)
+  leaked one tuple per store. In a field store through a missing map entry the
+  value is now evaluated before the entry is filled: a value that removed the
+  entry (`G["a"].n = dela()`) crashed, and one that read the map
+  (`m["a"].n = len(m)`) saw the inserted default. Reading or writing an actor's
+  `shared` field that was never set crashed; it now panics (exit 98, `read or
+  write through a shared value that was never set`). Pinned by
+  `tests/zero_holes/ref_field_store_direct.kry`, `ref_field_store_deref.kry`,
+  `ref_elem_store_deref.kry`, `ref_field_store_nested.kry`,
+  `ref_field_read_heap.kry`, `map_field_store_value_first.kry`,
+  `actor_unset_shared_read.kry` and `actor_unset_shared_write.kry` and the
+  ownership-matrix row `tools/ownership_matrix/extra/os_store_deref_tuple.kry`.
+- Verifier round 28: a tuple read through a reference (`(*r).0` with
+  `r: &(str, [i64])`, `*r = ((*r).1, (*r).0)`) leaked the caller's tuple on
+  every call; `let s = r.s` through `r: &P` leaked the string (the `(*r).s`
+  spelling did not); `*r = *r` through `&mut [T]` leaked the whole array. A
+  call passing `&mut x` and `&x` (or a second `&mut x`) together is now
+  `E0110`, as the language reference says `&mut` is exclusive. An enum variant
+  with the name of an actor (`enum E { A(str) }` beside `actor A`) made `A()`
+  the enum in the lowering and the build failed; the actor wins, as in the
+  type checker. The language reference now states that an array or map reached
+  through a reference is the caller's own (`push(r.xs, v)` changes it), as for
+  a struct parameter. Pinned by `tests/zero_holes/ref_mut_exclusive_call.kry`
+  and `actor_enum_variant_same_name.kry` and the ownership-matrix rows
+  `tools/ownership_matrix/extra/os_ref_tuple_read.kry` and
+  `os_ref_field_let_and_self_store.kry`.
+- Verifier round 29: a store through `&mut` made in another block (`if c {
+  *r = 5 }`) was lost on `kryos run`. A `let mut f` closure kept running its
+  old body after `setf(&mut f)` replaced it. `f(&p.xs)`, `&p.q.s` and `&p.q`
+  leaked the field or the struct, even on an untaken branch. Tuple copies taken
+  through a reference (`h.t = *r`, a `let u = *r` that is pushed, returned or
+  captured) leaked. `*r = ..` through a `&mut` closure leaked the old closure
+  and what it captured, and an untaken `named(&mut f, g)` leaked `g`. The LLVM
+  build failed for `bump(&mut h)` on a `shared` local. A call passing `&p` and
+  a reference variable to `p` (`let r = &mut p` then `f(&p, r)`) is now
+  `E0110` like the direct `f(&p, &mut p)`. Pinned by
+  `tests/zero_holes/ref_store_deref_branch.kry`,
+  `closure_mut_binding_rebound.kry`, `shared_local_mut_ref.kry`,
+  `ref_mut_exclusive_named_ref.kry` and `ref_named_ref_legal.kry` and the
+  ownership-matrix rows `tools/ownership_matrix/extra/os_ref_field_borrow.kry`,
+  `os_ref_tuple_deref_copies.kry` and `os_ref_closure_store.kry`.
+- Verifier round 30: a `break` or `continue` inside a statement that borrows a
+  field (`match f(&p.xs) { 3 => { break } .. }`) freed the field twice and a
+  later read returned another value (a regression from round 29, never in a
+  release). A callee that stores a closure parameter through `&mut` and also
+  returns it, puts it in a struct or captures it leaked the closure on every
+  call, and so did `let u = *r` then `return u.0` with the tuple. Pinned by
+  `tests/zero_holes/borrow_field_break_continue.kry` and the ownership-matrix
+  rows `tools/ownership_matrix/extra/os_ref_closure_store_escape.kry` and
+  `os_ref_tuple_deref_field_ret.kry`.
+- Verifier round 31: a value returned out of a `&T` parameter through a deref
+  (`return *r`, `return (*r).xs`, `let u = *r` then `return u.0`, a literal
+  holding `*r`) shared the caller's storage, so a write to the result changed
+  the caller's argument; it is now a copy, like any value returned out of a
+  parameter. A callee that stores a closure parameter with `m[k] = g`,
+  `xs[i] = g` or `h.f = g`, or picks it in an `if` value, leaked the closure
+  on every call. Pinned by `tests/zero_holes/ref_deref_return_copy.kry` and the
+  ownership-matrix row `tools/ownership_matrix/extra/os_ref_closure_container_store.kry`.
+- Verifier round 32: a map literal holding a closure (`{"k": g, "j": g}`, or
+  `{"k": g}` beside a local `g` still in use) freed the closure twice, and a
+  callee that put its closure parameter in a map literal and also pushed it or
+  put it in an array freed the closure while the map still held it (the
+  second shape was a regression from round 31, never in a release). On LLVM,
+  `&mut x` of a plain `let x` wrote to a temporary copy, so the write was lost
+  and a string or array stored through it was freed twice; it now writes `x`,
+  as on the JIT and Cranelift. `let r = &w` then `return *r` or `(*r).xs` on a
+  parameter `w` shared the caller's storage; it is now a copy. A callee that
+  only compares two closure parameters, or sends one in an actor message,
+  leaked the closure on every call. Pinned by
+  `tests/zero_holes/closure_map_literal_param.kry`, `borrow_mut_plain_let.kry`
+  and `ref_local_param_return_copy.kry` and the ownership-matrix row
+  `tools/ownership_matrix/extra/os_ref_closure_compare_send.kry`.
+- Verifier round 33: `&mut s` of a str, array or map parameter in the callee
+  (`sets(&mut s)`) released the caller's value when a new one was stored
+  through the reference, so the caller read freed memory and the value was
+  freed twice; the parameter is now the callee's own reference. A closure that
+  takes `&mut` of a variable it captured now captures it by move, like a
+  closure that assigns it (`x = ..`): the write was lost between calls and a
+  captured string was freed twice. `setf(&mut f)` on a plain `let f` closure
+  that captures something, then `f(..)`, ran the old body; it runs the new
+  one. `let r = &w; let r = r; return *r` on a parameter `w` shared the
+  caller's storage; it is now a copy. `push(xs, if c { g } else { h })` of
+  closures, and `&mut` of a closure parameter, leaked a closure each time.
+  Pinned by `tests/zero_holes/borrow_mut_param_owned.kry`,
+  `borrow_mut_capture.kry` and `ref_shadow_param_return_copy.kry` and the
+  ownership-matrix row
+  `tools/ownership_matrix/extra/os_ref_closure_push_branch_mutparam.kry`.
+- Verifier round 34: `&mut t` of a tuple parameter, then a store through it
+  (`*r = (..)`), released the caller's tuple (the caller read freed memory,
+  a double free); a tuple parameter is now the callee's own reference too.
+  Storing into a closure field the closure it already held (`h.f = g`,
+  `h.f = same(h)`, `h.f = if c { g } else { k }`) leaked a closure each time.
+  An actor state field named like a function (`log`, `abs`) and read by its
+  bare name in a handler crashed the Cranelift backend and failed the LLVM
+  build; it reads the field. A closure that takes `&mut` of a captured `str`
+  or array of plain values may now run on another thread, like one that
+  assigns it: it owns a moved copy since round 33, and the thread check
+  rejected it as shared (`E0110`). Maps and structs stay rejected. Pinned by
+  `tests/zero_holes/borrow_mut_tuple_param.kry`,
+  `actor_field_builtin_name.kry` and `borrow_mut_capture_thread.kry` and the
+  ownership-matrix row
+  `tools/ownership_matrix/extra/os_field_closure_restore_same.kry`.
+- Verifier round 38: a bare variant-named arm pattern against a value of a
+  type parameter `T` is `E0100` too (each instantiation tested `P { a: 0 }`
+  as `Red`, or crashed). A `coop_spawn` / `spawn` / `parallel for` body in an
+  arm testing `Red` sees the variant, like a lambda (a module-level
+  `let Red = 78` was passed as a `Color`). `coop_spawn(t)` with a function
+  value calls it (the task never ran); its capabilities are charged at the
+  call, and one taking parameters is `E0110`. A `dyn` local reassigned from a
+  call inside `try` released its old object (one leaked per assignment), and
+  so does a struct local on Cranelift (one box). On LLVM a tuple holding a
+  payload-less enum value (`(Color.Green, i)`) no longer releases the tag as a
+  pointer (segfault), and an array of a plain enum frees its element boxes
+  (`kryos_enum_box_release`: one box leaked per element). A guarded or-arm of
+  variants (`A | B if g => ..`) falls through to the next arm when the guard
+  is false (it panicked). `let me = self` in a handler (and a copy of it, also
+  captured by a `spawn` / `coop_spawn` body) sends messages to the actor
+  (`me.m()` failed to link). Pinned by `tests/zero_holes/match_variant_on_generic.kry`,
+  `global_variant_spawn_arm.kry`, `coop_spawn_fn_value.kry`,
+  `coop_spawn_fn_value_caps.kry`, `tuple_plain_enum_drop.kry`,
+  `or_guard_variant_fallthrough.kry`, `actor_self_alias_call.kry` and
+  `actor_self_alias_task.kry`, and the ownership-matrix rows
+  `os_dyn_try_call_assign`, `os_struct_try_call_assign` and
+  `os_enum_plain_array`.
+- Inside an actor handler, `self` used as a value (passed to a function,
+  bound with `let`, sent to another actor) is the actor itself: it was the
+  raw state pointer, so a message sent through it was silently lost. A
+  closure in a handler that captures `self` or an alias of it can send to it
+  (`|| self.m(..)` failed to link) and still reads state through `self.f`.
+  Pinned by `tests/zero_holes/actor_self_value.kry`.
+- Verifier round 39:
+  - A generic impl method first used inside an actor handler is no longer
+    compiled as part of the actor. Its own `self` was turned into an actor
+    id, which crashed (`peek(self)`) or failed to compile (`self.v`).
+  - A closure that writes the actor's state through `self` or a bare field
+    name, and is handed to `coop_spawn` (directly, or through a helper's
+    parameter) or called from a `spawn` or `parallel for` body, is rejected
+    (E0110). It used to run on another thread and lose updates. Calling such
+    a closure on the handler's own thread is unchanged.
+  - Reassigning an owned tuple from a call inside `try` no longer leaks the
+    old tuple.
+  - A guarded or-arm of variants (`A | B if g`) followed by the same or-arm
+    without a guard now takes the second arm when the guard is false. Before,
+    JIT and Cranelift panicked "no arm matched" and LLVM failed to build.
+  - A struct with an actor-typed field works when the struct is declared
+    before the actor. A send through the field used to crash on JIT and
+    Cranelift and fail to build on LLVM.
+  - A `bool` or narrow-integer actor message argument builds on every
+    backend.
+  - Inside a handler, an actor value produced by an `if`, a `match`, a block
+    or a closure call can be sent to. It used to fail to link.
+  - Pinned by these `tests/zero_holes/` pins: `actor_generic_method_in_handler`,
+    `actor_coop_state_closure_value`, `actor_coop_state_closure_launder`,
+    `actor_parfor_state_closure`, `actor_state_closure_direct_ok`,
+    `or_guard_then_or_arm`, `actor_field_struct_declared_first`,
+    `actor_bool_message_arg` and `actor_value_forms_in_handler`.
+  - Also pinned by the ownership-matrix row `os_tuple_try_call_assign`.
+- Verifier round 40:
+  - Inside a handler, a message sent to an actor held in a state field (by
+    its bare name), an alias of one, an `if` / `match` / block / closure value
+    of one, or a tuple element reaches that actor's handler. It used to call
+    a free function of the handler's name instead, which the capability check
+    had never seen: a free `fn ping` that read a file ran with no capability
+    granted.
+  - A closure literal handed to `coop_spawn` that calls a closure writing the
+    actor's state (`coop_spawn(|| f())`) is rejected (E0110), like
+    `coop_spawn(f)`. It used to race the actor's handlers and lose updates.
+  - A narrow integer sent to an unannotated message parameter (through a
+    generic or a closure) keeps its value on every backend. JIT and Cranelift
+    printed `i8` -100 as 156; LLVM printed `u8` 200 as -56.
+  - In a method of a generic impl, a closure that builds and returns the
+    generic struct returns the right value on LLVM (it returned all zeros at
+    `T = str`).
+  - Reassigning a struct field of tuple, struct or `Option` type from a call
+    inside `try` no longer leaks the old value.
+  - Pinned by `tests/zero_holes/actor_state_field_receiver_send`,
+    `actor_coop_lambda_state_closure`, `actor_untyped_narrow_msg` and
+    `generic_impl_closure_struct_ret`, and by the ownership-matrix row
+    `os_field_try_call_assign`.
+- Verifier round 41:
+  - `len` (and the other container builtins) on an unannotated parameter
+    reached through a generic function (`fn pvia<T>(v: T) { pu(v) }` with
+    `pu(q)` using `len(q)`) is judged at each instantiation: `pvia(4096)` is
+    E0100. It used to pass check and read the integer as a memory address
+    (crash on every backend; a struct gave its first field as the length).
+  - In a generic free function, a closure that returns a struct, tuple or
+    `Option` of the function's own type parameter works on LLVM. It returned
+    all zeros, or failed to build (a regression of the round-40 fix).
+  - Assigning a block value to a struct field or a local (`h.q = { mk(i) }`,
+    `x = { let q = mk(i); q }`) no longer leaks the new value on each store.
+  - `impl Trait for SomeActor` that inherits a trait default method named
+    like one of the actor's handlers is a clean E0110 at check time. It used
+    to fail in code generation with an internal duplicate definition.
+  - Pinned by `tests/zero_holes/generic_late_len_req`,
+    `generic_free_closure_aggregate_ret` and
+    `actor_trait_default_handler_name`, and by the ownership-matrix row
+    `os_block_value_assign`.
+- Verifier round 42:
+  - A free generic function whose type parameter is named like a struct
+    (`fn f<U>` beside `struct U`) no longer rebinds that struct inside a
+    generic struct it instantiates (`Bx<X> { x: X, u: U }`): the field kept
+    the caller's type argument and printed the wrong value, or failed to
+    build on LLVM (a regression of the round-41 fix).
+  - An unannotated parameter of a non-generic function or method that takes
+    its type from a caller's generic type parameter (`fn gshow<T>(xs: [T]) {
+    hshow(xs) }` with `fn hshow(v)`) is E0100: the helper is compiled once
+    and treated the value as an integer (wrong `contains`, `==`, `<` and
+    `to_string`). Annotate the parameter or make the helper generic.
+  - A block value stored into a field of a struct held in a local
+    (`h.q = { let r = mk(i); r }`, also through an `if` tail and into a
+    tuple field) no longer leaks the stored value.
+  - Pinned by `tests/zero_holes/generic_param_named_like_struct` and
+    `generic_unannotated_helper_param`, and by the ownership-matrix row
+    `os_block_value_field_named`.
+- Verifier round 43:
+  - An unannotated parameter whose type comes from another function's generic
+    type parameter is E0100 also in a generic impl's method, an actor message
+    handler, a closure (module-level or local) and a generic function (where
+    its own type parameters stay allowed): before, it was compiled as an
+    integer (`to_string` printed an address, `==` compared handles).
+  - Storing a block or `match` into a struct global whose branch binds a
+    name like the global (`G = match o { Some(G) => G, .. }`) stores the
+    branch's value, not the old global.
+  - A field store from a `match` whose arm ends in a place
+    (`h.q = match o { Some(x) => { x.q }, .. }`) no longer double-frees on
+    JIT / Cranelift or leaks on LLVM.
+  - A block value whose tail names a binding of a destructuring `let` that
+    shadows an outer local of another type (`{ let (h, k) = (..)  h }`) is
+    typed as that binding (it segfaulted or failed to build on LLVM).
+  - Pinned by `tests/zero_holes/generic_impl_method_unannotated_param`,
+    `actor_msg_unannotated_from_generic`,
+    `global_closure_unannotated_from_generic`, `global_store_shadowed_branch`
+    and `block_tail_tuple_pattern_shadow`, and by the ownership-matrix row
+    `os_store_match_arm_place_tail`.
+- Verifier round 44:
+  - The round-43 E0100 for an unannotated parameter fed another function's
+    generic type parameter also holds when a later declaration calls the
+    same function with a concrete value (`f(u)` in `g<U>`, then `f(2)` in
+    `k`): the later call no longer hides it (`g("hey")` printed an address).
+    The round-40 pin `actor_untyped_narrow_msg` used that shape and now
+    sends each width through a closure.
+  - A block, `if` or `match` value whose tail names a local that a `let`
+    inside the block shadows, as a component of a literal or through a
+    branch, reads the inner binding.
+  - A `match` arm block whose tail is a place, passed as a call argument,
+    no longer double-frees or leaks.
+  - A struct stored into a local or global from a block whose tail became
+    a value copy is released once (it leaked one struct per store on JIT /
+    Cranelift).
+  - Pinned by `tests/zero_holes/unannotated_param_generic_then_concrete`,
+    `branch_literal_shadow_component` and `match_arm_block_place_call_arg`,
+    and by the ownership-matrix row `os_store_block_branch_shadow`.
+- Verifier round 45:
+  - A `match` arm block that destructures a payload into a tuple pattern
+    (`let (x, k) = (x, 1)`) and yields a field of it no longer frees the
+    payload's field under the caller (wrong values on JIT / Cranelift).
+  - A block whose value is a field of a local it declares
+    (`sink({ let x = mk(i)  x.q })`, as an argument, a pushed value, a
+    literal field or a `match` arm) releases that local.
+  - A block whose tail is another block, and a block that yields its own
+    local into a field or an actor's state (`w.q = { let w = mk(i)  w }`),
+    no longer leak.
+  - A `match` whose arms join a payload binding and a fresh struct
+    (`Some(x) => x, None() => mk(0)`) passed to a call releases the payload.
+  - Pinned by `tests/zero_holes/arm_tuple_destructure_place_tail` and the
+    ownership-matrix row `ob_block_tail_r45`.
+- Verifier round 66 (the last round before release): a generic call whose empty `[]` argument came before a value argument (`pickfirst([], "d" + to_string(i))` with `fn pickfirst<T>(xs: [T], dflt: T) -> T`) was instantiated with `T = i64` instead of the value's type, returned a freed string and released it twice, on every backend (present in 1.4.0); `T` now comes from the value. Two double releases on the early return of a throw that round 65 introduced are fixed: on LLVM, a struct local whose field was stored before the throwing call (`q.tag = ..`, nested `w.inner = ..`, an enum field) released the old field value again and leaked the new one, and on every backend a `shared(..)` temporary passed to an earlier call of the same statement was released again. A struct-literal temporary, a computed map-literal key, and a tuple, closure or `shared` call result live at a throwing call are released now (these leaked in 1.4.0). Pinned by the ownership-matrix row `ob_r66_throw_owners`.
+- 1.4.1 closes out after verifier round 66 (decision of 2026-12-25). The release does not wait for two consecutive clean adversarial verifier rounds. Every known issue and leak listed for 1.4.0 is fixed, round 62 came back clean, and every regression pin from all 66 rounds stays in the test suite. The ownership lowering these rounds kept patching is replaced in 1.5 by one ownership pass with a static checker.
+- Verifier round 65: more leaks on the early return of a throw out of a function with no `try`, fixed on JIT, Cranelift AOT and LLVM AOT. A local that a later `return` hands back (`let s = "s" + ..` then a throwing call then `return s`) was not released (1.4.0 leaked it on LLVM). A `let mut` local reassigned from a call that throws (`s = f(..)`, an enum or struct included) lost its old value (1.4.0 leaked it on all three). Temporaries of a throwing call in an `if` / `elif` / `while` condition or a `for` iterable leaked, and so did a tuple, map literal, closure, `shared` or enum-constructor temporary passed to the throwing call, and a temporary three or more nested blocks above it (all present in 1.4.0). Pinned by the ownership-matrix row `ob_r65_throw_owners`.
+- Verifier round 64: leaks on the early return of a throw out of a function with no `try`, all present in 1.4.0, fixed on JIT, Cranelift AOT and LLVM AOT. A struct or enum parameter the callee owns was never released. A tuple or enum bound from an `if` / `match` (a `?` included) was treated as borrowed. A map, tuple or `dyn` local was skipped. With two `?` in one call (`two(rq(i)?, rs(i)?)`), the first result leaked on the second's `Err` exit. Unnamed statement temporaries live at the throwing call (`tst(mk(i), k)`, `mk(i).go(k)`, `len(b.tag) + h(k)`) leaked, and so did a named `shared` handle and a mutating closure's captured variable. The exception return releases only locals the function itself drops (a `?` arm binding whose value moved into the result is not one). Pinned by the ownership-matrix row `ob_r64_throw_path_owners`.
+- Verifier round 63: four leaks on paths that leave through `?` or a throw, all present in 1.4.0, fixed. A field read straight off a `?` result (`len(ok(i)?.tag)`) leaked the struct: the `Err` arm's `return` left a placeholder write in a dead block that made the slot look borrowed. A `throw` out of a `for q in xs` body that left the function leaked the loop's hold on the array (the exception return now releases it on JIT, Cranelift AOT and LLVM AOT). In a `try`, `len(mk(i).tag) + h(i)` leaked the field read when `h` threw. On LLVM AOT only, an owned local live at a call that threw out of a function with no `try` was never released (the exception return released nothing; it now releases the same locals the Cranelift backend does). Pinned by the ownership-matrix row `ob_r63_try_throw_holds`. Documented, by design: an actor lives until `main` returns even after its last handle is gone (`tests/known_failures/bd_actor_lifetime.kry`).
+- Verifier round 62: clean (no code change). Documented that `n as char`, and an `any` landing in a `char` slot, does not validate the value: a surrogate or a value above `0x10FFFF` keeps its integer value and prints as an empty string on all three backends (memory-safe; unchanged since 1.4.0).
+- Verifier round 61:
+  - An `any` used as a map key was never checked: a later key of a map literal (`{"x": 1, a: 2}`), the key of an index store (`m[a] = 2`, also through a struct's map field) and of an index read came back out of `keys(m)` as a `str` (rc=139, a forged string read at a chosen address with no capability, all three backends; pre-existing in 1.4.0). Every map key is now judged against the map's key type like a store: an `any` key of a `map<str, _>` is `E0110`; an `any` key of an integer-keyed map still works.
+  - A program's own typed `enum Option { Some(str), .. }` passed to a non-generic parameter typed `Option<i64>` printed the str's address (pre-existing). A typed user `Option` / `Result` meeting a concrete `Option<..>` / `Result<..>` slot whose payload types differ from its own variants is `E0100`; one whose payloads match (`Result<str, i64>` for `enum Result { Err(i64), Ok(str) }`) is unchanged.
+  - Pinned by `tests/zero_holes/any_map_key_literal`, `_index_store`, `_field_store`, `_annotated` and `user_typed_option_concrete_slot`.
+- Verifier round 60:
+  - An `any` in a later `if` / `match` arm (an `else if` chain included) or a later array / map literal element no longer takes the type of the first arm: `let ys = if c { xs } else { a }` with `xs: [i64]`, `a: any` typed the `any` as `[i64]`, so `len(ys)` read the integer as an array (rc=139, a forged struct read at a chosen address with no capability, all three backends; pre-existing in 1.4.0). Each later arm / element is judged against the joined type like a store: an `any` in a heap-typed join, and a `str` / `bool` / `f64` arm in an `any`-typed one, is `E0110`. An `any` beside integers (`if c { 0 } else { a }`) still works.
+  - A program's own typed `enum Option { Some(str), .. }` / `enum Result` passed to a generic impl method (`w.take(mk())` with `fn take(self, o: Option<T>) -> T`), or stored in a generic struct field / enum payload typed `Option<T>` (`H { o: mk() }`), printed the str's address and leaked one str per call (pre-existing). Both are `E0100` now, like the free generic function.
+- Verifier round 59:
+  - An `any` reached a heap operand by routes the round-58 rule did not see: a callback's or closure's return through a generic call (`len(ap(|| a))`), a generic struct field (`Box { v: a }` then `len(b.v)`), a generic impl method returning `T`, a generic user enum payload, and std `Some(a)` then `unwrap` (arbitrary memory read, rc=139, no capability). The type unifier now records every type variable it meets with `any`, wherever it is met, and one still unbound at the end of the check is `any` (`E0110` as a heap operand; integer uses unchanged).
+  - A program's own typed `enum Option` / `enum Result` reached a generic helper's erased payload through a closure parameter (`let f = |o| unwrap(o)` then `f(mk())`) or through the program's own generic function (`fn un<T>(o: Option<T>) -> T`), printing the payload's address and leaking it. The check is now judged at the end of the check, covers every named generic function, and follows the payload variables a bare `Option` / `Result` met anywhere: `E0100`.
+  - Pinned by `tests/zero_holes/any_launder_callback_return`, `_closure_return`, `_generic_struct`, `_generic_method`, `_generic_enum`, `_std_some`, `user_typed_option_closure_unwrap` and `user_typed_option_user_generic`.
+- Verifier round 58:
+  - An `any` value can no longer be laundered into a heap handle through a
+    generic call: `len(idt(a))` with `fn idt<T>(x: T) -> T` and `a: any`,
+    `len(unwrap(mk()))` / `unwrap(mk())[0]` with a bare `-> Option`, and a
+    user generic unwrapper over a bare `Result` are `E0110`, like `len(a)`.
+    The call's `T` was left unbound and the integer was dereferenced as a
+    str / array (a crash, or a read of chosen memory with no capability).
+    Using such a value as an integer (`println(idt(a))`, `idt(a) + 1`) still
+    works. Also in 1.4.0.
+  - A program's own typed `enum Option { Some(str), .. }` / `enum Result`
+    passed to a std generic helper whose payload type leaves the call
+    (`unwrap`, `unwrap_or`, `to_array`, a callback) is `E0100`: std read the
+    payload as an untyped `any`, so `println(unwrap(mk()))` printed an
+    address and the payload leaked. `is_some`, `display` and the other
+    helpers that only look at the value inside std are unchanged.
+  - std's erased `Option` / `Result` (a bare `-> Option` signature) is owned
+    like any other enum: such a value used without a binding (`match mb(i)`,
+    `is_some(mb(i))`, `mb(i) == None`), stored in a struct field, returned
+    through a parameter or pushed no longer leaks its box on Cranelift (or,
+    for the push, on LLVM). `x == None` on a typed `Option<T>` no longer
+    leaks the `None` on Cranelift. Also leaked in 1.4.0.
+  - Pinned by zero_holes `any_launder_*`, `user_typed_option_std_unwrap`,
+    `user_typed_result_std_unwrap` and the ownership-matrix rows `ob_r58`,
+    `ob_r58b`, `ob_r58c`.
+- Verifier round 57:
+  - A program's own non-generic enum named `Option` or `Result` with std's
+    variant names and arity but a typed payload (`enum Option { Some(str),
+    None }`, `enum Result { Ok(P), Err([i64]) }`) releases its payload when
+    a value of it is returned through a bare `Option` / `Result` signature
+    and then passed on, compared, or stored in an array, map, field, tuple
+    or closure. The payload leaked on every such use. Also leaked in 1.4.0.
+  - Pinned by the ownership-matrix row `ob_r57`.
+- Verifier round 56:
+  - A program's own non-generic enum named `Option` or `Result` whose
+    variants differ from std's (`enum Option { None, Some(str) }`,
+    `enum Result { Err(i64), Ok(str) }`, an extra variant) is built,
+    compared and released by its own declaration. `==` and the release
+    followed std's variant order: `Some(3) == Some(4)` was true, a `match`
+    could panic "no arm matched" or segfault, and the payload leaked. Also
+    wrong in 1.4.0.
+  - A `match` covering every variant of such an enum is exhaustive (it was
+    rejected `E0112` "missing variant `Some`" when the enum has no `Some`).
+  - Pinned by `tests/zero_holes/user_enum_named_option`,
+    `user_enum_named_result`, `user_enum_named_option_exhaustive` and the
+    ownership-matrix row `ob_r56`.
+- Verifier round 55:
+  - With no `std::option` / `std::result` import (direct, or through an
+    imported module such as `std::iter`), a bare `None`, `Some(..)`, `Ok(..)`
+    or `Err(..)` naming a variant of the program's own enum
+    (`enum U { None, Ok(P) }`, also a generic `enum Mb<T> { None, .. }`) is
+    built as that variant, as the type checker already read it. It was built
+    as the built-in `Option` / `Result`: a crash or stack overflow on every
+    backend, or the wrong arm (`uv(Ok(p))` gave 3, not 7), and the payload
+    was never released. Also wrong in 1.4.0.
+  - Pinned by `tests/zero_holes/user_enum_std_variant_names`,
+    `tests/zero_holes/generic_user_enum_std_variant_names` and the
+    ownership-matrix row `ob_r55`.
+- Verifier round 54:
+  - A module-level `let` named like an enum variant (`let Red: Q = ..` beside
+    `enum E { Red }`, a `Nil` beside a generic `L<T>.Nil`) used as a tuple or
+    array element (`let (a, k) = (Red, 1)`, `[Red]`) is a shared value
+    again. Round 53 moved it into the literal as if it were a fresh variant:
+    the function freed the global, a double free / use-after-free on every
+    backend (wrong values on LLVM, a crash on the JIT and Cranelift AOT).
+  - The std constructors spelled `Option.None`, `Option::None`, bare `None`,
+    `Result::Ok(p)` and `Option::Some(p)` in a tuple literal are released.
+    They leaked one value per evaluation on every backend.
+    `Option::Some(p)` (any `Enum::Variant(..)` of a generic enum) is now built
+    and typed as its instance, like `Some(p)`.
+  - `let (t, k) = ((5, 1), 2)` followed by a use of `t` works on the JIT and
+    Cranelift AOT. It panicked `array index out of bounds: index 0 but length
+    is 0` (the inner tuple was released with the outer one).
+  - Pinned by `tests/zero_holes/global_named_variant_literal_element`,
+    `tests/zero_holes/tuple_destructure_nested_tuple_literal` and the
+    ownership-matrix rows `ob_r54` and `ob_r54t`.
+- Verifier round 53:
+  - A tuple literal holding an array or map literal of a constructor whose
+    other type argument nothing fixes (`let (xs, k) = ([Ok(p)], 1)`,
+    `({"a": Ok(p)}, 1)`, `([GE2.A(p)], 1)`) is released with everything in
+    it. It leaked one value per evaluation on every backend.
+  - A nullary variant of a generic enum in a tuple literal (`(G1.Z, 1)`,
+    `(L.Nil, 1)`, `(L::Nil, 1)`, `(Nil, 1)`) is released, also when it is
+    stored into a typed slot and reassigned. It leaked on every backend, and
+    the `L::Nil` / `Nil` spellings leaked even with an annotated tuple.
+  - A closure that captures a variable and returns a `Result` / `Option` /
+    enum without a return annotation (`let f = |x: i64| Ok(x + k)`) no longer
+    leaks its result on LLVM.
+  - In a `T: Sh` function, `x.sh()` on a binding taken out of a
+    `Result<T, T>` built from `Ok(v)` (annotated, or fixed by a later
+    `a = Err(w)`) is accepted. It was a false `E0107`.
+  - Pinned by `tests/zero_holes/bound_generic_open_slot_method` and the
+    ownership-matrix row `ob_r53`.
+- Verifier round 52:
+  - A bare `Ok(v)` / `Err(v)` whose other type argument nothing fixes
+    (`let (a, b) = (Ok(v), 1)`, and `let a = Ok(v)` inside a generic
+    function) keeps its payload type. LLVM printed `0` for the payload and
+    the JIT and Cranelift leaked one value per evaluation. Such a slot gets
+    the same `i64` placeholder everywhere now, generic bodies included.
+  - An unannotated `let e = GE.A(OA { xs: [v] })` of a generic enum inside a
+    generic function is typed. LLVM crashed, and a field read through the
+    payload (`x.xs[0]`) was an internal compiler error on the JIT and
+    Cranelift.
+  - A tuple literal holding a constructor nested in another (`(Some(None()),
+    p)`) or a user generic enum's variant (`(GE.A(p), 1)`) is released with
+    everything in it. It leaked once per evaluation on every backend.
+  - Pinned by `tests/zero_holes/open_slot_ctor_checked_type` and the
+    ownership-matrix row `ob_r52`.
+- Verifier round 51:
+  - A generic struct literal takes the instance type the checker inferred for
+    it, wherever it sits. It used to guess the type arguments from its field
+    expressions and fell back to `i64` when a field said nothing about `T`
+    (`SO { o: Some([]) }`, a nested `W { inner: OA { xs: [] } }`, `MP { m:
+    {"k": []} }`) or when no `let` / return type hinted it (a literal passed
+    as an argument, `first(OA { xs: [] }, v)`, or the value of an `if` /
+    block). That built the `i64` instance around a struct: empty strings and
+    `0` on LLVM, a double free or a leak on the JIT and Cranelift, and an
+    LLVM build failure for a block value.
+  - A fresh tuple literal holding a bare `None()`, `Ok(..)` or `Err(..)`
+    (`let (e, o) = (EN.A(q), None())`, `let (k, n) = (Ok(q), 1)`, `xs[0] =
+    (EN.B("y"), None())`) is released with everything in it. It leaked once
+    per evaluation on every backend: the constructor was typed as the
+    generic stub, so no rule owned the tuple.
+  - Pinned by `tests/zero_holes/generic_struct_literal_checked_instance` and
+    the ownership-matrix row `ob_r51`.
+- Verifier round 50:
+  - Destructuring a fresh tuple that holds an enum with a heap payload
+    (`let (e, n) = (E.A(s), 3)`, a call returning `(E, E)`, `(Option<Q>,
+    i64)`) no longer reads the payload after the tuple released it (wrong
+    value or an index panic on every backend): the enum binding takes its
+    own reference, like a struct binding.
+  - A generic struct literal whose param only an empty field mentions
+    (`let mut g = OA { xs: [] }` then `g.xs.push(v)`, or `OB { o: None() }`
+    then `g.o = Some(v)`), or whose empty field
+    is nested (`[[]]`, `([], 1)`) beside the field that fixes the param, gets
+    the right instance: it bound `T = i64` (empty strings / `0` on LLVM and
+    a leak).
+  - A block whose value is a `match` / `elif` chain choosing among enums the
+    block declares (`let w = { let e = .. let f = .. match i % 2 { 0 => e,
+    _ => f } }`) no longer leaks the chosen value once per evaluation, and
+    neither does a block whose tail is a struct local shadowing an outer
+    name (`let e = 5  let w = { let e = mk(i)  e }`).
+  - A struct literal inside `( )` or `[ ]` in an `if` / `while` / `for` /
+    `match` head (`if gv(Bx { v: 5 }) == 5 {`, `for b in [Bx { v: 1 }] {`,
+    `if (Bx { v: 5 }).v == 5 {`) parses (it was E0009).
+  - Pinned by `tests/zero_holes/tuple_destructure_fresh_enum_element`,
+    `generic_struct_empty_field_binding`,
+    `condition_delimited_struct_literal` and the ownership-matrix row
+    `ob_r50`.
+- Verifier round 49:
+  - A `match` whose subject is a block choosing between two of its own
+    annotated generic-enum locals (`match { let e: E<Q> = ..  let f: E<Q> =
+    ..  if c { e } else { f } } { .. }`) no longer frees its payload twice
+    (index panic and double free on every backend), and a block whose value
+    is its own generic struct local (`let w = { let b: Bx<Q> = ..  b }`)
+    works (false panic on JIT / Cranelift, build failure on LLVM).
+  - A generic struct literal binds `T` from a partly-open variant also when
+    an earlier field is an empty `[]` / `{}`, when the variant's payload
+    mentions the param inside a compound (`Two.L([v])`), and when another
+    generic enum declares a variant of the same name (`K2.X(v)`); each bound
+    `T = i64` before (zero payload on LLVM, a leak on every backend).
+  - `Some(Err(v))` / `Some(Ok(v))` built in a generic function and stored
+    into a struct literal or passed as an argument is released (one Option,
+    its Result and the payload leaked per call).
+  - Returning an `Option<P>` / enum `match` value one of whose arms is a
+    parameter no longer leaks the match result (one value per call).
+  - A struct literal inside a braced block in a `match` / `if` / `while`
+    head (`match { let b = Bx { v: 7 }  b.v } { .. }`) is accepted (E0102).
+  - Pinned by `tests/zero_holes/block_tail_generic_local_instance`,
+    `generic_variant_compound_binding`, `match_subject_block_struct_literal`
+    and the ownership-matrix row `ob_r49`.
+- Verifier round 48:
+  - A generic struct literal whose generic-enum field is built by a variant
+    that leaves part of its enum open (`RI { r: Ok(v) }` with
+    `RI<T> { r: Result<T, i64> }`, `RP { r: Err(v) }` with
+    `Result<str, T>`) is typed from the variant's argument (it was `RI<i64>`:
+    with `T` a struct or tuple LLVM read the payload back as zero and every
+    backend leaked it).
+  - A `match` whose subject is a block ending in its own generic-enum local
+    (`match { let e: E<Q> = ..  e } { .. }`) releases the payload and builds
+    on LLVM (it leaked one payload per match on JIT / Cranelift and failed to
+    build on LLVM).
+- Verifier round 47:
+  - A generic struct literal whose field is a generic enum or struct of a
+    type parameter (`let g = G { o: Some(v) }` with `G<T> { o: Option<T> }`)
+    is typed from the argument (it was `G<i64>`: with `T = str` the string
+    was freed early on LLVM and leaked on JIT / Cranelift).
+  - An array stored into an actor's state from a local or from another
+    state field (`sxs = a`, `ys = sxs`) is the state's own copy; a later
+    write through the source no longer changes the state.
+  - An `elif` branch, or an `if` nested in a branch, whose value is a nested
+    block no longer leaks on JIT / Cranelift.
+  - A generic enum variant written directly as a struct literal field
+    (`HR { r: Ok(mk(i)) }`, `HE { e: E.A(mk(i)) }`) no longer leaks.
+  - A block whose value is its own generic local, passed as an argument
+    (`sinkr({ let r: Result<Q, str> = Ok(mk(i))  r })`), no longer leaks.
+  - A tuple local stored as a struct literal field (`WS { t: w }`) no
+    longer leaks.
+  - An uninitialized `let mut y` assigned and then yielded by an `if`
+    branch passed as an argument no longer leaks.
+  - A write into a tuple-typed actor state field (`t.1 = 5`) no longer
+    leaks one tuple per message.
+  - `t.0.xs = push(t.0.xs, v)` on a local tuple no longer leaks one array
+    per call.
+  - Pinned by `tests/zero_holes/generic_struct_enum_field_infer`,
+    `tests/zero_holes/actor_state_array_local_copy` and the
+    ownership-matrix row `ob_r47`.
+- Verifier round 46:
+  - `let o = { let z = Some(mk(i))  z }` no longer leaks the payload.
+  - A block whose value is an enum field of a local it declares
+    (`sinko({ let h = HO { o: Some(mk(i)) }  h.o })`, as an argument, a
+    `let`, a pushed value or a `match` arm) releases that local.
+  - An `if` branch whose value is a nested block no longer leaks on JIT /
+    Cranelift.
+  - Storing a tuple local into an actor's state (`let w = (mk(i), i)
+    t = w`) no longer leaks it.
+  - An uninitialized block-local `let mut x` that shadows an outer `x` of
+    another type and yields `x.q` compiles on every backend (it passed
+    `kryos check` and failed to compile).
+  - Pinned by `tests/zero_holes/uninit_let_shadow_field_tail` and the
+    ownership-matrix row `ob_block_tail_r46`.
+- Verifier round 37: the round-36 arm rule also covers an interpolated
+  string as the arm body (`Red => "{name(Red)}"` read the parameter; the
+  string's span now covers its braces) and a lambda inside the arm (a
+  module-level `let Red` beat the variant there and passed `78` as a
+  `Color`). A `coop_spawn` task inside an actor handler that uses the
+  actor's state is `E0110`, like a `spawn` body (the task runs on the thread
+  that calls `coop_run`; it lost updates). A bare match pattern named like an
+  enum variant against a non-enum value (`Red =>` on an `i64`) is `E0100`,
+  like `Color.Red` there (it crashed). Leaks closed: a `dyn` field store into
+  a map value's struct (`m["a"].sh = c`), re-assigning a `dyn` local the
+  object it already holds (`acc = c` in a loop, `acc = if .. { c } else { q }`),
+  a method called through `dyn` with a field argument or stored into a
+  field, and (LLVM) an enum whose payload is a plain enum
+  (`Msg.Nest(Color.Blue)`). Pinned by `tests/zero_holes/arm_variant_interp.kry`,
+  `global_variant_lambda_arm.kry`, `actor_coop_state_race.kry`,
+  `match_variant_on_scalar.kry` and the ownership-matrix rows
+  `os_dyn_map_value_field_store`, `os_dyn_assign_join_same`,
+  `os_dyn_loop_assign_same`, `os_dyn_call_field_arg`,
+  `os_dyn_call_field_store`, `os_enum_enum_payload_fn`,
+  `os_actor_enum_enum_msg`.
+- Verifier round 36: in a match arm whose pattern tests a nullary variant
+  (`Red => ..`), the name `Red` in that arm read a same-named parameter or
+  actor field (a crash); it is the variant there. A module-level `let` named
+  like a variant was compiled as the variant; it is the global. In a handler,
+  `let f = apply` with a function-typed state field `apply` and a function
+  `apply` read the field while the capability check charged the function, so
+  a stored closure ran `file_read` / `env_get` with no capabilities; the bare
+  field name now needs `all`, like `self.apply`. A `spawn` / `parallel for`
+  started in a handler that uses the actor's state is rejected (`E0110`; it
+  raced with the handlers). A local that shadows both the field and the
+  function is no longer rejected as ambiguous. On LLVM, an enum actor-message
+  parameter arrived as its box address (`Color.Red` matched as `Blue`).
+  `h.f = h.get()` with `get` returning `self.f` overflowed `kryos check`'s
+  stack; it now fails closed. Leaks fixed: `h.f = w.m(h.f)` through a method
+  or local closure; an `if` / `match` value naming a `dyn` local
+  (`if c { q } else { r }`, `{ let z: dyn T = ..  z }`); a trait-object field
+  store into an array element (`ds[0].sh = c`). Pinned by
+  `tests/zero_holes/arm_variant_vs_same_name.kry`,
+  `global_named_like_variant.kry`, `actor_field_fn_alias_cap.kry`,
+  `actor_spawn_state_race.kry`, `actor_local_shadows_field_fn.kry`,
+  `actor_enum_message_param.kry` and `field_self_accessor_store.kry` and the
+  ownership-matrix rows `os_field_method_call_store` and `os_dyn_join_named`
+  in `tools/ownership_matrix/extra/`.
+- Verifier round 35: an actor state field read by its bare name inside a
+  lambda in a handler read 0, a global of the same name, or the address of a
+  function of the same name (a field named `log` crashed the compiler); the
+  lambda now reads the field, as `self.field` already did. A local variable
+  or actor field named like a nullary enum variant (`let Red = 5`) was
+  compiled as the variant (a crash, or a handle read as a number); it is the
+  variable, as the type checker already said. In a handler, a bare call
+  `f(..)` where `f` is both a function-typed state field and a function was
+  typed as the field and called the function (a `str` reached an `i64`
+  parameter); it is now rejected as ambiguous (`E0110`). Leaks fixed: a
+  closure field re-stored from an array element, map value or tuple element
+  (`h.f = arr[0]`); a trait-object field re-stored with the object it held
+  (`d.sh = q`); `h.f = ident(h.f)` (also the whole struct on JIT and
+  Cranelift); `let (s, xs) = *r` through a reference; and `push(..)` used
+  directly as a tuple or array literal component (`("y", push(ys, i))`).
+  Pinned by `tests/zero_holes/actor_lambda_bare_field.kry`,
+  `enum_variant_name_shadow.kry` and `actor_field_fn_call_ambiguous.kry` and
+  the ownership-matrix rows `os_field_closure_elem_restore`,
+  `os_field_dyn_restore_same`, `os_ref_tuple_destructure` and
+  `os_literal_push_component` in `tools/ownership_matrix/extra/`.
+- Verifier round 8: `println(c)` with `c: char` prints the character, like
+  `to_string(c)` (it printed the code point). Pinned by
+  `tests/zero_holes/r141_println_char.kry`.
+- Verifier round 7: a map whose values are arrays of structs, enums, tuples,
+  closures, arrays or maps (`map<str, [T]>`, `map<str, [[str]]>`) no longer
+  leaks its elements. The runtime freed such a value one level deep and could
+  not run a struct's drop; it is now released through a per-type helper that
+  drops it like an array local of its type, on every backend. Pinned by
+  `lk_map_array_values`.
+- Verifier round 7, `spawn`: a thread no longer leaks what it captures. The
+  `__spawn_N` / `__coopspawn_N` wrapper now owns its parameters like an
+  `async fn` (released at its end, on `return` / `throw`, and on reassignment
+  inside the block), the parent releases the thread snapshot it took, LLVM
+  frees the box an aggregate capture travels in, and an `async fn` body
+  releases its parameters. A direct `spawn f(a, "lit")` with plain names or
+  literals goes through the same wrapper (arguments are still evaluated at the
+  spawn). A `spawn` or `coop_spawn` body capturing more than 8 values used to
+  be skipped at run time with only a stderr warning (the body never ran, and a
+  channel waiting on it hung); up to 32 now run, and more is a fatal error
+  (exit 101). `println(n)` / `print` / `eprintln` of a number or `bool` no
+  longer leak the formatted string. A captured map is handed to the thread
+  as the one deep copy the compiler makes (no second, shallow copy sharing
+  its struct / enum / tuple values), and an LLVM map value's fields are
+  freed only with its last reference. Pinned by `lk_spawn_captures`,
+  `lk_spawn_map_values`, `lk_println_scalar` and
+  `tests/zero_holes/r141_spawn_*`.
+- Verifier round 7: `@copy` structs no longer leak. A `@copy` value was freed
+  only when the compiler could prove it had one owner (a copy taken from a
+  field, returned from a function, pushed, or stored in a map field leaked
+  its fields, and on Cranelift its box). `@copy` structs now follow the
+  ordinary struct ownership model; their value semantics are unchanged.
+  `push(xs, r.value)` of an enum field, and `int(s)` / `float(s)` /
+  `str_byte_len(s)`, no longer leak (each `std::json::parse` call leaked
+  its tree and every number's text). Pinned by ownership-matrix rows
+  `lk_copy_struct_shapes`, `lk_copy_map_field`, `lk_enum_field_push`,
+  `lk_builtin_str_arg`.
+- Verifier round 6: a user module that calls an undeclared private stdlib
+  native (`kryos_*`) needs `ffi` like a hand-declared one (`E0506`; it
+  needed only the native's own capability). `std::crypto::hmac_sha256`
+  hashes the key's UTF-8 bytes and pre-hashes keys longer than 64 bytes as
+  RFC 2104 requires (long and non-ASCII keys gave wrong MACs) and frees its
+  raw blocks. An index store that writes back the handle already in the
+  slot (`a[i] = b[j]` with the same string, `fs[1] = fs[1]`, `m[k] = m[k]`)
+  no longer leaks a reference. An untyped `[]` local in a generic function
+  holds the instantiated element type (`sort_by` on strings leaked). A
+  struct held as a map value inside a map value is freed with it, and a
+  `@copy` struct's map field is owned by the struct.
+- Verifier round 5: on Cranelift (`kryos run`, `kryos build`) a struct or
+  enum whose heap field is a map frees that map when it is released from an
+  array element, a `shared` box, a map value or a containing struct (it
+  leaked the map's keys and values). Importing only a type from a stdlib
+  module (`use std::db::{Connection}`) keeps its `@opaque` check, so a forged
+  literal is `E0505`. `StringBuilder.append` / `len` racing `build()` on
+  another thread no longer panics; the late call is a no-op.
+- Verifier round 4: a discarded `shared` result of a typed call is released;
+  a map field read in a struct literal is retained once; a generic enum
+  argument passed to a generic callee or through a typed function value is
+  a borrow; `Self` in an impl for a builtin type is that type; `f32`
+  arguments in an `i64` slot build on the LLVM backend; `File.read(0)` and
+  `read_stdin(0)` return `""` instead of throwing; `std::fs`/`std::io`/
+  `std::net` free their read buffers on every path; and an HTTP response
+  body is moved instead of copied (peak memory about 2x the body, was 5x).
+- Five 1.4.0 leaks are fixed on all three backends: `*r = v` through a
+  `&mut str` / array / map reference releases the old value (and the
+  statement's own temporaries); a tuple bound by `let r = match t { q => q }`
+  is released; `let hh = m.o.h` no longer keeps all of `m` alive;
+  `map_delete` releases the removed key and value; and a `shared` / `weak`
+  str, array, map or closure releases its payload with its last reference.
+  The ownership-matrix gate now also counts arc and box blocks, and every
+  remaining `tests/known_failures/leak_*` repro is a matrix row
+  (`tools/ownership_matrix/extra/lk_*.kry`) with its red legs listed in
+  `tests/ownership_matrix/EXPECTED_RED.txt`; the five fixed rows left it.
+  Neighbouring shapes are pinned by
+  `tests/zero_holes/mem_leak_batch1_variants.kry`.
+- Six more 1.4.0 leaks are fixed on all three backends: a struct copied
+  into another literal through a closure or map field (`T { f: s.f }`) no
+  longer keeps `s` alive; one statement reading a map-of-struct entry twice
+  releases the first read; a named function passed as a function value
+  releases its environment block; a field store through a map entry
+  (`ms["k"].o = ..`) releases the old field value; an enum payload holding a
+  tuple holding `[str]` / `[[T]]` / `[map]` releases the elements; and a
+  `@copy` struct passed to a function that only reads its fields is released
+  by the caller. Their matrix rows left `EXPECTED_RED.txt` and their
+  `tests/known_failures/` repros are removed.
+- A tuple `if` / `match` value passed straight to a call
+  (`use_t(if c { tl } else { tl })`, or two fresh tuple literals) is
+  released after the call; it leaked one tuple per execution on every
+  backend. The ownership-matrix row `oa_tuple_branch_arg` is green and has
+  left `tests/ownership_matrix/EXPECTED_RED.txt`.
+- Leaks and a link failure found by the 1.4.1 adversarial review are fixed
+  on all three backends: a `try` block's success path released its
+  temporaries only on the error path; an `Err(..)` str temporary leaked; a
+  trait default method on a generic impl (`impl<T: Sh> Desc for Bx<T>`)
+  failed to link or called a stub; enum, closure and `shared` elements of a
+  tuple stored in a map, array, struct field or enum payload were never
+  released (nor was a closure read back out with `t.0`); a bare nullary
+  variant (`F.C`) leaked a box on `kryos build`; and a map whose values are
+  tuples holding `str` + scalars, arrays, maps or `shared` handles did not
+  release them when the map was freed or an entry was overwritten. Pinned
+  by the `lk_try_success_path`, `lk_tuple_*`, `lk_enum_nullary` and
+  `lk_map_tuple_*` ownership-matrix rows and
+  `tests/zero_holes/l141_default_method_generic_impl.kry`.
+- A second review round found and fixed more on all three backends:
+  `map_delete` now releases a removed tuple value; a `throw` releases the
+  temporaries of its message expression (`throw "b" + to_string(i)` leaked
+  one str per throw); a `shared` array or map whose elements own memory
+  (`shared([[str]])`, `shared([S])`, `shared(map<i64, S>)`, ..) releases
+  them with its last reference; a struct field holding a tuple with a
+  `shared` handle is released at scope end; `mk().1` on a temporary tuple
+  releases the temporary; and a generic impl whose method calls a trait
+  method on a builtin type parameter (`impl<T: Sh> Desc for Bx<T>` with
+  `impl Sh for i64`) runs instead of hitting an internal "not supported"
+  panic (a regression from the previous fix), and a generic function
+  calling such a method links on `kryos build`. Pinned by the
+  `lk_map_delete_tuple`, `lk_throw_msg_operand_temp`,
+  `lk_shared_payload_owned_elems`, `lk_struct_tuple_shared_field` and
+  `lk_tuple_shared_project` matrix rows and
+  `tests/zero_holes/l141_generic_impl_builtin_recv.kry`.
+- A third review round found and fixed: a `shared` handle stored directly
+  as a map value or array element is released when `map_delete`, a map
+  overwrite or `pop` removes it (it leaked with its payload on every
+  backend); a generic enum built straight into a map, array element or
+  call argument (`m[k] = Ok(..)`, `m[k] = None`, `ilen(None)`) no longer
+  leaks its box on `kryos run` / `kryos build`; inside `impl Trait for u8`
+  (or any builtin scalar or `str`) `self` has that type, so `self as i64`
+  compiles and a method named like a builtin (`len`, `abs`) can use `self`
+  (calling such a method with method syntax on a builtin receiver is still
+  E0107, as documented). Pinned by `lk_shared_container_remove`,
+  `lk_generic_enum_store_arg`, `l141_impl_builtin_self_cast` and
+  `l141_impl_builtin_named_method_self`.
+- Hardening: the standard library's `TcpStream.read`, `TlsStream.read_chunk`,
+  `File.read` and `read_stdin` read at most 16 MiB per call, like the
+  builtin `tcp_recv` (each already read "up to `n` bytes"; `read_all` and
+  `BufReader` loop), and throw on a negative size instead of allocating a
+  caller-given buffer unchecked
+  (`tests/zero_holes/l141_stdlib_read_size_negative.kry`).
+- A parameter a named function returns inside a struct, tuple, array or enum
+  literal (`fn mk(t) -> W { W { t: t } }`, `Some(t)`, `[t]`, an `if` /
+  `match` branch, with or without `return`) is now a copy, as it already was
+  for closures: a later caller write no longer shows through the returned
+  value (`tests/zero_holes/swv_param_into_returned_literal.kry`).
+- A struct bound to a `dyn Trait` binding (`let d: dyn T = p`) is the trait
+  object's own copy when the struct is written later in the function: on
+  `kryos run` / `kryos build` a later `p.n = ..` or a closure's whole
+  reassignment `p = P { .. }` showed through `d`, while LLVM kept the old
+  value (`tests/zero_holes/swv_closure_struct_reassign.kry`).
+- `0.0` and `-0.0` are one map key, as `0.0 == -0.0` says: `m[-0.0]` reads
+  the `0.0` entry, `contains` / `map_delete` find it and a literal
+  `{0.0: 1, -0.0: 2}` has one entry. A NaN key still matches only a NaN with
+  the same bits (`tests/zero_holes/swv_float_key_signed_zero.kry`).
+- A closure's own struct or tuple parameter that the closure writes is the
+  closure's copy, as a named function's is: on `kryos run` / `kryos build`
+  `|x: S| { x.n = 9 }` called directly or through a struct `fn` field changed
+  the caller's struct, and for a heap-bearing `@copy` struct LLVM released
+  the caller's array (a double free)
+  (`tests/zero_holes/swv_closure_struct_param.kry`,
+  `tests/zero_holes/swv_copy_closure_param_field.kry`).
+- An `@copy` struct stored into or read out of a container is its own value
+  on `kryos run` / `kryos build`, as it already was on `--release`: before, a
+  write to the source after `[a]`, `W { c: b }`, `(c, 1)`, `ys[0] = d`,
+  `m["k"] = e`, `push(out, c)` or `ws.c = f` showed in the container, and a
+  write to a `for` / `match` / `let` binding taken out of one showed in the
+  element. One heap-bearing `@copy` value stored twice (`[c, c]`, a `push`
+  of the same value in a loop) had its fields released twice (a double free)
+  (`tests/zero_holes/swv_copy_aggregate_alias.kry`).
+- A struct coerced into a `dyn` is the trait object's own copy at every site,
+  not only at `let d: dyn T = p`: passed to a `dyn` function or method
+  parameter, stored in a `dyn` field, returned as a `dyn`, or produced by an
+  `if` / `match` / block for a `dyn` binding, a later write to the struct
+  showed through the trait object on `kryos run` / `kryos build`, and a
+  write to an array field showed on every backend
+  (`tests/zero_holes/swv_dyn_coerce_arg_branch.kry`).
+- A parameter that reaches a function's return through a local is a copy, as
+  a directly returned one already was: coerced into a `dyn` (`let d: dyn T =
+  p`, an `if` value, a `dyn` argument, `self` as a `dyn`), wrapped in a
+  variant (`let o = Some(p)`, `match Some(p)`), or bound by a tuple
+  destructure or match pattern (`let (x, y) = (p, 1)`, `match (p, 1)`), a
+  later caller write showed through the returned value
+  (`tests/zero_holes/swv_param_via_local_return.kry`).
+- An `Option` / `Result` / user enum holding a struct, tuple or array that a
+  function returns out of a parameter (`fn pass(o: Option<S>) -> Option<S> {
+  return o }`, also through an `if` and as the implicit tail) is the caller's
+  own copy, as a struct is; a copied struct, tuple or array copies such an
+  enum inside it too (`W { o: Some(p) }`, `[Some(p)]`). Before, a later write
+  to the original showed through the returned value on every backend
+  (`tests/zero_holes/swv_enum_param_return.kry`).
+- Documented: `std::collections` `Set.add` and `Dict.set` share the parent's
+  map like `push` shares a List's buffer. After `let b = a.add(2)` the parent
+  answers `contains(2)` true while its `len()` is unchanged, and `d.set(k, v)`
+  changes `d.get(k)`; keep using only the result (`s = s.add(v)`). The
+  threaded form is pinned (`tests/zero_holes/swv_set_dict_thread.kry`).
+- The last six 1.4.0 leaks are fixed on all three backends, and
+  `tests/ownership_matrix/EXPECTED_RED.txt` is empty: a statement's
+  temporaries on a `?` early return and in a `try` body that throws; the
+  inner share of a nested enum pattern (`Out.W(In.X(s))`); a tuple holding an
+  enum element (LLVM now releases and shares a tuple's boxed enum element); a
+  closure bound out of an enum payload on `kryos run` / `kryos build`; and one
+  arc block per call of a closure taking a struct parameter on `--release`.
+  Also fixed: `pr(Ok(s))`, a `Result` constructor passed straight to a call,
+  leaked its boxed payload on every backend.
+- A closure returned out of an enum payload binding (`H.F(f) => return f`)
+  printed a wrong value and released a freed closure on `--release`; the
+  binding now holds its own reference on every backend
+  (`tests/zero_holes/l141_closure_enum_payload.kry`).
+- Valid programs that failed to build: `match` on a struct with an array
+  field and only a `_` arm, a trait method returning a heap-bearing struct
+  called statically, and `let s: Self = self` in a trait default method
+  (`--release`); `impl<T: Sh> Sh for Box<T>` calling the bound's method on
+  `self.v` (link error on every backend; direct and `dyn` calls both work,
+  `tests/zero_holes/l141_impl_bound_*.kry`).
+- A `panic(..)` / `exit(..)` / `abort()` arm or branch never yields a value,
+  like `throw`: `match x { 0 => panic("zero"), n => n }` and
+  `let w = if c { panic("big") } else { 4 }` take the other arms' type instead
+  of failing with `E0100` (a user function named `panic` is not treated so).
+- `range(a, b)` used as a value without `use std::iter::{range}` is `E0110`
+  naming the import instead of a link error. `str_byte_len` and
+  `str_data_ptr` link on every backend and need `ffi` in user code (`E0505`).
+- A closure's return mismatch names the closure (`closure (in `main`)`)
+  instead of the enclosing function, with a hint when the declared type is a
+  `dyn` (a closure's return value is not boxed into `dyn`).
+- Hardening: `dir_walk` does not follow symlinks or junctions (a link loop
+  ended only at the path length limit); HTTP / HTTPS responses are capped at
+  256 MiB and the request's deadline; `recv` on TCP / TLS / unix sockets caps
+  its buffer at 16 MiB; `std::json` never revives a node whose last reference
+  is gone.
+
 ## [1.4.0] - 2026-12-13 - PUBLIC PREVIEW
 
 **1.4.0 is a public preview, not a final release.** It closes every known

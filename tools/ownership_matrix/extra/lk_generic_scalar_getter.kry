@@ -1,0 +1,52 @@
+// 1.4.1 verifier round 16: a generic method returning a `T` field
+// (`fn get(self) -> U { return self.v }`) leaked its receiver when `T` was a
+// scalar (`Bx<i64>`, `Bx<f64>`, `Bx<bool>`, `Pr<i64, str>.geta()`); its
+// monomorphized copy has concrete types.
+struct Bx<T> {
+    v: T,
+    n: i64,
+    tag: str,
+}
+
+struct Pr<A, B> {
+    a: A,
+    b: B,
+}
+
+impl<U> Bx<U> {
+    fn get(self) -> U {
+        return self.v
+    }
+    fn tget(self) -> U {
+        self.v
+    }
+}
+
+impl<A, B> Pr<A, B> {
+    fn geta(self) -> A {
+        return self.a
+    }
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        let b: Bx<i64> = Bx { v: 5, n: 2, tag: "t" + s }
+        acc = acc + b.get() + b.tget()
+        let f: Bx<f64> = Bx { v: 1.5, n: 2, tag: "t" + s }
+        acc = acc + (f.get() as i64)
+        let c: Bx<bool> = Bx { v: true, n: 2, tag: "t" + s }
+        if c.get() { acc = acc + 1 }
+        let p: Pr<i64, str> = Pr { a: 1, b: "b" + s }
+        acc = acc + p.geta()
+        let q: Bx<str> = Bx { v: "v" + s, n: 2, tag: "t" + s }
+        acc = acc + len(q.get())
+        i = i + 1
+    }
+    println(to_string(acc))
+}

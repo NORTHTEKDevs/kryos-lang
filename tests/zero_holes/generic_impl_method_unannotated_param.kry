@@ -1,0 +1,25 @@
+// 1.4.1 verifier round 43 (V43-2): the round-42 rule (an unannotated
+// parameter that takes its type from another function's generic `T` is E0100)
+// also covers a method of a GENERIC impl: `Bx<T>.show(self, x)` is compiled
+// per `Bx` instance, not per the caller's `U`, so `to_string(x)` printed an
+// address and `==` compared handles on every backend.
+// expect-check: E0100
+struct Bx<T> {
+    v: T,
+}
+
+impl<T> Bx<T> {
+    fn show(self, x) -> str {
+        return to_string(x)
+    }
+}
+
+fn g<U>(b: Bx<i64>, u: U) -> str {
+    return b.show(u)
+}
+
+fn main() {
+    let b = Bx { v: 1 }
+    println(g(b, [1, 2]))
+    println(g(b, "str"))
+}

@@ -1,0 +1,48 @@
+// Reassigning a dyn local from a call result inside a `try` block leaks one
+// object (arc + its str) per execution. Outside `try`, and `d = e` inside
+// `try`, are balanced.
+trait Sh {
+    fn area(self) -> i64
+}
+
+struct Sq {
+    s: i64,
+    tag: str,
+}
+
+impl Sh for Sq {
+    fn area(self) -> i64 {
+        return self.s * self.s + len(self.tag)
+    }
+}
+
+fn mk(i: i64) -> dyn Sh {
+    let q: dyn Sh = Sq { s: 1, tag: "m" + to_string(i) }
+    return q
+}
+
+fn round(i: i64) -> i64 {
+    let mut d: dyn Sh = Sq { s: 2, tag: "d" + to_string(i) }
+    try {
+        d = mk(i)
+    } catch err {
+        println(err)
+    }
+    return d.area()
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let mut it = 10
+    if len(a) > 1 {
+        it = parse_int(a[len(a) - 1])
+    }
+    let mut tot = 0
+    let mut i = 0
+    while i < it {
+        tot = tot + round(i)
+        i = i + 1
+    }
+    println(tot)
+}

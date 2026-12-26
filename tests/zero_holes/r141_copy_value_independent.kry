@@ -1,0 +1,59 @@
+// expect-out: self 1 1 66 | push 2 3 | closure 1 44 | param 1 100 | maplit 1 1 | plainmaplit 1 1
+// 1.4.1 verifier round 8: a `@copy` struct is a value. A callee (method `self`,
+// parameter, closure parameter) that writes it, array fields included, works on
+// its own copy; a map literal's value is the literal's own copy, `@copy` or not.
+@copy
+struct C {
+    xs: [i64],
+    k: i64,
+}
+struct D {
+    xs: [i64],
+    k: i64,
+}
+impl C {
+    fn poke(self) -> i64 {
+        self.xs[0] = 77
+        self.k = 66
+        return self.k
+    }
+}
+fn wpush(c: C) -> i64 {
+    c.xs = push(c.xs, 5)
+    return len(c.xs)
+}
+fn wpc(c: C) -> i64 {
+    c.xs[0] = 100
+    return c.xs[0]
+}
+fn mk() -> C {
+    return C { xs: [1, 2], k: 1 }
+}
+fn main() {
+    let g = mk()
+    let r1 = g.poke()
+    println("self {g.xs[0]} {g.k} {r1}")
+    let g3 = mk()
+    let r3 = wpush(g3)
+    println("push {len(g3.xs)} {r3}")
+    let g4 = mk()
+    let cl = |c: C| -> i64 {
+        c.xs[0] = 44
+        return c.xs[0]
+    }
+    let r4 = cl(g4)
+    println("closure {g4.xs[0]} {r4}")
+    let g5 = mk()
+    let r5 = wpc(g5)
+    println("param {g5.xs[0]} {r5}")
+    let mut e = mk()
+    let m: map<str, C> = {"x": e}
+    e.k = 3
+    e.xs[0] = 9
+    println("maplit {m["x"].k} {m["x"].xs[0]}")
+    let mut f = D { xs: [1, 2], k: 1 }
+    let m2: map<str, D> = {"x": f}
+    f.k = 3
+    f.xs[0] = 9
+    println("plainmaplit {m2["x"].k} {m2["x"].xs[0]}")
+}

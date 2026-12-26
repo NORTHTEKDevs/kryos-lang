@@ -1,0 +1,42 @@
+// expect-out: 42 | 42 | 8 | 1.5 | true
+// 1.4.1 verifier round 4 finding 5: `fn inc(self) -> Self` in an impl for a builtin scalar
+// (u8, i64, ...) failed the LLVM build (`store %u8 zeroinitializer, ptr %_sret`): `Self`
+// lowered to a struct named after the builtin and the method returned through an sret
+// aggregate. `Self` is now the builtin type itself (as the checker's builtin_impl_target),
+// so it matches the explicit `-> u8` form.
+trait Inc {
+    fn inc(self) -> Self
+}
+impl Inc for u8 {
+    fn inc(self) -> Self {
+        return self + 1
+    }
+}
+impl Inc for i64 {
+    fn inc(self) -> Self {
+        return self + 1
+    }
+}
+impl Inc for f64 {
+    fn inc(self) -> Self {
+        return self + 0.5
+    }
+}
+impl Inc for bool {
+    fn inc(self) -> Self {
+        return not self
+    }
+}
+fn g<T: Inc>(x: T) -> T {
+    return x.inc()
+}
+fn main() {
+    let b: u8 = 41
+    let c: u8 = g(b)
+    println(c)
+    println(g(41))
+    let d: u8 = g(g(6))
+    println(d)
+    println(g(1.0))
+    println(g(false))
+}

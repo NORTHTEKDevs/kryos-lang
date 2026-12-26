@@ -1,0 +1,51 @@
+// 1.4.1 round 9: an element overwrite whose replaced value leaked.
+// Modes 1-2: an empty literal inside a tuple literal (`a[0] = ("", [])`) typed
+// the replaced tuple's array as `[i64]`, so its strings were never released.
+// Modes 3-5: an element overwrite of an array of maps captured by a closure;
+// the closure env freed the replaced map untyped (Cranelift), leaking its
+// keys and values.
+fn run(mode: i64, s: str) -> i64 {
+    let mut acc = 0
+    if mode == 1 {
+        let mut a: [(str, [str])] = [("t" + s, ["u" + s, "w" + s])]
+        a[0] = ("", [])
+        acc = acc + len(a) + len(a[0].1)
+    } elif mode == 2 {
+        let mut a: [(str, map<str, str>)] = [("t" + s, {"k": "v" + s})]
+        a[0] = ("x" + s, {})
+        acc = acc + len(a[0].0) + len(a[0].1)
+    } elif mode == 3 {
+        let mut a: [map<str, str>] = [{"k": "v" + s}]
+        let c = || -> i64 { return len(a[0]["k"]) }
+        a[0] = {"k": "longer" + s}
+        acc = acc + c() + len(a[0]["k"])
+    } elif mode == 4 {
+        let mut a: [map<str, str>] = [{"k": "v" + s}, {"j": "w" + s}]
+        let c = || -> i64 { return len(a) }
+        a[1] = {}
+        acc = acc + c() + len(a[0])
+    } elif mode == 5 {
+        let mut a: [[map<str, str>]] = [[{"k": "v" + s}]]
+        let c = || -> i64 { return len(a[0]) }
+        a[0] = [{"z": "q" + s}, {}]
+        acc = acc + c() + len(a[0][0]["z"])
+    }
+    return acc
+}
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        let mut m = 1
+        while m <= 5 {
+            acc = acc + run(m, s)
+            m = m + 1
+        }
+        i = i + 1
+    }
+    println(acc)
+}

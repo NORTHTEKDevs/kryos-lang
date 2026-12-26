@@ -1,0 +1,36 @@
+// expect-check: E0507
+// The `file_read` value is bound before the block, so only the call charge can reject it.
+// 1.4.1: a same-named handler reached through a struct field (`h.b.go(rd)`) is resolved
+// to its actor like a local: B1.go calls its argument, so handing it `file_read` inside
+// `deny!(fs:read)` is rejected even though A1.go (same name) never calls its argument.
+fn rd() -> str {
+    return file_read("x")
+}
+struct Holder {
+    b: B1
+}
+actor A1 {
+    n: i64
+
+    fn go(self, f: fn() -> str) {
+        println("a")
+    }
+}
+actor B1 {
+    n: i64
+
+    fn go(self, f: fn() -> str) {
+        println(f())
+    }
+}
+@capabilities(fs:read)
+fn main() {
+    let a = A1()
+    let h = Holder { b: B1() }
+    a.go(rd)
+    let g: fn() -> str = rd
+    deny!(fs:read) {
+        h.b.go(g)
+        sleep(200)
+    }
+}

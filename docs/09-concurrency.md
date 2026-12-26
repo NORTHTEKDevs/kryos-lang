@@ -162,6 +162,14 @@ sleep(1000)
 > **Note:** Handler return values are discarded (fire-and-forget); a
 > request-response pattern needs a reply channel. Messages to one actor are
 > processed in order; different actors run concurrently.
+>
+> **Lifetime:** an actor lives, with its thread and its state, until `main`
+> returns, even after the last handle to it is gone (a handle is a plain id
+> with no reference count, and a message sent to it may still be queued). At
+> `main` exit the runtime drains every mailbox and joins every actor thread.
+> Create long-lived actors once and send them messages; creating one per
+> request in a long-running loop grows the process by one thread each time
+> (`tests/known_failures/bd_actor_lifetime.kry`).
 
 Actors are Kryos's structured-concurrency model. An actor is a self-contained unit with private state and message handlers. No one can read or write an actor's state directly -- the only way to interact is by sending messages through its handlers. See `examples/actors.kry` for a runnable program.
 

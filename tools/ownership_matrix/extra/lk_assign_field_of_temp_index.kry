@@ -1,0 +1,118 @@
+// Use-after-free row (1.4.1 verifier round 10, findings 1-2): a struct read out of
+// a call result's map value or array element, assigned to an existing local or a
+// global (`q = mko(s)["p"].q`, `q = mka(s)[0].q`), aliased the temporary the
+// statement releases. Modes 2-4 and 7 (stores into a field, element, map value)
+// are covered by their own leak rows; mode 11 is the by-move closure capture.
+struct Q {
+    t: str,
+    ys: [str],
+}
+struct P {
+    q: Q,
+    n: str,
+}
+struct W {
+    q: Q,
+}
+let mut GQ: Q = Q { t: "g", ys: [] }
+fn mko(s: str) -> map<str, P> {
+    return {"p": P { q: Q { t: "t" + s, ys: ["y" + s, "z" + s] }, n: "n" + s }}
+}
+fn mka(s: str) -> [P] {
+    return [P { q: Q { t: "t" + s, ys: ["y" + s, "z" + s] }, n: "n" + s }]
+}
+fn chk(q: Q, s: str) -> i64 {
+    let mut bad = 0
+    if q.t != "t" + s {
+        bad = bad + 1000000
+    }
+    if len(q.ys) != 2 {
+        bad = bad + 1000000
+    } elif q.ys[1] != "z" + s {
+        bad = bad + 1000000
+    }
+    return bad
+}
+fn run(mode: i64, s: str) -> i64 {
+    let mut acc = 0
+    if mode == 1 {
+        let mut q = Q { t: "old", ys: [] }
+        q = mko(s)["p"].q
+        acc = acc + chk(q, s)
+    } elif mode == 2 {
+        let mut w = W { q: Q { t: "old", ys: [] } }
+        w.q = mko(s)["p"].q
+        acc = acc + chk(w.q, s)
+    } elif mode == 3 {
+        let mut a: [Q] = [Q { t: "old", ys: [] }]
+        a[0] = mko(s)["p"].q
+        acc = acc + chk(a[0], s)
+    } elif mode == 4 {
+        let mut m: map<str, Q> = {}
+        m["k"] = mko(s)["p"].q
+        acc = acc + chk(m["k"], s)
+    } elif mode == 5 {
+        GQ = mko(s)["p"].q
+        acc = acc + chk(GQ, s)
+    } elif mode == 6 {
+        let mut n = "old"
+        n = mko(s)["p"].n
+        acc = acc + len(n)
+        if n != "n" + s {
+            acc = acc + 1000000
+        }
+    } elif mode == 7 {
+        let mut p = P { q: Q { t: "old", ys: [] }, n: "" }
+        p = mko(s)["p"]
+        acc = acc + chk(p.q, s)
+    } elif mode == 8 {
+        let mut q = Q { t: "old", ys: [] }
+        q = mka(s)[0].q
+        acc = acc + chk(q, s)
+    } elif mode == 9 {
+        let mut ys: [str] = []
+        ys = mko(s)["p"].q.ys
+        acc = acc + len(ys)
+        if ys[1] != "z" + s {
+            acc = acc + 1000000
+        }
+    } elif mode == 10 {
+        let mut q = Q { t: "old", ys: [] }
+        let mut i = 0
+        while i < 2 {
+            q = mko(s)["p"].q
+            i = i + 1
+        }
+        acc = acc + chk(q, s)
+    } elif mode == 11 {
+        let mut q = Q { t: "old", ys: [] }
+        let mut f = || {
+            q = mko(s)["p"].q
+            return 0
+        }
+        acc = acc + f() + chk(q, s)
+    } elif mode == 12 {
+        let mut q = Q { t: "old", ys: [] }
+        if len(s) > 0 {
+            q = mko(s)["p"].q
+        }
+        acc = acc + chk(q, s)
+    }
+    return acc
+}
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let modes = [1, 5, 6, 8, 9, 10, 12]
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        let s = to_string(i % 7)
+        for m in modes {
+            acc = acc + run(m, s)
+        }
+        i = i + 1
+    }
+    println(acc)
+}

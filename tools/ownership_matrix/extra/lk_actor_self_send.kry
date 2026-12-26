@@ -1,0 +1,48 @@
+// 1.4.1 verifier round 11: inside a handler `self` is the actor's state
+// pointer, not its id; `self.m(..)` sent to that number found no actor, the
+// message was dropped and the sender waiting on its reply hung forever.
+// A stateless actor and two actors of one type relaying to themselves.
+use std::chan::{Channel, new_channel, send_val, receive}
+
+actor Hop {
+    fn go(self, s: str, k: i64, reply: Channel) {
+        if k > 0 {
+            self.go(s + "!", k - 1, reply)
+        } else {
+            send_val(reply, len(s))
+        }
+    }
+}
+
+actor Cnt {
+    base: i64
+    fn go(self, k: i64, reply: Channel) {
+        self.base = self.base + 1
+        if k > 0 {
+            self.go(k - 1, reply)
+        } else {
+            send_val(reply, self.base)
+        }
+    }
+}
+
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let h = Hop()
+    let c1 = Cnt()
+    let c2 = Cnt()
+    let r = new_channel()
+    let mut acc = 0
+    let mut i = 0
+    while i < n {
+        h.go("ab", 4, r)
+        acc = acc + receive(r)
+        c1.go(2, r)
+        acc = acc + receive(r)
+        c2.go(5, r)
+        acc = acc + receive(r)
+        i = i + 1
+    }
+    println(to_string(acc))
+}

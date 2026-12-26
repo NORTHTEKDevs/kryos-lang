@@ -1,0 +1,75 @@
+// 1.4.1 round 11 (finding 2, depth 1): a field of a call result stored into
+// a global (`GQ = mkp(s).q`), a struct literal (`H { q: mkp(s).q }`) or a
+// payload (`Some(mkp(s).q)`): the rest of the call result leaked.
+use std::option::{Option, Some, None}
+struct Q {
+    t: str,
+    ys: [str],
+}
+struct P {
+    q: Q,
+    name: str,
+}
+struct H {
+    q: Q,
+    k: i64,
+}
+let mut GQ: Q = Q { t: "g", ys: ["g"] }
+let mut GS: str = "g"
+fn chk(a: str, b: str) -> i64 {
+    if a == b {
+        return 0
+    }
+    return 1000000
+}
+fn mkq(s: str) -> Q {
+    return Q { t: "t" + s, ys: ["y" + s, "z" + s] }
+}
+fn mkp(s: str) -> P {
+    return P { q: mkq(s), name: "n" + s }
+}
+fn run(mode: i64, s: str) -> i64 {
+    let mut acc = 0
+    if mode == 1 {
+        GQ = mkq(s)
+        acc = acc + chk(GQ.t, "t" + s)
+    } elif mode == 2 {
+        GQ = mkp(s).q
+        acc = acc + chk(GQ.t, "t" + s)
+    } elif mode == 3 {
+        let p = mkp(s)
+        GQ = p.q
+        acc = acc + chk(GQ.t, "t" + s)
+    } elif mode == 4 {
+        let h = H { q: mkp(s).q, k: 2 }
+        acc = acc + chk(h.q.t, "t" + s)
+    } elif mode == 5 {
+        let o = Some(mkp(s).q)
+        acc = acc + 1
+    } elif mode == 6 {
+        let tp = (mkp(s).q, 3)
+        acc = acc + chk(tp.0.ys[1], "z" + s)
+    } elif mode == 7 {
+        GS = mkp(s).name
+        acc = acc + chk(GS, "n" + s)
+    } elif mode == 8 {
+        GS = mkp(s).q.t
+        acc = acc + chk(GS, "t" + s)
+    }
+    return acc
+}
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut acc = 0
+    let mut mode = 1
+    while mode <= 8 {
+        let mut i = 0
+        while i < n {
+            acc = acc + run(mode, to_string(i % 7))
+            i = i + 1
+        }
+        mode = mode + 1
+    }
+    println(to_string(acc))
+}

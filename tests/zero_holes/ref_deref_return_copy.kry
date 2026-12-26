@@ -1,0 +1,85 @@
+// expect-out: a1 e | a2 e | a3 e | a4 q | a5 q | a6 e | a8 e | a9 y | a10 q | lit e
+// Verifier round 31 (finding 1): a value returned out of a `&T` parameter
+// through a deref (`return *r`, `return (*r).0`, `let u = *r; return u.0`,
+// a literal holding `*r`) shared the caller's buffers, so writing the
+// returned value changed the caller's argument. A value returned out of a
+// parameter is a copy (CLAUDE.md #23); through a reference it is too.
+struct W { t: (str, [str]), xs: [str] }
+
+fn a1(r: &((str, [str]), str)) -> (str, [str]) {
+    let u = *r
+    return u.0
+}
+fn a2(r: &((str, [str]), str)) -> (str, [str]) {
+    return (*r).0
+}
+fn a3(r: &((str, [str]), str)) -> ((str, [str]), str) {
+    let u = *r
+    return u
+}
+fn a4(r: &W) -> W {
+    return *r
+}
+fn a5(r: &W) -> [str] {
+    let u = *r
+    return u.xs
+}
+fn a6(r: &W) -> (str, [str]) {
+    let u = *r
+    return u.t
+}
+fn a8(r: &(str, [str])) -> (str, [str]) {
+    return *r
+}
+fn a9(r: &[str]) -> [str] {
+    return *r
+}
+fn a10(r: &W) -> [str] {
+    return (*r).xs
+}
+fn lit(r: &[str]) -> ([str], i64) {
+    return (*r, 1)
+}
+
+fn main() {
+    let t1 = (("t", ["e"]), "s")
+    let b1 = a1(&t1)
+    b1.1[0] = "CHANGED"
+    println("a1 " + t1.0.1[0])
+    let t2 = (("t", ["e"]), "s")
+    let b2 = a2(&t2)
+    b2.1[0] = "CHANGED"
+    println("a2 " + t2.0.1[0])
+    let t3 = (("t", ["e"]), "s")
+    let b3 = a3(&t3)
+    b3.0.1[0] = "CHANGED"
+    println("a3 " + t3.0.1[0])
+    let w4 = W { t: ("t", ["e"]), xs: ["q"] }
+    let c4 = a4(&w4)
+    c4.xs[0] = "CHANGED"
+    println("a4 " + w4.xs[0])
+    let w5 = W { t: ("t", ["e"]), xs: ["q"] }
+    let c5 = a5(&w5)
+    c5[0] = "CHANGED"
+    println("a5 " + w5.xs[0])
+    let w6 = W { t: ("t", ["e"]), xs: ["q"] }
+    let c6 = a6(&w6)
+    c6.1[0] = "CHANGED"
+    println("a6 " + w6.t.1[0])
+    let tt = ("t", ["e"])
+    let c8 = a8(&tt)
+    c8.1[0] = "CHANGED"
+    println("a8 " + tt.1[0])
+    let ys = ["y"]
+    let c9 = a9(&ys)
+    c9[0] = "CHANGED"
+    println("a9 " + ys[0])
+    let w10 = W { t: ("t", ["e"]), xs: ["q"] }
+    let c10 = a10(&w10)
+    c10[0] = "CHANGED"
+    println("a10 " + w10.xs[0])
+    let zs = ["e"]
+    let cl = lit(&zs)
+    cl.0[0] = "CHANGED"
+    println("lit " + zs[0])
+}

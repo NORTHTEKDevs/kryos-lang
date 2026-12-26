@@ -1,0 +1,32 @@
+// Leak row (1.4.1): a nullary variant of an enum with a heap payload variant (`let t = F.C`,
+// `[F.C]`, `(F.C, 2)`) leaked one Cranelift box per evaluation. `F.C` is written like a field
+// read, so lowering shared it like an element read: two owners, one drop. LLVM was flat.
+enum F {
+    B(str),
+    C,
+}
+fn tag(f: F) -> i64 {
+    return match f {
+        F.C => 1,
+        F.B(s) => len(s),
+    }
+}
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut c = 0
+    let mut i = 0
+    while i < iters {
+        let t = F.C
+        c = c + tag(t)
+        let xs = [F.C, F.B("bb")]
+        c = c + tag(xs[0]) + tag(xs[1])
+        let p = (F.C, 2)
+        c = c + tag(p.0) + p.1
+        i = i + 1
+    }
+    println(c)
+}

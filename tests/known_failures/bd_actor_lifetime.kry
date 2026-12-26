@@ -1,0 +1,33 @@
+// Measured 2026-12-25 on closeout/ownership-1.4.1 (JIT = kryos run, CL = kryos build, LL = kryos build --release): prints 450, rc 0, on JIT, CL and LL.
+// EXPECTED (by design, 1.4.1 verifier round 63, V63-4): every actor `one` creates stays alive, with its thread and
+// state, until `main` returns, although no handle to it is left after `one` returns.
+// WHY IT STAYS: an actor handle is a plain id with no reference count; a message sent to an actor may still be queued
+// when the last handle goes away, and handlers are fire-and-forget. Reclaiming an actor earlier needs counted actor
+// handles, which changes when handlers run (a lifetime-semantics change, not a fix). Memory is reclaimed at `main`
+// exit: the runtime closes every mailbox, drains it and joins the threads. Create long-lived actors once and send
+// them messages; do not create one per request in a long-running loop.
+actor Acc {
+    n: i64
+
+    fn put(self, i: i64, reply: i64) {
+        self.n = self.n + i
+        send(reply, self.n)
+    }
+}
+
+fn one(i: i64) -> i64 {
+    let ch = chan()
+    let a = Acc()
+    a.put(i % 10, ch)
+    return recv(ch)
+}
+
+fn main() {
+    let mut acc = 0
+    let mut i = 0
+    while i < 100 {
+        acc = acc + one(i)
+        i = i + 1
+    }
+    println(to_string(acc))
+}

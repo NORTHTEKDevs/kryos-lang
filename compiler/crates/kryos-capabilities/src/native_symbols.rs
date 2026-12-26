@@ -65,6 +65,8 @@ pub const CAPABILITY_NATIVES: &[(&str, Capability)] = &[
     ("arc_ref_count", Capability::Ffi),
     ("arc_release", Capability::Ffi),
     ("arc_release_i64", Capability::Ffi),
+    // 1.4.1 (V38-7): a plain enum's box, ARC or `calloc`, released through the right allocator
+    ("enum_box_release", Capability::Ffi),
     // drop_call invokes a caller-supplied fn pointer on a caller-supplied address (deep-drop trampoline)
     ("drop_call", Capability::Ffi),
     ("arc_retain", Capability::Ffi),
@@ -72,6 +74,25 @@ pub const CAPABILITY_NATIVES: &[(&str, Capability)] = &[
     ("arc_set_drop", Capability::Ffi),
     ("arc_set_drop_i64", Capability::Ffi),
     ("struct_release_shared", Capability::Ffi),
+    // ffi: compiler-emitted shared/weak payload drop thunks (1.4.1); each frees the
+    // payload behind a caller-supplied address, so it is raw memory authority
+    ("arc_drop_arc", Capability::Ffi),
+    ("arc_drop_arr", Capability::Ffi),
+    ("arc_drop_arr_arc", Capability::Ffi),
+    ("arc_drop_arr_arr", Capability::Ffi),
+    ("arc_drop_arr_map", Capability::Ffi),
+    ("arc_drop_arr_str", Capability::Ffi),
+    ("arc_drop_map_ia", Capability::Ffi),
+    ("arc_drop_map_if", Capability::Ffi),
+    ("arc_drop_map_ii", Capability::Ffi),
+    ("arc_drop_map_im", Capability::Ffi),
+    ("arc_drop_map_is", Capability::Ffi),
+    ("arc_drop_map_sa", Capability::Ffi),
+    ("arc_drop_map_sf", Capability::Ffi),
+    ("arc_drop_map_si", Capability::Ffi),
+    ("arc_drop_map_sm", Capability::Ffi),
+    ("arc_drop_map_ss", Capability::Ffi),
+    ("arc_drop_str", Capability::Ffi),
     ("struct_retain", Capability::Ffi),
     // fs:write
     ("buf_write_to_file", Capability::FsWrite),
@@ -285,7 +306,7 @@ pub const USER_EXTERN_AMBIENT_NATIVES: &[&str] = &[
 
 pub const AMBIENT_NATIVES: &[&str] = &[
     // in-process concurrency (actors, channels, coop executor, futures, spawn, mutex)
-    "actor_lock", "actor_lock_i64", "actor_recv", "actor_recv_i64", "actor_recv_timeout_i64",
+    "actor_id_of_state", "actor_lock", "actor_lock_i64", "actor_recv", "actor_recv_i64", "actor_recv_timeout_i64",
     "actor_report_exception", "actor_send", "actor_send_i64", "actor_spawn", "actor_spawn_i64",
     "actor_unlock", "actor_unlock_i64", "actor_wait_all", "async_block_on", "async_current_task",
     "async_park_current", "async_run", "async_set_result", "async_spawn", "async_spawn_task",
@@ -333,7 +354,8 @@ pub const AMBIENT_NATIVES: &[&str] = &[
     "tuple_handle_release_if_ne", "tuple_release",
     // buffers (buf_*), base64 and hex codecs
     "b64url_to_hex_ks", "base64_decode", "base64_decode_ks", "base64_encode", "base64_encode_ks",
-    "buf_contents_to_str", "buf_free", "buf_get_byte", "buf_len", "buf_new", "buf_patch_i32_le",
+    "buf_contents_to_str", "buf_free", "buf_get_byte", "buf_is_live", "buf_len", "buf_new",
+    "buf_patch_i32_le", "buf_take_str", "buf_append_live", "buf_len_live",
     "buf_patch_i64_le", "buf_set_byte", "buf_to_str", "buf_write_byte", "buf_write_bytes",
     "buf_write_i16_le", "buf_write_i32_le", "buf_write_i64_le", "buf_write_str", "buf_write_zeros",
     "hex_to_b64url_ks",
@@ -370,6 +392,8 @@ pub const AMBIENT_NATIVES: &[&str] = &[
     "math_tan", "saturating_add_i64", "saturating_mul_i64", "saturating_sub_i64",
     "wrapping_add_i64", "wrapping_mul_i64", "wrapping_sub_i64",
     "int_arith", "overflow_panic", "null_fn_panic",
+    // compares its argument with 0 and panics; never dereferences it
+    "shared_check",
     // process: exit and own argv (args() is ambient)
     "builtin_abort", "builtin_args", "builtin_exit", "env_args_count", "env_platform", "process_argc",
     "process_argv", "process_exit",

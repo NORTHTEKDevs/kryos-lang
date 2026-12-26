@@ -1,0 +1,20 @@
+// 1.4.1 verifier round 38 (V38-3): `coop_spawn(t)` with a closure variable
+// lowered `t` as an expression statement, so the task silently never ran.
+// It is called by the task now, like `coop_spawn(|| t())`.
+// expect-out: lit ran | var ran | fn ran | end
+// free-diag: 1
+
+fn named() {
+    println("fn ran")
+}
+
+fn main() {
+    let t = || {
+        println("var ran")
+    }
+    coop_spawn(|| println("lit ran"))
+    coop_spawn(t)
+    coop_spawn(named)
+    coop_run()
+    println("end")
+}
