@@ -45,7 +45,7 @@ Every instruction is a list of effects on locals (the table lives in `kryos-mir/
 |---|---|
 | `Assign{d, Use(Local(s))}` | `Read(s)`; `d` = `Borrowed` (an alias). A retain that follows (`retain_for_ty`, `STRUCT_SHARE_FN`) makes it `Owned`. |
 | `Assign{d, Call{f, args}}` | by call class (below); unclassified: `Read` on each local argument, `d` = `Maybe` (never produces a finding) |
-| `Assign{d, ConstString / Array / Map / Tuple / Struct / EnumVariant / Closure / StringConcat / ArcAlloc / MakeTraitObject}` | `d` = `Owned` (a fresh allocation); a local component that is `Owned` is `Moved` into it, a `Borrowed` one is `Read` (the backend copies/retains it; Task 5 makes that explicit) |
+| `Assign{d, ConstString / Array / Map / Tuple / Struct / EnumVariant / Closure / StringConcat / ArcAlloc / MakeTraitObject}` | `d` = `Owned` (a fresh allocation); every local component is `Read`: the backends copy or retain components into the new value (Cranelift clones `str` fields, dups arrays, retains struct fields), so the component keeps its own state and an owned temp component is still released by the statement-end drops; Task 5 makes those copies explicit |
 | `Assign{d, Field / Index / EnumPayload / Deref}` | `Read(base)`; `d` = `Borrowed` |
 | `Assign{d, BinOp / UnOp / Cast / Const* scalar}` | `Read` operands; `d` plain |
 | `ArcRetain{p}` | `Retain(p)`: `Borrowed`/`Owned` -> `Owned` |
