@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-25
+
+1.4.1 fixes every known issue of the 1.4.0 public preview: the silent wrong
+values, the leaks and the valid programs that failed loudly. It also fixes
+every bug found by the 66 adversarial verifier rounds that followed. Round 62
+came back clean. On 2026-12-25 the project chose to ship after round 66
+instead of waiting for two consecutive clean rounds. 1.5 replaces the split
+ownership lowering with one ownership pass and a static checker, and every
+regression pin of the 66 rounds stays in the test suite. Two behaviours stay
+by design (`tests/known_failures/`): the stack guard on a 1,000,000-deep
+recursive enum `==` / `to_string`, and an actor living until `main` returns.
+
 ### Changed
 
 - LLVM `fib(40)` (1.6x to 1.7x Rust's default release build since 1.4) was
