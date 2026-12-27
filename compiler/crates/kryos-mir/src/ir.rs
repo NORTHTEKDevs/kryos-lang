@@ -877,22 +877,9 @@ pub enum Instruction {
         /// never performs the compensating retain, so one release is always
         /// correct there).
         retained_by_store: bool,
-        /// True when this container is a MAP (kryos_map_insert/_str), false
-        /// for an ARRAY (kryos_array_set). LLVM boxes a Struct/Enum 3rd
-        /// argument DIFFERENTLY per callee: kryos_array_set uses
-        /// `kryos_calloc` (matching `__kryos_drop_<T>`/`kryos_free`'s
-        /// expected header), but kryos_map_insert(_str) uses
-        /// `kryos_arc_alloc_i64` (an ARC header) instead -- freeing an
-        /// arc-boxed value with `kryos_free` misreads the header as a bogus
-        /// pool size-class and silently leaks it (reported, never
-        /// deallocated) rather than crashing. LLVM codegen drops payload
-        /// FIELDS the same way for both (the payload bytes are laid out
-        /// identically regardless of which allocator boxed them) but frees
-        /// the box itself via `kryos_arc_release` instead of `kryos_free`
-        /// when this is true. Cranelift ignores this field -- it boxes
-        /// Struct/Enum values via `kryos_calloc` uniformly regardless of
-        /// destination container.
-        via_map: bool,
+        // v1.5: no container flag. A Struct/Enum/Tuple array element and map
+        // value are one box on every backend (`kryos_calloc` + owner word),
+        // so the drop does not depend on which container held it.
     },
 
     /// Store a value into a struct field.

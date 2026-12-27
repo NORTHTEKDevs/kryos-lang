@@ -841,8 +841,9 @@ pub extern "C" fn kryos_map_free_with(map: i64, key_kind: i64, value_drop: exter
 
 /// A `map<K, (..)>` with TUPLE values: release each value's str/array/map
 /// elements (`kinds`: 4 bits per element, element 0 lowest -- 1 str, 2 array,
-/// 3 map), then the value itself. `boxed` 1 = the LLVM layout (an arc box
-/// holding the inline tuple, every element one 8-byte slot -- the compiler
+/// 3 map), then the value itself. `boxed` 1 = the LLVM layout (a
+/// `kryos_calloc` box, the array element's, holding the inline tuple, every
+/// element one 8-byte slot -- the compiler
 /// only selects this for such tuples), 0 = the Cranelift layout (a tuple
 /// KryosArray handle). Tuple values were never released.
 #[no_mangle]
@@ -856,23 +857,26 @@ pub extern "C" fn kryos_map_free_tuple_values(map: i64, key_kind: i64, kinds: i6
     });
 }
 
-/// One reference to an LLVM tuple map value (arc box, inline 8-byte slots):
-/// the elements go with the last reference.
+/// One owner of an LLVM tuple map value (v1.5: a `kryos_calloc` box with an
+/// owner word, the array element's box; inline 8-byte slots): the elements
+/// and the box go with the last owner.
 unsafe fn release_tuple_box(v: i64, kinds: i64) {
-    if crate::arc::kryos_arc_ref_count(v as *mut u8) <= 1 {
-        let slots = v as *const i64;
-        for i in 0..16 {
-            let k = (kinds >> (i * 4)) & 0xF;
-            if k != 0 {
-                free_entry_slot(*slots.add(i), k, 0);
-            }
+    let p = v as *mut u8;
+    if crate::alloc::kryos_struct_release_shared(p) != 0 {
+        return;
+    }
+    let slots = v as *const i64;
+    for i in 0..16 {
+        let k = (kinds >> (i * 4)) & 0xF;
+        if k != 0 {
+            free_entry_slot(*slots.add(i), k, 0);
         }
     }
-    crate::arc::kryos_arc_release(v as *mut u8);
+    crate::alloc::kryos_free(p);
 }
 
 /// The value a tuple-valued map slot held before `m[k] = v` replaced it:
-/// release it unless the store put the same handle back. LLVM layout (arc
+/// release it unless the store put the same handle back. LLVM layout (calloc
 /// box); `kryos_tuple_handle_release_if_ne` is the Cranelift one. MIR emits
 /// the handle name and the LLVM backend renames it.
 #[no_mangle]

@@ -1,0 +1,40 @@
+// expect-out: 29780
+// v1.5 Phase 1 Task 4 pin: struct, enum and tuple map values read by a spawned
+// thread through its map snapshot, 2000 times; the snapshot and the parent's map
+// each release their own reference to the shared value boxes.
+struct P {
+    name: str,
+    xs: [i64],
+}
+
+enum E {
+    S(str),
+    N,
+}
+
+@capabilities(all)
+fn main() {
+    let mut i = 0
+    let mut tot = 0
+    while i < 2000 {
+        let mut m: map<str, P> = {}
+        m["a"] = P { name: "nm" + to_string(i), xs: [i, 2] }
+        let mut me: map<str, E> = {}
+        me["b"] = E.S("e" + to_string(i))
+        let mut mt: map<str, (str, [i64])> = {}
+        mt["c"] = ("t" + to_string(i), [1, 2, 3])
+        let ch = chan()
+        spawn {
+            let p = m["a"]
+            let t = mt["c"]
+            let k = match me["b"] {
+                E.S(s) => len(s),
+                E.N => 0,
+            }
+            send(ch, len(p.name) + len(p.xs) + k + len(t.1))
+        }
+        tot = tot + recv(ch)
+        i = i + 1
+    }
+    println(tot)
+}

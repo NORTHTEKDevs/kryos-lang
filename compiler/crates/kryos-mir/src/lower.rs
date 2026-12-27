@@ -11041,7 +11041,6 @@ fn type_array_releases(blocks: &mut [BasicBlock], locals: &[MirLocal], copy_stru
                             new: new_op,
                             ty,
                             retained_by_store: false,
-                            via_map: false,
                         };
                     }
                 }
@@ -11071,7 +11070,6 @@ fn type_array_releases(blocks: &mut [BasicBlock], locals: &[MirLocal], copy_stru
                         new: new_op,
                         ty,
                         retained_by_store: false,
-                        via_map: false,
                     };
                     continue;
                 }
@@ -13078,7 +13076,6 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 new: Operand::Constant(Constant::Int(0)),
                                 ty: field_ty.clone(),
                                 retained_by_store: false,
-                                via_map: false,
                             });
                         }
                         if let Some(rf) = retain_src {
@@ -13408,7 +13405,6 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                         new: new_op,
                                         ty: global_ty.clone(),
                                         retained_by_store: false,
-                                        via_map: false,
                                     });
                                 }
                                 if let Some(rf) = retain_src {
@@ -14574,7 +14570,6 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     // struct: MIR shares it above and the
                                     // backend skips that retain.
                                     retained_by_store: !owned_struct_store,
-                                    via_map: matches!(obj_ty, MirType::Map { .. }),
                                 });
                             }
                         } else if let ast::Expr::Deref { inner, .. } = target {
@@ -29281,7 +29276,6 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                                     new: Operand::Constant(Constant::Int(0)),
                                     ty: vty,
                                     retained_by_store,
-                                    via_map: true,
                                 });
                             }
                             return RValue::Use(Operand::Local(res));
@@ -29313,7 +29307,6 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                                     new: Operand::Constant(Constant::Int(0)),
                                     ty: vty,
                                     retained_by_store: false,
-                                    via_map: true,
                                 });
                             }
                             return RValue::Use(Operand::Local(res));
