@@ -3656,7 +3656,7 @@ pub fn translate_function<M: Module>(
         copy_structs,
         user_func_names,
         closure_needs_lock,
-        owned_copy_locals: kryos_mir::copy_own::owned_copy_locals(mir_func, copy_structs, struct_defs),
+        owned_copy_locals: kryos_mir::copy_own::owned_copy_locals_of(mir_func, copy_structs, struct_defs),
         exc_exit_block: None,
         exc_slots: HashMap::new(),
     };

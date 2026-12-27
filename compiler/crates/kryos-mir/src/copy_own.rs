@@ -111,6 +111,20 @@ pub fn owned_copy_locals(
     analyze(func, copy_structs, struct_defs).owned
 }
 
+/// The owned `@copy` locals as the backends read them: the set
+/// `ownership::record_facts` stored on the final MIR, or derived here for MIR
+/// that did not come through the driver.
+pub fn owned_copy_locals_of(
+    func: &MirFunction,
+    copy_structs: &HashSet<String>,
+    struct_defs: &HashMap<String, Vec<(String, MirType)>>,
+) -> HashSet<u32> {
+    match &func.attributes.owned_copy_locals {
+        Some(owned) => owned.clone(),
+        None => owned_copy_locals(func, copy_structs, struct_defs),
+    }
+}
+
 /// Delete the `drop(local)` of an owned local at a point no path defines it
 /// and insert `drop(local)` before every definition of an owned `@copy` local that
 /// would overwrite a live value of it (`p = P { .. }` on a `let mut p`): the

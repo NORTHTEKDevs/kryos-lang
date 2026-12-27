@@ -774,6 +774,10 @@ pub struct MirAttributes {
     /// local there is a borrow, so the caller still frees it (1.4.1 leak
     /// copy_struct_call).
     pub copy_borrow_calls: Vec<(String, usize)>,
+    /// The `@copy` struct locals whose `Drop` frees their value, computed once
+    /// on the final MIR by `ownership::record_facts`. `None` (MIR that did not
+    /// come through the driver) means the backend derives it itself.
+    pub owned_copy_locals: Option<std::collections::HashSet<u32>>,
 }
 
 /// A single MIR function.

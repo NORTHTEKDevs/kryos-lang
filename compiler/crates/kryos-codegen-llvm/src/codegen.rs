@@ -3788,7 +3788,7 @@ impl LlvmCodegen {
         // on `self.stackable_locals` inside emit_aggregate_array, Drop, etc.
         self.stackable_locals = Self::compute_stackable_locals(func);
         self.owned_copy_locals =
-            kryos_mir::copy_own::owned_copy_locals(func, &self.copy_structs, &self.struct_defs);
+            kryos_mir::copy_own::owned_copy_locals_of(func, &self.copy_structs, &self.struct_defs);
 
         let fn_text_start = self.output.len();
         // Build the local type map for this function.

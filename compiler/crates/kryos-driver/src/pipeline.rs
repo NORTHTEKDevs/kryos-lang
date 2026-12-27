@@ -767,14 +767,10 @@ fn compile_module_impl(
         }
     };
 
-    // 9-pre. One ownership rule for `shared` handles (LEDGER item 137): replace
-    // lowering's per-shape retains / drops of handle locals with exactly the
-    // references each slot owns.
-    kryos_mir::shared_own::own_shared_refs_module(&mut mir);
-
-    // 9-pre-b. An `@copy` struct local that owns its value (copy_own) frees it
-    // at scope exit; free the value an overwrite (`p = P { .. }`) replaces too.
-    kryos_mir::copy_own::drop_overwritten_copies(&mut mir);
+    // 9-pre. The ownership pass (docs/mir-ownership-spec.md section 5): `shared`
+    // handles own exactly the references each slot holds, and an overwritten
+    // `@copy` value is dropped.
+    kryos_mir::ownership::run(&mut mir);
 
     // 9a. Populate source_file / source_line on each MIR function from AST spans.
     //     This is what drives accurate panic traces ("file.kry:42" instead of
@@ -925,7 +921,11 @@ fn compile_module_impl(
         }
     }
 
-    // 9e. Static ownership verifier (docs/mir-ownership-spec.md section 6) on
+    // 9e. Per-function ownership facts of the final MIR, read by the backends
+    // (the optimizer may have moved or deleted drops since `ownership::run`).
+    kryos_mir::ownership::record_facts(&mut mir);
+
+    // 9f. Static ownership verifier (docs/mir-ownership-spec.md section 6) on
     // the final MIR every backend and the MIR dump consume.
     let verify_mode = kryos_mir::verify_own::verify_mode();
     if verify_mode != kryos_mir::verify_own::VerifyMode::Off {
