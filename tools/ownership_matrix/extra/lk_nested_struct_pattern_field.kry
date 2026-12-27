@@ -1,0 +1,56 @@
+// v1.5 Task 5 (verifier, field-read classification): a str / array field bound
+// by a struct pattern nested in an enum payload (`E.Z(H { s, xs }, k) =>`,
+// `Box.B(P { n: 4, s: s }) => return s`) took an explicit retain on top of the
+// reference its field read already holds on every backend: one str and one
+// array leaked per match.
+struct P {
+    n: i64,
+    s: str,
+}
+
+struct H {
+    s: str,
+    xs: [i64],
+}
+
+enum Box {
+    B(P),
+    Z(H, i64),
+    E(i64),
+}
+
+fn name(b: Box) -> str {
+    match b {
+        Box.B(P { n: 4, s: s }) => {
+            return s
+        },
+        Box.B(p) => {
+            return p.s
+        },
+        Box.Z(H { s, xs }, k) => {
+            return s + to_string(len(xs) + xs[0] + k)
+        },
+        Box.E(k) => {
+            return "e"
+        },
+    }
+}
+
+fn body(i: i64) -> i64 {
+    let a = Box.B(P { n: i % 5, s: "v" + to_string(i % 7) })
+    let z = Box.Z(H { s: "h" + to_string(i % 3), xs: [i % 4, 1] }, 2)
+    return len(name(a)) + len(name(z))
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut s = 0
+    let mut i = 0
+    while i < n {
+        s = s + body(i)
+        i = i + 1
+    }
+    println("sum={s}")
+}

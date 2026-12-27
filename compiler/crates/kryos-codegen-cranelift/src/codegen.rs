@@ -4223,7 +4223,7 @@ fn translate_instruction<M: Module>(
                 }
             }
         }
-        Instruction::DropIfNe { old, new, ty, retained_by_store, .. } => {
+        Instruction::DropIfNe { old, new, ty } => {
             // Guarded drop for an overwritten container slot / struct field
             // holding a Struct/Enum value (LEDGER item 49). `old` is a
             // plain I64 local holding the raw handle read back before the
@@ -4263,36 +4263,6 @@ fn translate_instruction<M: Module>(
                     builder.ins().brif(ne, drop_block, &[], after_block, &[]);
                     builder.seal_block(drop_block);
                     builder.switch_to_block(drop_block);
-                    if *retained_by_store {
-                        // Cranelift's `kryos_array_set`/`kryos_map_insert(_str)`
-                        // codegen unconditionally retains a Struct/Enum 3rd
-                        // argument (LEDGER item 44 WAVE 1's compensating
-                        // fix), which nothing else ever balances for an
-                        // unnamed/inline enum RHS -- see the field's own doc
-                        // comment on `Instruction::DropIfNe`. The retain adds
-                        // AT MOST one extra unit (nothing else retains a
-                        // Struct/Enum value reaching this exact position),
-                        // and the SLOT'S VERY FIRST occupant (the array/map's
-                        // own initializer, never routed through
-                        // kryos_array_set/kryos_map_insert) carries NO extra
-                        // unit at all -- so the two histories can leave `old`
-                        // at either refcount, and a fixed "call the full drop
-                        // twice" is wrong for the un-retained history (it
-                        // double-frees an already-recycled box, caught live
-                        // by KRYOS_FREE_DIAG). Neutralize whichever extra
-                        // unit MIGHT be there with one explicit
-                        // `kryos_struct_release_shared` call (a same-history
-                        // no-op when there wasn't one -- it only decrements
-                        // when the count is already >0), THEN do exactly one
-                        // normal drop: by the time that runs, `old` is
-                        // provably back to sole ownership either way, so a
-                        // single `emit_drop_for_value` is correct for BOTH
-                        // histories.
-                        let release_shared_ref = ensure_func_ref_with_args(
-                            "kryos_struct_release_shared", builder, translator, module, 1,
-                        )?;
-                        builder.ins().call(release_shared_ref, &[old_val]);
-                    }
                     emit_drop_for_value(old_val, ty, builder, translator, module)?;
                     builder.ins().jump(after_block, &[]);
                     builder.seal_block(after_block);
@@ -6289,82 +6259,6 @@ fn translate_rvalue<M: Module>(
             let call_inst = builder.ins().call(func_ref, &arg_vals);
             let result0: Option<cranelift_codegen::ir::Value> =
                 builder.inst_results(call_inst).first().copied();
-
-            // Cranelift-only compensating retain for `m[k] = v` / `arr[i] = v`
-            // (IndexAssign lowers to a plain kryos_map_insert(_str)/
-            // kryos_array_set call, no dedicated MIR instruction) when `v` is
-            // Struct/Enum-typed. `kryos-mir::lower.rs`'s `retain_for_ty` (the
-            // shared, backend-agnostic helper that would normally emit this)
-            // only covers Str/Array/Map -- Struct/Enum was never included
-            // because the value-typed local `v` still gets its own ordinary
-            // scope-end Drop (IndexAssign is not one of the enum-constructor-
-            // argument sites `suppress_enum_field_arg_drops` covers), so the
-            // map/array entry's copy of the same box went unretained. LEDGER
-            // item 44 WAVE 1 (t10/closure-counter): `set!`'s `frame[name] =
-            // val` under-retained the freshly-computed `Value.Int`, freed by
-            // `val`'s own drop while the frame's entry still pointed at it --
-            // the next read was a UAF (br_table-on-garbage-tag SIGILL, or a
-            // silent wrong "unbound symbol" depending on allocator timing).
-            //
-            // Scoped to Cranelift codegen ONLY, not `kryos-mir` (which both
-            // backends share) or LLVM: Cranelift always represents a Struct/
-            // Enum value as a real heap pointer by this point (confirmed by
-            // reading RValue::EnumVariant construction -- always
-            // `kryos_calloc`'d), so `arg_vals[2]` here is safe to retain
-            // directly. LLVM does NOT always box a Struct/Enum value this
-            // early (it may still be an SSA aggregate `{i64, i64, ...}`) --
-            // routing the same fix through shared MIR made LLVM try to call
-            // `kryos_struct_retain` on an aggregate value and fail to codegen
-            // (`use of undefined value '@kryos_struct_retain'`, aggregate
-            // type mismatch), and LLVM's own AOT gate was ALREADY clean for
-            // this exact case before this fix, confirming AOT does not need
-            // it. A prior session's attempt to add Enum coverage directly to
-            // `retain_for_ty` (the shared function) also regressed JIT t1/t2
-            // ("unbound symbol") by double-counting against
-            // `suppress_enum_field_arg_drops`'s existing drop-suppression at
-            // OTHER `retain_for_ty` call sites -- this fix avoids that by
-            // living entirely outside `retain_for_ty` and firing only for
-            // these 3 specific runtime call names.
-            if matches!(
-                func.as_str(),
-                "kryos_map_insert_str" | "kryos_map_insert" | "kryos_array_set"
-            ) && args.len() == 3
-            {
-                if let Operand::Local(vid) = &args[2] {
-                    let vty = translator
-                        .mir_func
-                        .locals
-                        .iter()
-                        .find(|l| l.id == *vid)
-                        .map(|l| l.ty.clone());
-                    // A shareable struct is shared by MIR before this store
-                    // (and its overwrite releases once), so no compensating
-                    // retain here -- only enums and enum-bearing structs keep it.
-                    // Keyed on what MIR actually DID (a share of this local in
-                    // this function), not a re-derived type rule: only MIR
-                    // knows which struct names are actor handles.
-                    let mir_shared = matches!(&vty, Some(MirType::Struct(_) | MirType::Enum(_)))
-                        && translator.mir_func.blocks.iter().any(|b| {
-                            b.instructions.iter().any(|i| {
-                                matches!(i, Instruction::Assign { value: RValue::Call { func, args }, .. }
-                                    if func == kryos_mir::ir::STRUCT_SHARE_FN
-                                        && matches!(args.first(), Some(Operand::Local(l)) if l == vid))
-                            })
-                        });
-                    let is_struct_or_enum =
-                        matches!(vty, Some(MirType::Struct(_)) | Some(MirType::Enum(_)));
-                    if is_struct_or_enum && !mir_shared {
-                        let retain_ref = ensure_func_ref_with_args(
-                            "kryos_struct_retain",
-                            builder,
-                            translator,
-                            module,
-                            1,
-                        )?;
-                        builder.ins().call(retain_ref, &[arg_vals[2]]);
-                    }
-                }
-            }
 
             match result0 {
                 None => Ok(None),

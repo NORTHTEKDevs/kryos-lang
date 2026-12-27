@@ -11040,7 +11040,6 @@ fn type_array_releases(blocks: &mut [BasicBlock], locals: &[MirLocal], copy_stru
                             old,
                             new: new_op,
                             ty,
-                            retained_by_store: false,
                         };
                     }
                 }
@@ -11069,7 +11068,6 @@ fn type_array_releases(blocks: &mut [BasicBlock], locals: &[MirLocal], copy_stru
                         old,
                         new: new_op,
                         ty,
-                        retained_by_store: false,
                     };
                     continue;
                 }
@@ -13075,7 +13073,6 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 old,
                                 new: Operand::Constant(Constant::Int(0)),
                                 ty: field_ty.clone(),
-                                retained_by_store: false,
                             });
                         }
                         if let Some(rf) = retain_src {
@@ -13404,7 +13401,6 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                         old,
                                         new: new_op,
                                         ty: global_ty.clone(),
-                                        retained_by_store: false,
                                     });
                                 }
                                 if let Some(rf) = retain_src {
@@ -14562,14 +14558,6 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     old: old_tmp,
                                     new: Operand::Local(new_tmp),
                                     ty: val_ty.clone(),
-                                    // kryos_array_set/kryos_map_insert(_str)
-                                    // unconditionally retain a Struct/Enum
-                                    // 3rd argument on Cranelift only (see
-                                    // the field'''s doc comment) -- this IS
-                                    // that call site. Not for a shareable
-                                    // struct: MIR shares it above and the
-                                    // backend skips that retain.
-                                    retained_by_store: !owned_struct_store,
                                 });
                             }
                         } else if let ast::Expr::Deref { inner, .. } = target {
@@ -21521,6 +21509,19 @@ fn lower_match_arms(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast:
                         });
                         if ownable {
                             for (b, t) in binds {
+                                // A struct-pattern field binding (`E.Z(H { s, xs }, k)`)
+                                // already owns the reference its field read took on
+                                // every backend (`own::rvalue_own`); another retain
+                                // leaked one str / array per match (v1.5 Task 5).
+                                let read_owns = ctx.current_instructions.iter().rev().find_map(|i| match i {
+                                    Instruction::Assign { dest, value } if *dest == b => Some(value),
+                                    _ => None,
+                                }).is_some_and(|v| matches!(v, RValue::Field { .. })
+                                    && own::rvalue_own(ctx, v, &t) == own::Own::Owned);
+                                if read_owns {
+                                    ctx.dropped_locals.remove(&b.0);
+                                    continue;
+                                }
                                 if let Some(rf) = retain_for_ty(&t) {
                                     let sink = ctx.alloc_temp(MirType::I64);
                                     ctx.emit(Instruction::Assign {
@@ -21848,6 +21849,14 @@ fn consume_call_args(ctx: &mut LoweringContext, dest: LocalId, func: &str, args:
     // BORROWING_CALL_ARGS is the same conservative, already-audited allowlist
     // `drop_unescaped_str_temps` trusts for the equivalent temp-drop case.
     if BORROWING_CALL_ARGS.contains(&func) {
+        return;
+    }
+    // A pointer view (`arr_to_ptr(xs)`, `str_to_ptr(s)`) reads the buffer of a
+    // named local, which keeps its scope-end drop: the pointer is valid while
+    // the local lives (`Command.run` leaked its argument array per call, v1.5
+    // Task 5). NOT in BORROWING_CALL_ARGS: a temp fed to one stays alive (its
+    // statement-end drop would free the buffer the pointer still addresses).
+    if matches!(func, "arr_to_ptr" | "str_to_ptr") {
         return;
     }
     // A USER function BORROWS a str/array/map argument. The callee records
@@ -29270,12 +29279,10 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                                     },
                                 });
                             } else {
-                                let retained_by_store = !is_owned_value_ty(ctx, &vty);
                                 ctx.emit(Instruction::DropIfNe {
                                     old,
                                     new: Operand::Constant(Constant::Int(0)),
                                     ty: vty,
-                                    retained_by_store,
                                 });
                             }
                             return RValue::Use(Operand::Local(res));
@@ -29306,7 +29313,6 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                                     old,
                                     new: Operand::Constant(Constant::Int(0)),
                                     ty: vty,
-                                    retained_by_store: false,
                                 });
                             }
                             return RValue::Use(Operand::Local(res));

@@ -68,9 +68,45 @@ struct State {
     /// local -> value; `None` = unknown (paths disagree, or unclassified).
     loc: HashMap<u32, Option<ValId>>,
     vals: HashMap<ValId, Val>,
+    /// enum local -> the variant it is known to hold on every path here.
+    tags: HashMap<u32, i64>,
+    /// tag local -> the enum local its `enum_tag` read.
+    tag_of: HashMap<u32, u32>,
+}
+
+/// Facts kept only where both paths agree.
+fn agree<V: PartialEq + Copy>(a: &HashMap<u32, V>, b: &HashMap<u32, V>) -> HashMap<u32, V> {
+    a.iter().filter(|(k, v)| b.get(k) == Some(v)).map(|(k, v)| (*k, *v)).collect()
 }
 
 impl State {
+    /// Track enum variants and tag reads, so a `switch` on a tag whose variant
+    /// is known on every incoming path follows only its own edge (a `try`
+    /// that stores `Err` and then switches on it never takes the `Ok` edge).
+    fn note_tags(&mut self, inst: &Instruction) {
+        let Instruction::Assign { dest, value } = inst else { return };
+        let d = dest.0;
+        self.tags.remove(&d);
+        self.tag_of.remove(&d);
+        self.tag_of.retain(|_, e| *e != d);
+        match value {
+            RValue::EnumVariant { variant_idx, .. } => {
+                self.tags.insert(d, i64::from(*variant_idx));
+            }
+            RValue::EnumTag { operand: Operand::Local(e) } => {
+                self.tag_of.insert(d, e.0);
+            }
+            _ => {}
+        }
+    }
+
+    /// The one successor a switch on a known tag can take.
+    fn known_switch_target(&self, t: &Terminator) -> Option<BlockId> {
+        let Terminator::Switch { value: Operand::Local(v), targets, default } = t else { return None };
+        let tag = *self.tags.get(self.tag_of.get(&v.0)?)?;
+        Some(targets.iter().find(|(k, _)| *k == tag).map_or(*default, |(_, b)| *b))
+    }
+
     fn merge(&self, o: &State) -> State {
         let mut loc = HashMap::new();
         for l in self.loc.keys().chain(o.loc.keys()) {
@@ -93,7 +129,7 @@ impl State {
             };
             vals.insert(*id, v);
         }
-        State { loc, vals }
+        State { loc, vals, tags: agree(&self.tags, &o.tags), tag_of: agree(&self.tag_of, &o.tag_of) }
     }
 
     fn val(&self, l: LocalId) -> Option<ValId> {
@@ -246,6 +282,19 @@ impl Ctx<'_> {
                 OwnEffect::ProduceOwned(d) => self.produce(st, d, id, Origin::Fresh, Some(1)),
                 OwnEffect::ProduceShared(d) => self.produce(st, d, id, Origin::Foreign, Some(1)),
                 OwnEffect::ProduceBorrowed(d) => self.produce(st, d, id, Origin::Foreign, Some(0)),
+                OwnEffect::ProduceFieldRead { dest, object } => {
+                    let ty = |l: LocalId| self.f.locals.iter().find(|x| x.id == l).map(|x| &x.ty);
+                    let retained = matches!(ty(object), Some(MirType::Struct(_)))
+                        && matches!(ty(dest), Some(MirType::Str | MirType::Array(..) | MirType::Map { .. }));
+                    // Anything else (a closure field, an opaque object) is a
+                    // borrow whose later retain-after-store the model does not
+                    // yet pair with its store: unclassified, as before Task 5.
+                    if retained {
+                        self.produce(st, dest, id, Origin::Foreign, Some(1));
+                    } else if self.tracked.contains(&dest.0) {
+                        st.loc.insert(dest.0, None);
+                    }
+                }
                 OwnEffect::ProduceAlias { dest, src } if self.tracked.contains(&dest.0) => {
                     let v = st.val(src);
                     st.loc.insert(dest.0, v);
@@ -309,9 +358,14 @@ pub fn verify_ownership(
         let mut st = entry[bi].clone().expect("worklist block has a state");
         for (i, inst) in b.instructions.iter().enumerate() {
             ctx.step(&mut st, inst, (bi, i), &mut scratch);
+            st.note_tags(inst);
         }
         scratch.clear();
-        for s in successors(&b.terminator) {
+        let succs = match st.known_switch_target(&b.terminator) {
+            Some(only) => vec![only],
+            None => successors(&b.terminator),
+        };
+        for s in succs {
             let Some(&si) = index.get(&s.0) else { continue };
             let merged = match &entry[si] {
                 None => st.clone(),
@@ -330,6 +384,7 @@ pub fn verify_ownership(
         for (i, inst) in b.instructions.iter().enumerate() {
             let before = found.len();
             ctx.step(&mut st, inst, (bi, i), &mut found);
+            st.note_tags(inst);
             for (rule, local, msg) in found.drain(before..).collect::<Vec<_>>() {
                 out.push(OwnershipIce { func: f.name.clone(), block: b.id, inst: i, rule, local, msg: msg.into() });
             }
@@ -448,6 +503,57 @@ mod tests {
     }
     fn ret() -> Terminator {
         Terminator::Return(None)
+    }
+
+    /// `_0` released, `_1 = E::variant#1`, then `switch enum_tag(_1)` whose
+    /// `0` edge releases `_0` again: that edge is infeasible.
+    fn known_tag_switch(tag_edge: i64) -> MirFunction {
+        let v1 = Instruction::Assign {
+            dest: l(1),
+            value: RValue::EnumVariant { enum_name: "E".into(), variant_idx: 1, fields: vec![] },
+        };
+        let tag = Instruction::Assign { dest: l(2), value: RValue::EnumTag { operand: Operand::Local(l(1)) } };
+        let sw = Terminator::Switch {
+            value: Operand::Local(l(2)),
+            targets: vec![(tag_edge, BlockId(1))],
+            default: BlockId(2),
+        };
+        func(
+            vec![local(0, MirType::Str), local(1, MirType::I64), local(2, MirType::I64)],
+            vec![block(0, vec![s(0), drop(0), v1, tag], sw), block(1, vec![drop(0)], ret()), block(2, vec![], ret())],
+        )
+    }
+
+    #[test]
+    fn switch_on_a_known_tag_skips_the_infeasible_edge() {
+        assert!(rules(&known_tag_switch(0)).is_empty());
+    }
+
+    #[test]
+    fn switch_on_a_known_tag_still_walks_its_own_edge() {
+        assert_eq!(rules(&known_tag_switch(1)), vec!["double-drop"]);
+    }
+
+    /// `_2 = _1.s` with `_1: P`: the read holds a reference of its own.
+    fn struct_field_read(release: bool) -> MirFunction {
+        let read = Instruction::Assign {
+            dest: l(2),
+            value: RValue::Field { object: Operand::Local(l(1)), field: "s".into() },
+        };
+        let mut insts = vec![read];
+        if release {
+            insts.push(drop(2));
+        }
+        func(
+            vec![local(1, MirType::Struct("P".into())), local(2, MirType::Str)],
+            vec![block(0, insts, ret())],
+        )
+    }
+
+    #[test]
+    fn struct_str_field_read_owns_its_reference() {
+        assert_eq!(rules(&struct_field_read(false)), vec!["leak-on-return"]);
+        assert!(rules(&struct_field_read(true)).is_empty());
     }
 
     #[test]

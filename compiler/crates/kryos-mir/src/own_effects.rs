@@ -22,6 +22,10 @@ pub enum OwnEffect {
     ProduceShared(LocalId),
     /// `dest` aliases a reference another place keeps.
     ProduceBorrowed(LocalId),
+    /// `dest` is a named field read out of `object`: a new reference when
+    /// `object` is a struct and the field is a `str` / array / map, borrowed
+    /// otherwise. The verifier decides by type.
+    ProduceFieldRead { dest: LocalId, object: LocalId },
     /// `dest` is the same value as `src` (no reference is taken).
     ProduceAlias { dest: LocalId, src: LocalId },
     /// The local's reference moves into another holder (a store, the caller).
@@ -237,11 +241,15 @@ fn assign_effects(dest: LocalId, rv: &RValue, is_user_fn: &dyn Fn(&str) -> bool)
         // A tuple element read (`t.0`) aliases the tuple's reference: lowering
         // retains it explicitly when it keeps it.
         RValue::Field { field, .. } if field.bytes().all(|b| b.is_ascii_digit()) => OwnEffect::ProduceBorrowed(dest),
-        // A named struct field read: Cranelift retains a `str` / array / map
-        // field on the read, LLVM does not, and lowering both drops and
-        // retains such reads depending on the site. Unclassified until Phase 1
-        // Task 5 makes the read's reference explicit in MIR.
-        RValue::Field { .. } => OwnEffect::ProduceUnknown(dest),
+        // A named struct field read: every backend retains a `str` / array /
+        // map field of a `Struct`-typed object on the read (Cranelift's
+        // field-read retain, LLVM's borrow-to-own retain) and nothing else
+        // (a closure field, an object of opaque type). The verifier decides
+        // by the object's and the field's types.
+        RValue::Field { object, .. } => match operand_local(object) {
+            Some(object) => OwnEffect::ProduceFieldRead { dest, object },
+            None => OwnEffect::ProduceBorrowed(dest),
+        },
         // An element read gives the reader a reference of its own.
         RValue::Index { .. } => OwnEffect::ProduceShared(dest),
         // A payload binding or a box read can take over the place's reference

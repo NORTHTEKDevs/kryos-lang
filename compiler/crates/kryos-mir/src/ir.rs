@@ -859,24 +859,10 @@ pub enum Instruction {
         old: LocalId,
         new: Operand,
         ty: MirType,
-        /// True ONLY for the array/map-index-assignment call site: on
-        /// Cranelift (NOT LLVM -- see the `kryos_struct_retain` insertion
-        /// keyed on `kryos_array_set`/`kryos_map_insert(_str)` in
-        /// kryos-codegen-cranelift, LEDGER item 44 WAVE 1), storing a
-        /// Struct/Enum value via those three runtime calls UNCONDITIONALLY
-        /// retains it (a compensating fix for a DIFFERENT danger -- a named
-        /// variable stored into a container and used again). That retain is
-        /// never balanced by anything for an unnamed/inline RHS enum value
-        /// (Struct/Enum temps are not `drop_unescaped_str_temps` candidates),
-        /// so on Cranelift the value this DropIfNe frees carries ONE extra
-        /// un-balanced owner from its OWN construction/storage. Cranelift
-        /// codegen releases twice (via the shared-aware `__kryos_drop_<T>`
-        /// helper, never `emit_drop_for_value` directly -- that helper's
-        /// unconditional field-drop would double-free a droppable field on
-        /// the second call) when this is true; LLVM ignores the flag (it
-        /// never performs the compensating retain, so one release is always
-        /// correct there).
-        retained_by_store: bool,
+        // v1.5: no store flag either. A container store takes its owner in
+        // MIR (STRUCT_SHARE_FN for an owned value), never from a backend
+        // retain inside kryos_array_set / kryos_map_insert, so the replaced
+        // value has exactly one owner to drop on every backend.
         // v1.5: no container flag. A Struct/Enum/Tuple array element and map
         // value are one box on every backend (`kryos_calloc` + owner word),
         // so the drop does not depend on which container held it.

@@ -52,7 +52,7 @@ The table lives in `kryos-mir/src/own_effects.rs`; this section is its specifica
 | `Assign{d, BinOp}` | `d` = `Fresh`, owned 1 (`str + str` is a fresh string; other BinOps have plain results) |
 | `Assign{d, Index}` | `d` = `Foreign`, owned 1 (the element read gives the reader its own reference) |
 | `Assign{d, Field "<digits>"}` (tuple element) | `d` = `Foreign`, owned 0 (an alias of the tuple's reference; lowering retains it explicitly when it keeps it) |
-| `Assign{d, Field <name>}` (struct field) | `d` unknown: Cranelift retains a `str` / array / map field on the read and LLVM does not, and lowering drops some reads and retains others. Task 5 makes the read's reference explicit. |
+| `Assign{d, Field <name>}` (struct field) | object `Struct`-typed and `d` a `str` / array / map: `d` = `Foreign`, owned 1 (every backend retains the read: Cranelift's field-read retain, LLVM's borrow-to-own retain; the lowering producer table `own::rvalue_own` agrees). Anything else (a closure field, an object of opaque type): `d` unknown (a borrow whose retain-after-store the model does not pair with its store yet). |
 | `Assign{d, EnumPayload / Deref}` | `d` unknown (a match may move the payload out; a capture-box read may take over the box's reference) |
 | `Assign{d, CallIndirect / VtableCall / Comptime}` | `d` unknown |
 | `ArcRetain{p}` / retain calls | +1 on `p`'s value |
@@ -75,7 +75,7 @@ Any argument passed to a call is marked escaped.
 
 ## 5. Edges
 
-- Normal CFG successors of `Goto`, `Branch`, `Switch`.
+- Normal CFG successors of `Goto`, `Branch`, `Switch`. A `Switch` on `enum_tag(e)` where `e` holds the same known variant on every incoming path (`e = E::variant#k(..)`, e.g. the `Err` a `try` stores before its result switch) follows only that variant's edge: the others are infeasible.
 - `Return` ends the function.
 - **Exception edges.** A Kryos exception is a thread-local flag, not unwinding. After every call outside a `try` that can leave an exception pending, codegen synthesizes an early return that releases every named non-parameter counted local not in `MirAttributes.non_owned_locals`, the loop holds in `exception_hold_locals`, and the statement temps listed for that call's destination in `exception_call_temps`. These edges are NOT in the MIR; the verifier does not model them yet (`leak-on-throw` is reserved). Making them checkable is Task 7 work.
 - `throw` lowers to explicit MIR (drops, then `Return`).
@@ -98,6 +98,6 @@ Modes (`KRYOS_VERIFY_OWNERSHIP`): `off` (default until Task 7), `report` (stderr
 ## 7. Target ABI (end of Phase 1)
 
 1. One box for aggregate container elements: a `Struct`/`Enum`/tuple value stored as an array element or a map value is a calloc box with `__kryos_drop_<T>` on every backend. `DropIfNe.via_map` is deleted.
-2. No backend-implicit ownership: a retain the backend used to add (Cranelift's store retain on `kryos_array_set`/`kryos_map_insert`, its field- and index-read retains) is either an explicit MIR retain or gone. `DropIfNe.retained_by_store` is deleted. Struct field reads then have one classification in section 4.
+2. No backend-implicit ownership: a retain the backend used to add (Cranelift's store retain on `kryos_array_set`/`kryos_map_insert`, its field- and index-read retains) is either an explicit MIR retain or gone. `DropIfNe.retained_by_store` is deleted. Struct field reads then have one classification in section 4. Status (Task 5): the store retain and `retained_by_store` are gone (a container store takes its owner through STRUCT_SHARE_FN in MIR); the field- and index-read retains stay in the backends because they are the SAME on every backend, and section 4 now classifies them as such.
 3. One ownership pass (`kryos_mir::ownership::run`) owns every MIR-level insertion of retains, releases and drops after lowering; the backends do not re-run ownership analysis.
 4. The exception-edge release sets stay side tables until the verifier models them (section 5).

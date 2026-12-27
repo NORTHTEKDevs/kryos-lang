@@ -1,0 +1,112 @@
+// expect-out: 500000 | 349999 | 45 | 24 | ok
+// v1.5 Task 5: a struct / enum stored into an array element or a map value
+// takes its owner in MIR (STRUCT_SHARE_FN for a named source), never from a
+// backend-implicit retain at the store. Overwrites, reads and drops of named
+// and temporary values and generic payloads in containers (an actor cannot be stored in one: E0110).
+
+enum Wrap<T> {
+    W(T),
+    Empty,
+}
+
+struct Pair<T> {
+    a: T,
+    tag: str,
+}
+
+enum Val {
+    Int(i64),
+    Text(str),
+    Pt(P),
+}
+
+struct P {
+    x: i64,
+    name: str,
+}
+
+
+fn wrap_sum(xs: [Wrap<str>]) -> i64 {
+    let mut t: i64 = 0
+    for w in xs {
+        match w {
+            Wrap.W(s) => { t = t + len(s) }
+            Wrap.Empty => { t = t + 0 }
+        }
+    }
+    return t
+}
+
+// A generic store: the element type is only known per instantiation.
+fn put_at<T>(xs: [Wrap<T>], i: i64, v: Wrap<T>) {
+    xs[i] = v
+}
+
+fn put_val<T>(m: map<str, Wrap<T>>, k: str, v: Wrap<T>) {
+    m[k] = v
+}
+
+fn main() {
+    let mut arr: [Val] = [Val.Int(0), Val.Text("x"), Val.Pt(P { x: 1, name: "p" })]
+    let mut m: map<str, Val> = {}
+    let mut total: i64 = 0
+    let mut i: i64 = 0
+    while i < 100000 {
+        let named = Val.Text("t" + to_string(i % 10))
+        arr[i % 3] = named
+        m["k" + to_string(i % 5)] = named
+        arr[(i + 1) % 3] = Val.Pt(P { x: i, name: "q" })
+        m["p"] = Val.Pt(P { x: 2, name: "r" + to_string(i % 3) })
+        match arr[i % 3] {
+            Val.Text(s) => { total = total + len(s) }
+            _ => { total = total + 0 }
+        }
+        match m["p"] {
+            Val.Pt(p) => { total = total + len(p.name) }
+            _ => { total = total + 0 }
+        }
+        total = total + 1
+        i = i + 1
+    }
+
+    let mut ws: [Wrap<str>] = [Wrap.Empty, Wrap.W("ab")]
+    let mut pm: map<i64, Pair<str>> = {}
+    let mut j: i64 = 0
+    let mut pairs: i64 = 0
+    while j < 50000 {
+        let w = Wrap.W("abc")
+        ws[j % 2] = w
+        pm[j % 4] = Pair { a: "v" + to_string(j % 7), tag: "t" }
+        let pr = Pair { a: "zz", tag: "u" }
+        pm[7] = pr
+        pairs = pairs + len(pm[7].a) + wrap_sum(ws) - 2
+        j = j + 1
+    }
+
+
+    let mut digits: [Wrap<str>] = []
+    let mut d: i64 = 0
+    while d < 10 {
+        digits = push(digits, Wrap.W(to_string(d)))
+        d = d + 1
+    }
+    digits[0] = Wrap.W("0000000000")
+    let ds = wrap_sum(digits)
+
+    let mut gm: map<str, Wrap<str>> = {}
+    let mut g: i64 = 0
+    while g < 20000 {
+        let nw = Wrap.W("g" + to_string(g % 9))
+        put_at(digits, g % 10, nw)
+        put_val(gm, "k" + to_string(g % 3), nw)
+        put_val(gm, "t", Wrap.W("xyz"))
+        g = g + 1
+    }
+    let gs = wrap_sum(digits) + len(gm)
+
+    println(to_string(total))
+    println(to_string(pairs + 50000))
+    println(to_string(ds + 26))
+    println(to_string(gs))
+    println("ok")
+}
