@@ -1,0 +1,13 @@
+fn step(a: i64, b: i64) -> i64 {
+    return a * 3 + b
+}
+
+fn main() {
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < 50 {
+        acc = step(acc, i) % 1000
+        i = i + 1
+    }
+    println(acc)
+}

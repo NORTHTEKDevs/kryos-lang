@@ -452,7 +452,33 @@ struct WasmCodegen {
     string_cursor: u32,
     /// All string bytes concatenated, written to the data segment at finish.
     string_bytes: Vec<u8>,
+
+    /// Owner-ledger mode (`KRYOS_WASM_OWN_LEDGER=1` at build time): a
+    /// diagnostic build that reports every retain / release to the host, so
+    /// the memory differential can compare Wasm's live-at-exit counts with
+    /// the native backends'. Off by default; when off nothing below is
+    /// emitted or imported.
+    ledger: bool,
+    /// Test-only knob (`KRYOS_WASM_LEDGER_SKIP_DROP=1`): emit no release, so
+    /// the ledger gate can prove the ledger reports a leak.
+    ledger_skip_drop: bool,
+    /// `kryos_own_retain(table: i32, handle: i64)`
+    own_retain_idx: u32,
+    /// `kryos_own_release(table: i32, handle: i64)`
+    own_release_idx: u32,
+    /// `kryos_own_release_ne(table: i32, old: i64, new: i64)`
+    own_release_ne_idx: u32,
+    /// `kryos_own_layout(handle: i64, tag: i32, mask: i64)`
+    own_layout_idx: u32,
 }
+
+/// Ledger handle tables: which host table a counted handle lives in.
+const LEDGER_STR: i32 = 1;
+const LEDGER_ARRS: i32 = 2;
+/// Ledger layout tags (`kryos_own_layout`): how the host cascades on the last release.
+const LAYOUT_ARRAY: i32 = 0;
+const LAYOUT_STRUCT: i32 = 1;
+const LAYOUT_TUPLE: i32 = 2;
 
 impl WasmCodegen {
     fn new(options: WasmOptions) -> Self {
@@ -524,6 +550,12 @@ impl WasmCodegen {
             // Reserve the first 16 bytes so offset 0 stays sentinel-free.
             string_cursor: 16,
             string_bytes: vec![0u8; 16],
+            ledger: std::env::var("KRYOS_WASM_OWN_LEDGER").is_ok_and(|v| v == "1"),
+            ledger_skip_drop: std::env::var("KRYOS_WASM_LEDGER_SKIP_DROP").is_ok_and(|v| v == "1"),
+            own_retain_idx: 0,
+            own_release_idx: 0,
+            own_release_ne_idx: 0,
+            own_layout_idx: 0,
         }
     }
 
@@ -1027,6 +1059,23 @@ impl WasmCodegen {
             wasm_encoder::EntityType::Function(self.type_count));
         self.map_has_idx = self.func_count;
         self.func_count += 1; self.type_count += 1;
+
+        if self.ledger {
+            let import = |cg: &mut Self, name: &str, params: Vec<ValType>| -> u32 {
+                cg.types.ty().function(params, vec![]);
+                cg.imports.import(env_module, name,
+                    wasm_encoder::EntityType::Function(cg.type_count));
+                let idx = cg.func_count;
+                cg.func_count += 1; cg.type_count += 1;
+                idx
+            };
+            self.own_retain_idx = import(self, "kryos_own_retain", vec![ValType::I32, ValType::I64]);
+            self.own_release_idx = import(self, "kryos_own_release", vec![ValType::I32, ValType::I64]);
+            self.own_release_ne_idx = import(self, "kryos_own_release_ne",
+                vec![ValType::I32, ValType::I64, ValType::I64]);
+            self.own_layout_idx = import(self, "kryos_own_layout",
+                vec![ValType::I64, ValType::I32, ValType::I64]);
+        }
     }
 
     /// Synthesize a thunk MirFunction per lambda used as a closure. The thunk
@@ -1225,6 +1274,16 @@ impl WasmCodegen {
 
     /// Emit the body of one function.
     fn emit_function(&mut self, func: &MirFunction) -> Result<(), WasmCodegenError> {
+        if self.ledger {
+            for local in &func.locals {
+                if let Some(what) = ledger_unsupported(&local.ty) {
+                    return Err(WasmCodegenError::unsupported(&format!(
+                        "{what} in `{}` under the owner ledger (KRYOS_WASM_OWN_LEDGER=1 models str, arrays, structs and tuples only)",
+                        func.name
+                    )));
+                }
+            }
+        }
         // Lower every local to a WASM val type so we can declare them up front.
         // Locals 0..params.len() are reserved for parameters by WASM convention.
         let n_params = func.params.len();
@@ -2416,6 +2475,179 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
+    // ---- Owner ledger (KRYOS_WASM_OWN_LEDGER=1) --------------------------
+    //
+    // The ledger reproduces the native reference counts, not a Wasm-specific
+    // model: it reports the MIR ownership instructions (docs/mir-ownership-
+    // spec.md section 4) plus the retains every native backend adds on its
+    // own -- an element read (`Index`), a struct field read of a str / array,
+    // and the copy a struct literal takes of a str / array field.
+
+    /// A struct is counted when one of its fields is.
+    fn ledger_struct_counted(&self, name: &str, depth: u32) -> bool {
+        if depth > 16 {
+            return true;
+        }
+        self.cg.struct_defs.get(name).is_some_and(|fs| {
+            fs.iter().any(|(_, t)| self.ledger_slot_code(t, depth + 1) != 0)
+        })
+    }
+
+    /// Two-bit code the host cascades a slot by: 0 plain, 1 str, 2 a handle
+    /// in the host's array table (array, counted struct or tuple).
+    fn ledger_slot_code(&self, ty: &MirType, depth: u32) -> i64 {
+        match ty {
+            MirType::Str => 1,
+            MirType::Array(..) => 2,
+            MirType::Struct(n) if self.ledger_struct_counted(n, depth) => 2,
+            MirType::Tuple(ts) if ts.iter().any(|t| self.ledger_slot_code(t, depth + 1) != 0) => 2,
+            _ => 0,
+        }
+    }
+
+    fn ledger_mask(&self, slots: &[MirType]) -> Result<i64, WasmCodegenError> {
+        if slots.len() > 32 {
+            return Err(WasmCodegenError::unsupported(
+                "a struct or tuple of more than 32 slots under the owner ledger",
+            ));
+        }
+        Ok(slots.iter().enumerate()
+            .fold(0i64, |m, (i, t)| m | (self.ledger_slot_code(t, 0) << (2 * i))))
+    }
+
+    fn ledger_table_of(&self, l: LocalId) -> Option<i32> {
+        let ty = self.operand_ty(&Operand::Local(l))?;
+        match self.ledger_slot_code(&ty, 0) {
+            1 => Some(LEDGER_STR),
+            2 => Some(LEDGER_ARRS),
+            _ => None,
+        }
+    }
+
+    fn ledger_call(&mut self, idx: u32, l: LocalId) {
+        if let Some(t) = self.ledger_table_of(l) {
+            self.wfunc.instruction(&W::I32Const(t));
+            self.wfunc.instruction(&W::LocalGet(l.0));
+            self.wfunc.instruction(&W::Call(idx));
+        }
+    }
+
+    fn ledger_retain(&mut self, l: LocalId) {
+        self.ledger_call(self.cg.own_retain_idx, l);
+    }
+
+    fn ledger_release(&mut self, l: LocalId) {
+        if !self.cg.ledger_skip_drop {
+            self.ledger_call(self.cg.own_release_idx, l);
+        }
+    }
+
+    /// Release `old` unless it is the same handle as `new` (a release-if-ne).
+    fn ledger_release_ne(&mut self, old: LocalId, new: &Operand) {
+        if self.cg.ledger_skip_drop {
+            return;
+        }
+        let Some(t) = self.ledger_table_of(old) else { return };
+        self.wfunc.instruction(&W::I32Const(t));
+        self.wfunc.instruction(&W::LocalGet(old.0));
+        match new {
+            Operand::Local(n) if self.ledger_table_of(*n) == Some(t) => {
+                self.wfunc.instruction(&W::LocalGet(n.0));
+            }
+            Operand::Constant(Constant::Int(v)) => {
+                self.wfunc.instruction(&W::I64Const(*v));
+            }
+            Operand::Constant(Constant::Str(s)) => {
+                let (off, len) = self.cg.intern_string(s);
+                self.wfunc.instruction(&W::I64Const(((len as i64) << 32) | off as i64));
+            }
+            _ => {
+                self.wfunc.instruction(&W::I64Const(0));
+            }
+        }
+        self.wfunc.instruction(&W::Call(self.cg.own_release_ne_idx));
+    }
+
+    fn ledger_layout(&mut self, dest: LocalId, tag: i32, mask: i64) {
+        self.wfunc.instruction(&W::LocalGet(dest.0));
+        self.wfunc.instruction(&W::I32Const(tag));
+        self.wfunc.instruction(&W::I64Const(mask));
+        self.wfunc.instruction(&W::Call(self.cg.own_layout_idx));
+    }
+
+    fn ledger_after_assign(&mut self, dest: LocalId, value: &RValue) -> Result<(), WasmCodegenError> {
+        let dest_ty = self.operand_ty(&Operand::Local(dest));
+        let local_arg = |args: &[Operand]| match args.first() {
+            Some(Operand::Local(l)) => Some(*l),
+            _ => None,
+        };
+        let str_or_array = matches!(dest_ty, Some(MirType::Str) | Some(MirType::Array(..)));
+        match value {
+            // An element read gives the reader a reference to a str / array
+            // element; a struct element read is a borrow (the MIR never drops it).
+            RValue::Index { .. } if str_or_array => self.ledger_retain(dest),
+            RValue::Field { object, field } if !field.bytes().all(|b| b.is_ascii_digit()) => {
+                if matches!(self.operand_ty(object), Some(MirType::Struct(_))) && str_or_array {
+                    self.ledger_retain(dest);
+                }
+            }
+            RValue::Struct { name, fields } => {
+                // The literal takes its own reference to every counted field
+                // (str, array and counted struct alike): the lowering drops
+                // the component locals after it.
+                for (_, op) in fields {
+                    if let Operand::Local(l) = op {
+                        self.ledger_retain(*l);
+                    }
+                }
+                if self.ledger_struct_counted(name, 0) {
+                    let slots: Vec<MirType> = self.cg.struct_defs.get(name)
+                        .map(|fs| fs.iter().map(|(_, t)| t.clone()).collect())
+                        .unwrap_or_default();
+                    let mask = self.ledger_mask(&slots)?;
+                    self.ledger_layout(dest, LAYOUT_STRUCT, mask);
+                }
+            }
+            RValue::Array(_) => {
+                let elem = match &dest_ty {
+                    Some(MirType::Array(e, _)) => self.ledger_slot_code(e, 0),
+                    _ => 0,
+                };
+                self.ledger_layout(dest, LAYOUT_ARRAY, elem);
+            }
+            RValue::Tuple(_) => {
+                if let Some(MirType::Tuple(ts)) = &dest_ty {
+                    if ts.iter().any(|t| self.ledger_slot_code(t, 0) != 0) {
+                        let mask = self.ledger_mask(ts)?;
+                        self.ledger_layout(dest, LAYOUT_TUPLE, mask);
+                    }
+                }
+            }
+            RValue::Call { func, args } => match func.as_str() {
+                f if f == kryos_mir::ir::STRUCT_SHARE_FN => {
+                    if let Some(l) = local_arg(args) { self.ledger_retain(l) }
+                }
+                "kryos_string_retain" | "kryos_string_retain_opt" | "kryos_array_retain_opt" => {
+                    if let Some(l) = local_arg(args) { self.ledger_retain(l) }
+                }
+                // Natively a deep copy (a fresh owner); here an alias, so one
+                // more reference on the shared value keeps the counts equal.
+                "__kryos_struct_index_clone" => self.ledger_retain(dest),
+                "kryos_string_release_if_ne"
+                | "kryos_array_release_if_ne"
+                | "kryos_array_typed_release_if_ne"
+                | "kryos_tuple_handle_release_if_ne" => {
+                    if let (Some(l), Some(new)) = (local_arg(args), args.get(1)) {
+                        self.ledger_release_ne(l, new);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn emit_instruction(&mut self, inst: &Instruction) -> Result<(), WasmCodegenError> {
         match inst {
             Instruction::Assign { dest, value } => {
@@ -2443,14 +2675,27 @@ impl<'a> FnEmitter<'a> {
                     self.emit_rvalue(value)?;
                     self.wfunc.instruction(&W::LocalSet(dest.0));
                 }
+                if self.cg.ledger {
+                    self.ledger_after_assign(*dest, value)?;
+                }
             }
             Instruction::Nop | Instruction::DebugLine(_) => {}
-            Instruction::ArcRetain { .. }
-            | Instruction::ArcRelease { .. }
-            | Instruction::Drop { .. }
-            | Instruction::DropIfNe { .. } => {
-                // In v0.1 we have no heap, so ARC ops (and this guarded
-                // drop, LEDGER item 49) are no-ops.
+            // The host owns memory, so these free nothing. Under the owner
+            // ledger they are reported to the host, which counts them.
+            Instruction::ArcRetain { ptr } => {
+                if self.cg.ledger {
+                    self.ledger_retain(*ptr);
+                }
+            }
+            Instruction::ArcRelease { ptr: local } | Instruction::Drop { local } => {
+                if self.cg.ledger {
+                    self.ledger_release(*local);
+                }
+            }
+            Instruction::DropIfNe { old, new, .. } => {
+                if self.cg.ledger {
+                    self.ledger_release_ne(*old, new);
+                }
             }
             Instruction::StoreField { object, field, value } => {
                 let struct_name = match self.operand_ty(object) {
@@ -4123,6 +4368,24 @@ fn debug_short(rv: &RValue) -> String {
         RValue::Comptime(_) => "comptime".into(),
         RValue::MakeTraitObject { .. } => "trait-object".into(),
         RValue::VtableCall { .. } => "vtable-call".into(),
+    }
+}
+
+/// A counted type the owner ledger does not model, named for the error.
+/// Their native retain / release conventions (map keys, enum payloads,
+/// closure environments, trait objects, `shared`) are not reproduced, so a
+/// ledger count for them would be a guess; the build refuses instead.
+fn ledger_unsupported(ty: &MirType) -> Option<&'static str> {
+    match ty {
+        MirType::Map { .. } => Some("a map"),
+        MirType::Enum(_) => Some("an enum (Option / Result included)"),
+        MirType::Function { .. } => Some("a closure"),
+        MirType::DynTrait(_) => Some("a trait object"),
+        MirType::Shared(_) => Some("a shared value"),
+        MirType::Array(t, _) | MirType::Ptr(t) => ledger_unsupported(t),
+        MirType::Ref { inner, .. } => ledger_unsupported(inner),
+        MirType::Tuple(ts) => ts.iter().find_map(ledger_unsupported),
+        _ => None,
     }
 }
 
