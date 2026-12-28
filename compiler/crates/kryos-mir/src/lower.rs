@@ -12712,6 +12712,44 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
             if matches!(op, ast::AssignOp::Assign) && same_pure_place(target, value) {
                 return;
             }
+            // v1.5 P1b: `x = mk(i).inner` (a struct / enum field of a call's
+            // result, through any chain of fields) moved the field out of the
+            // temporary and never dropped the temporary, so its shell and other
+            // fields leaked per assignment. `let x = mk(i).inner` is balanced,
+            // and so is a reassign from a bare local, so lower it as
+            // `{ let t = mk(i).inner  x = t }`.
+            if matches!(op, ast::AssignOp::Assign) {
+                if let ast::Expr::Identifier { name, .. } = target {
+                    if visible_local(ctx, name).is_some() && field_of_call_result(value) {
+                        let vty = infer_expr_type(ctx, value);
+                        if is_owned_struct_ty(ctx, &vty) || is_owned_enum_ty(ctx, &vty) {
+                            let tmp = format!("{CALL_FIELD_PREFIX}{}", ctx.next_local);
+                            let stmts = vec![
+                                ast::Stmt::Let {
+                                    name: tmp.clone(),
+                                    mutable: false,
+                                    ty: None,
+                                    value: Some(value.clone()),
+                                    pattern: None,
+                                    span: *span,
+                                },
+                                ast::Stmt::Assign {
+                                    target: target.clone(),
+                                    op: ast::AssignOp::Assign,
+                                    value: ast::Expr::Identifier { name: tmp, span: *span },
+                                    span: *span,
+                                },
+                            ];
+                            let block = ast::Stmt::Expr {
+                                expr: ast::Expr::Block { block: ast::Block { stmts, span: *span }, span: *span },
+                                span: *span,
+                            };
+                            lower_stmt_inner(ctx, &block);
+                            return;
+                        }
+                    }
+                }
+            }
             // Ownership round D (OD-2, OD-4): `x = rhs` / `x op= rhs` where `rhs` itself assigns
             // the plain local `x`. The store read `x`'s old value before `rhs` ran and released it
             // after, but `rhs` had already released it (double free); `x += rhs` read `x` after.
@@ -27723,6 +27761,31 @@ fn hoist_map_field_store_key(
 /// Prefix of the snapshot locals `eval_order_rewrite` introduces.
 const EVAL_ORDER_PREFIX: &str = "__kry_eo_";
 
+/// Prefix of the local `x = mk(i).inner` is lowered through (see the Assign arm).
+const CALL_FIELD_PREFIX: &str = "__kry_cf_";
+
+/// `mk(i).inner`, `o.f().a.b`, `T::new().x`: a field read whose chain of field
+/// steps ends at a call, so the object read from is a temporary. A `match`,
+/// `if` or block root counts too: `f()?.inner` is a field of the match `?`
+/// lowers to. The rewrite (`let t = value  x = t`) evaluates the value once,
+/// exactly as the plain assignment does, so treating any such root this way
+/// only changes how the temporary is dropped.
+fn field_of_call_result(e: &ast::Expr) -> bool {
+    match e {
+        ast::Expr::FieldAccess { object, .. } => match object.as_ref() {
+            ast::Expr::FnCall { .. }
+            | ast::Expr::MethodCall { .. }
+            | ast::Expr::StaticMethodCall { .. }
+            | ast::Expr::MatchExpr { .. }
+            | ast::Expr::IfExpr { .. }
+            | ast::Expr::Block { .. } => true,
+            ast::Expr::FieldAccess { .. } => field_of_call_result(object),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// Ownership round C (OC-1 / OC-2): an operand that is a plain local is read where it is used, as
 /// `Operand::Local`, so a LATER operand that assigns a variable (`add(x, { x = 5  2 })`,
 /// `Some(v) => f(v, { o = None  0 })`) changed or freed the value the earlier operand names before
@@ -30614,8 +30677,12 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             // releases. Registering it is the whole rule; every consumer of the
             // read (a call argument, a condition, a `let`, a field store, a
             // short-circuit operand, ...) then follows the call-result path
-            // instead of each needing its own release of the slot.
-            if matches!(object.as_ref(), ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
+            // instead of each needing its own release of the slot. A block
+            // value is the same slot (v1.5 P1b: `{ mk(i) }.note` leaked it).
+            if matches!(
+                object.as_ref(),
+                ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. } | ast::Expr::Block { .. }
+            )
                 && is_owned_struct_ty(ctx, &obj_ty)
                 && struct_value_owned(ctx, object)
             {

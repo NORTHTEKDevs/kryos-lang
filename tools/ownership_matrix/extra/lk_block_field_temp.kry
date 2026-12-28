@@ -1,0 +1,34 @@
+// v1.5 P1b (found while probing the `x = f()?.field` fix): a field read off a
+// BLOCK whose value is a fresh struct (`{ mk(i) }.note`, also inside a call
+// argument and as a reassign source) never dropped the block's temporary, so
+// the whole struct leaked per read. The same read off an `if` / `match` (rule
+// A17) and `{ let o = mk(i)  o }.inner` were balanced and stay as controls.
+struct In { xs: [str] }
+struct Out { inner: In, note: str }
+
+fn mk(i: i64) -> Out {
+    return Out { inner: In { xs: ["x{i}"] }, note: "n{i}" }
+}
+
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let keep = mk(-1)
+    let mut b = In { xs: [] }
+    let mut ok = 0
+    let mut i = 0
+    while i < n {
+        let note = { mk(i) }.note
+        let k = len({ mk(i) }.inner.xs)
+        b = { mk(i) }.inner
+        let c = { let o = mk(i)
+            o }.inner
+        let d = (if i % 2 == 0 { mk(i) } else { keep }).inner
+        let want = if i % 2 == 0 { "x{i}" } else { "x-1" }
+        if note == "n{i}" && k == 1 && b.xs[0] == "x{i}" && c.xs[0] == "x{i}" && d.xs[0] == want {
+            ok = ok + 1
+        }
+        i = i + 1
+    }
+    println("ok={ok} keep={keep.note}")
+}
