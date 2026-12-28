@@ -12,7 +12,11 @@ differ in how many temporaries they create, but a correct program ends with
 nothing alive on every one of them.
 
 Legs: jit (`kryos run`), cl (`kryos build`, Cranelift AOT), ll
-(`kryos build --release`, LLVM AOT), wasm (Task 3).
+(`kryos build --release`, LLVM AOT), wasm (`--backend wasm` built and run with
+the owner ledger, KRYOS_WASM_OWN_LEDGER=1; compared on projected kinds:
+str, arr+box, arc, raw). `--gen wasm` claims the Wasm subset, so a Wasm
+build refusal is the finding `out-of-subset`; with another generator the
+Wasm leg just drops out of a case it cannot build.
 
 Verdicts, worst first (a case gets the first that applies):
   gen-broken        the generated program does not type-check (generator bug)
@@ -43,12 +47,21 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
-GENS = {"fuzz": HERE / "gen_fuzz.py", "grammar": HERE / "gen_grammar.py"}
+GENS = {"fuzz": [HERE / "gen_fuzz.py"], "grammar": [HERE / "gen_grammar.py"],
+        "wasm": [HERE / "gen_fuzz.py", "--subset", "wasm"]}
 KRYOS = REPO / "compiler" / "target" / "release" / "kryos.exe"
 if not KRYOS.exists():
     KRYOS = REPO / "compiler" / "target" / "release" / "kryos"
-ALL_LEGS = ["jit", "cl", "ll"]
+WASM_HOST = REPO / "tools" / "wasm-host" / "run.mjs"
+ALL_LEGS = ["jit", "cl", "ll", "wasm"]
+DEFAULT_LEGS = ["jit", "cl", "ll"]
 KINDS = ["arr", "str", "arc", "box", "raw"]
+# With the Wasm leg, kinds are compared projected: a native struct is a box
+# (Cranelift) or inline (LLVM) and a Cranelift tuple is an array, while the
+# Wasm host keeps structs, tuples and arrays in one table.
+PROJECTED = ["str", "arr+box", "arc", "raw"]
+WASM_RE = re.compile(r"^\[alloc-stats\] (box|str|arr) allocs=\d+ frees=\d+ live=(-?\d+)", re.M)
+WASM_COUNT_RE = re.compile(r"^\[alloc-stats\] (overfree|untracked)=(\d+)", re.M)
 RUN_TIMEOUT = 60
 BUILD_TIMEOUT = 300
 OVERFREE_RE = re.compile(r"DOUBLE-FREE|double free|AFTER-FREE", re.IGNORECASE)
@@ -57,8 +70,8 @@ MS_RE = re.compile(
     r"str_new=(\d+) str_freeCALL=\d+ str_dealloc=(\d+)", re.M)
 AS_RE = re.compile(r"^\[alloc-stats\] (arc|box|raw) allocs=\d+ frees=\d+ live=(-?\d+)", re.M)
 STATS_LINE = re.compile(r"^\[(memstats|alloc-stats)\]")
-VERDICT_ORDER = ["gen-broken", "harness-error", "build-failed", "nostats", "overfree",
-                 "stdout-divergent", "leak-divergent", "leak-uniform", "ok"]
+VERDICT_ORDER = ["gen-broken", "harness-error", "build-failed", "out-of-subset", "nostats",
+                 "overfree", "stdout-divergent", "leak-divergent", "leak-uniform", "ok"]
 
 
 def parse_seeds(spec):
@@ -116,7 +129,41 @@ def leg_command(leg, src, work, env):
     return [str(exe)], None
 
 
+def parse_wasm_live(stderr):
+    """-> ({box, str, arr}: live, overfree, note); live None when the ledger
+    report is missing or not trustworthy (a handle it never registered)."""
+    found = dict(WASM_RE.findall(stderr))
+    counts = {k: int(v) for k, v in WASM_COUNT_RE.findall(stderr)}
+    if any(k not in found for k in ("box", "str", "arr")) or "overfree" not in counts:
+        return None, 0, "no ledger report"
+    if counts.get("untracked", 0):
+        return None, 0, f"ledger saw {counts['untracked']} untracked handle(s)"
+    return {k: int(v) for k, v in found.items()}, counts["overfree"], None
+
+
+def run_wasm_leg(src, work):
+    env = dict(base_env(), KRYOS_WASM_OWN_LEDGER="1")
+    mod = work / f"{src.stem}.wasm"
+    rc, out, err = run([str(KRYOS), "build", "--backend", "wasm", str(src), "-o", str(mod)],
+                       env, BUILD_TIMEOUT, work)
+    if rc != 0 or not mod.exists():
+        return {"status": "out-of-subset", "note": f"build rc={rc}: {(out + err).strip()[-400:]}"}
+    rc, out, err = run(["node", str(WASM_HOST), str(mod)], env, RUN_TIMEOUT, work)
+    if os.environ.get("MEMDIFF_TEST_STRIP_STATS") == "wasm":  # self-test knob only
+        err = "\n".join(l for l in err.splitlines() if not STATS_LINE.match(l))
+    live, overfree, note = parse_wasm_live(err)
+    stdout = "\n".join(l for l in out.replace("\r", "").splitlines() if not STATS_LINE.match(l))
+    r = {"status": "ran", "rc": rc, "stdout": stdout,
+         "stdout_sha": hashlib.sha256(stdout.encode()).hexdigest()[:12],
+         "live": live, "overfree": overfree}
+    if note:
+        r["note"] = note
+    return r
+
+
 def run_leg(leg, src, work):
+    if leg == "wasm":
+        return run_wasm_leg(src, work)
     env = base_env()
     argv, note = leg_command(leg, src, work, env)
     if argv is None:
@@ -135,19 +182,34 @@ def run_leg(leg, src, work):
             "live": live, "overfree": overfree}
 
 
-def classify(legs):
+def projected(live):
+    """Live counts on the kinds every leg (Wasm included) can report."""
+    return (live.get("str", 0), live.get("arr", 0) + live.get("box", 0),
+            live.get("arc", 0), live.get("raw", 0))
+
+
+def classify(legs, strict_wasm):
+    """`strict_wasm`: the program claims the Wasm subset, so a Wasm build
+    refusal is a finding; otherwise the Wasm leg just drops out."""
+    if not strict_wasm and legs.get("wasm", {}).get("status") == "out-of-subset":
+        legs = {k: v for k, v in legs.items() if k != "wasm"}
     res = list(legs.values())
     if any(r["status"] == "harness-error" for r in res):
         return "harness-error"
     if any(r["status"] == "build-failed" for r in res):
         return "build-failed"
+    if any(r["status"] == "out-of-subset" for r in res):
+        return "out-of-subset"
     if any(r["live"] is None or r["rc"] == "timeout" for r in res):
         return "nostats"
     if any(r["overfree"] or any(v < 0 for v in r["live"].values()) for r in res):
         return "overfree"
     if len({(r["rc"], r["stdout_sha"]) for r in res}) > 1:
         return "stdout-divergent"
-    lives = {tuple(r["live"][k] for k in KINDS) for r in res}
+    if "wasm" in legs:
+        lives = {projected(r["live"]) for r in res}
+    else:
+        lives = {tuple(r["live"][k] for k in KINDS) for r in res}
     if len(lives) > 1:
         return "leak-divergent"
     if any(lives.pop()):
@@ -160,7 +222,7 @@ def check_compiles(src, work):
     return rc == 0, (out + err).strip()[-400:]
 
 
-def one_case(src, legs, work):
+def one_case(src, legs, work, strict_wasm):
     ok, note = check_compiles(src, work)
     if not ok:
         return "gen-broken", {"check": note}
@@ -170,13 +232,14 @@ def one_case(src, legs, work):
             results[leg] = run_leg(leg, src, work)
         except Exception as e:  # noqa: BLE001 - reported, never swallowed
             results[leg] = {"status": "harness-error", "note": repr(e)}
-    return classify(results), results
+    return classify(results, strict_wasm), results
 
 
 def summary_line(leg, r):
     if r["status"] != "ran":
         return f"    {leg}: {r['status']} {r.get('note', '')[:200]}"
-    return f"    {leg}: rc={r['rc']} out={r['stdout_sha']} live={r['live']} overfree={r['overfree']}"
+    note = f" ({r['note']})" if r.get("note") else ""
+    return f"    {leg}: rc={r['rc']} out={r['stdout_sha']} live={r['live']} overfree={r['overfree']}{note}"
 
 
 def main():
@@ -185,11 +248,15 @@ def main():
     src_g.add_argument("--seeds")
     src_g.add_argument("--file")
     ap.add_argument("--gen", choices=sorted(GENS), default="fuzz")
-    ap.add_argument("--legs", default=",".join(ALL_LEGS))
+    ap.add_argument("--legs", default=None,
+                    help="default jit,cl,ll; with --gen wasm jit,cl,ll,wasm")
     ap.add_argument("--jsonl")
     ap.add_argument("--keep-dir")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
+    strict_wasm = args.gen == "wasm"
+    if args.legs is None:
+        args.legs = ",".join(ALL_LEGS if strict_wasm else DEFAULT_LEGS)
     legs = [l.strip() for l in args.legs.split(",") if l.strip()]
     unknown = [l for l in legs if l not in ALL_LEGS]
     if unknown or not legs:
@@ -205,7 +272,8 @@ def main():
     else:
         for seed in parse_seeds(args.seeds):
             p = work / f"{args.gen}_{seed}.kry"
-            g = subprocess.run([sys.executable, str(GENS[args.gen]), "--seed", str(seed), "-o", str(p)],
+            gen, *gen_args = GENS[args.gen]
+            g = subprocess.run([sys.executable, str(gen), *gen_args, "--seed", str(seed), "-o", str(p)],
                                capture_output=True, text=True, timeout=60)
             if g.returncode != 0:
                 p.write_text("", encoding="utf-8")
@@ -213,7 +281,7 @@ def main():
     counts = {v: 0 for v in VERDICT_ORDER}
     jf = open(args.jsonl, "a", encoding="utf-8") if args.jsonl else None
     for seed, src in cases:
-        verdict, detail = one_case(src, legs, work)
+        verdict, detail = one_case(src, legs, work, strict_wasm)
         counts[verdict] += 1
         if jf:
             slim = {k: {kk: vv for kk, vv in v.items() if kk != "stdout"} if isinstance(v, dict) else v
