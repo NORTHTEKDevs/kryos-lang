@@ -1,0 +1,489 @@
+// ============================================================
+// test_audit_log.kry -- every broker decision is written, before it takes
+// effect, to a persistent hash-chained log with Ed25519-signed checkpoints;
+// audit_verify checks it against a pinned public key. These tests also pin
+// what verification does NOT prove (an unsigned tail can be cut or extended).
+// ============================================================
+
+use std::result::{Result, Ok, Err}
+use std::fs::{remove_file}
+use caps
+use delegation
+use audit_log
+use broker
+
+@capabilities()
+fn read_tool(s: str) -> str {
+    return "read(" + s + ")"
+}
+
+@capabilities(process, fs:read, fs:write)
+fn fresh_log(name: str) -> str {
+    let mut dir = env_get("TEMP")
+    if len(dir) == 0 {
+        dir = env_get("TMPDIR")
+    }
+    if len(dir) == 0 {
+        dir = "/tmp"
+    }
+    let path = dir + "/kryos-broker-test-" + name + ".log"
+    if file_exists(path) == 1 {
+        remove_file(path)
+    }
+    return path
+}
+
+@capabilities(fs:read)
+fn log_lines(path: str) -> [str] {
+    let mut out: [str] = []
+    for l in split(file_read(path), "\n") {
+        if len(l) > 0 {
+            out = push(out, l)
+        }
+    }
+    return out
+}
+
+@capabilities(fs:write)
+fn write_lines(path: str, lines: [str]) {
+    let mut s = ""
+    for l in lines {
+        s = s + l + "\n"
+    }
+    let rc = file_write(path, s)
+    assert(rc == 0, "test could not rewrite " + path)
+}
+
+@capabilities()
+fn dispatch_ran(r: DispatchResult) -> bool {
+    match r.outcome {
+        Ok(_) => return true,
+        Err(_) => return false,
+    }
+}
+
+@capabilities()
+fn audit_failed(r: DispatchResult) -> bool {
+    match r.outcome {
+        Ok(_) => return false,
+        Err(e) => match e {
+            DispatchError::AuditFailed(_) => return true,
+            DispatchError::UnknownTool(_) => return false,
+            DispatchError::Refused(_) => return false,
+        },
+    }
+}
+
+// What an attacker holding ANOTHER key can produce: the last record (a
+// checkpoint) re-signed with `other_key` and its hash recomputed, so the chain
+// itself is intact.
+@capabilities(crypto)
+fn forge_checkpoint_for_test(lines: [str], other_key: str) -> [str] {
+    let n = len(lines)
+    let prev = audit_line_hash(lines[n - 2])
+    let sig = ed25519_sign(other_key, audit_checkpoint_message(n - 1, prev))
+    let mut out = lines
+    out[n - 1] = audit_encode_checkpoint(n - 1, 0, prev, n - 1, prev, ed25519_public(other_key), sig)
+    return out
+}
+
+// Opens a broker on a fresh log and runs a fixed scenario: root, tool,
+// delegation, one granted and one refused dispatch, then a checkpoint.
+// Records: open, register_root, register_tool, delegate, dispatch, dispatch,
+// checkpoint = 7.
+@capabilities(process, fs:read, fs:write, crypto)
+fn scenario(path: str, key: str) -> ToolBroker {
+    match broker_open(path, key, 0) {
+        Ok(b0) => {
+            let mut b = b0
+            b = register_root(b, "host", ["io"]).broker
+            b = register_tool(b, "read", ["fs:read"], read_tool).broker
+            b = delegate(b, "host", "agent", ["fs:read"], DelegateMode.Strict).broker
+            b = dispatch(b, "agent", "read", "SECRET-ARG-123").broker
+            b = dispatch(b, "agent", "nope", "x").broker
+            b = checkpoint(b).broker
+            return b
+        },
+        Err(e) => {
+            assert(false, "broker_open failed: " + e)
+            return broker_new_closed()
+        },
+    }
+}
+
+@test
+@capabilities(process, fs:read, fs:write, crypto)
+fn test_every_decision_is_one_structured_record() {
+    let path = fresh_log("audit1")
+    let key = ed25519_generate()
+    let b = scenario(path, key)
+    let lines = log_lines(path)
+    assert(len(lines) == 7, "7 records expected, got " + to_string(len(lines)))
+    assert(contains(lines[0], "\"op\":\"open\""), "first record opens the log: " + lines[0])
+    assert(contains(lines[3], "\"op\":\"delegate\"") && contains(lines[3], "\"decision\":\"granted\""), "delegate record: " + lines[3])
+    assert(contains(lines[3], "\"parent\":\"host\"") && contains(lines[3], "\"child\":\"agent\""), "delegate names parent and child: " + lines[3])
+    assert(contains(lines[3], "\"parent_grant\":[\"io\"]") && contains(lines[3], "\"effective\":[\"fs:read\"]"), "delegate scopes: " + lines[3])
+    assert(contains(lines[4], "\"op\":\"dispatch\"") && contains(lines[4], "\"tool\":\"read\""), "dispatch record: " + lines[4])
+    assert(contains(lines[5], "\"decision\":\"refused\""), "refused dispatch is recorded: " + lines[5])
+    assert(contains(lines[6], "\"op\":\"checkpoint\""), "checkpoint record: " + lines[6])
+    let report = audit_verify(path, ed25519_public(key))
+    assert(report.ok, "untouched log verifies: " + join(report.errors, "; "))
+    assert(report.records == 7, "7 records verified, got " + to_string(report.records))
+    assert(report.signed_through == 7 && report.unsigned_tail == 0, "checkpoint signs everything before it")
+    assert(seq_of(b) == 7, "broker tracks the next sequence number")
+}
+
+@test
+@capabilities(process, fs:read, fs:write, crypto)
+fn test_secrets_and_tool_arguments_are_never_logged() {
+    let path = fresh_log("audit2")
+    let key = ed25519_generate()
+    let _b = scenario(path, key)
+    let text = file_read(path)
+    assert(!contains(text, key), "the private key must never be written")
+    assert(!contains(text, "SECRET-ARG-123"), "tool arguments must never be written")
+    assert(contains(text, ed25519_public(key)), "the public key is recorded so the log names its signer")
+}
+
+@test
+@capabilities(process, fs:read, fs:write, crypto)
+fn test_any_edit_or_deletion_is_detected() {
+    let path = fresh_log("audit3")
+    let key = ed25519_generate()
+    let pubk = ed25519_public(key)
+    let _b = scenario(path, key)
+    let lines = log_lines(path)
+    // One byte in a middle record.
+    let mut edited = lines
+    edited[3] = replace(edited[3], "\"decision\":\"granted\"", "\"decision\":\"grantee\"")
+    write_lines(path, edited)
+    let r1 = audit_verify(path, pubk)
+    assert(!r1.ok, "an edited record must fail verification")
+    assert(contains(join(r1.errors, "; "), "seq 3"), "the error names the record, got " + join(r1.errors, "; "))
+    // A deleted middle record.
+    let mut cut: [str] = []
+    let mut i = 0
+    while i < len(lines) {
+        if i != 2 {
+            cut = push(cut, lines[i])
+        }
+        i = i + 1
+    }
+    write_lines(path, cut)
+    assert(!audit_verify(path, pubk).ok, "a deleted record must fail verification")
+    // The untouched original still verifies.
+    write_lines(path, lines)
+    assert(audit_verify(path, pubk).ok, "restored log verifies again")
+}
+
+@test
+@capabilities(process, fs:read, fs:write, crypto)
+fn test_wrong_pinned_key_and_forged_checkpoint_fail() {
+    let path = fresh_log("audit4")
+    let key = ed25519_generate()
+    let _b = scenario(path, key)
+    let other = ed25519_generate()
+    assert(!audit_verify(path, ed25519_public(other)).ok, "a log must not verify against another key")
+    // Re-sign the checkpoint with another key and fix the hash: still refused,
+    // because the pinned key comes from outside the log.
+    let lines = log_lines(path)
+    let forged = forge_checkpoint_for_test(lines, other)
+    write_lines(path, forged)
+    assert(!audit_verify(path, ed25519_public(key)).ok, "a checkpoint signed by another key must fail")
+}
+
+@test
+@capabilities(process, fs:read, fs:write, crypto)
+fn test_unsigned_tail_limits_are_reported_honestly() {
+    let path = fresh_log("audit5")
+    let key = ed25519_generate()
+    let pubk = ed25519_public(key)
+    let b = scenario(path, key)
+    // Two more records after the checkpoint: hash-chained but not yet signed.
+    let b2 = dispatch(b, "agent", "read", "a").broker
+    let _b3 = dispatch(b2, "agent", "read", "b").broker
+    let r = audit_verify(path, pubk)
+    assert(r.ok && r.records == 9 && r.signed_through == 7 && r.unsigned_tail == 2, "two unsigned records reported")
+    // Cutting the unsigned tail is NOT detectable from the log alone: the
+    // result is a shorter, still-valid log. Only an externally kept
+    // checkpoint count/head detects this (documented limit).
+    let lines = log_lines(path)
+    let mut cut: [str] = []
+    let mut i = 0
+    while i < 8 {
+        cut = push(cut, lines[i])
+        i = i + 1
+    }
+    write_lines(path, cut)
+    let r2 = audit_verify(path, pubk)
+    assert(r2.ok && r2.records == 8 && r2.unsigned_tail == 1, "a cut unsigned tail still verifies; it shows as a shorter tail")
+    // A partial (unterminated) last line is reported, not silently accepted.
+    let rc = append_file(path, "{{\"v\":1,\"seq\":8")
+    assert(rc == 0, "append")
+    assert(!audit_verify(path, pubk).ok, "a partial record fails verification")
+}
+
+@test
+@capabilities(process, fs:read, fs:write, crypto)
+fn test_audit_failure_fails_closed_and_stays_closed() {
+    let path = fresh_log("audit6")
+    let key = ed25519_generate()
+    let b = scenario(path, key)
+    // The log disappears underneath the broker (deleted or rotated away).
+    remove_file(path)
+    let r = dispatch(b, "agent", "read", "x")
+    assert(audit_failed(r), "a dispatch whose record cannot be written fails with AuditFailed")
+    assert(!dispatch_ran(r), "the handler must not run without its record")
+    assert(contains(r.decision.reason, "changed underneath"), "reason names the fence, got " + r.decision.reason)
+    let t = register_tool(r.broker, "read2", ["fs:read"], read_tool)
+    assert(decision_kind_name(t.decision.kind) == "refused", "a failed broker refuses everything after")
+    assert(contains(t.decision.reason, "earlier audit failure"), "the failure is sticky, got " + t.decision.reason)
+    let d = delegate(t.broker, "host", "late", ["fs:read"], DelegateMode.Strict)
+    assert(decision_kind_name(d.decision.kind) == "refused", "still refused")
+    assert(file_exists(path) == 0, "a failed broker writes nothing more")
+}
+
+@test
+@capabilities(process, fs:read, fs:write, crypto)
+fn test_an_unwritable_log_refuses_to_open() {
+    // append_file does not create parent directories, so a log under a
+    // missing directory cannot take its first record.
+    let path = fresh_log("missing-dir") + ".d/broker.log"
+    assert(file_exists(path) == 0, "test precondition: " + path + " must not exist")
+    match broker_open(path, ed25519_generate(), 0) {
+        Ok(_) => assert(false, "a broker whose open record cannot be written must not open"),
+        Err(e) => assert(contains(e, "could not be written"), "open names the write failure, got " + e),
+    }
+}
+
+@test
+@capabilities(process, fs:read, fs:write, crypto)
+fn test_a_stale_broker_copy_cannot_act() {
+    let path = fresh_log("audit7")
+    let key = ed25519_generate()
+    let b = scenario(path, key)
+    let stale = b
+    // The live broker revokes agent; the stale copy still lists it as live.
+    let live = revoke(b, "agent").broker
+    let r = dispatch(stale, "agent", "read", "x")
+    assert(!dispatch_ran(r), "a stale copy must not act after a newer record was written")
+    assert(audit_failed(r), "it fails as an audit fence, got " + r.decision.reason)
+    assert(audit_verify(path, ed25519_public(key)).ok, "the log is still one valid chain")
+}
+
+@test
+@capabilities(process, fs:read, fs:write, crypto)
+fn test_reopen_continues_the_chain_and_refuses_a_tampered_log() {
+    let path = fresh_log("audit8")
+    let key = ed25519_generate()
+    let pubk = ed25519_public(key)
+    let _b = scenario(path, key)
+    match broker_open(path, key, 0) {
+        Ok(b2) => {
+            let b3 = register_root(b2, "host2", ["db"]).broker
+            let _b4 = checkpoint(b3).broker
+        },
+        Err(e) => assert(false, "reopen of a valid log must work: " + e),
+    }
+    let r = audit_verify(path, pubk)
+    assert(r.ok && r.records == 10 && r.unsigned_tail == 0, "two sessions form one chain, got " + to_string(r.records) + " " + join(r.errors, "; "))
+    let lines = log_lines(path)
+    let mut edited = lines
+    edited[1] = replace(edited[1], "\"io\"", "\"all\"")
+    write_lines(path, edited)
+    match broker_open(path, key, 0) {
+        Ok(_) => assert(false, "a tampered log must not be reopened"),
+        Err(e) => assert(contains(e, "seq 1"), "the refusal names the record, got " + e),
+    }
+    // A key that is not a valid Ed25519 PKCS#8 key is refused at open.
+    match broker_open(fresh_log("audit8b"), "00", 0) {
+        Ok(_) => assert(false, "an invalid key must be refused"),
+        Err(_) => assert(true, ""),
+    }
+}
+
+@test
+@capabilities(process, fs:read, fs:write, crypto)
+fn test_automatic_checkpoints() {
+    let path = fresh_log("audit9")
+    let key = ed25519_generate()
+    match broker_open(path, key, 2) {
+        Ok(b0) => {
+            let mut b = b0
+            b = register_root(b, "r1", ["db"]).broker
+            b = register_root(b, "r2", ["db"]).broker
+            b = register_root(b, "r3", ["db"]).broker
+        },
+        Err(e) => assert(false, "open: " + e),
+    }
+    // open, r1, [cp], r2, r3, [cp]: a checkpoint after every 2 decisions.
+    let lines = log_lines(path)
+    assert(contains(lines[2], "\"op\":\"checkpoint\"") && contains(lines[5], "\"op\":\"checkpoint\""), "checkpoints every 2 decisions")
+    let r = audit_verify(path, ed25519_public(key))
+    assert(r.ok && r.unsigned_tail == 0, "auto checkpoints sign the log")
+}
+
+// A well-formed record anyone who can write the file can append: no key is
+// needed for an unsigned record.
+@capabilities(fs:read, fs:write, crypto)
+fn append_forged_root(path: str, id: str) {
+    let lines = log_lines(path)
+    let last = lines[len(lines) - 1]
+    let mut d = refusal("register_root", "", id, ["all"], "root registered")
+    d.kind = DecisionKind.Granted
+    d.delegated = ["all"]
+    d.effective = ["all"]
+    let line = audit_encode_decision(len(lines), 1, audit_line_hash(last), d, "")
+    assert(append_file(path, line + "\n") == 0, "append forged record")
+}
+
+@test
+@capabilities(process, fs:read, fs:write, crypto)
+fn test_reopen_never_signs_an_unsigned_tail_it_did_not_adopt() {
+    let path = fresh_log("audit10")
+    let key = ed25519_generate()
+    let pubk = ed25519_public(key)
+    let _b = scenario(path, key)
+    append_forged_root(path, "mallory")
+    let before = audit_verify(path, pubk)
+    assert(before.ok && before.unsigned_tail == 1, "the forged record verifies as an unsigned tail")
+    match broker_open(path, key, 0) {
+        Ok(b) => {
+            let _c = checkpoint(b)
+            assert(false, "reopen must refuse an unsigned tail instead of signing it")
+        },
+        Err(e) => assert(contains(e, "1 unsigned record"), "the refusal names the tail, got " + e),
+    }
+    let after = audit_verify(path, pubk)
+    assert(after.records == before.records && after.unsigned_tail == 1, "a refused open writes nothing")
+    // Adopting is explicit, exact, and recorded in the new open record.
+    match broker_open_adopt(path, key, 0, 2) {
+        Ok(_) => assert(false, "adopting the wrong count must be refused"),
+        Err(e) => assert(contains(e, "1 unsigned record"), "names the real count, got " + e),
+    }
+    match broker_open_adopt(path, key, 0, 1) {
+        Ok(b) => {
+            let _c = checkpoint(b)
+            let lines = log_lines(path)
+            let open_line = lines[len(lines) - 2]
+            assert(contains(open_line, "\"op\":\"open\"") && contains(open_line, "adopted 1 unsigned record"), "the open record says what it adopted, got " + open_line)
+        },
+        Err(e) => assert(false, "an exact, explicit adoption opens: " + e),
+    }
+}
+
+@test
+@capabilities(process, fs:read, fs:write, crypto)
+fn test_verify_requires_the_log_to_start_with_its_open_record() {
+    let path = fresh_log("audit11")
+    let key = ed25519_generate()
+    let pubk = ed25519_public(key)
+    assert(file_write(path, "") == 0, "write empty log")
+    let empty = audit_verify(path, pubk)
+    assert(!empty.ok, "an empty log does not verify (the whole log was deleted)")
+    let _b = scenario(path + ".full", key)
+    let lines = log_lines(path + ".full")
+    // Drop the open record: re-seal the rest so the chain itself is intact.
+    let mut prev = audit_zero_hash()
+    let mut rebuilt: [str] = []
+    let mut i = 1
+    while i < len(lines) - 1 {
+        let body = audit_line_body(lines[i])
+        let fixed = replace(body, "\"prev\":\"" + audit_line_hash(lines[i - 1]) + "\"", "\"prev\":\"" + prev + "\"")
+        let reseq = replace(fixed, "\"seq\":" + to_string(i) + ",", "\"seq\":" + to_string(i - 1) + ",")
+        let line = seal_line(prev, reseq)
+        rebuilt = push(rebuilt, line)
+        prev = audit_line_hash(line)
+        i = i + 1
+    }
+    write_lines(path, rebuilt)
+    let r = audit_verify(path, pubk)
+    assert(!r.ok, "a log whose first record is not an open record does not verify")
+    assert(contains(join(r.errors, "; "), "open record"), "names the missing open record, got " + join(r.errors, "; "))
+    if file_exists(path + ".full") == 1 {
+        remove_file(path + ".full")
+    }
+}
+
+@test
+@capabilities(process, fs:read, fs:write, crypto)
+fn test_the_signing_key_never_prints() {
+    let path = fresh_log("audit12")
+    let key = ed25519_generate()
+    let b = scenario(path, key)
+    let st = register_root(b, "late", ["db"])
+    assert(!contains(to_string(st.broker), key), "to_string of a broker hides the key")
+    assert(!contains("{st}", key), "interpolating a step hides the key")
+    let r = dispatch(st.broker, "agent", "read", "x")
+    assert(!contains("{r}", key), "interpolating a dispatch result hides the key")
+    assert(contains(to_string(st.broker), st.broker.pub_hex), "the public key is still shown")
+}
+
+@test
+@capabilities(process, fs:read, fs:write, crypto)
+fn test_identities_revocations_and_tools_survive_a_reopen() {
+    let path = fresh_log("audit13")
+    let key = ed25519_generate()
+    let b = scenario(path, key)
+    let rv = revoke(b, "agent")
+    assert(decision_kind_name(rv.decision.kind) == "granted", "revoke agent")
+    let _c = checkpoint(rv.broker)
+    match broker_open(path, key, 0) {
+        Ok(b2) => {
+            let root = register_root(b2, "agent", ["all"])
+            assert(contains(root.decision.reason, "already exists"), "a logged id is never reissued after a restart, got " + root.decision.reason)
+            let r = dispatch(root.broker, "agent", "read", "x")
+            assert(contains(r.decision.reason, "revoked: agent"), "a logged revocation holds after a restart, got " + r.decision.reason)
+            let unbound = dispatch(r.broker, "host", "read", "x")
+            assert(contains(unbound.decision.reason, "no handler"), "a replayed tool has no handler yet, got " + unbound.decision.reason)
+            let wider = register_tool(unbound.broker, "read", ["io"], read_tool)
+            assert(contains(wider.decision.reason, "only be rebound with exactly"), "rebinding cannot change the declared caps, got " + wider.decision.reason)
+            let bound = register_tool(wider.broker, "read", ["fs:read"], read_tool)
+            assert(decision_kind_name(bound.decision.kind) == "granted" && contains(bound.decision.reason, "rebound"), "same caps rebind, got " + bound.decision.reason)
+            let ran = dispatch(bound.broker, "host", "read", "x")
+            match ran.outcome {
+                Ok(out) => assert(out == "read(x)", "the rebound handler runs, got " + out),
+                Err(e) => assert(false, "rebound tool must run: " + dispatch_error_message(e)),
+            }
+            let again = register_tool(ran.broker, "read", ["fs:read"], read_tool)
+            assert(contains(again.decision.reason, "already registered"), "a bound tool is not rebound twice, got " + again.decision.reason)
+            let _d = checkpoint(again.broker)
+        },
+        Err(e) => assert(false, "reopen of a signed log must work: " + e),
+    }
+    let rep = audit_verify(path, ed25519_public(key))
+    assert(rep.ok && rep.unsigned_tail == 0, "the continued log verifies: " + join(rep.errors, "; "))
+}
+
+@capabilities(process, fs:read, fs:write, crypto)
+fn main() {
+    test_every_decision_is_one_structured_record()
+    println("PASS test_every_decision_is_one_structured_record")
+    test_secrets_and_tool_arguments_are_never_logged()
+    println("PASS test_secrets_and_tool_arguments_are_never_logged")
+    test_any_edit_or_deletion_is_detected()
+    println("PASS test_any_edit_or_deletion_is_detected")
+    test_wrong_pinned_key_and_forged_checkpoint_fail()
+    println("PASS test_wrong_pinned_key_and_forged_checkpoint_fail")
+    test_unsigned_tail_limits_are_reported_honestly()
+    println("PASS test_unsigned_tail_limits_are_reported_honestly")
+    test_audit_failure_fails_closed_and_stays_closed()
+    println("PASS test_audit_failure_fails_closed_and_stays_closed")
+    test_an_unwritable_log_refuses_to_open()
+    println("PASS test_an_unwritable_log_refuses_to_open")
+    test_a_stale_broker_copy_cannot_act()
+    println("PASS test_a_stale_broker_copy_cannot_act")
+    test_reopen_continues_the_chain_and_refuses_a_tampered_log()
+    println("PASS test_reopen_continues_the_chain_and_refuses_a_tampered_log")
+    test_automatic_checkpoints()
+    println("PASS test_automatic_checkpoints")
+    test_reopen_never_signs_an_unsigned_tail_it_did_not_adopt()
+    println("PASS test_reopen_never_signs_an_unsigned_tail_it_did_not_adopt")
+    test_verify_requires_the_log_to_start_with_its_open_record()
+    println("PASS test_verify_requires_the_log_to_start_with_its_open_record")
+    test_the_signing_key_never_prints()
+    println("PASS test_the_signing_key_never_prints")
+    test_identities_revocations_and_tools_survive_a_reopen()
+    println("PASS test_identities_revocations_and_tools_survive_a_reopen")
+    println("14/14 audit log tests passed")
+}

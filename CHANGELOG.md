@@ -26,8 +26,51 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   with one shared operand walker. The generated MIR is unchanged.
 - Container stores take their reference through explicit MIR on every
   backend; the backends no longer add a hidden retain on array and map stores.
+- `ecosystem/kryos-tool-broker` 0.2.0 (breaking): the broker now stores each
+  identity's delegated grant and its parent, and checks the whole chain on
+  every dispatch and delegation. A caller names an identity and can no longer
+  supply a grant (`dispatch(b, agent_grant, ..)` and `broker_new` are removed;
+  open a broker with `broker_open`). Delegation that exceeds the parent's
+  stored grant is refused; narrowing is explicit (`DelegateMode.Narrow`) and
+  reported as `narrowed`. `attenuate_clamp`, which narrowed silently, is
+  removed. Identities and tool names are never reissued, revocation covers
+  the whole subtree, and unknown identities, unknown capabilities, cycles and
+  revoked chains fail closed. Every decision is written ahead of its effect to
+  a persistent hash-chained log with Ed25519-signed checkpoints; the broker
+  refuses (and keeps refusing) when a record cannot be written. Reopening a
+  log replays it, so identities, revocations and tool names survive a restart
+  (a replayed tool is unbound until the host registers it again with the same
+  capabilities). A log that ends in unsigned records is not continued, since
+  the next checkpoint would sign whatever was appended; `broker_open_adopt`
+  continues one whose tail the caller has checked, naming the exact count.
+  Printing a broker redacts its signing key.
+  `verify_log.kry` checks a log against a pinned public key; the README says
+  what that proves and what it does not (an unsigned tail can be cut or
+  extended, a cut back to a checkpoint needs an outside record count).
+  Capability matching follows the compiler's hierarchy (`io` covers
+  `fs:read`); `tests/broker_caps_parity_gate.sh` checks it against
+  `kryos check --strict-capabilities`, and `tests/broker_gate.sh` checks that
+  every broker test actually ran.
 
 ### Fixed
+
+- `kryos test <directory>` skipped a test file that failed to compile without
+  a word: its tests never ran, the summary counted only the other files, and
+  the run exited 0. Such a file is now reported as a failed entry
+  (`<file> (does not compile)`) with its diagnostics, also under `--filter`.
+  A file test that is meant not to compile (`// expect-error:`) is unchanged.
+- `x = f().field` (and `x = f().a.b`, `x = f().m().field`), assigning a struct
+  or enum field read from a call result to an existing variable, leaked the
+  call's result on every backend, and in the tool broker led to a double free.
+  The result is now bound to a temporary that is released after the read
+  (`tools/ownership_matrix/extra/lk_call_field_reassign.kry`). The same applies
+  to a field of a `?` result (`x = f()?.inner`), which leaked two allocations
+  per assignment.
+- A field read from a block whose value is a fresh struct (`{ mk(i) }.note`,
+  also inside a call argument or a `let`) never released the block's value, so
+  the whole struct leaked per read on every backend. It is now released like a
+  field read from an `if` / `match` value
+  (`tools/ownership_matrix/extra/lk_block_field_temp.kry`).
 
 - `let v = f(i.t + "!")?` inside a match arm, followed by a `return` in the
   same arm, released the field read `i.t` and the temporary argument twice

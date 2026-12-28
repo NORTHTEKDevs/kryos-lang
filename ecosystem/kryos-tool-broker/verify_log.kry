@@ -1,0 +1,56 @@
+// ============================================================
+// verify_log.kry -- external verifier for a kryos-tool-broker audit log.
+//
+//   kryos run verify_log.kry <log> <public-key-hex> [--require-signed]
+//
+// Pin the public key out of band (the broker's pub_hex, printed when it opens
+// a log); never take it from the log itself. Exit codes:
+//   0  the log verifies (with --require-signed: and every record is covered
+//      by a signed checkpoint)
+//   1  verification failed, or --require-signed and an unsigned tail exists
+//   2  usage error
+// What a pass proves and what it does not: see the header of src/audit_log.kry
+// and the README. In short, a truncated or extended UNSIGNED tail cannot be
+// detected without --require-signed, and truncation back to an earlier signed
+// checkpoint cannot be detected without an out-of-band record count.
+// ============================================================
+
+use audit_log
+
+@capabilities(fs:read, crypto)
+fn main() {
+    let argv = args()
+    let mut pos: [str] = []
+    let mut require_signed = false
+    let mut i = 1
+    while i < len(argv) {
+        let a = argv[i]
+        if a == "--require-signed" {
+            require_signed = true
+        } else {
+            pos = push(pos, a)
+        }
+        i = i + 1
+    }
+    if len(pos) != 2 || !is_hex(pos[1]) || len(pos[1]) != 64 {
+        println("usage: kryos run verify_log.kry <log> <public-key-hex (64 hex)> [--require-signed]")
+        exit(2)
+    }
+    let rep = audit_verify(pos[0], pos[1])
+    println("records:        " + to_string(rep.records))
+    println("signed_through: " + to_string(rep.signed_through))
+    println("unsigned_tail:  " + to_string(rep.unsigned_tail))
+    println("head:           " + rep.head)
+    for e in rep.errors {
+        println("error: " + e)
+    }
+    if !rep.ok {
+        println("FAIL: the log does not verify")
+        exit(1)
+    }
+    if require_signed && rep.unsigned_tail > 0 {
+        println("FAIL: " + to_string(rep.unsigned_tail) + " record(s) after the last signed checkpoint")
+        exit(1)
+    }
+    println("OK")
+}

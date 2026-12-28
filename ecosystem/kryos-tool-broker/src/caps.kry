@@ -3,57 +3,135 @@
 //
 // Capabilities are a compile-time concept in Kryos (the @capabilities(...)
 // annotation, enforced by the compiler's kryos-capabilities crate). To make a
-// per-agent, per-turn dispatch decision at RUNTIME, the broker re-encodes the
-// taxonomy as plain data: a capability is a lowercase name (str), a capability
-// set is a [str].
+// per-agent, per-call decision at RUNTIME, the broker re-encodes the taxonomy
+// as plain data: a capability is a lowercase name (str), a capability set is a
+// [str].
 //
-// The 11 names here mirror the Capability enum in
-// compiler/crates/kryos-capabilities/src/model.rs exactly:
-//   net io ffi compute crypto process env term db time   (10 concrete)
-//   all                                                   (wildcard)
-// "all" in a grant is a wildcard that subsumes every concrete capability,
-// matching CapabilitySet::is_subset_of / excess_over in that crate.
+// Names and matching follow compiler/crates/kryos-capabilities/src/model.rs:
+//   Capability::from_str  -> cap_normalize + is_known_capability
+//   Capability::satisfies -> cap_satisfies
+// tests/broker_caps_parity_gate.sh compares the two on a pair table, so a
+// change to the compiler's hierarchy that is not mirrored here fails a gate.
 //
-// Everything here is pure (no IO); @capabilities() with empty parens documents
-// that and keeps these callable from any scope.
+//   coarse:  net io ffi compute crypto process env term db time
+//   scoped:  net:http net:tcp (under net), fs:read fs:write (under io)
+//   alias:   fs == io
+//   all:     grants every known capability
+//
+// An unknown name is never matched, not even by itself or by `all`: a grant or
+// a declaration that names one is refused by the broker (fail closed).
+//
+// Everything here is pure (no IO); @capabilities() documents that.
 // ============================================================
 
-// The 10 concrete capability names recognized by the compiler taxonomy.
-// "all" is handled separately as a wildcard.
+// The 10 concrete coarse capabilities (Capability::all_concrete).
 @capabilities()
 fn known_capabilities() -> [str] {
     return ["net", "io", "ffi", "compute", "crypto", "process", "env", "term", "db", "time"]
 }
 
-// Is `cap` one of the names the compiler taxonomy recognizes (incl. "all")?
+// The scoped sub-capabilities, each implied by its coarse family.
 @capabilities()
-fn is_known_capability(cap: str) -> bool {
-    if cap == "all" {
+fn known_subcapabilities() -> [str] {
+    return ["net:http", "net:tcp", "fs:read", "fs:write"]
+}
+
+// The codepoints of Unicode White_Space, the set Rust's char::is_whitespace
+// (and so Capability::from_str) drops.
+@capabilities()
+fn white_space_codepoints() -> [i64] {
+    return [9, 10, 11, 12, 13, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196,
+        8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288]
+}
+
+// The canonical spelling of a capability name, exactly as the compiler's
+// Capability::from_str computes it: every Unicode whitespace character
+// removed (the annotation tokenizer writes `net : http`), ASCII letters
+// lowercased (other letters untouched), and `fs` folded into `io`. An unknown
+// name is returned normalized but stays unknown.
+@capabilities()
+fn cap_normalize(c: str) -> str {
+    let mut n = c
+    for cp in white_space_codepoints() {
+        n = replace(n, char_from(cp), "")
+    }
+    let upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let lower = "abcdefghijklmnopqrstuvwxyz"
+    let mut i = 0
+    while i < 26 {
+        n = replace(n, substr(upper, i, i + 1), substr(lower, i, i + 1))
+        i = i + 1
+    }
+    if n == "fs" {
+        return "io"
+    }
+    return n
+}
+
+// Is `c` (after normalization) a name the compiler accepts, `all` included?
+@capabilities()
+fn is_known_capability(c: str) -> bool {
+    let n = cap_normalize(c)
+    if n == "all" {
         return true
     }
     for k in known_capabilities() {
-        if k == cap {
+        if k == n {
+            return true
+        }
+    }
+    for k in known_subcapabilities() {
+        if k == n {
             return true
         }
     }
     return false
 }
 
-// Does `grant` confer `cap`? A literal "all" entry is a wildcard that grants
-// every capability, mirroring Capability::All in the compiler.
+// The coarse family of a scoped capability ("fs:read" -> "io"), or "" for a
+// name that has no family.
+@capabilities()
+fn cap_family(c: str) -> str {
+    let n = cap_normalize(c)
+    if n == "net:http" || n == "net:tcp" {
+        return "net"
+    }
+    if n == "fs:read" || n == "fs:write" {
+        return "io"
+    }
+    return ""
+}
+
+// Does holding `held` grant `required`? Capability::satisfies: `all` grants
+// every known capability, an exact match grants itself, a coarse family
+// grants its sub-capabilities. Nothing grants an unknown name.
+@capabilities()
+fn cap_satisfies(held: str, required: str) -> bool {
+    if !is_known_capability(held) || !is_known_capability(required) {
+        return false
+    }
+    let h = cap_normalize(held)
+    let r = cap_normalize(required)
+    if h == "all" || h == r {
+        return true
+    }
+    return cap_family(r) == h
+}
+
+// Does `grant` confer `cap`?
 @capabilities()
 fn caps_allows(grant: [str], cap: str) -> bool {
     for g in grant {
-        if g == cap || g == "all" {
+        if cap_satisfies(g, cap) {
             return true
         }
     }
     return false
 }
 
-// The capabilities in `declared` that `grant` does NOT confer. An empty result
-// means `declared` is a subset of `grant`. This is the runtime analogue of
-// CapabilitySet::excess_over in compiler/crates/kryos-capabilities/src/model.rs.
+// The capabilities in `declared` that `grant` does NOT confer, as written. An
+// unknown declared name is always excess. Empty means `declared` is a subset.
+// Runtime analogue of CapabilitySet::excess_over.
 @capabilities()
 fn caps_excess(declared: [str], grant: [str]) -> [str] {
     let mut excess: [str] = []
@@ -65,14 +143,89 @@ fn caps_excess(declared: [str], grant: [str]) -> [str] {
     return excess
 }
 
-// True iff `declared` is a subset of `grant` (no excess capabilities). Runtime
-// analogue of CapabilitySet::is_subset_of.
+// True iff every capability in `declared` is conferred by `grant`.
 @capabilities()
 fn is_subset_of(declared: [str], grant: [str]) -> bool {
     return len(caps_excess(declared, grant)) == 0
 }
 
-// Render a [str] capability set as "{a, b, c}" for messages and audit lines.
+// The names in `caps` the compiler would not accept, in order, as written.
+@capabilities()
+fn caps_unknown(caps: [str]) -> [str] {
+    let mut out: [str] = []
+    for c in caps {
+        if !is_known_capability(c) {
+            out = push(out, c)
+        }
+    }
+    return out
+}
+
+@capabilities()
+fn caps_has_exact(caps: [str], c: str) -> bool {
+    for x in caps {
+        if x == c {
+            return true
+        }
+    }
+    return false
+}
+
+// Normalized, deduplicated, sorted copy of `caps`. Unknown names are kept (so
+// callers can still refuse them); only spelling is canonicalized.
+@capabilities()
+fn caps_canon(caps: [str]) -> [str] {
+    let mut out: [str] = []
+    for c in caps {
+        let n = cap_normalize(c)
+        if !caps_has_exact(out, n) {
+            out = push(out, n)
+        }
+    }
+    sort(out)
+    return out
+}
+
+// The greatest sub-grant of `requested` that `parent` confers, canonical.
+// For each requested name:
+//   - conferred by the parent        -> kept (an `all` request keeps the
+//                                       parent's grant, see below)
+//   - a coarse family the parent only
+//     holds sub-capabilities of       -> those sub-capabilities
+//   - otherwise (incl. unknown names) -> dropped
+// A requested `all` under a parent that does not hold `all` clamps to the
+// parent's own grant.
+@capabilities()
+fn caps_clamp(parent: [str], requested: [str]) -> [str] {
+    let mut out: [str] = []
+    for req in requested {
+        if !is_known_capability(req) {
+            continue
+        }
+        let r = cap_normalize(req)
+        if caps_allows(parent, r) {
+            out = push(out, r)
+            continue
+        }
+        if r == "all" {
+            for p in parent {
+                if is_known_capability(p) {
+                    out = push(out, p)
+                }
+            }
+            continue
+        }
+        // A coarse family the parent holds only part of: keep the parts.
+        for sub in known_subcapabilities() {
+            if cap_family(sub) == r && caps_allows(parent, sub) {
+                out = push(out, sub)
+            }
+        }
+    }
+    return caps_canon(out)
+}
+
+// Render a [str] capability set as "{a, b, c}" for messages.
 // `{{` / `}}` escape to a single brace (a bare `{` opens interpolation).
 @capabilities()
 fn caps_render(caps: [str]) -> str {

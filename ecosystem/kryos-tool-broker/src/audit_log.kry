@@ -1,0 +1,634 @@
+// ============================================================
+// audit_log.kry -- the broker's persistent, hash-chained, signed audit log.
+//
+// One JSON object per line, fields in a FIXED order (the verifier parses the
+// prefix positionally, so a record cannot smuggle a second "prev" or "op"):
+//
+//   {"v":1,"seq":N,"ts":T,"prev":"<64 hex>","op":"<op>",<op fields>
+//    "decision":"..","parent":"..","child":"..","tool":"..",
+//    "parent_grant":[..],"delegated":[..],"requested":[..],"effective":[..],
+//    "reason":"..","hash":"<64 hex>"}
+//
+//   op fields:  open        "pub":"<hex>",
+//               checkpoint  "count":N,"head":"<64 hex>","pub":"<hex>","sig":"<hex>",
+//               others      (none)
+//
+//   hash = sha256(prev + "\n" + body), body = the line without its
+//          ,"hash":"..." suffix (closed with "}"). The first record's prev is
+//          64 zeros. `seq` is the record's 0-based line number.
+//   checkpoint: count = its own seq (records before it), head = the hash of
+//          the record before it (= its prev), sig = Ed25519 over
+//          "kryos-tool-broker-checkpoint-v1|<count>|<head>".
+//
+// Every string value is reduced to printable ASCII without `"` or `\`
+// (audit_safe / audit_text), so no JSON escaping is ever needed and a value can
+// never break out of its field. Untrusted names longer than 64 characters are
+// cut and marked with a trailing `~`.
+//
+// What audit_verify proves, given a public key pinned OUTSIDE the log:
+//   - the log starts with its open record under that key (an empty log, or
+//     one cut at the start, fails), and every record has exactly its fixed
+//     fields;
+//   - every record up to the last valid checkpoint was in the log, in this
+//     order and unmodified, when the key holder signed that checkpoint;
+//   - records after it are hash-chained to it (an edit or deletion inside the
+//     file is detected) but NOT signed: whoever can write the file can cut
+//     them off or append new well-formed records. Those show up as
+//     `unsigned_tail`, not as an error.
+// What it does NOT prove: that a cut back to a checkpoint did not happen (keep
+// the latest checkpoint's count/head somewhere else to detect that), the wall
+// time (`ts` is the writer's clock), what a tool did, or anything once the
+// signing key is compromised.
+// ============================================================
+
+use std::string::{find}
+use caps
+use delegation
+
+@capabilities()
+fn audit_zero_hash() -> str {
+    return "0000000000000000000000000000000000000000000000000000000000000000"
+}
+
+@capabilities()
+fn audit_checkpoint_message(count: i64, head: str) -> str {
+    return "kryos-tool-broker-checkpoint-v1|" + to_string(count) + "|" + head
+}
+
+// A name for the log: at most 64 characters from [A-Za-z0-9_.:-]; anything
+// else becomes `?`; a cut or rewritten value ends with `~`.
+@capabilities()
+fn audit_safe(s: str) -> str {
+    let mut out = ""
+    let mut changed = false
+    let mut i = 0
+    loop {
+        let c = byte_at(s, i)
+        if c < 0 {
+            break
+        }
+        if i >= 64 {
+            changed = true
+            break
+        }
+        if id_char_ok(c) {
+            out = out + substr_char(s, i)
+        } else {
+            out = out + "?"
+            changed = true
+        }
+        i = i + 1
+    }
+    if changed {
+        return out + "~"
+    }
+    return out
+}
+
+// The i-th character of `s` as a one-character string (ASCII only here: the
+// callers have already checked the codepoint is in a safe ASCII range).
+@capabilities()
+fn substr_char(s: str, i: i64) -> str {
+    return chr(byte_at(s, i))
+}
+
+// Free text for the log (reasons): printable ASCII except `"` and `\`, at most
+// 200 characters.
+@capabilities()
+fn audit_text(s: str) -> str {
+    let mut out = ""
+    let mut i = 0
+    loop {
+        let c = byte_at(s, i)
+        if c < 0 || i >= 200 {
+            break
+        }
+        if c >= 32 && c <= 126 && c != 34 && c != 92 {
+            out = out + chr(c)
+        } else {
+            out = out + "?"
+        }
+        i = i + 1
+    }
+    return out
+}
+
+@capabilities()
+fn json_q(s: str) -> str {
+    return "\"" + s + "\""
+}
+
+@capabilities()
+fn caps_json(caps: [str]) -> str {
+    let mut out = "["
+    let mut i = 0
+    while i < len(caps) {
+        if i > 0 {
+            out = out + ","
+        }
+        out = out + json_q(audit_safe(caps[i]))
+        i = i + 1
+    }
+    return out + "]"
+}
+
+// Close a body ({...}) into a record line: append the chained hash.
+@capabilities(crypto)
+fn seal_line(prev: str, body: str) -> str {
+    let h = sha256(prev + "\n" + body)
+    return substr(body, 0, len(body) - 1) + ",\"hash\":\"" + h + "\"}}"
+}
+
+@capabilities()
+fn record_prefix(seq: i64, ts: i64, prev: str, op: str) -> str {
+    return "{{\"v\":1,\"seq\":" + to_string(seq) + ",\"ts\":" + to_string(ts)
+        + ",\"prev\":\"" + prev + "\",\"op\":\"" + op + "\","
+}
+
+@capabilities()
+fn record_tail(d: Decision) -> str {
+    return "\"decision\":\"" + decision_kind_name(d.kind) + "\""
+        + ",\"parent\":" + json_q(audit_safe(d.parent))
+        + ",\"child\":" + json_q(audit_safe(d.child))
+        + ",\"tool\":" + json_q(audit_safe(d.tool))
+        + ",\"parent_grant\":" + caps_json(d.parent_grant)
+        + ",\"delegated\":" + caps_json(d.delegated)
+        + ",\"requested\":" + caps_json(d.requested)
+        + ",\"effective\":" + caps_json(d.effective)
+        + ",\"reason\":" + json_q(audit_text(d.reason)) + "}}"
+}
+
+// A decision record. `op_fields` is "" or the open record's "pub":"..", field.
+@capabilities(crypto)
+fn audit_encode_decision(seq: i64, ts: i64, prev: str, d: Decision, op_fields: str) -> str {
+    return seal_line(prev, record_prefix(seq, ts, prev, d.op) + op_fields + record_tail(d))
+}
+
+@capabilities(crypto)
+fn audit_encode_checkpoint(seq: i64, ts: i64, prev: str, count: i64, head: str, pub_hex: str, sig: str) -> str {
+    let d = Decision {
+        kind: DecisionKind.Granted,
+        op: "checkpoint",
+        parent: "",
+        child: "",
+        parent_grant: [],
+        delegated: [],
+        requested: [],
+        effective: [],
+        tool: "",
+        reason: "signed checkpoint",
+    }
+    let fields = "\"count\":" + to_string(count) + ",\"head\":\"" + head + "\",\"pub\":\""
+        + pub_hex + "\",\"sig\":\"" + sig + "\","
+    return seal_line(prev, record_prefix(seq, ts, prev, "checkpoint") + fields + record_tail(d))
+}
+
+// The 75-character suffix every line ends with: ,"hash":"<64 hex>"}
+@capabilities()
+fn audit_line_hash(line: str) -> str {
+    let n = len(line)
+    if n < 76 {
+        return ""
+    }
+    if substr(line, n - 75, n - 66) != ",\"hash\":\"" || substr(line, n - 2, n) != "\"}}" {
+        return ""
+    }
+    let h = substr(line, n - 66, n - 2)
+    if !is_hex(h) || len(h) != 64 {
+        return ""
+    }
+    return h
+}
+
+@capabilities()
+fn audit_line_body(line: str) -> str {
+    return substr(line, 0, len(line) - 75) + "}}"
+}
+
+@capabilities()
+fn is_hex(s: str) -> bool {
+    if len(s) == 0 {
+        return false
+    }
+    let mut i = 0
+    while i < len(s) {
+        let c = byte_at(s, i)
+        let digit = c >= 48 && c <= 57
+        let lower = c >= 97 && c <= 102
+        if !digit && !lower {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// ---- strict positional parsing ----------------------------------------------
+
+struct Cursor {
+    ok: bool,
+    pos: i64,
+    text: str,
+    num: i64,
+}
+
+@capabilities()
+fn cur_fail() -> Cursor {
+    return Cursor { ok: false, pos: 0, text: "", num: 0 }
+}
+
+// Expect the literal `lit` at `pos`.
+@capabilities()
+fn expect_lit(s: str, pos: i64, lit: str) -> Cursor {
+    if pos < 0 || pos + len(lit) > len(s) {
+        return cur_fail()
+    }
+    if substr(s, pos, pos + len(lit)) != lit {
+        return cur_fail()
+    }
+    return Cursor { ok: true, pos: pos + len(lit), text: "", num: 0 }
+}
+
+// A non-negative decimal of at most 18 digits at `pos`.
+@capabilities()
+fn read_num(s: str, pos: i64) -> Cursor {
+    let mut p = pos
+    let mut v = 0
+    while p < len(s) && p - pos < 18 {
+        let c = byte_at(s, p)
+        if c < 48 || c > 57 {
+            break
+        }
+        v = v * 10 + (c - 48)
+        p = p + 1
+    }
+    if p == pos {
+        return cur_fail()
+    }
+    return Cursor { ok: true, pos: p, text: "", num: v }
+}
+
+// Characters up to the next `"` (exclusive), which must exist.
+@capabilities()
+fn read_until_quote(s: str, pos: i64) -> Cursor {
+    let rest = substr(s, pos, len(s))
+    let q = find(rest, "\"")
+    if q < 0 {
+        return cur_fail()
+    }
+    return Cursor { ok: true, pos: pos + q, text: substr(rest, 0, q), num: 0 }
+}
+
+// `"key":"<hex>"` followed by `,` -- returns the hex.
+@capabilities()
+fn read_hex_field(s: str, pos: i64, key: str) -> Cursor {
+    let a = expect_lit(s, pos, "\"" + key + "\":\"")
+    if !a.ok {
+        return cur_fail()
+    }
+    let v = read_until_quote(s, a.pos)
+    if !v.ok || !is_hex(v.text) {
+        return cur_fail()
+    }
+    let e = expect_lit(s, v.pos, "\",")
+    if !e.ok {
+        return cur_fail()
+    }
+    return Cursor { ok: true, pos: e.pos, text: v.text, num: 0 }
+}
+
+// `"key":N` followed by `,` -- returns N.
+@capabilities()
+fn read_num_field(s: str, pos: i64, key: str) -> Cursor {
+    let a = expect_lit(s, pos, "\"" + key + "\":")
+    if !a.ok {
+        return cur_fail()
+    }
+    let v = read_num(s, a.pos)
+    if !v.ok {
+        return cur_fail()
+    }
+    let e = expect_lit(s, v.pos, ",")
+    if !e.ok {
+        return cur_fail()
+    }
+    return Cursor { ok: true, pos: e.pos, text: "", num: v.num }
+}
+
+struct ParsedRecord {
+    ok: bool,
+    error: str,
+    seq: i64,
+    prev: str,
+    op: str,
+    hash: str,
+    body: str,
+    count: i64,
+    head: str,
+    pub_hex: str,
+    sig: str,
+    decision: str,
+    parent: str,
+    child: str,
+    tool: str,
+    effective: [str],
+}
+
+@capabilities()
+fn parsed_fail(error: str) -> ParsedRecord {
+    return ParsedRecord {
+        ok: false, error: error, seq: 0, prev: "", op: "", hash: "", body: "",
+        count: 0, head: "", pub_hex: "", sig: "",
+        decision: "", parent: "", child: "", tool: "", effective: [],
+    }
+}
+
+// `"key":"<text>"` followed by `end` -- returns the text.
+@capabilities()
+fn read_str_field(s: str, pos: i64, key: str, end: str) -> Cursor {
+    let a = expect_lit(s, pos, "\"" + key + "\":\"")
+    if !a.ok {
+        return cur_fail()
+    }
+    let v = read_until_quote(s, a.pos)
+    if !v.ok {
+        return cur_fail()
+    }
+    let e = expect_lit(s, v.pos, "\"" + end)
+    if !e.ok {
+        return cur_fail()
+    }
+    return Cursor { ok: true, pos: e.pos, text: v.text, num: 0 }
+}
+
+struct CapsCursor {
+    ok: bool,
+    pos: i64,
+    caps: [str],
+}
+
+// `"key":["a","b"]` followed by `,` -- returns the names.
+@capabilities()
+fn read_caps_field(s: str, pos: i64, key: str) -> CapsCursor {
+    let bad = CapsCursor { ok: false, pos: 0, caps: [] }
+    let a = expect_lit(s, pos, "\"" + key + "\":[")
+    if !a.ok {
+        return bad
+    }
+    let mut p = a.pos
+    let mut out: [str] = []
+    if expect_lit(s, p, "]").ok {
+        p = p + 1
+    } else {
+        loop {
+            let q = expect_lit(s, p, "\"")
+            if !q.ok {
+                return bad
+            }
+            let v = read_until_quote(s, q.pos)
+            if !v.ok {
+                return bad
+            }
+            out = push(out, v.text)
+            p = v.pos + 1
+            if expect_lit(s, p, "]").ok {
+                p = p + 1
+                break
+            }
+            let c = expect_lit(s, p, ",")
+            if !c.ok {
+                return bad
+            }
+            p = c.pos
+        }
+    }
+    let e = expect_lit(s, p, ",")
+    if !e.ok {
+        return bad
+    }
+    return CapsCursor { ok: true, pos: e.pos, caps: out }
+}
+
+@capabilities()
+fn parse_record(line: str) -> ParsedRecord {
+    let h = audit_line_hash(line)
+    if len(h) == 0 {
+        return parsed_fail("malformed record end (no hash)")
+    }
+    let body = audit_line_body(line)
+    let p0 = expect_lit(body, 0, "{{\"v\":1,")
+    if !p0.ok {
+        return parsed_fail("malformed record start")
+    }
+    let seq = read_num_field(body, p0.pos, "seq")
+    if !seq.ok {
+        return parsed_fail("malformed seq")
+    }
+    let ts = read_num_field(body, seq.pos, "ts")
+    if !ts.ok {
+        return parsed_fail("malformed ts")
+    }
+    let prev = read_hex_field(body, ts.pos, "prev")
+    if !prev.ok || len(prev.text) != 64 {
+        return parsed_fail("malformed prev")
+    }
+    let op0 = expect_lit(body, prev.pos, "\"op\":\"")
+    if !op0.ok {
+        return parsed_fail("malformed op")
+    }
+    let op = read_until_quote(body, op0.pos)
+    if !op.ok || !valid_name(op.text) {
+        return parsed_fail("malformed op")
+    }
+    let after_op = expect_lit(body, op.pos, "\",")
+    if !after_op.ok {
+        return parsed_fail("malformed op")
+    }
+    let mut r = ParsedRecord {
+        ok: true, error: "", seq: seq.num, prev: prev.text, op: op.text, hash: h, body: body,
+        count: 0, head: "", pub_hex: "", sig: "",
+        decision: "", parent: "", child: "", tool: "", effective: [],
+    }
+    let mut pos = after_op.pos
+    if op.text == "open" {
+        let pk = read_hex_field(body, pos, "pub")
+        if !pk.ok {
+            return parsed_fail("malformed open record")
+        }
+        r.pub_hex = pk.text
+        pos = pk.pos
+    }
+    if op.text == "checkpoint" {
+        let c = read_num_field(body, pos, "count")
+        if !c.ok {
+            return parsed_fail("malformed checkpoint count")
+        }
+        let hd = read_hex_field(body, c.pos, "head")
+        if !hd.ok || len(hd.text) != 64 {
+            return parsed_fail("malformed checkpoint head")
+        }
+        let pk = read_hex_field(body, hd.pos, "pub")
+        if !pk.ok {
+            return parsed_fail("malformed checkpoint pub")
+        }
+        let sg = read_hex_field(body, pk.pos, "sig")
+        if !sg.ok {
+            return parsed_fail("malformed checkpoint sig")
+        }
+        r.count = c.num
+        r.head = hd.text
+        r.pub_hex = pk.text
+        r.sig = sg.text
+        pos = sg.pos
+    }
+    // The decision tail, field by field, to the very end of the body: a record
+    // carries nothing beyond its fixed fields.
+    let dk = read_str_field(body, pos, "decision", ",")
+    if !dk.ok || (dk.text != "refused" && dk.text != "granted" && dk.text != "narrowed") {
+        return parsed_fail("malformed decision")
+    }
+    let pa = read_str_field(body, dk.pos, "parent", ",")
+    let ch = read_str_field(body, pa.pos, "child", ",")
+    let tl = read_str_field(body, ch.pos, "tool", ",")
+    if !pa.ok || !ch.ok || !tl.ok {
+        return parsed_fail("malformed parent, child or tool")
+    }
+    let pg = read_caps_field(body, tl.pos, "parent_grant")
+    let dl = read_caps_field(body, pg.pos, "delegated")
+    let rq = read_caps_field(body, dl.pos, "requested")
+    let ef = read_caps_field(body, rq.pos, "effective")
+    if !pg.ok || !dl.ok || !rq.ok || !ef.ok {
+        return parsed_fail("malformed capability list")
+    }
+    let rs = read_str_field(body, ef.pos, "reason", "}}")
+    if !rs.ok || rs.pos != len(body) {
+        return parsed_fail("malformed reason or trailing data")
+    }
+    r.decision = dk.text
+    r.parent = pa.text
+    r.child = ch.text
+    r.tool = tl.text
+    r.effective = ef.caps
+    return r
+}
+
+// ---- verification -------------------------------------------------------------
+
+struct VerifyReport {
+    ok: bool,
+    records: i64,
+    signed_through: i64,
+    unsigned_tail: i64,
+    head: str,
+    // Bytes of the file that were read and verified (0 on failure). A writer
+    // continuing the log starts from this, never from a later file_size.
+    bytes: i64,
+    errors: [str],
+}
+
+@capabilities()
+fn report_fail(records: i64, signed: i64, head: str, error: str) -> VerifyReport {
+    return VerifyReport {
+        ok: false,
+        records: records,
+        signed_through: signed,
+        unsigned_tail: records - signed,
+        head: head,
+        bytes: 0,
+        errors: [error],
+    }
+}
+
+// Verify the log at `path` against the pinned public key `pub_hex`. `records`
+// counts the records that verified before the first error. `head` is the hash
+// of the last verified record. A log must start with its `open` record under
+// the pinned key: an empty log, or one whose first record was cut away, does
+// not verify.
+struct LoadedLog {
+    report: VerifyReport,
+    // Every verified record, in order (empty unless report.ok).
+    records: [ParsedRecord],
+}
+
+@capabilities()
+fn load_fail(rep: VerifyReport) -> LoadedLog {
+    return LoadedLog { report: rep, records: [] }
+}
+
+// Read the log once and verify that content; a writer continuing the log
+// replays `records` and fences on `report.bytes`, so both describe exactly
+// what was verified.
+@capabilities(fs:read, crypto)
+fn audit_load(path: str, pub_hex: str) -> LoadedLog {
+    if file_exists(path) != 1 || file_size(path) < 0 {
+        return load_fail(report_fail(0, 0, audit_zero_hash(), "log missing or not a regular file: " + audit_text(path)))
+    }
+    let content = file_read(path)
+    let pieces = split(content, "\n")
+    let mut prev = audit_zero_hash()
+    let mut signed = 0
+    let mut recs: [ParsedRecord] = []
+    let mut i = 0
+    while i < len(pieces) {
+        let line = pieces[i]
+        if i == len(pieces) - 1 {
+            if len(line) == 0 {
+                break
+            }
+            return load_fail(report_fail(i, signed, prev, "seq " + to_string(i) + ": partial record at end of log (no newline)"))
+        }
+        let tag = "seq " + to_string(i) + ": "
+        let r = parse_record(line)
+        if !r.ok {
+            return load_fail(report_fail(i, signed, prev, tag + r.error))
+        }
+        if r.seq != i {
+            return load_fail(report_fail(i, signed, prev, tag + "out of order (record says seq " + to_string(r.seq) + ")"))
+        }
+        if r.prev != prev {
+            return load_fail(report_fail(i, signed, prev, tag + "chain broken (prev does not match the record before)"))
+        }
+        if sha256(prev + "\n" + r.body) != r.hash {
+            return load_fail(report_fail(i, signed, prev, tag + "hash mismatch (record was modified)"))
+        }
+        if i == 0 && r.op != "open" {
+            return load_fail(report_fail(i, signed, prev, tag + "the first record is not the log's open record (records were cut from the start)"))
+        }
+        if r.op == "open" && r.pub_hex != pub_hex {
+            return load_fail(report_fail(i, signed, prev, tag + "log opened under another key"))
+        }
+        if r.op == "checkpoint" {
+            if r.count != i || r.head != prev {
+                return load_fail(report_fail(i, signed, prev, tag + "checkpoint does not cover the records before it"))
+            }
+            if r.pub_hex != pub_hex {
+                return load_fail(report_fail(i, signed, prev, tag + "checkpoint signed by another key"))
+            }
+            if ed25519_verify(pub_hex, audit_checkpoint_message(r.count, r.head), r.sig) != 1 {
+                return load_fail(report_fail(i, signed, prev, tag + "bad checkpoint signature"))
+            }
+            signed = i + 1
+        }
+        recs = push(recs, r)
+        prev = r.hash
+        i = i + 1
+    }
+    if i == 0 {
+        return load_fail(report_fail(0, 0, prev, "empty log (it has no open record)"))
+    }
+    let rep = VerifyReport {
+        ok: true,
+        records: i,
+        signed_through: signed,
+        unsigned_tail: i - signed,
+        head: prev,
+        bytes: len(content),
+        errors: [],
+    }
+    return LoadedLog { report: rep, records: recs }
+}
+
+@capabilities(fs:read, crypto)
+fn audit_verify(path: str, pub_hex: str) -> VerifyReport {
+    return audit_load(path, pub_hex).report
+}

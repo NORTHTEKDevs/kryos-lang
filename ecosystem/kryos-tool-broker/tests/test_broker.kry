@@ -1,24 +1,26 @@
 // ============================================================
-// test_broker.kry -- MVP tests for the capability-attenuated tool broker.
+// test_broker.kry -- the original seven broker properties, on the v1.5 API
+// (agents are identities with stored grants; there is no caller-supplied grant).
 //
 //   kryos test --path ecosystem/kryos-tool-broker
 //   kryos run  tests/test_broker.kry        (drives the same assertions)
 //
-// Coverage maps directly onto the spec's done criteria:
 //   - an in-grant tool runs                                 (allowed path)
 //   - an over-privileged tool is refused with the excess    (refusal path)
-//   - the audit trail records BOTH attempts                 (audit path)
-//   - an unknown tool name is refused                        (registry path)
-//   - attenuation refuses an escalating sub-delegation       (attenuation path)
-//   - the runtime taxonomy matches the compiler's 11 variants
+//   - the audit log records BOTH attempts                   (audit path)
+//   - an unknown tool name is refused, and audited          (registry path)
+//   - the `all` grant runs any tool                         (wildcard)
+//   - attenuation refuses escalation; narrowing is marked   (attenuation path)
+//   - the runtime taxonomy matches the compiler's
 // ============================================================
 
 use std::result::{Result, Ok, Err}
+use std::fs::{remove_file}
 use caps
+use delegation
 use broker
 use attenuate
 
-// A trivial tool handler: tag its input so we can assert it actually ran.
 @capabilities()
 fn compute_tool(s: str) -> str {
     return "computed(" + s + ")"
@@ -29,20 +31,47 @@ fn net_tool(s: str) -> str {
     return "fetched(" + s + ")"
 }
 
-// Build a broker with a compute tool and a net tool registered.
-@capabilities()
-fn seed_broker() -> ToolBroker {
-    let mut b = broker_new()
-    b = register(b, "summarize", ["compute"], compute_tool)
-    b = register(b, "fetch_url", ["net"], net_tool)
-    return b
+@capabilities(process, fs:read, fs:write)
+fn fresh_log(name: str) -> str {
+    let mut dir = env_get("TEMP")
+    if len(dir) == 0 {
+        dir = env_get("TMPDIR")
+    }
+    if len(dir) == 0 {
+        dir = "/tmp"
+    }
+    let path = dir + "/kryos-broker-test-" + name + ".log"
+    if file_exists(path) == 1 {
+        remove_file(path)
+    }
+    return path
+}
+
+// A broker with a compute tool and a net tool, and one root agent `a` holding
+// `grant`.
+@capabilities(process, fs:read, fs:write, crypto)
+fn seed_broker(name: str, grant: [str]) -> ToolBroker {
+    match broker_open(fresh_log(name), ed25519_generate(), 0) {
+        Ok(b0) => {
+            let mut b = b0
+            b = register_tool(b, "summarize", ["compute"], compute_tool).broker
+            b = register_tool(b, "fetch_url", ["net"], net_tool).broker
+            let st = register_root(b, "a", grant)
+            assert(!is_refused(st.decision), "root registration: " + st.decision.reason)
+            return st.broker
+        },
+        Err(e) => {
+            assert(false, "broker_open failed: " + e)
+            return broker_new_closed()
+        },
+    }
 }
 
 @test
+@capabilities(process, fs:read, fs:write, crypto)
 fn test_in_grant_tool_runs() {
-    let b = seed_broker()
-    // Agent granted compute + io. The compute tool is a subset -> runs.
-    let r = dispatch(b, ["compute", "io"], "summarize", "doc")
+    let b = seed_broker("b1", ["compute", "io"])
+    let r = dispatch(b, "a", "summarize", "doc")
     match r.outcome {
         Result::Ok(out) => assert(out == "computed(doc)", "handler should run and tag input, got " + out),
         Result::Err(e) => assert(false, "in-grant tool must run, got " + dispatch_error_message(e)),
@@ -50,10 +79,10 @@ fn test_in_grant_tool_runs() {
 }
 
 @test
+@capabilities(process, fs:read, fs:write, crypto)
 fn test_over_privileged_tool_is_refused() {
-    let b = seed_broker()
-    // Agent granted only compute. The net tool exceeds the grant -> refused.
-    let r = dispatch(b, ["compute"], "fetch_url", "https://example.com")
+    let b = seed_broker("b2", ["compute"])
+    let r = dispatch(b, "a", "fetch_url", "https://example.com")
     match r.outcome {
         Result::Ok(out) => assert(false, "net tool under compute grant must be refused, ran: " + out),
         Result::Err(e) => match e {
@@ -61,45 +90,55 @@ fn test_over_privileged_tool_is_refused() {
                 assert(contains(detail, "excess={{net}}"), "refusal must name the excess cap net, got " + detail)
             },
             DispatchError::UnknownTool(n) => assert(false, "expected Refused, got UnknownTool(" + n + ")"),
+            DispatchError::AuditFailed(x) => assert(false, "expected Refused, got AuditFailed(" + x + ")"),
         },
     }
 }
 
 @test
+@capabilities(process, fs:read, fs:write, crypto)
 fn test_audit_records_both_attempts() {
-    let mut b = seed_broker()
-    // One allowed dispatch, then one refused dispatch; audit should hold both.
-    let r1 = dispatch(b, ["compute"], "summarize", "a")
-    b = r1.broker
-    let r2 = dispatch(b, ["compute"], "fetch_url", "b")
-    b = r2.broker
-
-    assert(len(b.audit) == 2, "audit must record both attempts, got " + to_string(len(b.audit)))
-    assert(contains(b.audit[0], "ALLOWED tool=summarize"), "first entry should be the allowed summarize, got " + b.audit[0])
-    assert(contains(b.audit[1], "REFUSED tool=fetch_url"), "second entry should be the refused fetch_url, got " + b.audit[1])
+    let path = fresh_log("b3")
+    match broker_open(path, ed25519_generate(), 0) {
+        Ok(b0) => {
+            let mut b = b0
+            b = register_tool(b, "summarize", ["compute"], compute_tool).broker
+            b = register_tool(b, "fetch_url", ["net"], net_tool).broker
+            b = register_root(b, "a", ["compute"]).broker
+            b = dispatch(b, "a", "summarize", "a").broker
+            b = dispatch(b, "a", "fetch_url", "b").broker
+            assert(seq_of(b) == 6, "open + 2 tools + root + 2 dispatches = 6 records, got " + to_string(seq_of(b)))
+        },
+        Err(e) => assert(false, "open: " + e),
+    }
+    let lines = split(file_read(path), "\n")
+    assert(contains(lines[4], "\"op\":\"dispatch\"") && contains(lines[4], "\"decision\":\"granted\"") && contains(lines[4], "\"tool\":\"summarize\""), "allowed summarize recorded, got " + lines[4])
+    assert(contains(lines[5], "\"op\":\"dispatch\"") && contains(lines[5], "\"decision\":\"refused\"") && contains(lines[5], "\"tool\":\"fetch_url\""), "refused fetch_url recorded, got " + lines[5])
 }
 
 @test
+@capabilities(process, fs:read, fs:write, crypto)
 fn test_unknown_tool_is_refused() {
-    let b = seed_broker()
-    let r = dispatch(b, ["all"], "does_not_exist", "x")
+    let b = seed_broker("b4", ["all"])
+    let before = seq_of(b)
+    let r = dispatch(b, "a", "does_not_exist", "x")
     match r.outcome {
         Result::Ok(out) => assert(false, "unknown tool must be refused, ran: " + out),
         Result::Err(e) => match e {
             DispatchError::UnknownTool(name) => assert(name == "does_not_exist", "should name the missing tool, got " + name),
             DispatchError::Refused(d) => assert(false, "expected UnknownTool, got Refused(" + d + ")"),
+            DispatchError::AuditFailed(x) => assert(false, "expected UnknownTool, got AuditFailed(" + x + ")"),
         },
     }
     // The refusal is still audited.
-    let logged = r.broker
-    assert(len(logged.audit) == 1, "unknown-tool refusal must be audited")
+    assert(seq_of(r.broker) == before + 1, "unknown-tool refusal must be audited")
 }
 
 @test
+@capabilities(process, fs:read, fs:write, crypto)
 fn test_all_grant_runs_any_tool() {
-    let b = seed_broker()
-    // The "all" wildcard grant subsumes every concrete capability.
-    let r = dispatch(b, ["all"], "fetch_url", "u")
+    let b = seed_broker("b5", ["all"])
+    let r = dispatch(b, "a", "fetch_url", "u")
     match r.outcome {
         Result::Ok(out) => assert(out == "fetched(u)", "all grant should run the net tool, got " + out),
         Result::Err(e) => assert(false, "all grant must permit any tool, got " + dispatch_error_message(e)),
@@ -118,22 +157,30 @@ fn test_attenuation_refuses_escalation() {
         Result::Ok(g) => assert(caps_render(g) == "{{compute}}", "narrowing should pass, got " + caps_render(g)),
         Result::Err(excess) => assert(false, "narrowing within grant must be allowed, refused " + caps_render(excess)),
     }
-    // Clamp drops the escalating request down to what the parent holds.
-    let clamped = attenuate_clamp(["compute", "io"], ["compute", "net"])
-    assert(caps_render(clamped) == "{{compute}}", "clamp should keep only compute, got " + caps_render(clamped))
+    // Narrowing keeps only compute AND says it dropped net.
+    let n = attenuate_narrow(["compute", "io"], ["compute", "net"])
+    assert(caps_render(n.effective) == "{{compute}}", "narrow should keep only compute, got " + caps_render(n.effective))
+    assert(n.narrowed, "a dropped capability must be reported as narrowed")
+    assert(caps_render(n.dropped) == "{{net}}", "dropped should be net, got " + caps_render(n.dropped))
+    let exact = attenuate_narrow(["compute", "io"], ["compute"])
+    assert(!exact.narrowed, "an in-grant request is not narrowed")
 }
 
 @test
 fn test_taxonomy_matches_compiler() {
-    // The runtime taxonomy must mirror the 10 concrete Capability variants in
-    // compiler/crates/kryos-capabilities/src/model.rs, plus the "all" wildcard.
+    // The 10 concrete coarse Capability variants in
+    // compiler/crates/kryos-capabilities/src/model.rs (all_concrete), plus the
+    // scoped sub-capabilities and the "all" wildcard.
     assert(len(known_capabilities()) == 10, "expected 10 concrete capabilities")
+    assert(len(known_subcapabilities()) == 4, "expected 4 sub-capabilities")
     assert(is_known_capability("net"), "net must be known")
     assert(is_known_capability("crypto"), "crypto must be known")
+    assert(is_known_capability("fs:read"), "fs:read must be known")
     assert(is_known_capability("all"), "all wildcard must be known")
     assert(!is_known_capability("filesystem"), "unknown name must be rejected")
 }
 
+@capabilities(process, fs:read, fs:write, crypto)
 fn main() {
     test_in_grant_tool_runs()
     println("PASS test_in_grant_tool_runs")

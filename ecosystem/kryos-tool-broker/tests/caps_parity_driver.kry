@@ -1,0 +1,23 @@
+// caps_parity_driver.kry -- prints the broker's verdict for each `held/required`
+// pair given on the command line, one `held/required 1|0` line per pair.
+// Driven by tests/broker_caps_parity_gate.sh, which asks the compiler the
+// same question and fails on any disagreement.
+
+use std::string::{find}
+use caps
+
+fn main() {
+    for a in args() {
+        let slash = find(a, "/")
+        if slash <= 0 {
+            continue
+        }
+        let held = substr(a, 0, slash)
+        let req = substr(a, slash + 1, len(a))
+        let mut v = "0"
+        if cap_satisfies(held, req) {
+            v = "1"
+        }
+        println(a + " " + v)
+    }
+}

@@ -1,8 +1,11 @@
 [package]
 name = "kryos-tool-broker"
-version = "0.1.0"
-description = "Capability-attenuated tool dispatcher for agents: refuse to dispatch a tool whose declared capabilities exceed the agent's grant"
+version = "0.2.0"
+description = "Capability-attenuated tool dispatcher for agents: stored delegation chains, refusal by default, and a hash-chained, Ed25519-signed audit log of every decision"
 license = "Apache-2.0"
 
 [capabilities]
-allowed = ["compute", "io"]
+# The library needs fs:read + fs:write (the audit log) and crypto (hashing and
+# checkpoint signatures); process is used only by demo_broker.kry and the tests
+# (reading TEMP).
+allowed = ["fs:read", "fs:write", "crypto", "process"]

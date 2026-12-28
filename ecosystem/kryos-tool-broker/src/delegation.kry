@@ -1,0 +1,128 @@
+// ============================================================
+// delegation.kry -- the decision record every broker operation returns, and
+// the identity rules.
+//
+// A Decision says exactly what happened and why:
+//   kind          refused | granted | narrowed
+//   op            open | register_root | register_tool | delegate | revoke |
+//                 dispatch | checkpoint
+//   parent        the parent principal ("" for a root or a non-principal op)
+//   child         the principal (or tool) the operation is about
+//   parent_grant  the parent's STORED grant
+//   delegated     the child's STORED grant (what its parent delegated to it)
+//   requested     what the caller asked for (a delegation request, or a
+//                 tool's declared capabilities on dispatch)
+//   effective     the authority this decision actually confers ([] if refused)
+//   tool          the tool name on dispatch / register_tool, else ""
+//   reason        a short human-readable explanation
+//
+// Narrowing (kind = narrowed) only happens when the caller asked for it with
+// DelegateMode.Narrow; the default DelegateMode.Strict refuses any excess.
+// ============================================================
+
+enum DecisionKind {
+    Refused,
+    Granted,
+    Narrowed,
+}
+
+enum DelegateMode {
+    Strict,
+    Narrow,
+}
+
+struct Decision {
+    kind: DecisionKind,
+    op: str,
+    parent: str,
+    child: str,
+    parent_grant: [str],
+    delegated: [str],
+    requested: [str],
+    effective: [str],
+    tool: str,
+    reason: str,
+}
+
+@capabilities()
+fn decision_kind_name(k: DecisionKind) -> str {
+    match k {
+        DecisionKind::Refused => return "refused",
+        DecisionKind::Granted => return "granted",
+        DecisionKind::Narrowed => return "narrowed",
+    }
+}
+
+@capabilities()
+fn is_refused(d: Decision) -> bool {
+    return decision_kind_name(d.kind) == "refused"
+}
+
+// A refusal for `op` about `child`, with nothing conferred.
+@capabilities()
+fn refusal(op: str, parent: str, child: str, requested: [str], reason: str) -> Decision {
+    return Decision {
+        kind: DecisionKind.Refused,
+        op: op,
+        parent: parent,
+        child: child,
+        parent_grant: [],
+        delegated: [],
+        requested: requested,
+        effective: [],
+        tool: "",
+        reason: reason,
+    }
+}
+
+// The same decision turned into a refusal: used when the audit record for a
+// decision cannot be written, so the decision must not take effect. Every
+// scope field is kept for the caller; only `effective` is emptied.
+@capabilities()
+fn as_refused(d: Decision, reason: str) -> Decision {
+    return Decision {
+        kind: DecisionKind.Refused,
+        op: d.op,
+        parent: d.parent,
+        child: d.child,
+        parent_grant: d.parent_grant,
+        delegated: d.delegated,
+        requested: d.requested,
+        effective: [],
+        tool: d.tool,
+        reason: reason,
+    }
+}
+
+@capabilities()
+fn id_char_ok(c: i64) -> bool {
+    // [A-Za-z0-9_.:-]
+    if c >= 48 && c <= 57 {
+        return true
+    }
+    if c >= 65 && c <= 90 {
+        return true
+    }
+    if c >= 97 && c <= 122 {
+        return true
+    }
+    return c == 95 || c == 46 || c == 58 || c == 45
+}
+
+// Identities and tool names: 1 to 64 characters from [A-Za-z0-9_.:-]. The
+// restriction keeps every name printable and unambiguous in the audit log.
+@capabilities()
+fn valid_name(s: str) -> bool {
+    let n = len(s)
+    if n < 1 || n > 64 {
+        return false
+    }
+    let mut i = 0
+    while i < n {
+        if !id_char_ok(byte_at(s, i)) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
