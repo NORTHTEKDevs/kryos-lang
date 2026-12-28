@@ -1,0 +1,33 @@
+// v1.5 Task 7 (sweep): a user call outside a `try` gets the backends' own
+// exception check, so at the `try`'s first MIR check only the call just
+// before it can have thrown. The verifier counted both and kept the
+// thrown call's (empty) result as owned: a false deny ICE
+// (tests/smoke/test_stdlib_gap_fills.kry, conf_runtime_stdlib.kry).
+// expect-out: ok | caught bad | keep | x!
+// free-diag: 1
+fn mk(s: str) -> str {
+    if len(s) > 3 {
+        throw "bad"
+    }
+    return s + "!"
+}
+
+fn main() {
+    let a = mk("ok")
+    try {
+        let bad = mk("not-ok")
+        println("FAIL {bad}")
+        exit(1)
+    } catch e {
+        println("{substr(a, 0, 2)}")
+        println("caught {e}")
+    }
+    let mut s: str = "keep"
+    let b = mk("x")
+    try {
+        s = mk("long one")
+    } catch e {
+        println(s)
+    }
+    println(b)
+}

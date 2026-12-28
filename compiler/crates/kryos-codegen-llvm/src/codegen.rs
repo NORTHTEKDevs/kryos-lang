@@ -14357,38 +14357,7 @@ fn split_aggregate_fields(agg: &str) -> Vec<String> {
 /// return normally, so it must not be excluded. See the matching comment on
 /// `is_unwind_source` in kryos-mir/src/lower.rs.
 fn post_call_exception_check_applies(value: &RValue) -> bool {
-    match value {
-        RValue::Call { func, args } => {
-            let true_assert_eq_intrinsic = func == "assert_eq" && args.len() == 2;
-            !func.starts_with("kryos_")
-                && !true_assert_eq_intrinsic
-                && !kryos_mir::ir::is_nothrow_copy_helper(func)
-                && !matches!(
-                    func.as_str(),
-                    "println"
-                        | "print"
-                        | "eprintln"
-                        | "sleep"
-                        | "sleep_ms"
-                        | "sqrt"
-                        | "floor"
-                        | "ceil"
-                        | "round"
-                        | "abs"
-                        | "min"
-                        | "max"
-                        | "assert"
-                        | "panic"
-                        | "len"
-                        | "range"
-                        | "to_string"
-                        | "exit"
-                        | "abort"
-                )
-        }
-        RValue::CallIndirect { .. } | RValue::VtableCall { .. } => true,
-        _ => false,
-    }
+    kryos_mir::ir::backend_checks_after_call(value)
 }
 
 /// True if any function in the module calls `kryos_exception_throw` (what

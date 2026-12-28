@@ -19,7 +19,7 @@ A MIR local is **counted** when its `MirType` is a heap handle with a reference 
 
 Every other type (`I*`, `U*`, `F*`, `Bool`, `Char`, `Void`, `Ptr`, `Ref`, all-scalar structs/tuples) is **plain**.
 
-The verifier currently TRACKS `Str`, `Array`, `Map` and `Function` (one representation on every backend). `Struct` / `Enum` / `Tuple` / `DynTrait` / `Shared` join once Tasks 4-5 unify their ABI.
+The verifier currently TRACKS `Str`, `Array`, `Map` and `Function` (one representation on every backend). `Struct` / `Enum` / `Tuple` / `DynTrait` / `Shared` values are NOT tracked yet: their container ABI is unified (Tasks 4-5), but their retain / release conventions are not modelled, so the verifier proves nothing about them.
 
 ## 2. Values, not locals
 
@@ -30,11 +30,11 @@ Ownership belongs to VALUES. A counted local points at an abstract value, named 
 - **escaped**: it was passed to a call or stored, so something else may hold it;
 - **dead**: it is `Fresh`, never escaped, and its last reference was released.
 
-At a CFG join a local that points at different values, or a value whose facts differ, becomes **unknown**. Unknown never produces a finding. A `Drop` of a slot that may be uninitialized or already released is legal: backends zero-initialize every counted slot and null it after a `Drop`, and lowering relies on that (lexical, path-insensitive scope drops).
+At a CFG join a local that points at different values, or a value whose facts differ, becomes **unknown**. Unknown never produces a finding. A `Drop` of a slot that may be uninitialized is legal: backends zero-initialize every counted slot and a `Drop` of 0 is a no-op, and lowering relies on that (lexical, path-insensitive scope drops). Backends do NOT null a slot after a `Drop` (only an owned `@copy` struct and the exception slot are reset), so a second `Drop` on a path where the first ran is a real double free. The verifier reports it when it is definite; a join of a path that released the value with one that did not becomes unknown, so a double free or a leak that exists on only one path into a join is not reported (`join-disagree`, rule 6, stays reserved).
 
 ## 3. Function entry
 
-Parameter conventions differ by function kind (plain function: borrowed; impl method and lambda parameters: some are dropped by the callee; actor handlers, `__spawn_*` wrappers and the actor `__dispatch` loop: owned sinks; struct parameters: owned after the entry share), so every parameter starts `Foreign` with an UNKNOWN count. Making the convention explicit per function kind is Task 6 work; until then the verifier checks nothing about parameter counts. Every other local starts uninitialized.
+Parameter conventions differ by function kind (plain function: borrowed; impl method and lambda parameters: some are dropped by the callee; actor handlers, `__spawn_*` wrappers and the actor `__dispatch` loop: owned sinks; struct parameters: owned after the entry share), so every parameter starts `Foreign` with an UNKNOWN count. Making the convention explicit per function kind was planned for Task 6 and is deferred; the verifier checks nothing about parameter counts. Every other local starts uninitialized.
 
 ## 4. Effects
 
@@ -77,7 +77,9 @@ Any argument passed to a call is marked escaped.
 
 - Normal CFG successors of `Goto`, `Branch`, `Switch`. A `Switch` on `enum_tag(e)` where `e` holds the same known variant on every incoming path (`e = E::variant#k(..)`, e.g. the `Err` a `try` stores before its result switch) follows only that variant's edge: the others are infeasible.
 - `Return` ends the function.
-- **Exception edges.** A Kryos exception is a thread-local flag, not unwinding. After every call outside a `try` that can leave an exception pending, codegen synthesizes an early return that releases every named non-parameter counted local not in `MirAttributes.non_owned_locals`, the loop holds in `exception_hold_locals`, and the statement temps listed for that call's destination in `exception_call_temps`. These edges are NOT in the MIR; the verifier does not model them yet (`leak-on-throw` is reserved). Making them checkable is Task 7 work.
+- A call to the builtin `panic` / `exit` / `abort` (not a user function of that name) ends the path: the rest of its block and the block's terminator are unreachable, and what the path still holds goes away with the process.
+- **Exception edges in MIR.** Inside a `try`, lowering emits `c = call kryos_exception_check()` + `branch c -> [handler, ok]` after a call. Only `kryos_exception_throw` sets the flag, and a function that raised returns 0 (`throw` lowers to `return 0`; the codegen exception exit below returns a zero default), so on the `handler` edge the destination of the ONE call (a user / stdlib `.kry` function, a closure call or `kryos_exception_throw`) since the previous check holds no reference: the verifier forgets its value on that edge. After every call in `kryos_mir::ir::backend_checks_after_call` that no MIR check follows, the backends check the flag themselves and return (section 5, next bullet), so a path that goes on has nothing pending: an earlier call's throw never reaches a later MIR check. Only a call the backends do not check after (a user function named like a builtin they skip, `max`) can leave a throw pending past a later call; then any of them may have raised and the later one still returned a real reference, so nothing is forgotten. A check with no such call since a check that found nothing pending on every path can never fire: its `handler` edge is infeasible. Other natives never raise.
+- **Exception edges outside a `try`.** After every call outside a `try` that can leave an exception pending, codegen synthesizes an early return that releases every named non-parameter counted local not in `MirAttributes.non_owned_locals`, the loop holds in `exception_hold_locals`, and the statement temps listed for that call's destination in `exception_call_temps`. These edges are NOT in the MIR and the verifier does not check them (`leak-on-throw` stays reserved for them); `tests/ownership_matrix_gate.sh` and the zero_holes `free-diag` fixtures cover them at run time.
 - `throw` lowers to explicit MIR (drops, then `Return`).
 - `?` is desugared by the parser into `match` + `return Err(e)`: ordinary MIR.
 - `break`/`continue`: ordinary `Goto`s with the loop-body drops lowering emitted before them.
@@ -93,11 +95,13 @@ Any argument passed to a call is marked escaped.
 5. `leak-on-throw` - reserved (exception edges, section 5).
 6. `join-disagree` - reserved: a disagreement at a join becomes unknown today, so it surfaces only through rules 1-4 on later definite paths.
 
-Modes (`KRYOS_VERIFY_OWNERSHIP`): `off` (default until Task 7), `report` (stderr lines `kryos: ownership-verify: <rule> in <fn> bb<N>[<i>] _<l>: <msg>`), `deny` (compilation fails with `internal compiler error: ownership: ...`). The verifier runs on the final MIR (after the release optimizer, before codegen and before the `--emit-mir` return), so every backend sees verified MIR. `tests/verify_ownership_gate.sh` ratchets the report-mode findings of every zero_holes fixture and ownership-matrix program, debug and release MIR, against `tests/verify_ownership/BASELINE.txt`.
+Not tracked: a closure local in `MirAttributes.kept_fn_locals`. Lowering removes the caller's drop of a closure passed to a parameter that escapes (stored, returned, sent to another thread, or handed on to such a parameter), because not every escape route takes a reference of its own: that closure leaks rather than dangles. The leak is a known limit of the lowering, pinned by `tests/known_failures/v15_kept_closure_leak.kry`, not a verifier finding.
+
+Modes (`KRYOS_VERIFY_OWNERSHIP`): `deny` (THE DEFAULT since v1.5 Task 7: every compile verifies its MIR), `report` (stderr lines `kryos: ownership-verify: <rule> in <fn> bb<N>[<i>] _<l>: <msg>`), compilation fails with `internal compiler error: ownership: ...` in `deny`; `off` skips the verifier and exists only for bisecting a compiler change. The verifier runs on the final MIR (after the release optimizer, before codegen and before the `--emit-mir` return), so every backend sees verified MIR. `tests/verify_ownership_gate.sh` ratchets the report-mode findings of every zero_holes fixture, ownership-matrix program, conformance and smoke test, self-host compiler source and example, debug and release MIR, against `tests/verify_ownership/BASELINE.txt`.
 
 ## 7. Target ABI (end of Phase 1)
 
 1. One box for aggregate container elements: a `Struct`/`Enum`/tuple value stored as an array element or a map value is a calloc box with `__kryos_drop_<T>` on every backend. `DropIfNe.via_map` is deleted.
 2. No backend-implicit ownership: a retain the backend used to add (Cranelift's store retain on `kryos_array_set`/`kryos_map_insert`, its field- and index-read retains) is either an explicit MIR retain or gone. `DropIfNe.retained_by_store` is deleted. Struct field reads then have one classification in section 4. Status (Task 5): the store retain and `retained_by_store` are gone (a container store takes its owner through STRUCT_SHARE_FN in MIR); the field- and index-read retains stay in the backends because they are the SAME on every backend, and section 4 now classifies them as such.
 3. One ownership pass (`kryos_mir::ownership::run`) owns every MIR-level insertion of retains, releases and drops after lowering; the backends do not re-run ownership analysis.
-4. The exception-edge release sets stay side tables until the verifier models them (section 5).
+4. The exception-edge release sets of calls outside a `try` stay side tables (section 5); the in-MIR `try` edges are verified.

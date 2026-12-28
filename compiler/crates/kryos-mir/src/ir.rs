@@ -74,6 +74,52 @@ pub fn is_nothrow_copy_helper(name: &str) -> bool {
     name.starts_with("__kryos_vcopy_") || name.starts_with("__kryos_pcopy_")
 }
 
+/// The calls after which the Cranelift and LLVM backends check the exception
+/// flag and return from the function if it is set (unless the MIR puts its own
+/// `kryos_exception_check` right after the call: a throwing call in a `try`).
+/// A throw in any other call stays pending until the next check. Both
+/// backends and the ownership verifier read this one list.
+///
+/// `assert_eq` is excluded only at the true intrinsic's arity (exactly 2
+/// args, which lowers to `kryos_builtin_assert_eq` and aborts, never
+/// returning). Any other arg count (`std::test`'s 3-arg `assert_eq`, or a
+/// user function reusing the name) is a real call that can throw and return.
+/// See the matching comment on `is_unwind_source` in lower.rs.
+pub fn backend_checks_after_call(value: &RValue) -> bool {
+    match value {
+        RValue::Call { func, args } => {
+            let true_assert_eq_intrinsic = func == "assert_eq" && args.len() == 2;
+            !func.starts_with("kryos_")
+                && !true_assert_eq_intrinsic
+                && !is_nothrow_copy_helper(func)
+                && !matches!(
+                    func.as_str(),
+                    "println"
+                        | "print"
+                        | "eprintln"
+                        | "sleep"
+                        | "sleep_ms"
+                        | "sqrt"
+                        | "floor"
+                        | "ceil"
+                        | "round"
+                        | "abs"
+                        | "min"
+                        | "max"
+                        | "assert"
+                        | "panic"
+                        | "len"
+                        | "range"
+                        | "to_string"
+                        | "exit"
+                        | "abort"
+                )
+        }
+        RValue::CallIndirect { .. } | RValue::VtableCall { .. } => true,
+        _ => false,
+    }
+}
+
 /// The per-type helper a backend emits to release one tuple map value whose
 /// elements the runtime's flat tuple kinds cannot describe (an enum, a struct,
 /// a closure, a nested tuple), passed to `kryos_map_free_with`. Named by an
@@ -730,6 +776,11 @@ pub struct MirAttributes {
     /// on the NEXT call. Empty for every function that isn't a closure with
     /// a mutated scalar capture.
     pub mutated_scalar_writeback_pairs: Vec<(u32, u32)>,
+    /// v1.5: closure locals whose drops `keep_closures_passed_to_escaping_params`
+    /// removed (passed to a parameter that escapes: a leak, never a dangling
+    /// env). The ownership verifier does not track them: the leak is a known
+    /// limit of the lowering (docs/mir-ownership-spec.md), not a lowering bug.
+    pub kept_fn_locals: Vec<u32>,
     /// Local ids this function's OWN lowering (`ctx.borrowed_locals` in
     /// lower.rs) knows are NOT independently owned -- e.g. a `let` bound
     /// directly from an array/map index read (`let f = forms[i]`), a

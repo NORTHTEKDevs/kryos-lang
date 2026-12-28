@@ -1,0 +1,51 @@
+// expect-out: 4000
+// free-diag: 1
+// v1.5 Task 7 review (I4): the `q_arm` double-free shape on a `break`
+// (drop_loop_enclosing_stmt_temps): after `let v = passes(i.t + "!")?`
+// finished, the `break` must not release `i.t` and the argument temp again.
+use std::option::{Option, Some, None}
+
+struct In {
+    t: str,
+}
+
+fn passes(t: str) -> Result<str, str> {
+    return Ok("P" + t)
+}
+
+fn q_loop(s: str) -> Result<str, str> {
+    let mut out = ""
+    let mut k = 0
+    while k < 3 {
+        let o = Some(In { t: "i" + s })
+        match o {
+            Some(i) => {
+                let v = passes(i.t + "!")?
+                out = v
+                break
+            }
+            None() => {
+                k = k + 1
+            }
+        }
+        k = k + 1
+    }
+    return Ok(out)
+}
+
+fn main() {
+    let mut acc = 0
+    let mut i = 0
+    while i < 1000 {
+        match q_loop("a") {
+            Ok(v) => {
+                acc = acc + len(v)
+            }
+            Err(e) => {
+                acc = acc + 100000
+            }
+        }
+        i = i + 1
+    }
+    println(to_string(acc))
+}

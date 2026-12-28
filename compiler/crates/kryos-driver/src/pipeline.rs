@@ -935,7 +935,9 @@ fn compile_module_impl(
         }
         if verify_mode == kryos_mir::verify_own::VerifyMode::Deny && !ices.is_empty() {
             diagnostics.push(Diagnostic::error(format!(
-                "internal compiler error: ownership: {} unbalanced MIR path(s); first: {}",
+                "internal compiler error: ownership: {} unbalanced MIR path(s); first: {} \
+                 (a compiler bug, not an error in your program: please report it with the source; \
+                 KRYOS_VERIFY_OWNERSHIP=report builds anyway and prints every finding)",
                 ices.len(),
                 ices[0]
             )));

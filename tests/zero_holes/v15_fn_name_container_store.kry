@@ -1,0 +1,21 @@
+// v1.5 Task 7 (sweep): storing a function by NAME into a map or array slot
+// (`m["k"] = other`) builds a fresh closure value, which the store also
+// retained: one closure leaked per store
+// (tests/security/ctl_reassign_pure_container_exprforms.kry).
+// expect-out: other other
+// free-diag: 1
+fn one() -> str {
+    return "one"
+}
+
+fn other() -> str {
+    return "other"
+}
+
+fn main() {
+    let mut m: map<str, fn() -> str> = {"k": one}
+    m["k"] = other
+    let mut a: [fn() -> str] = [one]
+    a[0] = other
+    println("{m["k"]()} {a[0]()}")
+}

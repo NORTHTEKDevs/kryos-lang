@@ -6,6 +6,60 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- `kryos run`, `build`, `test` and the other compiling commands now run an
+  ownership verifier on the final MIR before code generation
+  (`docs/mir-ownership-spec.md`). When it proves, on every path, that a
+  function releases a `str`, array, map or closure value twice, releases one
+  it does not own, uses one after releasing it, or returns while still holding
+  a reference to one, the compile fails with `internal compiler error:
+  ownership: ...`; that is a compiler bug to report, not an error in the
+  program. It does not yet check struct, enum, tuple, `dyn` or `shared` values,
+  parameter reference counts, a mistake that exists on only one path into a
+  join, or the exception exits of calls outside a `try` (the runtime memory
+  gates still cover those). `KRYOS_VERIFY_OWNERSHIP=report` prints the findings
+  and continues; `KRYOS_VERIFY_OWNERSHIP=off` skips the check and is meant only
+  for bisecting a compiler change. `kryos check` does not run it. The language
+  and its value semantics are unchanged.
+- The compiler's ownership passes run as one pass (`kryos_mir::ownership`),
+  with one shared operand walker. The generated MIR is unchanged.
+- Container stores take their reference through explicit MIR on every
+  backend; the backends no longer add a hidden retain on array and map stores.
+
+### Fixed
+
+- `let v = f(i.t + "!")?` inside a match arm, followed by a `return` in the
+  same arm, released the field read `i.t` and the temporary argument twice
+  when `f` returned `Ok` (a double free on every backend; pinned by
+  `tests/zero_holes/v15_q_arm_ok_path.kry`). The ownership check found it.
+- Five leaks the ownership check found once it ran on every program:
+  - A `return` (or `?`, `throw`) inside `for i in range(0, len(f.xs))`
+    leaked the bound's field read `f.xs`, and with it the array and its
+    elements (`v15_for_range_early_return.kry`; the self-host compiler's
+    lookup helpers all had this shape).
+  - Storing a function by name into a map or array slot (`m["k"] = other`)
+    leaked one closure per store (`v15_fn_name_container_store.kry`).
+  - A closure literal passed as an argument of a call through a function
+    value (`g(i, |k| k + 1)`) leaked its environment on every call
+    (`tests/zero_holes/v15_closure_arg_indirect.kry`). The caller now
+    releases it unless some function lets a parameter of that function type
+    escape (`v15_closure_arg_kept.kry` pins the escaping side).
+  - A function value passed to an `any` parameter (`app(id)` with
+    `fn app(f: any)`) was never released (`v15_fn_into_any_param.kry`).
+  - `coop_record(tag + "=" + ..)` leaked its computed argument
+    (`v15_coop_record_temp.kry`).
+- The ownership check no longer stops a valid program that calls a
+  throwing function before a `try` (`tests/smoke/test_stdlib_gap_fills.kry`):
+  it now knows the backends check for an exception after such a call, so
+  only the call right before a `try`'s check can have thrown
+  (`v15_try_after_unchecked_call.kry`). The Cranelift and LLVM backends and
+  the check now read one list of those calls.
+- Known, not fixed: a closure passed through a function-typed parameter to
+  a function that stores it still leaks one reference
+  (`tests/known_failures/v15_kept_closure_leak.kry`). The ownership check
+  does not stop such programs.
+
 ## [1.4.1] - 2026-12-25
 
 1.4.1 fixes every known issue of the 1.4.0 public preview: the silent wrong

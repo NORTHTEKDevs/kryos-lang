@@ -72,6 +72,32 @@ struct State {
     tags: HashMap<u32, i64>,
     /// tag local -> the enum local its `enum_tag` read.
     tag_of: HashMap<u32, u32>,
+    /// Calls that may have raised an exception since the last
+    /// `kryos_exception_check` on this path (`u32::MAX` once paths disagree).
+    calls_since_check: u32,
+    /// The destination of the last such call.
+    last_call: Option<u32>,
+    /// The last check on every path here found nothing pending.
+    no_exc: bool,
+    /// check-result local -> what its `true` edge means.
+    checks: HashMap<u32, Pending>,
+    /// The last instruction was a call the backends check the flag after,
+    /// unless the next instruction is a MIR check.
+    backend_check: bool,
+}
+
+/// The `true` edge of a branch on `kryos_exception_check()` (spec section 5).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pending {
+    /// No call ran since a check that found nothing pending: never taken.
+    Never,
+    /// Taken when the call before the check raised. Only `kryos_exception_throw`
+    /// sets the flag, and a function that raised returns 0 (`throw` lowers to
+    /// `return 0`, the codegen exception exit returns a zero default), so the
+    /// one call since the last check returned no reference. `None`: several
+    /// calls ran, any of them may have raised and a later one still returned
+    /// a real reference.
+    Threw(Option<u32>),
 }
 
 /// Facts kept only where both paths agree.
@@ -129,11 +155,109 @@ impl State {
             };
             vals.insert(*id, v);
         }
-        State { loc, vals, tags: agree(&self.tags, &o.tags), tag_of: agree(&self.tag_of, &o.tag_of) }
+        State {
+            loc,
+            vals,
+            tags: agree(&self.tags, &o.tags),
+            tag_of: agree(&self.tag_of, &o.tag_of),
+            calls_since_check: if self.calls_since_check == o.calls_since_check { self.calls_since_check } else { u32::MAX },
+            last_call: if self.last_call == o.last_call { self.last_call } else { None },
+            no_exc: self.no_exc && o.no_exc,
+            checks: agree(&self.checks, &o.checks),
+            backend_check: self.backend_check && o.backend_check,
+        }
     }
 
     fn val(&self, l: LocalId) -> Option<ValId> {
         self.loc.get(&l.0).copied().flatten()
+    }
+
+    /// Track the calls that may raise and the exception checks after them.
+    /// A native other than `kryos_exception_throw` never sets the flag (it is
+    /// the only setter in kryos-rt). Every module function counts, even one
+    /// lowering treats as a builtin (`max`) and puts no check after: counting
+    /// more calls only ever forgets less. The per-type copy helpers never
+    /// raise, so they do not count.
+    fn note_exc(&mut self, inst: &Instruction, user_fns: &HashSet<String>) {
+        let mir_check = matches!(inst, Instruction::Assign { value: RValue::Call { func, .. }, .. }
+            if func == "kryos_exception_check");
+        if !mir_check {
+            self.settle();
+        }
+        let Instruction::Assign { dest, value } = inst else { return };
+        self.checks.remove(&dest.0);
+        let raises = match value {
+            RValue::Call { func, .. } if func == "kryos_exception_check" => {
+                let fact = if self.no_exc && self.calls_since_check == 0 {
+                    Pending::Never
+                } else if self.calls_since_check == 1 {
+                    Pending::Threw(self.last_call)
+                } else {
+                    Pending::Threw(None)
+                };
+                self.checks.insert(dest.0, fact);
+                self.calls_since_check = 0;
+                self.last_call = None;
+                return;
+            }
+            RValue::Call { func, .. } => {
+                (user_fns.contains(func) && !crate::ir::is_nothrow_copy_helper(func)) || func == "kryos_exception_throw"
+            }
+            RValue::CallIndirect { .. } | RValue::VtableCall { .. } => true,
+            _ => false,
+        };
+        if raises {
+            self.calls_since_check = self.calls_since_check.saturating_add(1);
+            self.last_call = Some(dest.0);
+            self.no_exc = false;
+            self.backend_check = crate::ir::backend_checks_after_call(value);
+        }
+    }
+
+    /// The backends check the flag right after most calls (unless a MIR check
+    /// follows) and return from the function when it is set, so a path that
+    /// goes on past that point has nothing pending.
+    fn settle(&mut self) {
+        if std::mem::take(&mut self.backend_check) {
+            self.calls_since_check = 0;
+            self.last_call = None;
+            self.no_exc = true;
+        }
+    }
+
+    /// `d` holds no reference: forget its value (and every alias of it).
+    fn clear(&mut self, d: u32) {
+        let Some(id) = self.loc.get(&d).copied().flatten() else { return };
+        self.vals.remove(&id);
+        for v in self.loc.values_mut() {
+            if *v == Some(id) {
+                *v = None;
+            }
+        }
+    }
+
+    /// The successors `t` can reach from this state, each with its own state.
+    fn edges(&self, t: &Terminator) -> Vec<(BlockId, State)> {
+        if let Some(only) = self.known_switch_target(t) {
+            return vec![(only, self.clone())];
+        }
+        if let Terminator::Branch { cond: Operand::Local(c), then_block, else_block } = t {
+            if let Some(p) = self.checks.get(&c.0) {
+                let mut ok = self.clone();
+                ok.no_exc = true;
+                return match p {
+                    Pending::Never => vec![(*else_block, ok)],
+                    Pending::Threw(dest) => {
+                        let mut thrown = self.clone();
+                        if let Some(d) = dest {
+                            thrown.clear(*d);
+                        }
+                        vec![(*then_block, thrown), (*else_block, ok)]
+                    }
+                };
+            }
+        }
+        successors(t).into_iter().map(|b| (b, self.clone())).collect()
     }
 }
 
@@ -335,13 +459,29 @@ impl Ctx<'_> {
     }
 }
 
+/// A call to the builtin `panic` / `exit` / `abort` never returns: the rest of
+/// its block (and the block's terminator) is unreachable, so the path ends
+/// there with whatever it still holds (the process is going away). A user
+/// function of that name shadows the builtin and returns normally.
+fn diverges(inst: &Instruction, user_fns: &HashSet<String>) -> bool {
+    matches!(inst, Instruction::Assign { value: RValue::Call { func, .. }, .. }
+        if matches!(func.as_str(), "panic" | "exit" | "abort") && !user_fns.contains(func))
+}
+
 /// Verify one function. Returns every definite violation, in block order.
 pub fn verify_ownership(
     f: &MirFunction,
     user_fns: &HashSet<String>,
     enums: &HashMap<String, Vec<EnumVariantDef>>,
 ) -> Vec<OwnershipIce> {
-    let tracked: HashSet<u32> = f.locals.iter().filter(|l| is_tracked(&l.ty)).map(|l| l.id.0).collect();
+    // A closure the lowering deliberately leaks (passed to an escaping
+    // parameter) is not checked: spec section 6.
+    let tracked: HashSet<u32> = f
+        .locals
+        .iter()
+        .filter(|l| is_tracked(&l.ty) && !f.attributes.kept_fn_locals.contains(&l.id.0))
+        .map(|l| l.id.0)
+        .collect();
     let copied_fields: HashSet<u32> =
         f.locals.iter().filter(|l| matches!(l.ty, MirType::Str | MirType::Array(..))).map(|l| l.id.0).collect();
     let ctx = Ctx { f, tracked, copied_fields, user_fns, enums };
@@ -356,20 +496,26 @@ pub fn verify_ownership(
     while let Some(bi) = work.pop() {
         let b = &f.blocks[bi];
         let mut st = entry[bi].clone().expect("worklist block has a state");
+        let mut ended = false;
         for (i, inst) in b.instructions.iter().enumerate() {
             ctx.step(&mut st, inst, (bi, i), &mut scratch);
             st.note_tags(inst);
+            st.note_exc(inst, user_fns);
+            if diverges(inst, user_fns) {
+                ended = true;
+                break;
+            }
         }
         scratch.clear();
-        let succs = match st.known_switch_target(&b.terminator) {
-            Some(only) => vec![only],
-            None => successors(&b.terminator),
-        };
-        for s in succs {
+        if ended {
+            continue;
+        }
+        st.settle();
+        for (s, out) in st.edges(&b.terminator) {
             let Some(&si) = index.get(&s.0) else { continue };
             let merged = match &entry[si] {
-                None => st.clone(),
-                Some(old) => old.merge(&st),
+                None => out,
+                Some(old) => old.merge(&out),
             };
             if entry[si].as_ref() != Some(&merged) {
                 entry[si] = Some(merged);
@@ -381,13 +527,22 @@ pub fn verify_ownership(
     for (bi, b) in f.blocks.iter().enumerate() {
         let Some(mut st) = entry[bi].clone() else { continue };
         let mut found = Vec::new();
+        let mut ended = false;
         for (i, inst) in b.instructions.iter().enumerate() {
             let before = found.len();
             ctx.step(&mut st, inst, (bi, i), &mut found);
             st.note_tags(inst);
+            st.note_exc(inst, user_fns);
             for (rule, local, msg) in found.drain(before..).collect::<Vec<_>>() {
                 out.push(OwnershipIce { func: f.name.clone(), block: b.id, inst: i, rule, local, msg: msg.into() });
             }
+            if diverges(inst, user_fns) {
+                ended = true;
+                break;
+            }
+        }
+        if ended {
+            continue;
         }
         ctx.check_terminator(&mut st, b, &mut found);
         for (rule, local, msg) in found {
@@ -410,7 +565,7 @@ pub fn verify_ownership_module(m: &MirModule) -> Vec<OwnershipIce> {
     m.functions.iter().flat_map(|f| verify_ownership(f, &user_fns, &m.enum_defs)).collect()
 }
 
-/// `KRYOS_VERIFY_OWNERSHIP`: `off` (default), `report`, `deny`.
+/// `KRYOS_VERIFY_OWNERSHIP`: `deny` (default), `report`, `off` (bisecting only).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum VerifyMode {
     Off,
@@ -420,9 +575,9 @@ pub enum VerifyMode {
 
 pub fn verify_mode() -> VerifyMode {
     match std::env::var("KRYOS_VERIFY_OWNERSHIP").as_deref() {
+        Ok("off") => VerifyMode::Off,
         Ok("report") => VerifyMode::Report,
-        Ok("deny") => VerifyMode::Deny,
-        _ => VerifyMode::Off,
+        _ => VerifyMode::Deny,
     }
 }
 
@@ -484,6 +639,24 @@ mod tests {
                 fields: vec![Operand::Local(l(field))],
             },
         }
+    }
+
+    #[test]
+    fn a_path_ends_at_a_call_to_panic() {
+        // `_0` is passed to `panic` and the block then falls through to a
+        // return the program never reaches (stage1_mini_parser parse_primary).
+        let f = func(strs(1), vec![block(0, vec![s(0), call(1, "panic", &[0])], ret())]);
+        assert!(rules(&f).is_empty());
+        let f = func(strs(1), vec![block(0, vec![s(0), call(1, "exit", &[0]), call(2, "abort", &[])], ret())]);
+        assert!(rules(&f).is_empty());
+    }
+
+    #[test]
+    fn a_user_function_named_panic_returns() {
+        let f = func(strs(1), vec![block(0, vec![s(0), call(1, "panic", &[0])], ret())]);
+        let user: HashSet<String> = ["panic".to_string()].into_iter().collect();
+        let got: Vec<_> = verify_ownership(&f, &user, &HashMap::new()).into_iter().map(|i| i.rule).collect();
+        assert_eq!(got, vec!["leak-on-return"]);
     }
 
     #[test]
@@ -585,6 +758,13 @@ mod tests {
     #[test]
     fn leak_on_return() {
         assert_eq!(rules(&func(strs(1), vec![block(0, vec![s(0)], ret())])), vec!["leak-on-return"]);
+    }
+
+    #[test]
+    fn a_kept_closure_is_not_tracked() {
+        let mut f = func(strs(1), vec![block(0, vec![s(0)], ret())]);
+        f.attributes.kept_fn_locals.push(0);
+        assert!(rules(&f).is_empty());
     }
 
     #[test]
@@ -702,5 +882,109 @@ mod tests {
         };
         let f = func(vec![local(0, MirType::Str), local(1, MirType::I64)], vec![block(0, vec![s(0), set], ret())]);
         assert!(rules(&f).is_empty());
+    }
+
+    #[test]
+    fn a_dyn_call_after_a_clean_check_keeps_the_handler_edge() {
+        // check (ok) ; _0 = ".."; _1 = d.m(); check -> [handler: drop _0 twice, ok: drop _0]
+        let vcall = Instruction::Assign {
+            dest: l(1),
+            value: RValue::VtableCall {
+                object: Operand::Local(l(2)),
+                method_index: 0,
+                args: vec![],
+                return_ty: MirType::I64,
+            },
+        };
+        let f = func(
+            vec![local(0, MirType::Str), local(1, MirType::I64), local(2, MirType::I64), local(10, MirType::Bool), local(11, MirType::Bool)],
+            vec![
+                block(0, vec![check(10)], on(10, 1, 2)),
+                block(1, vec![], ret()),
+                block(2, vec![s(0), vcall, check(11)], on(11, 3, 4)),
+                block(3, vec![drop(0), drop(0)], ret()),
+                block(4, vec![drop(0)], ret()),
+            ],
+        );
+        assert_eq!(user_rules(&f), vec!["double-drop"]);
+    }
+
+    #[test]
+    fn a_nothrow_copy_helper_does_not_count_as_a_raising_call() {
+        // _0 = g(); _1 = __kryos_vcopy_P(..); check -> [handler: return, ok: drop _0]
+        let f = func(
+            vec![local(0, MirType::Str), local(1, MirType::I64), local(10, MirType::Bool)],
+            vec![
+                block(0, vec![call(0, "g", &[]), call(1, "__kryos_vcopy_P", &[]), check(10)], on(10, 1, 2)),
+                block(1, vec![], ret()),
+                block(2, vec![drop(0)], ret()),
+            ],
+        );
+        assert!(user_rules(&f).is_empty());
+    }
+
+    fn user_rules(f: &MirFunction) -> Vec<&'static str> {
+        let user: HashSet<String> = ["g", "h", "__kryos_vcopy_P"].iter().map(|s| s.to_string()).collect();
+        verify_ownership(f, &user, &HashMap::new()).into_iter().map(|i| i.rule).collect()
+    }
+
+    fn check(dest: u32) -> Instruction {
+        call(dest, "kryos_exception_check", &[])
+    }
+
+    fn on(c: u32, then_block: u32, else_block: u32) -> Terminator {
+        Terminator::Branch { cond: Operand::Local(l(c)), then_block: BlockId(then_block), else_block: BlockId(else_block) }
+    }
+
+    /// `_0 = g(); c = exception_check(); branch c -> [catch, ok]` where the
+    /// catch edge returns without releasing `_0` (`try { let r = g() .. }`).
+    /// `calls` user calls precede the check; `recheck` adds a second check
+    /// on the ok edge with no call in between (the lowering emits one).
+    fn try_call(calls: u32, recheck: bool) -> MirFunction {
+        let mut insts: Vec<Instruction> = (0..calls).map(|i| call(i, if i == 0 { "g" } else { "h" }, &[])).collect();
+        insts.push(check(10));
+        let mut locals: Vec<MirLocal> = (0..calls).map(|i| local(i, MirType::Str)).collect();
+        locals.push(local(10, MirType::Bool));
+        locals.push(local(11, MirType::Bool));
+        let drops: Vec<Instruction> = (0..calls).map(drop).collect();
+        let ok = if recheck {
+            vec![block(2, vec![check(11)], on(11, 1, 3)), block(3, drops, ret())]
+        } else {
+            vec![block(2, drops, ret())]
+        };
+        let mut blocks = vec![block(0, insts, on(10, 1, 2)), block(1, vec![], ret())];
+        blocks.extend(ok);
+        func(locals, blocks)
+    }
+
+    #[test]
+    fn a_call_that_threw_returned_no_reference() {
+        assert!(user_rules(&try_call(1, false)).is_empty());
+    }
+
+    #[test]
+    fn a_recheck_with_no_call_since_the_last_check_cannot_fire() {
+        assert!(user_rules(&try_call(1, true)).is_empty());
+    }
+
+    #[test]
+    fn with_two_calls_before_the_check_only_the_last_may_have_thrown() {
+        // The backends check after `g` (no MIR check follows it) and return
+        // if it threw, so the catch edge is only reached with `g`'s result
+        // live: that one leaks, the result of `h` (which threw) does not.
+        assert_eq!(user_rules(&try_call(2, false)), vec!["leak-on-return"]);
+    }
+
+    #[test]
+    fn a_call_the_backends_do_not_check_after_may_have_thrown_too() {
+        // A user `max` gets no post-call check (the backends take it for the
+        // builtin), so a throw in it is still pending at the MIR check.
+        let mut f = try_call(2, false);
+        if let Instruction::Assign { value: RValue::Call { func, .. }, .. } = &mut f.blocks[0].instructions[0] {
+            *func = "max".into();
+        }
+        let user: HashSet<String> = ["max", "h"].iter().map(|s| s.to_string()).collect();
+        let rules: Vec<&str> = verify_ownership(&f, &user, &HashMap::new()).into_iter().map(|i| i.rule).collect();
+        assert_eq!(rules, vec!["leak-on-return", "leak-on-return"]);
     }
 }

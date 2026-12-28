@@ -16,8 +16,15 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 python "$root/tools/ownership_matrix/gen.py" "$tmp/rows" >/dev/null || { echo "FAIL: matrix generator"; exit 1; }
 : > "$tmp/found"
 n=0
-for f in "$root"/tests/zero_holes/*.kry "$tmp"/rows/*.kry; do
-  name=$(basename "$f" .kry); n=$((n+1))
+# v1.5 Task 7: deny mode stops every compile, so the corpus also covers the programs the
+# other gates only run or check (a sweep of the repo found false ICEs and leaks there).
+extra=$(cd "$root" && ls tests/conformance/*.kry tests/smoke/*.kry compiler/self-host/*.kry; cd "$root" && find examples -name '*.kry' | sort)
+for f in "$root"/tests/zero_holes/*.kry "$tmp"/rows/*.kry $(for e in $extra; do echo "$root/$e"; done); do
+  case "$f" in
+    "$root"/tests/zero_holes/*|"$tmp"/*) name=$(basename "$f" .kry) ;;
+    *) name=${f#"$root"/} ;;
+  esac
+  n=$((n+1))
   for mode in debug release; do
     flag=""; [ $mode = release ] && flag="--release"
     (cd "$(dirname "$f")" && "$K" build $flag --emit-mir "$f" -o "$tmp/out.mir") > /dev/null 2> "$tmp/err" < /dev/null || echo "$name $mode" >> "$tmp/nocompile"

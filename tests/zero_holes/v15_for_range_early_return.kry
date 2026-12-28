@@ -1,0 +1,34 @@
+// v1.5 Task 7 (sweep): a `return` inside `for i in range(0, len(f.xs))`
+// leaked the bound's field read `f.xs` (released only at the loop exit), so
+// the array and its elements were never freed (compiler/self-host's
+// `find_block_index` / `tc_find_struct` shape).
+// expect-out: 1 -1 0
+// free-diag: 1
+struct B {
+    id: i64,
+}
+
+struct F {
+    xs: [B],
+}
+
+fn find(f: F, k: i64) -> i64 {
+    for i in range(0, len(f.xs)) {
+        if f.xs[i].id == k {
+            return i
+        }
+    }
+    return -1
+}
+
+fn first_tag(f: F) -> i64 {
+    for i in 0..len(f.xs) {
+        return f.xs[i].id - 5
+    }
+    return -1
+}
+
+fn main() {
+    let f = F { xs: [B { id: 5 }, B { id: 6 }] }
+    println("{find(f, 6)} {find(f, 9)} {first_tag(f)}")
+}

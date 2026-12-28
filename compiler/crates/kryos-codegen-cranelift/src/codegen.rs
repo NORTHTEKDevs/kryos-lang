@@ -9737,38 +9737,7 @@ pub(crate) fn check_value_limit(dfg: &cranelift_codegen::ir::DataFlowGraph, name
 /// A call after which codegen checks for a pending exception (and, when one
 /// is pending, branches to the function's exception early-return block).
 fn call_needs_exc_check(value: &RValue) -> bool {
-    match value {
-        RValue::Call { func, args } => {
-            let true_assert_eq_intrinsic = func == "assert_eq" && args.len() == 2;
-            !func.starts_with("kryos_")
-                && !true_assert_eq_intrinsic
-                && !kryos_mir::ir::is_nothrow_copy_helper(func)
-                && !matches!(
-                    func.as_str(),
-                    "println"
-                        | "print"
-                        | "eprintln"
-                        | "sleep"
-                        | "sleep_ms"
-                        | "sqrt"
-                        | "floor"
-                        | "ceil"
-                        | "round"
-                        | "abs"
-                        | "min"
-                        | "max"
-                        | "assert"
-                        | "panic"
-                        | "len"
-                        | "range"
-                        | "to_string"
-                        | "exit"
-                        | "abort"
-                )
-        }
-        RValue::CallIndirect { .. } | RValue::VtableCall { .. } => true,
-        _ => false,
-    }
+    kryos_mir::ir::backend_checks_after_call(value)
 }
 
 /// Fill the function's shared exception early-return block (Z15): drop the

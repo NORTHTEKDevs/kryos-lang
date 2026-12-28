@@ -1,0 +1,24 @@
+// v1.5 Task 7 (gate triage): the escape side of v15_closure_arg_indirect --
+// a callee reached through a function value that KEEPS the closure it was
+// handed (pushes it into an array) leaves the caller's reference alive: no
+// double free (the closure owns its moved `kept`, gotcha 11).
+// expect-out: 6
+// free-diag: 1
+@capabilities(all)
+fn main() {
+    let mut kept: [fn(i64) -> i64] = []
+    let stash = |n: i64, next: fn(i64) -> i64| {
+        kept = push(kept, next)
+        return next(n)
+    }
+    let mut t = 0
+    let mut i = 0
+    while i < 3 {
+        t = t + stash(i, |k: i64| k + 1)
+        i = i + 1
+    }
+    for f in kept {
+        t = t + f(0)
+    }
+    println(to_string(t))
+}

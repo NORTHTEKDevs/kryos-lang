@@ -4693,9 +4693,36 @@ fn widen_unsigned_int_args(functions: &mut [MirFunction]) {
 fn keep_closures_passed_to_escaping_params(functions: &mut [MirFunction]) {
     use std::collections::{HashMap, HashSet};
     let is_fn = |t: &MirType| matches!(t, MirType::Function { .. });
+    // v1.5: an `any` parameter is an `i64` in MIR. One that some caller fills
+    // with a function value gets the same escape analysis as a fn-typed one
+    // (`app(id)` with `fn app(f: any)` leaked the env: the caller's Drop was
+    // removed because the slot was not fn-typed).
+    let mut any_slots: HashSet<(String, usize)> = HashSet::new();
+    {
+        let sigs: HashMap<&str, &MirFunction> = functions.iter().map(|f| (f.name.as_str(), f)).collect();
+        for f in functions.iter() {
+            let fn_locals: HashSet<LocalId> = f.locals.iter().filter(|l| is_fn(&l.ty)).map(|l| l.id).collect();
+            for b in &f.blocks {
+                for inst in &b.instructions {
+                    let Instruction::Assign { value: RValue::Call { func, args }, .. } = inst else { continue };
+                    let Some(callee) = sigs.get(func.as_str()) else { continue };
+                    for (ai, a) in args.iter().enumerate() {
+                        if matches!(a, Operand::Local(l) if fn_locals.contains(l))
+                            && callee.params.get(ai).is_some_and(|p| p.ty == MirType::I64)
+                        {
+                            any_slots.insert((func.clone(), ai));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let takes_fn = |f: &MirFunction, pi: usize| {
+        f.params.get(pi).is_some_and(|p| is_fn(&p.ty)) || any_slots.contains(&(f.name.clone(), pi))
+    };
     let params: HashMap<String, Vec<(LocalId, bool)>> = functions
         .iter()
-        .map(|f| (f.name.clone(), f.params.iter().map(|p| (p.local, is_fn(&p.ty))).collect()))
+        .map(|f| (f.name.clone(), f.params.iter().enumerate().map(|(pi, p)| (p.local, takes_fn(f, pi))).collect()))
         .collect();
     // (fn, param index) -> escapes. Seed every fn-typed param as
     // non-escaping, then mark escapes until nothing changes.
@@ -4704,7 +4731,7 @@ fn keep_closures_passed_to_escaping_params(functions: &mut [MirFunction]) {
         let mut changed = false;
         for f in functions.iter() {
             for (pi, p) in f.params.iter().enumerate() {
-                if !is_fn(&p.ty) || escaping.contains(&(f.name.clone(), pi)) {
+                if !takes_fn(f, pi) || escaping.contains(&(f.name.clone(), pi)) {
                     continue;
                 }
                 let id = p.local;
@@ -4891,11 +4918,24 @@ fn keep_closures_passed_to_escaping_params(functions: &mut [MirFunction]) {
             break;
         }
     }
+    // v1.5: the parameter TYPES some function lets escape. A call through a
+    // function value whose declared slot is a function type reaches a callee
+    // whose parameter has that type (a lambda's captures come first, so the
+    // index is not comparable, the type is); when no function lets a parameter
+    // of that type escape, every possible callee borrows the argument and the
+    // caller keeps its Drop (`g(i, |k| k + 1)` leaked one env per call).
+    let escaping_tys: Vec<MirType> = functions
+        .iter()
+        .flat_map(|f| {
+            f.params.iter().enumerate().filter(|(pi, _)| escaping.contains(&(f.name.clone(), *pi))).map(|(_, p)| p.ty.clone())
+        })
+        .collect();
     for f in functions.iter_mut() {
         let fn_locals: HashSet<LocalId> = f.locals.iter().filter(|l| is_fn(&l.ty)).map(|l| l.id).collect();
         if fn_locals.is_empty() {
             continue;
         }
+        let local_ty = |id: LocalId| f.locals.iter().find(|l| l.id == id).map(|l| l.ty.clone());
         let mut keep: HashSet<LocalId> = HashSet::new();
         for b in &f.blocks {
             for inst in &b.instructions {
@@ -4922,12 +4962,24 @@ fn keep_closures_passed_to_escaping_params(functions: &mut [MirFunction]) {
                             }
                         }
                     }
-                    RValue::CallIndirect { args, .. } => {
-                        for a in args {
-                            if let Operand::Local(l) = a {
-                                if fn_locals.contains(l) {
-                                    keep.insert(*l);
-                                }
+                    RValue::CallIndirect { callee, args } => {
+                        let slots = match callee {
+                            Operand::Local(c) => match local_ty(*c) {
+                                Some(MirType::Function { params, .. }) => params,
+                                _ => Vec::new(),
+                            },
+                            _ => Vec::new(),
+                        };
+                        for (ai, a) in args.iter().enumerate() {
+                            let Operand::Local(l) = a else { continue };
+                            if !fn_locals.contains(l) {
+                                continue;
+                            }
+                            let borrowed = slots
+                                .get(ai)
+                                .is_some_and(|t| is_fn(t) && !escaping_tys.contains(t));
+                            if !borrowed {
+                                keep.insert(*l);
                             }
                         }
                     }
@@ -4938,6 +4990,7 @@ fn keep_closures_passed_to_escaping_params(functions: &mut [MirFunction]) {
         if keep.is_empty() {
             continue;
         }
+        f.attributes.kept_fn_locals.extend(keep.iter().map(|l| l.0));
         for b in f.blocks.iter_mut() {
             for inst in b.instructions.iter_mut() {
                 if matches!(inst, Instruction::Drop { local } if keep.contains(local)) {
@@ -7776,6 +7829,9 @@ const BORROWING_CALL_ARGS: &[&str] = &[
     "print",
     "eprintln",
     "eprint",
+    // `kryos_coop_record` copies the bytes into its order log (v1.5: its
+    // computed argument leaked).
+    "coop_record",
     "contains",
     "substr",
     "char_code",
@@ -8329,11 +8385,18 @@ fn enclosing_stmt_temps(
             // Round 16: an enum a user call returned (`olen(ename(mke(s)))`)
             // too; a user callee borrows it like a struct.
             let struct_temp = is_owned_struct_ty(ctx, &l.ty) || is_owned_enum_ty(ctx, &l.ty);
+            // v1.5 Task 7: a temp the statement-end pass already released (its
+            // statement finished before this exit was lowered: `return Ok(v)`
+            // after `let v = f(i.t + "!")?` in a match arm) is not ours to
+            // release again. `exit_path_drops` is keyed by local, so the `?`'s
+            // `Err` exit drop made the statement-end drop look like another
+            // exit's and the return dropped `i.t` and the argument twice.
             if l.name.is_some()
                 || l.mutable
                 || returned == Some(id.0)
                 || exclude.contains(&id)
                 || chosen.contains(&id)
+                || ctx.dropped_locals.contains(&id.0)
                 || !(struct_temp
                     || matches!(
                         l.ty,
@@ -9487,6 +9550,23 @@ fn drop_unescaped_str_temps_window(
                     RValue::CallIndirect { callee, args }
                         if mentions(callee, id) && !args.iter().any(|a| mentions(a, id)) =>
                     {
+                        continue;
+                    }
+                    // An argument of a call through a function value whose
+                    // slot is a function type: dropped here, and
+                    // `keep_closures_passed_to_escaping_params` removes the
+                    // Drop again when some callee of that type may keep it.
+                    RValue::CallIndirect { callee: Operand::Local(c), args }
+                        if *c != id && args.iter().any(|a| mentions(a, id)) =>
+                    {
+                        let typed = ctx.locals.iter().find(|l| l.id == *c).is_some_and(|l| {
+                            matches!(&l.ty, MirType::Function { params, .. }
+                                if args.iter().enumerate().all(|(i, a)| !mentions(a, id)
+                                    || matches!(params.get(i), Some(MirType::Function { .. }))))
+                        });
+                        if !typed {
+                            continue 'cand;
+                        }
                         continue;
                     }
                     RValue::Call { func, args } if args.iter().any(|a| mentions(a, id)) => {
@@ -14257,8 +14337,13 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             // call, a lambda, an element read, which the read
                             // itself retains) is the slot's as is -- a retain
                             // there leaked one closure per store.
+                            // A function's NAME (`m[k] = other`) lowers to a fresh
+                            // closure value: the slot's as is (v1.5 Task 7).
+                            let names_fn_item = matches!(value, ast::Expr::Identifier { name, .. }
+                                if find_local_by_name(ctx, name).is_none() && ctx.user_fn_names.contains(name.as_str()));
                             let val_retain = match val_ty {
-                                MirType::Function { .. } => (matches!(value, ast::Expr::Identifier { .. }) || fn_field_val)
+                                MirType::Function { .. } => ((matches!(value, ast::Expr::Identifier { .. }) && !names_fn_item)
+                                    || fn_field_val)
                                     .then_some("kryos_fn_retain"),
                                 _ => retain_for_ty(&val_ty),
                             };
@@ -17163,6 +17248,13 @@ fn lower_for_range(
     } else {
         MirType::I64
     };
+    // v1.5 Task 7: the bounds' temps (`len(f.xs)`'s `f.xs`) are released at
+    // the end of the `for` statement, after the loop. A frame of their own,
+    // kept for the whole loop, makes a `return` / `?` / `throw` in the body
+    // release them too (it leaked them). `break` leaves through the loop
+    // exit, where the statement end releases them.
+    let bound_frames_len = ctx.stmt_frames.len();
+    ctx.stmt_frames.push((ctx.fn_serial, ctx.current_block.0, ctx.current_instructions.len(), ctx.locals.len()));
     // Lower start and end bounds.
     let start_op = lower_expr_to_operand(ctx, start_expr);
     // Ownership round E (OE-2): the start is read before an end bound that
@@ -17290,6 +17382,7 @@ fn lower_for_range(
     });
     let back_edge = if check_bb.is_some() { body_bb } else { header_bb };
     ctx.finish_block(Terminator::Goto(back_edge), exit_bb);
+    ctx.stmt_frames.truncate(bound_frames_len);
     hide_scope_locals(ctx, for_scope_start);
 }
 
