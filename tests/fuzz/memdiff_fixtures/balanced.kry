@@ -1,0 +1,22 @@
+// memdiff self-test: every heap kind is created and released; every leg
+// must end with nothing alive.
+struct Inner { xs: [i64], tag: str }
+struct Outer { inner: Inner, note: str }
+
+fn mk(i: i64) -> Outer {
+    return Outer { inner: Inner { xs: [i, i + 1], tag: "t{i}" }, note: "n{i}" }
+}
+
+fn main() {
+    let mut total: i64 = 0
+    let mut m: map<str, i64> = {}
+    let mut i: i64 = 0
+    while i < 50 {
+        let o = mk(i)
+        let add = |x: i64| x + len(o.note)
+        total = total + add(o.inner.xs[1])
+        m["k{i % 5}"] = total
+        i = i + 1
+    }
+    println("total={total} keys={len(m)}")
+}

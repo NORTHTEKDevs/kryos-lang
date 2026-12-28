@@ -206,13 +206,13 @@ use std::result::{Result, Ok, Err}
 struct GBox<T> { val: T }
 impl<T> GBox<T> {
     fn get(self: GBox<T>) -> T { return self.val }
-    fn map_add(self: GBox<i64>, k: i64) -> i64 { return self.val + k }
 }
+// A generic impl's receiver must be the target with the impl's own
+// parameters (E0100), so the concrete-instantiation helpers are free fns.
+fn gbox_add(b: GBox<i64>, k: i64) -> i64 { return b.val + k }
 
 struct Pair<A, B> { first: A, second: B }
-impl<A, B> Pair<A, B> {
-    fn swap_sum(self: Pair<i64, i64>) -> i64 { return self.first + self.second }
-}
+fn pair_sum(p: Pair<i64, i64>) -> i64 { return p.first + p.second }
 
 struct Heapy { tag: str, items: [i64] }
 fn heapy_sum(h: Heapy) -> i64 {
@@ -298,7 +298,7 @@ def sc_generic_multi_type(rng, tag):
         f'    let bf: GBox<f64> = GBox {{ val: {gf} }}',
         f'    let nested: GBox<GBox<i64>> = GBox {{ val: GBox {{ val: {eg.i64(2)} }} }}',
         f'    let pr: Pair<i64, i64> = Pair {{ first: {eg.i64(2)}, second: {eg.i64(2)} }}',
-        f'    let g_sum: i64 = bi.get() + bi.map_add({k}) + len(bs.get()) + (bf.get() as i64) + nested.get().get() + pr.swap_sum()',
+        f'    let g_sum: i64 = bi.get() + gbox_add(bi, {k}) + len(bs.get()) + (bf.get() as i64) + nested.get().get() + pair_sum(pr)',
         f'    println("{tag}: " + to_string(g_sum))',
         f'    acc = acc ^ g_sum',
     ]
@@ -427,7 +427,9 @@ def sc_enum_option_result_tuple(rng, tag):
         f'    let tup: (i64, i64, str) = ({a}, {b}, "{rng.choice(WORDS)}")',
         '    let tup_v = match tup {',
         '        (0, 0, _) => 100,',
-        '        (1, _, _) | (2, _, _) => 200,',
+        # one arm per alternative: a tuple or-pattern is E0110
+        '        (1, _, _) => 200,',
+        '        (2, _, _) => 200,',
         '        (x, y, s) => x + y + len(s),',
         '    }',
         '    let mut tt: i64 = 0',

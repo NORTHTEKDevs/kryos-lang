@@ -71,6 +71,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the whole struct leaked per read on every backend. It is now released like a
   field read from an `if` / `match` value
   (`tools/ownership_matrix/extra/lk_block_field_temp.kry`).
+- Every actor leaked its state at `main` exit on every backend: the state
+  block and every string, array, map, closure and struct its fields held
+  stayed alive after the runtime closed and joined the actor, although actor
+  memory is documented as reclaimed there. The dispatch loop now releases its
+  fields when the mailbox closes, and the runtime frees the state block once
+  the loop returns. Actor lifetime is unchanged: an actor still lives until
+  `main` returns (`tools/ownership_matrix/extra/lk_actor_teardown.kry`; found
+  by the new memory differential fuzzer, which saw one leaked block in every
+  `tests/fuzz/gen_grammar.py` program).
+- `tests/fuzz/gen_grammar.py` emitted two shapes the type checker rejects (a
+  generic impl method with a concrete receiver, and a tuple or-pattern), so
+  every generated program failed to compile and the grammar fuzz gate
+  compared nothing. Both are fixed, and `tests/fuzz/run_memdiff.py` reports a
+  program that does not type-check as a failure instead of skipping it.
 
 - `let v = f(i.t + "!")?` inside a match arm, followed by a `return` in the
   same arm, released the field read `i.t` and the temporary argument twice

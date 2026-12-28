@@ -3300,7 +3300,26 @@ pub fn lower_module_with_receivers(
 
     // Generate dispatch functions for each actor.
     for (actor_name, handlers) in &ctx.actor_defs {
-        functions.push(generate_actor_dispatch(actor_name, handlers));
+        let field_tys = ctx.struct_defs.get(actor_name.as_str()).cloned().unwrap_or_default();
+        let teardown: Vec<(u32, MirType, Option<&'static str>)> = ctx
+            .actor_state_fields
+            .get(actor_name)
+            .map(|fields| {
+                fields
+                    .iter()
+                    .filter_map(|(fname, idx)| {
+                        let ty = field_tys.iter().find(|(n, _)| n == fname)?.1.clone();
+                        state_field_release(&ctx, &ty).map(|rel| (*idx, ty, rel))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut dispatch = generate_actor_dispatch(actor_name, handlers, &teardown);
+        // The teardown's `*_release_if_ne(old, 0)` calls get the same typed
+        // rewrite as every lowered function (a map's str keys, an array's heap
+        // elements); without it a `map<str, _>` field leaked its keys.
+        type_array_releases(&mut dispatch.blocks, &dispatch.locals, &ctx.copy_structs);
+        functions.push(dispatch);
     }
 
     // A `dyn Trait` built from a monomorphized generic instance gets its own
@@ -6000,6 +6019,20 @@ fn fn_field_read(ctx: &mut LoweringContext, value: &ast::Expr, ty: &MirType) -> 
         && matches!(value, ast::Expr::FieldAccess { .. })
         && !is_variant_expr(ctx, value)
         && !is_tuple_elem_read(ctx, value)
+}
+
+/// How an actor state field's value is released, mirroring the field
+/// overwrite protocol: `Some(Some(f))` calls `f(old, 0)` (str, array, map,
+/// closure), `Some(None)` is a type-directed `DropIfNe` (an owned struct,
+/// enum or tuple), `None` means the field holds no reference.
+fn state_field_release(ctx: &LoweringContext, ty: &MirType) -> Option<Option<&'static str>> {
+    if let Some(f) = release_if_ne_fn(ty) {
+        return Some(Some(f));
+    }
+    if matches!(ty, MirType::Function { .. }) {
+        return Some(Some("kryos_fn_release_if_ne"));
+    }
+    is_owned_value_ty(ctx, ty).then_some(None)
 }
 
 fn release_if_ne_fn(ty: &MirType) -> Option<&'static str> {
@@ -34463,8 +34496,14 @@ fn collect_identifiers_block(
 ///   bb_h_N:       arg0 = kryos_actor_recv_i64()  // for each handler param
 ///                 _ = Call("ActorName__handler", [state, arg0, ...])
 ///                 Goto(bb0)
-///   bb_exit:      Return(None)
-fn generate_actor_dispatch(actor_name: &str, handlers: &[(String, usize)]) -> MirFunction {
+///   bb_exit:      release every counted state field, then the state block
+///                 (the mailbox is closed and drained at `main` exit, so no
+///                 handler runs again), Return(None)
+fn generate_actor_dispatch(
+    actor_name: &str,
+    handlers: &[(String, usize)],
+    teardown: &[(u32, MirType, Option<&'static str>)],
+) -> MirFunction {
     let dispatch_name = format!("{actor_name}__dispatch");
 
     let mut locals = Vec::new();
@@ -34521,6 +34560,36 @@ fn generate_actor_dispatch(actor_name: &str, handlers: &[(String, usize)]) -> Mi
     // Discard local for void handler results.
     let discard_local = alloc_local(Some("__discard"), MirType::I64, false);
 
+    // Mailbox closed: the thread holds the state's only reference, and the
+    // fields own their values (the overwrite protocol releases an old value
+    // the same way, with the new value 0). An actor with no state has a null
+    // state block; every release below is a no-op on 0.
+    let mut exit_instructions = Vec::new();
+    for (offset, ty, rel) in teardown {
+        let old_ty = if rel.is_some() { ty.clone() } else { MirType::I64 };
+        let old = alloc_local(Some("__state_old"), old_ty, false);
+        exit_instructions.push(Instruction::ActorStateLoad { dest: old, state_ptr: state_local, field_offset: *offset });
+        match rel {
+            Some(f) => {
+                let sink = alloc_local(None, MirType::I64, false);
+                exit_instructions.push(Instruction::Assign {
+                    dest: sink,
+                    value: RValue::Call {
+                        func: (*f).into(),
+                        args: vec![Operand::Local(old), Operand::Constant(Constant::Int(0))],
+                    },
+                });
+            }
+            None => exit_instructions.push(Instruction::DropIfNe {
+                old,
+                new: Operand::Constant(Constant::Int(0)),
+                ty: ty.clone(),
+            }),
+        }
+    }
+    // The state block itself is released by the runtime once this function
+    // returns (`kryos_actor_spawn`'s thread body).
+
     let mut blocks = Vec::new();
 
     // bb_poll: tag = kryos_actor_recv_i64(); if tag == 0 goto exit else switch
@@ -34569,7 +34638,7 @@ fn generate_actor_dispatch(actor_name: &str, handlers: &[(String, usize)]) -> Mi
     // bb_exit: return
     blocks.push(BasicBlock {
         id: bb_exit,
-        instructions: vec![],
+        instructions: exit_instructions,
         terminator: Terminator::Return(None),
     });
 
