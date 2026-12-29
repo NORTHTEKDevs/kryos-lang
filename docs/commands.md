@@ -68,6 +68,52 @@ Every `kryos` subcommand at a glance. For full options, run `kryos <command> --h
 | `kryos watch <file> [--interval=N] [--run=run|check]` | Mtime-poll watch + auto-rerun on change |
 | `kryos version` | Detailed version + build info |
 
+## Machine-readable diagnostics
+
+`kryos check`, `kryos build` and `kryos run` take `--message-format=json` (or
+`--json`). Diagnostics are then printed to **stdout**, one JSON object per line,
+followed by one summary line; nothing else on stdout comes before the summary.
+The exit code is unchanged (`1` when compilation fails; for `run`, the
+program's own exit code). `kryos run` prints its summary before the program
+starts, so the program's stdout follows it. Under `build --emit-mir` /
+`--emit-llvm` the emitted text follows the summary. Without the flag the human
+output on stderr is unchanged. An unknown format exits `2`.
+
+Schema version 1. A diagnostic line:
+
+```json
+{"type":"diagnostic","schema":1,"level":"error","code":"E0507",
+ "message":"call to `helper` requires capabilities [fs:read] not granted to caller",
+ "rule":"capability propagation violation","explain":"kryos explain E0507",
+ "span":{"file":"app.kry","line":6,"column":13,"end_line":6,"end_column":21,"byte_start":78,"byte_end":86},
+ "labels":[{"span":{...},"message":"callee requires more capabilities","primary":true}],
+ "notes":["function `helper` has @capabilities(fs:read) but caller lacks [fs:read]"],
+ "inferred_caps":["fs:read"],"missing_caps":["fs:read"],
+ "suggested_fixes":[{"message":"add `@capabilities(fs:read)` to the enclosing declaration",
+   "span":{"file":"app.kry","line":5,"column":1,"end_line":5,"end_column":1,"byte_start":54,"byte_end":54},
+   "replacement":"@capabilities(fs:read) "}]}
+```
+
+(Shown wrapped and in a readable key order; each object is one line, keys sorted alphabetically.) The summary line:
+`{"type":"summary","schema":1,"success":false,"errors":1,"warnings":0,"shown":1}`.
+
+| Field | Meaning |
+| --- | --- |
+| `level` | `error`, `warning`, `info` or `help` |
+| `code` | The diagnostic code (`E0100`, `W0001`, ...), or `null` |
+| `rule` / `explain` | The code's one-line title and the command that prints its long explanation; `null` for a code without an article |
+| `span` | The primary location. `line` and `column` are 1-based; columns count bytes, like the human output. `byte_start..byte_end` are byte offsets into the file. `null` when the location is not in a source file the compiler read |
+| `labels` | Every labelled location, with its message and whether it is the primary one |
+| `inferred_caps` | Capability diagnostics: the full set the enclosing function, method or actor must declare for the error to go away (what it declares now plus `missing_caps`), sorted. Empty otherwise |
+| `missing_caps` | Capability diagnostics: what the site lacks |
+| `suggested_fixes` | Each fix has a `message`. With a `span` and a `replacement` it is a mechanical edit: replace bytes `byte_start..byte_end` with `replacement` (an empty range inserts). A capability fix inserts `@capabilities(..)` before the declaration or rewrites its existing annotation; a `did you mean` note becomes a replacement of the misspelled name |
+| `shown` (summary) | Diagnostic lines printed (at most 100); `errors` and `warnings` count all of them |
+
+A fix declares authority; it never removes a check. Review a capability fix
+before applying it: it widens what the function may do. A function value of
+unproven authority (`missing_caps` is `["all"]`) gets advice only, never an
+edit that declares `all`.
+
 ## v3.x release notes
 
 The full per-release detail lives in [`CHANGELOG.md`](../CHANGELOG.md). The highlights:

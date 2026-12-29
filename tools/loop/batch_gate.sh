@@ -23,7 +23,7 @@ for g in tests/ownership_matrix_gate.sh tests/type_soundness.sh tests/no_double_
   tests/docs_claude_narrow_int_gate.sh tests/docs_stability_stale_gate.sh tests/docs_status_gate.sh \
   tests/hardrule6_doc_pin.sh tools/loop/check-docs-truth.sh tools/loop/check-escapes-documented.sh \
   tools/loop/check-threat-model-claims.sh tests/ecosystem_check.sh tests/jit_symbols_gate.sh \
-  tests/verify_ownership_gate.sh tests/broker_gate.sh tests/broker_caps_parity_gate.sh tests/mem_diff_gate.sh; do
+  tests/verify_ownership_gate.sh tests/broker_gate.sh tests/broker_caps_parity_gate.sh tests/mem_diff_gate.sh tests/json_diagnostics_gate.sh; do
   n=$(basename "$g" .sh)
   bash "$g" > "$O/g_$n.log" 2>&1 < /dev/null
   rec "$g" $? "$(tail -1 "$O/g_$n.log" | tr -d '\r' | cut -c1-150)"

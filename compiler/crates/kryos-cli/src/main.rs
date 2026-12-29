@@ -105,6 +105,16 @@ enum Commands {
         /// is unset.
         #[arg(long, value_name = "MODE")]
         capabilities_mode: Option<String>,
+
+        /// Diagnostic format: `human` (default, stderr) or `json` (one JSON
+        /// object per line on stdout, then a summary line; see
+        /// docs/commands.md "Machine-readable diagnostics").
+        #[arg(long, value_name = "FORMAT", default_value = "human")]
+        message_format: String,
+
+        /// Same as `--message-format=json`.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Compile and run a Kryos file
@@ -129,6 +139,16 @@ enum Commands {
         /// `--strict-capabilities`. Place before the source file.
         #[arg(long, value_name = "MODE")]
         capabilities_mode: Option<String>,
+
+        /// Diagnostic format: `human` (default) or `json` (compile
+        /// diagnostics and a summary line as JSON on stdout, before the
+        /// program's own output). Place before the source file.
+        #[arg(long, value_name = "FORMAT", default_value = "human")]
+        message_format: String,
+
+        /// Same as `--message-format=json`. Place before the source file.
+        #[arg(long)]
+        json: bool,
 
         /// Arguments to pass to the program
         #[arg(trailing_var_arg = true)]
@@ -160,6 +180,15 @@ enum Commands {
         /// `--strict-capabilities`. Defaults to `permissive`.
         #[arg(long, value_name = "MODE")]
         capabilities_mode: Option<String>,
+
+        /// Diagnostic format: `human` (default, stderr) or `json` (one JSON
+        /// object per line on stdout, then a summary line).
+        #[arg(long, value_name = "FORMAT", default_value = "human")]
+        message_format: String,
+
+        /// Same as `--message-format=json`.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Evaluate a one-liner expression (wraps in fn main and runs)
@@ -689,7 +718,10 @@ fn real_main() {
             no_cache,
             strict_capabilities,
             capabilities_mode,
+            message_format,
+            json,
         } => {
+            let json = commands::json_requested(&message_format, json);
             // --no-lto wins over both --lto and the release-implied LTO default.
             let effective_lto = if no_lto { false } else { lto };
             // --no-cache wins over --cache and the KRYOS_CACHE env var.
@@ -725,6 +757,7 @@ fn real_main() {
                 effective_cache,
                 strict_capabilities,
                 cap_mode,
+                json,
             )
         }
 
@@ -734,7 +767,10 @@ fn real_main() {
             time,
             strict_capabilities,
             capabilities_mode,
+            message_format,
+            json,
         } => {
+            let json = commands::json_requested(&message_format, json);
             // Same resolution as `check`/`build`: explicit --capabilities-mode
             // wins, then --strict-capabilities, else deny-by-default (Inferred).
             let cap_mode = match capabilities_mode.as_deref() {
@@ -750,11 +786,7 @@ fn real_main() {
                 None if strict_capabilities => kryos_driver::CapabilityMode::Strict,
                 None => kryos_driver::CapabilityMode::Inferred,
             };
-            if time {
-                commands::run::execute_timed(&file, &args, cap_mode)
-            } else {
-                commands::run::execute(&file, &args, cap_mode)
-            }
+            commands::run::execute_with(&file, &args, time, cap_mode, json)
         }
 
         Commands::Check {
@@ -763,7 +795,10 @@ fn real_main() {
             watch,
             strict_capabilities,
             capabilities_mode,
+            message_format,
+            json,
         } => {
+            let json = commands::json_requested(&message_format, json);
             // Resolve the enforcement mode: explicit --capabilities-mode wins,
             // then --strict-capabilities, else the default (permissive for now).
             let cap_mode = match capabilities_mode.as_deref() {
@@ -783,9 +818,9 @@ fn real_main() {
                 None => kryos_driver::CapabilityMode::Inferred,
             };
             if watch {
-                commands::check::execute_watch(&path, skip_ownership, cap_mode)
+                commands::check::execute_watch(&path, skip_ownership, cap_mode, json)
             } else {
-                commands::check::execute(&path, skip_ownership, cap_mode)
+                commands::check::execute_fmt(&path, skip_ownership, cap_mode, json)
             }
         }
 

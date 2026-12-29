@@ -8,7 +8,12 @@ use kryos_errors::render_diagnostic;
 
 /// Execute the check command, polling for mtime changes every 300ms.
 /// Loops forever (Ctrl-C to exit).
-pub fn execute_watch(path: &str, skip_ownership: bool, cap_mode: CapabilityMode) -> Result<(), String> {
+pub fn execute_watch(
+    path: &str,
+    skip_ownership: bool,
+    cap_mode: CapabilityMode,
+    json: bool,
+) -> Result<(), String> {
     let p = Path::new(path);
     if !p.exists() {
         return Err(format!("kryos check: '{}' does not exist", path));
@@ -19,7 +24,7 @@ pub fn execute_watch(path: &str, skip_ownership: bool, cap_mode: CapabilityMode)
         p.display()
     );
     eprintln!();
-    let _ = execute(path, skip_ownership, cap_mode);
+    let _ = execute_fmt(path, skip_ownership, cap_mode, json);
     loop {
         std::thread::sleep(Duration::from_millis(300));
         let cur = std::fs::metadata(p).and_then(|m| m.modified()).ok();
@@ -27,13 +32,23 @@ pub fn execute_watch(path: &str, skip_ownership: bool, cap_mode: CapabilityMode)
             last_mtime = cur;
             eprintln!();
             eprintln!("\x1b[33mwatch:\x1b[0m change detected, re-checking…");
-            let _ = execute(path, skip_ownership, cap_mode);
+            let _ = execute_fmt(path, skip_ownership, cap_mode, json);
         }
     }
 }
 
 /// Execute the check command.
 pub fn execute(path: &str, skip_ownership: bool, cap_mode: CapabilityMode) -> Result<(), String> {
+    execute_fmt(path, skip_ownership, cap_mode, false)
+}
+
+/// Execute the check command; `json` prints `--message-format=json` lines.
+pub fn execute_fmt(
+    path: &str,
+    skip_ownership: bool,
+    cap_mode: CapabilityMode,
+    json: bool,
+) -> Result<(), String> {
     let p = Path::new(path);
 
     let (diagnostics, source_map) = if p.is_file() {
@@ -57,7 +72,7 @@ pub fn execute(path: &str, skip_ownership: bool, cap_mode: CapabilityMode) -> Re
     // Print at most MAX_SHOWN_DIAGNOSTICS diagnostics (shared with run and
     // build). The COUNT below still reports all of them.
     for (i, diag) in diagnostics.iter().enumerate() {
-        if i < super::MAX_SHOWN_DIAGNOSTICS {
+        if i < super::MAX_SHOWN_DIAGNOSTICS && !json {
             let rendered = render_diagnostic(diag, &source_map);
             eprint!("{rendered}");
         }
@@ -67,7 +82,9 @@ pub fn execute(path: &str, skip_ownership: bool, cap_mode: CapabilityMode) -> Re
             warning_count += 1;
         }
     }
-    if let Some(note) = super::hidden_diagnostics_note(diagnostics.len()) {
+    if json {
+        super::print_json_diagnostics(&diagnostics, &source_map, error_count == 0);
+    } else if let Some(note) = super::hidden_diagnostics_note(diagnostics.len()) {
         eprintln!("{note}");
     }
 

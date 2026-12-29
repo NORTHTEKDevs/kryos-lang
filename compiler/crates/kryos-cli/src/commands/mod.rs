@@ -55,3 +55,36 @@ pub fn hidden_diagnostics_note(total: usize) -> Option<String> {
         if hidden == 1 { "" } else { "s" }
     ))
 }
+
+/// `--message-format` / `--json` resolved to "emit JSON". An unknown format
+/// exits 2 rather than silently falling back to human output.
+pub fn json_requested(message_format: &str, json: bool) -> bool {
+    match message_format {
+        "json" => true,
+        "human" => json,
+        other => {
+            eprintln!("error: unknown --message-format `{other}` (expected human | json)");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// Print diagnostics as `--message-format=json` lines on stdout (at most
+/// MAX_SHOWN_DIAGNOSTICS), then the summary line. The summary's error and
+/// warning counts cover every diagnostic, shown or not.
+pub fn print_json_diagnostics(
+    diags: &[kryos_errors::Diagnostic],
+    sm: &kryos_errors::SourceMap,
+    success: bool,
+) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let shown = diags.len().min(MAX_SHOWN_DIAGNOSTICS);
+    for d in &diags[..shown] {
+        let _ = writeln!(out, "{}", kryos_errors::diagnostic_json(d, sm));
+    }
+    let errors = diags.iter().filter(|d| d.is_error()).count();
+    let summary = kryos_errors::summary_json(success, errors, diags.len() - errors, shown);
+    let _ = writeln!(out, "{summary}");
+    let _ = out.flush();
+}

@@ -8,6 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `kryos check`, `build` and `run` take `--message-format=json` (or
+  `--json`): diagnostics go to stdout as one JSON object per line (schema 1:
+  `code`, `level`, `message`, `rule`, `explain`, `span`, `labels`, `notes`,
+  `inferred_caps`, `missing_caps`, `suggested_fixes`), then a summary line.
+  A capability error names the set the enclosing function must declare and
+  carries an edit that adds or rewrites its `@capabilities(..)`; a
+  `did you mean` note becomes a replacement edit. Exit codes and the human
+  output are unchanged. Schema in `docs/commands.md` ("Machine-readable
+  diagnostics"); gate `tests/json_diagnostics_gate.sh`.
 - Memory differential testing (`tests/fuzz/run_memdiff.py`, gate
   `tests/mem_diff_gate.sh`): a generated or given program runs on the
   Cranelift JIT, Cranelift AOT, LLVM AOT and (for the Wasm subset) Wasm, and
