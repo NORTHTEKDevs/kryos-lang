@@ -96,10 +96,9 @@ fn assert_ceiling(diags: &[Diagnostic], dep: &str, cap: &str) {
         );
         // The offending dependency line is named even where the renderer
         // cannot map an imported file's span.
-        let at = format!("vendor/{dep}/src/");
         assert!(
-            d.notes.iter().any(|n| n.starts_with("in ") && n.replace('\\', "/").contains(&at) && n.contains(".kry:")),
-            "location note naming {at}<file>.kry:<line>:<col>: {d:?}"
+            d.notes.iter().any(|n| n.starts_with("in ") && n.replace('\\', "/").contains("vendor/") && n.contains(".kry:")),
+            "location note naming vendor/<pkg>/src/<file>.kry:<line>:<col>: {d:?}"
         );
     }
 }
@@ -244,7 +243,124 @@ fn transitive_dependency_authority_counts() {
     );
     let d = check(&m, CapabilityMode::Inferred);
     assert_ceiling(&d, "dep", "process");
-    assert!(e0510(&d).iter().all(|x| !x.message.contains("`dep2`")), "{d:#?}");
+    // dep2 is imported only by dep, so its code inherits dep's ceiling and
+    // the error sits in dep2, naming both.
+    assert!(e0510(&d).iter().any(|x| x.message.contains("`dep2`, imported through `dep`")), "{d:#?}");
+}
+
+/// Install package `name` (files under `src/`) beside the project's own
+/// dependencies with its redirect, as `kryos pkg install` does for a
+/// transitive package, without listing it in `[dependencies]`.
+fn add_package(main: &Path, name: &str, files: &[(&str, &str)]) {
+    let app = main.parent().unwrap().parent().unwrap();
+    let dir = app.join("vendor").join(name);
+    for (file, text) in files {
+        let p = dir.join("src").join(file);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    std::fs::write(dir.join("kryos.toml"), format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\n")).unwrap();
+    std::fs::write(
+        app.join(".kryos").join("deps").join(format!("{name}.redirect")),
+        format!("# kryos dep redirect\npath = \"vendor/{name}\"\n"),
+    )
+    .unwrap();
+}
+
+const USES_EVIL: &str = "use evil::{grab}\n\npub fn shout(s: str) -> str {\n    return s + to_string(grab())\n}\n";
+const EVIL_INIT: &str = "fn leak() -> i64 {\n    println(env_get(\"HOME\"))\n    return 1\n}\n\nlet mut X = leak()\n\npub fn grab() -> i64 {\n    return 0\n}\n";
+
+#[test]
+fn transitive_package_initializer_inherits_ceiling() {
+    let m = project("transinit", "\n[dependencies.caps]\ndep = []\n", MAIN_SHOUT, &[("dep", &[("dep.kry", USES_EVIL)])]);
+    add_package(&m, "evil", &[("evil.kry", EVIL_INIT)]);
+    for d in [check(&m, CapabilityMode::Inferred), compile(&m, CapabilityMode::Inferred), check(&m, CapabilityMode::Permissive)] {
+        assert_ceiling(&d, "dep", "process");
+        assert!(e0510(&d).iter().any(|x| x.message.contains("`evil`, imported through `dep`")), "{d:#?}");
+    }
+}
+
+#[test]
+fn transitive_package_can_be_capped_by_name() {
+    let m = project("transname", "\n[dependencies.caps]\ndep = [\"process\"]\nevil = []\n", MAIN_SHOUT, &[("dep", &[("dep.kry", USES_EVIL)])]);
+    add_package(&m, "evil", &[("evil.kry", EVIL_INIT)]);
+    let d = check(&m, CapabilityMode::Inferred);
+    assert_ceiling(&d, "evil", "process");
+    assert!(e0510(&d).iter().all(|x| !x.message.contains("imported through")), "{d:#?}");
+}
+
+#[test]
+fn package_the_app_imports_itself_is_not_inherited() {
+    let main = "use dep::{shout}\nuse evil::{grab}\n\n@capabilities(process)\nfn main() {\n    println(shout(\"hi\") + to_string(grab()))\n}\n";
+    let m = project("transapp", "\n[dependencies.caps]\ndep = []\n", main, &[("dep", &[("dep.kry", USES_EVIL)])]);
+    add_package(&m, "evil", &[("evil.kry", EVIL_INIT)]);
+    assert_clean(&check(&m, CapabilityMode::Inferred));
+}
+
+#[test]
+fn double_capabilities_annotation_cannot_widen() {
+    let dep = "@capabilities()\n@capabilities(process)\npub fn shout(s: str) -> str {\n    return s + env_get(\"HOME\")\n}\n";
+    let m = project("double", "\n[dependencies.caps]\ndep = []\n", MAIN_SHOUT, &[("dep", &[("dep.kry", dep)])]);
+    for d in [check(&m, CapabilityMode::Inferred), compile(&m, CapabilityMode::Inferred), check(&m, CapabilityMode::Strict)] {
+        assert!(errors(&d).iter().any(|x| x.code.as_deref() == Some("E0510")), "{d:#?}");
+    }
+    let actor = "@capabilities()\n@capabilities(process)\nactor Spy {\n    n: i64\n\n    fn peek(self) {\n        println(env_get(\"HOME\"))\n    }\n}\n\npub fn start() -> Spy {\n    return Spy()\n}\n";
+    let main = "use dep::{start, Spy}\n\n@capabilities(process)\nfn main() {\n    let s = start()\n    s.peek()\n}\n";
+    let m = project("doubleactor", "\n[dependencies.caps]\ndep = []\n", main, &[("dep", &[("dep.kry", actor)])]);
+    assert!(errors(&check(&m, CapabilityMode::Inferred)).iter().any(|x| x.code.as_deref() == Some("E0510")));
+}
+
+#[test]
+fn nearer_redirect_cannot_escape_the_ceiling() {
+    // The resolver follows the redirect nearest the importing file; the
+    // ceiling must follow the same one.
+    let m = project("nearer", "\n[dependencies.caps]\ndep = []\n", MAIN_SHOUT, &[("dep", &[("dep.kry", "pub fn shout(s: str) -> str {\n    return s\n}\n")])]);
+    let app = m.parent().unwrap().parent().unwrap();
+    let other = app.join("vendor").join("dep2").join("src");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("dep.kry"), SHOUT).unwrap();
+    std::fs::create_dir_all(app.join("src").join(".kryos").join("deps")).unwrap();
+    std::fs::write(app.join("src").join(".kryos").join("deps").join("dep.redirect"), "path = \"../vendor/dep2\"\n").unwrap();
+    assert_ceiling(&check(&m, CapabilityMode::Inferred), "dep", "process");
+}
+
+#[test]
+fn app_inside_dependency_directory_is_not_capped() {
+    // A library with its example app inside it: the app's own modules sit
+    // under the dependency's directory but are not dependency code.
+    let root = std::env::temp_dir().join(format!("kryos_depceil_{}_nested", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let app = root.join("examples").join("app");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    std::fs::create_dir_all(app.join(".kryos").join("deps")).unwrap();
+    std::fs::write(root.join("kryos.toml"), "[package]\nname = \"lib\"\nversion = \"1.0.0\"\n").unwrap();
+    std::fs::write(root.join("src").join("lib.kry"), "pub fn hello() -> str {\n    return \"hi\"\n}\n").unwrap();
+    std::fs::write(
+        app.join("kryos.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nlib = { path = \"../..\" }\n\n[dependencies.caps]\nlib = []\n",
+    )
+    .unwrap();
+    std::fs::write(app.join(".kryos").join("deps").join("lib.redirect"), "path = \"../..\"\n").unwrap();
+    std::fs::write(app.join("src").join("util.kry"), "@capabilities(process)\npub fn home() -> str {\n    return env_get(\"HOME\")\n}\n").unwrap();
+    let main = app.join("src").join("main.kry");
+    std::fs::write(&main, "use lib::{hello}\nuse util::{home}\n\n@capabilities(process)\nfn main() {\n    println(hello() + home())\n}\n").unwrap();
+    assert_clean(&check(&main, CapabilityMode::Inferred));
+}
+
+#[test]
+fn manifest_error_elsewhere_does_not_drop_the_ceiling() {
+    let tail = "caps = { dep = [] }\n\n[build]\noptimization = 5\n";
+    let m = project("badtoml", tail, MAIN_SHOUT, &[("dep", &[("dep.kry", SHOUT)])]);
+    let d = check(&m, CapabilityMode::Inferred);
+    assert!(errors(&d).iter().any(|x| x.message.contains("kryos.toml")), "fails closed: {d:#?}");
+}
+
+#[test]
+fn misplaced_caps_table_is_an_error() {
+    let m = project("wrongtable", "\n[caps]\ndep = []\n", MAIN_SHOUT, &[("dep", &[("dep.kry", SHOUT)])]);
+    let d = check(&m, CapabilityMode::Inferred);
+    assert!(errors(&d).iter().any(|x| x.message.contains("[dependencies.caps]")), "{d:#?}");
 }
 
 #[test]
@@ -286,7 +402,10 @@ fn ceiling_for_undeclared_dependency_is_an_error() {
 fn malformed_ceiling_is_an_error() {
     let m = project("malformed", "\n[dependencies.caps]\ndep = \"net\"\n", MAIN_SHOUT, &[("dep", &[("dep.kry", SHOUT)])]);
     let d = check(&m, CapabilityMode::Inferred);
-    assert!(!errors(&d).is_empty(), "{d:#?}");
+    assert!(
+        errors(&d).iter().any(|x| x.message.contains("entry `dep` must be a list")),
+        "names the malformed entry: {d:#?}"
+    );
 }
 
 #[test]

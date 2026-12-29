@@ -849,11 +849,19 @@ applies: a coarse ceiling (`net`, `fs`/`io`) allows its sub-capabilities,
 (`net:http` rejects `tcp_connect`). The `std::net` HTTP helpers declare
 coarse `net`, so a dependency calling `http_get` needs a `net` ceiling.
 
-A dependency without an entry has no ceiling. A dependency's own
-dependencies are not capped by its entry; give each one its own. Ceiling
-names must be the lowercase capability names; an unknown name, a value that
-is not an array of strings, or a ceiling for a dependency not listed under
-`[dependencies]` is a `kryos.toml` error, never a silent "no ceiling".
+A dependency without an entry has no ceiling. The ceiling follows the
+import graph: a package that a capped dependency imports, and that the app
+does not import itself, inherits that dependency's ceiling, and the error
+names both (``dependency `evil`, imported through `textfmt`, exceeds its
+capability ceiling``). A package the app also imports directly is the app's
+choice and is not capped through the other path; give it its own entry if
+you want one. Any package installed under `.kryos/deps/` may be named in
+`[dependencies.caps]`, transitive ones included. Ceiling names must be the
+lowercase capability names. These are all `kryos.toml` errors, never a
+silent "no ceiling": an unknown name, a value that is not an array of
+strings, a ceiling for a package that is neither declared nor installed, a
+top-level `[caps]` table (ceilings go in `[dependencies.caps]`), and a
+manifest that does not parse while it has `[dependencies.caps]`.
 
 To review what an update adds before raising a ceiling, diff the inferred
 manifests of the two versions with `kryos-capdiff`:

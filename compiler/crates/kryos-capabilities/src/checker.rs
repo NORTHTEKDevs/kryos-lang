@@ -195,7 +195,11 @@ pub fn check_capabilities_mode(module: &Module, mode: CapabilityMode) -> Vec<Dia
 /// the most authority any code in `file_ids` may need.
 #[derive(Debug, Clone)]
 pub struct DepCeiling {
+    /// The dependency kryos.toml gives the ceiling to.
     pub name: String,
+    /// When the files belong to another package that only `name` imports
+    /// (and so inherit its ceiling): that package's name, for the message.
+    pub through: Option<String>,
     pub file_ids: HashSet<u32>,
     pub caps: CapabilitySet,
 }
@@ -255,10 +259,11 @@ fn ceiling_diagnostic(
         c.name,
         cap_names(&c.caps).join(", ")
     ));
-    let mut d = Diagnostic::error(format!(
-        "dependency `{}` exceeds its capability ceiling: {what}",
-        c.name
-    ))
+    let who = match &c.through {
+        Some(pkg) => format!("`{pkg}`, imported through `{}`,", c.name),
+        None => format!("`{}`", c.name),
+    };
+    let mut d = Diagnostic::error(format!("dependency {who} exceeds its capability ceiling: {what}"))
     .with_code(kryos_errors::codes::E0510)
     .with_caps(Vec::new(), missing);
     d.labels = labels;
@@ -300,28 +305,36 @@ fn impose_ceilings<'c>(
             args: cap_names(&c.caps),
             span,
         };
-        match annotations.iter().position(|a| a.name == "capabilities") {
-            Some(i) => {
-                let declared = CapabilitySet::from_annotations(&annotations[i..=i]);
-                if !declared.is_subset_of(&c.caps) {
-                    let excess: Vec<String> =
-                        declared.excess_over(&c.caps).iter().map(|x| x.to_string()).collect();
-                    let at = annotations[i].span;
-                    out.push(ceiling_diagnostic(
-                        c,
-                        format!("it declares `@capabilities({})`", annotations[i].args.join(", ")),
-                        vec![kryos_errors::Label {
-                            span: at,
-                            message: format!("declares {}", excess.join(", ")),
-                            is_primary: true,
-                        }],
-                        Vec::new(),
-                        excess,
-                    ));
-                    annotations[i] = ceiling;
-                }
-            }
-            None => annotations.push(ceiling),
+        // Every `@capabilities` annotation counts: the checker unions them, so
+        // comparing only the first let a second one carry the authority past
+        // the ceiling.
+        let own: Vec<&Annotation> = annotations.iter().filter(|a| a.name == "capabilities").collect();
+        if own.is_empty() {
+            annotations.push(ceiling);
+            continue;
+        }
+        let declared = CapabilitySet::from_annotations(annotations);
+        if !declared.is_subset_of(&c.caps) {
+            let excess: Vec<String> =
+                declared.excess_over(&c.caps).iter().map(|x| x.to_string()).collect();
+            let args: Vec<String> = own.iter().flat_map(|a| a.args.iter().cloned()).collect();
+            let at = own
+                .iter()
+                .find(|a| !CapabilitySet::from_annotations(std::slice::from_ref(*a)).is_subset_of(&c.caps))
+                .map_or(own[0].span, |a| a.span);
+            out.push(ceiling_diagnostic(
+                c,
+                format!("it declares `@capabilities({})`", args.join(", ")),
+                vec![kryos_errors::Label {
+                    span: at,
+                    message: format!("declares {}", excess.join(", ")),
+                    is_primary: true,
+                }],
+                Vec::new(),
+                excess,
+            ));
+            annotations.retain(|a| a.name != "capabilities");
+            annotations.push(ceiling);
         }
     }
 }
@@ -456,16 +469,56 @@ pub fn effective_function_capabilities(
     out
 }
 
-/// Like [`effective_function_capabilities`], restricted to the functions and
-/// impl methods declared in source file `file_id` of a merged module (imports
-/// included), so a dependency's set is computed with its callees in view. An
-/// impl method is named `Target::method` and charged its per-owner set.
+/// The name [`effective_capabilities_in_file`] reports a file's top-level
+/// initializers under.
+const INIT_ENTRY: &str = "<init>";
+
+/// Like [`effective_function_capabilities`], restricted to what source file
+/// `file_id` of a merged module (imports included) declares, so a
+/// dependency's set is computed with its callees in view: functions, impl
+/// methods (`Target::method`, charged their per-owner set), trait default
+/// methods (`Trait::method`), actor handlers (`Actor::handler`, the actor's
+/// declared set) and the file's top-level `let` initializers together
+/// (`<init>`, what they reach when the program starts).
 #[doc(hidden)]
 pub fn effective_capabilities_in_file(
     module: &Module,
     mode: CapabilityMode,
     file_id: u32,
 ) -> Vec<(String, bool, CapabilitySet)> {
+    // The initializers, as the body of one unannotated function, so the
+    // checker infers their set like any helper's.
+    let inits: Vec<Stmt> = module
+        .declarations
+        .iter()
+        .filter_map(|d| match d {
+            Decl::Const { value, span, .. } if span.file_id == file_id => Some(Stmt::Expr {
+                expr: (**value).clone(),
+                span: *span,
+            }),
+            _ => None,
+        })
+        .collect();
+    let mut probe;
+    let module = if inits.is_empty() {
+        module
+    } else {
+        probe = module.clone();
+        let span = Span { file_id, start: 0, end: 0 };
+        probe.declarations.push(Decl::Function {
+            name: INIT_ENTRY.to_string(),
+            generics: Vec::new(),
+            params: Vec::new(),
+            ret_ty: None,
+            body: Some(kryos_ast::Block { stmts: inits, span }),
+            public: false,
+            is_async: false,
+            annotations: Vec::new(),
+            doc_comments: Vec::new(),
+            span,
+        });
+        &probe
+    };
     let mut checker = CapabilityChecker::new(mode);
     checker.check_module(module);
     let charged = |key: &str, bare: &str| {
@@ -512,6 +565,27 @@ pub fn effective_capabilities_in_file(
                             charged(&key, name),
                         ));
                     }
+                }
+            }
+            Decl::Trait { name: tr, methods, span, .. } if span.file_id == file_id => {
+                for m in methods {
+                    if let Decl::Function { name, annotations, body: Some(_), .. } = m {
+                        out.push((
+                            format!("{tr}::{name}"),
+                            CapabilityChecker::has_capabilities_annotation(annotations),
+                            charged(name, name),
+                        ));
+                    }
+                }
+            }
+            Decl::Actor { name: actor, handlers, annotations, span, .. } if span.file_id == file_id => {
+                let caps = CapabilitySet::from_annotations(annotations);
+                for h in handlers {
+                    out.push((
+                        format!("{actor}::{}", h.name),
+                        CapabilityChecker::has_capabilities_annotation(annotations),
+                        caps.clone(),
+                    ));
                 }
             }
             _ => {}

@@ -13,14 +13,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   method, actor handler, closure and initializer in that dependency's files
   to the listed capabilities, annotated or not, in every capability mode.
   Code that needs more is the new error E0510 in `check`, `build` and `run`,
-  with a note naming the dependency file and line. A malformed ceiling (an
-  unknown or non-lowercase name, a non-array value, an undeclared
-  dependency) is a `kryos.toml` error. `docs/10-capabilities.md`
-  ("Dependency ceilings"); demo `examples/demos/supply-chain/`; gate
-  `tests/dep_ceiling_gate.sh`.
+  with a note naming the dependency file and line. The ceiling follows the
+  import graph: a package reached only through a capped dependency inherits
+  its ceiling (``dependency `evil`, imported through `dep` ``), its
+  top-level initializers included, and a second `@capabilities` annotation
+  cannot widen a function past it. A malformed ceiling (an unknown or
+  non-lowercase name, a non-array value, a package neither declared nor
+  installed, a top-level `[caps]` table, an unparseable manifest) is a
+  `kryos.toml` error. `docs/10-capabilities.md` ("Dependency ceilings");
+  demo `examples/demos/supply-chain/`; gate `tests/dep_ceiling_gate.sh`.
 - `kryos manifest --caps --inferred` type-checks each file and lists every
-  function and impl method with the capabilities the checker infers for it,
-  unannotated ones included; a file that does not check is an error.
+  function, impl method, trait default method (`Trait::m`), actor handler
+  (`Actor::h`) and the file's top-level initializers (`<init>`) with the
+  capabilities the checker infers, unannotated ones included; a file that
+  does not check is an error.
 - `kryos check`, `build` and `run` take `--message-format=json` (or
   `--json`): diagnostics go to stdout as one JSON object per line (schema 1:
   `code`, `level`, `message`, `rule`, `explain`, `span`, `labels`, `notes`,

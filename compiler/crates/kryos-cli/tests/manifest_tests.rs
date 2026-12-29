@@ -305,3 +305,15 @@ fn manifest_inferred_fails_on_a_file_that_does_not_check() {
     assert!(stderr.contains("does not check"), "stderr: {stderr}");
     assert!(stdout.trim().is_empty(), "no manifest on failure: {stdout}");
 }
+
+#[test]
+fn manifest_inferred_covers_trait_defaults_actor_handlers_and_initializers() {
+    let (stdout, stderr, code) =
+        run_full(&["manifest", "--caps", "--inferred", "tests/manifest/inferred_more.kry"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(inferred_entry(&json, "Peek::peek"), (false, vec!["process".to_string()]));
+    assert_eq!(inferred_entry(&json, "Spy::look"), (true, vec!["process".to_string()]));
+    assert_eq!(inferred_entry(&json, "<init>"), (false, vec!["process".to_string()]));
+    assert_eq!(inferred_entry(&json, "token"), (false, vec!["process".to_string()]));
+}

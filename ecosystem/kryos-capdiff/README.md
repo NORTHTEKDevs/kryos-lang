@@ -8,7 +8,7 @@ CI gate that diffs two `kryos-manifest-v1` files and fails with exit code 1 when
 kryos run ecosystem/kryos-capdiff -- <base.json> <head.json> [--dangerous cap1,cap2]
 ```
 
-Where `base.json` and `head.json` are files produced by `kryos manifest --caps --inferred`. With `--inferred`, the manifest type-checks the source and lists every function and impl method with the capabilities the compiler infers for it, so unannotated helpers are compared as well. Without it, only `@capabilities` annotations are read, and a dependency that adds `env_get` to an unannotated function would not show up.
+Where `base.json` and `head.json` are files produced by `kryos manifest --caps --inferred`. With `--inferred`, the manifest type-checks the source and lists every function, impl method, trait default method (`Trait::m`), actor handler (`Actor::h`) and the top-level initializers (`<init>`) with the capabilities the compiler infers, so unannotated helpers are compared as well. Without it, only `@capabilities` annotations are read, and a dependency that adds `env_get` to an unannotated function would not show up.
 
 ## Output
 

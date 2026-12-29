@@ -28,6 +28,16 @@ pub fn resolve_stdlib_dir_for_diagnostics() -> Option<PathBuf> {
     find_stdlib_dir(Path::new("."))
 }
 
+/// The stdlib directories `use std::..` in `importing_file` can resolve
+/// into (the one imports use and the trusted one), canonical.
+pub fn stdlib_dirs(importing_file: &Path) -> Vec<PathBuf> {
+    [find_stdlib_dir(importing_file), find_trusted_stdlib_dir(importing_file)]
+        .into_iter()
+        .flatten()
+        .map(|d| fs::canonicalize(&d).unwrap_or(d))
+        .collect()
+}
+
 /// Locate the Kryos stdlib directory.
 ///
 /// Search order:
@@ -228,20 +238,29 @@ pub fn resolve_module_path(
     segments: &[String],
     importing_file: &Path,
 ) -> Result<PathBuf, ResolveError> {
-    let resolved = resolve_module_path_inner(segments, importing_file)?;
+    resolve_module_path_via(segments, importing_file).map(|(p, _)| p)
+}
+
+/// [`resolve_module_path`], plus the package name when the path was found
+/// through a `.kryos/deps/<name>.redirect` (dependency ceilings key on it).
+fn resolve_module_path_via(
+    segments: &[String],
+    importing_file: &Path,
+) -> Result<(PathBuf, Option<String>), ResolveError> {
+    let (resolved, via) = resolve_module_path_inner(segments, importing_file)?;
     if let Some(actual) = resolved_leaf_case_mismatch(&resolved, segments) {
         return Err(ResolveError::CaseMismatch {
             requested: segments.join("::"),
             actual,
         });
     }
-    Ok(resolved)
+    Ok((resolved, via))
 }
 
 fn resolve_module_path_inner(
     segments: &[String],
     importing_file: &Path,
-) -> Result<PathBuf, ResolveError> {
+) -> Result<(PathBuf, Option<String>), ResolveError> {
     let module_name = segments.join("::");
     let parent = importing_file.parent().unwrap_or_else(|| Path::new("."));
 
@@ -254,14 +273,14 @@ fn resolve_module_path_inner(
     let sibling = parent.join(&relative).with_extension("kry");
     search_paths.push(sibling.clone());
     if sibling.is_file() {
-        return Ok(sibling);
+        return Ok((sibling, None));
     }
 
     // 2. Directory module: /path/to/ml/math/mod.kry
     let dir_mod = parent.join(&relative).join("mod.kry");
     search_paths.push(dir_mod.clone());
     if dir_mod.is_file() {
-        return Ok(dir_mod);
+        return Ok((dir_mod, None));
     }
 
     // 3. Project src/ directory: walk up to find a parent with src/
@@ -272,13 +291,13 @@ fn resolve_module_path_inner(
             let src_sibling = src_dir.join(&relative).with_extension("kry");
             search_paths.push(src_sibling.clone());
             if src_sibling.is_file() {
-                return Ok(src_sibling);
+                return Ok((src_sibling, None));
             }
 
             let src_dir_mod = src_dir.join(&relative).join("mod.kry");
             search_paths.push(src_dir_mod.clone());
             if src_dir_mod.is_file() {
-                return Ok(src_dir_mod);
+                return Ok((src_dir_mod, None));
             }
             break;
         }
@@ -304,19 +323,19 @@ fn resolve_module_path_inner(
                     if segments.len() == 1 {
                         let lib = dep_src.join("lib.kry");
                         search_paths.push(lib.clone());
-                        if lib.is_file() { return Ok(lib); }
+                        if lib.is_file() { return Ok((lib, Some(pkg.clone()))); }
                         let named = dep_src.join(format!("{pkg}.kry"));
                         search_paths.push(named.clone());
-                        if named.is_file() { return Ok(named); }
+                        if named.is_file() { return Ok((named, Some(pkg.clone()))); }
                     } else {
                         // `use pkg::a::b` → src/a/b.kry or src/a/b/mod.kry
                         let sub: PathBuf = segments[1..].iter().collect();
                         let f = dep_src.join(&sub).with_extension("kry");
                         search_paths.push(f.clone());
-                        if f.is_file() { return Ok(f); }
+                        if f.is_file() { return Ok((f, Some(pkg.clone()))); }
                         let d = dep_src.join(&sub).join("mod.kry");
                         search_paths.push(d.clone());
-                        if d.is_file() { return Ok(d); }
+                        if d.is_file() { return Ok((d, Some(pkg.clone()))); }
                     }
                 }
                 break;
@@ -334,13 +353,13 @@ fn resolve_module_path_inner(
             let stdlib_file = stdlib_dir.join(&stdlib_relative).with_extension("kry");
             search_paths.push(stdlib_file.clone());
             if stdlib_file.is_file() {
-                return Ok(stdlib_file);
+                return Ok((stdlib_file, None));
             }
 
             let stdlib_mod = stdlib_dir.join(&stdlib_relative).join("mod.kry");
             search_paths.push(stdlib_mod.clone());
             if stdlib_mod.is_file() {
-                return Ok(stdlib_mod);
+                return Ok((stdlib_mod, None));
             }
         }
     }
@@ -429,6 +448,26 @@ pub const MODULE_FILE_ID_BASE: u32 = 1 << 20;
 /// Every imported module file read on this thread, canonical path and file id.
 pub fn module_file_paths() -> Vec<(PathBuf, u32)> {
     MODULE_FILE_IDS.with(|m| m.borrow().iter().map(|(p, id)| (p.clone(), *id)).collect())
+}
+
+/// One `use` the last [`resolve_imports`] followed: the importing file, the
+/// imported file (both canonical) and the package whose
+/// `.kryos/deps/<name>.redirect` it went through, if any.
+#[derive(Debug, Clone)]
+pub struct ImportEdge {
+    pub importer: PathBuf,
+    pub imported: PathBuf,
+    pub via_package: Option<String>,
+}
+
+thread_local! {
+    static IMPORT_EDGES: RefCell<Vec<ImportEdge>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The import graph of the last [`resolve_imports`] on this thread, every
+/// edge (a file imported twice has two).
+pub fn import_edges() -> Vec<ImportEdge> {
+    IMPORT_EDGES.with(|e| e.borrow().clone())
 }
 
 /// The dependency root a `.kryos/deps/<name>.redirect` names (its
@@ -930,6 +969,7 @@ pub fn resolve_imports(
     for decl in &module.declarations {
         mark_stdlib_decl(decl, root_from_stdlib);
     }
+    IMPORT_EDGES.with(|e| e.borrow_mut().clear());
     let root_imports: Vec<(PathBuf, Vec<String>)> = extract_imports(module)
         .into_iter()
         .filter_map(|(ip, _)| {
@@ -970,7 +1010,7 @@ fn resolve_imports_inner(
         let module_name = import_path.segments.join("::");
 
         // Resolve the module path segments to a file path.
-        let module_path = match resolve_module_path(&import_path.segments, importing_file) {
+        let (module_path, via_package) = match resolve_module_path_via(&import_path.segments, importing_file) {
             Ok(p) => p,
             Err(e) => {
                 return Err(vec![
@@ -984,6 +1024,16 @@ fn resolve_imports_inner(
             Ok(c) => c,
             Err(_) => module_path.clone(),
         };
+
+        // Every edge, including one to a module already read through another
+        // importer: dependency ceilings need all of a file's importers.
+        IMPORT_EDGES.with(|e| {
+            e.borrow_mut().push(ImportEdge {
+                importer: fs::canonicalize(importing_file).unwrap_or_else(|_| importing_file.to_path_buf()),
+                imported: canonical.clone(),
+                via_package,
+            })
+        });
 
         // Cycle detection.
         if visited.contains(&canonical) {

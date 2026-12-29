@@ -1049,10 +1049,14 @@ error[E0510]: dependency `textfmt` exceeds its capability ceiling: builtin `env_
 
 Fix: do not edit the dependency. Pin a version that fits the ceiling,
 remove the dependency, or raise its ceiling in `kryos.toml`, and only if
-you trust the new authority. Ceiling names are the lowercase capability
+you trust the new authority. A package a capped dependency imports
+inherits its ceiling; the message then reads ``dependency `evil`, imported
+through `textfmt`, exceeds its capability ceiling``, and the fix is the same
+(or give `evil` its own entry). Ceiling names are the lowercase capability
 names (`net`, `net:http`, `fs:read`, `process`, ...); an unknown name, a
-non-array value or a ceiling for an undeclared dependency is a
-`kryos.toml` error. See [Dependency ceilings](10-capabilities.md#dependency-ceilings).
+non-array value, a ceiling for a package that is neither declared nor
+installed, or a top-level `[caps]` table is a `kryos.toml` error. See
+[Dependency ceilings](10-capabilities.md#dependency-ceilings).
 
 ### W0400 -- tracked value discarded
 
