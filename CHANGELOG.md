@@ -78,6 +78,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- An actor handler that pushed a message argument into its state
+  (`self.lines = push(self.lines, s)`, or `lines = push(lines, s)`) stored it
+  without the array taking its own reference, and the handler's exit released
+  the argument: a later message, or a `spawn` the handler started, read freed
+  memory (an empty or garbage string), on every native backend. The pushed
+  element now takes the array's reference, as it does for a module-level
+  global (`tools/ownership_matrix/extra/uaf_actor_state_push_param.kry`).
 - `kryos test <directory>` skipped a test file that failed to compile without
   a word: its tests never ran, the summary counted only the other files, and
   the run exited 0. Such a file is now reported as a failed entry

@@ -1,0 +1,41 @@
+// v1.5 P2 (review I4): `self.lines = push(self.lines, s)` in an actor handler
+// stored the message argument `s` without the array taking its own
+// reference, and the handler's exit drop of `s` freed it: a later message
+// (or a spawn the handler started) read freed memory. The global-store path
+// already ran the push element contract; the actor-state path did not.
+actor Box {
+    lines: [str]
+
+    fn put(self, s: str) {
+        self.lines = push(self.lines, s)
+    }
+
+    fn put_bare(self, s: str) {
+        lines = push(lines, s + "+")
+    }
+
+    fn check(self, i: i64, reply: i64) {
+        let mut ok = 0
+        if self.lines[0] == "v{i}" and self.lines[1] == "w{i}+" and len(self.lines) == 2 {
+            ok = 1
+        }
+        send(reply, ok)
+    }
+}
+
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let ch = chan()
+    let mut ok = 0
+    let mut i = 0
+    while i < n {
+        let b = Box()
+        b.put("v{i}")
+        b.put_bare("w{i}")
+        b.check(i, ch)
+        ok = ok + recv(ch)
+        i = i + 1
+    }
+    println("ok={ok}")
+}

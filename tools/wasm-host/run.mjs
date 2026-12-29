@@ -143,7 +143,9 @@ function ledgerReport() {
 
 function writeStr(s, isStatic = false) {
   const enc = new TextEncoder().encode(String(s));
-  const off = bumpAlloc(enc.length);
+  // At least one byte: an empty string must not share its packed handle
+  // with the next allocation (the ledger keys entries by handle).
+  const off = bumpAlloc(Math.max(1, enc.length));
   new Uint8Array(memory.buffer, off, enc.length).set(enc);
   const h = pack(off, enc.length);
   if (isStatic) staticStrs.add(h);

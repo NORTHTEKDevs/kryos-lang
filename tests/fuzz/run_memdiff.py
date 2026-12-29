@@ -141,13 +141,23 @@ def parse_wasm_live(stderr):
     return {k: int(v) for k, v in found.items()}, counts["overfree"], None
 
 
+def wasm_build_status(rc, text):
+    """A failed Wasm build is `out-of-subset` only when the backend cleanly
+    refused a construct; a panic, ICE, timeout or OS error is `build-failed`
+    (never dropped from a case)."""
+    if rc == 1 and "does not yet support" in text and "internal compiler error" not in text:
+        return "out-of-subset"
+    return "build-failed"
+
+
 def run_wasm_leg(src, work):
     env = dict(base_env(), KRYOS_WASM_OWN_LEDGER="1")
     mod = work / f"{src.stem}.wasm"
     rc, out, err = run([str(KRYOS), "build", "--backend", "wasm", str(src), "-o", str(mod)],
                        env, BUILD_TIMEOUT, work)
     if rc != 0 or not mod.exists():
-        return {"status": "out-of-subset", "note": f"build rc={rc}: {(out + err).strip()[-400:]}"}
+        status = wasm_build_status(rc, out + err) if rc != 0 else "build-failed"
+        return {"status": status, "note": f"build rc={rc}: {(out + err).strip()[-400:]}"}
     rc, out, err = run(["node", str(WASM_HOST), str(mod)], env, RUN_TIMEOUT, work)
     if os.environ.get("MEMDIFF_TEST_STRIP_STATS") == "wasm":  # self-test knob only
         err = "\n".join(l for l in err.splitlines() if not STATS_LINE.match(l))
@@ -173,12 +183,17 @@ def run_leg(leg, src, work):
     if os.environ.get("MEMDIFF_TEST_STRIP_STATS") == leg:  # self-test knob only
         err = "\n".join(l for l in err.splitlines() if not STATS_LINE.match(l))
     denv = dict(env, KRYOS_FREE_DIAG="1", KRYOS_FREE_DIAG_MAX="50")
-    _, dout, derr = run(argv, denv, RUN_TIMEOUT, work)
+    drc, dout, derr = run(argv, denv, RUN_TIMEOUT, work)
     overfree = len(OVERFREE_RE.findall(dout + derr))
     live = parse_live(err)
     stdout = "\n".join(l for l in out.replace("\r", "").splitlines() if not STATS_LINE.match(l))
-    return {"status": "ran", "rc": rc, "stdout": stdout,
+    # FREE_DIAG never deallocates, so a use-after-free reads intact memory
+    # there: output that differs between the two passes is a finding even
+    # when every leg agrees with every other.
+    dstdout = "\n".join(l for l in dout.replace("\r", "").splitlines() if not STATS_LINE.match(l))
+    return {"status": "ran", "rc": rc, "diag_rc": drc, "stdout": stdout,
             "stdout_sha": hashlib.sha256(stdout.encode()).hexdigest()[:12],
+            "diag_sha": hashlib.sha256(dstdout.encode()).hexdigest()[:12],
             "live": live, "overfree": overfree}
 
 
@@ -200,11 +215,16 @@ def classify(legs, strict_wasm):
         return "build-failed"
     if any(r["status"] == "out-of-subset" for r in res):
         return "out-of-subset"
-    if any(r["live"] is None or r["rc"] == "timeout" for r in res):
+    # A FREE_DIAG pass that timed out or exited differently from the stats
+    # pass lost its over-free reports: not evidence of a clean run.
+    if any(r["live"] is None or r["rc"] == "timeout" or r.get("diag_rc", r["rc"]) != r["rc"]
+           for r in res):
         return "nostats"
     if any(r["overfree"] or any(v < 0 for v in r["live"].values()) for r in res):
         return "overfree"
     if len({(r["rc"], r["stdout_sha"]) for r in res}) > 1:
+        return "stdout-divergent"
+    if any(r.get("diag_sha", r["stdout_sha"]) != r["stdout_sha"] for r in res):
         return "stdout-divergent"
     if "wasm" in legs:
         lives = {projected(r["live"]) for r in res}

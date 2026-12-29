@@ -13199,6 +13199,32 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             }
                         }
                         let val = ctx.alloc_temp(field_ty.clone());
+                        // v1.5 P2 (review I4): `self.xs = push(self.xs, s)` runs
+                        // the push element contract, as the global-store path
+                        // does: the array takes its own reference to `s`. Without
+                        // it the handler's exit drop of a message argument freed
+                        // an element the state still held (a later message, or a
+                        // spawn started by the handler, read freed memory). The
+                        // receiver is skipped when it is the field being stored
+                        // (same handle back, nobody new owns it).
+                        if let RValue::Call { func, args } = &rvalue {
+                            if func == "push"
+                                && args.len() == 2
+                                && (!ctx.user_fn_names.contains("push") || ctx.builtin_fn_names.contains("push"))
+                            {
+                                let self_push = match value {
+                                    ast::Expr::FnCall { args: aargs, .. } => match (target, aargs.first()) {
+                                        (ast::Expr::Identifier { name: t, .. }, Some(ast::Expr::Identifier { name: a, .. })) => t == a,
+                                        (_, Some(first)) => same_field_place(target, first),
+                                        _ => false,
+                                    },
+                                    _ => false,
+                                };
+                                let (func, args) = (func.clone(), args.clone());
+                                let from = if self_push { 1 } else { 0 };
+                                consume_call_args(ctx, val, &func, &args[from..]);
+                            }
+                        }
                         ctx.emit(Instruction::Assign {
                             dest: val,
                             value: rvalue,

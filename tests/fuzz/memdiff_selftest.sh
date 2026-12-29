@@ -41,5 +41,12 @@ if "$PY" "$D/run_memdiff.py" --gen wasm --seeds 1 $W4 >"$tmp/gen.txt" 2>&1; then
 else
   echo "  FAIL  wasm-gen seed 1: $(tail -3 "$tmp/gen.txt" | tr '\n' ' ')"; fail=$((fail+1))
 fi
+# Classification edge cases no fixture can produce on demand (a Wasm build
+# panic or timeout, a FREE_DIAG pass that crashed or timed out).
+if "$PY" "$D/test_memdiff_classify.py" >"$tmp/cls.txt" 2>&1; then
+  echo "  ok    $(tail -1 "$tmp/cls.txt")"
+else
+  echo "  FAIL  classify: $(grep FAIL "$tmp/cls.txt" | tr '\n' ' ')"; fail=$((fail+1))
+fi
 if [ $fail -eq 0 ]; then echo "memdiff-selftest: PASS -- 8 verdicts told apart, 4 legs"; exit 0; fi
 echo "memdiff-selftest: FAIL ($fail)"; exit 1
