@@ -186,7 +186,92 @@ fn std_ffi_names_imported_by(module: &Module) -> HashSet<String> {
 pub fn check_capabilities_mode(module: &Module, mode: CapabilityMode) -> Vec<Diagnostic> {
     let mut checker = CapabilityChecker::new(mode);
     checker.check_module(module);
-    checker.diagnostics
+    let mut diags = checker.diagnostics;
+    attach_capability_fixes(module, &mut diags);
+    diags
+}
+
+/// A function or actor whose `@capabilities(..)` governs the code in `span`.
+struct CapOwner<'a> {
+    span: Span,
+    annotation: Option<&'a Annotation>,
+}
+
+fn collect_cap_owners<'a>(decls: &'a [Decl], out: &mut Vec<CapOwner<'a>>) {
+    for d in decls {
+        match d {
+            Decl::Function {
+                annotations, span, ..
+            }
+            | Decl::Actor {
+                annotations, span, ..
+            } => out.push(CapOwner {
+                span: *span,
+                annotation: annotations.iter().find(|a| a.name == "capabilities"),
+            }),
+            Decl::Impl { methods, .. } | Decl::Trait { methods, .. } => {
+                collect_cap_owners(methods, out)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// For every diagnostic that names capabilities its site lacks
+/// (`missing_caps`), record the set the enclosing function or actor must
+/// declare (`caps`) and a fix that declares it. Diagnostics only gain data;
+/// what is reported and rejected does not change.
+fn attach_capability_fixes(module: &Module, diags: &mut [Diagnostic]) {
+    let mut owners = Vec::new();
+    collect_cap_owners(&module.declarations, &mut owners);
+    for d in diags.iter_mut().filter(|d| !d.missing_caps().is_empty()) {
+        let Some(at) = d.labels.iter().find(|l| l.is_primary).map(|l| l.span) else {
+            d.extra_mut().caps = d.missing_caps().to_vec();
+            continue;
+        };
+        // The innermost declaration whose span contains the site.
+        let owner = owners
+            .iter()
+            .filter(|o| {
+                o.span.file_id == at.file_id && o.span.start <= at.start && at.end <= o.span.end
+            })
+            .min_by_key(|o| o.span.end - o.span.start);
+        let declared: Vec<String> = owner
+            .and_then(|o| o.annotation)
+            .map(|a| a.args.clone())
+            .unwrap_or_default();
+        let mut caps: Vec<String> = declared.iter().chain(d.missing_caps()).cloned().collect();
+        caps.sort();
+        caps.dedup();
+        d.extra_mut().caps = caps.clone();
+        let Some(owner) = owner else { continue };
+        let list = caps.join(", ");
+        if d.missing_caps().iter().any(|c| c == "all") {
+            d.extra_mut().fixes.push(kryos_errors::Fix {
+                message: "the authority of this function value is unknown: call the function by name, or declare the capabilities it carries".to_string(),
+                span: None,
+                replacement: None,
+            });
+            continue;
+        }
+        let (message, span, replacement) = match owner.annotation {
+            Some(a) => (
+                format!("change the annotation to `@capabilities({list})`"),
+                a.span,
+                format!("@capabilities({list})"),
+            ),
+            None => (
+                format!("add `@capabilities({list})` to the enclosing declaration"),
+                Span::new(owner.span.file_id, owner.span.start, owner.span.start),
+                format!("@capabilities({list}) "),
+            ),
+        };
+        d.extra_mut().fixes.push(kryos_errors::Fix {
+            message,
+            span: Some(span),
+            replacement: Some(replacement),
+        });
+    }
 }
 
 /// What the checker charges a CALLER for each top-level function of `module`
@@ -6488,6 +6573,7 @@ impl CapabilityChecker {
                         "call through a function value requires capabilities [{}] not granted to caller",
                         excess_names.join(", ")
                     ))
+                    .with_caps(Vec::new(), excess_names.clone())
                     .with_label(
                         call_span,
                         "invokes a closure/fn-value directly whose authority could not be \
@@ -7417,6 +7503,7 @@ impl CapabilityChecker {
                         "test `{name}` reads module-level `{g}`, whose initializer requires capabilities [{}] not granted to the test",
                         names.join(", ")
                     ))
+                    .with_caps(Vec::new(), names.clone())
                     .with_label(*span, "test declared here")
                     .with_note(
                         "under `kryos test` a module-level `let` is initialized at its first read, on the reading test's authority: add the capabilities to the test's `@capabilities(...)`"
@@ -7639,6 +7726,7 @@ impl CapabilityChecker {
                                     "import of `{}` requires `{required_cap}` capability",
                                     path.segments.join("::")
                                 ))
+                                .with_caps(Vec::new(), vec![required_cap.to_string()])
                                 .with_label(path.span, format!("requires `{required_cap}`"))
                                 .with_code(kryos_errors::codes::E0501),
                             );
@@ -7866,6 +7954,7 @@ impl CapabilityChecker {
             if !caps.has(Capability::Ffi) {
                 self.diagnostics.push(
                     Diagnostic::error("extern block requires `ffi` capability")
+                        .with_caps(Vec::new(), vec!["ffi".to_string()])
                         .with_label(span, "extern block here")
                         .with_code(kryos_errors::codes::E0506),
                 );
@@ -8283,6 +8372,7 @@ impl CapabilityChecker {
                                 Diagnostic::error(
                                     "raw pointer cast `as *T` requires `ffi` capability: it turns any value into a readable and writable address".to_string(),
                                 )
+                                .with_caps(Vec::new(), vec!["ffi".to_string()])
                                 .with_label(*span, "requires `ffi`")
                                 .with_note("add `@capabilities(ffi)` to the enclosing function or actor")
                                 .with_code(kryos_errors::codes::E0505),
@@ -8349,6 +8439,7 @@ impl CapabilityChecker {
                             "call to `{}` requires `{required_cap}` capability",
                             segments.join("::")
                         ))
+                        .with_caps(Vec::new(), vec![required_cap.to_string()])
                         .with_label(call_span, format!("requires `{required_cap}`"))
                         .with_note(format!(
                             "add `@capabilities({required_cap})` to the enclosing function or actor"
@@ -8510,6 +8601,7 @@ impl CapabilityChecker {
                             Diagnostic::error(format!(
                                 "builtin `{name}` requires `{required_cap}` capability"
                             ))
+                            .with_caps(Vec::new(), vec![required_cap.to_string()])
                             .with_label(call_span, format!("requires `{required_cap}`"))
                             .with_note(format!(
                                 "add `@capabilities({required_cap})` to the enclosing function or actor"
@@ -8533,6 +8625,7 @@ impl CapabilityChecker {
                         Diagnostic::error(format!(
                             "extern function `{name}` requires `{required_cap}` capability"
                         ))
+                        .with_caps(Vec::new(), vec![required_cap.to_string()])
                         .with_label(call_span, format!("requires `{required_cap}`"))
                         .with_note(format!(
                             "add `@capabilities({required_cap})` to the enclosing function or actor"
@@ -8549,6 +8642,7 @@ impl CapabilityChecker {
                         Diagnostic::error(format!(
                             "extern function `{name}` requires `ffi` capability"
                         ))
+                        .with_caps(Vec::new(), vec!["ffi".to_string()])
                         .with_label(call_span, "requires `ffi`")
                         .with_note(
                             "a runtime native declared in your own `extern` block takes its \
@@ -8607,6 +8701,7 @@ impl CapabilityChecker {
                             "call to `{name}` requires capabilities [{}] not granted to caller",
                             excess_names.join(", ")
                         ))
+                        .with_caps(Vec::new(), excess_names.clone())
                         .with_label(call_span, "callee requires more capabilities")
                         .with_note(note)
                         .with_code(kryos_errors::codes::E0507),
@@ -8633,6 +8728,7 @@ impl CapabilityChecker {
                             Diagnostic::error(format!(
                                 "extern function `{name}` used as a value requires `{required_cap}` capability"
                             ))
+                            .with_caps(Vec::new(), vec![required_cap.to_string()])
                             .with_label(span, format!("requires `{required_cap}`"))
                             .with_code(kryos_errors::codes::E0506),
                         );
@@ -8660,6 +8756,7 @@ impl CapabilityChecker {
                             Diagnostic::error(format!(
                                 "builtin `{name}` used as a value requires `{required_cap}` capability"
                             ))
+                            .with_caps(Vec::new(), vec![required_cap.to_string()])
                             .with_label(span, format!("requires `{required_cap}`"))
                             .with_note(format!(
                                 "passing `{name}` as a function value delegates its authority; \
@@ -8713,6 +8810,7 @@ impl CapabilityChecker {
                                 "function `{name}` used as a value requires capabilities [{}] not granted here",
                                 excess_names.join(", ")
                             ))
+                            .with_caps(Vec::new(), excess_names.clone())
                             .with_label(span, "delegates its authority")
                             .with_note(format!(
                                 "referencing `{name}` as a value hands out its authority; \

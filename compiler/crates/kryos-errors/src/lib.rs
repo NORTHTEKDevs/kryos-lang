@@ -134,6 +134,17 @@ pub struct Fix {
     pub replacement: Option<String>,
 }
 
+/// Machine-readable data a diagnostic may carry for `--message-format=json`.
+#[derive(Debug, Clone, Default)]
+pub struct DiagExtra {
+    /// For a capability diagnostic: the set the enclosing function must
+    /// declare for it to go away (its declared set plus `missing_caps`).
+    pub caps: Vec<String>,
+    /// For a capability diagnostic: the capabilities the site lacks.
+    pub missing_caps: Vec<String>,
+    pub fixes: Vec<Fix>,
+}
+
 /// A single diagnostic (error, warning, etc.).
 #[derive(Debug, Clone)]
 pub struct Diagnostic {
@@ -142,12 +153,9 @@ pub struct Diagnostic {
     pub labels: Vec<Label>,
     pub notes: Vec<String>,
     pub code: Option<String>,
-    /// For a capability diagnostic: the set the enclosing function must
-    /// declare for it to go away (its declared set plus `missing_caps`).
-    pub caps: Vec<String>,
-    /// For a capability diagnostic: the capabilities the call site lacks.
-    pub missing_caps: Vec<String>,
-    pub fixes: Vec<Fix>,
+    /// Boxed so a diagnostic stays small: functions return
+    /// `Result<_, Diagnostic>` on hot paths.
+    pub extra: Option<Box<DiagExtra>>,
 }
 
 impl Diagnostic {
@@ -158,9 +166,7 @@ impl Diagnostic {
             labels: Vec::new(),
             notes: Vec::new(),
             code: None,
-            caps: Vec::new(),
-            missing_caps: Vec::new(),
-            fixes: Vec::new(),
+            extra: None,
         }
     }
 
@@ -172,14 +178,31 @@ impl Diagnostic {
         Self::new(Level::Warning, message.into())
     }
 
+    pub fn extra_mut(&mut self) -> &mut DiagExtra {
+        self.extra.get_or_insert_with(Default::default)
+    }
+
+    pub fn caps(&self) -> &[String] {
+        self.extra.as_ref().map_or(&[], |e| &e.caps)
+    }
+
+    pub fn missing_caps(&self) -> &[String] {
+        self.extra.as_ref().map_or(&[], |e| &e.missing_caps)
+    }
+
+    pub fn fixes(&self) -> &[Fix] {
+        self.extra.as_ref().map_or(&[], |e| &e.fixes)
+    }
+
     pub fn with_caps(mut self, inferred: Vec<String>, missing: Vec<String>) -> Self {
-        self.caps = inferred;
-        self.missing_caps = missing;
+        let e = self.extra_mut();
+        e.caps = inferred;
+        e.missing_caps = missing;
         self
     }
 
     pub fn with_fix(mut self, fix: Fix) -> Self {
-        self.fixes.push(fix);
+        self.extra_mut().fixes.push(fix);
         self
     }
 
@@ -511,7 +534,7 @@ pub fn diagnostic_json(diag: &Diagnostic, sm: &SourceMap) -> serde_json::Value {
             })
         })
         .collect();
-    let mut fixes: Vec<Fix> = diag.fixes.clone();
+    let mut fixes: Vec<Fix> = diag.fixes().to_vec();
     for note in &diag.notes {
         if let Some(name) = did_you_mean(note) {
             if !fixes.iter().any(|f| f.replacement.as_deref() == Some(name)) {
@@ -544,8 +567,8 @@ pub fn diagnostic_json(diag: &Diagnostic, sm: &SourceMap) -> serde_json::Value {
         "span": primary.map_or(serde_json::Value::Null, |s| span_json(s, sm)),
         "labels": labels,
         "notes": diag.notes.iter().map(|n| unshadow(n)).collect::<Vec<_>>(),
-        "inferred_caps": diag.caps,
-        "missing_caps": diag.missing_caps,
+        "inferred_caps": diag.caps(),
+        "missing_caps": diag.missing_caps(),
         "suggested_fixes": fixes,
     })
 }
