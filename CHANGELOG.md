@@ -6,7 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Memory differential testing (`tests/fuzz/run_memdiff.py`, gate
+  `tests/mem_diff_gate.sh`): a generated or given program runs on the
+  Cranelift JIT, Cranelift AOT, LLVM AOT and (for the Wasm subset) Wasm, and
+  the legs must agree on stdout, exit code and the blocks still alive at exit
+  (`KRYOS_MEMSTATS`, `KRYOS_ALLOC_STATS`), with no over-free under
+  `KRYOS_FREE_DIAG`. `tests/fuzz/shrink.py --memdiff` reduces a finding while
+  its verdict holds; `gen_fuzz.py --subset wasm` generates Wasm-subset
+  programs.
+- Wasm owner ledger (opt-in, `KRYOS_WASM_OWN_LEDGER=1` at build and run): the
+  module reports retains, releases and struct / array / tuple layouts to the
+  JS host, which keeps a refcount per handle and prints the same
+  `[alloc-stats]` lines as native, plus `overfree=` and `untracked=`. Maps,
+  enums (including `Option` / `Result`), closures, `dyn` and `shared` values
+  are a compile error in ledger mode. Off by default; a normal Wasm build is
+  unchanged (`docs/wasm-contract.md`).
+
 ### Changed
+
+- Under `KRYOS_FREE_DIAG` or `KRYOS_ALLOC_STATS` the runtime tracks live
+  `alloc()` blocks: a second `free_bytes` of one is counted (the raw `live`
+  goes negative) and reported as `raw DOUBLE-FREE` instead of being handed to
+  the allocator, which corrupted the heap and killed the process before any
+  report printed. Runs without those variables are unchanged.
 
 - `kryos run`, `build`, `test` and the other compiling commands now run an
   ownership verifier on the final MIR before code generation

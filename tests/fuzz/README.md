@@ -195,3 +195,39 @@ the shapes these 9 scenarios happen to hit, not proof the combined surface
 is divergence-free in general -- run a much larger `--seeds` range (in
 bounded, unbuffered batches, not one giant unbounded call) for a real
 hunting session.
+
+## Memory differential (`run_memdiff.py`, v1.5)
+
+Same idea, compared on memory as well as output: each case runs on the
+Cranelift JIT (`jit`), Cranelift AOT (`cl`), LLVM AOT (`ll`) and optionally
+the Wasm owner ledger (`wasm`, see `docs/wasm-contract.md`). A native leg runs
+twice, once with `KRYOS_MEMSTATS=1 KRYOS_ALLOC_STATS=1` (live strings,
+arrays, arcs, boxes and raw `alloc` blocks at exit) and once with
+`KRYOS_FREE_DIAG=1` (over-free reports).
+
+```bash
+python tests/fuzz/run_memdiff.py --gen fuzz --seeds 1-100          # jit,cl,ll
+python tests/fuzz/run_memdiff.py --gen grammar --seeds 1-100 --legs jit,cl,ll,wasm
+python tests/fuzz/run_memdiff.py --gen wasm --seeds 1-100          # Wasm subset, 4 legs
+python tests/fuzz/run_memdiff.py --file prog.kry --legs jit,cl,ll,wasm
+```
+
+Verdicts, first match wins: `gen-broken` (does not type-check), `harness-error`,
+`build-failed`, `out-of-subset` (`--gen wasm` only: Wasm refused the case),
+`nostats` (a leg printed no stats, crashed or timed out), `overfree` (a
+negative live count or a FREE_DIAG report), `stdout-divergent`,
+`leak-divergent` (legs disagree on what is alive), `leak-uniform` (all agree,
+something alive), `ok`. With the Wasm leg present live counts are compared as
+`(str, arr+box, arc, raw)`, because the backends lay structs and tuples out
+differently. For fuzz / grammar the Wasm leg drops out of a case outside its
+subset; `gen_fuzz.py --subset wasm` (what `--gen wasm` uses) only emits
+shapes the ledger models (no maps, enums, closures, element stores).
+
+Shrink a finding while its verdict holds:
+`python tests/fuzz/shrink.py case.kry --memdiff jit,cl,ll [--wasm-subset] -o min.kry`.
+
+`memdiff_selftest.sh` proves every verdict can be produced (including a real
+raw double free, `memdiff_fixtures/double_free.kry`), and
+`tests/mem_diff_gate.sh` runs it, `tests/wasm_ledger_gate.sh` and seeds 1-25
+of all three generators on four legs (`MEM_DIFF_SEEDS` overrides). First hunt
+(2026-12-28): fuzz 1-300, grammar 1-300, wasm 1-200, 0 memory findings.

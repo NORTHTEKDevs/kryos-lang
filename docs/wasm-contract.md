@@ -133,6 +133,36 @@ gap, do not stop at "it validates" -- diff the OUTPUT against `kryos run`/
 > would only have found out in a browser. The structural check now happens at
 > compile time, where this document always said it did.
 
+## Owner ledger (opt-in memory accounting, v1.5)
+
+The Wasm backend frees nothing (the JS host owns memory). For memory
+differential testing a build with `KRYOS_WASM_OWN_LEDGER=1` adds four host
+imports - `kryos_own_retain(table, handle)`, `kryos_own_release(table,
+handle)`, `kryos_own_release_ne(table, old, new)` and
+`kryos_own_layout(handle, tag, mask)` - and calls them where the native
+backends retain, release or build a struct / array / tuple. Table 1 is
+strings, table 2 the host array table (arrays, structs, tuples). Run with
+`KRYOS_WASM_OWN_LEDGER=1 node tools/wasm-host/run.mjs <m.wasm>`, the host
+keeps a refcount per handle, cascades a struct's or array's counted slots on
+its last release, and at normal exit prints to stderr:
+
+```
+[alloc-stats] box allocs=N frees=M live=L
+[alloc-stats] str allocs=N frees=M live=L
+[alloc-stats] arr allocs=N frees=M live=L
+[alloc-stats] overfree=K
+[alloc-stats] untracked=K
+```
+
+`overfree` counts releases of a handle already at zero, `untracked` retains
+or releases of a handle the ledger never registered (either makes the report
+meaningless; the gates require 0). Static strings are not counted. In ledger
+mode a map, an enum (`Option` / `Result` included), a closure, a `dyn` or a
+`shared` local is a compile error: their native ownership conventions are not
+modelled, and a guessed count would be worse than a refusal. Without the
+variable the module has no `kryos_own_*` import and the host prints nothing.
+Gates: `tests/wasm_ledger_gate.sh`, `tests/mem_diff_gate.sh`.
+
 ## Roadmap
 
 1. ~~Irreducible-CFG lowering to structured wasm blocks - unblocks probe 23~~

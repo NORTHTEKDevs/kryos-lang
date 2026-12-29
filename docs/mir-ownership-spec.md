@@ -46,7 +46,7 @@ The table lives in `kryos-mir/src/own_effects.rs`; this section is its specifica
 | `Assign{d, Use(Constant)}` / `ConstString` | `d` unknown (a string literal is static, never released) |
 | `Assign{d, StringConcat / Array / Tuple / Struct / EnumVariant / Map / ArcAlloc / MakeTraitObject / Closure}` | `d` = a new `Fresh` value, owned 1 |
 | components of `Array` / `Tuple` / `ArcAlloc` | taken over (the literal holds the component's reference) |
-| fields of `Struct`, payloads of `EnumVariant`, keys of `Map` | a `str` / array component is COPIED (Cranelift clones / dups it, the holder keeps and later releases its own reference); any other component is taken over |
+| fields of `Struct`, payloads of `EnumVariant`, keys of `Map` | a `str` / array component is COPIED (Cranelift clones / dups it, the holder keeps and later releases its own reference); any other component is taken over, EXCEPT a struct-typed `Struct` field: the literal takes its own reference to it and the lowering drops the component after the literal (`Outer { inner: _14 }` then `drop(_14)`; pinned by `tests/wasm_ledger/nested_struct.kry`, v1.5 P2 - struct values are outside what the verifier tracks, so this row only records the lowering) |
 | values of `Map` | taken over |
 | captures of `Closure` | read only (the env snapshots them, CLAUDE.md #11) |
 | `Assign{d, BinOp}` | `d` = `Fresh`, owned 1 (`str + str` is a fresh string; other BinOps have plain results) |
