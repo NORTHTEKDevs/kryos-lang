@@ -1,0 +1,4 @@
+fn main() {
+    let n: i64 = "oops"
+    println(to_string(n))
+}

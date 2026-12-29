@@ -124,6 +124,16 @@ pub struct Label {
     pub is_primary: bool,
 }
 
+/// A suggested change. With both `span` and `replacement` it is a mechanical
+/// edit: replace the bytes of `span` with `replacement` (an empty span
+/// inserts). Otherwise it is advice in `message` only.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fix {
+    pub message: String,
+    pub span: Option<Span>,
+    pub replacement: Option<String>,
+}
+
 /// A single diagnostic (error, warning, etc.).
 #[derive(Debug, Clone)]
 pub struct Diagnostic {
@@ -132,27 +142,45 @@ pub struct Diagnostic {
     pub labels: Vec<Label>,
     pub notes: Vec<String>,
     pub code: Option<String>,
+    /// For a capability diagnostic: the set the enclosing function must
+    /// declare for it to go away (its declared set plus `missing_caps`).
+    pub caps: Vec<String>,
+    /// For a capability diagnostic: the capabilities the call site lacks.
+    pub missing_caps: Vec<String>,
+    pub fixes: Vec<Fix>,
 }
 
 impl Diagnostic {
-    pub fn error(message: impl Into<String>) -> Self {
+    fn new(level: Level, message: String) -> Self {
         Self {
-            level: Level::Error,
-            message: message.into(),
+            level,
+            message,
             labels: Vec::new(),
             notes: Vec::new(),
             code: None,
+            caps: Vec::new(),
+            missing_caps: Vec::new(),
+            fixes: Vec::new(),
         }
     }
 
+    pub fn error(message: impl Into<String>) -> Self {
+        Self::new(Level::Error, message.into())
+    }
+
     pub fn warning(message: impl Into<String>) -> Self {
-        Self {
-            level: Level::Warning,
-            message: message.into(),
-            labels: Vec::new(),
-            notes: Vec::new(),
-            code: None,
-        }
+        Self::new(Level::Warning, message.into())
+    }
+
+    pub fn with_caps(mut self, inferred: Vec<String>, missing: Vec<String>) -> Self {
+        self.caps = inferred;
+        self.missing_caps = missing;
+        self
+    }
+
+    pub fn with_fix(mut self, fix: Fix) -> Self {
+        self.fixes.push(fix);
+        self
     }
 
     pub fn with_label(mut self, span: Span, message: impl Into<String>) -> Self {
@@ -417,6 +445,123 @@ fn render_diagnostic_impl(diag: &Diagnostic, source_map: &SourceMap, color: bool
 /// Prefix of a program function renamed because it is named like a builtin.
 pub const SHADOW_PREFIX: &str = "__kry_shadow_";
 
+/// Version of the `--message-format=json` schema (docs/commands.md, "Machine-readable diagnostics").
+pub const JSON_SCHEMA_VERSION: u32 = 1;
+
+fn unshadow(s: &str) -> String {
+    s.replace(SHADOW_PREFIX, "")
+}
+
+fn span_json(span: Span, sm: &SourceMap) -> serde_json::Value {
+    let Some(file) = sm.get_file(span.file_id) else {
+        return serde_json::Value::Null;
+    };
+    let len = file.source.len() as u32;
+    if span.start > len || span.end > len || span.start > span.end {
+        return serde_json::Value::Null;
+    }
+    let (line, column) = sm.offset_to_line_col(span.file_id, span.start);
+    let (end_line, end_column) = sm.offset_to_line_col(span.file_id, span.end);
+    serde_json::json!({
+        "file": file.name,
+        "line": line,
+        "column": column,
+        "end_line": end_line,
+        "end_column": end_column,
+        "byte_start": span.start,
+        "byte_end": span.end,
+    })
+}
+
+/// The replacement a `did you mean `X`?` note names, if any.
+fn did_you_mean(note: &str) -> Option<&str> {
+    let after = &note[note.find("did you mean `")? + "did you mean `".len()..];
+    Some(&after[..after.find('`')?])
+}
+
+/// One diagnostic as a `--message-format=json` object (one line when printed
+/// with `to_string`).
+pub fn diagnostic_json(diag: &Diagnostic, sm: &SourceMap) -> serde_json::Value {
+    let level = match diag.level {
+        Level::Error => "error",
+        Level::Warning => "warning",
+        Level::Info => "info",
+        Level::Help => "help",
+    };
+    let rule = diag.code.as_deref().and_then(|c| {
+        explain::list()
+            .into_iter()
+            .find(|(code, _)| *code == c)
+            .map(|(_, title)| title)
+    });
+    let primary = diag
+        .labels
+        .iter()
+        .find(|l| l.is_primary)
+        .or(diag.labels.first())
+        .map(|l| l.span);
+    let labels: Vec<serde_json::Value> = diag
+        .labels
+        .iter()
+        .map(|l| {
+            serde_json::json!({
+                "span": span_json(l.span, sm),
+                "message": unshadow(&l.message),
+                "primary": l.is_primary,
+            })
+        })
+        .collect();
+    let mut fixes: Vec<Fix> = diag.fixes.clone();
+    for note in &diag.notes {
+        if let Some(name) = did_you_mean(note) {
+            if !fixes.iter().any(|f| f.replacement.as_deref() == Some(name)) {
+                fixes.push(Fix {
+                    message: format!("replace with `{name}`"),
+                    span: primary,
+                    replacement: Some(name.to_string()),
+                });
+            }
+        }
+    }
+    let fixes: Vec<serde_json::Value> = fixes
+        .iter()
+        .map(|f| {
+            serde_json::json!({
+                "message": unshadow(&f.message),
+                "span": f.span.map_or(serde_json::Value::Null, |s| span_json(s, sm)),
+                "replacement": f.replacement,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "type": "diagnostic",
+        "schema": JSON_SCHEMA_VERSION,
+        "level": level,
+        "code": diag.code,
+        "message": unshadow(&diag.message),
+        "rule": rule,
+        "explain": diag.code.as_ref().filter(|_| rule.is_some()).map(|c| format!("kryos explain {c}")),
+        "span": primary.map_or(serde_json::Value::Null, |s| span_json(s, sm)),
+        "labels": labels,
+        "notes": diag.notes.iter().map(|n| unshadow(n)).collect::<Vec<_>>(),
+        "inferred_caps": diag.caps,
+        "missing_caps": diag.missing_caps,
+        "suggested_fixes": fixes,
+    })
+}
+
+/// The last line of a `--message-format=json` stream.
+pub fn summary_json(success: bool, errors: usize, warnings: usize, shown: usize) -> serde_json::Value {
+    serde_json::json!({
+        "type": "summary",
+        "schema": JSON_SCHEMA_VERSION,
+        "success": success,
+        "errors": errors,
+        "warnings": warnings,
+        "shown": shown,
+    })
+}
+
 /// Collects diagnostics during compilation.
 #[derive(Debug, Default)]
 pub struct DiagnosticBag {
@@ -448,5 +593,118 @@ impl DiagnosticBag {
 
     pub fn error_count(&self) -> usize {
         self.diagnostics.iter().filter(|d| d.is_error()).count()
+    }
+}
+
+#[cfg(test)]
+mod json_tests {
+    use super::*;
+
+    fn sm_with(src: &str) -> SourceMap {
+        let mut sm = SourceMap::default();
+        sm.add_file("t.kry".to_string(), src.to_string());
+        sm
+    }
+
+    #[test]
+    fn json_has_schema_fields() {
+        let sm = sm_with("fn main() {\n    let n: i64 = \"oops\"\n}\n");
+        let d = Diagnostic::error("type mismatch: expected `i64`, found `str`")
+            .with_label(Span::new(0, 16, 35), "expected type `i64`")
+            .with_code("E0100");
+        let v = diagnostic_json(&d, &sm);
+        assert_eq!(v["type"], "diagnostic");
+        assert_eq!(v["schema"], 1);
+        assert_eq!(v["level"], "error");
+        assert_eq!(v["code"], "E0100");
+        assert_eq!(v["rule"], "type mismatch");
+        assert_eq!(v["explain"], "kryos explain E0100");
+        assert_eq!(v["span"]["file"], "t.kry");
+        assert_eq!(v["span"]["line"], 2);
+        assert_eq!(v["span"]["column"], 5);
+        assert_eq!(v["span"]["end_line"], 2);
+        assert_eq!(v["span"]["end_column"], 24);
+        assert_eq!(v["span"]["byte_start"], 16);
+        assert_eq!(v["span"]["byte_end"], 35);
+        assert_eq!(v["labels"][0]["primary"], true);
+        assert_eq!(v["labels"][0]["message"], "expected type `i64`");
+        assert_eq!(v["inferred_caps"], serde_json::json!([]));
+        assert_eq!(v["missing_caps"], serde_json::json!([]));
+        assert_eq!(v["suggested_fixes"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn json_span_null_for_unknown_file() {
+        let sm = sm_with("x\n");
+        let d = Diagnostic::error("boom").with_label(Span::new(7, 0, 1), "here");
+        let v = diagnostic_json(&d, &sm);
+        assert!(v["span"].is_null());
+        assert!(v["labels"][0]["span"].is_null());
+        assert!(v["code"].is_null());
+        assert!(v["rule"].is_null());
+    }
+
+    #[test]
+    fn json_escapes_quotes_and_newlines() {
+        let sm = sm_with("x\n");
+        let d = Diagnostic::error("bad \"q\" \\ é\nline2").with_note("n\t\"x\"");
+        let text = diagnostic_json(&d, &sm).to_string();
+        assert!(!text.contains('\n'));
+        let back: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(back["message"], "bad \"q\" \\ é\nline2");
+        assert_eq!(back["notes"][0], "n\t\"x\"");
+    }
+
+    #[test]
+    fn json_did_you_mean_note_becomes_fix() {
+        let sm = sm_with("fn main() {\n    println(to_strng(n))\n}\n");
+        let d = Diagnostic::error("undefined variable `to_strng`")
+            .with_label(Span::new(0, 24, 32), "here")
+            .with_note("did you mean `to_string`?")
+            .with_code("E0102");
+        let v = diagnostic_json(&d, &sm);
+        let fixes = v["suggested_fixes"].as_array().unwrap();
+        assert_eq!(fixes.len(), 1);
+        assert_eq!(fixes[0]["replacement"], "to_string");
+        assert_eq!(fixes[0]["span"]["byte_start"], 24);
+        assert_eq!(fixes[0]["span"]["byte_end"], 32);
+    }
+
+    #[test]
+    fn json_explicit_fix_and_caps_pass_through() {
+        let sm = sm_with("fn main() {}\n");
+        let d = Diagnostic::error("call requires [fs:read]")
+            .with_caps(vec!["fs:read".into()], vec!["fs:read".into()])
+            .with_fix(Fix {
+                message: "declare it".into(),
+                span: Some(Span::new(0, 0, 0)),
+                replacement: Some("@capabilities(fs:read)\n".into()),
+            });
+        let v = diagnostic_json(&d, &sm);
+        assert_eq!(v["inferred_caps"], serde_json::json!(["fs:read"]));
+        assert_eq!(v["missing_caps"], serde_json::json!(["fs:read"]));
+        assert_eq!(v["suggested_fixes"][0]["replacement"], "@capabilities(fs:read)\n");
+        assert_eq!(v["suggested_fixes"][0]["span"]["line"], 1);
+    }
+
+    #[test]
+    fn json_strips_shadow_prefix() {
+        let sm = sm_with("x\n");
+        let d = Diagnostic::error("call to `__kry_shadow_len` failed")
+            .with_note("see `__kry_shadow_len`");
+        let v = diagnostic_json(&d, &sm);
+        assert_eq!(v["message"], "call to `len` failed");
+        assert_eq!(v["notes"][0], "see `len`");
+    }
+
+    #[test]
+    fn summary_json_shape() {
+        let v = summary_json(false, 2, 1, 3);
+        assert_eq!(v["type"], "summary");
+        assert_eq!(v["schema"], 1);
+        assert_eq!(v["success"], false);
+        assert_eq!(v["errors"], 2);
+        assert_eq!(v["warnings"], 1);
+        assert_eq!(v["shown"], 3);
     }
 }

@@ -5,3 +5,4 @@ tests/swa/*.out text eol=lf
 
 # Byte-exact fixtures: autocrlf must not rewrite them (t03 measures z09 size)
 tests/zero_holes/*.txt -text
+tests/json_diagnostics/*.human -text

@@ -1,0 +1,6 @@
+[1;31merror[E0507][0m: [1mcall to `helper` requires capabilities [fs:read] not granted to caller[0m
+ [1;34m-->[0m cap_missing.kry:6:13
+  [1;34m6[0m |     println(helper())
+   |             [1;31m^^^^^^^^ callee requires more capabilities[0m
+  = [1;36mnote[0m: function `helper` has @capabilities(fs:read) but caller lacks [fs:read]
+error: check failed: 1 error, 0 warnings
