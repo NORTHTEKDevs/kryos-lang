@@ -270,3 +270,38 @@ fn manifest_deny_unknown_cap_warns_and_passes() {
     assert_eq!(code, 0, "unknown deny cap must not trip the gate: {stderr}");
     assert!(stderr.contains("warning"), "unknown deny cap must warn: {stderr}");
 }
+
+fn inferred_entry(json: &serde_json::Value, name: &str) -> (bool, Vec<String>) {
+    let f = &json["functions"][name];
+    let caps = f["capabilities"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no entry for {name} in {json}"))
+        .iter()
+        .map(|c| c.as_str().unwrap().to_string())
+        .collect();
+    (f["annotated"].as_bool().unwrap(), caps)
+}
+
+#[test]
+fn manifest_inferred_lists_unannotated_functions_with_their_inferred_caps() {
+    let (stdout, stderr, code) =
+        run_full(&["manifest", "--caps", "--inferred", "tests/manifest/inferred.kry"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(json["schema"], "kryos-manifest-v1");
+    assert_eq!(inferred_entry(&json, "main"), (true, vec!["process".to_string()]));
+    assert_eq!(inferred_entry(&json, "home"), (false, vec!["process".to_string()]));
+    assert_eq!(inferred_entry(&json, "twice"), (false, vec![]));
+    assert_eq!(inferred_entry(&json, "Probe::read"), (false, vec!["process".to_string()]));
+    assert_eq!(inferred_entry(&json, "Probe::label"), (false, vec![]));
+    assert_eq!(json["unannotated_count"], 4);
+}
+
+#[test]
+fn manifest_inferred_fails_on_a_file_that_does_not_check() {
+    let (stdout, stderr, code) =
+        run_full(&["manifest", "--caps", "--inferred", "tests/manifest/inferred_bad.kry"]);
+    assert_ne!(code, 0, "stdout: {stdout}");
+    assert!(stderr.contains("does not check"), "stderr: {stderr}");
+    assert!(stdout.trim().is_empty(), "no manifest on failure: {stdout}");
+}

@@ -1,4 +1,4 @@
-//! `kryos manifest` — emit a per-function capability manifest for a Kryos source tree.
+//! `kryos manifest` - emit a per-function capability manifest for a Kryos source tree.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -14,6 +14,7 @@ pub struct ManifestOptions {
     pub strict: bool,
     pub output: Option<String>,
     pub deny: Vec<String>,
+    pub inferred: bool,
 }
 
 #[derive(Serialize)]
@@ -43,7 +44,7 @@ struct DirManifest {
     files: Vec<DirFileEntry>,
 }
 
-/// Internal per-function data — keeps the CapabilitySet for deny checks.
+/// Internal per-function data - keeps the CapabilitySet for deny checks.
 struct FnData {
     entry: FnEntry,
     cap_set: Option<CapabilitySet>,
@@ -180,6 +181,41 @@ fn scan_file(path: &Path, strict: bool) -> FileResult {
     FileResult { source, functions, unannotated_count }
 }
 
+/// `--inferred`: run the real front end and capability pass on `path` and
+/// list every function and impl method with what the checker charges its
+/// callers. A file that does not check is an error, never a shorter manifest:
+/// a dropped function would hide a widening from `capdiff`.
+fn scan_file_inferred(path: &Path) -> Result<FileResult, String> {
+    let source = path.display().to_string().replace('\\', "/");
+    let entries = kryos_driver::inferred_function_capabilities(path).map_err(|diags| {
+        let first = diags
+            .iter()
+            .find(|d| d.is_error())
+            .map(|d| d.message.clone())
+            .unwrap_or_else(|| "check failed".to_string());
+        format!("kryos manifest: {source} does not check: {first}")
+    })?;
+    let mut functions = BTreeMap::new();
+    let mut unannotated_count = 0usize;
+    for (name, annotated, caps) in entries {
+        if !annotated {
+            unannotated_count += 1;
+        }
+        let mut set = CapabilitySet::empty();
+        for c in &caps {
+            if let Some(cap) = Capability::from_str(c) {
+                set.insert(cap);
+            }
+        }
+        let capabilities = if set.has(Capability::All) { vec!["all".to_string()] } else { caps };
+        functions.insert(name, FnData {
+            entry: FnEntry { capabilities, annotated },
+            cap_set: Some(set),
+        });
+    }
+    Ok(FileResult { source, functions, unannotated_count })
+}
+
 pub fn execute(opts: ManifestOptions) -> Result<(), String> {
     let root = match opts.path.as_deref() {
         Some(p) => PathBuf::from(p),
@@ -217,10 +253,11 @@ pub fn execute(opts: ManifestOptions) -> Result<(), String> {
         .collect();
 
     // Scan all files.
-    let file_results: Vec<FileResult> = files
-        .iter()
-        .map(|p| scan_file(p, opts.strict))
-        .collect();
+    let file_results: Vec<FileResult> = if opts.inferred {
+        files.iter().map(|p| scan_file_inferred(p)).collect::<Result<_, _>>()?
+    } else {
+        files.iter().map(|p| scan_file(p, opts.strict)).collect()
+    };
 
     // Validate format early.
     match opts.format.as_str() {
@@ -250,7 +287,7 @@ pub fn execute(opts: ManifestOptions) -> Result<(), String> {
                 lines.push(format!("{}:", fr.source));
             }
             for (name, fn_data) in &fr.functions {
-                if fn_data.entry.annotated {
+                if fn_data.entry.annotated || opts.inferred {
                     lines.push(format!("fn {}: [{}]", name, fn_data.entry.capabilities.join(", ")));
                 }
             }

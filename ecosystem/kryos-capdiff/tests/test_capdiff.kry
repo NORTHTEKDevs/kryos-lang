@@ -238,6 +238,89 @@ fn test_added_with_no_caps_is_not_dangerous() {
     assert(!has_dangerous_widening(added, dangerous), "added fn with no caps should not be dangerous")
 }
 
+// ---- authority-widening gate (default: any capability) ------------------
+
+@capabilities()
+fn one_fn(name: str, caps: [str]) -> [FnEntry] {
+    let mut entries: [FnEntry] = []
+    entries = push(entries, FnEntry { name: name, caps: caps })
+    return entries
+}
+
+@capabilities()
+fn kind_of(changes: [FnChange], name: str) -> str {
+    for ch in changes {
+        if ch.fn_name == name {
+            return render_kind(ch.kind)
+        }
+    }
+    return "NONE"
+}
+
+@test
+fn widening_any_cap_fails() {
+    let base: [str] = []
+    let head: [str] = ["net:http"]
+    let changes = diff_entries(one_fn("fmt", base), one_fn("fmt", head))
+    let anycap: [str] = []
+    let bad = failing_fns(changes, anycap)
+    assert(len(bad) == 1, "gaining net:http must fail by default, got " + to_string(len(bad)))
+    assert(bad[0] == "fmt", "failing fn should be fmt, got " + bad[0])
+}
+
+@test
+fn added_fn_with_caps_fails() {
+    let empty: [FnEntry] = []
+    let head: [str] = ["fs:read"]
+    let changes = diff_entries(empty, one_fn("load", head))
+    let anycap: [str] = []
+    let bad = failing_fns(changes, anycap)
+    assert(len(bad) == 1, "a new fn with caps must fail, got " + to_string(len(bad)))
+    let pure: [str] = []
+    let quiet = failing_fns(diff_entries(empty, one_fn("p", pure)), anycap)
+    assert(len(quiet) == 0, "a new pure fn must not fail")
+}
+
+@test
+fn subcap_to_coarse_is_widening() {
+    let base: [str] = ["net:http"]
+    let head: [str] = ["net"]
+    let changes = diff_entries(one_fn("f", base), one_fn("f", head))
+    assert(kind_of(changes, "f") == "WIDENED", "net:http -> net should be WIDENED, got " + kind_of(changes, "f"))
+}
+
+@test
+fn coarse_to_subcap_is_narrowing() {
+    let base: [str] = ["net"]
+    let head: [str] = ["net:http"]
+    let changes = diff_entries(one_fn("f", base), one_fn("f", head))
+    assert(kind_of(changes, "f") == "NARROWED", "net -> net:http should be NARROWED, got " + kind_of(changes, "f"))
+    let anycap: [str] = []
+    assert(len(failing_fns(changes, anycap)) == 0, "narrowing must not fail")
+    let iob: [str] = ["io"]
+    let fsh: [str] = ["fs:read", "fs:write"]
+    let same = diff_entries(one_fn("g", iob), one_fn("g", fsh))
+    assert(kind_of(same, "g") == "NARROWED", "io -> fs:read,fs:write should be NARROWED, got " + kind_of(same, "g"))
+    let allb: [str] = ["all"]
+    let anyh: [str] = ["process", "ffi"]
+    assert(len(diff_entries(one_fn("h", allb), one_fn("h", anyh))) == 1, "all -> process,ffi is a change")
+    assert(len(failing_fns(diff_entries(one_fn("h", allb), one_fn("h", anyh)), anycap)) == 0, "all covers everything")
+}
+
+@test
+fn dangerous_flag_restricts() {
+    let base: [str] = []
+    let head: [str] = ["net:http"]
+    let changes = diff_entries(one_fn("fmt", base), one_fn("fmt", head))
+    let proc_only: [str] = ["process"]
+    assert(len(failing_fns(changes, proc_only)) == 0, "--dangerous process ignores a net:http widening")
+    let net: [str] = ["net"]
+    assert(len(failing_fns(changes, net)) == 1, "--dangerous net catches net:http (overlap)")
+    let empty: [FnEntry] = []
+    let added = diff_entries(empty, one_fn("spawner", proc_only))
+    assert(len(failing_fns(added, proc_only)) == 1, "--dangerous process catches an added process fn")
+}
+
 // ---- report / formatting tests ------------------------------------------
 
 @test
@@ -345,5 +428,20 @@ fn main() {
     test_markdown_table_shows_all_change_kinds()
     println("PASS test_markdown_table_shows_all_change_kinds")
 
-    println("19/19 capdiff tests passed")
+    widening_any_cap_fails()
+    println("PASS widening_any_cap_fails")
+
+    added_fn_with_caps_fails()
+    println("PASS added_fn_with_caps_fails")
+
+    subcap_to_coarse_is_widening()
+    println("PASS subcap_to_coarse_is_widening")
+
+    coarse_to_subcap_is_narrowing()
+    println("PASS coarse_to_subcap_is_narrowing")
+
+    dangerous_flag_restricts()
+    println("PASS dangerous_flag_restricts")
+
+    println("24/24 capdiff tests passed")
 }

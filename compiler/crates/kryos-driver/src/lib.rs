@@ -27,7 +27,8 @@ pub use kryos_capabilities::CapabilityMode;
 pub use pipeline::{
     check_file, check_file_with_options, check_file_with_options_full, check_project,
     check_project_with_options, check_source, compile_file, compile_file_with_backend,
-    compile_project, compile_project_with_backend, compile_source, render_diagnostics, Backend,
+    compile_project, compile_project_with_backend, compile_source, inferred_function_capabilities,
+    render_diagnostics, Backend,
     BackendError, CompileResult,
 };
 

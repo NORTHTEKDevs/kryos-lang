@@ -1549,16 +1549,72 @@ pub fn check_file_with_options_full(
     skip_ownership: bool,
     cap_mode: CapabilityMode,
 ) -> (Vec<Diagnostic>, SourceMap) {
+    let (module, receivers, mut diagnostics, source_map) = match check_front_end(path) {
+        Ok(front) => front,
+        Err(stopped) => return stopped,
+    };
+
+    // Ownership (skip for self-host bootstrap)
+    if !skip_ownership {
+        let ownership = analyze_ownership(&module);
+        diagnostics.extend(ownership.errors);
+    }
+
+    // Capabilities in the selected mode (permissive / inferred / strict),
+    // then the project's dependency ceilings (every mode).
+    let cap_diags = check_capabilities_qualified(&module, &receivers, cap_mode);
+    let ceiling = crate::ceilings::dependency_ceiling_diags(&module, &receivers, path, &cap_diags);
+    diagnostics.extend(cap_diags);
+    diagnostics.extend(ceiling);
+
+    (diagnostics, source_map)
+}
+
+/// For `kryos manifest --inferred`: every function and impl method declared in
+/// `path` with what the inferred capability pass charges its callers (an
+/// annotated one's declaration, an unannotated one's inferred set), after
+/// resolving the file's imports and type checking it. `Err` carries the
+/// errors that stopped the analysis.
+#[allow(clippy::type_complexity)]
+pub fn inferred_function_capabilities(
+    path: &Path,
+) -> Result<Vec<(String, bool, Vec<String>)>, Vec<Diagnostic>> {
+    let (module, _receivers, diagnostics, _sm) = check_front_end(path).map_err(|(d, _)| d)?;
+    if diagnostics.iter().any(|d| d.is_error()) {
+        return Err(diagnostics);
+    }
+    let entries = kryos_capabilities::effective_capabilities_in_file(&module, CapabilityMode::Inferred, 0);
+    Ok(entries
+        .into_iter()
+        .map(|(name, annotated, caps)| {
+            let mut names: Vec<String> = caps.iter().map(|c| c.to_string()).collect();
+            names.sort();
+            (name, annotated, names)
+        })
+        .collect())
+}
+
+/// Lex, parse, resolve and merge imports, expand derives, strip cfg and type
+/// check `path`: the shared front of every file check. `Err` is the early
+/// stop (unreadable file, lex or parse failure, unresolvable import), with
+/// what was reported up to it.
+#[allow(clippy::type_complexity)]
+fn check_front_end(
+    path: &Path,
+) -> Result<
+    (kryos_ast::Module, kryos_types::MethodReceivers, Vec<Diagnostic>, SourceMap),
+    (Vec<Diagnostic>, SourceMap),
+> {
     let source = match crate::read_source(path) {
         Ok(s) => s,
         Err(e) => {
-            return (
+            return Err((
                 vec![Diagnostic::error(format!(
                     "failed to read {}: {e}",
                     path.display()
                 ))],
                 SourceMap::default(),
-            );
+            ));
         }
     };
 
@@ -1572,7 +1628,7 @@ pub fn check_file_with_options_full(
     let (tokens, lex_diags) = Lexer::new(&source, file_id).tokenize_with_diagnostics();
     diagnostics.extend(lex_diags);
     if diagnostics.iter().any(|d| d.is_error()) {
-        return (diagnostics, source_map);
+        return Err((diagnostics, source_map));
     }
 
     // Parse
@@ -1580,7 +1636,7 @@ pub fn check_file_with_options_full(
     diagnostics.extend(parse_diags);
     let mut module = match parsed_module {
         Some(module) => module,
-        None => return (diagnostics, source_map),
+        None => return Err((diagnostics, source_map)),
     };
 
     // Resolve imports
@@ -1602,12 +1658,12 @@ pub fn check_file_with_options_full(
         resolve::resolve_imports(&module, path, &mut visited, &mut imported_decls, false)
     {
         diagnostics.extend(import_diags);
-        return (diagnostics, source_map);
+        return Err((diagnostics, source_map));
     }
     let qc = resolve::validate_qualified_calls(&module, &imported_decls);
     if !qc.is_empty() {
         diagnostics.extend(qc);
-        return (diagnostics, source_map);
+        return Err((diagnostics, source_map));
     }
 
     resolve::isolate_builtin_shadows(&mut module, &mut imported_decls);
@@ -1628,20 +1684,7 @@ pub fn check_file_with_options_full(
     diagnostics.extend(receivers.0);
     let receivers = receivers.3;
 
-    // Ownership (skip for self-host bootstrap)
-    if !skip_ownership {
-        let ownership = analyze_ownership(&module);
-        diagnostics.extend(ownership.errors);
-    }
-
-    // Capabilities in the selected mode (permissive / inferred / strict),
-    // then the project's dependency ceilings (every mode).
-    let cap_diags = check_capabilities_qualified(&module, &receivers, cap_mode);
-    let ceiling = crate::ceilings::dependency_ceiling_diags(&module, &receivers, path, &cap_diags);
-    diagnostics.extend(cap_diags);
-    diagnostics.extend(ceiling);
-
-    (diagnostics, source_map)
+    Ok((module, receivers, diagnostics, source_map))
 }
 
 /// Check source code provided as a string, without producing output.

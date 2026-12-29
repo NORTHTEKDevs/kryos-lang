@@ -1,0 +1,27 @@
+struct Probe {
+    key: str
+}
+
+impl Probe {
+    fn read(self: Probe) -> str {
+        return env_get(self.key)
+    }
+
+    fn label(self: Probe) -> str {
+        return "probe"
+    }
+}
+
+fn home() -> str {
+    return env_get("HOME")
+}
+
+fn twice(n: i64) -> i64 {
+    return n * 2
+}
+
+@capabilities(process)
+fn main() {
+    let p: Probe = Probe { key: "PATH" }
+    println(home() + p.read() + p.label() + to_string(twice(2)))
+}

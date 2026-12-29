@@ -460,6 +460,11 @@ enum Commands {
         /// Exit 1 if any function has one of these capabilities (comma-separated).
         #[arg(long, value_delimiter = ',', value_name = "CAP")]
         deny: Vec<String>,
+
+        /// Type-check each file and list every function with the capabilities
+        /// the checker infers for it (unannotated ones included).
+        #[arg(long)]
+        inferred: bool,
     },
 
     /// Run `@bench`-annotated micro-benchmarks
@@ -991,13 +996,14 @@ fn real_main() {
             })
         }
 
-        Commands::Manifest { path, caps: _, format, strict, output, deny } => {
+        Commands::Manifest { path, caps: _, format, strict, output, deny, inferred } => {
             commands::manifest_cmd::execute(commands::manifest_cmd::ManifestOptions {
                 path,
                 format,
                 strict,
                 output,
                 deny,
+                inferred,
             })
         }
 

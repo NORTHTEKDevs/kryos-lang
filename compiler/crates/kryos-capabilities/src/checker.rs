@@ -453,6 +453,71 @@ pub fn effective_function_capabilities(
     out
 }
 
+/// Like [`effective_function_capabilities`], restricted to the functions and
+/// impl methods declared in source file `file_id` of a merged module (imports
+/// included), so a dependency's set is computed with its callees in view. An
+/// impl method is named `Target::method` and charged its per-owner set.
+#[doc(hidden)]
+pub fn effective_capabilities_in_file(
+    module: &Module,
+    mode: CapabilityMode,
+    file_id: u32,
+) -> Vec<(String, bool, CapabilitySet)> {
+    let mut checker = CapabilityChecker::new(mode);
+    checker.check_module(module);
+    let charged = |key: &str, bare: &str| {
+        checker
+            .fn_capabilities
+            .get(key)
+            .or_else(|| checker.fn_capabilities.get(bare))
+            .cloned()
+            .unwrap_or_else(CapabilitySet::empty)
+    };
+    let mut out = Vec::new();
+    for decl in &module.declarations {
+        match decl {
+            Decl::Function {
+                name,
+                annotations,
+                span,
+                ..
+            } if span.file_id == file_id => out.push((
+                name.clone(),
+                CapabilityChecker::has_capabilities_annotation(annotations),
+                charged(name, name),
+            )),
+            Decl::Impl {
+                target,
+                generics,
+                methods,
+                span,
+                ..
+            } if span.file_id == file_id => {
+                let owners = checker.impl_method_ctx(target, generics).qowners;
+                for m in methods {
+                    if let Decl::Function {
+                        name, annotations, ..
+                    } = m
+                    {
+                        let key = owners
+                            .first()
+                            .map(|o| CapabilityChecker::qkey(o, name))
+                            .unwrap_or_else(|| name.clone());
+                        out.push((
+                            format!("{target}::{name}"),
+                            CapabilityChecker::has_capabilities_annotation(annotations),
+                            charged(&key, name),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
 /// Run the capability checking pass over a module.
 ///
 /// Back-compat shim over [`check_capabilities_mode`]: `strict == true` maps to
