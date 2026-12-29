@@ -29,7 +29,9 @@ pub use check::{
     reset_shadowed_builtins, reset_stdlib_fns, type_check, type_check_elaborated,
     type_check_elaborated_receivers, type_check_with_lambda_params, TypeChecker,
 };
-pub use actor_qualify::{check_capabilities_qualified, MethodReceivers};
+pub use actor_qualify::{
+    check_capabilities_qualified, check_dependency_ceilings_qualified, MethodReceivers,
+};
 pub use env::TypeEnv;
 pub use infer::InferenceEngine;
 pub use ty::Type;

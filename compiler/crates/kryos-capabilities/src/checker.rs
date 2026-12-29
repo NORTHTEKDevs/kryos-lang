@@ -191,6 +191,138 @@ pub fn check_capabilities_mode(module: &Module, mode: CapabilityMode) -> Vec<Dia
     diags
 }
 
+/// One dependency's capability ceiling (`[dependencies.caps]` in kryos.toml):
+/// the most authority any code in `file_ids` may need.
+#[derive(Debug, Clone)]
+pub struct DepCeiling {
+    pub name: String,
+    pub file_ids: HashSet<u32>,
+    pub caps: CapabilitySet,
+}
+
+/// E0510 for every place a capped dependency needs more than its ceiling.
+///
+/// A second run of the checker, independent of the project's mode: every
+/// function, method, trait method and actor declared in a capped file is
+/// checked as if annotated `@capabilities(<ceiling>)` (its own annotation
+/// must fit inside the ceiling), and the file's top-level `let` initializers
+/// against the ceiling. Only errors inside capped files are reported; the
+/// root program's diagnostics belong to the normal pass.
+pub fn check_dependency_ceilings(module: &Module, ceilings: &[DepCeiling]) -> Vec<Diagnostic> {
+    if ceilings.is_empty() {
+        return Vec::new();
+    }
+    let owner = |file_id: u32| ceilings.iter().find(|c| c.file_ids.contains(&file_id));
+    let mut out = Vec::new();
+    let mut capped = module.clone();
+    impose_ceilings(&mut capped.declarations, &owner, &mut out);
+    let mut checker = CapabilityChecker::new(CapabilityMode::Inferred);
+    for c in ceilings {
+        for id in &c.file_ids {
+            checker.file_ceilings.insert(*id, c.caps.clone());
+        }
+    }
+    checker.check_module(&capped);
+    for d in checker.diagnostics.into_iter().filter(|d| d.is_error()) {
+        let capability_error = !d.missing_caps().is_empty()
+            || d.code.as_deref().is_some_and(|c| ("E0501"..="E0507").contains(&c));
+        let Some(at) = d.labels.iter().find(|l| l.is_primary).map(|l| l.span) else { continue };
+        let (true, Some(c)) = (capability_error, owner(at.file_id)) else { continue };
+        let missing = d.missing_caps().to_vec();
+        out.push(ceiling_diagnostic(c, d.message.clone(), d.labels.clone(), d.notes.clone(), missing));
+    }
+    out
+}
+
+fn cap_names(caps: &CapabilitySet) -> Vec<String> {
+    let mut v: Vec<String> = caps.iter().map(|c| c.to_string()).collect();
+    v.sort();
+    v
+}
+
+fn ceiling_diagnostic(
+    c: &DepCeiling,
+    what: String,
+    labels: Vec<kryos_errors::Label>,
+    mut notes: Vec<String>,
+    missing: Vec<String>,
+) -> Diagnostic {
+    notes.push(format!(
+        "kryos.toml `[dependencies.caps]` allows `{}` only [{}]",
+        c.name,
+        cap_names(&c.caps).join(", ")
+    ));
+    let mut d = Diagnostic::error(format!(
+        "dependency `{}` exceeds its capability ceiling: {what}",
+        c.name
+    ))
+    .with_code(kryos_errors::codes::E0510)
+    .with_caps(Vec::new(), missing);
+    d.labels = labels;
+    d.notes = notes;
+    d.extra_mut().fixes.push(kryos_errors::Fix {
+        message: format!(
+            "do not edit the dependency: pin a version that fits, remove `{}`, or raise its ceiling in kryos.toml only if you trust the new authority",
+            c.name
+        ),
+        span: None,
+        replacement: None,
+    });
+    d
+}
+
+/// Give every function, method, trait method and actor of a capped file the
+/// ceiling as its annotation. An own annotation beyond the ceiling is E0510
+/// at the annotation and is replaced by the ceiling, so its body is still
+/// held to the ceiling.
+fn impose_ceilings<'c>(
+    decls: &mut [Decl],
+    owner: &dyn Fn(u32) -> Option<&'c DepCeiling>,
+    out: &mut Vec<Diagnostic>,
+) {
+    for d in decls {
+        let (annotations, span) = match d {
+            Decl::Function { annotations, span, .. } | Decl::Actor { annotations, span, .. } => {
+                (annotations, *span)
+            }
+            Decl::Impl { methods, .. } | Decl::Trait { methods, .. } => {
+                impose_ceilings(methods, owner, out);
+                continue;
+            }
+            _ => continue,
+        };
+        let Some(c) = owner(span.file_id) else { continue };
+        let ceiling = Annotation {
+            name: "capabilities".to_string(),
+            args: cap_names(&c.caps),
+            span,
+        };
+        match annotations.iter().position(|a| a.name == "capabilities") {
+            Some(i) => {
+                let declared = CapabilitySet::from_annotations(&annotations[i..=i]);
+                if !declared.is_subset_of(&c.caps) {
+                    let excess: Vec<String> =
+                        declared.excess_over(&c.caps).iter().map(|x| x.to_string()).collect();
+                    let at = annotations[i].span;
+                    out.push(ceiling_diagnostic(
+                        c,
+                        format!("it declares `@capabilities({})`", annotations[i].args.join(", ")),
+                        vec![kryos_errors::Label {
+                            span: at,
+                            message: format!("declares {}", excess.join(", ")),
+                            is_primary: true,
+                        }],
+                        Vec::new(),
+                        excess,
+                    ));
+                    annotations[i] = ceiling;
+                }
+            }
+            None => annotations.push(ceiling),
+        }
+    }
+}
+
 /// A function or actor whose `@capabilities(..)` governs the code in `span`.
 struct CapOwner<'a> {
     span: Span,
@@ -1072,6 +1204,10 @@ struct CapabilityChecker {
     /// each *unannotated* function's inferred set, so a caller is checked
     /// against what its callee transitively requires.
     fn_capabilities: HashMap<String, CapabilitySet>,
+    /// Dependency ceilings by file id ([`check_dependency_ceilings`] only): a
+    /// top-level `let` initializer in such a file is checked against its
+    /// dependency's ceiling instead of `main`'s declaration.
+    file_ceilings: HashMap<u32, CapabilitySet>,
     /// Every function name declared in an `extern { ... }` block anywhere in
     /// the module. Calls to these are the raw FFI surface: a `kryos_*` name
     /// maps to the same semantic capability as its builtin (e.g.
@@ -1401,6 +1537,7 @@ impl CapabilityChecker {
             container_path_depth: std::cell::Cell::new(0),
             diagnostics: Vec::new(),
             fn_capabilities: HashMap::new(),
+            file_ceilings: HashMap::new(),
             extern_fns: std::collections::HashSet::new(),
             pointer_externs: std::collections::HashSet::new(),
             externs_with_params: std::collections::HashSet::new(),
@@ -7745,6 +7882,17 @@ impl CapabilityChecker {
                         }
                     }
                 }
+            }
+            Decl::Const { value, span, .. } if self.file_ceilings.contains_key(&span.file_id) => {
+                // A capped dependency's initializer answers to the ceiling,
+                // not to the root program's `main` (check_dependency_ceilings).
+                let ceiling = self.file_ceilings[&span.file_id].clone();
+                self.scope_stack.push(CapabilityScope {
+                    capabilities: ceiling,
+                    annotated: true,
+                });
+                self.check_expr(value);
+                self.scope_stack.pop();
             }
             Decl::Const { value, .. } => {
                 // A top-level `let`/`let mut` initializer (Decl::Const) runs

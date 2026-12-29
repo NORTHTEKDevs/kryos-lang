@@ -593,6 +593,7 @@ fn compile_file_impl(
         config,
         backend,
         cache_entry.as_ref(),
+        Some(path),
     );
     if let Some(entry) = &cache_entry {
         try_cache_store(entry, config, &result);
@@ -603,7 +604,9 @@ fn compile_file_impl(
 /// Internal: run the analysis + codegen pipeline on an already-parsed module.
 ///
 /// This is the shared tail of both `compile_source_impl` (no imports) and
-/// `compile_file_impl` (with imports merged).
+/// `compile_file_impl` (with imports merged). `entry` is the file the module
+/// was compiled from, when there is one: its project's dependency ceilings
+/// apply.
 fn compile_module_impl(
     module: kryos_ast::Module,
     mut diagnostics: Vec<Diagnostic>,
@@ -611,6 +614,7 @@ fn compile_module_impl(
     config: &BuildConfig,
     backend: Option<&dyn Backend>,
     cache: Option<&CacheEntry>,
+    entry: Option<&Path>,
 ) -> CompileResult {
     // 4b. Expand @derive(...) annotations into concrete decls (e.g. add @copy
     //     for derive(Copy), synthesise inherent Debug methods, etc.) before
@@ -665,7 +669,11 @@ fn compile_module_impl(
     } else {
         config.capability_mode
     };
-    let cap_diags = check_capabilities_qualified(&module, &receivers, cap_mode);
+    let mut cap_diags = check_capabilities_qualified(&module, &receivers, cap_mode);
+    if let Some(entry) = entry {
+        let ceiling = crate::ceilings::dependency_ceiling_diags(&module, &receivers, entry, &cap_diags);
+        cap_diags.extend(ceiling);
+    }
     let has_cap_errors = cap_diags.iter().any(|d| d.is_error());
     diagnostics.extend(cap_diags);
 
@@ -1046,7 +1054,7 @@ fn compile_source_impl(
 
     // Note: compile_source does not support `use` imports (no file path context).
     // For file-based compilation with import support, use compile_file_with_backend.
-    compile_module_impl(module, diagnostics, source_map, config, backend, None)
+    compile_module_impl(module, diagnostics, source_map, config, backend, None, None)
 }
 
 /// Codegen + linking stage, extracted for reuse.
@@ -1626,8 +1634,12 @@ pub fn check_file_with_options_full(
         diagnostics.extend(ownership.errors);
     }
 
-    // Capabilities in the selected mode (permissive / inferred / strict).
-    diagnostics.extend(check_capabilities_qualified(&module, &receivers, cap_mode));
+    // Capabilities in the selected mode (permissive / inferred / strict),
+    // then the project's dependency ceilings (every mode).
+    let cap_diags = check_capabilities_qualified(&module, &receivers, cap_mode);
+    let ceiling = crate::ceilings::dependency_ceiling_diags(&module, &receivers, path, &cap_diags);
+    diagnostics.extend(cap_diags);
+    diagnostics.extend(ceiling);
 
     (diagnostics, source_map)
 }

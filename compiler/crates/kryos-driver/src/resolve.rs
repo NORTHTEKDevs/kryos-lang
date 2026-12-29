@@ -199,6 +199,12 @@ fn resolved_leaf_case_mismatch(resolved: &Path, segments: &[String]) -> Option<S
         return None;
     }
     let leaf = &comps[n - 1];
+    // `use pkg` reaching a dependency's `src/lib.kry` through its
+    // `.kryos/deps/pkg.redirect`: the leaf is named for its role, not the
+    // module (only that branch yields `lib.kry` for a request not named lib).
+    if leaf == "lib.kry" && segments.len() == 1 && !last.eq_ignore_ascii_case("lib") {
+        return None;
+    }
     // A directory module resolves to `<name>/mod.kry`; the module leaf is the
     // directory name one component up. A file module is `<name>.kry`.
     let (actual_leaf, requested_ok) = if leaf.eq_ignore_ascii_case("mod.kry") {
@@ -292,45 +298,25 @@ fn resolve_module_path_inner(
         loop {
             let redirect = ancestor.join(".kryos").join("deps").join(format!("{pkg}.redirect"));
             if redirect.is_file() {
-                if let Ok(content) = crate::read_source(&redirect) {
-                    // Parse simple `path = "..."` line.
-                    for line in content.lines() {
-                        let line = line.trim();
-                        if let Some(rest) = line.strip_prefix("path") {
-                            let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '=');
-                            let rest = rest.trim();
-                            let dep_path = rest.trim_matches('"');
-                            // Resolve relative paths against the redirect's directory
-                            // (which is `<project>/.kryos/deps/`). Path entries are
-                            // typically relative to the project root, so canonicalize
-                            // through that.
-                            let project_root = ancestor.clone();
-                            let dep_root = if Path::new(dep_path).is_absolute() {
-                                PathBuf::from(dep_path)
-                            } else {
-                                project_root.join(dep_path)
-                            };
-                            let dep_src = dep_root.join("src");
-                            // `use pkg` → src/lib.kry or src/<pkg>.kry
-                            if segments.len() == 1 {
-                                let lib = dep_src.join("lib.kry");
-                                search_paths.push(lib.clone());
-                                if lib.is_file() { return Ok(lib); }
-                                let named = dep_src.join(format!("{pkg}.kry"));
-                                search_paths.push(named.clone());
-                                if named.is_file() { return Ok(named); }
-                            } else {
-                                // `use pkg::a::b` → src/a/b.kry or src/a/b/mod.kry
-                                let sub: PathBuf = segments[1..].iter().collect();
-                                let f = dep_src.join(&sub).with_extension("kry");
-                                search_paths.push(f.clone());
-                                if f.is_file() { return Ok(f); }
-                                let d = dep_src.join(&sub).join("mod.kry");
-                                search_paths.push(d.clone());
-                                if d.is_file() { return Ok(d); }
-                            }
-                            break;
-                        }
+                if let Some(dep_root) = redirect_dep_root(&redirect, &ancestor) {
+                    let dep_src = dep_root.join("src");
+                    // `use pkg` → src/lib.kry or src/<pkg>.kry
+                    if segments.len() == 1 {
+                        let lib = dep_src.join("lib.kry");
+                        search_paths.push(lib.clone());
+                        if lib.is_file() { return Ok(lib); }
+                        let named = dep_src.join(format!("{pkg}.kry"));
+                        search_paths.push(named.clone());
+                        if named.is_file() { return Ok(named); }
+                    } else {
+                        // `use pkg::a::b` → src/a/b.kry or src/a/b/mod.kry
+                        let sub: PathBuf = segments[1..].iter().collect();
+                        let f = dep_src.join(&sub).with_extension("kry");
+                        search_paths.push(f.clone());
+                        if f.is_file() { return Ok(f); }
+                        let d = dep_src.join(&sub).join("mod.kry");
+                        search_paths.push(d.clone());
+                        if d.is_file() { return Ok(d); }
                     }
                 }
                 break;
@@ -439,6 +425,25 @@ thread_local! {
 /// File ids of imported modules start here, clear of the ids a compilation's own `SourceMap`
 /// hands out (0 for the file being compiled) and of the checker's export tags (the top bits).
 pub const MODULE_FILE_ID_BASE: u32 = 1 << 20;
+
+/// Every imported module file read on this thread, canonical path and file id.
+pub fn module_file_paths() -> Vec<(PathBuf, u32)> {
+    MODULE_FILE_IDS.with(|m| m.borrow().iter().map(|(p, id)| (p.clone(), *id)).collect())
+}
+
+/// The dependency root a `.kryos/deps/<name>.redirect` names (its
+/// `path = "<dir>"` line), relative paths taken from `project_root`.
+pub fn redirect_dep_root(redirect: &Path, project_root: &Path) -> Option<PathBuf> {
+    let content = crate::read_source(redirect).ok()?;
+    let line = content.lines().map(str::trim).find(|l| l.starts_with("path"))?;
+    let rest = line["path".len()..].trim_start_matches(|c: char| c.is_whitespace() || c == '=');
+    let dep_path = rest.trim().trim_matches('"');
+    Some(if Path::new(dep_path).is_absolute() {
+        PathBuf::from(dep_path)
+    } else {
+        project_root.join(dep_path)
+    })
+}
 
 fn module_file_id(path: &Path) -> u32 {
     let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());

@@ -1,4 +1,4 @@
-//! Kryos compiler driver — orchestrates the full compilation pipeline.
+//! Kryos compiler driver - orchestrates the full compilation pipeline.
 //!
 //! This crate ties together lexing, parsing, type checking, ownership analysis,
 //! capability checking, MIR lowering, and code generation into a single
@@ -15,6 +15,7 @@
 //! built without pulling in Cranelift or LLVM.
 
 pub mod build_cache;
+mod ceilings;
 pub mod config;
 pub mod pipeline;
 pub mod resolve;
