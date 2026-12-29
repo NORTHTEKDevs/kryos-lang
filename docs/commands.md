@@ -67,6 +67,7 @@ Every `kryos` subcommand at a glance. For full options, run `kryos <command> --h
 | `kryos doctor [--verbose]` | Diagnose toolchain installation (linker, rt-libs, env, optional tools) |
 | `kryos watch <file> [--interval=N] [--run=run|check]` | Mtime-poll watch + auto-rerun on change |
 | `kryos version` | Detailed version + build info |
+| `kryos manifest --caps [--inferred] [path]` | Per-function capability manifest (`kryos-manifest-v1` JSON, or `--format pretty`). `--inferred` type-checks each file and lists every function and impl method with the capabilities the checker infers, unannotated ones included (a file that does not check is an error); diff two with `ecosystem/kryos-capdiff`, which exits 1 when authority is added. `--deny cap,..` exits 1 if any function holds one |
 
 ## Machine-readable diagnostics
 

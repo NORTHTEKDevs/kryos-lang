@@ -113,10 +113,30 @@ pub(crate) fn dependency_ceiling_diags(
         .filter_map(primary)
         .map(|s| (s.file_id, s.start, s.end))
         .collect();
+    let project_canon = fs::canonicalize(&project).unwrap_or(project);
     out.extend(
         kryos_types::check_dependency_ceilings_qualified(module, receivers, &ceilings)
             .into_iter()
-            .filter(|d| primary(d).is_none_or(|s| !seen.contains(&(s.file_id, s.start, s.end)))),
+            .filter(|d| primary(d).is_none_or(|s| !seen.contains(&(s.file_id, s.start, s.end))))
+            .map(|mut d| {
+                if let Some(at) = primary(&d).and_then(|s| locate(&files, &project_canon, s)) {
+                    d.notes.insert(0, format!("in {at}"));
+                }
+                d
+            }),
     );
     out
+}
+
+/// `<file>:<line>:<col>` (1-based, the file relative to the project) of a span
+/// in an imported file. The diagnostic renderer's source map holds only the
+/// entry file, so without this a dependency violation would carry no location.
+fn locate(files: &[(PathBuf, u32)], project: &Path, span: kryos_errors::Span) -> Option<String> {
+    let (path, _) = files.iter().find(|(_, id)| *id == span.file_id)?;
+    let source = fs::read_to_string(path).ok()?;
+    let before = source.get(..span.start as usize)?;
+    let line = before.matches('\n').count() + 1;
+    let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+    let shown = path.strip_prefix(project).unwrap_or(path);
+    Some(format!("{}:{line}:{col}", shown.display().to_string().replace('\\', "/")))
 }

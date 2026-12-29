@@ -1,0 +1,34 @@
+/// Title-case a heading: the first letter of each word upper case.
+pub fn title(s: str) -> str {
+    let words = split_words(s)
+    let mut out = ""
+    for w in words {
+        if len(out) > 0 {
+            out = out + " "
+        }
+        out = out + to_upper(substr(w, 0, 1)) + substr(w, 1, len(w))
+    }
+    return out
+}
+
+fn split_words(s: str) -> [str] {
+    let mut words: [str] = []
+    let mut cur = ""
+    let mut i = 0
+    while i < len(s) {
+        let c = substr(s, i, i + 1)
+        if c == " " {
+            if len(cur) > 0 {
+                words = push(words, cur)
+            }
+            cur = ""
+        } else {
+            cur = cur + c
+        }
+        i = i + 1
+    }
+    if len(cur) > 0 {
+        words = push(words, cur)
+    }
+    return words
+}

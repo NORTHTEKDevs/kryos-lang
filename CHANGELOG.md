@@ -8,6 +8,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Dependency capability ceilings: `[dependencies.caps]` in `kryos.toml`
+  (`textfmt = []`, `http-router = ["net:http"]`) holds every function,
+  method, actor handler, closure and initializer in that dependency's files
+  to the listed capabilities, annotated or not, in every capability mode.
+  Code that needs more is the new error E0510 in `check`, `build` and `run`,
+  with a note naming the dependency file and line. A malformed ceiling (an
+  unknown or non-lowercase name, a non-array value, an undeclared
+  dependency) is a `kryos.toml` error. `docs/10-capabilities.md`
+  ("Dependency ceilings"); demo `examples/demos/supply-chain/`; gate
+  `tests/dep_ceiling_gate.sh`.
+- `kryos manifest --caps --inferred` type-checks each file and lists every
+  function and impl method with the capabilities the checker infers for it,
+  unannotated ones included; a file that does not check is an error.
 - `kryos check`, `build` and `run` take `--message-format=json` (or
   `--json`): diagnostics go to stdout as one JSON object per line (schema 1:
   `code`, `level`, `message`, `rule`, `explain`, `span`, `labels`, `notes`,
@@ -35,6 +48,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `kryos-capdiff` fails (exit 1) on any authority a function gains, a
+  WIDENED function or an ADDED one with capabilities, instead of only on
+  `ffi` / `process`; `--dangerous a,b` restricts it to those. Capabilities
+  compare by the compiler's model (`net` covers `net:http`, `io` = `fs`,
+  `all` covers everything), so `net` -> `net:http` is NARROWED.
 - Under `KRYOS_FREE_DIAG` or `KRYOS_ALLOC_STATS` the runtime tracks live
   `alloc()` blocks: a second `free_bytes` of one is counted (the raw `live`
   goes negative) and reported as `raw DOUBLE-FREE` instead of being handed to

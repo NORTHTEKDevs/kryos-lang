@@ -820,6 +820,56 @@ fn transform(xs: [i64]) -> [i64] {
 }
 ```
 
+## Dependency ceilings
+
+A program's own `@capabilities` say what `main` may do; they do not say what
+each library it imports may do with that authority. In the default mode an
+unannotated dependency function is inferred, so a dependency update that
+starts reading `env_get("AWS_SECRET_ACCESS_KEY")` compiles cleanly inside an
+app whose `main` holds `process`. A ceiling in `kryos.toml` closes that:
+
+```toml
+[dependencies]
+textfmt = { path = "vendor/textfmt" }
+http-router = "^1.0.0"
+
+[dependencies.caps]
+textfmt = []                 # no authority at all
+http-router = ["net:http"]   # HTTP only: no raw sockets, files or processes
+```
+
+Every function, impl method, trait default method, actor handler, closure
+and top-level initializer in the dependency's source files is held to its
+ceiling, annotated or not, in all three capability modes. A body that needs
+more, or an own `@capabilities(..)` wider than the ceiling, is
+[E0510](error-codes.md#e0510----dependency-exceeds-its-kryostoml-capability-ceiling),
+and `check`, `build` and `run` all refuse the program. The usual model
+applies: a coarse ceiling (`net`, `fs`/`io`) allows its sub-capabilities,
+`all` allows everything, and a sub-capability does not allow its siblings
+(`net:http` rejects `tcp_connect`). The `std::net` HTTP helpers declare
+coarse `net`, so a dependency calling `http_get` needs a `net` ceiling.
+
+A dependency without an entry has no ceiling. A dependency's own
+dependencies are not capped by its entry; give each one its own. Ceiling
+names must be the lowercase capability names; an unknown name, a value that
+is not an array of strings, or a ceiling for a dependency not listed under
+`[dependencies]` is a `kryos.toml` error, never a silent "no ceiling".
+
+To review what an update adds before raising a ceiling, diff the inferred
+manifests of the two versions with `kryos-capdiff`:
+
+<!-- docs-example: skip -->
+```bash
+kryos manifest --caps --inferred -o old.json vendor/textfmt/src/lib.kry
+# ... update the dependency ...
+kryos manifest --caps --inferred -o new.json vendor/textfmt/src/lib.kry
+kryos run ecosystem/kryos-capdiff -- old.json new.json   # exit 1: authority added
+```
+
+`examples/demos/supply-chain/` walks through a compromised update rejected
+this way (`tests/dep_ceiling_gate.sh` pins it). The language server does not
+apply ceilings yet; `kryos check` does.
+
 ## Why This Matters
 
 Most security vulnerabilities come from code doing something it was never intended to do. A logging library that makes network calls. A template engine that reads arbitrary files. A math utility that spawns processes.

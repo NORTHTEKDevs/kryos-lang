@@ -247,6 +247,9 @@ fn ceiling_diagnostic(
     mut notes: Vec<String>,
     missing: Vec<String>,
 ) -> Diagnostic {
+    // Annotating the dependency's function cannot help: the ceiling caps the
+    // annotation too.
+    notes.retain(|n| !n.contains("add `@capabilities"));
     notes.push(format!(
         "kryos.toml `[dependencies.caps]` allows `{}` only [{}]",
         c.name,

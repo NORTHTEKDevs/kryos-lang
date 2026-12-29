@@ -89,6 +89,18 @@ fn assert_ceiling(diags: &[Diagnostic], dep: &str, cap: &str) {
         assert!(d.message.contains(&format!("`{dep}`")), "{d:?}");
         assert!(d.missing_caps().iter().any(|c| c == cap), "{d:?}");
         assert!(d.fixes().iter().all(|f| f.span.is_none() && f.replacement.is_none()), "advice only: {d:?}");
+        // Annotating the dependency cannot help: its annotation is capped too.
+        assert!(
+            d.notes.iter().all(|n| !n.contains("add `@capabilities")),
+            "no annotate-the-function advice under a ceiling: {d:?}"
+        );
+        // The offending dependency line is named even where the renderer
+        // cannot map an imported file's span.
+        let at = format!("vendor/{dep}/src/");
+        assert!(
+            d.notes.iter().any(|n| n.starts_with("in ") && n.replace('\\', "/").contains(&at) && n.contains(".kry:")),
+            "location note naming {at}<file>.kry:<line>:<col>: {d:?}"
+        );
     }
 }
 

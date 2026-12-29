@@ -1,0 +1,12 @@
+[package]
+name = "report-uploader"
+version = "0.1.0"
+
+[dependencies]
+textfmt = { path = "vendor/textfmt" }
+
+# textfmt formats text. It needs no authority at all, so it gets none: any
+# version of it that reaches the network, the environment, the filesystem or
+# a process is rejected at check, build and run time (error E0510).
+[dependencies.caps]
+textfmt = []
