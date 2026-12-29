@@ -1,0 +1,12 @@
+// A deliberate double free, for tests/fuzz/memdiff_selftest.sh only: one
+// raw `alloc` block handed to `free_bytes` twice. run_memdiff.py must call
+// this `overfree` on every native leg. (The heap string makes the runtime
+// print its [memstats] line, which the driver requires.)
+@capabilities(ffi)
+fn main() {
+    let p = alloc(64)
+    free_bytes(p, 64)
+    free_bytes(p, 64)
+    let msg = "freed " + to_string(2) + " times"
+    println(msg)
+}
