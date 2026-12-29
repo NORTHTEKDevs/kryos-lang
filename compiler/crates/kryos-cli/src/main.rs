@@ -1077,6 +1077,9 @@ fn real_main() {
     };
 
     if let Err(e) = result {
+        // A JSON stream ends with a summary even when the command failed
+        // before compiling (no such file, no kryos.toml).
+        commands::finish_json_stream_with_error(&e);
         eprintln!("error: {e}");
         std::process::exit(1);
     }

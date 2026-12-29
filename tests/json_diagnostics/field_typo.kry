@@ -1,0 +1,7 @@
+struct P { name: str }
+
+fn main() {
+    let name: str = "local"
+    let p = P { name: "field" }
+    println(p.nme)
+}

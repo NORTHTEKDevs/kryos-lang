@@ -102,6 +102,28 @@ elif case == "same_diags":
     od = [o for o in other if o.get("type") == "diagnostic"]
     if [(d["code"], d["span"]) for d in od] != [(d["code"], d["span"]) for d in diags]:
         fail(f"diagnostics differ from {extra[0]}")
+elif case == "apply_fix":
+    # extra: <source> <out> <code-prefix>. Apply the first edit of the first
+    # diagnostic with that code; it must have one.
+    d = next((d for d in diags if (d["code"] or "").startswith(extra[2])), None)
+    edits = [f for f in (d or {}).get("suggested_fixes", []) if f["span"] and f["replacement"] is not None]
+    if not edits:
+        fail(f"no edit for {extra[2]}")
+    src = open(extra[0], encoding="utf-8", newline="").read().encode("utf-8")
+    sp = edits[0]["span"]
+    out = src[: sp["byte_start"]] + edits[0]["replacement"].encode() + src[sp["byte_end"]:]
+    open(extra[1], "wb").write(out)
+elif case == "no_edit":
+    # extra: <code>. That diagnostic exists and offers no mechanical edit,
+    # and inferred_caps never contains `all`.
+    d = one(extra[0])
+    if any(f["replacement"] is not None for f in d["suggested_fixes"]):
+        fail(f"unexpected edit {d['suggested_fixes']}")
+    if "all" in d["inferred_caps"]:
+        fail(f"inferred_caps contains all: {d['inferred_caps']}")
+elif case == "early_err":
+    if rc == 0 or summary["success"] or summary["errors"] != 1 or len(diags) != 1:
+        fail(f"rc={rc} summary={summary} diags={len(diags)}")
 else:
     fail("unknown case")
 print(f"ok {case}")

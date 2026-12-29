@@ -502,6 +502,67 @@ fn did_you_mean(note: &str) -> Option<&str> {
     Some(&after[..after.find('`')?])
 }
 
+/// The source text a span covers, when it lies in a file of the map.
+fn span_text(sm: &SourceMap, span: Span) -> Option<&str> {
+    let file = sm.get_file(span.file_id)?;
+    file.source.get(span.start as usize..span.end as usize)
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// The part of `span` that is the misspelled name a did-you-mean note
+/// corrects: the last whole-identifier occurrence, inside the span's text, of
+/// a backticked word of the message (other than the suggestion). A label
+/// often covers more than the name (`p.nme`, `p.gret()`), and replacing all
+/// of it would drop the receiver. `None` when the name is not in the span.
+fn narrow_to_name(sm: &SourceMap, span: Span, message: &str, suggestion: &str) -> Option<Span> {
+    let text = span_text(sm, span)?;
+    let bytes = text.as_bytes();
+    for word in message.split('`').skip(1).step_by(2) {
+        if word == suggestion || word.is_empty() || !word.bytes().all(is_ident_byte) {
+            continue;
+        }
+        let hit = text.rmatch_indices(word).map(|(i, _)| i).find(|&i| {
+            let end = i + word.len();
+            (i == 0 || !is_ident_byte(bytes[i - 1])) && (end == bytes.len() || !is_ident_byte(bytes[end]))
+        });
+        if let Some(i) = hit {
+            let start = span.start + i as u32;
+            return Some(Span::new(span.file_id, start, start + word.len() as u32));
+        }
+    }
+    None
+}
+
+/// An `@capabilities(..)` insertion belongs before the declaration's
+/// modifiers: declaration spans start at `fn` / `actor`, after `pub` and
+/// `async`, and an annotation between a modifier and its keyword does not
+/// parse.
+fn before_modifiers(sm: &SourceMap, at: Span) -> Span {
+    let Some(file) = sm.get_file(at.file_id) else {
+        return at;
+    };
+    let bytes = file.source.as_bytes();
+    let mut i = (at.start as usize).min(bytes.len());
+    loop {
+        let mut j = i;
+        while j > 0 && (bytes[j - 1] == b' ' || bytes[j - 1] == b'\t') {
+            j -= 1;
+        }
+        let mut w = j;
+        while w > 0 && is_ident_byte(bytes[w - 1]) {
+            w -= 1;
+        }
+        match &file.source[w..j] {
+            "pub" | "async" if j > w => i = w,
+            _ => break,
+        }
+    }
+    Span::new(at.file_id, i as u32, i as u32)
+}
+
 /// One diagnostic as a `--message-format=json` object (one line when printed
 /// with `to_string`).
 pub fn diagnostic_json(diag: &Diagnostic, sm: &SourceMap) -> serde_json::Value {
@@ -535,13 +596,20 @@ pub fn diagnostic_json(diag: &Diagnostic, sm: &SourceMap) -> serde_json::Value {
         })
         .collect();
     let mut fixes: Vec<Fix> = diag.fixes().to_vec();
+    for f in &mut fixes {
+        let insertion = f.span.is_some_and(|s| s.start == s.end);
+        if insertion && f.replacement.as_deref().is_some_and(|r| r.starts_with("@capabilities(")) {
+            f.span = f.span.map(|s| before_modifiers(sm, s));
+        }
+    }
     for note in &diag.notes {
         if let Some(name) = did_you_mean(note) {
             if !fixes.iter().any(|f| f.replacement.as_deref() == Some(name)) {
+                let span = primary.and_then(|p| narrow_to_name(sm, p, &diag.message, name));
                 fixes.push(Fix {
                     message: format!("replace with `{name}`"),
-                    span: primary,
-                    replacement: Some(name.to_string()),
+                    span,
+                    replacement: span.map(|_| name.to_string()),
                 });
             }
         }
@@ -549,10 +617,14 @@ pub fn diagnostic_json(diag: &Diagnostic, sm: &SourceMap) -> serde_json::Value {
     let fixes: Vec<serde_json::Value> = fixes
         .iter()
         .map(|f| {
+            // An edit is only an edit where it can be located; otherwise the
+            // fix is advice.
+            let span = f.span.map_or(serde_json::Value::Null, |s| span_json(s, sm));
+            let replacement = if span.is_null() { None } else { f.replacement.clone() };
             serde_json::json!({
                 "message": unshadow(&f.message),
-                "span": f.span.map_or(serde_json::Value::Null, |s| span_json(s, sm)),
-                "replacement": f.replacement,
+                "span": span,
+                "replacement": replacement,
             })
         })
         .collect();
@@ -718,6 +790,79 @@ mod json_tests {
         let v = diagnostic_json(&d, &sm);
         assert_eq!(v["message"], "call to `len` failed");
         assert_eq!(v["notes"][0], "see `len`");
+    }
+
+    fn fix_of(v: &serde_json::Value) -> (serde_json::Value, serde_json::Value) {
+        let f = &v["suggested_fixes"][0];
+        (f["span"].clone(), f["replacement"].clone())
+    }
+
+    #[test]
+    fn did_you_mean_fix_narrows_to_the_misspelled_field() {
+        // `p.nme`: the label covers the whole access, the edit only `nme`.
+        let src = "fn main() {\n    println(p.nme)\n}\n";
+        let sm = sm_with(src);
+        let start = src.find("p.nme").unwrap() as u32;
+        let d = Diagnostic::error("no field `nme` on type `P`")
+            .with_label(Span::new(0, start, start + 5), "here")
+            .with_note("did you mean `name`?");
+        let (span, rep) = fix_of(&diagnostic_json(&d, &sm));
+        assert_eq!(rep, "name");
+        assert_eq!(span["byte_start"], start + 2);
+        assert_eq!(span["byte_end"], start + 5);
+    }
+
+    #[test]
+    fn did_you_mean_fix_keeps_the_receiver_and_call_of_a_method() {
+        let src = "fn main() {\n    println(p.gret())\n}\n";
+        let sm = sm_with(src);
+        let start = src.find("p.gret()").unwrap() as u32;
+        let d = Diagnostic::error("no method `gret` found for type `P`")
+            .with_label(Span::new(0, start, start + 8), "here")
+            .with_note("did you mean `greet`?");
+        let (span, rep) = fix_of(&diagnostic_json(&d, &sm));
+        assert_eq!(rep, "greet");
+        assert_eq!(span["byte_start"], start + 2);
+        assert_eq!(span["byte_end"], start + 6);
+    }
+
+    #[test]
+    fn did_you_mean_without_the_name_in_the_span_is_advice_only() {
+        let src = "use std::string::{upper}\n";
+        let sm = sm_with(src);
+        let d = Diagnostic::error("module `std::string` has no export `upper`")
+            .with_label(Span::new(0, 0, 3), "here")
+            .with_note("did you mean `to_upper`?");
+        let (span, rep) = fix_of(&diagnostic_json(&d, &sm));
+        assert!(span.is_null() && rep.is_null(), "{span} {rep}");
+    }
+
+    #[test]
+    fn capability_insertion_moves_before_pub_and_async() {
+        let src = "pub async fn load() -> str {\n    return \"\"\n}\n";
+        let sm = sm_with(src);
+        let at = src.find("fn load").unwrap() as u32;
+        let d = Diagnostic::error("needs fs:read").with_fix(Fix {
+            message: "add".into(),
+            span: Some(Span::new(0, at, at)),
+            replacement: Some("@capabilities(fs:read) ".into()),
+        });
+        let (span, rep) = fix_of(&diagnostic_json(&d, &sm));
+        assert_eq!(rep, "@capabilities(fs:read) ");
+        assert_eq!(span["byte_start"], 0);
+        assert_eq!(span["byte_end"], 0);
+    }
+
+    #[test]
+    fn fix_whose_span_is_unknown_has_no_replacement() {
+        let sm = sm_with("x\n");
+        let d = Diagnostic::error("needs fs:read").with_fix(Fix {
+            message: "add".into(),
+            span: Some(Span::new(1 << 20, 0, 0)),
+            replacement: Some("@capabilities(fs:read) ".into()),
+        });
+        let (span, rep) = fix_of(&diagnostic_json(&d, &sm));
+        assert!(span.is_null() && rep.is_null(), "{span} {rep}");
     }
 
     #[test]

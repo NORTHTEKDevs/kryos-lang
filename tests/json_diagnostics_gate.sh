@@ -60,6 +60,41 @@ timeout 60 "$K" check --message-format=xml clean.kry < /dev/null > /dev/null 2> 
 rc=$?
 if [ "$rc" = 2 ] && grep -q "message-format" "$T/xml.err"; then pass "unknown format rejected"; else bad "unknown format rejected (rc=$rc)"; cat "$T/xml.err"; fi
 
+# 6b. Edits that must apply cleanly (code review of P3): a capability fix
+#     before `pub fn` / `pub actor` (strict and inferred), and a did-you-mean
+#     fix that replaces only the misspelled field name.
+fix_then_check() { # <fixture> <code-prefix> <mode> -- apply one edit, re-check, repeat (at most 4 rounds) until clean
+  cp "$1.kry" "$T/$1_cur.kry"
+  for _round in 1 2 3 4; do
+    timeout 60 "$K" check --capabilities-mode="$3" --json "$T/$1_cur.kry" < /dev/null > "$T/$1.json" 2> /dev/null
+    if [ $? = 0 ]; then pass "fix applies: $1"; return; fi
+    if ! "$PY" "$D/check_json.py" apply_fix "$T/$1.json" 1 "$T/$1_cur.kry" "$T/$1_next.kry" "$2" > "$T/py.out" 2>&1; then
+      break
+    fi
+    mv "$T/$1_next.kry" "$T/$1_cur.kry"
+  done
+  bad "fix applies: $1"; cat "$T/py.out" "$T/$1_cur.kry" | head -14
+}
+fix_then_check pub_fn E05 strict
+fix_then_check pub_actor E05 inferred
+timeout 60 "$K" check --json field_typo.kry < /dev/null > "$T/field.json" 2> /dev/null
+"$PY" "$D/check_json.py" apply_fix "$T/field.json" 1 field_typo.kry "$T/field_fixed.kry" E0106 > "$T/py.out" 2>&1
+out="$(timeout 120 "$K" run "$T/field_fixed.kry" < /dev/null 2> /dev/null)"
+if [ "$out" = field ]; then pass "did-you-mean field fix keeps the receiver"; else bad "did-you-mean field fix keeps the receiver (got '$out')"; cat "$T/py.out"; fi
+
+# 6c. No edit where none can be right: a trait default method (the parser
+#     takes no annotation there), a site inside deny!(..) (declaring more does
+#     not help), and a function value of unproven authority (never `all`).
+timeout 60 "$K" check --capabilities-mode=strict --json trait_default.kry < /dev/null > "$T/trait.json" 2> /dev/null
+check_py no_edit "$T/trait.json" 1 E0505
+timeout 60 "$K" check --json deny_block.kry < /dev/null > "$T/deny.json" 2> /dev/null
+check_py no_edit "$T/deny.json" 1 E0505
+check_py no_edit "$T/typo.json" 1 E0507
+
+# 6d. An error before compiling still ends the stream with a summary.
+timeout 60 "$K" check --json does_not_exist.kry < /dev/null > "$T/nofile.json" 2> /dev/null
+check_py early_err "$T/nofile.json" "$?"
+
 # 7. Human output (no flag) unchanged.
 for c in type_err typo cap_missing cap_annotated clean; do
   timeout 60 "$K" check "$c.kry" < /dev/null > /dev/null 2> "$T/$c.human"

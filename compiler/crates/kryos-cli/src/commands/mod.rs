@@ -59,13 +59,30 @@ pub fn hidden_diagnostics_note(total: usize) -> Option<String> {
 /// `--message-format` / `--json` resolved to "emit JSON". An unknown format
 /// exits 2 rather than silently falling back to human output.
 pub fn json_requested(message_format: &str, json: bool) -> bool {
-    match message_format {
+    let on = match message_format {
         "json" => true,
         "human" => json,
         other => {
             eprintln!("error: unknown --message-format `{other}` (expected human | json)");
             std::process::exit(2);
         }
+    };
+    JSON_MODE.store(on, std::sync::atomic::Ordering::Relaxed);
+    on
+}
+
+/// This process was asked for JSON diagnostics.
+static JSON_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The JSON summary line has been printed.
+static JSON_SUMMARY_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// In JSON mode, when the command failed before printing its summary, print
+/// the failure as a diagnostic (no code, no span) and the summary.
+pub fn finish_json_stream_with_error(message: &str) {
+    use std::sync::atomic::Ordering;
+    if JSON_MODE.load(Ordering::Relaxed) && !JSON_SUMMARY_DONE.load(Ordering::Relaxed) {
+        let d = kryos_errors::Diagnostic::error(message);
+        print_json_diagnostics(&[d], &kryos_errors::SourceMap::default(), false);
     }
 }
 
@@ -87,4 +104,5 @@ pub fn print_json_diagnostics(
     let summary = kryos_errors::summary_json(success, errors, diags.len() - errors, shown);
     let _ = writeln!(out, "{summary}");
     let _ = out.flush();
+    JSON_SUMMARY_DONE.store(true, std::sync::atomic::Ordering::Relaxed);
 }

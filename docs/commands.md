@@ -102,17 +102,24 @@ Schema version 1. A diagnostic line:
 | `level` | `error`, `warning`, `info` or `help` |
 | `code` | The diagnostic code (`E0100`, `W0001`, ...), or `null` |
 | `rule` / `explain` | The code's one-line title and the command that prints its long explanation; `null` for a code without an article |
-| `span` | The primary location. `line` and `column` are 1-based; columns count bytes, like the human output. `byte_start..byte_end` are byte offsets into the file. `null` when the location is not in a source file the compiler read |
+| `span` | The primary location. `line` and `column` are 1-based; columns count bytes, like the human output. `byte_start..byte_end` are byte offsets into the file. `null` when the location cannot be mapped to a file (today: a location inside an imported user module, which the human output does not locate either) |
 | `labels` | Every labelled location, with its message and whether it is the primary one |
-| `inferred_caps` | Capability diagnostics: the full set the enclosing function, method or actor must declare for the error to go away (what it declares now plus `missing_caps`), sorted. Empty otherwise |
-| `missing_caps` | Capability diagnostics: what the site lacks |
-| `suggested_fixes` | Each fix has a `message`. With a `span` and a `replacement` it is a mechanical edit: replace bytes `byte_start..byte_end` with `replacement` (an empty range inserts). A capability fix inserts `@capabilities(..)` before the declaration or rewrites its existing annotation; a `did you mean` note becomes a replacement of the misspelled name |
+| `inferred_caps` | Capability diagnostics: the full set the enclosing function, method or actor must declare for the error to go away (what it declares now plus `missing_caps`), sorted. Empty otherwise, and empty for a function value of unproven authority |
+| `missing_caps` | Capability diagnostics: what the site lacks (`["all"]` for a function value of unproven authority) |
+| `suggested_fixes` | Each fix has a `message`. With a `span` and a `replacement` it is a mechanical edit: replace bytes `byte_start..byte_end` with `replacement` (an empty range inserts). A capability fix inserts `@capabilities(..)` before the declaration (before `pub` / `async`) or rewrites its existing annotation; a `did you mean` note becomes a replacement of the misspelled name only. A fix whose location cannot be mapped has `span` and `replacement` `null` (advice) |
 | `shown` (summary) | Diagnostic lines printed (at most 100); `errors` and `warnings` count all of them |
 
 A fix declares authority; it never removes a check. Review a capability fix
-before applying it: it widens what the function may do. A function value of
-unproven authority (`missing_caps` is `["all"]`) gets advice only, never an
-edit that declares `all`.
+before applying it: it widens what the function may do. There is no edit for a
+function value of unproven authority (never one that declares `all`), for a
+site whose function already declares what is missing (inside `deny!(..)`),
+or for a trait default method (it takes no annotation). Each fix is computed
+for its own diagnostic: apply one, then re-check, rather than applying several
+fixes for the same declaration at once.
+
+A command that fails before compiling (missing file, no `kryos.toml`) still
+ends the stream: one diagnostic with `code` and `span` `null`, then the
+summary.
 
 ## v3.x release notes
 

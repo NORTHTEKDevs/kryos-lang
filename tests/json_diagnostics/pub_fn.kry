@@ -1,0 +1,8 @@
+pub fn load() -> str {
+    return file_read("x.txt")
+}
+
+@capabilities(fs:read)
+fn main() {
+    println(load())
+}

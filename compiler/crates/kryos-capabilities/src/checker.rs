@@ -209,9 +209,9 @@ fn collect_cap_owners<'a>(decls: &'a [Decl], out: &mut Vec<CapOwner<'a>>) {
                 span: *span,
                 annotation: annotations.iter().find(|a| a.name == "capabilities"),
             }),
-            Decl::Impl { methods, .. } | Decl::Trait { methods, .. } => {
-                collect_cap_owners(methods, out)
-            }
+            // Not trait methods: the parser takes no annotation on them, so an
+            // edit adding one would not parse. Their diagnostics get no fix.
+            Decl::Impl { methods, .. } => collect_cap_owners(methods, out),
             _ => {}
         }
     }
@@ -225,6 +225,16 @@ fn attach_capability_fixes(module: &Module, diags: &mut [Diagnostic]) {
     let mut owners = Vec::new();
     collect_cap_owners(&module.declarations, &mut owners);
     for d in diags.iter_mut().filter(|d| !d.missing_caps().is_empty()) {
+        if d.missing_caps().iter().any(|c| c == "all") {
+            // A function value of unproven authority: declaring `all` is never
+            // the advice, so there is no set to infer and no edit.
+            d.extra_mut().fixes.push(kryos_errors::Fix {
+                message: "the authority of this function value is unknown: call the function by name, or declare the capabilities it carries".to_string(),
+                span: None,
+                replacement: None,
+            });
+            continue;
+        }
         let Some(at) = d.labels.iter().find(|l| l.is_primary).map(|l| l.span) else {
             d.extra_mut().caps = d.missing_caps().to_vec();
             continue;
@@ -246,9 +256,11 @@ fn attach_capability_fixes(module: &Module, diags: &mut [Diagnostic]) {
         d.extra_mut().caps = caps.clone();
         let Some(owner) = owner else { continue };
         let list = caps.join(", ");
-        if d.missing_caps().iter().any(|c| c == "all") {
+        if d.missing_caps().iter().all(|c| declared.contains(c)) {
+            // Already declared (e.g. the site is inside `deny!(..)`): an edit
+            // would rewrite the annotation to itself.
             d.extra_mut().fixes.push(kryos_errors::Fix {
-                message: "the authority of this function value is unknown: call the function by name, or declare the capabilities it carries".to_string(),
+                message: format!("`@capabilities({list})` is already declared; the site is inside a `deny!(..)` block or a narrower scope that withholds it"),
                 span: None,
                 replacement: None,
             });
