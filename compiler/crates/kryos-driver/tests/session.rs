@@ -113,6 +113,42 @@ fn mir_function_order_is_deterministic() {
     });
 }
 
+/// Edits to an imported module (a parameter type, a struct field, a
+/// capability annotation, a gated call) give, warm, exactly the MIR and
+/// diagnostics of a cold compile.
+#[test]
+fn imported_module_edits_match_cold_compile() {
+    on_big_stack(|| {
+        let dir = temp_project("imported_edit");
+        let main = dir.join("main.kry");
+        let util = dir.join("util.kry");
+        std::fs::write(
+            &main,
+            "use util::{f, P}\n\nfn main() {\n    let p: P = P { a: 2 }\n    println(to_string(f(p.a)))\n}\n",
+        )
+        .unwrap();
+        let edits = [
+            "struct P {\n    a: i64,\n}\n\nfn f(x: i64) -> i64 {\n    return x + 1\n}\n",
+            "struct P {\n    a: i64,\n}\n\nfn f(x: str) -> i64 {\n    return len(x)\n}\n",
+            "struct P {\n    a: str,\n}\n\nfn f(x: i64) -> i64 {\n    return x * 2\n}\n",
+            "struct P {\n    a: i64,\n}\n\nfn f(x: i64) -> i64 {\n    return len(env_get(\"HOME\")) + x\n}\n",
+            "struct P {\n    a: i64,\n}\n\n@capabilities(process)\nfn f(x: i64) -> i64 {\n    return x\n}\n",
+            "struct P {\n    a: i64,\n}\n\nfn f(x: i64) -> i64 {\n    return x - 1\n}\n",
+        ];
+        let config = mir_config(&main);
+        let mut session = CompileSession::new();
+        for (i, text) in edits.iter().enumerate() {
+            std::fs::write(&util, text).unwrap();
+            let cold = fingerprint(&compile_file(&main, &config));
+            let warm = fingerprint(&session.compile(&main, &config, None));
+            assert!(cold == warm, "edit {i}: warm compile differs from cold: {}", first_diff(&cold, &warm));
+            let cold_check = format!("{:?}", check_file_with_options_full(&main, false, CapabilityMode::Inferred).0);
+            let warm_check = format!("{:?}", session.check(&main, CapabilityMode::Inferred).0);
+            assert!(cold_check == warm_check, "edit {i}: warm check differs from cold:\n cold {cold_check}\n warm {warm_check}");
+        }
+    });
+}
+
 fn temp_project(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("kryos_session_{tag}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
