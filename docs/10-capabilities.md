@@ -872,7 +872,27 @@ kryos manifest --caps --inferred -o old.json vendor/textfmt/src/lib.kry
 # ... update the dependency ...
 kryos manifest --caps --inferred -o new.json vendor/textfmt/src/lib.kry
 kryos run ecosystem/kryos-capdiff -- old.json new.json   # exit 1: authority added
+kryos manifest-diff old.json new.json                    # the same, as a PR comment
 ```
+
+An inferred manifest also lists each function's sinks and the file's public
+API. A sink is a gated call site: a capability-gated builtin, an extern, or a
+stdlib function that exercises authority. Each sink records its callee, the
+capabilities it needs, its first argument when that is a string literal, and
+its line and column. The public API maps each `pub` name to its signature.
+`kryos manifest-diff` reports three things:
+
+- functions whose capability set changed;
+- sinks that appeared or went away (a call that only moved is not a change);
+- public signatures that were added, removed or changed.
+
+`manifest-diff` exits 1 in three cases: a function's new set is not covered by
+its old one (a coarse capability covers its sub-capabilities, as in the
+checker), a new function holds capabilities, or a function gains a sink (for
+example a second `env_get` of a different variable under the same `process`
+set). Signature changes are reported but never fail the diff. Bad input,
+including an unknown capability name, exits 2. `--format json` emits the
+same report as data (`kryos-manifest-diff-v1`).
 
 `examples/demos/supply-chain/` walks through a compromised update rejected
 this way (`tests/dep_ceiling_gate.sh` pins it). The language server does not

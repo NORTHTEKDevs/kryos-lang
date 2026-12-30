@@ -47,3 +47,7 @@ step "what the update added (capdiff on the inferred manifests)"
 "$KRYOS" manifest --caps --inferred -o "$WORK/textfmt-1.1.json" "$APP/vendor/textfmt/src/lib.kry"
 "$KRYOS" run "$REPO/ecosystem/kryos-capdiff" -- "$WORK/textfmt-1.0.json" "$WORK/textfmt-1.1.json"
 echo "exit: $?"
+
+step "the same update as a PR comment (kryos manifest-diff: capabilities, sinks, public API)"
+"$KRYOS" manifest-diff "$WORK/textfmt-1.0.json" "$WORK/textfmt-1.1.json"
+echo "exit: $?"

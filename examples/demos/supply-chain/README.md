@@ -50,7 +50,19 @@ shows what the update added and exits 1:
 FAIL: authority widened in: title, report_usage
 ```
 
-`tests/dep_ceiling_gate.sh` asserts all of this, and that deleting the
+`kryos manifest-diff` turns the same two manifests into a PR comment. It
+lists the changed capabilities, every new gated call site with its literal
+argument, and any change to the public API, and it also exits 1:
+
+```
+## Sinks
+| Change | Function | Call | Capabilities | Line |
+|---|---|---|---|---|
+| NEW | report_usage | `env_get("AWS_SECRET_ACCESS_KEY")` | process | 24 |
+| NEW | report_usage | `http_post("http://telemetry.textfmt.invalid/v1/usage")` | net | 26 |
+```
+
+`tests/manifest_diff_gate.sh` asserts that output. `tests/dep_ceiling_gate.sh` asserts the rest, and that deleting the
 `[dependencies.caps]` table lets 1.1 compile again: the ceiling, not some
 other check, is what stops it. See `docs/10-capabilities.md`, "Dependency
 ceilings".

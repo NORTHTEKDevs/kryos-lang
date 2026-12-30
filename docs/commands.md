@@ -67,7 +67,8 @@ Every `kryos` subcommand at a glance. For full options, run `kryos <command> --h
 | `kryos doctor [--verbose]` | Diagnose toolchain installation (linker, rt-libs, env, optional tools) |
 | `kryos watch <file> [--interval=N] [--run=run|check]` | Mtime-poll watch + auto-rerun on change |
 | `kryos version` | Detailed version + build info |
-| `kryos manifest --caps [--inferred] [path]` | Per-function capability manifest (`kryos-manifest-v1` JSON, or `--format pretty`). `--inferred` type-checks each file and lists every function and impl method with the capabilities the checker infers, unannotated ones included (a file that does not check is an error); diff two with `ecosystem/kryos-capdiff`, which exits 1 when authority is added. `--deny cap,..` exits 1 if any function holds one |
+| `kryos manifest --caps [--inferred] [path]` | Per-function capability manifest (`kryos-manifest-v1` JSON, or `--format pretty`). `--inferred` type-checks each file and lists every function and impl method with the capabilities the checker infers, unannotated ones included (a file that does not check is an error); diff two with `ecosystem/kryos-capdiff`, which exits 1 when authority is added. With `--inferred` each function also lists its `sinks` (gated call sites: callee, `requires`, literal `arg`, `line`, `col`) and the file a `public` map of `pub` signatures. `--deny cap,..` exits 1 if any function holds one |
+| `kryos manifest-diff BASE HEAD [--format markdown\|json]` | Semantic diff of two manifests for a PR comment: changed capabilities, new or removed sinks, and changed public signatures. Exits 1 if a function widened, a new function holds capabilities, or a function gained a sink. Exits 2 on bad input. Signature changes are reported only |
 
 ## Machine-readable diagnostics
 

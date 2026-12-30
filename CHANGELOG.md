@@ -26,7 +26,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   function, impl method, trait default method (`Trait::m`), actor handler
   (`Actor::h`) and the file's top-level initializers (`<init>`) with the
   capabilities the checker infers, unannotated ones included; a file that
-  does not check is an error.
+  does not check is an error. Each entry also lists its sinks: every
+  capability-gated builtin, extern or authority-bearing stdlib call, with the
+  callee, the capabilities it needs (`requires`), a literal first argument,
+  and its line and column. The file gets a `public` map of `pub` signatures.
+  The schema stays `kryos-manifest-v1`, and `kryos-capdiff` reads it
+  unchanged.
+- `kryos manifest-diff BASE HEAD [--format markdown|json]`: a PR-ready
+  semantic diff of two manifests (Capabilities, Sinks and Public API tables).
+  It exits 1 when a function's set widens (a coarse capability covers its
+  sub-capabilities, as in the checker), a new function holds capabilities, or
+  a function gains a sink, such as a second `env_get` of a different variable
+  under the same `process` set. It exits 2 on bad input. Demo 1 shows
+  textfmt 1.1's new `env_get("AWS_SECRET_ACCESS_KEY")` and `http_post`
+  sinks; `tests/manifest_diff_gate.sh` pins them.
 - `kryos check`, `build` and `run` take `--message-format=json` (or
   `--json`): diagnostics go to stdout as one JSON object per line (schema 1:
   `code`, `level`, `message`, `rule`, `explain`, `span`, `labels`, `notes`,
