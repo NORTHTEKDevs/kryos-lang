@@ -467,6 +467,24 @@ enum Commands {
         inferred: bool,
     },
 
+    /// Semantic diff of two capability manifests (changed capabilities,
+    /// sinks and public signatures). Exit 1 when authority widened, 2 on bad
+    /// input.
+    #[command(name = "manifest-diff")]
+    ManifestDiff {
+        /// Manifest of the base revision (`kryos manifest --caps --inferred`).
+        #[arg(value_name = "BASE")]
+        base: String,
+
+        /// Manifest of the head revision.
+        #[arg(value_name = "HEAD")]
+        head: String,
+
+        /// Output format: markdown (default, PR-ready) or json.
+        #[arg(long, value_name = "FORMAT", default_value = "markdown")]
+        format: String,
+    },
+
     /// Run `@bench`-annotated micro-benchmarks
     Bench {
         /// Filter bench names by substring (positional).
@@ -1004,6 +1022,14 @@ fn real_main() {
                 output,
                 deny,
                 inferred,
+            })
+        }
+
+        Commands::ManifestDiff { base, head, format } => {
+            commands::manifest_diff::execute(commands::manifest_diff::ManifestDiffOptions {
+                base,
+                head,
+                format,
             })
         }
 
