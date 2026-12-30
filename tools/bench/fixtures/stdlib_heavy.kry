@@ -1,0 +1,36 @@
+// A small program that imports several stdlib modules, so the stdlib's
+// share of every compile (lex, parse, check, lower) dominates.
+
+use std::string::{repeat, pad_left}
+use std::iter::{map, filter, fold}
+use std::json::{parse, to_int, get}
+use std::option::{Option, Some, None, unwrap_or}
+use std::result::{Result, Ok, Err}
+
+fn checked_div(a: i64, b: i64) -> Result<i64, str> {
+    if b == 0 {
+        return Err("division by zero")
+    }
+    return Ok(a / b)
+}
+
+fn main() {
+    let xs: [i64] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    let evens = filter(xs, |x: i64| x % 2 == 0)
+    let squares = map(evens, |x: i64| x * x)
+    let sum = fold(squares, 0, |acc: i64, x: i64| acc + x)
+    println("sum of even squares: " + to_string(sum))
+
+    println(pad_left(to_string(sum), 8, ".") + repeat("!", 3))
+
+    match checked_div(sum, 4) {
+        Ok(v) => println("quarter: " + to_string(v)),
+        Err(e) => println("error: " + e),
+    }
+
+    let maybe: Option<i64> = Some(7)
+    println("maybe: " + to_string(unwrap_or(maybe, 0)))
+
+    let doc = parse("{{\"n\": 41}}")
+    println("json n + 1: " + to_string(to_int(get(doc, "n")) + 1))
+}

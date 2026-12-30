@@ -182,6 +182,8 @@ fn execute_inner(
                 .status()
                 .map_err(|e| format!("failed to execute `{bin}`: {e}"))?;
             let exec_elapsed = exec_start.elapsed();
+            kryos_driver::stage_timer::mark("exec");
+            kryos_driver::stage_timer::total();
             // Clean up the temp directory produced by `kryos run` (before any
             // process::exit below, which skips destructors).
             drop(run_dir);

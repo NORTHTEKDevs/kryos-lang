@@ -454,6 +454,7 @@ fn compile_file_impl(
 
     // Record every module file this compile reads, for the build-cache key.
     resolve::reset_read_sources();
+    crate::stage_timer::start();
 
     // 2. Source map registration
     let mut source_map = SourceMap::default();
@@ -463,6 +464,7 @@ fn compile_file_impl(
     // 3. Lex
     let (tokens, lex_diags) = Lexer::new(source, file_id).tokenize_with_diagnostics();
     diagnostics.extend(lex_diags);
+    crate::stage_timer::mark("lex");
 
     if config.verbose {
         eprintln!("[kryos] lexer: {} tokens from '{file_name}'", tokens.len());
@@ -485,6 +487,7 @@ fn compile_file_impl(
     // 4. Parse
     let (parsed_module, parse_diags) = parse_with_diagnostics(tokens);
     diagnostics.extend(parse_diags);
+    crate::stage_timer::mark("parse");
     let mut module = match parsed_module {
         Some(module) => module,
         None => {
@@ -578,6 +581,7 @@ fn compile_file_impl(
     let mut merged_decls = imported_decls;
     merged_decls.append(&mut module.declarations);
     module.declarations = merged_decls;
+    crate::stage_timer::mark("resolve");
 
     // The cache entry covers the root source and every module file read above;
     // it is consulted inside `compile_module_impl`, after the analysis passes,
@@ -641,6 +645,7 @@ fn compile_module_impl(
     let (type_diags, lambda_param_types, let_types, receivers) = type_check_elaborated_receivers(&mut module);
     let has_type_errors = type_diags.iter().any(|d| d.is_error());
     diagnostics.extend(type_diags);
+    crate::stage_timer::mark("types");
 
     // 6. Ownership analysis (can be skipped for self-host bootstrap)
     let has_ownership_errors = if config.skip_ownership {
@@ -661,6 +666,7 @@ fn compile_module_impl(
         }
         has_errors
     };
+    crate::stage_timer::mark("ownership");
 
     // 7. Capability checking, in the configured mode. `--strict-capabilities`
     //    upgrades whatever the config's default mode is to full Strict.
@@ -676,6 +682,7 @@ fn compile_module_impl(
     }
     let has_cap_errors = cap_diags.iter().any(|d| d.is_error());
     diagnostics.extend(cap_diags);
+    crate::stage_timer::mark("capabilities");
 
     // 8. Bail if any analysis pass produced errors
     if has_type_errors || has_ownership_errors || has_cap_errors {
@@ -932,12 +939,14 @@ fn compile_module_impl(
     // 9e. Per-function ownership facts of the final MIR, read by the backends
     // (the optimizer may have moved or deleted drops since `ownership::run`).
     kryos_mir::ownership::record_facts(&mut mir);
+    crate::stage_timer::mark("mir");
 
     // 9f. Static ownership verifier (docs/mir-ownership-spec.md section 6) on
     // the final MIR every backend and the MIR dump consume.
     let verify_mode = kryos_mir::verify_own::verify_mode();
     if verify_mode != kryos_mir::verify_own::VerifyMode::Off {
         let ices = kryos_mir::verify_own::verify_ownership_module(&mir);
+        crate::stage_timer::mark("verify_own");
         for ice in &ices {
             eprintln!("kryos: ownership-verify: {ice}");
         }
@@ -1128,6 +1137,7 @@ fn codegen_and_link(
                 } else {
                     be.compile(&mir)
                 };
+                crate::stage_timer::mark("codegen");
                 match compile_result {
                     Ok(bytes) => {
                         let out_path = config.derive_output_path();
@@ -1290,7 +1300,9 @@ fn codegen_and_link(
                                 debug_info: config.debug_info,
                             };
 
-                            if let Err(e) = kryos_linker::link(&linker_config) {
+                            let linked = kryos_linker::link(&linker_config);
+                            crate::stage_timer::mark("link");
+                            if let Err(e) = linked {
                                 let _ = fs::remove_file(&obj_path);
                                 diagnostics.push(Diagnostic::error(format!("linking failed: {e}")));
                                 return CompileResult {
@@ -1559,6 +1571,7 @@ pub fn check_file_with_options_full(
         let ownership = analyze_ownership(&module);
         diagnostics.extend(ownership.errors);
     }
+    crate::stage_timer::mark("ownership");
 
     // Capabilities in the selected mode (permissive / inferred / strict),
     // then the project's dependency ceilings (every mode).
@@ -1566,6 +1579,8 @@ pub fn check_file_with_options_full(
     let ceiling = crate::ceilings::dependency_ceiling_diags(&module, &receivers, path, &cap_diags);
     diagnostics.extend(cap_diags);
     diagnostics.extend(ceiling);
+    crate::stage_timer::mark("capabilities");
+    crate::stage_timer::total();
 
     (diagnostics, source_map)
 }
@@ -1744,10 +1759,12 @@ fn check_front_end_cfg(
     // Source map
     let mut source_map = SourceMap::default();
     let file_id = source_map.add_file(path.to_string_lossy().to_string(), source.to_string());
+    crate::stage_timer::start();
 
     // Lex (diagnostics-carrying; see check_file_with_options_full note).
     let (tokens, lex_diags) = Lexer::new(&source, file_id).tokenize_with_diagnostics();
     diagnostics.extend(lex_diags);
+    crate::stage_timer::mark("lex");
     if diagnostics.iter().any(|d| d.is_error()) {
         return Err((diagnostics, source_map));
     }
@@ -1755,6 +1772,7 @@ fn check_front_end_cfg(
     // Parse
     let (parsed_module, parse_diags) = parse_with_diagnostics(tokens);
     diagnostics.extend(parse_diags);
+    crate::stage_timer::mark("parse");
     let mut module = match parsed_module {
         Some(module) => module,
         None => return Err((diagnostics, source_map)),
@@ -1793,6 +1811,7 @@ fn check_front_end_cfg(
     let mut merged_decls = imported_decls;
     merged_decls.append(&mut module.declarations);
     module.declarations = merged_decls;
+    crate::stage_timer::mark("resolve");
 
     // Expand @derive(...) annotations.
     kryos_ast::expand_derives(&mut module);
@@ -1804,6 +1823,7 @@ fn check_front_end_cfg(
     let receivers = type_check_elaborated_receivers(&mut module);
     diagnostics.extend(receivers.0);
     let receivers = receivers.3;
+    crate::stage_timer::mark("types");
 
     Ok((module, receivers, diagnostics, source_map))
 }

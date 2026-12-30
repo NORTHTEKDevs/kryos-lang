@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `KRYOS_TIME_STAGES=1` makes `kryos check` / `run` / `build` print the
+  wall time of every compiler stage (`kryos-time: <stage> <ms>ms`) on
+  stderr; nothing is printed when it is unset.
+  `tools/bench/edit_to_run.sh` measures the edit-to-run loop with it, and
+  `docs/benchmarks/edit-to-run.md` publishes the baseline.
 - Dependency capability ceilings: `[dependencies.caps]` in `kryos.toml`
   (`textfmt = []`, `http-router = ["net:http"]`) holds every function,
   method, actor handler, closure and initializer in that dependency's files
