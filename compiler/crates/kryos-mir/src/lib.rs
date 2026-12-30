@@ -34,6 +34,6 @@ pub mod shared_own;
 pub use debug_lines::{set_debug_line_resolver, DebugLineResolver};
 pub use ir::*;
 pub use lower::{
-    lower_function, lower_module, lower_module_with_lambda_params, lower_module_with_receivers,
+    install_lower_cache, lower_function, lower_module, take_lower_cache, LowerCache, lower_module_with_lambda_params, lower_module_with_receivers,
     lower_resolved_type, lower_type_expr,
 };

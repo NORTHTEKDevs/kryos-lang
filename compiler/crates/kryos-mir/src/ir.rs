@@ -480,6 +480,24 @@ fn owned_struct_registered(name: &str) -> bool {
 static OWNED_ENUMS: std::sync::RwLock<Option<std::collections::HashSet<String>>> =
     std::sync::RwLock::new(None);
 
+/// Both owned-type registries, as lowering left them (the lowering cache
+/// snapshots and restores them with the rest of the lowering state).
+pub(crate) type OwnedRegistries = (
+    Option<std::collections::HashSet<String>>,
+    Option<std::collections::HashSet<String>>,
+);
+
+pub(crate) fn owned_registries() -> OwnedRegistries {
+    let s = OWNED_STRUCTS.read().map(|g| g.clone()).unwrap_or_else(|p| p.into_inner().clone());
+    let e = OWNED_ENUMS.read().map(|g| g.clone()).unwrap_or_else(|p| p.into_inner().clone());
+    (s, e)
+}
+
+pub(crate) fn set_owned_registries(r: OwnedRegistries) {
+    *OWNED_STRUCTS.write().unwrap_or_else(|p| p.into_inner()) = r.0;
+    *OWNED_ENUMS.write().unwrap_or_else(|p| p.into_inner()) = r.1;
+}
+
 pub fn register_owned_enums(owned: &[String], not_owned: &[String]) {
     if let Ok(mut g) = OWNED_ENUMS.write() {
         let set = g.get_or_insert_with(std::collections::HashSet::new);
@@ -631,7 +649,7 @@ impl fmt::Display for MirType {
 
 /// Module-level metadata needed by codegen before per-function emission.
 /// Split from `MirModule` to support incremental per-function codegen.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MirModuleHeader {
     pub struct_defs: HashMap<String, Vec<(String, MirType)>>,
     pub enum_defs: HashMap<String, Vec<EnumVariantDef>>,
@@ -640,7 +658,7 @@ pub struct MirModuleHeader {
 }
 
 /// Top-level MIR module — a collection of functions.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MirModule {
     pub functions: Vec<MirFunction>,
     /// Struct definitions: struct name -> ordered list of (field_name, field_type).
@@ -672,7 +690,7 @@ impl MirModule {
 }
 
 /// Metadata attributes preserved from source annotations.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct MirAttributes {
     /// Function is marked `@inline` — hint for the inliner pass.
     pub inline: bool,
@@ -832,7 +850,7 @@ pub struct MirAttributes {
 }
 
 /// A single MIR function.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MirFunction {
     pub name: String,
     pub params: Vec<MirParam>,
@@ -849,14 +867,14 @@ pub struct MirFunction {
 }
 
 /// A formal parameter - refers to a local slot.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MirParam {
     pub local: LocalId,
     pub ty: MirType,
 }
 
 /// A local variable (includes parameters, temporaries, user bindings).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MirLocal {
     pub id: LocalId,
     pub name: Option<String>,
@@ -869,7 +887,7 @@ pub struct MirLocal {
 // ---------------------------------------------------------------------------
 
 /// A basic block: straight-line instructions followed by exactly one terminator.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BasicBlock {
     pub id: BlockId,
     pub instructions: Vec<Instruction>,
@@ -881,7 +899,7 @@ pub struct BasicBlock {
 // ---------------------------------------------------------------------------
 
 /// A single MIR instruction (non-branching).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Instruction {
     /// Assign an r-value to a local.
     Assign { dest: LocalId, value: RValue },
@@ -988,7 +1006,7 @@ pub enum Instruction {
 }
 
 /// Right-hand side of an assignment.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RValue {
     /// Copy/move a single operand.
     Use(Operand),
@@ -1139,14 +1157,14 @@ pub enum RValue {
 }
 
 /// An operand - either a local reference or an inline constant.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Operand {
     Local(LocalId),
     Constant(Constant),
 }
 
 /// Inline constant values.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Constant {
     Int(i64),
     Float(f64),
@@ -1196,7 +1214,7 @@ pub enum MirUnOp {
 // ---------------------------------------------------------------------------
 
 /// Block terminator - always the last "instruction" of a basic block.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Terminator {
     /// Return from the function.
     Return(Option<Operand>),

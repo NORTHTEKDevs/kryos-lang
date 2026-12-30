@@ -20,6 +20,7 @@ use crate::resolve::{self, ParseCache};
 pub struct CompileSession {
     parsed: ParseCache,
     module_parses: u64,
+    lowered: kryos_mir::LowerCache,
 }
 
 impl CompileSession {
@@ -47,6 +48,12 @@ impl CompileSession {
     /// Imported modules this session has lexed and parsed (cache misses).
     pub fn module_parses(&self) -> u64 {
         self.module_parses
+    }
+
+    /// Declarations replayed from the lowering cache and declarations
+    /// lowered, over this session's compiles.
+    pub fn lowering_stats(&self) -> (u64, u64) {
+        self.lowered.stats()
     }
 
     /// Imported modules currently held.
@@ -79,9 +86,16 @@ impl CompileSession {
                 }
                 self.0.parsed = parsed;
                 self.0.module_parses += parses;
+                // A compile that panicked may have left lowering half done:
+                // the next compile starts cold.
+                let lowered = kryos_mir::take_lower_cache();
+                if !std::thread::panicking() {
+                    self.0.lowered = lowered;
+                }
             }
         }
         resolve::install_parse_cache(std::mem::take(&mut self.parsed));
+        kryos_mir::install_lower_cache(std::mem::take(&mut self.lowered));
         let _installed = Installed(self);
         compile()
     }

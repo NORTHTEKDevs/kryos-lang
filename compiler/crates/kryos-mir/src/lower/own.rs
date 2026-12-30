@@ -25,7 +25,7 @@ pub(super) enum Own {
 }
 
 /// Per-function ownership facts.
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq)]
 pub(super) struct OwnState {
     /// Unnamed temps whose ownership is known across blocks (join slots).
     temp_own: HashMap<u32, Own>,

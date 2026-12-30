@@ -11,13 +11,17 @@ use kryos_types::Type;
 
 use crate::ir::*;
 
+mod cache;
 mod own;
+
+pub use cache::{install_lower_cache, take_lower_cache, LowerCache};
 
 // ---------------------------------------------------------------------------
 // Lowering context
 // ---------------------------------------------------------------------------
 
 /// Stateful context that drives the AST -> MIR translation.
+#[derive(Clone, PartialEq)]
 pub struct LoweringContext {
     /// `Option` / `Result` when the program (directly or through a module it
     /// imports) declares the std enum. Only then does a bare `None` / `Ok(..)`
@@ -203,16 +207,16 @@ pub struct LoweringContext {
     /// Resolved types for un-annotated lambda params, from the type checker
     /// (keyed by the lambda's span). Used to type closure params that would
     /// otherwise default to i64 (e.g. a `str` closure passed to a HOF).
-    lambda_param_types: HashMap<kryos_errors::Span, Vec<Option<ast::TypeExpr>>>,
+    lambda_param_types: cache::SpanTable<kryos_errors::Span, Vec<Option<ast::TypeExpr>>>,
     /// G4 round 34: the `@budget` annotations of every function / method body, keyed by the
     /// body's span. `lower_function` injects the frame for any body found here, so generic
     /// functions (lowered per instantiation), impl and trait default methods get it too -- the
     /// free-function-only injection silently dropped the limit on all of them.
-    budget_bodies: HashMap<kryos_errors::Span, Vec<ast::Annotation>>,
+    budget_bodies: cache::SpanTable<kryos_errors::Span, Vec<ast::Annotation>>,
     /// Resolved types for unannotated empty-array `let` bindings (keyed by Let
     /// span), from the type checker. Used so `let x = []; push(x, S{..})` types
     /// x as `[S]` instead of the MIR's default `[i64]`.
-    let_types: HashMap<kryos_errors::Span, ast::TypeExpr>,
+    let_types: cache::SpanTable<kryos_errors::Span, ast::TypeExpr>,
     /// 1.4.1 verifier round 40 (V40-1): the actor each method call's receiver
     /// resolved to in the type checker, keyed by (call span, method, argument
     /// count). The capability checker charges the call against that actor's
@@ -220,7 +224,7 @@ pub struct LoweringContext {
     /// `infer_type_name_with` missed a bare actor state field, an alias of one
     /// and compound value forms, and the call fell back to a free function of
     /// the same name that no capability check had seen.
-    actor_receivers: HashMap<(kryos_errors::Span, String, usize), String>,
+    actor_receivers: cache::SpanTable<(kryos_errors::Span, String, usize), String>,
     /// Generic-param -> concrete-type bindings active while lowering a
     /// monomorphized generic function/method body. Consulted when resolving a
     /// local `let`'s type annotation so `let x: T` / `let x: Box<T>` inside the
@@ -557,7 +561,7 @@ pub struct LoweringContext {
 }
 
 /// Context passed to `throw` statements inside a `try` block.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct TryCatchTarget {
     result_local: LocalId,
     check_block: BlockId,
@@ -581,7 +585,7 @@ struct TryCatchTarget {
 /// statement releases its holders at its end (and on every early exit).
 /// Holders are zeroed when the statement starts, so the release is a no-op on
 /// a path that never reached the read.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct GlobalHold {
     name: String,
     holder: LocalId,
@@ -655,6 +659,7 @@ fn is_unwind_source(inst: &Instruction) -> bool {
 }
 
 /// Stores a generic function's AST for deferred monomorphization.
+#[derive(Clone, PartialEq)]
 struct GenericTemplate {
     generic_params: Vec<String>,
     params: Vec<ast::Param>,
@@ -676,6 +681,7 @@ struct GenericTemplate {
 /// trigger; see `instance_ret_needs_monomorphization`. That shape stays on
 /// the existing single-lowered-copy fast path (an 8-byte scalar slot
 /// reinterpreted at the call site), which must not be disturbed.
+#[derive(Clone, PartialEq)]
 struct GenericImplFnTemplate {
     /// Impl-level generic parameter names (e.g. `["T"]` for `impl<T> Box<T>`).
     generic_params: Vec<String>,
@@ -692,14 +698,14 @@ struct GenericImplFnTemplate {
 }
 
 /// Stores a generic struct's AST for deferred monomorphization.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct GenericStructTemplate {
     generic_params: Vec<String>,
     fields: Vec<ast::decl::StructField>,
 }
 
 /// Stores a generic enum's AST for deferred monomorphization.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct GenericEnumTemplate {
     generic_params: Vec<String>,
     variants: Vec<ast::decl::EnumVariant>,
@@ -760,10 +766,10 @@ impl LoweringContext {
             concat_assign_target: None,
             vcopy_alias: HashMap::new(),
             lambda_counter: 0,
-            lambda_param_types: HashMap::new(),
-            budget_bodies: HashMap::new(),
-            let_types: HashMap::new(),
-            actor_receivers: HashMap::new(),
+            lambda_param_types: Default::default(),
+            budget_bodies: Default::default(),
+            let_types: Default::default(),
+            actor_receivers: Default::default(),
             active_generic_bindings: HashMap::new(),
             spawn_counter: 0,
             type_aliases: HashMap::new(),
@@ -1787,10 +1793,12 @@ pub fn lower_module_with_receivers(
 ) -> MirModule {
     let t_register = std::time::Instant::now();
     let mut ctx = LoweringContext::new();
-    ctx.lambda_param_types = lambda_param_types.clone();
-    ctx.let_types = let_types.clone();
-    ctx.actor_receivers = actor_receivers.clone();
-    collect_budget_bodies(&module.declarations, &mut ctx.budget_bodies);
+    ctx.lambda_param_types = cache::SpanTable::new(lambda_param_types.clone());
+    ctx.let_types = cache::SpanTable::new(let_types.clone());
+    ctx.actor_receivers = cache::SpanTable::new(actor_receivers.clone());
+    let mut budget_bodies = HashMap::new();
+    collect_budget_bodies(&module.declarations, &mut budget_bodies);
+    ctx.budget_bodies = cache::SpanTable::new(budget_bodies);
     let param_writes = compute_param_writes(&module.declarations);
     PARAM_WRITES.with(|p| *p.borrow_mut() = param_writes);
 
@@ -3011,8 +3019,12 @@ pub fn lower_module_with_receivers(
     kryos_errors::stage::report("mir.register", t_register.elapsed());
     let t_bodies = std::time::Instant::now();
 
-    for decl in &module.declarations {
-        match decl {
+    // A warm session replays the declarations that are unchanged since its
+    // last compile (`lower/cache.rs`) and lowers the rest.
+    let mut replay = cache::Replay::begin(&mut ctx, &module.declarations, &mut functions);
+    for (decl_index, decl) in module.declarations.iter().enumerate().skip(replay.resume()) {
+        replay.before_decl(&ctx);
+        'decl: { match decl {
             ast::Decl::Function {
                 name,
                 generics,
@@ -3025,7 +3037,7 @@ pub fn lower_module_with_receivers(
             } => {
                 // Skip generic functions - they are lowered on demand via monomorphization.
                 if !generics.is_empty() {
-                    continue;
+                    break 'decl;
                 }
                 let mut func = lower_function(&mut ctx, name, params, ret_ty, body);
                 func.attributes = annotations_to_mir_attributes(annotations);
@@ -3282,8 +3294,10 @@ pub fn lower_module_with_receivers(
                 }
             }
             _ => {}
-        }
+        } }
+        replay.after_decl(&mut ctx, decl_index, &module.declarations, &functions);
     }
+    replay.finish(&ctx, &functions);
 
     // G4 round 37: one initializer function per stored global (see
     // `LoweringContext::lazy_globals`).
