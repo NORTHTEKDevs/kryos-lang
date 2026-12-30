@@ -44,4 +44,7 @@ pub use checker::{
 pub use model::{required_capability_for_builtin, Budget, Capability, CapabilitySet, Sandbox};
 pub use native_symbols::{classify_native_symbol, NativeClass};
 pub use checker::check_raw_memory_direct;
-pub use checker::{effective_capabilities_in_file, effective_function_capabilities};
+pub use checker::{
+    effective_capabilities_in_file, effective_function_capabilities, file_capability_report,
+    FnReport, Sink,
+};

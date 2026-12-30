@@ -1284,6 +1284,8 @@ version = "1.4.1"
 dependencies = [
  "kryos-ast",
  "kryos-errors",
+ "kryos-lexer",
+ "kryos-parser",
 ]
 
 [[package]]

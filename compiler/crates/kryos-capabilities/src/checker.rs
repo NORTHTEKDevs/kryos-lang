@@ -473,6 +473,59 @@ pub fn effective_function_capabilities(
 /// initializers under.
 const INIT_ENTRY: &str = "<init>";
 
+/// A gated call site inside one reported declaration: the builtin, extern or
+/// qualified path it names (or a trusted function that exercises authority),
+/// the capabilities that call demands, and its first argument when that is a
+/// string literal (`env_get("AWS_SECRET_ACCESS_KEY")`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sink {
+    pub callee: String,
+    pub caps: CapabilitySet,
+    pub arg: Option<String>,
+    pub span: Span,
+}
+
+/// One entry of [`file_capability_report`]: a declaration's name (as
+/// [`effective_capabilities_in_file`] spells it), whether it carries
+/// `@capabilities`, its effective set, and the gated call sites in its body
+/// (closures included), in source order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnReport {
+    pub name: String,
+    pub annotated: bool,
+    pub caps: CapabilitySet,
+    pub sinks: Vec<Sink>,
+}
+
+#[derive(Debug, Clone)]
+enum SinkKind {
+    /// A builtin, extern or qualified path: these capabilities, always.
+    Gated(CapabilitySet),
+    /// A call into a function charged under this `fn_capabilities` key: a
+    /// sink only when the function is declared in a trusted file and its set
+    /// is not empty.
+    Callee(String),
+}
+
+#[derive(Debug, Clone)]
+struct SinkSite {
+    callee: String,
+    kind: SinkKind,
+    arg: Option<String>,
+    span: Span,
+}
+
+fn literal_first_arg(args: &[Expr]) -> Option<String> {
+    match args.first() {
+        Some(Expr::StringLiteral { value, .. }) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn span_contains(outer: &Span, inner: &Span) -> bool {
+    outer.file_id == inner.file_id && outer.start <= inner.start && inner.end <= outer.end
+}
+
 /// Like [`effective_function_capabilities`], restricted to what source file
 /// `file_id` of a merged module (imports included) declares, so a
 /// dependency's set is computed with its callees in view: functions, impl
@@ -486,16 +539,40 @@ pub fn effective_capabilities_in_file(
     mode: CapabilityMode,
     file_id: u32,
 ) -> Vec<(String, bool, CapabilitySet)> {
+    file_capability_report(module, mode, file_id, &|_| false)
+        .into_iter()
+        .map(|r| (r.name, r.annotated, r.caps))
+        .collect()
+}
+
+/// [`effective_capabilities_in_file`] with each declaration's gated call
+/// sites. A call is a sink when it names a capability-gated builtin, an
+/// extern or a gated qualified path, or a function declared in a file
+/// `is_trusted` accepts (the stdlib) whose effective set is not empty. A
+/// call into untrusted code is not a sink: that code's own sinks are
+/// reported where it is declared. A sink inside a closure belongs to the
+/// declaration that contains the closure.
+#[doc(hidden)]
+pub fn file_capability_report(
+    module: &Module,
+    mode: CapabilityMode,
+    file_id: u32,
+    is_trusted: &dyn Fn(u32) -> bool,
+) -> Vec<FnReport> {
     // The initializers, as the body of one unannotated function, so the
     // checker infers their set like any helper's.
+    let mut init_spans: Vec<Span> = Vec::new();
     let inits: Vec<Stmt> = module
         .declarations
         .iter()
         .filter_map(|d| match d {
-            Decl::Const { value, span, .. } if span.file_id == file_id => Some(Stmt::Expr {
-                expr: (**value).clone(),
-                span: *span,
-            }),
+            Decl::Const { value, span, .. } if span.file_id == file_id => {
+                init_spans.push(*span);
+                Some(Stmt::Expr {
+                    expr: (**value).clone(),
+                    span: *span,
+                })
+            }
             _ => None,
         })
         .collect();
@@ -529,69 +606,174 @@ pub fn effective_capabilities_in_file(
             .cloned()
             .unwrap_or_else(CapabilitySet::empty)
     };
-    let mut out = Vec::new();
+    // Each entry with the source ranges whose call sites it owns.
+    let mut entries: Vec<(FnReport, Vec<Span>)> = Vec::new();
+    let entry = |name: String, annotated: bool, caps: CapabilitySet| FnReport {
+        name,
+        annotated,
+        caps,
+        sinks: Vec::new(),
+    };
+    // Which files declare each `fn_capabilities` key, to tell a call into
+    // the trusted stdlib from a call into user or dependency code.
+    let mut declared_in: HashMap<String, Vec<u32>> = HashMap::new();
+    let mut declare = |key: String, file: u32| declared_in.entry(key).or_default().push(file);
     for decl in &module.declarations {
+        match decl {
+            Decl::Function { name, span, .. } => declare(name.clone(), span.file_id),
+            Decl::Impl { target, generics, methods, span, .. } => {
+                let owners = checker.impl_method_ctx(target, generics).qowners;
+                for m in methods {
+                    if let Decl::Function { name, .. } = m {
+                        declare(name.clone(), span.file_id);
+                        for o in &owners {
+                            declare(CapabilityChecker::qkey(o, name), span.file_id);
+                        }
+                    }
+                }
+            }
+            Decl::Trait { methods, span, .. } => {
+                for m in methods {
+                    if let Decl::Function { name, body: Some(_), .. } = m {
+                        declare(name.clone(), span.file_id);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if decl.span().file_id != file_id {
+            continue;
+        }
         match decl {
             Decl::Function {
                 name,
                 annotations,
                 span,
                 ..
-            } if span.file_id == file_id => out.push((
-                name.clone(),
-                CapabilityChecker::has_capabilities_annotation(annotations),
-                charged(name, name),
+            } if name != INIT_ENTRY => entries.push((
+                entry(
+                    name.clone(),
+                    CapabilityChecker::has_capabilities_annotation(annotations),
+                    charged(name, name),
+                ),
+                vec![*span],
+            )),
+            Decl::Function { name, .. } => entries.push((
+                entry(name.clone(), false, charged(name, name)),
+                init_spans.clone(),
             )),
             Decl::Impl {
                 target,
                 generics,
                 methods,
-                span,
                 ..
-            } if span.file_id == file_id => {
+            } => {
                 let owners = checker.impl_method_ctx(target, generics).qowners;
                 for m in methods {
                     if let Decl::Function {
-                        name, annotations, ..
+                        name, annotations, span, ..
                     } = m
                     {
                         let key = owners
                             .first()
                             .map(|o| CapabilityChecker::qkey(o, name))
                             .unwrap_or_else(|| name.clone());
-                        out.push((
-                            format!("{target}::{name}"),
-                            CapabilityChecker::has_capabilities_annotation(annotations),
-                            charged(&key, name),
+                        entries.push((
+                            entry(
+                                format!("{target}::{name}"),
+                                CapabilityChecker::has_capabilities_annotation(annotations),
+                                charged(&key, name),
+                            ),
+                            vec![*span],
                         ));
                     }
                 }
             }
-            Decl::Trait { name: tr, methods, span, .. } if span.file_id == file_id => {
+            Decl::Trait { name: tr, methods, .. } => {
                 for m in methods {
-                    if let Decl::Function { name, annotations, body: Some(_), .. } = m {
-                        out.push((
-                            format!("{tr}::{name}"),
-                            CapabilityChecker::has_capabilities_annotation(annotations),
-                            charged(name, name),
+                    if let Decl::Function { name, annotations, body: Some(_), span, .. } = m {
+                        entries.push((
+                            entry(
+                                format!("{tr}::{name}"),
+                                CapabilityChecker::has_capabilities_annotation(annotations),
+                                charged(name, name),
+                            ),
+                            vec![*span],
                         ));
                     }
                 }
             }
-            Decl::Actor { name: actor, handlers, annotations, span, .. } if span.file_id == file_id => {
+            Decl::Actor { name: actor, handlers, annotations, .. } => {
                 let caps = CapabilitySet::from_annotations(annotations);
                 for h in handlers {
-                    out.push((
-                        format!("{actor}::{}", h.name),
-                        CapabilityChecker::has_capabilities_annotation(annotations),
-                        caps.clone(),
+                    entries.push((
+                        entry(
+                            format!("{actor}::{}", h.name),
+                            CapabilityChecker::has_capabilities_annotation(annotations),
+                            caps.clone(),
+                        ),
+                        vec![h.span],
                     ));
                 }
             }
             _ => {}
         }
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
+    // The walk can visit a call more than once (the fixpoint, a body both as
+    // a declaration and as `<init>`): one sink per call site.
+    let mut seen: HashSet<(u32, u32, u32, String)> = HashSet::new();
+    for site in &checker.sink_sites {
+        if site.span.file_id != file_id {
+            continue;
+        }
+        let caps = match &site.kind {
+            SinkKind::Gated(caps) => caps.clone(),
+            SinkKind::Callee(key) => {
+                let trusted = declared_in
+                    .get(key)
+                    .is_some_and(|files| files.iter().any(|f| is_trusted(*f)));
+                if !trusted {
+                    continue;
+                }
+                let caps = charged(key, &site.callee);
+                if caps.is_empty() {
+                    continue;
+                }
+                caps
+            }
+        };
+        // The innermost declaration whose range holds the call.
+        let owner = entries
+            .iter_mut()
+            .filter(|(_, ranges)| ranges.iter().any(|r| span_contains(r, &site.span)))
+            .min_by_key(|(_, ranges)| {
+                ranges
+                    .iter()
+                    .filter(|r| span_contains(r, &site.span))
+                    .map(|r| r.end - r.start)
+                    .min()
+                    .unwrap_or(u32::MAX)
+            });
+        let Some((report, _)) = owner else { continue };
+        let span = site.span;
+        if !seen.insert((span.file_id, span.start, span.end, site.callee.clone())) {
+            continue;
+        }
+        report.sinks.push(Sink {
+            callee: site.callee.clone(),
+            caps,
+            arg: site.arg.clone(),
+            span,
+        });
+    }
+    let mut out: Vec<FnReport> = entries
+        .into_iter()
+        .map(|(mut r, _)| {
+            r.sinks.sort_by_key(|s| (s.span.start, s.span.end));
+            r
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
 
@@ -1340,6 +1522,10 @@ struct CapabilityChecker {
     container_path_depth: std::cell::Cell<u32>,
     /// Accumulated diagnostics.
     diagnostics: Vec<Diagnostic>,
+    /// Every named call site the enforcement walk visits, recorded before the
+    /// enforcing-scope check so it does not depend on mode; read only by
+    /// [`file_capability_report`].
+    sink_sites: Vec<SinkSite>,
     /// Map from function name to the capability set used for cross-function
     /// propagation checks. In every mode this holds each *annotated* function's
     /// declared set (its ceiling). In [`CapabilityMode::Inferred`] it also holds
@@ -1678,6 +1864,7 @@ impl CapabilityChecker {
             structural_lambda_eval_depth: std::cell::Cell::new(0),
             container_path_depth: std::cell::Cell::new(0),
             diagnostics: Vec::new(),
+            sink_sites: Vec::new(),
             fn_capabilities: HashMap::new(),
             file_ceilings: HashMap::new(),
             extern_fns: std::collections::HashSet::new(),
@@ -8734,6 +8921,14 @@ impl CapabilityChecker {
 
         // 1. Check qualified stdlib paths (e.g. std.io.write_file).
         if let Some(required_cap) = required_capability_for_path(&segments) {
+            let mut gated = CapabilitySet::empty();
+            gated.insert(required_cap);
+            self.sink_sites.push(SinkSite {
+                callee: segments.join("::"),
+                kind: SinkKind::Gated(gated),
+                arg: literal_first_arg(args),
+                span: call_span,
+            });
             if let Some(caps) = self.current_caps() {
                 if !caps.satisfies_required(&required_cap) {
                     self.diagnostics.push(
@@ -8862,6 +9057,43 @@ impl CapabilityChecker {
     /// static dispatch -- a method is never a runtime builtin, so a method
     /// merely NAMED like one (e.g. `doc.write_file()`) must NOT be force-gated
     /// by the builtin table; it is gated only by its own propagated caps.
+    /// Record a call to `name` for [`file_capability_report`]: the capability
+    /// the builtin / extern gates below demand, or, when they demand none, the
+    /// `fn_capabilities` key the callee is charged under (resolved once the
+    /// fixpoint is final, and reported only for a trusted declaration).
+    fn record_sink_site(
+        &mut self,
+        name: &str,
+        call_span: Span,
+        is_builtin_name: bool,
+        call_args: &[Expr],
+        caps_key: &str,
+    ) {
+        let mut gated = CapabilitySet::empty();
+        if is_builtin_name && !self.defined_fns.contains(name) {
+            if let Some(cap) = required_capability_for_builtin(name) {
+                gated.insert(cap);
+            }
+        }
+        if let Some(cap) = self.required_capability_for_extern_call(name, Some(call_args)) {
+            gated.insert(cap);
+        }
+        if self.user_native_needs_ffi(name) {
+            gated.insert(Capability::Ffi);
+        }
+        let kind = if gated.is_empty() {
+            SinkKind::Callee(caps_key.to_string())
+        } else {
+            SinkKind::Gated(gated)
+        };
+        self.sink_sites.push(SinkSite {
+            callee: name.to_string(),
+            kind,
+            arg: literal_first_arg(call_args),
+            span: call_span,
+        });
+    }
+
     fn enforce_callee_name(
         &mut self,
         name: &str,
@@ -8888,6 +9120,7 @@ impl CapabilityChecker {
         call_args: &[Expr],
         caps_key: &str,
     ) {
+        self.record_sink_site(name, call_span, is_builtin_name, call_args, caps_key);
         if !(self.strict_mode() || self.has_annotated_scope()) {
             return;
         }
