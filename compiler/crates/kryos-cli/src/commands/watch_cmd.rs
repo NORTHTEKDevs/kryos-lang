@@ -80,7 +80,10 @@ fn compile_and_snapshot(
 ) -> Snapshot {
     compile(path);
     let mut files = vec![path.to_path_buf()];
-    for p in kryos_driver::resolve::read_source_paths() {
+    // Also every path a missing import was looked for at: creating the file
+    // (no mtime -> an mtime) is a change.
+    let read = kryos_driver::resolve::read_source_paths();
+    for p in read.into_iter().chain(kryos_driver::resolve::missing_source_paths()) {
         if !files.iter().any(|f| same_file(f, &p)) {
             files.push(p);
         }

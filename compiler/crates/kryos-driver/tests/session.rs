@@ -240,3 +240,43 @@ fn session_reparses_only_changed_files() {
     let (diags, _) = session.check(&main, CapabilityMode::Inferred);
     assert!(diags.iter().any(|d| d.is_error()), "the edited module's new text must be checked");
 }
+
+/// A compile that panics must not leave the session's cache installed on the
+/// thread (the next cold compile there would read it) nor lose it.
+#[test]
+fn panic_in_warm_compile_leaves_no_cache_installed() {
+    let dir = temp_project("panic_guard");
+    let main = dir.join("main.kry");
+    std::fs::write(dir.join("a.kry"), "fn one() -> i64 {\n    return 1\n}\n").unwrap();
+    std::fs::write(&main, "use a::{one}\n\nfn main() {\n    println(to_string(one()))\n}\n").unwrap();
+    let mut session = CompileSession::new();
+    session.check(&main, CapabilityMode::Inferred);
+    let held = session.cached_modules();
+    assert!(held >= 1);
+
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        session.run_warm(|| panic!("compile panicked"));
+    }));
+    assert!(caught.is_err());
+    let (leftover, _) = kryos_driver::resolve::take_parse_cache();
+    assert!(leftover.is_empty(), "the panicking compile left {} cached modules installed", leftover.len());
+    assert_eq!(session.cached_modules(), held, "the session must get its cache back after a panic");
+}
+
+/// A cached module is keyed by its whole text, not a hash of it: a reused AST
+/// always comes from exactly the text on disk.
+#[test]
+fn parse_cache_keys_on_the_full_text() {
+    let dir = temp_project("full_text_key");
+    let main = dir.join("main.kry");
+    let a = dir.join("a.kry");
+    let text = "fn one() -> i64 {\n    return 1\n}\n";
+    std::fs::write(&a, text).unwrap();
+    std::fs::write(&main, "use a::{one}\n\nfn main() {\n    println(to_string(one()))\n}\n").unwrap();
+    kryos_driver::resolve::install_parse_cache(Default::default());
+    check_file_with_options_full(&main, false, CapabilityMode::Inferred);
+    let (cache, _) = kryos_driver::resolve::take_parse_cache();
+    let canon = std::fs::canonicalize(&a).unwrap();
+    let (key, _) = cache.get(&canon).expect("a.kry cached");
+    assert_eq!(key.as_ref(), text);
+}

@@ -155,3 +155,22 @@ fn watch_survives_failing_program() {
     assert!(all.contains("change detected"), "second iteration missing; stderr:\n{all}");
     assert!(all.contains("exited with code 4"), "the program's exit code must be reported; stderr:\n{all}");
 }
+
+#[test]
+fn watch_sees_import_created_after_failed_import() {
+    let dir = temp_dir("missing_import");
+    let main = dir.join("main.kry");
+    let util = dir.join("util.kry");
+    let _ = std::fs::remove_file(&util);
+    std::fs::write(&main, "use util::{answer}\n\nfn main() {\n    println(to_string(answer()))\n}\n").unwrap();
+    let (mut child, rx) = spawn_watch(&main, "check", 2);
+    let mut seen = Vec::new();
+    until_iteration_done(&rx, &mut seen);
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::write(&util, "fn answer() -> i64 {\n    return \"two\"\n}\n").unwrap();
+    let code = wait_exit(&mut child, &rx, &mut seen);
+    let all = seen.join("\n");
+    assert_eq!(code, 0, "watch exit code; stderr:\n{all}");
+    assert!(all.contains("change detected"), "creating the missing imported module must trigger a re-check; stderr:\n{all}");
+    assert!(all.contains("mismatch") || all.contains("E0100"), "the re-check must read the new module; stderr:\n{all}");
+}

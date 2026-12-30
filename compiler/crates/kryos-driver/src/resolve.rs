@@ -364,6 +364,7 @@ fn resolve_module_path_inner(
         }
     }
 
+    MISSING_SOURCES.with(|m| m.borrow_mut().extend(search_paths.iter().cloned()));
     Err(ResolveError::NotFound {
         module_name,
         search_paths,
@@ -394,11 +395,21 @@ thread_local! {
     /// answered with an artifact built from the old text (B8).
     static READ_SOURCES: RefCell<std::collections::BTreeMap<String, u64>> =
         const { RefCell::new(std::collections::BTreeMap::new()) };
+    /// Every path an import that was not found was looked for at: creating
+    /// one of them changes what the program compiles to.
+    static MISSING_SOURCES: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Forget the module files recorded so far. Call at the start of a compile.
 pub fn reset_read_sources() {
     READ_SOURCES.with(|r| r.borrow_mut().clear());
+    MISSING_SOURCES.with(|m| m.borrow_mut().clear());
+}
+
+/// The paths imports that were not found were searched at since the last
+/// [`reset_read_sources`]: `kryos watch` polls them for creation.
+pub fn missing_source_paths() -> Vec<PathBuf> {
+    MISSING_SOURCES.with(|m| m.borrow().clone())
 }
 
 /// Record `path` as read by this compile; returns its canonical path and the
@@ -504,9 +515,10 @@ fn module_file_id(path: &Path) -> u32 {
     *m.entry(key).or_insert(next)
 }
 
-/// A warm `CompileSession`'s parsed modules: canonical path -> (hash of the
-/// text, AST). An entry is reused only while the file's text is unchanged.
-pub type ParseCache = HashMap<PathBuf, (u64, Module)>;
+/// A warm `CompileSession`'s parsed modules: canonical path -> (the whole
+/// text, AST). An entry is reused only while the file's text is byte-for-byte
+/// the same (compared in full, never by a hash that could collide).
+pub type ParseCache = HashMap<PathBuf, (std::sync::Arc<str>, Module)>;
 
 thread_local! {
     static PARSE_CACHE: RefCell<Option<ParseCache>> = const { RefCell::new(None) };
@@ -532,7 +544,7 @@ fn parse_module_file(path: &Path) -> Result<(Module, kryos_errors::SourceMap), R
         path: path.to_path_buf(),
         error: e.to_string(),
     })?;
-    let (key, hash) = record_read_source(path, &source);
+    let (key, _) = record_read_source(path, &source);
 
     let mut source_map = kryos_errors::SourceMap::default();
     source_map.add_file(path.to_string_lossy().to_string(), source.clone());
@@ -541,7 +553,7 @@ fn parse_module_file(path: &Path) -> Result<(Module, kryos_errors::SourceMap), R
         c.borrow()
             .as_ref()
             .and_then(|cache| cache.get(&key))
-            .filter(|(h, _)| *h == hash)
+            .filter(|(text, _)| **text == *source)
             .map(|(_, m)| m.clone())
     });
     if let Some(module) = cached {
@@ -561,7 +573,7 @@ fn parse_module_file(path: &Path) -> Result<(Module, kryos_errors::SourceMap), R
     MODULE_PARSES.with(|n| n.set(n.get() + 1));
     PARSE_CACHE.with(|c| {
         if let Some(cache) = c.borrow_mut().as_mut() {
-            cache.insert(key, (hash, module.clone()));
+            cache.insert(key, (std::sync::Arc::from(source.as_str()), module.clone()));
         }
     });
 

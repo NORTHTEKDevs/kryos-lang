@@ -54,16 +54,35 @@ impl CompileSession {
         self.parsed.len()
     }
 
+    /// Run `compile` with this session's caches installed (tests use it to
+    /// run a compile that panics).
+    #[doc(hidden)]
+    pub fn run_warm<R>(&mut self, compile: impl FnOnce() -> R) -> R {
+        self.warm(compile)
+    }
+
     fn warm<R>(&mut self, compile: impl FnOnce() -> R) -> R {
+        /// Takes the caches back off the thread when the compile ends, also
+        /// when it panics: a cache left installed would be read by the next
+        /// compile on this thread, warm or not.
+        struct Installed<'a>(&'a mut CompileSession);
+        impl Drop for Installed<'_> {
+            fn drop(&mut self) {
+                let (mut parsed, parses) = resolve::take_parse_cache();
+                // Keep only what this compile read: a module the program stopped
+                // importing (or a deleted file) leaves the session. A compile
+                // that panicked read an unknown part of the program, so it
+                // evicts nothing.
+                if !std::thread::panicking() {
+                    let read: std::collections::HashSet<_> = resolve::read_source_paths().into_iter().collect();
+                    parsed.retain(|path, _| read.contains(path));
+                }
+                self.0.parsed = parsed;
+                self.0.module_parses += parses;
+            }
+        }
         resolve::install_parse_cache(std::mem::take(&mut self.parsed));
-        let result = compile();
-        let (mut parsed, parses) = resolve::take_parse_cache();
-        // Keep only what this compile read: a module the program stopped
-        // importing (or a deleted file) leaves the session.
-        let read: std::collections::HashSet<_> = resolve::read_source_paths().into_iter().collect();
-        parsed.retain(|path, _| read.contains(path));
-        self.parsed = parsed;
-        self.module_parses += parses;
-        result
+        let _installed = Installed(self);
+        compile()
     }
 }
