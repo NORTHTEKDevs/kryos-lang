@@ -18400,3 +18400,9 @@ Rulings: a package imported by both the app and a dependency takes the dependenc
 Review: fresh code-reviewer; C1 (annotation union vs ceiling), C2/I1/I4 (transitive inheritance, nested-example false cap), I2/M1/M2, I3 fixed RED->GREEN in d6fca506. Deferred minors: M3 double E0510 report, LSP/check_file has no ceiling pass, dependency literally named `caps`.
 Proof: full solo batch_gate 41/41 rows rc=0 + ALLDONE (dep_ceiling_gate PASS, jit_symbols PASS, ownership matrix 419x3, zero_holes 1248 PASS 0 FAIL, verify_ownership 2061 programs 0 findings, capability_matrix 0 escapes, cargo test 1292 passed 0 failed); vibecode-lint 0 HIGH on P4 Rust files.
 Next: P5 semantic manifest diffs (plan f311110c).
+
+## 2026-12-30 v1.5 P5 Semantic Manifest Diffs: MILESTONE GREEN
+- Commits: 9a71260c (task 4), a71a613e (review fix pass: cross-file/value sinks, cfg-union inferred report, inferred marker, relative dir sources, WIDENED sinks, backtick-safe markdown).
+- Solo full batch gate (gate_p5): 42/42 rows rc=0 + ALLDONE; zero_holes 1248 PASS 0 FAIL; cargo test --workspace 1324 passed 0 failed; jit_symbols_gate PASS; manifest_diff_gate PASS; dep_ceiling_gate PASS.
+- clippy -D warnings rc=0 (capabilities/driver/cli); code-vibecode-lint 0 findings on changed sources.
+- Deferred minors (6) recorded in .superpowers/sdd/v1.5-p5-semantic-manifest-diff/progress.md. Next: P6 Sub-100ms Incremental Loop (docs/plans/v1.5-p6-incremental-loop.md).
