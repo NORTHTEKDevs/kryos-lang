@@ -18406,3 +18406,10 @@ Next: P5 semantic manifest diffs (plan f311110c).
 - Solo full batch gate (gate_p5): 42/42 rows rc=0 + ALLDONE; zero_holes 1248 PASS 0 FAIL; cargo test --workspace 1324 passed 0 failed; jit_symbols_gate PASS; manifest_diff_gate PASS; dep_ceiling_gate PASS.
 - clippy -D warnings rc=0 (capabilities/driver/cli); code-vibecode-lint 0 findings on changed sources.
 - Deferred minors (6) recorded in .superpowers/sdd/v1.5-p5-semantic-manifest-diff/progress.md. Next: P6 Sub-100ms Incremental Loop (docs/plans/v1.5-p6-incremental-loop.md).
+
+## 2026-12-30 v1.5 P6 Sub-100ms Incremental Loop: MILESTONE GREEN
+- Commits: 524a1583 (stage timer + edit-to-run bench, docs/benchmarks/edit-to-run.md), a18df5fe (watch fixes), 7598e316 (CompileSession parse cache + deterministic actor order), d7cc4bae (warm session in watch/check --watch/LSP, warm_bench), cc855733 (warm==cold pin across imported-module edits; final-review Important fix).
+- Solo full batch gate (gate_p6): 42/42 rows; 40 rc=0 first pass, zero_holes struct_nest_deep [LL] and cargo test were killed by the workstation RAM governor (machine-wide low RAM, not kryos). Re-run solo once RAM allowed: struct_nest_deep PASS x3 backends; cargo test --workspace (-j 1) 1340 passed 0 failed. => zero_holes 1248 PASS 0 FAIL; jit_symbols_gate PASS; ALLDONE.
+- clippy -D warnings rc=0 (driver/cli/lsp); code-vibecode-lint 0 findings on 18 changed sources; final review (opus) 0 Critical, 1 Important fixed RED->GREEN, 9 minors deferred.
+- Results: warm check < 50ms on all fixtures; warm object compile on stdlib_heavy 105-115ms (misses the 100ms target). Ruling: per-function MIR cache DEFERRED (lowering is not per-function pure; unsafe to key by body+signature hash without changing semantics) -- unmet spec item, user decision.
+- v1.5 P1-P6 all milestone green. STOP for release verification; no tag/release/publish.
