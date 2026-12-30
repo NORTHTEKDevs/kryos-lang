@@ -1561,10 +1561,34 @@ pub fn check_file_with_options_full(
     skip_ownership: bool,
     cap_mode: CapabilityMode,
 ) -> (Vec<Diagnostic>, SourceMap) {
-    let (module, receivers, mut diagnostics, source_map) = match check_front_end(path) {
-        Ok(front) => front,
-        Err(stopped) => return stopped,
-    };
+    match check_front_end(path) {
+        Ok(front) => check_analyses(front, path, skip_ownership, cap_mode),
+        Err(stopped) => stopped,
+    }
+}
+
+/// [`check_file_with_options_full`] of `source` as the text of `path` (an
+/// editor's unsaved buffer); imports resolve relative to `path`.
+pub fn check_text_with_options_full(
+    source: &str,
+    path: &Path,
+    skip_ownership: bool,
+    cap_mode: CapabilityMode,
+) -> (Vec<Diagnostic>, SourceMap) {
+    match check_front_end_source(source, path, &kryos_ast::CfgContext::for_host(false)) {
+        Ok(front) => check_analyses(front, path, skip_ownership, cap_mode),
+        Err(stopped) => stopped,
+    }
+}
+
+/// Ownership, capabilities and dependency ceilings over a checked front end.
+fn check_analyses(
+    front: (kryos_ast::Module, kryos_types::MethodReceivers, Vec<Diagnostic>, SourceMap),
+    path: &Path,
+    skip_ownership: bool,
+    cap_mode: CapabilityMode,
+) -> (Vec<Diagnostic>, SourceMap) {
+    let (module, receivers, mut diagnostics, source_map) = front;
 
     // Ownership (skip for self-host bootstrap)
     if !skip_ownership {
@@ -1753,7 +1777,20 @@ fn check_front_end_cfg(
             ));
         }
     };
+    check_front_end_source(&source, path, cfg)
+}
 
+/// [`check_front_end_cfg`] of `source` as the text of `path` (an editor's
+/// unsaved buffer): imports resolve relative to `path`, which need not exist.
+#[allow(clippy::type_complexity)]
+fn check_front_end_source(
+    source: &str,
+    path: &Path,
+    cfg: &kryos_ast::CfgContext,
+) -> Result<
+    (kryos_ast::Module, kryos_types::MethodReceivers, Vec<Diagnostic>, SourceMap),
+    (Vec<Diagnostic>, SourceMap),
+> {
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
 
     // Source map
@@ -1763,7 +1800,7 @@ fn check_front_end_cfg(
     crate::stage_timer::start();
 
     // Lex (diagnostics-carrying; see check_file_with_options_full note).
-    let (tokens, lex_diags) = Lexer::new(&source, file_id).tokenize_with_diagnostics();
+    let (tokens, lex_diags) = Lexer::new(source, file_id).tokenize_with_diagnostics();
     diagnostics.extend(lex_diags);
     crate::stage_timer::mark("lex");
     if diagnostics.iter().any(|d| d.is_error()) {

@@ -1,4 +1,4 @@
-//! LSP diagnostics — converts Kryos compiler diagnostics to LSP format.
+//! LSP diagnostics - converts Kryos compiler diagnostics to LSP format.
 
 use kryos_errors::{Diagnostic, Level, SourceMap};
 use serde_json::Value;
@@ -72,46 +72,33 @@ pub fn publish_diagnostics(uri: &str, diagnostics: Vec<Value>) -> Value {
     )
 }
 
-/// Run the compiler pipeline on source text and return LSP diagnostics.
+/// Run the compiler pipeline on source text and return LSP diagnostics
+/// (a one-off check; the server keeps a warm session, see [`check_document`]).
 pub fn check_source(source: &str, file_uri: &str) -> (Vec<Value>, kryos_errors::SourceMap) {
-    let mut source_map = kryos_errors::SourceMap::default();
-    let file_id = source_map.add_file(file_uri.to_string(), source.to_string());
+    check_document(&mut kryos_driver::CompileSession::new(), source, file_uri)
+}
 
-    let tokens = kryos_lexer::Lexer::new(source, file_id).tokenize();
+/// Check `source` as the text of the document at `file_uri` exactly as
+/// `kryos check` checks that file: imports resolve relative to it, and the
+/// type, ownership, capability (default `inferred` mode) and dependency
+/// ceiling passes all run. Imported modules are reused from `session` while
+/// their text is unchanged.
+pub fn check_document(
+    session: &mut kryos_driver::CompileSession,
+    source: &str,
+    file_uri: &str,
+) -> (Vec<Value>, kryos_errors::SourceMap) {
+    let path = crate::goto_def::parse_uri_to_path(file_uri)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join("untitled.kry"));
+    let (mut all_diags, source_map) = session.check_text(source, &path, kryos_driver::CapabilityMode::Inferred);
 
-    // parse_with_diagnostics keeps parser warnings (W0001) that `parse` drops
-    // on success, so they reach publishDiagnostics.
-    let (parsed_module, parse_diags) = kryos_parser::parse_with_diagnostics(tokens);
-    let mut module = match parsed_module {
-        Some(module) => module,
-        None => {
-            let lsp_diags: Vec<Value> = parse_diags
-                .iter()
-                .filter_map(|d| to_lsp_diagnostic(d, &source_map))
-                .collect();
-            return (lsp_diags, source_map);
-        }
-    };
-
-    // Run type checking, then ownership and capability analysis, so the LSP
-    // surfaces the same diagnostics as the full driver pipeline (previously it
-    // reported only type errors, hiding moved-value and capability problems).
-    let mut all_diags = parse_diags;
-    // The elaborating entry point rewrites the builtin method calls it accepts
-    // into the ordinary calls they mean, so the ownership and capability passes
-    // below judge exactly what the driver pipeline does.
-    let receivers = kryos_types::type_check_elaborated_receivers(&mut module);
-    all_diags.extend(receivers.0);
-    let receivers = receivers.3;
-    all_diags.extend(kryos_ownership::analyze_ownership(&module).errors);
-    all_diags.extend(kryos_types::check_capabilities_qualified(
-        &module,
-        &receivers,
-        kryos_capabilities::CapabilityMode::Permissive,
-    ));
     // Surface functions that --strict-capabilities would reject (unannotated
-    // functions that use capability-gated builtins) as warnings.
-    all_diags.extend(crate::cap_surface::strict_mode_warnings(&module));
+    // functions that use capability-gated builtins) as warnings. The buffer
+    // is file 0 of the session's source map, as here.
+    let tokens = kryos_lexer::Lexer::new(source, 0).tokenize();
+    if let (Some(module), _) = kryos_parser::parse_with_diagnostics(tokens) {
+        all_diags.extend(crate::cap_surface::strict_mode_warnings(&module));
+    }
 
     let lsp_diags: Vec<Value> = all_diags
         .iter()

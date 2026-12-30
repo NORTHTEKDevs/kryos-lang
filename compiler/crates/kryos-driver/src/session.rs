@@ -32,6 +32,12 @@ impl CompileSession {
         self.warm(|| crate::pipeline::check_file_with_options_full(path, false, mode))
     }
 
+    /// `kryos check` of `source` as the text of `path` (an editor's unsaved
+    /// buffer), reusing unchanged imported modules.
+    pub fn check_text(&mut self, source: &str, path: &Path, mode: CapabilityMode) -> (Vec<Diagnostic>, SourceMap) {
+        self.warm(|| crate::pipeline::check_text_with_options_full(source, path, false, mode))
+    }
+
     /// Compile `path` as [`crate::compile_file_with_backend`] does, reusing
     /// unchanged imported modules.
     pub fn compile(&mut self, path: &Path, config: &BuildConfig, backend: Option<&dyn Backend>) -> CompileResult {
@@ -51,7 +57,11 @@ impl CompileSession {
     fn warm<R>(&mut self, compile: impl FnOnce() -> R) -> R {
         resolve::install_parse_cache(std::mem::take(&mut self.parsed));
         let result = compile();
-        let (parsed, parses) = resolve::take_parse_cache();
+        let (mut parsed, parses) = resolve::take_parse_cache();
+        // Keep only what this compile read: a module the program stopped
+        // importing (or a deleted file) leaves the session.
+        let read: std::collections::HashSet<_> = resolve::read_source_paths().into_iter().collect();
+        parsed.retain(|path, _| read.contains(path));
         self.parsed = parsed;
         self.module_parses += parses;
         result

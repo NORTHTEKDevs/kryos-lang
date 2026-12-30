@@ -13,6 +13,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   stderr; nothing is printed when it is unset.
   `tools/bench/edit_to_run.sh` measures the edit-to-run loop with it, and
   `docs/benchmarks/edit-to-run.md` publishes the baseline.
+- `kryos watch`, `kryos check --watch` and the language server keep a warm
+  compile session: a module whose text has not changed since the last
+  compile is not lexed or parsed again. Every check still runs over the
+  whole program, and the output is identical to a cold compile (pinned by
+  a differential test). An edit to an import-heavy file re-checks about
+  20% faster; `docs/benchmarks/edit-to-run.md` has the numbers.
 - Dependency capability ceilings: `[dependencies.caps]` in `kryos.toml`
   (`textfmt = []`, `http-router = ["net:http"]`) holds every function,
   method, actor handler, closure and initializer in that dependency's files
@@ -141,6 +147,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `kryos watch` and `kryos check --watch` re-run when any module the file
   imports changes (they polled only the root file), and a watched program
   that exits non-zero no longer ends the watcher.
+- The language server did not resolve imports, so any file with a `use`
+  (the stdlib's included) showed a false "undefined" error, and it checked
+  capabilities in the permissive mode. It now runs the same front end as
+  `kryos check`: imports resolved against the file's own directory, the
+  default `inferred` capability mode, and an unsaved buffer checked as
+  typed. Percent-escaped file URIs (spaces, non-ASCII paths) are decoded.
 - A program with several actors compiled to a different function order
   (MIR dump, object layout) from one compile to the next; the actor
   dispatch functions are now emitted in name order.

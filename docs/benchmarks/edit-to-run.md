@@ -79,3 +79,42 @@ controls:
 
 `run` reports its floor (`link` + `exec`) honestly instead of claiming the
 target.
+
+## Warm session (`kryos watch`, `check --watch`, LSP)
+
+```bash
+cd compiler
+cargo run --release -p kryos-driver --example warm_bench -- 21 \
+  ../tools/bench/fixtures/hello.kry ../tools/bench/fixtures/medium.kry \
+  ../tools/bench/fixtures/stdlib_heavy.kry
+```
+
+In-process medians of 21 reps (ms). Before every compile the bench appends
+a comment to a temp copy of the fixture, so each one sees an edited root
+file. Cold starts with an empty parse cache; warm reuses one
+`CompileSession`. Cold and warm alternate rep by rep so machine load hits
+both alike. Two runs, back to back, at the Task 5 commit:
+
+| fixture | cold check | warm check | cold object | warm object |
+|---|---|---|---|---|
+| hello | 10.04 / 2.78 | 10.64 / 2.97 | 13.01 / 4.81 | 12.69 / 4.62 |
+| medium | 13.52 / 5.02 | 13.46 / 5.05 | 25.61 / 17.23 | 25.64 / 16.90 |
+| stdlib_heavy | 55.32 / 49.63 | 45.02 / 39.21 | 131.10 / 114.31 | 114.71 / 104.79 |
+
+"object" is compile-to-object with the Cranelift backend (no link).
+
+- The session only saves the lexing and parsing of unchanged imported
+  modules, so files without imports (`hello`, `medium`) gain nothing. On
+  `stdlib_heavy` warm `check` is 19-21% faster.
+- Warm `check` meets the target on every fixture (under 50 ms).
+- Warm compile-to-object meets it on `hello` and `medium`. On
+  `stdlib_heavy` it is 105-115 ms, just over. A warm stage breakdown
+  (`KRYOS_TIME_STAGES=1`) shows where: codegen ~51 ms, resolve ~27 ms,
+  mir ~13 ms, types ~5.5 ms, verify_own ~3 ms.
+- What warm resolve still costs: reading and hashing every module to
+  validate the cache (~2 ms), cloning cached ASTs (~3.4 ms), the
+  user-module scan of the import graph (~5 ms), and import resolution
+  itself (renames, selection closure, canonical paths; ~12 ms).
+- The remaining large cost is codegen of the whole program on every
+  compile. That is the work the per-function MIR cache in the v1.5 plan
+  aimed at. It is deferred (see the P6 ledger), so this gap stays open.

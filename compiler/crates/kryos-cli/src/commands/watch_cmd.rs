@@ -40,7 +40,8 @@ pub fn execute(opts: WatchOptions) -> Result<(), String> {
     eprintln!("press Ctrl-C to exit");
     eprintln!();
 
-    poll_loop(&path, interval, |p| invoke(p, &opts.run))
+    let mut session = kryos_driver::CompileSession::new();
+    poll_loop(&path, interval, |p| invoke(p, &opts.run, &mut session))
 }
 
 /// Run `compile` on `path` now (so the user sees the current state), then
@@ -102,11 +103,11 @@ fn read_mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-fn invoke(path: &Path, action: &str) {
+fn invoke(path: &Path, action: &str, session: &mut kryos_driver::CompileSession) {
     let mode = kryos_driver::CapabilityMode::Inferred;
     let result = match action {
-        "check" => super::check::execute(&path.to_string_lossy(), false, mode),
-        _ => super::run::execute_for_watch(&path.to_string_lossy(), mode),
+        "check" => super::check::execute_warm(&path.to_string_lossy(), mode, session),
+        _ => super::run::execute_for_watch(&path.to_string_lossy(), mode, session),
     };
     match result {
         Ok(()) => eprintln!("\x1b[32mwatch:\x1b[0m ok"),

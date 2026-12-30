@@ -113,6 +113,64 @@ fn mir_function_order_is_deterministic() {
     });
 }
 
+fn temp_project(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("kryos_session_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A long watch session must not grow: 50 edits that rename a function keep
+/// the session at the modules the program imports.
+#[test]
+fn watch_session_evicts_deleted_functions() {
+    let dir = temp_project("rename");
+    let main = dir.join("main.kry");
+    let util = dir.join("util.kry");
+    let mut session = CompileSession::new();
+    let mut sizes = Vec::new();
+    for i in 0..50 {
+        std::fs::write(&util, format!("fn f{i}() -> i64 {{\n    return {i}\n}}\n")).unwrap();
+        std::fs::write(&main, format!("use util::{{f{i}}}\n\nfn main() {{\n    println(to_string(f{i}()))\n}}\n")).unwrap();
+        let (diags, _) = session.check(&main, CapabilityMode::Inferred);
+        assert!(diags.iter().all(|d| !d.is_error()), "edit {i}: {diags:?}");
+        sizes.push(session.cached_modules());
+    }
+    assert!(sizes.iter().all(|s| *s == sizes[0]), "session grew across renames: {sizes:?}");
+}
+
+#[test]
+fn session_evicts_modules_no_longer_imported() {
+    let dir = temp_project("evict");
+    let main = dir.join("main.kry");
+    std::fs::write(dir.join("a.kry"), "fn one() -> i64 {\n    return 1\n}\n").unwrap();
+    std::fs::write(dir.join("b.kry"), "fn two() -> i64 {\n    return 2\n}\n").unwrap();
+    std::fs::write(&main, "use a::{one}\nuse b::{two}\n\nfn main() {\n    println(to_string(one() + two()))\n}\n").unwrap();
+    let mut session = CompileSession::new();
+    session.check(&main, CapabilityMode::Inferred);
+    let with_b = session.cached_modules();
+
+    std::fs::write(&main, "use a::{one}\n\nfn main() {\n    println(to_string(one()))\n}\n").unwrap();
+    let (diags, _) = session.check(&main, CapabilityMode::Inferred);
+    assert!(diags.iter().all(|d| !d.is_error()), "{diags:?}");
+    assert_eq!(session.cached_modules(), with_b - 1, "b.kry is no longer imported and must be dropped");
+}
+
+/// An editor buffer is checked like the file would be: imports resolve, and
+/// an unannotated `main` reading the environment is rejected as in `kryos check`.
+#[test]
+fn check_text_resolves_imports_of_an_unsaved_buffer() {
+    let dir = temp_project("text");
+    let main = dir.join("main.kry");
+    std::fs::write(dir.join("a.kry"), "fn one() -> i64 {\n    return 1\n}\n").unwrap();
+    let mut session = CompileSession::new();
+    let buffer = "use a::{one}\nuse std::string::{repeat}\n\nfn main() {\n    println(repeat(to_string(one()), 2))\n}\n";
+    let (diags, _) = session.check_text(buffer, &main, CapabilityMode::Inferred);
+    assert!(diags.iter().all(|d| !d.is_error()), "{diags:?}");
+    let (diags, _) = session.check_text("fn main() {\n    println(env_get(\"HOME\"))\n}\n", &main, CapabilityMode::Inferred);
+    assert!(diags.iter().any(|d| d.code.as_deref() == Some("E0505")), "{diags:?}");
+}
+
 #[test]
 fn session_reparses_only_changed_files() {
     let dir = std::env::temp_dir().join(format!("kryos_session_reparse_{}", std::process::id()));

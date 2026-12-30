@@ -1420,6 +1420,7 @@ version = "1.4.1"
 dependencies = [
  "kryos-ast",
  "kryos-capabilities",
+ "kryos-driver",
  "kryos-errors",
  "kryos-fmt",
  "kryos-lexer",

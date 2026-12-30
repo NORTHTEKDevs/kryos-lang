@@ -45,13 +45,18 @@ pub fn execute(
     args: &[String],
     cap_mode: kryos_driver::CapabilityMode,
 ) -> Result<(), String> {
-    execute_inner(file, args, false, cap_mode, false, true)
+    execute_inner(file, args, false, cap_mode, false, None)
 }
 
-/// `kryos watch`'s run: like [`execute`], but a program that exits non-zero
-/// is reported as `Err` instead of ending this process.
-pub fn execute_for_watch(file: &str, cap_mode: kryos_driver::CapabilityMode) -> Result<(), String> {
-    execute_inner(file, &[], false, cap_mode, false, false)
+/// `kryos watch`'s run: like [`execute`], but compiled in the watch's warm
+/// `session`, and a program that exits non-zero is reported as `Err` instead
+/// of ending this process.
+pub fn execute_for_watch(
+    file: &str,
+    cap_mode: kryos_driver::CapabilityMode,
+    session: &mut kryos_driver::CompileSession,
+) -> Result<(), String> {
+    execute_inner(file, &[], false, cap_mode, false, Some(session))
 }
 
 /// `kryos run` from the CLI: `time` prints "compile: Xms, exec: Yms, total:
@@ -65,17 +70,20 @@ pub fn execute_with(
     cap_mode: kryos_driver::CapabilityMode,
     json: bool,
 ) -> Result<(), String> {
-    execute_inner(file, args, time, cap_mode, json, true)
+    execute_inner(file, args, time, cap_mode, json, None)
 }
 
+/// `watch` is the watch's session: compile warm, and report a program's
+/// non-zero exit instead of exiting with it.
 fn execute_inner(
     file: &str,
     args: &[String],
     time: bool,
     cap_mode: kryos_driver::CapabilityMode,
     json: bool,
-    exit_with_program: bool,
+    watch: Option<&mut kryos_driver::CompileSession>,
 ) -> Result<(), String> {
+    let exit_with_program = watch.is_none();
     let total_start = Instant::now();
     let mut resolved = std::path::PathBuf::from(file);
 
@@ -162,7 +170,10 @@ fn execute_inner(
     // `run` always uses the fast Cranelift backend (debug mode).
     let compile_start = Instant::now();
     let backend = kryos_codegen_cranelift::CraneliftBackend::new();
-    let result = kryos_driver::compile_file_with_backend(path, &config, Some(&backend));
+    let result = match watch {
+        Some(session) => session.compile(path, &config, Some(&backend)),
+        None => kryos_driver::compile_file_with_backend(path, &config, Some(&backend)),
+    };
     let compile_elapsed = compile_start.elapsed();
 
     if json {
