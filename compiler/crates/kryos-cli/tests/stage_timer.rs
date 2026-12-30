@@ -63,6 +63,10 @@ fn stage_timer_lists_every_stage() {
     ] {
         assert!(stages.iter().any(|s| s == want), "run: no `{want}` stage in {stages:?}");
     }
+    // Parts of a stage, reported inside it (their sum is part of the stage's own time).
+    for want in ["mir.register", "mir.bodies", "mir.post", "codegen.translate", "codegen.define", "codegen.finish"] {
+        assert!(stages.iter().any(|s| s == want), "run: no `{want}` part in {stages:?}");
+    }
 }
 
 #[test]

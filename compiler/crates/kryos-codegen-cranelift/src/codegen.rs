@@ -1599,7 +1599,9 @@ pub fn compile_module_with_options(
         func_ids.insert(name.clone(), *id);
     }
 
+    let (mut t_translate, mut t_define) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
     for mir_func in &module.functions {
+        let t0 = std::time::Instant::now();
         let func_id = func_ids[&mir_func.name];
         let sig = build_signature(mir_func, object_module.isa().default_call_conv());
 
@@ -1632,6 +1634,8 @@ pub fn compile_module_with_options(
         if std::env::var("KRYOS_DUMP_IR").is_ok() {
             eprintln!("[kryos-aot] IR for '{}':\n{}", mir_func.name, ctx.func.display());
         }
+        let t1 = std::time::Instant::now();
+        t_translate += t1 - t0;
         object_module
             .define_function(func_id, &mut ctx)
             .map_err(|e| {
@@ -1639,7 +1643,10 @@ pub fn compile_module_with_options(
                 eprintln!("[kryos] full error details: {e:#?}");
                 CodegenError::Module(e)
             })?;
+        t_define += t1.elapsed();
     }
+    kryos_errors::stage::report("codegen.translate", t_translate);
+    kryos_errors::stage::report("codegen.define", t_define);
 
     // -----------------------------------------------------------------------
     // Async poll-wrapper bodies.
@@ -3127,10 +3134,12 @@ pub fn compile_module_with_options(
             .map_err(CodegenError::Module)?;
     }
 
+    let t_finish = std::time::Instant::now();
     let product = object_module.finish();
     let bytes = product
         .emit()
         .map_err(|e| CodegenError::Internal(format!("{e}")))?;
+    kryos_errors::stage::report("codegen.finish", t_finish.elapsed());
     Ok(bytes)
 }
 

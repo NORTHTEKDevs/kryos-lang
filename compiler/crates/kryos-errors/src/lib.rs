@@ -2,6 +2,7 @@
 
 pub mod codes;
 pub mod explain;
+pub mod stage;
 
 /// Panic payload used by a compiler pass to abort on a bounded resource
 /// limit (e.g. generic monomorphization depth/count/type-size -- see

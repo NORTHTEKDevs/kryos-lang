@@ -1785,6 +1785,7 @@ pub fn lower_module_with_receivers(
     let_types: &HashMap<kryos_errors::Span, ast::TypeExpr>,
     actor_receivers: &HashMap<(kryos_errors::Span, String, usize), String>,
 ) -> MirModule {
+    let t_register = std::time::Instant::now();
     let mut ctx = LoweringContext::new();
     ctx.lambda_param_types = lambda_param_types.clone();
     ctx.let_types = let_types.clone();
@@ -3007,6 +3008,8 @@ pub fn lower_module_with_receivers(
     }
 
     let mut functions = Vec::new();
+    kryos_errors::stage::report("mir.register", t_register.elapsed());
+    let t_bodies = std::time::Instant::now();
 
     for decl in &module.declarations {
         match decl {
@@ -3333,6 +3336,8 @@ pub fn lower_module_with_receivers(
 
     // Collect monomorphized specializations generated during lowering.
     functions.append(&mut ctx.monomorphized_functions);
+    kryos_errors::stage::report("mir.bodies", t_bodies.elapsed());
+    let t_post = std::time::Instant::now();
 
     // Erase actor VALUE types to i64 across every function. An actor binding is
     // an opaque handle (actor_id); inferred `let c = Counter()` bindings pick up
@@ -3375,6 +3380,7 @@ pub fn lower_module_with_receivers(
     );
 
     rename_builtin_shadows(&mut functions, &ctx.synthesized_eq_helpers);
+    kryos_errors::stage::report("mir.post", t_post.elapsed());
 
     MirModule {
         functions,
