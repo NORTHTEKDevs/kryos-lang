@@ -40,6 +40,7 @@ struct SinkM {
 /// for a single-file manifest and `source::name` for a directory manifest.
 struct Side {
     is_dir: bool,
+    inferred: bool,
     functions: BTreeMap<String, FnM>,
     public: BTreeMap<String, String>,
 }
@@ -59,6 +60,9 @@ struct SinkChange {
     callee: String,
     arg: Option<String>,
     requires: Vec<String>,
+    /// For a WIDENED sink: what the same call required in the base.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_requires: Option<Vec<String>>,
     line: Option<u64>,
 }
 
@@ -138,7 +142,16 @@ fn load(path: &str) -> Result<Side, String> {
     if v["schema"].as_str() != Some(SCHEMA) {
         return Err(format!("{path}: expected schema `{SCHEMA}`, found {}", v["schema"]));
     }
-    let mut side = Side { is_dir: v.get("files").is_some(), functions: BTreeMap::new(), public: BTreeMap::new() };
+    let inferred = match v.get("inferred") {
+        None => false,
+        Some(b) => b.as_bool().ok_or_else(|| format!("{path}: `inferred` is not a boolean"))?,
+    };
+    let mut side = Side {
+        is_dir: v.get("files").is_some(),
+        inferred,
+        functions: BTreeMap::new(),
+        public: BTreeMap::new(),
+    };
     let res = if side.is_dir {
         let files = v["files"].as_array().ok_or("`files` is not an array")?;
         files.iter().try_for_each(|f| {
@@ -200,15 +213,27 @@ fn diff(base: &Side, head: &Side) -> Report {
             });
         }
         // Sinks match on (callee, arg), as a multiset: a moved call is not a
-        // change, a second identical call is.
+        // change, a second identical call is, and so is a matched call that
+        // now requires authority its base did not (the callee widened).
         let empty = Vec::new();
         let b_sinks = b.map_or(&empty, |f| &f.sinks);
         let h_sinks = h.map_or(&empty, |f| &f.sinks);
         let same = |x: &SinkM, y: &SinkM| x.callee == y.callee && x.arg == y.arg;
+        // Validated when loaded, so an unknown name cannot reach here.
+        let set = |s: &SinkM| cap_set(&s.requires, "").unwrap_or_else(|_| CapabilitySet::empty());
         let mut unmatched_base: Vec<&SinkM> = b_sinks.iter().collect();
         for s in h_sinks {
-            if let Some(i) = unmatched_base.iter().position(|o| same(o, s)) {
-                unmatched_base.remove(i);
+            // Prefer a base call that already covers this one, so a widened
+            // duplicate is never hidden behind its covered twin.
+            let covered = unmatched_base.iter().position(|o| same(o, s) && !exceeds(&set(s), &set(o)));
+            if let Some(i) = covered.or_else(|| unmatched_base.iter().position(|o| same(o, s))) {
+                let o = unmatched_base.remove(i);
+                if exceeds(&set(s), &set(o)) {
+                    flag(name, &mut widened);
+                    let mut c = sink_change("WIDENED", name, s);
+                    c.base_requires = Some(o.requires.clone());
+                    sinks.push(c);
+                }
             } else {
                 flag(name, &mut widened);
                 sinks.push(sink_change("NEW", name, s));
@@ -247,6 +272,7 @@ fn sink_change(change: &'static str, function: &str, s: &SinkM) -> SinkChange {
         callee: s.callee.clone(),
         arg: s.arg.clone(),
         requires: s.requires.clone(),
+        base_requires: None,
         line: s.line,
     }
 }
@@ -257,8 +283,19 @@ fn cell(s: &str) -> String {
     s.replace(['\r', '\n'], " ").replace('|', "\\|")
 }
 
+/// A code span no backtick inside `s` can close: fenced by a backtick run
+/// longer than any run in `s`, space-padded when `s` touches a backtick
+/// (CommonMark strips one space from each side). Inside a code span `<`, `&`
+/// and `*` are literal, so an argument cannot inject markup.
 fn code(s: &str) -> String {
-    format!("`{}`", cell(s))
+    let body = cell(s);
+    let longest = body.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest + 1);
+    if longest == 0 {
+        format!("{fence}{body}{fence}")
+    } else {
+        format!("{fence} {body} {fence}")
+    }
 }
 
 fn row(cells: &[String]) -> String {
@@ -289,8 +326,12 @@ fn markdown(r: &Report) -> String {
                 Some(a) => format!("{}(\"{a}\")", s.callee),
                 None => format!("{}(..)", s.callee),
             };
-            let line = if s.change == "NEW" { s.line.map(|l| l.to_string()).unwrap_or_default() } else { String::new() };
-            out.push(row(&[s.change.to_string(), cell(&s.function), code(&call), cell(&s.requires.join(", ")), line]));
+            let line = if s.change == "REMOVED" { String::new() } else { s.line.map(|l| l.to_string()).unwrap_or_default() };
+            let caps = match &s.base_requires {
+                Some(b) => format!("{} -> {}", b.join(", "), s.requires.join(", ")),
+                None => s.requires.join(", "),
+            };
+            out.push(row(&[s.change.to_string(), cell(&s.function), code(&call), cell(&caps), line]));
         }
     }
     out.push(String::new());
@@ -325,6 +366,12 @@ pub fn execute(opts: ManifestDiffOptions) -> Result<(), String> {
     let head = load(&opts.head).unwrap_or_else(|e| usage_error(&e));
     if base.is_dir != head.is_dir {
         usage_error("one manifest is for a file and the other for a directory; compare like with like");
+    }
+    if base.inferred != head.inferred {
+        usage_error(
+            "one manifest was made with --inferred and the other without; a plain manifest omits \
+             unannotated functions and sinks, so regenerate both with `kryos manifest --caps --inferred`",
+        );
     }
     let report = diff(&base, &head);
     if opts.format == "json" {

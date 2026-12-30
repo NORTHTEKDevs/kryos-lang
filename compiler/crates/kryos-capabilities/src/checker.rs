@@ -539,7 +539,7 @@ pub fn effective_capabilities_in_file(
     mode: CapabilityMode,
     file_id: u32,
 ) -> Vec<(String, bool, CapabilitySet)> {
-    file_capability_report(module, mode, file_id, &|_| false)
+    file_capability_report(module, mode, file_id)
         .into_iter()
         .map(|r| (r.name, r.annotated, r.caps))
         .collect()
@@ -547,17 +547,18 @@ pub fn effective_capabilities_in_file(
 
 /// [`effective_capabilities_in_file`] with each declaration's gated call
 /// sites. A call is a sink when it names a capability-gated builtin, an
-/// extern or a gated qualified path, or a function declared in a file
-/// `is_trusted` accepts (the stdlib) whose effective set is not empty. A
-/// call into untrusted code is not a sink: that code's own sinks are
-/// reported where it is declared. A sink inside a closure belongs to the
-/// declaration that contains the closure.
+/// extern or a gated qualified path, or when it calls (or takes as a value) a
+/// function declared in ANOTHER file - the stdlib, a dependency or another
+/// module of the program - whose effective set is not empty, so authority a
+/// dependency gains shows in every file that reaches it. A call into a helper
+/// of the same file is not a sink: the helper's own sinks are reported where
+/// it is declared. A sink inside a closure belongs to the declaration that
+/// contains the closure.
 #[doc(hidden)]
 pub fn file_capability_report(
     module: &Module,
     mode: CapabilityMode,
     file_id: u32,
-    is_trusted: &dyn Fn(u32) -> bool,
 ) -> Vec<FnReport> {
     // The initializers, as the body of one unannotated function, so the
     // checker infers their set like any helper's.
@@ -615,7 +616,7 @@ pub fn file_capability_report(
         sinks: Vec::new(),
     };
     // Which files declare each `fn_capabilities` key, to tell a call into
-    // the trusted stdlib from a call into user or dependency code.
+    // another file from a call into a helper of this one.
     let mut declared_in: HashMap<String, Vec<u32>> = HashMap::new();
     let mut declare = |key: String, file: u32| declared_in.entry(key).or_default().push(file);
     for decl in &module.declarations {
@@ -729,10 +730,10 @@ pub fn file_capability_report(
         let caps = match &site.kind {
             SinkKind::Gated(caps) => caps.clone(),
             SinkKind::Callee(key) => {
-                let trusted = declared_in
+                let elsewhere = declared_in
                     .get(key)
-                    .is_some_and(|files| files.iter().any(|f| is_trusted(*f)));
-                if !trusted {
+                    .is_some_and(|files| files.iter().any(|f| *f != file_id));
+                if !elsewhere {
                     continue;
                 }
                 let caps = charged(key, &site.callee);
@@ -8897,7 +8898,18 @@ impl CapabilityChecker {
             // not the direct callee of a call), delegates that builtin's
             // authority and must be declared. The FnCall arm deliberately does
             // not recurse into a bare-name callee, so this never double-fires.
-            Expr::Identifier { span, .. } => {
+            Expr::Identifier { name, span } => {
+                // A function (or extern) taken as a value delegates its
+                // authority wherever it is later invoked: record it here, for
+                // `file_capability_report`, under its own callee label.
+                if !self.current_locals.contains(name)
+                    && (self.defined_fns.contains(name) || self.is_extern_fn(name))
+                {
+                    self.record_sink_site(name, *span, false, &[], name);
+                    if let Some(site) = self.sink_sites.last_mut() {
+                        site.callee = format!("{name} (as value)");
+                    }
+                }
                 self.check_builtin_value_ref(expr, *span);
             }
             // Literals - no capability concerns.

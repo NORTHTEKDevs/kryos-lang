@@ -877,21 +877,30 @@ kryos manifest-diff old.json new.json                    # the same, as a PR com
 
 An inferred manifest also lists each function's sinks and the file's public
 API. A sink is a gated call site: a capability-gated builtin, an extern, or a
-stdlib function that exercises authority. Each sink records its callee, the
-capabilities it needs, its first argument when that is a string literal, and
-its line and column. The public API maps each `pub` name to its signature.
-`kryos manifest-diff` reports three things:
+function declared in another file (the stdlib, a dependency, another module of
+the program) that exercises authority. A function used as a value (passed,
+stored, bound to a `let`) is a sink too, recorded as `name (as value)`. Each
+sink records its callee, the capabilities it needs, its first argument when
+that is a string literal, and its line and column. The public API maps each
+`pub` name to its signature. The manifest covers every `@cfg` profile (debug
+and release, for Linux, Windows and macOS), so a release-only or OS-only
+function is listed with its sinks whatever the host. It is marked
+`"inferred": true`, and a directory manifest records each file's path relative
+to the scanned directory. `kryos manifest-diff` reports three things:
 
 - functions whose capability set changed;
-- sinks that appeared or went away (a call that only moved is not a change);
+- sinks that appeared, went away, or now need more authority than before (a
+  call that only moved is not a change);
 - public signatures that were added, removed or changed.
 
 `manifest-diff` exits 1 in three cases: a function's new set is not covered by
 its old one (a coarse capability covers its sub-capabilities, as in the
 checker), a new function holds capabilities, or a function gains a sink (for
 example a second `env_get` of a different variable under the same `process`
-set). Signature changes are reported but never fail the diff. Bad input,
-including an unknown capability name, exits 2. `--format json` emits the
+set) or one of its calls requires authority its base did not. Signature
+changes are reported but never fail the diff. Bad input exits 2: an unknown
+capability name, or comparing an inferred manifest with a plain one (a plain
+manifest omits unannotated functions and sinks). `--format json` emits the
 same report as data (`kryos-manifest-diff-v1`).
 
 `examples/demos/supply-chain/` walks through a compromised update rejected

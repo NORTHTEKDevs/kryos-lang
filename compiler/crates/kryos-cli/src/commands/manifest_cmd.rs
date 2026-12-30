@@ -43,6 +43,10 @@ struct SinkJson {
 #[derive(Serialize)]
 struct SingleManifest {
     schema: &'static str,
+    /// `true` for `--inferred`, absent otherwise: `manifest-diff` refuses to
+    /// compare the two kinds (a plain manifest omits unannotated functions).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inferred: Option<bool>,
     source: String,
     functions: BTreeMap<String, FnEntry>,
     unannotated_count: usize,
@@ -63,6 +67,8 @@ struct DirFileEntry {
 #[derive(Serialize)]
 struct DirManifest {
     schema: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inferred: Option<bool>,
     files: Vec<DirFileEntry>,
 }
 
@@ -367,15 +373,18 @@ pub fn execute(opts: ManifestOptions) -> Result<(), String> {
         lines.join("\n")
     } else {
         // JSON (default).
+        let inferred = opts.inferred.then_some(true);
         if is_single {
             let fr = file_results.first().map(|fr| SingleManifest {
                 schema: "kryos-manifest-v1",
+                inferred,
                 source: fr.source.clone(),
                 functions: make_fn_map(fr),
                 unannotated_count: fr.unannotated_count,
                 public: fr.public.clone(),
             }).unwrap_or_else(|| SingleManifest {
                 schema: "kryos-manifest-v1",
+                inferred,
                 source: root.display().to_string().replace('\\', "/"),
                 functions: BTreeMap::new(),
                 unannotated_count: 0,
@@ -383,17 +392,23 @@ pub fn execute(opts: ManifestOptions) -> Result<(), String> {
             });
             serde_json::to_string_pretty(&fr).map_err(|e| e.to_string())?
         } else {
+            // Sources relative to the scanned root, so manifests of two
+            // checkouts made from different directories key alike.
             let mut dir_files: Vec<DirFileEntry> = file_results
                 .iter()
-                .map(|fr| DirFileEntry {
-                    source: fr.source.clone(),
+                .zip(&files)
+                .map(|(fr, path)| DirFileEntry {
+                    source: path
+                        .strip_prefix(&root)
+                        .map(|p| p.display().to_string().replace('\\', "/"))
+                        .unwrap_or_else(|_| fr.source.clone()),
                     functions: make_fn_map(fr),
                     unannotated_count: fr.unannotated_count,
                     public: fr.public.clone(),
                 })
                 .collect();
             dir_files.sort_by(|a, b| a.source.cmp(&b.source));
-            let manifest = DirManifest { schema: "kryos-manifest-v1", files: dir_files };
+            let manifest = DirManifest { schema: "kryos-manifest-v1", inferred, files: dir_files };
             serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?
         }
     };

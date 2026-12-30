@@ -27,9 +27,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (`Actor::h`) and the file's top-level initializers (`<init>`) with the
   capabilities the checker infers, unannotated ones included; a file that
   does not check is an error. Each entry also lists its sinks: every
-  capability-gated builtin, extern or authority-bearing stdlib call, with the
-  callee, the capabilities it needs (`requires`), a literal first argument,
-  and its line and column. The file gets a `public` map of `pub` signatures.
+  capability-gated builtin or extern call, and every call into (or value use
+  of) a function from another file - stdlib, dependency or another module -
+  that exercises authority, with the callee, the capabilities it needs
+  (`requires`), a literal first argument, and its line and column. Every
+  `@cfg` profile is covered (debug and release on Linux, Windows and macOS).
+  The file gets a `public` map of `pub` signatures, the manifest an
+  `"inferred": true` marker, and a directory manifest root-relative sources.
   The schema stays `kryos-manifest-v1`, and `kryos-capdiff` reads it
   unchanged.
 - `kryos manifest-diff BASE HEAD [--format markdown|json]`: a PR-ready
@@ -37,7 +41,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   It exits 1 when a function's set widens (a coarse capability covers its
   sub-capabilities, as in the checker), a new function holds capabilities, or
   a function gains a sink, such as a second `env_get` of a different variable
-  under the same `process` set. It exits 2 on bad input. Demo 1 shows
+  under the same `process` set, or a call that now requires more authority.
+  It exits 2 on bad input, including an inferred manifest compared with a
+  plain one. Demo 1 shows
   textfmt 1.1's new `env_get("AWS_SECRET_ACCESS_KEY")` and `http_post`
   sinks; `tests/manifest_diff_gate.sh` pins them.
 - `kryos check`, `build` and `run` take `--message-format=json` (or

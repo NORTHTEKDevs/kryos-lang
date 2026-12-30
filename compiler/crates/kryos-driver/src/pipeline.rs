@@ -1614,13 +1614,61 @@ pub struct FileReportEntry {
 }
 
 /// [`inferred_function_capabilities`] with each declaration's gated call
-/// sites (`kryos manifest --inferred`). A call into a function the stdlib
-/// declares counts as a sink when that function exercises authority; which
-/// files are the stdlib is what import resolution marked
-/// ([`kryos_types::is_stdlib_file`]). Imported modules carry file ids of their
-/// own, outside the entry file's source map.
+/// sites (`kryos manifest --inferred`). A call into a function another file
+/// declares (the stdlib, a dependency, another module of the program) counts
+/// as a sink when that function exercises authority.
+///
+/// A manifest describes what the source can do on any build, so every `@cfg`
+/// profile is analysed (debug and release, for each target OS) and the
+/// results are merged per name: caps and sinks are the union, `annotated` is
+/// true when any profile annotates it. The host's debug profile must check; a
+/// profile that does not type-check cannot be built, so it is skipped.
 pub fn inferred_file_report(path: &Path) -> Result<Vec<FileReportEntry>, Vec<Diagnostic>> {
-    let (module, _receivers, diagnostics, sm) = check_front_end(path).map_err(|(d, _)| d)?;
+    let host = kryos_ast::CfgContext::for_host(false);
+    let mut merged = file_report_for(path, &host)?;
+    for os in ["linux", "windows", "macos"] {
+        for release in [false, true] {
+            if os == host.target_os && release == host.release {
+                continue;
+            }
+            let ctx = kryos_ast::CfgContext { target_os: os.to_string(), release };
+            let Ok(entries) = file_report_for(path, &ctx) else { continue };
+            for e in entries {
+                match merged.iter_mut().find(|m| m.name == e.name) {
+                    Some(m) => {
+                        m.annotated |= e.annotated;
+                        for c in e.caps {
+                            if !m.caps.contains(&c) {
+                                m.caps.push(c);
+                            }
+                        }
+                        for s in e.sinks {
+                            let same = |t: &SinkEntry| {
+                                t.callee == s.callee && t.arg == s.arg && t.line == s.line && t.col == s.col
+                            };
+                            if !m.sinks.iter().any(same) {
+                                m.sinks.push(s);
+                            }
+                        }
+                    }
+                    None => merged.push(e),
+                }
+            }
+        }
+    }
+    for m in &mut merged {
+        m.caps.sort();
+        m.sinks.sort_by_key(|s| (s.line, s.col));
+    }
+    Ok(merged)
+}
+
+/// [`inferred_file_report`] for one `@cfg` profile.
+fn file_report_for(
+    path: &Path,
+    cfg: &kryos_ast::CfgContext,
+) -> Result<Vec<FileReportEntry>, Vec<Diagnostic>> {
+    let (module, _receivers, diagnostics, sm) = check_front_end_cfg(path, cfg).map_err(|(d, _)| d)?;
     if diagnostics.iter().any(|d| d.is_error()) {
         return Err(diagnostics);
     }
@@ -1629,12 +1677,7 @@ pub fn inferred_file_report(path: &Path) -> Result<Vec<FileReportEntry>, Vec<Dia
         names.sort();
         names
     };
-    let report = kryos_capabilities::file_capability_report(
-        &module,
-        CapabilityMode::Inferred,
-        0,
-        &kryos_types::is_stdlib_file,
-    );
+    let report = kryos_capabilities::file_capability_report(&module, CapabilityMode::Inferred, 0);
     Ok(report
         .into_iter()
         .map(|r| FileReportEntry {
@@ -1666,6 +1709,19 @@ pub fn inferred_file_report(path: &Path) -> Result<Vec<FileReportEntry>, Vec<Dia
 #[allow(clippy::type_complexity)]
 fn check_front_end(
     path: &Path,
+) -> Result<
+    (kryos_ast::Module, kryos_types::MethodReceivers, Vec<Diagnostic>, SourceMap),
+    (Vec<Diagnostic>, SourceMap),
+> {
+    check_front_end_cfg(path, &kryos_ast::CfgContext::for_host(false))
+}
+
+/// [`check_front_end`] with `@cfg` evaluated against `cfg` instead of the
+/// host's debug profile.
+#[allow(clippy::type_complexity)]
+fn check_front_end_cfg(
+    path: &Path,
+    cfg: &kryos_ast::CfgContext,
 ) -> Result<
     (kryos_ast::Module, kryos_types::MethodReceivers, Vec<Diagnostic>, SourceMap),
     (Vec<Diagnostic>, SourceMap),
@@ -1741,8 +1797,8 @@ fn check_front_end(
     // Expand @derive(...) annotations.
     kryos_ast::expand_derives(&mut module);
 
-    // Strip @cfg(...)-gated decls for the host (debug mode).
-    kryos_ast::strip_cfg(&mut module, &kryos_ast::CfgContext::for_host(false));
+    // Strip @cfg(...)-gated decls for the requested profile.
+    kryos_ast::strip_cfg(&mut module, cfg);
 
     // Type check (and elaborate builtin method calls: see compile_module_impl)
     let receivers = type_check_elaborated_receivers(&mut module);

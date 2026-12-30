@@ -281,3 +281,68 @@ fn json_format_shape() {
         serde_json::json!({ "change": "ADDED", "item": "k2", "base": null, "head": "pub fn k2()" })
     );
 }
+
+#[test]
+fn inferred_against_non_inferred_exits_2() {
+    // A plain manifest lists only annotated functions and no sinks, so diffing
+    // it against an inferred one would hide every unannotated widening.
+    let f = serde_json::json!({ "k": { "capabilities": [], "annotated": false } });
+    let mut base = single(f.clone(), serde_json::json!({}));
+    base["inferred"] = serde_json::json!(true);
+    let head = single(f, serde_json::json!({}));
+    let (out, err, code) = diff("mixed", base, head, &[]);
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(err.contains("--inferred"), "{err}");
+}
+
+#[test]
+fn same_call_needing_more_authority_is_widened() {
+    let f = |req: &[&str]| {
+        serde_json::json!({ "k": { "capabilities": ["net", "process"], "annotated": true,
+            "sinks": [sink("helper", req, None, 4)] } })
+    };
+    let (out, err, code) = diff("req", single(f(&["process"]), serde_json::json!({})), single(f(&["net"]), serde_json::json!({})), &[]);
+    assert_eq!(code, 1, "{out}{err}");
+    let row = out.lines().find(|l| l.contains("helper(")).unwrap_or_else(|| panic!("{out}"));
+    assert!(row.starts_with("| WIDENED |"), "{row}");
+    assert!(row.contains("process -> net"), "{row}");
+}
+
+#[test]
+fn backtick_in_arg_cannot_close_the_code_span() {
+    let base = single(serde_json::json!({ "k": { "capabilities": ["process"], "annotated": false } }), serde_json::json!({}));
+    let head = single(
+        serde_json::json!({ "k": { "capabilities": ["process"], "annotated": false,
+            "sinks": [sink("exec", &["process"], Some("a`<b>x</b>``y"), 7)] } }),
+        serde_json::json!({}),
+    );
+    let (out, err, code) = diff("tick", base, head, &[]);
+    assert_eq!(code, 1, "{out}{err}");
+    let row = out.lines().find(|l| l.contains("exec(")).unwrap_or_else(|| panic!("{out}"));
+    assert!(row.contains("``` exec(\"a`<b>x</b>``y\") ```"), "fence longer than any run inside: {row}");
+}
+
+#[test]
+fn directory_manifests_of_two_checkouts_compare_by_relative_path() {
+    // CI manifests the base and head checkouts from different directories;
+    // the same tree must diff clean.
+    let d = Dir::new("checkouts");
+    let src = "fn home() -> str {\n    return env_get(\"HOME\")\n}\n@capabilities(process)\nfn main() {\n    println(home())\n}\n";
+    let mut manifests = Vec::new();
+    for side in ["base", "head"] {
+        let root = d.0.join(side).join("src");
+        std::fs::create_dir_all(root.join("util")).unwrap();
+        std::fs::write(root.join("main.kry"), src).unwrap();
+        std::fs::write(root.join("util").join("h.kry"), src).unwrap();
+        let out = d.0.join(format!("{side}.json"));
+        let (o, e, c) = kryos(&["manifest", "--caps", "--inferred", "-o", out.to_str().unwrap(), root.to_str().unwrap()]);
+        assert_eq!(c, 0, "{o}{e}");
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        let sources: Vec<&str> = v["files"].as_array().unwrap().iter().map(|f| f["source"].as_str().unwrap()).collect();
+        assert_eq!(sources, vec!["main.kry", "util/h.kry"], "{v}");
+        manifests.push(out.to_str().unwrap().to_string());
+    }
+    let (out, err, code) = kryos(&["manifest-diff", &manifests[0], &manifests[1]]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("No capability changes."), "{out}");
+}

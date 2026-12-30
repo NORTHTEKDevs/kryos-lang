@@ -5,7 +5,7 @@ use kryos_lexer::Lexer;
 
 fn report(src: &str) -> Vec<FnReport> {
     let module = kryos_parser::parse(Lexer::new(src, 0).tokenize()).expect("parses");
-    file_capability_report(&module, CapabilityMode::Inferred, 0, &|_| false)
+    file_capability_report(&module, CapabilityMode::Inferred, 0)
 }
 
 fn sinks_of(r: &[FnReport], name: &str) -> Vec<(String, Vec<String>, Option<String>)> {
@@ -88,17 +88,50 @@ fn trait_default_actor_handler_and_init_sinks() {
     assert_eq!(sinks_of(&r, "<init>"), vec![sink("env_get", &["process"], Some("G"))]);
 }
 
-#[test]
-fn trusted_function_with_authority_is_a_sink() {
-    // file 0 is the user file; the helper is declared in file 7, which the
-    // predicate marks trusted (stands in for the stdlib).
-    let user = "fn k() -> str {\n    return fetch_it(\"u\")\n}\n";
-    let lib = "fn fetch_it(u: str) -> str {\n    return env_get(u)\n}\n";
+/// The user file (file 0) merged with a module declared in file 7 (the
+/// stdlib, a dependency or another module of the program alike).
+fn report_with_lib(user: &str, lib: &str) -> Vec<FnReport> {
     let mut module = kryos_parser::parse(Lexer::new(user, 0).tokenize()).unwrap();
     let lib_mod = kryos_parser::parse(Lexer::new(lib, 7).tokenize()).unwrap();
     module.declarations.extend(lib_mod.declarations);
-    let r = file_capability_report(&module, CapabilityMode::Inferred, 0, &|id| id == 7);
+    file_capability_report(&module, CapabilityMode::Inferred, 0)
+}
+
+const LIB: &str = "pub fn fetch_it(u: str) -> str {\n    return env_get(u)\n}\npub fn pure_it(u: str) -> str {\n    return u\n}\n";
+
+#[test]
+fn call_into_another_files_function_with_authority_is_a_sink() {
+    let r = report_with_lib("fn k() -> str {\n    return fetch_it(\"u\") + pure_it(\"v\")\n}\n", LIB);
     assert_eq!(sinks_of(&r, "k"), vec![sink("fetch_it", &["process"], Some("u"))]);
-    let untrusted = file_capability_report(&module, CapabilityMode::Inferred, 0, &|_| false);
-    assert_eq!(sinks_of(&untrusted, "k"), vec![], "a call into non-stdlib code is not a sink");
+}
+
+#[test]
+fn call_into_a_same_file_helper_is_not_a_sink() {
+    // The helper's own sinks are reported where it is declared.
+    let r = report("fn h() -> str {\n    return env_get(\"H\")\n}\nfn k() -> str {\n    return h()\n}\n");
+    assert_eq!(sinks_of(&r, "k"), vec![]);
+    assert_eq!(sinks_of(&r, "h"), vec![sink("env_get", &["process"], Some("H"))]);
+}
+
+#[test]
+fn another_files_function_used_as_a_value_is_a_sink() {
+    // Handed to a HOF, stored in a struct field, bound to a local: each
+    // delegates the function's authority.
+    let user = concat!(
+        "struct Reg {\n    reader: fn(str) -> str\n}\n",
+        "fn apply(f: fn(str) -> str, x: str) -> str {\n    return f(x)\n}\n",
+        "fn by_arg() -> str {\n    return apply(fetch_it, \"a\")\n}\n",
+        "fn by_field() -> str {\n    let r = Reg { reader: fetch_it }\n    return r.reader(\"b\")\n}\n",
+        "fn by_local() -> str {\n    let g = fetch_it\n    return g(\"c\")\n}\n",
+        "fn pure_value() -> str {\n    let g = pure_it\n    return g(\"d\")\n}\n",
+    );
+    let r = report_with_lib(user, LIB);
+    for f in ["by_arg", "by_field", "by_local"] {
+        let s = sinks_of(&r, f);
+        assert!(
+            s.iter().any(|(callee, caps, _)| callee == "fetch_it (as value)" && caps == &["process".to_string()]),
+            "{f}: {s:?}"
+        );
+    }
+    assert_eq!(sinks_of(&r, "pure_value"), vec![], "a value without authority is not a sink");
 }

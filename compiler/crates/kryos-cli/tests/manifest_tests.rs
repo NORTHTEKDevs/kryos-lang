@@ -347,4 +347,22 @@ fn manifest_without_inferred_has_no_sinks_or_public() {
     assert_eq!(code, 0);
     let json: serde_json::Value = serde_json::from_str(&stdout).expect("json");
     assert!(json.get("public").is_none(), "{json}");
+    assert!(json.get("inferred").is_none(), "{json}");
+}
+
+#[test]
+fn manifest_inferred_is_marked_so_diff_can_refuse_mixed_modes() {
+    let (stdout, stderr, code) = run_full(&["manifest", "--caps", "--inferred", "tests/manifest/sinks.kry"]);
+    assert_eq!(code, 0, "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(json["inferred"], true, "{json}");
+    let dir = std::env::temp_dir().join(format!("kryos_manifest_inferred_dir_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy("tests/manifest/sinks.kry", dir.join("sinks.kry")).unwrap();
+    let (stdout, stderr, code) = run_full(&["manifest", "--caps", "--inferred", dir.to_str().unwrap()]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(code, 0, "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(json["inferred"], true, "directory manifest: {json}");
 }
