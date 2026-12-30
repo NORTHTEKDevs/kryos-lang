@@ -17724,7 +17724,9 @@ pub fn mark_stdlib_file(file_id: u32) {
     });
 }
 
-fn is_stdlib_file(file_id: u32) -> bool {
+/// Are declarations with spans in file `file_id` the stdlib's own (as the
+/// last import resolution marked them)?
+pub fn is_stdlib_file(file_id: u32) -> bool {
     STDLIB_FILES.with(|s| s.borrow().contains(&file_id))
 }
 

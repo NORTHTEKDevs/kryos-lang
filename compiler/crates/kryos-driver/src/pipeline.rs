@@ -1615,23 +1615,15 @@ pub struct FileReportEntry {
 
 /// [`inferred_function_capabilities`] with each declaration's gated call
 /// sites (`kryos manifest --inferred`). A call into a function the stdlib
-/// declares counts as a sink when that function exercises authority; the
-/// stdlib is every file under [`crate::resolve::stdlib_dirs`].
+/// declares counts as a sink when that function exercises authority; which
+/// files are the stdlib is what import resolution marked
+/// ([`kryos_types::is_stdlib_file`]). Imported modules carry file ids of their
+/// own, outside the entry file's source map.
 pub fn inferred_file_report(path: &Path) -> Result<Vec<FileReportEntry>, Vec<Diagnostic>> {
     let (module, _receivers, diagnostics, sm) = check_front_end(path).map_err(|(d, _)| d)?;
     if diagnostics.iter().any(|d| d.is_error()) {
         return Err(diagnostics);
     }
-    let stdlib = crate::resolve::stdlib_dirs(path);
-    let trusted: std::collections::HashSet<u32> = (0u32..)
-        .map_while(|id| sm.get_file(id).map(|f| (id, f)))
-        .filter(|(_, f)| {
-            let p = Path::new(&f.name);
-            let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-            stdlib.iter().any(|d| p.starts_with(d))
-        })
-        .map(|(id, _)| id)
-        .collect();
     let sorted = |caps: &kryos_capabilities::CapabilitySet| {
         let mut names: Vec<String> = caps.iter().map(|c| c.to_string()).collect();
         names.sort();
@@ -1641,7 +1633,7 @@ pub fn inferred_file_report(path: &Path) -> Result<Vec<FileReportEntry>, Vec<Dia
         &module,
         CapabilityMode::Inferred,
         0,
-        &|id| trusted.contains(&id),
+        &kryos_types::is_stdlib_file,
     );
     Ok(report
         .into_iter()
