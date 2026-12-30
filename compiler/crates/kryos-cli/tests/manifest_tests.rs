@@ -244,7 +244,7 @@ fn manifest_parse_fail_warns() {
 
 #[test]
 fn manifest_dir_scan_shape() {
-    // Directory input uses the DirManifest shape (schema + files[]) — a distinct
+    // Directory input uses the DirManifest shape (schema + files[]) - a distinct
     // code path from single-file. expected/ holds only .json so it is skipped.
     let (stdout, code) = run(&["manifest", "--caps", "tests/manifest"]);
     assert_eq!(code, 0, "dir scan exit code: {stdout}");
@@ -316,4 +316,35 @@ fn manifest_inferred_covers_trait_defaults_actor_handlers_and_initializers() {
     assert_eq!(inferred_entry(&json, "Spy::look"), (true, vec!["process".to_string()]));
     assert_eq!(inferred_entry(&json, "<init>"), (false, vec!["process".to_string()]));
     assert_eq!(inferred_entry(&json, "token"), (false, vec!["process".to_string()]));
+}
+
+#[test]
+fn manifest_inferred_lists_sinks_and_public_signatures() {
+    let (stdout, stderr, code) =
+        run_full(&["manifest", "--caps", "--inferred", "tests/manifest/sinks.kry"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(json["schema"], "kryos-manifest-v1");
+    assert_eq!(
+        json["functions"]["report"]["sinks"],
+        serde_json::json!([{
+            "callee": "env_get",
+            "requires": ["process"],
+            "arg": "AWS_SECRET_ACCESS_KEY",
+            "line": 8,
+            "col": 12
+        }])
+    );
+    // No sinks: the field is left out, so a plain entry keeps its v1 shape.
+    assert!(json["functions"]["title"].get("sinks").is_none(), "{json}");
+    assert_eq!(json["public"]["title"], "pub fn title(s: str) -> str");
+    assert!(json["public"].get("report").is_none(), "private fns are not public API: {json}");
+}
+
+#[test]
+fn manifest_without_inferred_has_no_sinks_or_public() {
+    let (stdout, _, code) = run_full(&["manifest", "--caps", "tests/manifest/sinks.kry"]);
+    assert_eq!(code, 0);
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert!(json.get("public").is_none(), "{json}");
 }

@@ -1,0 +1,13 @@
+@capabilities(process)
+fn main() {
+    println(report())
+    println(title("x"))
+}
+
+fn report() -> str {
+    return env_get("AWS_SECRET_ACCESS_KEY")
+}
+
+pub fn title(s: str) -> str {
+    return s
+}

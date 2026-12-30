@@ -17,10 +17,27 @@ pub struct ManifestOptions {
     pub inferred: bool,
 }
 
-#[derive(Serialize)]
+// Field order matters to `kryos-capdiff`, whose scanner finds each
+// `"capabilities":` key and reads the function name before the nearest `{`:
+// `sinks` comes after `capabilities`, and a sink names its set `requires`, so
+// a sink object is never mistaken for a function.
+#[derive(Serialize, Clone)]
 struct FnEntry {
     capabilities: Vec<String>,
     annotated: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    sinks: Vec<SinkJson>,
+}
+
+/// A gated call site (`--inferred` only).
+#[derive(Serialize, Clone)]
+struct SinkJson {
+    callee: String,
+    requires: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arg: Option<String>,
+    line: u32,
+    col: u32,
 }
 
 #[derive(Serialize)]
@@ -29,6 +46,9 @@ struct SingleManifest {
     source: String,
     functions: BTreeMap<String, FnEntry>,
     unannotated_count: usize,
+    /// Public API, name -> signature (`--inferred` only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Serialize)]
@@ -36,6 +56,8 @@ struct DirFileEntry {
     source: String,
     functions: BTreeMap<String, FnEntry>,
     unannotated_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Serialize)]
@@ -55,6 +77,52 @@ struct FileResult {
     source: String,
     functions: BTreeMap<String, FnData>,
     unannotated_count: usize,
+    public: Option<BTreeMap<String, String>>,
+}
+
+/// The file's public API for `kryos manifest-diff`: each `pub` item's
+/// signature, with a struct's fields, an enum's variants and a trait's method
+/// signatures inlined so a change to any of them shows; `pub` impl methods are
+/// keyed `Target::method`.
+fn public_api(src: &str) -> BTreeMap<String, String> {
+    let Ok(module) = kryos_parser::parse(kryos_lexer::Lexer::new(src, 0).tokenize()) else {
+        return BTreeMap::new();
+    };
+    let render = |item: &kryos_doc::DocItem| {
+        let members: Vec<String> = item
+            .fields
+            .iter()
+            .chain(&item.variants)
+            .cloned()
+            .chain(item.methods.iter().map(|m| m.signature.clone()))
+            .collect();
+        if members.is_empty() {
+            item.signature.clone()
+        } else {
+            format!("{} {{ {} }}", item.signature, members.join("; "))
+        }
+    };
+    let mut out = BTreeMap::new();
+    for item in kryos_doc::extract_docs_from_module(&module, src) {
+        if item.public {
+            out.insert(item.name.clone(), render(&item));
+        }
+    }
+    for decl in &module.declarations {
+        if let Decl::Impl { target, methods, .. } = decl {
+            let block = kryos_ast::Module {
+                name: String::new(),
+                declarations: methods.clone(),
+                span: module.span,
+            };
+            for item in kryos_doc::extract_docs_from_module(&block, src) {
+                if item.public {
+                    out.insert(format!("{target}::{}", item.name), render(&item));
+                }
+            }
+        }
+    }
+    out
 }
 
 fn collect_kry(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -93,7 +161,7 @@ fn scan_file(path: &Path, strict: bool) -> FileResult {
         Ok(t) => t,
         Err(e) => {
             eprintln!("kryos manifest: warning: skipped {source} (read error: {e})");
-            return FileResult { source, functions: BTreeMap::new(), unannotated_count: 0 };
+            return FileResult { source, functions: BTreeMap::new(), unannotated_count: 0, public: None };
         }
     };
     let tokens = kryos_lexer::Lexer::new(&src_text, 0).tokenize();
@@ -101,7 +169,7 @@ fn scan_file(path: &Path, strict: bool) -> FileResult {
         Ok(m) => m,
         Err(_) => {
             eprintln!("kryos manifest: warning: skipped {source} (parse error)");
-            return FileResult { source, functions: BTreeMap::new(), unannotated_count: 0 };
+            return FileResult { source, functions: BTreeMap::new(), unannotated_count: 0, public: None };
         }
     };
 
@@ -115,14 +183,14 @@ fn scan_file(path: &Path, strict: bool) -> FileResult {
                 if annotated {
                     let (caps, set) = caps_from_annotations(annotations);
                     functions.insert(name.clone(), FnData {
-                        entry: FnEntry { capabilities: caps, annotated: true },
+                        entry: FnEntry { capabilities: caps, annotated: true, sinks: Vec::new() },
                         cap_set: Some(set),
                     });
                 } else {
                     unannotated_count += 1;
                     if strict {
                         functions.insert(name.clone(), FnData {
-                            entry: FnEntry { capabilities: vec![], annotated: false },
+                            entry: FnEntry { capabilities: vec![], annotated: false, sinks: Vec::new() },
                             cap_set: None,
                         });
                     }
@@ -136,14 +204,14 @@ fn scan_file(path: &Path, strict: bool) -> FileResult {
                         if annotated {
                             let (caps, set) = caps_from_annotations(annotations);
                             functions.insert(key, FnData {
-                                entry: FnEntry { capabilities: caps, annotated: true },
+                                entry: FnEntry { capabilities: caps, annotated: true, sinks: Vec::new() },
                                 cap_set: Some(set),
                             });
                         } else {
                             unannotated_count += 1;
                             if strict {
                                 functions.insert(key, FnData {
-                                    entry: FnEntry { capabilities: vec![], annotated: false },
+                                    entry: FnEntry { capabilities: vec![], annotated: false, sinks: Vec::new() },
                                     cap_set: None,
                                 });
                             }
@@ -159,14 +227,14 @@ fn scan_file(path: &Path, strict: bool) -> FileResult {
                         if annotated {
                             let (caps, set) = caps_from_annotations(annotations);
                             functions.insert(key, FnData {
-                                entry: FnEntry { capabilities: caps, annotated: true },
+                                entry: FnEntry { capabilities: caps, annotated: true, sinks: Vec::new() },
                                 cap_set: Some(set),
                             });
                         } else {
                             unannotated_count += 1;
                             if strict {
                                 functions.insert(key, FnData {
-                                    entry: FnEntry { capabilities: vec![], annotated: false },
+                                    entry: FnEntry { capabilities: vec![], annotated: false, sinks: Vec::new() },
                                     cap_set: None,
                                 });
                             }
@@ -178,16 +246,17 @@ fn scan_file(path: &Path, strict: bool) -> FileResult {
         }
     }
 
-    FileResult { source, functions, unannotated_count }
+    FileResult { source, functions, unannotated_count, public: None }
 }
 
 /// `--inferred`: run the real front end and capability pass on `path` and
 /// list every function and impl method with what the checker charges its
 /// callers. A file that does not check is an error, never a shorter manifest:
-/// a dropped function would hide a widening from `capdiff`.
+/// a dropped function would hide a widening from `capdiff`. Each entry also
+/// lists its gated call sites, and the file its public API.
 fn scan_file_inferred(path: &Path) -> Result<FileResult, String> {
     let source = path.display().to_string().replace('\\', "/");
-    let entries = kryos_driver::inferred_function_capabilities(path).map_err(|diags| {
+    let entries = kryos_driver::inferred_file_report(path).map_err(|diags| {
         let first = diags
             .iter()
             .find(|d| d.is_error())
@@ -197,23 +266,30 @@ fn scan_file_inferred(path: &Path) -> Result<FileResult, String> {
     })?;
     let mut functions = BTreeMap::new();
     let mut unannotated_count = 0usize;
-    for (name, annotated, caps) in entries {
-        if !annotated {
+    for e in entries {
+        if !e.annotated {
             unannotated_count += 1;
         }
         let mut set = CapabilitySet::empty();
-        for c in &caps {
+        for c in &e.caps {
             if let Some(cap) = Capability::from_str(c) {
                 set.insert(cap);
             }
         }
-        let capabilities = if set.has(Capability::All) { vec!["all".to_string()] } else { caps };
-        functions.insert(name, FnData {
-            entry: FnEntry { capabilities, annotated },
+        let capabilities = if set.has(Capability::All) { vec!["all".to_string()] } else { e.caps };
+        let sinks = e
+            .sinks
+            .into_iter()
+            .map(|s| SinkJson { callee: s.callee, requires: s.caps, arg: s.arg, line: s.line, col: s.col })
+            .collect();
+        functions.insert(e.name, FnData {
+            entry: FnEntry { capabilities, annotated: e.annotated, sinks },
             cap_set: Some(set),
         });
     }
-    Ok(FileResult { source, functions, unannotated_count })
+    // The file already checked, so it reads and parses.
+    let public = fs::read_to_string(path).ok().map(|src| public_api(&src));
+    Ok(FileResult { source, functions, unannotated_count, public })
 }
 
 pub fn execute(opts: ManifestOptions) -> Result<(), String> {
@@ -270,12 +346,7 @@ pub fn execute(opts: ManifestOptions) -> Result<(), String> {
 
     // Build per-file function maps for serialization / pretty output.
     let make_fn_map = |fr: &FileResult| -> BTreeMap<String, FnEntry> {
-        fr.functions.iter().map(|(k, v)| {
-            (k.clone(), FnEntry {
-                capabilities: v.entry.capabilities.clone(),
-                annotated: v.entry.annotated,
-            })
-        }).collect()
+        fr.functions.iter().map(|(k, v)| (k.clone(), v.entry.clone())).collect()
     };
 
     // Build output string based on format.
@@ -302,11 +373,13 @@ pub fn execute(opts: ManifestOptions) -> Result<(), String> {
                 source: fr.source.clone(),
                 functions: make_fn_map(fr),
                 unannotated_count: fr.unannotated_count,
+                public: fr.public.clone(),
             }).unwrap_or_else(|| SingleManifest {
                 schema: "kryos-manifest-v1",
                 source: root.display().to_string().replace('\\', "/"),
                 functions: BTreeMap::new(),
                 unannotated_count: 0,
+                public: None,
             });
             serde_json::to_string_pretty(&fr).map_err(|e| e.to_string())?
         } else {
@@ -316,6 +389,7 @@ pub fn execute(opts: ManifestOptions) -> Result<(), String> {
                     source: fr.source.clone(),
                     functions: make_fn_map(fr),
                     unannotated_count: fr.unannotated_count,
+                    public: fr.public.clone(),
                 })
                 .collect();
             dir_files.sort_by(|a, b| a.source.cmp(&b.source));

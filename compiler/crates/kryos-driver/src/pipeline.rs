@@ -1594,6 +1594,79 @@ pub fn inferred_function_capabilities(
         .collect())
 }
 
+/// A gated call site of one [`FileReportEntry`], 1-based line and column.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SinkEntry {
+    pub callee: String,
+    pub caps: Vec<String>,
+    pub arg: Option<String>,
+    pub line: u32,
+    pub col: u32,
+}
+
+/// [`inferred_function_capabilities`]'s entry with the declaration's sinks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileReportEntry {
+    pub name: String,
+    pub annotated: bool,
+    pub caps: Vec<String>,
+    pub sinks: Vec<SinkEntry>,
+}
+
+/// [`inferred_function_capabilities`] with each declaration's gated call
+/// sites (`kryos manifest --inferred`). A call into a function the stdlib
+/// declares counts as a sink when that function exercises authority; the
+/// stdlib is every file under [`crate::resolve::stdlib_dirs`].
+pub fn inferred_file_report(path: &Path) -> Result<Vec<FileReportEntry>, Vec<Diagnostic>> {
+    let (module, _receivers, diagnostics, sm) = check_front_end(path).map_err(|(d, _)| d)?;
+    if diagnostics.iter().any(|d| d.is_error()) {
+        return Err(diagnostics);
+    }
+    let stdlib = crate::resolve::stdlib_dirs(path);
+    let trusted: std::collections::HashSet<u32> = (0u32..)
+        .map_while(|id| sm.get_file(id).map(|f| (id, f)))
+        .filter(|(_, f)| {
+            let p = Path::new(&f.name);
+            let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            stdlib.iter().any(|d| p.starts_with(d))
+        })
+        .map(|(id, _)| id)
+        .collect();
+    let sorted = |caps: &kryos_capabilities::CapabilitySet| {
+        let mut names: Vec<String> = caps.iter().map(|c| c.to_string()).collect();
+        names.sort();
+        names
+    };
+    let report = kryos_capabilities::file_capability_report(
+        &module,
+        CapabilityMode::Inferred,
+        0,
+        &|id| trusted.contains(&id),
+    );
+    Ok(report
+        .into_iter()
+        .map(|r| FileReportEntry {
+            caps: sorted(&r.caps),
+            sinks: r
+                .sinks
+                .iter()
+                .map(|s| {
+                    let (line, col) = sm.offset_to_line_col(s.span.file_id, s.span.start);
+                    SinkEntry {
+                        callee: s.callee.clone(),
+                        caps: sorted(&s.caps),
+                        arg: s.arg.clone(),
+                        line,
+                        col,
+                    }
+                })
+                .collect(),
+            name: r.name,
+            annotated: r.annotated,
+        })
+        .collect())
+}
+
 /// Lex, parse, resolve and merge imports, expand derives, strip cfg and type
 /// check `path`: the shared front of every file check. `Err` is the early
 /// stop (unreadable file, lex or parse failure, unresolvable import), with
