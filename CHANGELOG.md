@@ -135,6 +135,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `kryos watch --run check` checked in the permissive capability mode, so
+  an unannotated `main` reading the environment passed there while
+  `kryos check` rejected it; it now uses the default `inferred` mode.
+  `kryos watch` and `kryos check --watch` re-run when any module the file
+  imports changes (they polled only the root file), and a watched program
+  that exits non-zero no longer ends the watcher.
 - An actor handler that pushed a message argument into its state
   (`self.lines = push(self.lines, s)`, or `lines = push(lines, s)`) stored it
   without the array taking its own reference, and the handler's exit released

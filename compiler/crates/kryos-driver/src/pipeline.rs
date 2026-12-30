@@ -1759,6 +1759,7 @@ fn check_front_end_cfg(
     // Source map
     let mut source_map = SourceMap::default();
     let file_id = source_map.add_file(path.to_string_lossy().to_string(), source.to_string());
+    resolve::reset_read_sources();
     crate::stage_timer::start();
 
     // Lex (diagnostics-carrying; see check_file_with_options_full note).

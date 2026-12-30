@@ -415,6 +415,12 @@ fn record_read_source(path: &Path, source: &str) {
     });
 }
 
+/// Every module file read since the last [`reset_read_sources`] (canonical
+/// paths, the stdlib's included): what `kryos watch` polls for changes.
+pub fn read_source_paths() -> Vec<std::path::PathBuf> {
+    READ_SOURCES.with(|r| r.borrow().keys().map(std::path::PathBuf::from).collect())
+}
+
 /// `path=hash` for every module file read since the last
 /// [`reset_read_sources`], one per line in path order: a stable text for the
 /// build-cache key.

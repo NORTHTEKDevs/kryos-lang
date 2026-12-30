@@ -6,8 +6,8 @@ use std::time::Duration;
 use kryos_driver::CapabilityMode;
 use kryos_errors::render_diagnostic;
 
-/// Execute the check command, polling for mtime changes every 300ms.
-/// Loops forever (Ctrl-C to exit).
+/// Execute the check command, re-checking every 300ms when the file or a
+/// module it imports changes. Loops forever (Ctrl-C to exit).
 pub fn execute_watch(
     path: &str,
     skip_ownership: bool,
@@ -18,23 +18,17 @@ pub fn execute_watch(
     if !p.exists() {
         return Err(format!("kryos check: '{}' does not exist", path));
     }
-    let mut last_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
     eprintln!(
         "\x1b[1mkryos check --watch\x1b[0m {} (every 300ms; Ctrl-C to exit)",
         p.display()
     );
     eprintln!();
-    let _ = execute_fmt(path, skip_ownership, cap_mode, json);
-    loop {
-        std::thread::sleep(Duration::from_millis(300));
-        let cur = std::fs::metadata(p).and_then(|m| m.modified()).ok();
-        if cur != last_mtime {
-            last_mtime = cur;
-            eprintln!();
-            eprintln!("\x1b[33mwatch:\x1b[0m change detected, re-checking…");
-            let _ = execute_fmt(path, skip_ownership, cap_mode, json);
+    super::watch_cmd::poll_loop(p, Duration::from_millis(300), |_| {
+        match execute_fmt(path, skip_ownership, cap_mode, json) {
+            Ok(()) => eprintln!("\x1b[32mwatch:\x1b[0m ok"),
+            Err(e) => eprintln!("\x1b[31mwatch:\x1b[0m {e}"),
         }
-    }
+    })
 }
 
 /// Execute the check command.

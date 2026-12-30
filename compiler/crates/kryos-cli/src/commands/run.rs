@@ -45,7 +45,13 @@ pub fn execute(
     args: &[String],
     cap_mode: kryos_driver::CapabilityMode,
 ) -> Result<(), String> {
-    execute_inner(file, args, false, cap_mode, false)
+    execute_inner(file, args, false, cap_mode, false, true)
+}
+
+/// `kryos watch`'s run: like [`execute`], but a program that exits non-zero
+/// is reported as `Err` instead of ending this process.
+pub fn execute_for_watch(file: &str, cap_mode: kryos_driver::CapabilityMode) -> Result<(), String> {
+    execute_inner(file, &[], false, cap_mode, false, false)
 }
 
 /// `kryos run` from the CLI: `time` prints "compile: Xms, exec: Yms, total:
@@ -59,7 +65,7 @@ pub fn execute_with(
     cap_mode: kryos_driver::CapabilityMode,
     json: bool,
 ) -> Result<(), String> {
-    execute_inner(file, args, time, cap_mode, json)
+    execute_inner(file, args, time, cap_mode, json, true)
 }
 
 fn execute_inner(
@@ -68,6 +74,7 @@ fn execute_inner(
     time: bool,
     cap_mode: kryos_driver::CapabilityMode,
     json: bool,
+    exit_with_program: bool,
 ) -> Result<(), String> {
     let total_start = Instant::now();
     let mut resolved = std::path::PathBuf::from(file);
@@ -197,7 +204,11 @@ fn execute_inner(
                 );
             }
             if !status.success() {
-                std::process::exit(status.code().unwrap_or(1));
+                let code = status.code().unwrap_or(1);
+                if !exit_with_program {
+                    return Err(format!("program exited with code {code}"));
+                }
+                std::process::exit(code);
             }
             Ok(())
         }
