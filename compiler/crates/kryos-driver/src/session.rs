@@ -1,0 +1,59 @@
+//! A warm compiler for `kryos watch` and the language server.
+//!
+//! A `CompileSession` keeps what a compile derives from unchanged input and
+//! reuses it on the next compile. Today that is the parsed AST of every
+//! imported module, keyed by its canonical path and the hash of its text; the
+//! analysis passes (types, ownership, capabilities, ceilings) still run over
+//! the whole program on every call, so a warm compile reports exactly what a
+//! cold one does (`tests/session.rs` pins it).
+
+use std::path::Path;
+
+use kryos_capabilities::CapabilityMode;
+use kryos_errors::{Diagnostic, SourceMap};
+
+use crate::config::BuildConfig;
+use crate::pipeline::{Backend, CompileResult};
+use crate::resolve::{self, ParseCache};
+
+#[derive(Default)]
+pub struct CompileSession {
+    parsed: ParseCache,
+    module_parses: u64,
+}
+
+impl CompileSession {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `kryos check` of `path` in `mode`, reusing unchanged imported modules.
+    pub fn check(&mut self, path: &Path, mode: CapabilityMode) -> (Vec<Diagnostic>, SourceMap) {
+        self.warm(|| crate::pipeline::check_file_with_options_full(path, false, mode))
+    }
+
+    /// Compile `path` as [`crate::compile_file_with_backend`] does, reusing
+    /// unchanged imported modules.
+    pub fn compile(&mut self, path: &Path, config: &BuildConfig, backend: Option<&dyn Backend>) -> CompileResult {
+        self.warm(|| crate::pipeline::compile_file_with_backend(path, config, backend))
+    }
+
+    /// Imported modules this session has lexed and parsed (cache misses).
+    pub fn module_parses(&self) -> u64 {
+        self.module_parses
+    }
+
+    /// Imported modules currently held.
+    pub fn cached_modules(&self) -> usize {
+        self.parsed.len()
+    }
+
+    fn warm<R>(&mut self, compile: impl FnOnce() -> R) -> R {
+        resolve::install_parse_cache(std::mem::take(&mut self.parsed));
+        let result = compile();
+        let (parsed, parses) = resolve::take_parse_cache();
+        self.parsed = parsed;
+        self.module_parses += parses;
+        result
+    }
+}

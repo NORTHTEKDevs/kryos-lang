@@ -20,7 +20,10 @@ pub mod config;
 pub mod pipeline;
 pub mod resolve;
 pub mod runtime;
+pub mod session;
 pub mod stage_timer;
+
+pub use session::CompileSession;
 
 // Re-export key types for convenient use from the CLI and other consumers.
 pub use config::{BuildConfig, BuildMode, OutputType};

@@ -401,18 +401,19 @@ pub fn reset_read_sources() {
     READ_SOURCES.with(|r| r.borrow_mut().clear());
 }
 
-fn record_read_source(path: &Path, source: &str) {
+/// Record `path` as read by this compile; returns its canonical path and the
+/// hash of its text.
+fn record_read_source(path: &Path, source: &str) -> (PathBuf, u64) {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     source.len().hash(&mut h);
     source.hash(&mut h);
-    let key = fs::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .to_string();
+    let hash = h.finish();
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     READ_SOURCES.with(|r| {
-        r.borrow_mut().insert(key, h.finish());
+        r.borrow_mut().insert(canonical.to_string_lossy().to_string(), hash);
     });
+    (canonical, hash)
 }
 
 /// Every module file read since the last [`reset_read_sources`] (canonical
@@ -442,18 +443,24 @@ pub fn stdlib_dir_fingerprint(importing_file: &Path) -> String {
         .unwrap_or_else(|| "none".to_string())
 }
 
-thread_local! {
-    static MODULE_FILE_IDS: RefCell<std::collections::HashMap<PathBuf, u32>> =
-        RefCell::new(std::collections::HashMap::new());
+/// Imported module file ids, one per canonical path for the whole process:
+/// a `CompileSession` reuses a module's AST (and so the ids in its spans) on
+/// whatever thread compiles next, so an id must never mean a different file
+/// on another thread.
+static MODULE_FILE_IDS: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, u32>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn module_file_ids() -> std::sync::MutexGuard<'static, HashMap<PathBuf, u32>> {
+    MODULE_FILE_IDS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// File ids of imported modules start here, clear of the ids a compilation's own `SourceMap`
 /// hands out (0 for the file being compiled) and of the checker's export tags (the top bits).
 pub const MODULE_FILE_ID_BASE: u32 = 1 << 20;
 
-/// Every imported module file read on this thread, canonical path and file id.
+/// Every imported module file read in this process, canonical path and file id.
 pub fn module_file_paths() -> Vec<(PathBuf, u32)> {
-    MODULE_FILE_IDS.with(|m| m.borrow().iter().map(|(p, id)| (p.clone(), *id)).collect())
+    module_file_ids().iter().map(|(p, id)| (p.clone(), *id)).collect()
 }
 
 /// One `use` the last [`resolve_imports`] followed: the importing file, the
@@ -492,11 +499,31 @@ pub fn redirect_dep_root(redirect: &Path, project_root: &Path) -> Option<PathBuf
 
 fn module_file_id(path: &Path) -> u32 {
     let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    MODULE_FILE_IDS.with(|m| {
-        let mut m = m.borrow_mut();
-        let next = MODULE_FILE_ID_BASE + m.len() as u32;
-        *m.entry(key).or_insert(next)
-    })
+    let mut m = module_file_ids();
+    let next = MODULE_FILE_ID_BASE + m.len() as u32;
+    *m.entry(key).or_insert(next)
+}
+
+/// A warm `CompileSession`'s parsed modules: canonical path -> (hash of the
+/// text, AST). An entry is reused only while the file's text is unchanged.
+pub type ParseCache = HashMap<PathBuf, (u64, Module)>;
+
+thread_local! {
+    static PARSE_CACHE: RefCell<Option<ParseCache>> = const { RefCell::new(None) };
+    static MODULE_PARSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Use `cache` for the module parses on this thread until [`take_parse_cache`].
+pub fn install_parse_cache(cache: ParseCache) {
+    PARSE_CACHE.with(|c| *c.borrow_mut() = Some(cache));
+    MODULE_PARSES.with(|n| n.set(0));
+}
+
+/// Remove the installed cache, with how many modules were parsed (cache
+/// misses) since [`install_parse_cache`].
+pub fn take_parse_cache() -> (ParseCache, u64) {
+    let cache = PARSE_CACHE.with(|c| c.borrow_mut().take()).unwrap_or_default();
+    (cache, MODULE_PARSES.with(|n| n.get()))
 }
 
 /// Parse a module file and return its AST.
@@ -505,10 +532,22 @@ fn parse_module_file(path: &Path) -> Result<(Module, kryos_errors::SourceMap), R
         path: path.to_path_buf(),
         error: e.to_string(),
     })?;
-    record_read_source(path, &source);
+    let (key, hash) = record_read_source(path, &source);
 
     let mut source_map = kryos_errors::SourceMap::default();
     source_map.add_file(path.to_string_lossy().to_string(), source.clone());
+
+    let cached = PARSE_CACHE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|cache| cache.get(&key))
+            .filter(|(h, _)| *h == hash)
+            .map(|(_, m)| m.clone())
+    });
+    if let Some(module) = cached {
+        return Ok((module, source_map));
+    }
+
     // Every module gets its own file id in its source positions: the checker exports types to the
     // MIR keyed by span, and two modules lexed with one id shared spans (a user `let` took the type
     // of a stdlib `let` at the same offsets). The id is stable per path within a process.
@@ -519,6 +558,12 @@ fn parse_module_file(path: &Path) -> Result<(Module, kryos_errors::SourceMap), R
         path: path.to_path_buf(),
         diagnostics: diags,
     })?;
+    MODULE_PARSES.with(|n| n.set(n.get() + 1));
+    PARSE_CACHE.with(|c| {
+        if let Some(cache) = c.borrow_mut().as_mut() {
+            cache.insert(key, (hash, module.clone()));
+        }
+    });
 
     Ok((module, source_map))
 }

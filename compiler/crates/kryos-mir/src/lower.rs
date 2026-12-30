@@ -3298,8 +3298,12 @@ pub fn lower_module_with_receivers(
         }
     }
 
-    // Generate dispatch functions for each actor.
-    for (actor_name, handlers) in &ctx.actor_defs {
+    // Generate dispatch functions for each actor, in name order: `actor_defs`
+    // is a HashMap, and its iteration order made the module's function order
+    // (MIR dump, object layout) differ from one compile to the next.
+    let mut actor_defs: Vec<_> = ctx.actor_defs.iter().collect();
+    actor_defs.sort_by(|a, b| a.0.cmp(b.0));
+    for (actor_name, handlers) in actor_defs {
         let field_tys = ctx.struct_defs.get(actor_name.as_str()).cloned().unwrap_or_default();
         let teardown: Vec<(u32, MirType, Option<&'static str>)> = ctx
             .actor_state_fields
