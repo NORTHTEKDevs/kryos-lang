@@ -1,0 +1,38 @@
+// v1.5 ownership verifier (Task 3 triage): a FRESH function value stored as a
+// struct field (`H { f: setz }`, `H { f: |a| .. }`) leaked its closure block:
+// the literal retains the field, and the temp's own reference was never released.
+// fresh function values as struct fields: named fn, inline lambda, called through the field
+struct H {
+    f: fn([i64]),
+    g: fn(i64) -> i64,
+}
+
+fn setz(a: [i64]) {
+    a[0] = 99
+}
+
+fn body(i: i64) -> i64 {
+    let k = i % 3
+    let h = H { f: setz, g: |x: i64| x + k }
+    let xs: [i64] = [1, 2, 3]
+    let f = h.f
+    f(xs)
+    let w = H { f: |a: [i64]| { a[1] = 7 }, g: |x: i64| x * 2 }
+    let wf = w.f
+    wf(xs)
+    let g = w.g
+    return xs[0] + xs[1] + h.g(1) - k + g(1)
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let mut s = 0
+    let mut i = 0
+    while i < n {
+        s = s + body(i)
+        i = i + 1
+    }
+    println("sum={s}")
+}

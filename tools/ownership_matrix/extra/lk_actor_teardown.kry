@@ -1,0 +1,47 @@
+// v1.5 P2 (found by the memory differential fuzzer: every gen_grammar program
+// ended with one arc alive on all three backends): an actor's dispatch loop
+// returned when its mailbox closed at `main` exit without releasing the actor
+// state block or the heap values its fields held, although the runtime joins
+// the actor there and memory is documented as reclaimed at `main` exit
+// (tests/known_failures/bd_actor_lifetime.kry). One actor per iteration makes
+// the leak grow with n. Fields cover each release kind: str, array, map,
+// closure (release_if_ne) and an owned struct (type-directed drop).
+use std::option::{Option, Some, None}
+
+struct P { name: str, tags: [str] }
+
+actor Box {
+    last: str
+    lines: [str]
+    seen: map<str, i64>
+    f: fn(i64) -> i64
+    p: P
+    o: Option<str>
+
+    fn put(self, s: str, k: i64, reply: i64) {
+        self.lines = push(self.lines, s)
+        self.last = s + "!"
+        self.seen[s] = k
+        self.f = |x: i64| x + k
+        self.p = P { name: s, tags: [s, "t"] }
+        self.o = Some(s)
+        send(reply, len(self.lines) + len(self.seen) + len(self.p.tags))
+    }
+}
+
+fn main() {
+    let a = args()
+    let n = parse_int(a[len(a) - 1])
+    let ch = chan()
+    let mut ok = 0
+    let mut i = 0
+    while i < n {
+        let b = Box()
+        b.put("v{i}", i, ch)
+        if recv(ch) == 4 {
+            ok = ok + 1
+        }
+        i = i + 1
+    }
+    println("ok={ok}")
+}

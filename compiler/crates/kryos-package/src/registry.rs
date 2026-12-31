@@ -683,6 +683,7 @@ mod tests {
                 repository: None,
             },
             dependencies: Default::default(),
+            dependency_caps: Default::default(),
             build: Default::default(),
             capabilities: Default::default(),
         };
@@ -804,6 +805,7 @@ mod tests {
                 repository: None,
             },
             dependencies: Default::default(),
+            dependency_caps: Default::default(),
             build: Default::default(),
             capabilities: Default::default(),
         };

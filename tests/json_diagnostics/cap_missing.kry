@@ -1,0 +1,7 @@
+fn helper() -> str {
+    return file_read("x.txt")
+}
+
+fn main() {
+    println(helper())
+}

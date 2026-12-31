@@ -65,8 +65,63 @@ Every `kryos` subcommand at a glance. For full options, run `kryos <command> --h
 | Command | Purpose |
 | --- | --- |
 | `kryos doctor [--verbose]` | Diagnose toolchain installation (linker, rt-libs, env, optional tools) |
-| `kryos watch <file> [--interval=N] [--run=run|check]` | Mtime-poll watch + auto-rerun on change |
+| `kryos watch <file> [--interval=N] [--run=run|check]` | Mtime-poll watch + auto-rerun when the file or any module it imports changes; checks in the default (`inferred`) capability mode; a program's non-zero exit is reported, not fatal |
 | `kryos version` | Detailed version + build info |
+| `kryos manifest --caps [--inferred] [path]` | Per-function capability manifest (`kryos-manifest-v1` JSON, or `--format pretty`). `--inferred` type-checks and capability-checks each file and lists every function and impl method with the capabilities the checker infers, unannotated ones included (a file that does not check, or fails the inferred capability check, is an error); diff two with `ecosystem/kryos-capdiff`, which exits 1 when authority is added. With `--inferred` each function also lists its `sinks` (gated call sites and raw pointer casts: callee, `requires`, literal first `arg`, the text of all arguments `arg_expr` unless that literal is the only one, `line`, `col`; calls outside every declaration under `<module>`) and the file a `public` map of `pub` signatures. `--deny cap,..` exits 1 if any function holds one |
+| `kryos manifest-diff BASE HEAD [--format markdown\|json]` | Semantic diff of two manifests for a PR comment: changed capabilities, new, removed or changed sinks, and changed public signatures. Exits 1 if a function widened, a new function holds capabilities, a function gained a sink, a sink's dynamic argument changed, or a call now requires more authority. Exits 2 on bad input, including an `--inferred` manifest compared with a plain one. Signature changes are reported only |
+
+## Machine-readable diagnostics
+
+`kryos check`, `kryos build` and `kryos run` take `--message-format=json` (or
+`--json`). Diagnostics are then printed to **stdout**, one JSON object per line,
+followed by one summary line; nothing else on stdout comes before the summary.
+The exit code is unchanged (`1` when compilation fails; for `run`, the
+program's own exit code). `kryos run` prints its summary before the program
+starts, so the program's stdout follows it. Under `build --emit-mir` /
+`--emit-llvm` the emitted text follows the summary. Without the flag the human
+output on stderr is unchanged. An unknown format exits `2`.
+
+Schema version 1. A diagnostic line:
+
+```json
+{"type":"diagnostic","schema":1,"level":"error","code":"E0507",
+ "message":"call to `helper` requires capabilities [fs:read] not granted to caller",
+ "rule":"capability propagation violation","explain":"kryos explain E0507",
+ "span":{"file":"app.kry","line":6,"column":13,"end_line":6,"end_column":21,"byte_start":78,"byte_end":86},
+ "labels":[{"span":{...},"message":"callee requires more capabilities","primary":true}],
+ "notes":["function `helper` has @capabilities(fs:read) but caller lacks [fs:read]"],
+ "inferred_caps":["fs:read"],"missing_caps":["fs:read"],
+ "suggested_fixes":[{"message":"add `@capabilities(fs:read)` to the enclosing declaration",
+   "span":{"file":"app.kry","line":5,"column":1,"end_line":5,"end_column":1,"byte_start":54,"byte_end":54},
+   "replacement":"@capabilities(fs:read) "}]}
+```
+
+(Shown wrapped and in a readable key order; each object is one line, keys sorted alphabetically.) The summary line:
+`{"type":"summary","schema":1,"success":false,"errors":1,"warnings":0,"shown":1}`.
+
+| Field | Meaning |
+| --- | --- |
+| `level` | `error`, `warning`, `info` or `help` |
+| `code` | The diagnostic code (`E0100`, `W0001`, ...), or `null` |
+| `rule` / `explain` | The code's one-line title and the command that prints its long explanation; `null` for a code without an article |
+| `span` | The primary location. `line` and `column` are 1-based; columns count bytes, like the human output. `byte_start..byte_end` are byte offsets into the file. `null` when the location cannot be mapped to a file (today: a location inside an imported user module, which the human output does not locate either) |
+| `labels` | Every labelled location, with its message and whether it is the primary one |
+| `inferred_caps` | Capability diagnostics: the full set the enclosing function, method or actor must declare for the error to go away (what it declares now plus `missing_caps`), sorted. Empty otherwise, and empty for a function value of unproven authority |
+| `missing_caps` | Capability diagnostics: what the site lacks (`["all"]` for a function value of unproven authority) |
+| `suggested_fixes` | Each fix has a `message`. With a `span` and a `replacement` it is a mechanical edit: replace bytes `byte_start..byte_end` with `replacement` (an empty range inserts). A capability fix inserts `@capabilities(..)` before the declaration (before `pub` / `async`) or rewrites its existing annotation; a `did you mean` note becomes a replacement of the misspelled name only. A fix whose location cannot be mapped has `span` and `replacement` `null` (advice) |
+| `shown` (summary) | Diagnostic lines printed (at most 100); `errors` and `warnings` count all of them |
+
+A fix declares authority; it never removes a check. Review a capability fix
+before applying it: it widens what the function may do. There is no edit for a
+function value of unproven authority (never one that declares `all`), for a
+site whose function already declares what is missing (inside `deny!(..)`),
+or for a trait default method (it takes no annotation). Each fix is computed
+for its own diagnostic: apply one, then re-check, rather than applying several
+fixes for the same declaration at once.
+
+A command that fails before compiling (missing file, no `kryos.toml`) still
+ends the stream: one diagnostic with `code` and `span` `null`, then the
+summary.
 
 ## v3.x release notes
 

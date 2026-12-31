@@ -1,0 +1,46 @@
+// expect-out: 4000
+// free-diag: 1
+// v1.5 Task 7 (verifier finding lk_try_exit_call_arg q_arm drop-borrowed): the
+// `Ok` exit of `?` inside a match arm released the struct-field read `i.t` and
+// the temporary argument `i.t + "!"` twice - once when `?` bound `v` and again
+// at the arm's scope exit before `return`.
+use std::option::{Option, Some, None}
+
+struct In {
+    t: str,
+}
+
+fn passes(t: str) -> Result<str, str> {
+    return Ok("P" + t)
+}
+
+fn q_arm(s: str) -> Result<str, str> {
+    let o = Some(In { t: "i" + s })
+    match o {
+        Some(i) => {
+            let v = passes(i.t + "!")?
+            return Ok(v)
+        }
+        None() => {
+            return Ok("n")
+        }
+    }
+    return Ok("z")
+}
+
+fn main() {
+    let mut acc = 0
+    let mut i = 0
+    while i < 1000 {
+        match q_arm("a") {
+            Ok(v) => {
+                acc = acc + len(v)
+            }
+            Err(e) => {
+                acc = acc + 100000
+            }
+        }
+        i = i + 1
+    }
+    println(to_string(acc))
+}

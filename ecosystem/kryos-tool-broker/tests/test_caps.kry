@@ -1,0 +1,105 @@
+// ============================================================
+// test_caps.kry -- the broker's capability matching follows the compiler's
+// hierarchy (compiler/crates/kryos-capabilities/src/model.rs,
+// Capability::from_str and Capability::satisfies). The full pair table is
+// compared against the compiler itself by tests/broker_caps_parity_gate.sh.
+// ============================================================
+
+use caps
+
+@test
+fn test_coarse_family_grants_its_subcaps() {
+    assert(cap_satisfies("io", "fs:read"), "io must grant fs:read")
+    assert(cap_satisfies("io", "fs:write"), "io must grant fs:write")
+    assert(cap_satisfies("fs", "fs:write"), "fs (alias of io) must grant fs:write")
+    assert(cap_satisfies("net", "net:http"), "net must grant net:http")
+    assert(cap_satisfies("net", "net:tcp"), "net must grant net:tcp")
+    assert(cap_satisfies("all", "db"), "all must grant db")
+    assert(cap_satisfies("all", "fs:read"), "all must grant fs:read")
+    assert(cap_satisfies("crypto", "crypto"), "exact match must satisfy")
+}
+
+@test
+fn test_subcap_does_not_grant_sibling_or_family() {
+    assert(!cap_satisfies("fs:read", "fs:write"), "fs:read must not grant fs:write")
+    assert(!cap_satisfies("fs:read", "io"), "fs:read must not grant io")
+    assert(!cap_satisfies("net:http", "net:tcp"), "net:http must not grant net:tcp")
+    assert(!cap_satisfies("net:http", "net"), "net:http must not grant net")
+    assert(!cap_satisfies("io", "net:http"), "io must not grant net:http")
+    assert(!cap_satisfies("db", "all"), "db must not grant all")
+}
+
+@test
+fn test_names_normalize_like_the_compiler() {
+    assert(cap_normalize("FS") == "io", "fs is the coarse filesystem cap, spelled io")
+    assert(cap_normalize("fs : read") == "fs:read", "spaces around the scope separator are dropped")
+    assert(cap_normalize("Net:HTTP") == "net:http", "names are case-insensitive")
+    assert(cap_satisfies("IO", "FS:READ"), "matching normalizes both sides")
+    // The compiler drops every Unicode White_Space character (Rust's
+    // char::is_whitespace), not only space, tab and newline.
+    for cp in [9, 10, 11, 12, 13, 32, 133, 160, 5760, 8192, 8202, 8232, 8233, 8239, 8287, 12288] {
+        let w = char_from(cp)
+        assert(cap_normalize("io" + w) == "io", "whitespace U+" + to_string(cp) + " is dropped")
+        assert(cap_normalize("net" + w + ":http") == "net:http", "inner whitespace U+" + to_string(cp) + " is dropped")
+    }
+    // Only ASCII letters change case, as in the compiler.
+    assert(cap_normalize("NET") == "net", "ASCII upper case folds")
+}
+
+@test
+fn test_unknown_capabilities_are_never_matched() {
+    assert(!is_known_capability("bogus"), "bogus is not a capability")
+    assert(!is_known_capability("fs:exec"), "fs:exec is not a capability")
+    assert(!is_known_capability(""), "the empty name is not a capability")
+    assert(!cap_satisfies("bogus", "bogus"), "an unknown name must not satisfy itself")
+    assert(!cap_satisfies("all", "bogus"), "all must not grant an unknown name")
+    let unknown = caps_unknown(["fs:read", "bogus", "NET", "fs:exec"])
+    assert(len(unknown) == 2, "two unknown names, got " + caps_render(unknown))
+    assert(unknown[0] == "bogus" && unknown[1] == "fs:exec", "unknown names in order, got " + caps_render(unknown))
+}
+
+@test
+fn test_excess_uses_the_hierarchy() {
+    assert(len(caps_excess(["fs:read"], ["io"])) == 0, "io covers fs:read")
+    let ex = caps_excess(["fs:read", "net:tcp"], ["io", "net:http"])
+    assert(caps_render(ex) == "{{net:tcp}}", "only net:tcp is excess, got " + caps_render(ex))
+    let ex2 = caps_excess(["bogus"], ["all"])
+    assert(caps_render(ex2) == "{{bogus}}", "an unknown declared cap is always excess, got " + caps_render(ex2))
+}
+
+@test
+fn test_clamp_keeps_the_greatest_sub_grant() {
+    // A coarse request under a parent holding only one sub-cap keeps that sub-cap.
+    assert(caps_render(caps_clamp(["fs:read"], ["io"])) == "{{fs:read}}", "io under fs:read clamps to fs:read")
+    // all under a partial parent clamps to exactly the parent's grant.
+    assert(caps_render(caps_clamp(["io", "net:http"], ["all"])) == "{{io, net:http}}", "all clamps to the parent grant")
+    // A sub-cap under a coarse parent is kept whole.
+    assert(caps_render(caps_clamp(["net"], ["net:tcp"])) == "{{net:tcp}}", "net:tcp under net is kept")
+    // Nothing in common clamps to the empty set; unknown names never survive.
+    assert(len(caps_clamp(["db"], ["net", "bogus"])) == 0, "disjoint request clamps to nothing")
+    // Results are canonical: normalized, deduplicated, sorted.
+    assert(caps_render(caps_clamp(["all"], ["fs", "IO", "crypto"])) == "{{crypto, io}}", "clamp output is canonical")
+}
+
+@test
+fn test_canon_normalizes_dedupes_and_sorts() {
+    assert(caps_render(caps_canon(["net:http", "FS", "io", "crypto"])) == "{{crypto, io, net:http}}", "canon form")
+}
+
+fn main() {
+    test_coarse_family_grants_its_subcaps()
+    println("PASS test_coarse_family_grants_its_subcaps")
+    test_subcap_does_not_grant_sibling_or_family()
+    println("PASS test_subcap_does_not_grant_sibling_or_family")
+    test_names_normalize_like_the_compiler()
+    println("PASS test_names_normalize_like_the_compiler")
+    test_unknown_capabilities_are_never_matched()
+    println("PASS test_unknown_capabilities_are_never_matched")
+    test_excess_uses_the_hierarchy()
+    println("PASS test_excess_uses_the_hierarchy")
+    test_clamp_keeps_the_greatest_sub_grant()
+    println("PASS test_clamp_keeps_the_greatest_sub_grant")
+    test_canon_normalizes_dedupes_and_sorts()
+    println("PASS test_canon_normalizes_dedupes_and_sorts")
+    println("7/7 caps tests passed")
+}

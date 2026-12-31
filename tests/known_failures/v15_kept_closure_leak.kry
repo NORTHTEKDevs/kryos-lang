@@ -1,0 +1,28 @@
+// KNOWN LEAK (v1.5 Phase 1, by design for now): a closure passed to a
+// parameter that ESCAPES through a call the compiler cannot name (here `op`,
+// a function-typed parameter whose argument `put` stores it) keeps the
+// caller's reference: lowering removes the caller's drop
+// (`keep_closures_passed_to_escaping_params`) because not every escape route
+// takes a reference of its own, so the closure leaks rather than dangles.
+// The ownership verifier skips these locals (`MirAttributes.kept_fn_locals`,
+// docs/mir-ownership-spec.md section 6).
+// Measured (KRYOS_ALLOC_STATS=1): `arc allocs=3 frees=2 live=1` (JIT).
+// Fixing it means every escape route taking its own reference, then deleting
+// the keep pass. Found by tests/security/ctl_slot_param_fn_value_*_pure.kry.
+fn put(reg: [fn() -> str], g: fn() -> str) {
+    reg[0] = g
+}
+
+fn apply2(op: fn([fn() -> str], fn() -> str), a: [fn() -> str], g: fn() -> str) {
+    op(a, g)
+}
+
+fn safe() -> str {
+    return "safe"
+}
+
+fn main() {
+    let fns = [safe]
+    apply2(put, fns, safe)
+    println(fns[0]())
+}

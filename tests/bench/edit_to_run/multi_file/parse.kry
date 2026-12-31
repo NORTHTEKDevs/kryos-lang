@@ -1,0 +1,41 @@
+// Parsing "k=v" records into typed values with Result.
+
+use std::result::{Result, Ok, Err}
+
+struct Record {
+    key: str,
+    value: i64,
+}
+
+fn parse_record(line: str) -> Result<Record, str> {
+    let parts: [str] = split(line, "=")
+    if len(parts) != 2 {
+        return Err("bad record: " + line)
+    }
+    let k: str = trim(parts[0])
+    if len(k) == 0 {
+        return Err("empty key")
+    }
+    return Ok(Record { key: k, value: parse_int(trim(parts[1])) })
+}
+
+fn parse_all(lines: [str]) -> [Record] {
+    let mut out: [Record] = []
+    for l in lines {
+        match parse_record(l) {
+            Ok(r) => {
+                out = push(out, r)
+            },
+            Err(e) => println("skip: " + e),
+        }
+    }
+    return out
+}
+
+fn values(rs: [Record]) -> [i64] {
+    let mut out: [i64] = []
+    for r in rs {
+        out = push(out, r.value)
+    }
+    return out
+}

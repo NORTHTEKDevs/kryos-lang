@@ -62,7 +62,7 @@ pub fn closest_match<'a>(
                 None
             }
         })
-        .min_by_key(|(d, _)| *d)
+        .min_by_key(|&(d, c)| (d, c))
         .map(|(_, c)| c.to_string())
 }
 
@@ -98,7 +98,15 @@ mod tests {
             closest_match("ab", ["ac", "zz"].iter().copied()),
             Some("ac".to_string())
         );
-        // "ab" -> max distance 1, "zz" is distance 2 — too far
+        // "ab" -> max distance 1, "zz" is distance 2 - too far
         assert_eq!(closest_match("ab", ["zz"].iter().copied()), None);
+    }
+
+    /// Candidates come from HashMap scopes: a tie must not depend on their
+    /// order (a warm and a cold compile suggested `c` and `d` for `v`).
+    #[test]
+    fn tie_does_not_depend_on_candidate_order() {
+        assert_eq!(closest_match("v", ["d", "c"].iter().copied()), Some("c".to_string()));
+        assert_eq!(closest_match("v", ["c", "d"].iter().copied()), Some("c".to_string()));
     }
 }

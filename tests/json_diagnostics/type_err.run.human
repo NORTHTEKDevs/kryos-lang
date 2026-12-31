@@ -1,0 +1,6 @@
+[1;31merror[E0100][0m: [1mtype mismatch: expected `i64`, found `str`[0m
+ [1;34m-->[0m type_err.kry:2:5
+  [1;34m2[0m |     let n: i64 = "oops"
+   |     [1;31m^^^^^^^^^^^^^^^^^^^ expected type `i64`, found `str`[0m
+  = [1;36mnote[0m: try using `to_string()` to convert a number to a string, or use `parse()` to convert a string to a number
+error: compilation failed

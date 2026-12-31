@@ -1,4 +1,4 @@
-//! `kryos run` — compile and execute a Kryos file.
+//! `kryos run` - compile and execute a Kryos file.
 
 use std::time::Instant;
 
@@ -45,25 +45,45 @@ pub fn execute(
     args: &[String],
     cap_mode: kryos_driver::CapabilityMode,
 ) -> Result<(), String> {
-    execute_inner(file, args, false, cap_mode)
+    execute_inner(file, args, false, cap_mode, false, None)
 }
 
-/// Execute with `--time` enabled — prints "compile: Xms, exec: Yms, total: Zms"
-/// to stderr after the program exits.
-pub fn execute_timed(
+/// `kryos watch`'s run: like [`execute`], but compiled in the watch's warm
+/// `session`, and a program that exits non-zero is reported as `Err` instead
+/// of ending this process.
+pub fn execute_for_watch(
+    file: &str,
+    cap_mode: kryos_driver::CapabilityMode,
+    session: &mut kryos_driver::CompileSession,
+) -> Result<(), String> {
+    execute_inner(file, &[], false, cap_mode, false, Some(session))
+}
+
+/// `kryos run` from the CLI: `time` prints "compile: Xms, exec: Yms, total:
+/// Zms" to stderr after the program exits, `json` reports the
+/// compile diagnostics as `--message-format=json` lines (the summary line is
+/// printed before the program starts, so the program's own stdout follows it).
+pub fn execute_with(
     file: &str,
     args: &[String],
+    time: bool,
     cap_mode: kryos_driver::CapabilityMode,
+    json: bool,
 ) -> Result<(), String> {
-    execute_inner(file, args, true, cap_mode)
+    execute_inner(file, args, time, cap_mode, json, None)
 }
 
+/// `watch` is the watch's session: compile warm, and report a program's
+/// non-zero exit instead of exiting with it.
 fn execute_inner(
     file: &str,
     args: &[String],
     time: bool,
     cap_mode: kryos_driver::CapabilityMode,
+    json: bool,
+    watch: Option<&mut kryos_driver::CompileSession>,
 ) -> Result<(), String> {
+    let exit_with_program = watch.is_none();
     let total_start = Instant::now();
     let mut resolved = std::path::PathBuf::from(file);
 
@@ -150,15 +170,22 @@ fn execute_inner(
     // `run` always uses the fast Cranelift backend (debug mode).
     let compile_start = Instant::now();
     let backend = kryos_codegen_cranelift::CraneliftBackend::new();
-    let result = kryos_driver::compile_file_with_backend(path, &config, Some(&backend));
+    let result = match watch {
+        Some(session) => session.compile(path, &config, Some(&backend)),
+        None => kryos_driver::compile_file_with_backend(path, &config, Some(&backend)),
+    };
     let compile_elapsed = compile_start.elapsed();
 
-    for diag in result.diagnostics.iter().take(super::MAX_SHOWN_DIAGNOSTICS) {
-        let rendered = render_diagnostic(diag, &result.source_map);
-        eprint!("{rendered}");
-    }
-    if let Some(note) = super::hidden_diagnostics_note(result.diagnostics.len()) {
-        eprintln!("{note}");
+    if json {
+        super::print_json_diagnostics(&result.diagnostics, &result.source_map, result.success);
+    } else {
+        for diag in result.diagnostics.iter().take(super::MAX_SHOWN_DIAGNOSTICS) {
+            let rendered = render_diagnostic(diag, &result.source_map);
+            eprint!("{rendered}");
+        }
+        if let Some(note) = super::hidden_diagnostics_note(result.diagnostics.len()) {
+            eprintln!("{note}");
+        }
     }
 
     if !result.success {
@@ -173,6 +200,8 @@ fn execute_inner(
                 .status()
                 .map_err(|e| format!("failed to execute `{bin}`: {e}"))?;
             let exec_elapsed = exec_start.elapsed();
+            kryos_driver::stage_timer::mark("exec");
+            kryos_driver::stage_timer::total();
             // Clean up the temp directory produced by `kryos run` (before any
             // process::exit below, which skips destructors).
             drop(run_dir);
@@ -186,7 +215,11 @@ fn execute_inner(
                 );
             }
             if !status.success() {
-                std::process::exit(status.code().unwrap_or(1));
+                let code = status.code().unwrap_or(1);
+                if !exit_with_program {
+                    return Err(format!("program exited with code {code}"));
+                }
+                std::process::exit(code);
             }
             Ok(())
         }

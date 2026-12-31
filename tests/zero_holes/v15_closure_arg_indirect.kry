@@ -1,0 +1,21 @@
+// v1.5 Task 7 (gate triage): a closure literal passed as an argument of a
+// call THROUGH a function value was never released (one env leaked per call,
+// tests/security/attack_cross_closure_lock_deadlock.kry's spawn bodies).
+// The ownership verifier rejects the unreleased env in `once`.
+// expect-out: 15
+// free-diag: 1
+fn once(g: fn(i64, fn(i64) -> i64) -> i64, i: i64) -> i64 {
+    return g(i, |k: i64| k + 1)
+}
+
+@capabilities(all)
+fn main() {
+    let g = |n: i64, next: fn(i64) -> i64| next(n)
+    let mut i = 0
+    let mut t = 0
+    while i < 5 {
+        t = t + once(g, i)
+        i = i + 1
+    }
+    println(to_string(t))
+}

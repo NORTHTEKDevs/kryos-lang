@@ -1,4 +1,4 @@
-//! `kryos build` — compile a Kryos project or file.
+//! `kryos build` - compile a Kryos project or file.
 
 use std::path::Path;
 
@@ -22,6 +22,7 @@ pub fn execute(
     use_cache: bool,
     strict_capabilities: bool,
     capabilities_mode: Option<kryos_driver::CapabilityMode>,
+    json: bool,
 ) -> Result<(), String> {
     let mode = if release {
         BuildMode::Release
@@ -81,7 +82,7 @@ pub fn execute(
         None
     };
 
-    // Warn if cross-compile was requested in debug mode — Cranelift only
+    // Warn if cross-compile was requested in debug mode - Cranelift only
     // targets the host. Tell the user to add --release for LLVM cross.
     if target.is_some() && matches!(mode, BuildMode::Debug) && resolved_target != host_target_triple() {
         eprintln!(
@@ -121,7 +122,7 @@ pub fn execute(
                     opt_level: kryos_codegen_llvm::OptLevel::O2,
                     target_triple: Some(resolved_target.clone()),
                     target_datalayout: None,
-                    // Default release builds to LTO on — the runtime helpers
+                    // Default release builds to LTO on - the runtime helpers
                     // (kryos_array_get/set) are `#[inline]` and only inline
                     // across crate boundaries when LTO is enabled.
                     lto: effective_lto,
@@ -185,18 +186,22 @@ pub fn execute(
         return Err(format!("`{}` is not a file or directory", p.display()));
     };
 
-    // Render diagnostics to stderr.
-    let use_color = atty_stderr();
-    for diag in result.diagnostics.iter().take(super::MAX_SHOWN_DIAGNOSTICS) {
-        let rendered = render_diagnostic(diag, &result.source_map);
-        if use_color {
-            eprint!("{}", colorize_diagnostic(&rendered));
-        } else {
-            eprint!("{rendered}");
+    // Render diagnostics: JSON lines on stdout, or human text on stderr.
+    if json {
+        super::print_json_diagnostics(&result.diagnostics, &result.source_map, result.success);
+    } else {
+        let use_color = atty_stderr();
+        for diag in result.diagnostics.iter().take(super::MAX_SHOWN_DIAGNOSTICS) {
+            let rendered = render_diagnostic(diag, &result.source_map);
+            if use_color {
+                eprint!("{}", colorize_diagnostic(&rendered));
+            } else {
+                eprint!("{rendered}");
+            }
         }
-    }
-    if let Some(note) = super::hidden_diagnostics_note(result.diagnostics.len()) {
-        eprintln!("{note}");
+        if let Some(note) = super::hidden_diagnostics_note(result.diagnostics.len()) {
+            eprintln!("{note}");
+        }
     }
 
     if !result.success {

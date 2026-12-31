@@ -1,4 +1,4 @@
-//! Kryos compiler driver — orchestrates the full compilation pipeline.
+//! Kryos compiler driver - orchestrates the full compilation pipeline.
 //!
 //! This crate ties together lexing, parsing, type checking, ownership analysis,
 //! capability checking, MIR lowering, and code generation into a single
@@ -15,18 +15,25 @@
 //! built without pulling in Cranelift or LLVM.
 
 pub mod build_cache;
+pub mod code_cache;
+mod ceilings;
 pub mod config;
 pub mod pipeline;
 pub mod resolve;
 pub mod runtime;
+pub mod session;
+pub mod stage_timer;
+
+pub use session::CompileSession;
 
 // Re-export key types for convenient use from the CLI and other consumers.
 pub use config::{BuildConfig, BuildMode, OutputType};
 pub use kryos_capabilities::CapabilityMode;
 pub use pipeline::{
     check_file, check_file_with_options, check_file_with_options_full, check_project,
-    check_project_with_options, check_source, compile_file, compile_file_with_backend,
-    compile_project, compile_project_with_backend, compile_source, render_diagnostics, Backend,
+    check_project_with_options, check_source, check_text_with_options_full, compile_file, compile_file_with_backend,
+    compile_project, compile_project_with_backend, compile_source, inferred_file_report,
+    inferred_function_capabilities, render_diagnostics, Backend, FileReportEntry, SinkEntry,
     BackendError, CompileResult,
 };
 

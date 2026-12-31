@@ -74,6 +74,52 @@ pub fn is_nothrow_copy_helper(name: &str) -> bool {
     name.starts_with("__kryos_vcopy_") || name.starts_with("__kryos_pcopy_")
 }
 
+/// The calls after which the Cranelift and LLVM backends check the exception
+/// flag and return from the function if it is set (unless the MIR puts its own
+/// `kryos_exception_check` right after the call: a throwing call in a `try`).
+/// A throw in any other call stays pending until the next check. Both
+/// backends and the ownership verifier read this one list.
+///
+/// `assert_eq` is excluded only at the true intrinsic's arity (exactly 2
+/// args, which lowers to `kryos_builtin_assert_eq` and aborts, never
+/// returning). Any other arg count (`std::test`'s 3-arg `assert_eq`, or a
+/// user function reusing the name) is a real call that can throw and return.
+/// See the matching comment on `is_unwind_source` in lower.rs.
+pub fn backend_checks_after_call(value: &RValue) -> bool {
+    match value {
+        RValue::Call { func, args } => {
+            let true_assert_eq_intrinsic = func == "assert_eq" && args.len() == 2;
+            !func.starts_with("kryos_")
+                && !true_assert_eq_intrinsic
+                && !is_nothrow_copy_helper(func)
+                && !matches!(
+                    func.as_str(),
+                    "println"
+                        | "print"
+                        | "eprintln"
+                        | "sleep"
+                        | "sleep_ms"
+                        | "sqrt"
+                        | "floor"
+                        | "ceil"
+                        | "round"
+                        | "abs"
+                        | "min"
+                        | "max"
+                        | "assert"
+                        | "panic"
+                        | "len"
+                        | "range"
+                        | "to_string"
+                        | "exit"
+                        | "abort"
+                )
+        }
+        RValue::CallIndirect { .. } | RValue::VtableCall { .. } => true,
+        _ => false,
+    }
+}
+
 /// The per-type helper a backend emits to release one tuple map value whose
 /// elements the runtime's flat tuple kinds cannot describe (an enum, a struct,
 /// a closure, a nested tuple), passed to `kryos_map_free_with`. Named by an
@@ -292,9 +338,34 @@ pub fn recursive_drop_types(
 /// share (non-`@copy`, `struct_is_shareable`): the struct elements a tuple
 /// owns, and so an array of such tuples releases (LEDGER item A18). Lowering
 /// fills it from its own struct table (`register_owned_structs`) before any
-/// backend asks, so MIR and both backends agree on one predicate.
-static OWNED_STRUCTS: std::sync::RwLock<Option<std::collections::HashSet<String>>> =
-    std::sync::RwLock::new(None);
+/// backend asks, so MIR and both backends agree on one predicate. Per thread:
+/// a compile lowers and generates code on one thread, and a compile on
+/// another thread (or a lowering-cache replay restoring its own snapshot)
+/// must not change the predicate this one sees.
+type OwnedSet = std::cell::RefCell<Option<std::collections::HashSet<String>>>;
+
+thread_local! {
+    static OWNED_STRUCTS: OwnedSet = const { std::cell::RefCell::new(None) };
+    /// The enum analog of `OWNED_STRUCTS` (lowering's `is_owned_enum_ty`).
+    static OWNED_ENUMS: OwnedSet = const { std::cell::RefCell::new(None) };
+}
+
+fn register_owned(reg: &'static std::thread::LocalKey<OwnedSet>, owned: &[String], not_owned: &[String]) {
+    reg.with(|g| {
+        let mut g = g.borrow_mut();
+        let set = g.get_or_insert_with(std::collections::HashSet::new);
+        for n in not_owned {
+            set.remove(n);
+        }
+        for n in owned {
+            set.insert(n.clone());
+        }
+    });
+}
+
+fn owned_registered(reg: &'static std::thread::LocalKey<OwnedSet>, name: &str) -> bool {
+    reg.with(|g| g.borrow().as_ref().is_some_and(|s| s.contains(name)))
+}
 
 /// The kryos-rt drop thunk (`kryos_arc_drop_*`) a `shared` block registers when
 /// its 8-byte payload slot holds a heap handle of type `ty`; None when the
@@ -411,47 +482,35 @@ pub fn arc_payload_drop_fn(ty: &MirType) -> Option<&'static str> {
 }
 
 pub fn register_owned_structs(owned: &[String], not_owned: &[String]) {
-    if let Ok(mut g) = OWNED_STRUCTS.write() {
-        let set = g.get_or_insert_with(std::collections::HashSet::new);
-        for n in not_owned {
-            set.remove(n);
-        }
-        for n in owned {
-            set.insert(n.clone());
-        }
-    }
+    register_owned(&OWNED_STRUCTS, owned, not_owned);
 }
 
 fn owned_struct_registered(name: &str) -> bool {
-    OWNED_STRUCTS
-        .read()
-        .ok()
-        .and_then(|g| g.as_ref().map(|s| s.contains(name)))
-        .unwrap_or(false)
+    owned_registered(&OWNED_STRUCTS, name)
 }
 
-/// The enum analog of `OWNED_STRUCTS` (lowering's `is_owned_enum_ty`).
-static OWNED_ENUMS: std::sync::RwLock<Option<std::collections::HashSet<String>>> =
-    std::sync::RwLock::new(None);
+/// Both owned-type registries, as lowering left them (the lowering cache
+/// snapshots and restores them with the rest of the lowering state).
+pub(crate) type OwnedRegistries = (
+    Option<std::collections::HashSet<String>>,
+    Option<std::collections::HashSet<String>>,
+);
+
+pub(crate) fn owned_registries() -> OwnedRegistries {
+    (OWNED_STRUCTS.with(|g| g.borrow().clone()), OWNED_ENUMS.with(|g| g.borrow().clone()))
+}
+
+pub(crate) fn set_owned_registries(r: OwnedRegistries) {
+    OWNED_STRUCTS.with(|g| *g.borrow_mut() = r.0);
+    OWNED_ENUMS.with(|g| *g.borrow_mut() = r.1);
+}
 
 pub fn register_owned_enums(owned: &[String], not_owned: &[String]) {
-    if let Ok(mut g) = OWNED_ENUMS.write() {
-        let set = g.get_or_insert_with(std::collections::HashSet::new);
-        for n in not_owned {
-            set.remove(n);
-        }
-        for n in owned {
-            set.insert(n.clone());
-        }
-    }
+    register_owned(&OWNED_ENUMS, owned, not_owned);
 }
 
 fn owned_enum_registered(name: &str) -> bool {
-    OWNED_ENUMS
-        .read()
-        .ok()
-        .and_then(|g| g.as_ref().map(|s| s.contains(name)))
-        .unwrap_or(false)
+    owned_registered(&OWNED_ENUMS, name)
 }
 
 /// An array whose overwrite releases its elements through the backends'
@@ -585,7 +644,7 @@ impl fmt::Display for MirType {
 
 /// Module-level metadata needed by codegen before per-function emission.
 /// Split from `MirModule` to support incremental per-function codegen.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MirModuleHeader {
     pub struct_defs: HashMap<String, Vec<(String, MirType)>>,
     pub enum_defs: HashMap<String, Vec<EnumVariantDef>>,
@@ -594,7 +653,7 @@ pub struct MirModuleHeader {
 }
 
 /// Top-level MIR module — a collection of functions.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MirModule {
     pub functions: Vec<MirFunction>,
     /// Struct definitions: struct name -> ordered list of (field_name, field_type).
@@ -626,7 +685,7 @@ impl MirModule {
 }
 
 /// Metadata attributes preserved from source annotations.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct MirAttributes {
     /// Function is marked `@inline` — hint for the inliner pass.
     pub inline: bool,
@@ -730,6 +789,11 @@ pub struct MirAttributes {
     /// on the NEXT call. Empty for every function that isn't a closure with
     /// a mutated scalar capture.
     pub mutated_scalar_writeback_pairs: Vec<(u32, u32)>,
+    /// v1.5: closure locals whose drops `keep_closures_passed_to_escaping_params`
+    /// removed (passed to a parameter that escapes: a leak, never a dangling
+    /// env). The ownership verifier does not track them: the leak is a known
+    /// limit of the lowering (docs/mir-ownership-spec.md), not a lowering bug.
+    pub kept_fn_locals: Vec<u32>,
     /// Local ids this function's OWN lowering (`ctx.borrowed_locals` in
     /// lower.rs) knows are NOT independently owned -- e.g. a `let` bound
     /// directly from an array/map index read (`let f = forms[i]`), a
@@ -774,10 +838,14 @@ pub struct MirAttributes {
     /// local there is a borrow, so the caller still frees it (1.4.1 leak
     /// copy_struct_call).
     pub copy_borrow_calls: Vec<(String, usize)>,
+    /// The `@copy` struct locals whose `Drop` frees their value, computed once
+    /// on the final MIR by `ownership::record_facts`. `None` (MIR that did not
+    /// come through the driver) means the backend derives it itself.
+    pub owned_copy_locals: Option<std::collections::HashSet<u32>>,
 }
 
 /// A single MIR function.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MirFunction {
     pub name: String,
     pub params: Vec<MirParam>,
@@ -794,14 +862,14 @@ pub struct MirFunction {
 }
 
 /// A formal parameter - refers to a local slot.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MirParam {
     pub local: LocalId,
     pub ty: MirType,
 }
 
 /// A local variable (includes parameters, temporaries, user bindings).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MirLocal {
     pub id: LocalId,
     pub name: Option<String>,
@@ -814,7 +882,7 @@ pub struct MirLocal {
 // ---------------------------------------------------------------------------
 
 /// A basic block: straight-line instructions followed by exactly one terminator.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BasicBlock {
     pub id: BlockId,
     pub instructions: Vec<Instruction>,
@@ -826,7 +894,7 @@ pub struct BasicBlock {
 // ---------------------------------------------------------------------------
 
 /// A single MIR instruction (non-branching).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Instruction {
     /// Assign an r-value to a local.
     Assign { dest: LocalId, value: RValue },
@@ -859,40 +927,13 @@ pub enum Instruction {
         old: LocalId,
         new: Operand,
         ty: MirType,
-        /// True ONLY for the array/map-index-assignment call site: on
-        /// Cranelift (NOT LLVM -- see the `kryos_struct_retain` insertion
-        /// keyed on `kryos_array_set`/`kryos_map_insert(_str)` in
-        /// kryos-codegen-cranelift, LEDGER item 44 WAVE 1), storing a
-        /// Struct/Enum value via those three runtime calls UNCONDITIONALLY
-        /// retains it (a compensating fix for a DIFFERENT danger -- a named
-        /// variable stored into a container and used again). That retain is
-        /// never balanced by anything for an unnamed/inline RHS enum value
-        /// (Struct/Enum temps are not `drop_unescaped_str_temps` candidates),
-        /// so on Cranelift the value this DropIfNe frees carries ONE extra
-        /// un-balanced owner from its OWN construction/storage. Cranelift
-        /// codegen releases twice (via the shared-aware `__kryos_drop_<T>`
-        /// helper, never `emit_drop_for_value` directly -- that helper's
-        /// unconditional field-drop would double-free a droppable field on
-        /// the second call) when this is true; LLVM ignores the flag (it
-        /// never performs the compensating retain, so one release is always
-        /// correct there).
-        retained_by_store: bool,
-        /// True when this container is a MAP (kryos_map_insert/_str), false
-        /// for an ARRAY (kryos_array_set). LLVM boxes a Struct/Enum 3rd
-        /// argument DIFFERENTLY per callee: kryos_array_set uses
-        /// `kryos_calloc` (matching `__kryos_drop_<T>`/`kryos_free`'s
-        /// expected header), but kryos_map_insert(_str) uses
-        /// `kryos_arc_alloc_i64` (an ARC header) instead -- freeing an
-        /// arc-boxed value with `kryos_free` misreads the header as a bogus
-        /// pool size-class and silently leaks it (reported, never
-        /// deallocated) rather than crashing. LLVM codegen drops payload
-        /// FIELDS the same way for both (the payload bytes are laid out
-        /// identically regardless of which allocator boxed them) but frees
-        /// the box itself via `kryos_arc_release` instead of `kryos_free`
-        /// when this is true. Cranelift ignores this field -- it boxes
-        /// Struct/Enum values via `kryos_calloc` uniformly regardless of
-        /// destination container.
-        via_map: bool,
+        // v1.5: no store flag either. A container store takes its owner in
+        // MIR (STRUCT_SHARE_FN for an owned value), never from a backend
+        // retain inside kryos_array_set / kryos_map_insert, so the replaced
+        // value has exactly one owner to drop on every backend.
+        // v1.5: no container flag. A Struct/Enum/Tuple array element and map
+        // value are one box on every backend (`kryos_calloc` + owner word),
+        // so the drop does not depend on which container held it.
     },
 
     /// Store a value into a struct field.
@@ -960,7 +1001,7 @@ pub enum Instruction {
 }
 
 /// Right-hand side of an assignment.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RValue {
     /// Copy/move a single operand.
     Use(Operand),
@@ -1111,14 +1152,14 @@ pub enum RValue {
 }
 
 /// An operand - either a local reference or an inline constant.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Operand {
     Local(LocalId),
     Constant(Constant),
 }
 
 /// Inline constant values.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Constant {
     Int(i64),
     Float(f64),
@@ -1168,7 +1209,7 @@ pub enum MirUnOp {
 // ---------------------------------------------------------------------------
 
 /// Block terminator - always the last "instruction" of a basic block.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Terminator {
     /// Return from the function.
     Return(Option<Operand>),
@@ -1247,5 +1288,27 @@ mod reserved_symbol_tests {
     #[test]
     fn struct_share_is_a_compiler_only_symbol() {
         assert!(kryos_types::check::COMPILER_ONLY_SYMBOLS.contains(&super::STRUCT_SHARE_FN));
+    }
+}
+
+#[cfg(test)]
+mod owned_registry_tests {
+    use super::*;
+
+    /// A compile on another thread (a lowering-cache replay restoring its own
+    /// snapshot) must not change what this thread's compile sees.
+    #[test]
+    fn owned_registries_are_per_thread() {
+        register_owned_structs(&["RegQ".to_string()], &[]);
+        register_owned_enums(&["RegE".to_string()], &[]);
+        std::thread::spawn(|| {
+            let empty = std::collections::HashSet::new();
+            set_owned_registries((Some(empty.clone()), Some(empty)));
+            register_owned_structs(&[], &["RegQ".to_string()]);
+        })
+        .join()
+        .unwrap();
+        assert!(owned_struct_registered("RegQ"));
+        assert!(owned_enum_registered("RegE"));
     }
 }

@@ -91,6 +91,22 @@ pub fn check_capabilities_qualified(
     }
 }
 
+/// [`kryos_capabilities::check_dependency_ceilings`] on the same
+/// actor-qualified copy [`check_capabilities_qualified`] checks.
+pub fn check_dependency_ceilings_qualified(
+    module: &Module,
+    receivers: &MethodReceivers,
+    ceilings: &[kryos_capabilities::DepCeiling],
+) -> Vec<Diagnostic> {
+    match qualify_actor_handlers(module, receivers) {
+        Some(q) => kryos_capabilities::check_dependency_ceilings(&q, ceilings)
+            .into_iter()
+            .map(demangle_diagnostic)
+            .collect(),
+        None => kryos_capabilities::check_dependency_ceilings(module, ceilings),
+    }
+}
+
 /// Usable as a qualified-name component: no `__` (the demangler splits on the
 /// first one), no leading or trailing `_`, and not already qualified. The `_`
 /// edges matter: actor `A` with handler `_go` and actor `A_` with handler `go`

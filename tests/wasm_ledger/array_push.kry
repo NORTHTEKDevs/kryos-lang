@@ -1,0 +1,28 @@
+fn total(xs: [str]) -> i64 {
+    let mut n: i64 = 0
+    let mut i: i64 = 0
+    while i < len(xs) {
+        let w: str = xs[i]
+        n = n + len(w)
+        i = i + 1
+    }
+    return n
+}
+
+fn main() {
+    let mut i: i64 = 0
+    let mut sum: i64 = 0
+    while i < 30 {
+        let mut xs: [str] = []
+        let mut j: i64 = 0
+        while j < 5 {
+            xs = push(xs, "w" + to_string(j))
+            j = j + 1
+        }
+        let mut ns: [i64] = [1, 2, 3]
+        ns = push(ns, i)
+        sum = sum + total(xs) + ns[3]
+        i = i + 1
+    }
+    println(sum)
+}

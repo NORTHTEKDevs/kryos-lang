@@ -1,0 +1,15 @@
+fn label(n: i64) -> str {
+    return "n" + to_string(n)
+}
+
+fn main() {
+    let mut s: str = ""
+    let mut i: i64 = 0
+    while i < 40 {
+        let part: str = label(i)
+        s = s + part + ","
+        i = i + 1
+    }
+    println(len(s))
+    println(substr(s, 0, 12))
+}

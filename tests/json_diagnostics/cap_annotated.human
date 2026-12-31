@@ -1,0 +1,6 @@
+[1;31merror[E0505][0m: [1mbuiltin `file_read` requires `fs:read` capability[0m
+ [1;34m-->[0m cap_annotated.kry:3:13
+  [1;34m3[0m |     let s = file_read("x.txt")
+   |             [1;31m^^^^^^^^^^^^^^^^^^ requires `fs:read`[0m
+  = [1;36mnote[0m: add `@capabilities(fs:read)` to the enclosing function or actor
+error: check failed: 1 error, 0 warnings

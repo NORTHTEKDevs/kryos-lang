@@ -18,13 +18,16 @@
 //! 1. The `KRYOS_CACHE_DIR` env var if set,
 //! 2. `$XDG_CACHE_HOME/kryos`,
 //! 3. `$HOME/.cache/kryos`,
-//! 4. `./.kryos-cache` as a last resort.
+//! 4. `%USERPROFILE%\AppData\Local\kryos`.
+//!
+//! With none of these there is no cache (never the working directory: a
+//! project could ship a `.kryos-cache` holding artifacts of its choosing).
 //!
 //! # Key construction
 //!
-//! The cache key is `format!("{src_hash:016x}-{ctx_hash:016x}")` where:
-//! - `src_hash` is the 64-bit DefaultHasher hash of the build's INPUTS (including
-//!   length, so a trimmed prefix can't collide with the original). The driver
+//! The cache key is `"{src_hash}-{ctx_hash}"`, two hex SHA-256 digests, where:
+//! - `src_hash` is the SHA-256 of the build's INPUTS, framed as
+//!   `"<byte length>\0<text>"`. The driver
 //!   passes the root source text followed by the path and content hash of every
 //!   module file the compile read (imported user modules and the stdlib files
 //!   alike), so editing an imported module is a different key.
@@ -40,40 +43,40 @@
 //! that, so an artifact built under `--capabilities-mode=permissive` is a
 //! different entry from the same source built in the default mode.
 //!
-//! Collisions are extremely unlikely (2^64 space, ~10^-12 per pair-up for the
-//! domains we care about) and even if one occurred the worst case is reading
-//! a wrong artifact — which the consumer detects via the explicit metadata
-//! file and falls back to a fresh build.
+//! A cryptographic key matters: the inputs include module files a package
+//! author writes, and with a 64-bit hash (used until v1.5 SEC-5) a crafted
+//! module could be made to collide with another build's inputs and be handed
+//! that build's artifact.
+//!
+//! Entries live in `build/v<SCHEMA_VERSION>/`, so an entry any older format
+//! wrote is never read.
 //!
 //! # Failure semantics
 //!
 //! All cache operations are best-effort. Any I/O error is silently swallowed
 //! at the boundary; the caller treats it as a cache miss and proceeds with
-//! the normal build path. This keeps the cache strictly an optimization —
+//! the normal build path. This keeps the cache strictly an optimization -
 //! it can never make a build fail.
 
-use std::collections::hash_map::DefaultHasher;
 use std::env;
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
-// Bumped to 2 with the B8 fix: every entry written before it (keyed on the source
-// text alone, and so possibly built under a laxer capability mode than the build
-// that would otherwise be handed it) becomes unreachable.
-const SCHEMA_VERSION: u32 = 2;
+// 2: the B8 fix (keyed on the capability mode too).
+// 3: SEC-5, SHA-256 keys and a per-version entry directory.
+const SCHEMA_VERSION: u32 = 3;
 
 /// Build-time inputs that together identify a unique cache entry.
 #[derive(Debug, Clone)]
 pub struct CacheKey {
-    src_hash: u64,
-    ctx_hash: u64,
+    src_hash: String,
+    ctx_hash: String,
 }
 
 impl CacheKey {
     /// Build a cache key from the raw source text and the context strings
     /// that influence codegen. Pass in deterministic values for the context
-    /// (target triple, normalised build mode, etc) — see `CacheContext`.
+    /// (target triple, normalised build mode, etc) - see `CacheContext`.
     ///
     /// `source` is the text that identifies the build's inputs: for a file build
     /// the driver passes the root source plus every module file the compile read
@@ -87,7 +90,7 @@ impl CacheKey {
 
     /// Render the key as a stable directory-safe filename stem.
     pub fn as_filename(&self) -> String {
-        format!("{:016x}-{:016x}", self.src_hash, self.ctx_hash)
+        format!("{}-{}", self.src_hash, self.ctx_hash)
     }
 }
 
@@ -121,7 +124,7 @@ impl<'a> CacheContext<'a> {
 /// Try to find an existing cached artifact for `key`. Returns the byte
 /// contents on hit, `None` on miss or any I/O error.
 pub fn lookup(key: &CacheKey) -> Option<Vec<u8>> {
-    let root = cache_root()?;
+    let root = entry_dir()?;
     let stem = key.as_filename();
     let bin_path = root.join(format!("{stem}.bin"));
     let meta_path = root.join(format!("{stem}.meta"));
@@ -137,7 +140,7 @@ pub fn lookup(key: &CacheKey) -> Option<Vec<u8>> {
 /// swallowed: a failed write just means the next build won't be a cache
 /// hit, which is harmless.
 pub fn store(key: &CacheKey, bytes: &[u8], ctx: &CacheContext) {
-    let Some(root) = cache_root() else {
+    let Some(root) = entry_dir() else {
         return;
     };
     if fs::create_dir_all(&root).is_err() {
@@ -167,20 +170,25 @@ pub fn purge_all() -> std::io::Result<()> {
 }
 
 /// Resolve the cache directory, creating *no* directories yet. Returns
-/// `None` only if the platform exposes no writable home — vanishingly rare,
+/// `None` only if the platform exposes no writable home - vanishingly rare,
 /// but we'd rather skip caching than panic.
 fn cache_root() -> Option<PathBuf> {
-    if let Ok(explicit) = env::var("KRYOS_CACHE_DIR") {
+    cache_root_from(|k| env::var(k).ok())
+}
+
+/// `cache_root` over an explicit environment lookup.
+fn cache_root_from(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    if let Some(explicit) = var("KRYOS_CACHE_DIR") {
         return Some(PathBuf::from(explicit).join("build"));
     }
-    if let Ok(xdg) = env::var("XDG_CACHE_HOME") {
+    if let Some(xdg) = var("XDG_CACHE_HOME") {
         return Some(PathBuf::from(xdg).join("kryos").join("build"));
     }
-    if let Ok(home) = env::var("HOME") {
+    if let Some(home) = var("HOME") {
         return Some(PathBuf::from(home).join(".cache").join("kryos").join("build"));
     }
     // Windows fallback.
-    if let Ok(home) = env::var("USERPROFILE") {
+    if let Some(home) = var("USERPROFILE") {
         return Some(
             PathBuf::from(home)
                 .join("AppData")
@@ -189,15 +197,20 @@ fn cache_root() -> Option<PathBuf> {
                 .join("build"),
         );
     }
-    Some(PathBuf::from(".kryos-cache").join("build"))
+    // No per-user location: no cache. A working-directory `.kryos-cache`
+    // could have been put there by the project itself.
+    None
 }
 
-fn hash_str(s: &str) -> u64 {
-    let mut h = DefaultHasher::new();
-    // Include the byte length to harden against prefix collisions.
-    s.len().hash(&mut h);
-    s.hash(&mut h);
-    h.finish()
+/// Where this format's entries live: `<cache_root>/v<SCHEMA_VERSION>`.
+fn entry_dir() -> Option<PathBuf> {
+    Some(cache_root()?.join(format!("v{SCHEMA_VERSION}")))
+}
+
+/// Hex SHA-256 of `"<byte length>\0<s>"` (the length frames the text).
+fn hash_str(s: &str) -> String {
+    let framed = format!("{}\0{s}", s.len());
+    kryos_package::sha256::sha256_hex(framed.as_bytes())
 }
 
 #[cfg(test)]
@@ -335,14 +348,14 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         std::env::set_var("KRYOS_CACHE_DIR", &tmp);
 
-        // cache_root() returns <KRYOS_CACHE_DIR>/build, so write directly there.
+        // entry_dir() is <KRYOS_CACHE_DIR>/build/v<N>, so write directly there.
         let key = CacheKey::new("x", &ctx());
-        let bin_dir = tmp.join("build");
+        let bin_dir = tmp.join("build").join(format!("v{SCHEMA_VERSION}"));
         fs::create_dir_all(&bin_dir).unwrap();
         let bin_path = bin_dir.join(format!("{}.bin", key.as_filename()));
         fs::write(&bin_path, b"orphan").unwrap();
 
-        // No .meta file — should be treated as miss.
+        // No .meta file - should be treated as miss.
         assert!(lookup(&key).is_none());
 
         std::env::remove_var("KRYOS_CACHE_DIR");
@@ -368,5 +381,55 @@ mod tests {
 
         std::env::remove_var("KRYOS_CACHE_DIR");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn is_hex(s: &str, n: usize) -> bool {
+        s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    /// SEC-5: the key is two SHA-256 digests, not two 64-bit hashes.
+    #[test]
+    fn key_is_two_sha256_digests() {
+        let name = CacheKey::new("fn main() {}", &ctx()).as_filename();
+        let (src, ctx_part) = name.split_once('-').expect("src-ctx");
+        assert!(is_hex(src, 64) && is_hex(ctx_part, 64), "not 256-bit: {name}");
+        let framed = "12\0fn main() {}";
+        assert_eq!(src, kryos_package::sha256::sha256_hex(framed.as_bytes()));
+    }
+
+    /// SEC-5: entries live under a directory named for the format version,
+    /// so every entry an older format wrote is ignored, never read.
+    #[test]
+    fn entries_live_under_the_format_version_dir() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join(format!("kryos-cache-test-ver-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        std::env::set_var("KRYOS_CACHE_DIR", &tmp);
+
+        let key = CacheKey::new("fn v() {}", &ctx());
+        store(&key, b"bytes", &ctx());
+        let dir = tmp.join("build").join(format!("v{SCHEMA_VERSION}"));
+        assert!(dir.join(format!("{}.bin", key.as_filename())).is_file());
+        assert!(dir.join(format!("{}.meta", key.as_filename())).is_file());
+
+        // A same-named entry outside the version dir (an older layout) is a miss.
+        let other = CacheKey::new("fn w() {}", &ctx());
+        fs::write(tmp.join("build").join(format!("{}.bin", other.as_filename())), b"old").unwrap();
+        fs::write(tmp.join("build").join(format!("{}.meta", other.as_filename())), b"3 old").unwrap();
+        assert!(lookup(&other).is_none());
+
+        std::env::remove_var("KRYOS_CACHE_DIR");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Security review C1: with no per-user cache location there is no
+    /// cache. A `.kryos-cache` in the working directory is whatever the
+    /// project (or a checked-out repo) put there, so serving it would hand
+    /// out artifacts nobody on this machine built.
+    #[test]
+    fn no_user_cache_location_means_no_cache() {
+        assert_eq!(cache_root_from(|_| None), None);
+        let home = cache_root_from(|k| (k == "HOME").then(|| "/h".to_string()));
+        assert_eq!(home, Some(PathBuf::from("/h").join(".cache").join("kryos").join("build")));
     }
 }

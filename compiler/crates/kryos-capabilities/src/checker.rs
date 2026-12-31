@@ -186,7 +186,252 @@ fn std_ffi_names_imported_by(module: &Module) -> HashSet<String> {
 pub fn check_capabilities_mode(module: &Module, mode: CapabilityMode) -> Vec<Diagnostic> {
     let mut checker = CapabilityChecker::new(mode);
     checker.check_module(module);
-    checker.diagnostics
+    let mut diags = checker.diagnostics;
+    attach_capability_fixes(module, &mut diags);
+    diags
+}
+
+/// One dependency's capability ceiling (`[dependencies.caps]` in kryos.toml):
+/// the most authority any code in `file_ids` may need.
+#[derive(Debug, Clone)]
+pub struct DepCeiling {
+    /// The dependency kryos.toml gives the ceiling to.
+    pub name: String,
+    /// When the files belong to another package that only `name` imports
+    /// (and so inherit its ceiling): that package's name, for the message.
+    pub through: Option<String>,
+    pub file_ids: HashSet<u32>,
+    pub caps: CapabilitySet,
+}
+
+/// E0510 for every place a capped dependency needs more than its ceiling.
+///
+/// A second run of the checker, independent of the project's mode: every
+/// function, method, trait method and actor declared in a capped file is
+/// checked as if annotated `@capabilities(<ceiling>)` (its own annotation
+/// must fit inside the ceiling), and the file's top-level `let` initializers
+/// against the ceiling. Only errors inside capped files are reported; the
+/// root program's diagnostics belong to the normal pass.
+pub fn check_dependency_ceilings(module: &Module, ceilings: &[DepCeiling]) -> Vec<Diagnostic> {
+    if ceilings.is_empty() {
+        return Vec::new();
+    }
+    let owner = |file_id: u32| ceilings.iter().find(|c| c.file_ids.contains(&file_id));
+    let mut out = Vec::new();
+    let mut capped = module.clone();
+    impose_ceilings(&mut capped.declarations, &owner, &mut out);
+    let mut checker = CapabilityChecker::new(CapabilityMode::Inferred);
+    for c in ceilings {
+        for id in &c.file_ids {
+            checker.file_ceilings.insert(*id, c.caps.clone());
+        }
+    }
+    checker.check_module(&capped);
+    for d in checker.diagnostics.into_iter().filter(|d| d.is_error()) {
+        let capability_error = !d.missing_caps().is_empty()
+            || d.code.as_deref().is_some_and(|c| ("E0501"..="E0507").contains(&c));
+        let Some(at) = d.labels.iter().find(|l| l.is_primary).map(|l| l.span) else { continue };
+        let (true, Some(c)) = (capability_error, owner(at.file_id)) else { continue };
+        let missing = d.missing_caps().to_vec();
+        out.push(ceiling_diagnostic(c, d.message.clone(), d.labels.clone(), d.notes.clone(), missing));
+    }
+    out
+}
+
+fn cap_names(caps: &CapabilitySet) -> Vec<String> {
+    let mut v: Vec<String> = caps.iter().map(|c| c.to_string()).collect();
+    v.sort();
+    v
+}
+
+fn ceiling_diagnostic(
+    c: &DepCeiling,
+    what: String,
+    labels: Vec<kryos_errors::Label>,
+    mut notes: Vec<String>,
+    missing: Vec<String>,
+) -> Diagnostic {
+    // Annotating the dependency's function cannot help: the ceiling caps the
+    // annotation too.
+    notes.retain(|n| !n.contains("add `@capabilities"));
+    notes.push(format!(
+        "kryos.toml `[dependencies.caps]` allows `{}` only [{}]",
+        c.name,
+        cap_names(&c.caps).join(", ")
+    ));
+    let who = match &c.through {
+        Some(pkg) => format!("`{pkg}`, imported through `{}`,", c.name),
+        None => format!("`{}`", c.name),
+    };
+    let mut d = Diagnostic::error(format!("dependency {who} exceeds its capability ceiling: {what}"))
+    .with_code(kryos_errors::codes::E0510)
+    .with_caps(Vec::new(), missing);
+    d.labels = labels;
+    d.notes = notes;
+    d.extra_mut().fixes.push(kryos_errors::Fix {
+        message: format!(
+            "do not edit the dependency: pin a version that fits, remove `{}`, or raise its ceiling in kryos.toml only if you trust the new authority",
+            c.name
+        ),
+        span: None,
+        replacement: None,
+    });
+    d
+}
+
+/// Give every function, method, trait method and actor of a capped file the
+/// ceiling as its annotation. An own annotation beyond the ceiling is E0510
+/// at the annotation and is replaced by the ceiling, so its body is still
+/// held to the ceiling.
+fn impose_ceilings<'c>(
+    decls: &mut [Decl],
+    owner: &dyn Fn(u32) -> Option<&'c DepCeiling>,
+    out: &mut Vec<Diagnostic>,
+) {
+    for d in decls {
+        let (annotations, span) = match d {
+            Decl::Function { annotations, span, .. } | Decl::Actor { annotations, span, .. } => {
+                (annotations, *span)
+            }
+            Decl::Impl { methods, .. } | Decl::Trait { methods, .. } => {
+                impose_ceilings(methods, owner, out);
+                continue;
+            }
+            _ => continue,
+        };
+        let Some(c) = owner(span.file_id) else { continue };
+        let ceiling = Annotation {
+            name: "capabilities".to_string(),
+            args: cap_names(&c.caps),
+            span,
+        };
+        // Every `@capabilities` annotation counts: the checker unions them, so
+        // comparing only the first let a second one carry the authority past
+        // the ceiling.
+        let own: Vec<&Annotation> = annotations.iter().filter(|a| a.name == "capabilities").collect();
+        if own.is_empty() {
+            annotations.push(ceiling);
+            continue;
+        }
+        let declared = CapabilitySet::from_annotations(annotations);
+        if !declared.is_subset_of(&c.caps) {
+            let excess: Vec<String> =
+                declared.excess_over(&c.caps).iter().map(|x| x.to_string()).collect();
+            let args: Vec<String> = own.iter().flat_map(|a| a.args.iter().cloned()).collect();
+            let at = own
+                .iter()
+                .find(|a| !CapabilitySet::from_annotations(std::slice::from_ref(*a)).is_subset_of(&c.caps))
+                .map_or(own[0].span, |a| a.span);
+            out.push(ceiling_diagnostic(
+                c,
+                format!("it declares `@capabilities({})`", args.join(", ")),
+                vec![kryos_errors::Label {
+                    span: at,
+                    message: format!("declares {}", excess.join(", ")),
+                    is_primary: true,
+                }],
+                Vec::new(),
+                excess,
+            ));
+            annotations.retain(|a| a.name != "capabilities");
+            annotations.push(ceiling);
+        }
+    }
+}
+
+/// A function or actor whose `@capabilities(..)` governs the code in `span`.
+struct CapOwner<'a> {
+    span: Span,
+    annotation: Option<&'a Annotation>,
+}
+
+fn collect_cap_owners<'a>(decls: &'a [Decl], out: &mut Vec<CapOwner<'a>>) {
+    for d in decls {
+        match d {
+            Decl::Function {
+                annotations, span, ..
+            }
+            | Decl::Actor {
+                annotations, span, ..
+            } => out.push(CapOwner {
+                span: *span,
+                annotation: annotations.iter().find(|a| a.name == "capabilities"),
+            }),
+            // Not trait methods: the parser takes no annotation on them, so an
+            // edit adding one would not parse. Their diagnostics get no fix.
+            Decl::Impl { methods, .. } => collect_cap_owners(methods, out),
+            _ => {}
+        }
+    }
+}
+
+/// For every diagnostic that names capabilities its site lacks
+/// (`missing_caps`), record the set the enclosing function or actor must
+/// declare (`caps`) and a fix that declares it. Diagnostics only gain data;
+/// what is reported and rejected does not change.
+fn attach_capability_fixes(module: &Module, diags: &mut [Diagnostic]) {
+    let mut owners = Vec::new();
+    collect_cap_owners(&module.declarations, &mut owners);
+    for d in diags.iter_mut().filter(|d| !d.missing_caps().is_empty()) {
+        if d.missing_caps().iter().any(|c| c == "all") {
+            // A function value of unproven authority: declaring `all` is never
+            // the advice, so there is no set to infer and no edit.
+            d.extra_mut().fixes.push(kryos_errors::Fix {
+                message: "the authority of this function value is unknown: call the function by name, or declare the capabilities it carries".to_string(),
+                span: None,
+                replacement: None,
+            });
+            continue;
+        }
+        let Some(at) = d.labels.iter().find(|l| l.is_primary).map(|l| l.span) else {
+            d.extra_mut().caps = d.missing_caps().to_vec();
+            continue;
+        };
+        // The innermost declaration whose span contains the site.
+        let owner = owners
+            .iter()
+            .filter(|o| {
+                o.span.file_id == at.file_id && o.span.start <= at.start && at.end <= o.span.end
+            })
+            .min_by_key(|o| o.span.end - o.span.start);
+        let declared: Vec<String> = owner
+            .and_then(|o| o.annotation)
+            .map(|a| a.args.clone())
+            .unwrap_or_default();
+        let mut caps: Vec<String> = declared.iter().chain(d.missing_caps()).cloned().collect();
+        caps.sort();
+        caps.dedup();
+        d.extra_mut().caps = caps.clone();
+        let Some(owner) = owner else { continue };
+        let list = caps.join(", ");
+        if d.missing_caps().iter().all(|c| declared.contains(c)) {
+            // Already declared (e.g. the site is inside `deny!(..)`): an edit
+            // would rewrite the annotation to itself.
+            d.extra_mut().fixes.push(kryos_errors::Fix {
+                message: format!("`@capabilities({list})` is already declared; the site is inside a `deny!(..)` block or a narrower scope that withholds it"),
+                span: None,
+                replacement: None,
+            });
+            continue;
+        }
+        let (message, span, replacement) = match owner.annotation {
+            Some(a) => (
+                format!("change the annotation to `@capabilities({list})`"),
+                a.span,
+                format!("@capabilities({list})"),
+            ),
+            None => (
+                format!("add `@capabilities({list})` to the enclosing declaration"),
+                Span::new(owner.span.file_id, owner.span.start, owner.span.start),
+                format!("@capabilities({list}) "),
+            ),
+        };
+        d.extra_mut().fixes.push(kryos_errors::Fix {
+            message,
+            span: Some(span),
+            replacement: Some(replacement),
+        });
+    }
 }
 
 /// What the checker charges a CALLER for each top-level function of `module`
@@ -221,6 +466,372 @@ pub fn effective_function_capabilities(
         })
         .collect();
     out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// The name [`effective_capabilities_in_file`] reports a file's top-level
+/// initializers under.
+const INIT_ENTRY: &str = "<init>";
+
+/// A gated call site inside one reported declaration: the builtin, extern or
+/// qualified path it names (or a trusted function that exercises authority),
+/// the capabilities that call demands, and its first argument when that is a
+/// string literal (`env_get("AWS_SECRET_ACCESS_KEY")`). Unless that literal
+/// is the only argument, `arg_span` covers all the arguments so a manifest
+/// can record (and a diff compare) their source text; a raw pointer cast
+/// (`as *T`) records its operand there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sink {
+    pub callee: String,
+    pub caps: CapabilitySet,
+    pub arg: Option<String>,
+    pub arg_span: Option<Span>,
+    pub span: Span,
+}
+
+/// The entry a gated call no reported declaration's range holds is reported
+/// under, so a manifest never drops a sink.
+pub const MODULE_ENTRY: &str = "<module>";
+
+/// One entry of [`file_capability_report`]: a declaration's name (as
+/// [`effective_capabilities_in_file`] spells it), whether it carries
+/// `@capabilities`, its effective set, and the gated call sites in its body
+/// (closures included), in source order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnReport {
+    pub name: String,
+    pub annotated: bool,
+    pub caps: CapabilitySet,
+    pub sinks: Vec<Sink>,
+}
+
+#[derive(Debug, Clone)]
+enum SinkKind {
+    /// A builtin, extern or qualified path: these capabilities, always.
+    Gated(CapabilitySet),
+    /// A call into a function charged under this `fn_capabilities` key: a
+    /// sink only when the function is declared in a trusted file and its set
+    /// is not empty.
+    Callee(String),
+}
+
+#[derive(Debug, Clone)]
+struct SinkSite {
+    callee: String,
+    kind: SinkKind,
+    arg: Option<String>,
+    arg_span: Option<Span>,
+    span: Span,
+}
+
+fn literal_first_arg(args: &[Expr]) -> Option<String> {
+    match args.first() {
+        Some(Expr::StringLiteral { value, .. }) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+/// The span of every argument, unless the call's only argument is a string
+/// literal (already recorded as `arg`): a later argument can change what a
+/// sink does as much as the first (`file_write("p", data)`).
+fn args_span(args: &[Expr]) -> Option<Span> {
+    match args {
+        [] | [Expr::StringLiteral { .. }] => None,
+        [first, .., last] => {
+            let (a, b) = (first.span(), last.span());
+            Some(if a.file_id == b.file_id { Span { file_id: a.file_id, start: a.start, end: b.end } } else { a })
+        }
+        [only] => Some(only.span()),
+    }
+}
+
+fn span_contains(outer: &Span, inner: &Span) -> bool {
+    outer.file_id == inner.file_id && outer.start <= inner.start && inner.end <= outer.end
+}
+
+/// Like [`effective_function_capabilities`], restricted to what source file
+/// `file_id` of a merged module (imports included) declares, so a
+/// dependency's set is computed with its callees in view: functions, impl
+/// methods (`Target::method`, charged their per-owner set), trait default
+/// methods (`Trait::method`), actor handlers (`Actor::handler`, the actor's
+/// declared set) and the file's top-level `let` initializers together
+/// (`<init>`, what they reach when the program starts).
+#[doc(hidden)]
+pub fn effective_capabilities_in_file(
+    module: &Module,
+    mode: CapabilityMode,
+    file_id: u32,
+) -> Vec<(String, bool, CapabilitySet)> {
+    file_capability_report(module, mode, file_id)
+        .into_iter()
+        .map(|r| (r.name, r.annotated, r.caps))
+        .collect()
+}
+
+/// [`effective_capabilities_in_file`] with each declaration's gated call
+/// sites. A call is a sink when it names a capability-gated builtin, an
+/// extern or a gated qualified path, or when it calls (or takes as a value) a
+/// function declared in ANOTHER file - the stdlib, a dependency or another
+/// module of the program - whose effective set is not empty, so authority a
+/// dependency gains shows in every file that reaches it. A call into a helper
+/// of the same file is not a sink: the helper's own sinks are reported where
+/// it is declared. A sink inside a closure belongs to the declaration that
+/// contains the closure.
+#[doc(hidden)]
+pub fn file_capability_report(
+    module: &Module,
+    mode: CapabilityMode,
+    file_id: u32,
+) -> Vec<FnReport> {
+    // The initializers, as the body of one unannotated function, so the
+    // checker infers their set like any helper's.
+    let mut init_spans: Vec<Span> = Vec::new();
+    let inits: Vec<Stmt> = module
+        .declarations
+        .iter()
+        .filter_map(|d| match d {
+            Decl::Const { value, span, .. } if span.file_id == file_id => {
+                init_spans.push(*span);
+                Some(Stmt::Expr {
+                    expr: (**value).clone(),
+                    span: *span,
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    let mut probe;
+    let module = if inits.is_empty() {
+        module
+    } else {
+        probe = module.clone();
+        let span = Span { file_id, start: 0, end: 0 };
+        probe.declarations.push(Decl::Function {
+            name: INIT_ENTRY.to_string(),
+            generics: Vec::new(),
+            params: Vec::new(),
+            ret_ty: None,
+            body: Some(kryos_ast::Block { stmts: inits, span }),
+            public: false,
+            is_async: false,
+            annotations: Vec::new(),
+            doc_comments: Vec::new(),
+            span,
+        });
+        &probe
+    };
+    let mut checker = CapabilityChecker::new(mode);
+    checker.check_module(module);
+    let charged = |key: &str, bare: &str| {
+        checker
+            .fn_capabilities
+            .get(key)
+            .or_else(|| checker.fn_capabilities.get(bare))
+            .cloned()
+            .unwrap_or_else(CapabilitySet::empty)
+    };
+    // Each entry with the source ranges whose call sites it owns.
+    let mut entries: Vec<(FnReport, Vec<Span>)> = Vec::new();
+    let entry = |name: String, annotated: bool, caps: CapabilitySet| FnReport {
+        name,
+        annotated,
+        caps,
+        sinks: Vec::new(),
+    };
+    // Which files declare each `fn_capabilities` key, to tell a call into
+    // another file from a call into a helper of this one.
+    let mut declared_in: HashMap<String, Vec<u32>> = HashMap::new();
+    let mut declare = |key: String, file: u32| declared_in.entry(key).or_default().push(file);
+    for decl in &module.declarations {
+        match decl {
+            Decl::Function { name, span, .. } => declare(name.clone(), span.file_id),
+            Decl::Impl { target, generics, methods, span, .. } => {
+                let owners = checker.impl_method_ctx(target, generics).qowners;
+                for m in methods {
+                    if let Decl::Function { name, .. } = m {
+                        declare(name.clone(), span.file_id);
+                        for o in &owners {
+                            declare(CapabilityChecker::qkey(o, name), span.file_id);
+                        }
+                    }
+                }
+            }
+            Decl::Trait { methods, span, .. } => {
+                for m in methods {
+                    if let Decl::Function { name, body: Some(_), .. } = m {
+                        declare(name.clone(), span.file_id);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if decl.span().file_id != file_id {
+            continue;
+        }
+        match decl {
+            Decl::Function {
+                name,
+                annotations,
+                span,
+                ..
+            } if name != INIT_ENTRY => entries.push((
+                entry(
+                    // A free function the resolver renamed (a source name of
+                    // that shape is E0509) is reported by its source name.
+                    name.strip_prefix(kryos_errors::SHADOW_PREFIX).unwrap_or(name).to_string(),
+                    CapabilityChecker::has_capabilities_annotation(annotations),
+                    charged(name, name),
+                ),
+                vec![*span],
+            )),
+            Decl::Function { name, .. } => entries.push((
+                entry(name.clone(), false, charged(name, name)),
+                init_spans.clone(),
+            )),
+            Decl::Impl {
+                target,
+                generics,
+                methods,
+                ..
+            } => {
+                let owners = checker.impl_method_ctx(target, generics).qowners;
+                for m in methods {
+                    if let Decl::Function {
+                        name, annotations, span, ..
+                    } = m
+                    {
+                        let key = owners
+                            .first()
+                            .map(|o| CapabilityChecker::qkey(o, name))
+                            .unwrap_or_else(|| name.clone());
+                        entries.push((
+                            entry(
+                                format!("{target}::{name}"),
+                                CapabilityChecker::has_capabilities_annotation(annotations),
+                                charged(&key, name),
+                            ),
+                            vec![*span],
+                        ));
+                    }
+                }
+            }
+            Decl::Trait { name: tr, methods, .. } => {
+                for m in methods {
+                    if let Decl::Function { name, annotations, body: Some(_), span, .. } = m {
+                        entries.push((
+                            entry(
+                                format!("{tr}::{name}"),
+                                CapabilityChecker::has_capabilities_annotation(annotations),
+                                charged(name, name),
+                            ),
+                            vec![*span],
+                        ));
+                    }
+                }
+            }
+            Decl::Actor { name: actor, handlers, annotations, .. } => {
+                let caps = CapabilitySet::from_annotations(annotations);
+                for h in handlers {
+                    entries.push((
+                        entry(
+                            format!("{actor}::{}", h.name),
+                            CapabilityChecker::has_capabilities_annotation(annotations),
+                            caps.clone(),
+                        ),
+                        vec![h.span],
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    // The walk can visit a call more than once (the fixpoint, a body both as
+    // a declaration and as `<init>`): one sink per call site.
+    let mut seen: HashSet<(u32, u32, u32, String)> = HashSet::new();
+    let mut module_sinks: Vec<Sink> = Vec::new();
+    // Free functions the resolver renamed because they are named like a
+    // builtin (only the resolver can mint such a top-level name: E0509).
+    let renamed: HashSet<&str> = module
+        .declarations
+        .iter()
+        .filter_map(|d| match d {
+            Decl::Function { name, .. } if name.starts_with(kryos_errors::SHADOW_PREFIX) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    for site in &checker.sink_sites {
+        if site.span.file_id != file_id {
+            continue;
+        }
+        let caps = match &site.kind {
+            SinkKind::Gated(caps) => caps.clone(),
+            SinkKind::Callee(key) => {
+                let elsewhere = declared_in
+                    .get(key)
+                    .is_some_and(|files| files.iter().any(|f| *f != file_id));
+                if !elsewhere {
+                    continue;
+                }
+                let caps = charged(key, &site.callee);
+                if caps.is_empty() {
+                    continue;
+                }
+                caps
+            }
+        };
+        // The innermost declaration whose range holds the call.
+        let owner = entries
+            .iter_mut()
+            .filter(|(_, ranges)| ranges.iter().any(|r| span_contains(r, &site.span)))
+            .min_by_key(|(_, ranges)| {
+                ranges
+                    .iter()
+                    .filter(|r| span_contains(r, &site.span))
+                    .map(|r| r.end - r.start)
+                    .min()
+                    .unwrap_or(u32::MAX)
+            });
+        let span = site.span;
+        if !seen.insert((span.file_id, span.start, span.end, site.callee.clone())) {
+            continue;
+        }
+        // A program function named like a builtin is renamed before checking;
+        // the program calls it by its own name, marked so it never reads as
+        // the builtin of that name.
+        let callee = match site.callee.strip_prefix(kryos_errors::SHADOW_PREFIX) {
+            Some(source) if renamed.contains(site.callee.as_str()) => format!("{source} (program fn)"),
+            _ => site.callee.clone(),
+        };
+        let sink = Sink {
+            callee,
+            caps,
+            arg: site.arg.clone(),
+            arg_span: site.arg_span,
+            span,
+        };
+        match owner {
+            Some((report, _)) => report.sinks.push(sink),
+            // No declaration holds the call: keep it under the module, never
+            // drop it (a security review tool fails closed).
+            None => module_sinks.push(sink),
+        }
+    }
+    if !module_sinks.is_empty() {
+        let caps = module_sinks
+            .iter()
+            .fold(CapabilitySet::empty(), |acc, s| acc.union(&s.caps));
+        let mut r = entry(MODULE_ENTRY.to_string(), false, caps);
+        r.sinks = module_sinks;
+        entries.push((r, Vec::new()));
+    }
+    let mut out: Vec<FnReport> = entries
+        .into_iter()
+        .map(|(mut r, _)| {
+            r.sinks.sort_by_key(|s| (s.span.start, s.span.end));
+            r
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
 
@@ -969,12 +1580,20 @@ struct CapabilityChecker {
     container_path_depth: std::cell::Cell<u32>,
     /// Accumulated diagnostics.
     diagnostics: Vec<Diagnostic>,
+    /// Every named call site the enforcement walk visits, recorded before the
+    /// enforcing-scope check so it does not depend on mode; read only by
+    /// [`file_capability_report`].
+    sink_sites: Vec<SinkSite>,
     /// Map from function name to the capability set used for cross-function
     /// propagation checks. In every mode this holds each *annotated* function's
     /// declared set (its ceiling). In [`CapabilityMode::Inferred`] it also holds
     /// each *unannotated* function's inferred set, so a caller is checked
     /// against what its callee transitively requires.
     fn_capabilities: HashMap<String, CapabilitySet>,
+    /// Dependency ceilings by file id ([`check_dependency_ceilings`] only): a
+    /// top-level `let` initializer in such a file is checked against its
+    /// dependency's ceiling instead of `main`'s declaration.
+    file_ceilings: HashMap<u32, CapabilitySet>,
     /// Every function name declared in an `extern { ... }` block anywhere in
     /// the module. Calls to these are the raw FFI surface: a `kryos_*` name
     /// maps to the same semantic capability as its builtin (e.g.
@@ -1303,7 +1922,9 @@ impl CapabilityChecker {
             structural_lambda_eval_depth: std::cell::Cell::new(0),
             container_path_depth: std::cell::Cell::new(0),
             diagnostics: Vec::new(),
+            sink_sites: Vec::new(),
             fn_capabilities: HashMap::new(),
+            file_ceilings: HashMap::new(),
             extern_fns: std::collections::HashSet::new(),
             pointer_externs: std::collections::HashSet::new(),
             externs_with_params: std::collections::HashSet::new(),
@@ -6488,6 +7109,7 @@ impl CapabilityChecker {
                         "call through a function value requires capabilities [{}] not granted to caller",
                         excess_names.join(", ")
                     ))
+                    .with_caps(Vec::new(), excess_names.clone())
                     .with_label(
                         call_span,
                         "invokes a closure/fn-value directly whose authority could not be \
@@ -7417,6 +8039,7 @@ impl CapabilityChecker {
                         "test `{name}` reads module-level `{g}`, whose initializer requires capabilities [{}] not granted to the test",
                         names.join(", ")
                     ))
+                    .with_caps(Vec::new(), names.clone())
                     .with_label(*span, "test declared here")
                     .with_note(
                         "under `kryos test` a module-level `let` is initialized at its first read, on the reading test's authority: add the capabilities to the test's `@capabilities(...)`"
@@ -7639,12 +8262,24 @@ impl CapabilityChecker {
                                     "import of `{}` requires `{required_cap}` capability",
                                     path.segments.join("::")
                                 ))
+                                .with_caps(Vec::new(), vec![required_cap.to_string()])
                                 .with_label(path.span, format!("requires `{required_cap}`"))
                                 .with_code(kryos_errors::codes::E0501),
                             );
                         }
                     }
                 }
+            }
+            Decl::Const { value, span, .. } if self.file_ceilings.contains_key(&span.file_id) => {
+                // A capped dependency's initializer answers to the ceiling,
+                // not to the root program's `main` (check_dependency_ceilings).
+                let ceiling = self.file_ceilings[&span.file_id].clone();
+                self.scope_stack.push(CapabilityScope {
+                    capabilities: ceiling,
+                    annotated: true,
+                });
+                self.check_expr(value);
+                self.scope_stack.pop();
             }
             Decl::Const { value, .. } => {
                 // A top-level `let`/`let mut` initializer (Decl::Const) runs
@@ -7866,6 +8501,7 @@ impl CapabilityChecker {
             if !caps.has(Capability::Ffi) {
                 self.diagnostics.push(
                     Diagnostic::error("extern block requires `ffi` capability")
+                        .with_caps(Vec::new(), vec!["ffi".to_string()])
                         .with_label(span, "extern block here")
                         .with_code(kryos_errors::codes::E0506),
                 );
@@ -8273,6 +8909,19 @@ impl CapabilityChecker {
                 // gets a raw pointer (no stdlib function or builtin returns one),
                 // and `unsafe { *p }` / `unsafe { *p = v }` then read and write
                 // any address. The cast is the authority: `ffi` in user code.
+                if type_expr_has_pointer(ty) {
+                    // A manifest lists it like any gated call, gate or not:
+                    // a review tool never hides a raw-memory entry point.
+                    let mut gated = CapabilitySet::empty();
+                    gated.insert(Capability::Ffi);
+                    self.sink_sites.push(SinkSite {
+                        callee: "as *T".to_string(),
+                        kind: SinkKind::Gated(gated),
+                        arg: None,
+                        arg_span: Some(expr.span()),
+                        span: *span,
+                    });
+                }
                 if crate::model::raw_memory_gated()
                     && type_expr_has_pointer(ty)
                     && (self.strict_mode() || self.has_annotated_scope())
@@ -8283,6 +8932,7 @@ impl CapabilityChecker {
                                 Diagnostic::error(
                                     "raw pointer cast `as *T` requires `ffi` capability: it turns any value into a readable and writable address".to_string(),
                                 )
+                                .with_caps(Vec::new(), vec!["ffi".to_string()])
                                 .with_label(*span, "requires `ffi`")
                                 .with_note("add `@capabilities(ffi)` to the enclosing function or actor")
                                 .with_code(kryos_errors::codes::E0505),
@@ -8318,7 +8968,18 @@ impl CapabilityChecker {
             // not the direct callee of a call), delegates that builtin's
             // authority and must be declared. The FnCall arm deliberately does
             // not recurse into a bare-name callee, so this never double-fires.
-            Expr::Identifier { span, .. } => {
+            Expr::Identifier { name, span } => {
+                // A function (or extern) taken as a value delegates its
+                // authority wherever it is later invoked: record it here, for
+                // `file_capability_report`, under its own callee label.
+                if !self.current_locals.contains(name)
+                    && (self.defined_fns.contains(name) || self.is_extern_fn(name))
+                {
+                    self.record_sink_site(name, *span, false, &[], name);
+                    if let Some(site) = self.sink_sites.last_mut() {
+                        site.callee = format!("{name} (as value)");
+                    }
+                }
                 self.check_builtin_value_ref(expr, *span);
             }
             // Literals - no capability concerns.
@@ -8342,6 +9003,15 @@ impl CapabilityChecker {
 
         // 1. Check qualified stdlib paths (e.g. std.io.write_file).
         if let Some(required_cap) = required_capability_for_path(&segments) {
+            let mut gated = CapabilitySet::empty();
+            gated.insert(required_cap);
+            self.sink_sites.push(SinkSite {
+                callee: segments.join("::"),
+                kind: SinkKind::Gated(gated),
+                arg: literal_first_arg(args),
+                arg_span: args_span(args),
+                span: call_span,
+            });
             if let Some(caps) = self.current_caps() {
                 if !caps.satisfies_required(&required_cap) {
                     self.diagnostics.push(
@@ -8349,6 +9019,7 @@ impl CapabilityChecker {
                             "call to `{}` requires `{required_cap}` capability",
                             segments.join("::")
                         ))
+                        .with_caps(Vec::new(), vec![required_cap.to_string()])
                         .with_label(call_span, format!("requires `{required_cap}`"))
                         .with_note(format!(
                             "add `@capabilities({required_cap})` to the enclosing function or actor"
@@ -8469,6 +9140,44 @@ impl CapabilityChecker {
     /// static dispatch -- a method is never a runtime builtin, so a method
     /// merely NAMED like one (e.g. `doc.write_file()`) must NOT be force-gated
     /// by the builtin table; it is gated only by its own propagated caps.
+    /// Record a call to `name` for [`file_capability_report`]: the capability
+    /// the builtin / extern gates below demand, or, when they demand none, the
+    /// `fn_capabilities` key the callee is charged under (resolved once the
+    /// fixpoint is final, and reported only for a trusted declaration).
+    fn record_sink_site(
+        &mut self,
+        name: &str,
+        call_span: Span,
+        is_builtin_name: bool,
+        call_args: &[Expr],
+        caps_key: &str,
+    ) {
+        let mut gated = CapabilitySet::empty();
+        if is_builtin_name && !self.defined_fns.contains(name) {
+            if let Some(cap) = required_capability_for_builtin(name) {
+                gated.insert(cap);
+            }
+        }
+        if let Some(cap) = self.required_capability_for_extern_call(name, Some(call_args)) {
+            gated.insert(cap);
+        }
+        if self.user_native_needs_ffi(name) {
+            gated.insert(Capability::Ffi);
+        }
+        let kind = if gated.is_empty() {
+            SinkKind::Callee(caps_key.to_string())
+        } else {
+            SinkKind::Gated(gated)
+        };
+        self.sink_sites.push(SinkSite {
+            callee: name.to_string(),
+            kind,
+            arg: literal_first_arg(call_args),
+            arg_span: args_span(call_args),
+            span: call_span,
+        });
+    }
+
     fn enforce_callee_name(
         &mut self,
         name: &str,
@@ -8495,6 +9204,7 @@ impl CapabilityChecker {
         call_args: &[Expr],
         caps_key: &str,
     ) {
+        self.record_sink_site(name, call_span, is_builtin_name, call_args, caps_key);
         if !(self.strict_mode() || self.has_annotated_scope()) {
             return;
         }
@@ -8510,6 +9220,7 @@ impl CapabilityChecker {
                             Diagnostic::error(format!(
                                 "builtin `{name}` requires `{required_cap}` capability"
                             ))
+                            .with_caps(Vec::new(), vec![required_cap.to_string()])
                             .with_label(call_span, format!("requires `{required_cap}`"))
                             .with_note(format!(
                                 "add `@capabilities({required_cap})` to the enclosing function or actor"
@@ -8533,6 +9244,7 @@ impl CapabilityChecker {
                         Diagnostic::error(format!(
                             "extern function `{name}` requires `{required_cap}` capability"
                         ))
+                        .with_caps(Vec::new(), vec![required_cap.to_string()])
                         .with_label(call_span, format!("requires `{required_cap}`"))
                         .with_note(format!(
                             "add `@capabilities({required_cap})` to the enclosing function or actor"
@@ -8549,6 +9261,7 @@ impl CapabilityChecker {
                         Diagnostic::error(format!(
                             "extern function `{name}` requires `ffi` capability"
                         ))
+                        .with_caps(Vec::new(), vec!["ffi".to_string()])
                         .with_label(call_span, "requires `ffi`")
                         .with_note(
                             "a runtime native declared in your own `extern` block takes its \
@@ -8607,6 +9320,7 @@ impl CapabilityChecker {
                             "call to `{name}` requires capabilities [{}] not granted to caller",
                             excess_names.join(", ")
                         ))
+                        .with_caps(Vec::new(), excess_names.clone())
                         .with_label(call_span, "callee requires more capabilities")
                         .with_note(note)
                         .with_code(kryos_errors::codes::E0507),
@@ -8633,6 +9347,7 @@ impl CapabilityChecker {
                             Diagnostic::error(format!(
                                 "extern function `{name}` used as a value requires `{required_cap}` capability"
                             ))
+                            .with_caps(Vec::new(), vec![required_cap.to_string()])
                             .with_label(span, format!("requires `{required_cap}`"))
                             .with_code(kryos_errors::codes::E0506),
                         );
@@ -8660,6 +9375,7 @@ impl CapabilityChecker {
                             Diagnostic::error(format!(
                                 "builtin `{name}` used as a value requires `{required_cap}` capability"
                             ))
+                            .with_caps(Vec::new(), vec![required_cap.to_string()])
                             .with_label(span, format!("requires `{required_cap}`"))
                             .with_note(format!(
                                 "passing `{name}` as a function value delegates its authority; \
@@ -8713,6 +9429,7 @@ impl CapabilityChecker {
                                 "function `{name}` used as a value requires capabilities [{}] not granted here",
                                 excess_names.join(", ")
                             ))
+                            .with_caps(Vec::new(), excess_names.clone())
                             .with_label(span, "delegates its authority")
                             .with_note(format!(
                                 "referencing `{name}` as a value hands out its authority; \

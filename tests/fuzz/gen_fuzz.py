@@ -348,15 +348,255 @@ TEMPLATES = [
 ]
 
 
-def generate(seed, blocks):
-    rng = random.Random(seed)
-    chosen = [rng.choice(TEMPLATES) for _ in range(blocks)]
+# ---------------------------------------------------------------------------
+# --subset wasm: programs the Wasm backend compiles AND its owner ledger
+# models (str, arrays, structs, tuples, scalar control flow), so the memory
+# differential can compare all four legs. Excluded on purpose: maps, enums
+# (Option / Result included), closures, generics, throw, floats (the ledger
+# refuses the first four; the Wasm subset lacks the rest), and any value copy
+# of an array (pushing an array into an array, writing through a struct that
+# holds an array: the Wasm subset has no kryos_array_dup). Every block loops,
+# so a per-iteration leak shows as a count, not a single stray value.
+# ---------------------------------------------------------------------------
 
+WASM_PRELUDE = """\
+struct Rec { name: str, n: i64 }
+struct Wrap { inner: Rec, note: str }
+struct Holder { label: str, items: [str] }
+
+fn mk_rec(k: i64) -> Rec {
+    return Rec { name: "r" + to_string(k), n: k }
+}
+
+fn wrap(r: Rec, s: str) -> Wrap {
+    return Wrap { inner: r, note: s + "!" }
+}
+
+fn rec_weight(r: Rec) -> i64 {
+    return len(r.name) + r.n
+}
+
+fn find_idx(xs: [str], w: str) -> i64 {
+    let mut i: i64 = 0
+    while i < len(xs) {
+        if xs[i] == w {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn pair(k: i64) -> (str, i64) {
+    return ("p" + to_string(k), k * 2)
+}
+
+fn holder_total(h: Holder) -> i64 {
+    let mut t: i64 = len(h.label)
+    let mut i: i64 = 0
+    while i < len(h.items) {
+        t = t + len(h.items[i])
+        i = i + 1
+    }
+    return t
+}
+"""
+
+
+def w_int_arith(rng):
+    a, b = rng.randint(-50, 50), rng.randint(1, 40)
+    m = rng.choice([3, 5, 7, 11])
+    n = rng.randint(3, 12)
+    return sub("""\
+    let mut acc: i64 = @@a@@
+    let mut i: i64 = 0
+    while i < @@n@@ {
+        acc = (acc * 3 + @@b@@ - i) % 1000
+        if acc % @@m@@ == 0 {
+            acc = acc + 1
+        } elif acc < 0 {
+            acc = 0 - acc
+        } else {
+            acc = acc - 2
+        }
+        i = i + 1
+    }
+    return acc""", a=a, b=b, m=m, n=n)
+
+
+def w_string_loop(rng):
+    w1, w2 = rng.choice(WORDS), rng.choice(WORDS)
+    n = rng.randint(4, 20)
+    cut = rng.randint(1, 6)
+    return sub("""\
+    let mut s: str = "@@w1@@"
+    let mut hits: i64 = 0
+    let mut i: i64 = 0
+    while i < @@n@@ {
+        let part: str = "@@w2@@" + to_string(i)
+        s = s + "," + part
+        if part == "@@w2@@3" {
+            hits = hits + 1
+        }
+        let head: str = substr(s, 0, @@cut@@)
+        hits = hits + len(head)
+        i = i + 1
+    }
+    return len(s) + hits""", w1=w1, w2=w2, n=n, cut=cut)
+
+
+def w_array_int(rng):
+    n = rng.randint(3, 25)
+    k = rng.randint(1, 9)
+    return sub("""\
+    let mut xs: [i64] = [@@k@@, 1]
+    let mut i: i64 = 0
+    while i < @@n@@ {
+        xs = push(xs, i * @@k@@)
+        i = i + 1
+    }
+    let mut t: i64 = 0
+    let mut j: i64 = 0
+    while j < len(xs) {
+        t = t + xs[j]
+        j = j + 1
+    }
+    return t""", n=n, k=k)
+
+
+def w_array_str(rng):
+    n = rng.randint(3, 15)
+    w = rng.choice(WORDS)
+    probe = rng.randint(0, n + 2)
+    return sub("""\
+    let mut xs: [str] = []
+    let mut i: i64 = 0
+    while i < @@n@@ {
+        xs = push(xs, "@@w@@" + to_string(i))
+        i = i + 1
+    }
+    let at: i64 = find_idx(xs, "@@w@@@@probe@@")
+    let mid: str = xs[len(xs) / 2]
+    return at + len(mid) + len(xs[0])""", n=n, w=w, probe=probe)
+
+
+def w_struct_array(rng):
+    n = rng.randint(2, 10)
+    return sub("""\
+    let mut recs: [Rec] = []
+    let mut i: i64 = 0
+    while i < @@n@@ {
+        let r: Rec = mk_rec(i)
+        recs = push(recs, r)
+        i = i + 1
+    }
+    let mut t: i64 = 0
+    let mut j: i64 = 0
+    while j < len(recs) {
+        t = t + len(recs[j].name) + recs[j].n
+        j = j + 1
+    }
+    let mut last: Rec = mk_rec(@@n@@)
+    last.name = last.name + "x"
+    last.n = last.n + 1
+    return t + rec_weight(last)""", n=n)
+
+
+def w_nested(rng):
+    n = rng.randint(2, 12)
+    w = rng.choice(WORDS)
+    return sub("""\
+    let mut t: i64 = 0
+    let mut i: i64 = 0
+    while i < @@n@@ {
+        let w: Wrap = wrap(mk_rec(i), "@@w@@")
+        t = t + rec_weight(w.inner) + len(w.note)
+        let mut w2: Wrap = w
+        w2.note = w2.note + to_string(i)
+        t = t + len(w2.note) + len(w.inner.name)
+        i = i + 1
+    }
+    return t""", n=n, w=w)
+
+
+def w_holder(rng):
+    n = rng.randint(2, 10)
+    w = rng.choice(WORDS)
+    return sub("""\
+    let mut t: i64 = 0
+    let mut i: i64 = 0
+    while i < @@n@@ {
+        let h: Holder = Holder { label: "@@w@@" + to_string(i), items: ["a" + to_string(i), "bb", "c"] }
+        t = t + holder_total(h) + len(h.items[0])
+        i = i + 1
+    }
+    return t""", n=n, w=w)
+
+
+def w_tuple(rng):
+    n = rng.randint(2, 15)
+    return sub("""\
+    let mut t: i64 = 0
+    let mut i: i64 = 0
+    while i < @@n@@ {
+        let p: (str, i64) = pair(i)
+        t = t + len(p.0) + p.1
+        let grid: [[str]] = [["g", p.0], [to_string(i), "h"]]
+        t = t + len(grid[0][1]) + len(grid[1][0])
+        i = i + 1
+    }
+    return t""", n=n)
+
+
+def w_control(rng):
+    n = rng.randint(5, 30)
+    brk = rng.randint(2, 25)
+    skip = rng.choice([2, 3, 4])
+    return sub("""\
+    let mut t: i64 = 0
+    let mut i: i64 = 0
+    while i < @@n@@ {
+        i = i + 1
+        let s: str = "c" + to_string(i)
+        if i % @@skip@@ == 0 {
+            continue
+        }
+        if i == @@brk@@ {
+            break
+        }
+        match i % 3 {
+            0 => { t = t + len(s) }
+            1 => { t = t + 10 }
+            _ => { t = t - 1 }
+        }
+    }
+    return t""", n=n, brk=brk, skip=skip)
+
+
+WASM_TEMPLATES = [
+    ("int_arith", w_int_arith),
+    ("string_loop", w_string_loop),
+    ("array_int", w_array_int),
+    ("array_str", w_array_str),
+    ("struct_array", w_struct_array),
+    ("nested", w_nested),
+    ("holder", w_holder),
+    ("tuple", w_tuple),
+    ("control", w_control),
+]
+
+
+def generate(seed, blocks, subset=None):
+    rng = random.Random(seed)
+    templates, prelude = (WASM_TEMPLATES, WASM_PRELUDE) if subset == "wasm" else (TEMPLATES, PRELUDE)
+    chosen = [rng.choice(templates) for _ in range(blocks)]
+
+    flag = " --subset wasm" if subset == "wasm" else ""
     lines = [
         "// AUTO-GENERATED by tests/fuzz/gen_fuzz.py -- differential JIT/AOT fuzz case",
-        f"// Replay: python tests/fuzz/gen_fuzz.py --seed {seed} --blocks {blocks}",
+        f"// Replay: python tests/fuzz/gen_fuzz.py --seed {seed} --blocks {blocks}{flag}",
         "",
-        PRELUDE,
+        prelude,
     ]
 
     for idx, (name, fn) in enumerate(chosen):
@@ -380,13 +620,15 @@ def main():
     ap.add_argument("--seed", type=int, required=True)
     ap.add_argument("--blocks", type=int, default=None, help="default: derived from seed, 12-30")
     ap.add_argument("-o", "--out", default=None)
+    ap.add_argument("--subset", choices=["wasm"], default=None,
+                    help="wasm: only constructs the Wasm backend and its owner ledger model")
     args = ap.parse_args()
 
     blocks = args.blocks
     if blocks is None:
         blocks = 12 + (args.seed % 19)
 
-    src = generate(args.seed, blocks)
+    src = generate(args.seed, blocks, args.subset)
     if args.out:
         with open(args.out, "w", encoding="utf-8", newline="\n") as f:
             f.write(src)

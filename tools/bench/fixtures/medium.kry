@@ -1,0 +1,111 @@
+// A mid-sized program with no stdlib imports: structs, enums, closures,
+// maps and arrays, so the user-code share of the front end is visible.
+
+struct Account {
+    id: i64,
+    owner: str,
+    balance: i64,
+}
+
+enum Event {
+    Deposit(i64, i64),
+    Withdraw(i64, i64),
+    Rename(i64, str),
+}
+
+fn apply(accounts: [Account], e: Event) -> [Account] {
+    let mut out: [Account] = []
+    for a in accounts {
+        let mut b = a
+        match e {
+            Event.Deposit(id, amount) => {
+                if b.id == id {
+                    b.balance = b.balance + amount
+                }
+            },
+            Event.Withdraw(id, amount) => {
+                if b.id == id && b.balance >= amount {
+                    b.balance = b.balance - amount
+                }
+            },
+            Event.Rename(id, name) => {
+                if b.id == id {
+                    b.owner = name
+                }
+            },
+        }
+        out = push(out, b)
+    }
+    return out
+}
+
+fn total(accounts: [Account]) -> i64 {
+    let mut sum: i64 = 0
+    for a in accounts {
+        sum = sum + a.balance
+    }
+    return sum
+}
+
+fn histogram(words: [str]) -> map<str, i64> {
+    let mut counts: map<str, i64> = {}
+    for w in words {
+        if contains(counts, w) {
+            counts[w] = counts[w] + 1
+        } else {
+            counts[w] = 1
+        }
+    }
+    return counts
+}
+
+fn fib(n: i64) -> i64 {
+    if n < 2 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn apply_twice(f: fn(i64) -> i64, x: i64) -> i64 {
+    return f(f(x))
+}
+
+fn classify(n: i64) -> str {
+    if n < 0 {
+        return "negative"
+    } elif n == 0 {
+        return "zero"
+    } elif n < 10 {
+        return "small"
+    }
+    return "large"
+}
+
+fn main() {
+    let mut accounts: [Account] = []
+    let mut i: i64 = 0
+    while i < 5 {
+        accounts = push(accounts, Account { id: i, owner: "user" + to_string(i), balance: 100 })
+        i = i + 1
+    }
+    let events: [Event] = [
+        Event.Deposit(1, 50),
+        Event.Withdraw(2, 30),
+        Event.Rename(3, "carol"),
+        Event.Withdraw(4, 500),
+    ]
+    for e in events {
+        accounts = apply(accounts, e)
+    }
+    println("total: " + to_string(total(accounts)))
+    println("owner 3: " + accounts[3].owner)
+
+    let counts = histogram(["a", "b", "a", "c", "b", "a"])
+    println("a appears " + to_string(counts["a"]))
+
+    let step = 3
+    let add_step = |x: i64| x + step
+    println("twice: " + to_string(apply_twice(add_step, 10)))
+    println("fib(15): " + to_string(fib(15)))
+    println(classify(-4) + " " + classify(0) + " " + classify(7) + " " + classify(42))
+}

@@ -1,0 +1,38 @@
+// A word-count store over a map, with Option lookups.
+
+use std::option::{Option, Some, None, unwrap_or}
+
+struct Counter {
+    counts: map<str, i64>,
+    seen: [str],
+}
+
+fn counter_new() -> Counter {
+    let m: map<str, i64> = {}
+    let s: [str] = []
+    return Counter { counts: m, seen: s }
+}
+
+fn count_all(c: Counter, ws: [str]) -> Counter {
+    let mut out: Counter = c
+    for w in ws {
+        if contains(out.counts, w) {
+            out.counts[w] = out.counts[w] + 1
+        } else {
+            out.counts[w] = 1
+            out.seen = push(out.seen, w)
+        }
+    }
+    return out
+}
+
+fn lookup(c: Counter, w: str) -> Option<i64> {
+    if contains(c.counts, w) {
+        return Some(c.counts[w])
+    }
+    return None()
+}
+
+fn count_of(c: Counter, w: str) -> i64 {
+    return unwrap_or(lookup(c, w), 0)
+}

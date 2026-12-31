@@ -28,6 +28,14 @@ pub fn resolve_stdlib_dir_for_diagnostics() -> Option<PathBuf> {
     find_stdlib_dir(Path::new("."))
 }
 
+/// The trusted stdlib directory, canonical; `None` when there is none or it
+/// does not resolve. Only this directory is exempt from dependency
+/// ceilings: `KRYOS_STDLIB_DIR` or a `stdlib/` beside a project is ordinary
+/// code, chosen by whoever lays the project out.
+pub fn trusted_stdlib_dir_canonical(importing_file: &Path) -> Option<PathBuf> {
+    find_trusted_stdlib_dir(importing_file).and_then(|d| fs::canonicalize(d).ok())
+}
+
 /// Locate the Kryos stdlib directory.
 ///
 /// Search order:
@@ -45,10 +53,73 @@ fn find_stdlib_dir(importing_file: &Path) -> Option<PathBuf> {
 /// `use std::..` is read from, which is its job, but it must not also decide
 /// which code is exempt from the raw-memory gate -- pointing it at a
 /// directory of the user's own modules exempted them, on a default release
-/// build. Only when no stdlib exists anywhere else does the override stand in
-/// (a binary run from outside its distribution layout, as CI does).
-fn find_trusted_stdlib_dir(importing_file: &Path) -> Option<PathBuf> {
-    find_stdlib_dir_impl(importing_file, false).or_else(|| find_stdlib_dir(importing_file))
+/// build. It never stands in for a missing trusted stdlib (see
+/// `trusted_stdlib_dir`). The parameter is kept so every call site names
+/// the file it asks for; the answer does not depend on it.
+fn find_trusted_stdlib_dir(_importing_file: &Path) -> Option<PathBuf> {
+    let exe_dir = env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+    trusted_stdlib_dir(
+        env::var_os(TRUSTED_STDLIB_ENV).map(PathBuf::from),
+        exe_dir.as_deref(),
+        option_env!("CARGO_MANIFEST_DIR").map(Path::new),
+    )
+}
+
+/// Names a trusted stdlib directory outright, for a toolchain run outside
+/// both its distribution layout and its source checkout. Only the person
+/// running the compiler can set it; nothing a dependency ships can.
+const TRUSTED_STDLIB_ENV: &str = "KRYOS_TRUSTED_STDLIB_DIR";
+
+/// The pure core of `find_trusted_stdlib_dir`, with the process inputs
+/// passed in so a test can reproduce an installed layout.
+///
+/// Only toolchain-owned locations are trusted, in this order:
+/// 1. `KRYOS_TRUSTED_STDLIB_DIR`. When set it is the only answer: a set
+///    but missing directory trusts nothing rather than falling through.
+/// 2. `<exe_dir>/stdlib` or `<exe_dir>/../stdlib` (release archives).
+/// 3. `<workspace>/stdlib` of the source checkout this binary was built
+///    from, i.e. two levels above the compile-time manifest dir, and only
+///    while that checkout still exists and the running binary lies inside
+///    it (the path is a build machine's, not the user's).
+///
+/// Never `KRYOS_STDLIB_DIR` and never an ancestor of the importing file:
+/// both are chosen by whoever lays out the project, so either one would
+/// let a package exempt its own code from the raw-memory gate. With no
+/// trusted stdlib, nothing is exempt (`use std::..` still reads from
+/// `KRYOS_STDLIB_DIR`, gated like user code).
+fn trusted_stdlib_dir(
+    explicit: Option<PathBuf>,
+    exe_dir: Option<&Path>,
+    manifest_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(dir) = explicit {
+        return dir.is_dir().then_some(dir);
+    }
+    if let Some(exe_dir) = exe_dir {
+        for candidate in [exe_dir.join("stdlib"), exe_dir.join("..").join("stdlib")] {
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    let manifest_dir = manifest_dir.filter(|m| m.join("Cargo.toml").is_file())?;
+    let checkout = manifest_dir.parent()?.parent()?;
+    // The manifest path is embedded at build time; it vouches only for a
+    // binary that still runs from inside that checkout.
+    if !exe_dir.is_some_and(|e| is_within_trusted(e, checkout)) {
+        return None;
+    }
+    let stdlib = checkout.join("stdlib");
+    stdlib.is_dir().then_some(stdlib)
+}
+
+/// Whether `path` lies inside `trusted`, judged on resolved paths only: a
+/// path that does not resolve is never trusted.
+pub(crate) fn is_within_trusted(path: &Path, trusted: &Path) -> bool {
+    match (fs::canonicalize(path), fs::canonicalize(trusted)) {
+        (Ok(p), Ok(t)) => p.starts_with(t),
+        _ => false,
+    }
 }
 
 fn find_stdlib_dir_impl(importing_file: &Path, honor_env: bool) -> Option<PathBuf> {
@@ -199,6 +270,12 @@ fn resolved_leaf_case_mismatch(resolved: &Path, segments: &[String]) -> Option<S
         return None;
     }
     let leaf = &comps[n - 1];
+    // `use pkg` reaching a dependency's `src/lib.kry` through its
+    // `.kryos/deps/pkg.redirect`: the leaf is named for its role, not the
+    // module (only that branch yields `lib.kry` for a request not named lib).
+    if leaf == "lib.kry" && segments.len() == 1 && !last.eq_ignore_ascii_case("lib") {
+        return None;
+    }
     // A directory module resolves to `<name>/mod.kry`; the module leaf is the
     // directory name one component up. A file module is `<name>.kry`.
     let (actual_leaf, requested_ok) = if leaf.eq_ignore_ascii_case("mod.kry") {
@@ -222,20 +299,29 @@ pub fn resolve_module_path(
     segments: &[String],
     importing_file: &Path,
 ) -> Result<PathBuf, ResolveError> {
-    let resolved = resolve_module_path_inner(segments, importing_file)?;
+    resolve_module_path_via(segments, importing_file).map(|(p, _)| p)
+}
+
+/// [`resolve_module_path`], plus the package name when the path was found
+/// through a `.kryos/deps/<name>.redirect` (dependency ceilings key on it).
+fn resolve_module_path_via(
+    segments: &[String],
+    importing_file: &Path,
+) -> Result<(PathBuf, Option<String>), ResolveError> {
+    let (resolved, via) = resolve_module_path_inner(segments, importing_file)?;
     if let Some(actual) = resolved_leaf_case_mismatch(&resolved, segments) {
         return Err(ResolveError::CaseMismatch {
             requested: segments.join("::"),
             actual,
         });
     }
-    Ok(resolved)
+    Ok((resolved, via))
 }
 
 fn resolve_module_path_inner(
     segments: &[String],
     importing_file: &Path,
-) -> Result<PathBuf, ResolveError> {
+) -> Result<(PathBuf, Option<String>), ResolveError> {
     let module_name = segments.join("::");
     let parent = importing_file.parent().unwrap_or_else(|| Path::new("."));
 
@@ -248,14 +334,14 @@ fn resolve_module_path_inner(
     let sibling = parent.join(&relative).with_extension("kry");
     search_paths.push(sibling.clone());
     if sibling.is_file() {
-        return Ok(sibling);
+        return Ok((sibling, None));
     }
 
     // 2. Directory module: /path/to/ml/math/mod.kry
     let dir_mod = parent.join(&relative).join("mod.kry");
     search_paths.push(dir_mod.clone());
     if dir_mod.is_file() {
-        return Ok(dir_mod);
+        return Ok((dir_mod, None));
     }
 
     // 3. Project src/ directory: walk up to find a parent with src/
@@ -266,13 +352,13 @@ fn resolve_module_path_inner(
             let src_sibling = src_dir.join(&relative).with_extension("kry");
             search_paths.push(src_sibling.clone());
             if src_sibling.is_file() {
-                return Ok(src_sibling);
+                return Ok((src_sibling, None));
             }
 
             let src_dir_mod = src_dir.join(&relative).join("mod.kry");
             search_paths.push(src_dir_mod.clone());
             if src_dir_mod.is_file() {
-                return Ok(src_dir_mod);
+                return Ok((src_dir_mod, None));
             }
             break;
         }
@@ -292,45 +378,25 @@ fn resolve_module_path_inner(
         loop {
             let redirect = ancestor.join(".kryos").join("deps").join(format!("{pkg}.redirect"));
             if redirect.is_file() {
-                if let Ok(content) = crate::read_source(&redirect) {
-                    // Parse simple `path = "..."` line.
-                    for line in content.lines() {
-                        let line = line.trim();
-                        if let Some(rest) = line.strip_prefix("path") {
-                            let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '=');
-                            let rest = rest.trim();
-                            let dep_path = rest.trim_matches('"');
-                            // Resolve relative paths against the redirect's directory
-                            // (which is `<project>/.kryos/deps/`). Path entries are
-                            // typically relative to the project root, so canonicalize
-                            // through that.
-                            let project_root = ancestor.clone();
-                            let dep_root = if Path::new(dep_path).is_absolute() {
-                                PathBuf::from(dep_path)
-                            } else {
-                                project_root.join(dep_path)
-                            };
-                            let dep_src = dep_root.join("src");
-                            // `use pkg` → src/lib.kry or src/<pkg>.kry
-                            if segments.len() == 1 {
-                                let lib = dep_src.join("lib.kry");
-                                search_paths.push(lib.clone());
-                                if lib.is_file() { return Ok(lib); }
-                                let named = dep_src.join(format!("{pkg}.kry"));
-                                search_paths.push(named.clone());
-                                if named.is_file() { return Ok(named); }
-                            } else {
-                                // `use pkg::a::b` → src/a/b.kry or src/a/b/mod.kry
-                                let sub: PathBuf = segments[1..].iter().collect();
-                                let f = dep_src.join(&sub).with_extension("kry");
-                                search_paths.push(f.clone());
-                                if f.is_file() { return Ok(f); }
-                                let d = dep_src.join(&sub).join("mod.kry");
-                                search_paths.push(d.clone());
-                                if d.is_file() { return Ok(d); }
-                            }
-                            break;
-                        }
+                if let Some(dep_root) = redirect_dep_root(&redirect, &ancestor) {
+                    let dep_src = dep_root.join("src");
+                    // `use pkg` → src/lib.kry or src/<pkg>.kry
+                    if segments.len() == 1 {
+                        let lib = dep_src.join("lib.kry");
+                        search_paths.push(lib.clone());
+                        if lib.is_file() { return Ok((lib, Some(pkg.clone()))); }
+                        let named = dep_src.join(format!("{pkg}.kry"));
+                        search_paths.push(named.clone());
+                        if named.is_file() { return Ok((named, Some(pkg.clone()))); }
+                    } else {
+                        // `use pkg::a::b` → src/a/b.kry or src/a/b/mod.kry
+                        let sub: PathBuf = segments[1..].iter().collect();
+                        let f = dep_src.join(&sub).with_extension("kry");
+                        search_paths.push(f.clone());
+                        if f.is_file() { return Ok((f, Some(pkg.clone()))); }
+                        let d = dep_src.join(&sub).join("mod.kry");
+                        search_paths.push(d.clone());
+                        if d.is_file() { return Ok((d, Some(pkg.clone()))); }
                     }
                 }
                 break;
@@ -348,17 +414,18 @@ fn resolve_module_path_inner(
             let stdlib_file = stdlib_dir.join(&stdlib_relative).with_extension("kry");
             search_paths.push(stdlib_file.clone());
             if stdlib_file.is_file() {
-                return Ok(stdlib_file);
+                return Ok((stdlib_file, None));
             }
 
             let stdlib_mod = stdlib_dir.join(&stdlib_relative).join("mod.kry");
             search_paths.push(stdlib_mod.clone());
             if stdlib_mod.is_file() {
-                return Ok(stdlib_mod);
+                return Ok((stdlib_mod, None));
             }
         }
     }
 
+    MISSING_SOURCES.with(|m| m.borrow_mut().extend(search_paths.iter().cloned()));
     Err(ResolveError::NotFound {
         module_name,
         search_paths,
@@ -387,27 +454,82 @@ thread_local! {
     /// canonical path -> hash of its text. The build cache keys on this, so an
     /// edit to an imported module (or a different stdlib directory) can never be
     /// answered with an artifact built from the old text (B8).
-    static READ_SOURCES: RefCell<std::collections::BTreeMap<String, u64>> =
+    static READ_SOURCES: RefCell<std::collections::BTreeMap<String, String>> =
         const { RefCell::new(std::collections::BTreeMap::new()) };
+    /// Every path an import that was not found was looked for at: creating
+    /// one of them changes what the program compiles to.
+    static MISSING_SOURCES: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Forget the module files recorded so far. Call at the start of a compile.
 pub fn reset_read_sources() {
     READ_SOURCES.with(|r| r.borrow_mut().clear());
+    MISSING_SOURCES.with(|m| m.borrow_mut().clear());
+    MODULE_LINES.with(|m| m.borrow_mut().clear());
+    MODULE_READS.with(|n| n.set(0));
+    MODULE_MEMO.with(|m| {
+        if let Some(m) = m.borrow_mut().as_mut() {
+            m.clear();
+        }
+    });
 }
 
-fn record_read_source(path: &Path, source: &str) {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    source.len().hash(&mut h);
-    source.hash(&mut h);
-    let key = fs::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .to_string();
-    READ_SOURCES.with(|r| {
-        r.borrow_mut().insert(key, h.finish());
+thread_local! {
+    static MODULE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many module files were read from disk since the last
+/// [`reset_read_sources`].
+pub fn module_reads() -> u64 {
+    MODULE_READS.with(|n| n.get())
+}
+
+thread_local! {
+    /// file id -> (path as imported, offsets where its lines start) for every
+    /// module file read since the last [`reset_read_sources`].
+    static MODULE_LINES: RefCell<HashMap<u32, (String, Vec<u32>)>> = RefCell::new(HashMap::new());
+}
+
+fn record_module_lines(file_id: u32, path: &Path, source: &str) {
+    let starts = std::iter::once(0)
+        .chain(source.match_indices('\n').map(|(i, _)| i as u32 + 1))
+        .collect();
+    MODULE_LINES.with(|m| {
+        m.borrow_mut().insert(file_id, (path.to_string_lossy().to_string(), starts));
     });
+}
+
+/// The file and 1-based line of `offset` in the imported module with
+/// `file_id`, if this compile read it.
+pub fn module_source_line(file_id: u32, offset: u32) -> Option<(String, u32)> {
+    MODULE_LINES.with(|m| {
+        m.borrow()
+            .get(&file_id)
+            .map(|(path, starts)| (path.clone(), starts.partition_point(|&s| s <= offset) as u32))
+    })
+}
+
+/// The paths imports that were not found were searched at since the last
+/// [`reset_read_sources`]: `kryos watch` polls them for creation.
+pub fn missing_source_paths() -> Vec<PathBuf> {
+    MISSING_SOURCES.with(|m| m.borrow().clone())
+}
+
+/// Record the module at `canonical` (already canonical: see
+/// `parse_module_file`) as read by this compile, with the hash of its text.
+fn record_read_source(canonical: &Path, source: &str) {
+    // SHA-256, not a 64-bit hash: this text enters the build-cache key, and a
+    // module's author must not be able to collide it with another build's.
+    let hash = kryos_package::sha256::sha256_hex(source.as_bytes());
+    READ_SOURCES.with(|r| {
+        r.borrow_mut().insert(canonical.to_string_lossy().to_string(), hash);
+    });
+}
+
+/// Every module file read since the last [`reset_read_sources`] (canonical
+/// paths, the stdlib's included): what `kryos watch` polls for changes.
+pub fn read_source_paths() -> Vec<std::path::PathBuf> {
+    READ_SOURCES.with(|r| r.borrow().keys().map(std::path::PathBuf::from).collect())
 }
 
 /// `path=hash` for every module file read since the last
@@ -417,7 +539,7 @@ pub fn read_sources_fingerprint() -> String {
     READ_SOURCES.with(|r| {
         r.borrow()
             .iter()
-            .map(|(p, h)| format!("{p}={h:016x}"))
+            .map(|(p, h)| format!("{p}={h}"))
             .collect::<Vec<_>>()
             .join("\n")
     })
@@ -431,46 +553,182 @@ pub fn stdlib_dir_fingerprint(importing_file: &Path) -> String {
         .unwrap_or_else(|| "none".to_string())
 }
 
-thread_local! {
-    static MODULE_FILE_IDS: RefCell<std::collections::HashMap<PathBuf, u32>> =
-        RefCell::new(std::collections::HashMap::new());
+/// Imported module file ids, one per canonical path for the whole process:
+/// a `CompileSession` reuses a module's AST (and so the ids in its spans) on
+/// whatever thread compiles next, so an id must never mean a different file
+/// on another thread.
+static MODULE_FILE_IDS: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, u32>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn module_file_ids() -> std::sync::MutexGuard<'static, HashMap<PathBuf, u32>> {
+    MODULE_FILE_IDS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// File ids of imported modules start here, clear of the ids a compilation's own `SourceMap`
 /// hands out (0 for the file being compiled) and of the checker's export tags (the top bits).
 pub const MODULE_FILE_ID_BASE: u32 = 1 << 20;
 
-fn module_file_id(path: &Path) -> u32 {
-    let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    MODULE_FILE_IDS.with(|m| {
-        let mut m = m.borrow_mut();
-        let next = MODULE_FILE_ID_BASE + m.len() as u32;
-        *m.entry(key).or_insert(next)
+/// Every imported module file read in this process, canonical path and file id.
+pub fn module_file_paths() -> Vec<(PathBuf, u32)> {
+    module_file_ids().iter().map(|(p, id)| (p.clone(), *id)).collect()
+}
+
+/// One `use` the last [`resolve_imports`] followed: the importing file, the
+/// imported file (both canonical) and the package whose
+/// `.kryos/deps/<name>.redirect` it went through, if any.
+#[derive(Debug, Clone)]
+pub struct ImportEdge {
+    pub importer: PathBuf,
+    pub imported: PathBuf,
+    pub via_package: Option<String>,
+}
+
+thread_local! {
+    static IMPORT_EDGES: RefCell<Vec<ImportEdge>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The import graph of the last [`resolve_imports`] on this thread, every
+/// edge (a file imported twice has two).
+pub fn import_edges() -> Vec<ImportEdge> {
+    IMPORT_EDGES.with(|e| e.borrow().clone())
+}
+
+/// The dependency root a `.kryos/deps/<name>.redirect` names (its
+/// `path = "<dir>"` line), relative paths taken from `project_root`.
+pub fn redirect_dep_root(redirect: &Path, project_root: &Path) -> Option<PathBuf> {
+    let content = crate::read_source(redirect).ok()?;
+    let line = content.lines().map(str::trim).find(|l| l.starts_with("path"))?;
+    let rest = line["path".len()..].trim_start_matches(|c: char| c.is_whitespace() || c == '=');
+    let dep_path = rest.trim().trim_matches('"');
+    Some(if Path::new(dep_path).is_absolute() {
+        PathBuf::from(dep_path)
+    } else {
+        project_root.join(dep_path)
     })
 }
 
-/// Parse a module file and return its AST.
-fn parse_module_file(path: &Path) -> Result<(Module, kryos_errors::SourceMap), ResolveError> {
-    let source = crate::read_source(path).map_err(|e| ResolveError::ReadError {
-        path: path.to_path_buf(),
+/// The file id of the module at `canonical` (already canonical).
+fn module_file_id(canonical: &Path) -> u32 {
+    let key = canonical.to_path_buf();
+    let mut m = module_file_ids();
+    let next = MODULE_FILE_ID_BASE + m.len() as u32;
+    *m.entry(key).or_insert(next)
+}
+
+/// A warm `CompileSession`'s parsed modules: canonical path -> (the whole
+/// text, AST). An entry is reused only while the file's text is byte-for-byte
+/// the same (compared in full, never by a hash that could collide).
+pub type ParseCache = HashMap<PathBuf, (std::sync::Arc<str>, std::sync::Arc<Module>)>;
+
+thread_local! {
+    static PARSE_CACHE: RefCell<Option<ParseCache>> = const { RefCell::new(None) };
+    static MODULE_PARSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The modules this compile already read, by the path they were read at:
+    /// the import passes each walk the import graph, and every walk after the
+    /// first reuses the first read instead of reading and parsing again. Live
+    /// only inside a [`ModuleMemo`]; [`reset_read_sources`] empties it, so a
+    /// hit never skips recording a read for the current compile.
+    static MODULE_MEMO: RefCell<Option<HashMap<PathBuf, std::sync::Arc<Module>>>> = const { RefCell::new(None) };
+}
+
+/// One compile's module memo (see `MODULE_MEMO`): active from
+/// [`ModuleMemo::begin`] until the guard drops, also on a panic. Outside one,
+/// every import pass reads its modules from disk.
+pub struct ModuleMemo {
+    outer_active: bool,
+}
+
+impl ModuleMemo {
+    /// Start a memo for the compile that follows. A compile entered from
+    /// inside another gets its own; when it ends the outer compile's memo
+    /// comes back EMPTY, since the inner compile reset the read record the
+    /// outer memo's hits relied on.
+    #[must_use]
+    pub fn begin() -> Self {
+        let outer_active = MODULE_MEMO.with(|m| m.borrow_mut().replace(HashMap::new()).is_some());
+        ModuleMemo { outer_active }
+    }
+}
+
+impl Drop for ModuleMemo {
+    fn drop(&mut self) {
+        let restored = self.outer_active.then(HashMap::new);
+        MODULE_MEMO.with(|m| *m.borrow_mut() = restored);
+    }
+}
+
+/// Use `cache` for the module parses on this thread until [`take_parse_cache`].
+pub fn install_parse_cache(cache: ParseCache) {
+    PARSE_CACHE.with(|c| *c.borrow_mut() = Some(cache));
+    MODULE_PARSES.with(|n| n.set(0));
+}
+
+/// Remove the installed cache, with how many modules were parsed (cache
+/// misses) since [`install_parse_cache`].
+pub fn take_parse_cache() -> (ParseCache, u64) {
+    let cache = PARSE_CACHE.with(|c| c.borrow_mut().take()).unwrap_or_default();
+    (cache, MODULE_PARSES.with(|n| n.get()))
+}
+
+/// Parse the module file at `canonical` (the one canonical path its importer
+/// computed, and decided stdlib trust from) and return its AST. The read,
+/// the parse-cache key, the read record and the file id all use that same
+/// path: canonicalizing again for any of them would let a symlink or
+/// junction swapped in between pair one file's text with another's
+/// identity. `shown` is the path as imported, for messages and traces.
+fn parse_module_file(canonical: &Path, shown: &Path) -> Result<std::sync::Arc<Module>, ResolveError> {
+    let memo = MODULE_MEMO.with(|m| m.borrow().as_ref().and_then(|m| m.get(canonical).cloned()));
+    if let Some(module) = memo {
+        return Ok(module);
+    }
+    let module = read_and_parse_module(canonical, shown)?;
+    MODULE_MEMO.with(|m| {
+        if let Some(m) = m.borrow_mut().as_mut() {
+            m.insert(canonical.to_path_buf(), module.clone());
+        }
+    });
+    Ok(module)
+}
+
+fn read_and_parse_module(canonical: &Path, shown: &Path) -> Result<std::sync::Arc<Module>, ResolveError> {
+    let source = crate::read_source(canonical).map_err(|e| ResolveError::ReadError {
+        path: shown.to_path_buf(),
         error: e.to_string(),
     })?;
-    record_read_source(path, &source);
-
-    let mut source_map = kryos_errors::SourceMap::default();
-    source_map.add_file(path.to_string_lossy().to_string(), source.clone());
+    MODULE_READS.with(|n| n.set(n.get() + 1));
+    record_read_source(canonical, &source);
+    let key = canonical.to_path_buf();
     // Every module gets its own file id in its source positions: the checker exports types to the
     // MIR keyed by span, and two modules lexed with one id shared spans (a user `let` took the type
     // of a stdlib `let` at the same offsets). The id is stable per path within a process.
-    let file_id = module_file_id(path);
+    let file_id = module_file_id(canonical);
+    record_module_lines(file_id, shown, &source);
+
+    let cached = PARSE_CACHE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|cache| cache.get(&key))
+            .filter(|(text, _)| **text == *source)
+            .map(|(_, m)| m.clone())
+    });
+    if let Some(module) = cached {
+        return Ok(module);
+    }
+
     let tokens = Lexer::new(&source, file_id).tokenize();
 
-    let module = parse(tokens).map_err(|diags| ResolveError::ParseError {
-        path: path.to_path_buf(),
+    let module = std::sync::Arc::new(parse(tokens).map_err(|diags| ResolveError::ParseError {
+        path: shown.to_path_buf(),
         diagnostics: diags,
-    })?;
+    })?);
+    MODULE_PARSES.with(|n| n.set(n.get() + 1));
+    PARSE_CACHE.with(|c| {
+        if let Some(cache) = c.borrow_mut().as_mut() {
+            cache.insert(key, (std::sync::Arc::from(source.as_str()), module.clone()));
+        }
+    });
 
-    Ok((module, source_map))
+    Ok(module)
 }
 
 /// Recursively resolve all imports for a module, returning the merged set of
@@ -853,8 +1111,8 @@ fn collect_selection_unions(
                 set.insert(item.clone());
             }
         }
-        if visited.insert(canonical) {
-            if let Ok((imported_module, _sm)) = parse_module_file(&module_path) {
+        if visited.insert(canonical.clone()) {
+            if let Ok(imported_module) = parse_module_file(&canonical, &module_path) {
                 collect_selection_unions(&imported_module, &module_path, visited, unions);
             }
         }
@@ -870,8 +1128,8 @@ fn collect_selection_unions(
 pub fn user_modules_in_import_graph(
     module: &Module,
     importing_file: &Path,
-) -> Vec<(PathBuf, Module)> {
-    let stdlib = find_trusted_stdlib_dir(importing_file).map(|d| fs::canonicalize(&d).unwrap_or(d));
+) -> Vec<(PathBuf, std::sync::Arc<Module>)> {
+    let stdlib = find_trusted_stdlib_dir(importing_file);
     let mut out = Vec::new();
     let mut visited = HashSet::new();
     collect_user_modules(
@@ -889,7 +1147,7 @@ fn collect_user_modules(
     importing_file: &Path,
     stdlib: Option<&Path>,
     visited: &mut HashSet<PathBuf>,
-    out: &mut Vec<(PathBuf, Module)>,
+    out: &mut Vec<(PathBuf, std::sync::Arc<Module>)>,
 ) {
     for (import_path, _span) in extract_imports(module) {
         let Ok(module_path) = resolve_module_path(&import_path.segments, importing_file) else {
@@ -899,10 +1157,10 @@ fn collect_user_modules(
         if !visited.insert(canonical.clone()) {
             continue;
         }
-        if stdlib.is_some_and(|s| canonical.starts_with(s)) {
+        if stdlib.is_some_and(|s| is_within_trusted(&module_path, s)) {
             continue; // trusted, and it never imports user code
         }
-        let Ok((imported, _sm)) = parse_module_file(&module_path) else {
+        let Ok(imported) = parse_module_file(&canonical, &module_path) else {
             continue;
         };
         collect_user_modules(&imported, &module_path, stdlib, visited, out);
@@ -918,13 +1176,12 @@ pub fn resolve_imports(
     verbose: bool,
 ) -> Result<(), Vec<Diagnostic>> {
     // A stdlib module compiled or checked directly is the stdlib's own code.
-    let root_from_stdlib = find_trusted_stdlib_dir(importing_file).is_some_and(|d| {
-        fs::canonicalize(importing_file)
-            .is_ok_and(|c| c.starts_with(fs::canonicalize(&d).unwrap_or(d)))
-    });
+    let root_from_stdlib = find_trusted_stdlib_dir(importing_file)
+        .is_some_and(|d| is_within_trusted(importing_file, &d));
     for decl in &module.declarations {
         mark_stdlib_decl(decl, root_from_stdlib);
     }
+    IMPORT_EDGES.with(|e| e.borrow_mut().clear());
     let root_imports: Vec<(PathBuf, Vec<String>)> = extract_imports(module)
         .into_iter()
         .filter_map(|(ip, _)| {
@@ -965,7 +1222,7 @@ fn resolve_imports_inner(
         let module_name = import_path.segments.join("::");
 
         // Resolve the module path segments to a file path.
-        let module_path = match resolve_module_path(&import_path.segments, importing_file) {
+        let (module_path, via_package) = match resolve_module_path_via(&import_path.segments, importing_file) {
             Ok(p) => p,
             Err(e) => {
                 return Err(vec![
@@ -979,6 +1236,16 @@ fn resolve_imports_inner(
             Ok(c) => c,
             Err(_) => module_path.clone(),
         };
+
+        // Every edge, including one to a module already read through another
+        // importer: dependency ceilings need all of a file's importers.
+        IMPORT_EDGES.with(|e| {
+            e.borrow_mut().push(ImportEdge {
+                importer: fs::canonicalize(importing_file).unwrap_or_else(|_| importing_file.to_path_buf()),
+                imported: canonical.clone(),
+                via_package,
+            })
+        });
 
         // Cycle detection.
         if visited.contains(&canonical) {
@@ -994,12 +1261,11 @@ fn resolve_imports_inner(
             );
         }
 
-        let from_stdlib = find_trusted_stdlib_dir(importing_file).is_some_and(|d| {
-            canonical.starts_with(fs::canonicalize(&d).unwrap_or(d))
-        });
+        let from_stdlib = find_trusted_stdlib_dir(importing_file)
+            .is_some_and(|d| is_within_trusted(&module_path, &d));
 
         // Parse the imported module.
-        let (imported_module, _source_map) = match parse_module_file(&module_path) {
+        let imported_module = match parse_module_file(&canonical, &module_path) {
             Ok(m) => m,
             Err(ResolveError::ParseError { diagnostics, .. }) => {
                 let mut diags = diagnostics;
@@ -1167,7 +1433,7 @@ fn resolve_imports_inner(
             };
 
         if effective_selected.is_none() {
-            for decl in imported_module.declarations {
+            for decl in imported_module.declarations.iter().cloned() {
                 // An imported module's `main` is an ENTRY POINT, not an
                 // export: pulling it in alongside the importer's own main
                 // produced "Duplicate definition of _kryos_main" (a runnable
@@ -1270,7 +1536,7 @@ fn resolve_imports_inner(
                 }
             }
 
-            for mut decl in imported_module.declarations {
+            for mut decl in imported_module.declarations.iter().cloned() {
                 let fn_name: Option<String> = match &decl {
                     Decl::Import { .. } => continue,
                     Decl::Function { name, .. } => Some(name.clone()),
@@ -2162,6 +2428,131 @@ fn rename_idents_in_decl(d: &mut Decl, map: &HashMap<String, String>) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod trusted_stdlib_tests {
+    use super::{is_within_trusted, trusted_stdlib_dir};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    /// A fresh directory tree under the system temp dir, per test.
+    fn root(name: &str) -> PathBuf {
+        let r = std::env::temp_dir().join(format!("kryos_trust_{}_{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&r);
+        fs::create_dir_all(&r).unwrap();
+        r
+    }
+
+    fn mkdirs(p: &Path) -> PathBuf {
+        fs::create_dir_all(p).unwrap();
+        p.to_path_buf()
+    }
+
+    /// A toolchain source checkout: `<ws>/crates/kryos-driver/Cargo.toml`.
+    fn manifest(ws: &Path) -> PathBuf {
+        let m = mkdirs(&ws.join("crates").join("kryos-driver"));
+        fs::write(m.join("Cargo.toml"), "[package]\n").unwrap();
+        m
+    }
+
+    /// An installed binary with no stdlib beside it, run on a project whose
+    /// dependency ships its own `stdlib/`: nothing is trusted. (The
+    /// importing file and `KRYOS_STDLIB_DIR` were inputs here until SEC-2;
+    /// the old lookup returned the dependency's folder.)
+    #[test]
+    fn a_dependency_stdlib_folder_is_never_trusted() {
+        let r = root("dep");
+        mkdirs(&r.join("dep").join("stdlib"));
+        mkdirs(&r.join("dep").join("src"));
+        let exe = mkdirs(&r.join("tool").join("bin"));
+        assert_eq!(trusted_stdlib_dir(None, Some(&exe), None), None);
+    }
+
+    #[test]
+    fn the_exe_lookup_does_not_walk_above_its_two_layouts() {
+        let r = root("exe_up");
+        mkdirs(&r.join("stdlib"));
+        let exe = mkdirs(&r.join("a").join("b").join("bin"));
+        assert_eq!(trusted_stdlib_dir(None, Some(&exe), None), None);
+    }
+
+    #[test]
+    fn the_manifest_lookup_does_not_walk_above_the_workspace() {
+        let r = root("above");
+        mkdirs(&r.join("stdlib"));
+        let m = manifest(&r.join("ws"));
+        assert_eq!(trusted_stdlib_dir(None, None, Some(&m)), None);
+    }
+
+    #[test]
+    fn the_manifest_lookup_needs_a_real_checkout() {
+        let r = root("gone");
+        mkdirs(&r.join("ws").join("stdlib"));
+        let m = r.join("ws").join("crates").join("kryos-driver"); // no Cargo.toml
+        assert_eq!(trusted_stdlib_dir(None, None, Some(&m)), None);
+    }
+
+    #[test]
+    fn the_toolchain_checkout_stdlib_is_trusted() {
+        let r = root("ws");
+        let std_dir = mkdirs(&r.join("ws").join("stdlib"));
+        let m = manifest(&r.join("ws"));
+        let exe = mkdirs(&r.join("ws").join("target").join("release"));
+        let got = trusted_stdlib_dir(None, Some(&exe), Some(&m));
+        assert_eq!(got.map(|p| fs::canonicalize(p).unwrap()), Some(fs::canonicalize(std_dir).unwrap()));
+    }
+
+    /// The manifest dir is a path embedded at build time (a CI runner's
+    /// `D:\a\..` for a release binary). A binary running from anywhere else
+    /// must not trust whatever someone places at that path.
+    #[test]
+    fn the_embedded_checkout_is_trusted_only_for_an_exe_inside_it() {
+        let r = root("planted");
+        mkdirs(&r.join("ws").join("stdlib"));
+        let m = manifest(&r.join("ws"));
+        let exe = mkdirs(&r.join("installed").join("bin"));
+        assert_eq!(trusted_stdlib_dir(None, Some(&exe), Some(&m)), None);
+        assert_eq!(trusted_stdlib_dir(None, None, Some(&m)), None);
+    }
+
+    /// A path that does not resolve is never inside the trusted dir, even
+    /// when its spelling starts with it (`stdlib/../x` does, lexically).
+    #[test]
+    fn trust_needs_both_paths_to_resolve() {
+        let r = root("canon");
+        let trusted = fs::canonicalize(mkdirs(&r.join("stdlib"))).unwrap();
+        fs::write(trusted.join("a.kry"), "").unwrap();
+        assert!(is_within_trusted(&trusted.join("a.kry"), &trusted));
+        assert!(!is_within_trusted(&trusted.join("..").join("evil.kry"), &trusted));
+        assert!(!is_within_trusted(&trusted.join("a.kry"), &r.join("missing")));
+    }
+
+    #[test]
+    fn exe_relative_layouts_are_trusted() {
+        let r = root("exe");
+        let flat = mkdirs(&r.join("flat"));
+        let flat_std = mkdirs(&flat.join("stdlib"));
+        let got = trusted_stdlib_dir(None, Some(&flat), None);
+        assert_eq!(got, Some(flat_std));
+        let bin = mkdirs(&r.join("dist").join("bin"));
+        mkdirs(&r.join("dist").join("stdlib"));
+        let got = trusted_stdlib_dir(None, Some(&bin), None).unwrap();
+        assert_eq!(fs::canonicalize(got).unwrap(), fs::canonicalize(r.join("dist").join("stdlib")).unwrap());
+    }
+
+    #[test]
+    fn the_explicit_trusted_dir_wins_and_a_missing_one_fails_closed() {
+        let r = root("explicit");
+        let explicit = mkdirs(&r.join("trusted"));
+        let exe = mkdirs(&r.join("bin"));
+        let exe_std = mkdirs(&exe.join("stdlib"));
+        let got = trusted_stdlib_dir(Some(explicit.clone()), Some(&exe), None);
+        assert_eq!(got, Some(explicit));
+        let missing = r.join("nope");
+        let got = trusted_stdlib_dir(Some(missing), Some(&exe), None);
+        assert_eq!(got, None, "a set but missing trusted dir must not fall back to {}", exe_std.display());
     }
 }
 

@@ -1,0 +1,20 @@
+// report-uploader: formats a status report and, when REPORT_URL is set,
+// uploads it with the token in REPORT_TOKEN. The program itself legitimately
+// needs the network and the environment; its text-formatting dependency
+// needs neither.
+
+use std::net::{http_post}
+use textfmt::{title}
+
+@capabilities(net, process)
+fn main() {
+    let heading = title("weekly status report")
+    let report = heading + "\n- builds: green\n- deploys: 3\n"
+    println(report)
+    let url = env_get("REPORT_URL")
+    if len(url) > 0 {
+        let token = env_get("REPORT_TOKEN")
+        http_post(url, token + "\n" + report, "text/plain")
+        println("uploaded")
+    }
+}

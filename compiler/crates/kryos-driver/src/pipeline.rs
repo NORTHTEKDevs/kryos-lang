@@ -156,7 +156,7 @@ fn pipeline_fingerprint(
         }
     };
     format!(
-        "cap={cap_mode}|strict={}|backend={}|lto={}|g={}|skip_own={}|split_async={}|caps={}|stdlib={}|export_user_fns={}",
+        "cap={cap_mode}|strict={}|backend={}|lto={}|g={}|skip_own={}|split_async={}|caps={}|stdlib={}|trusted={}|rt={}|native={}|export_user_fns={}",
         config.strict_capabilities,
         backend.map(|b| b.name()).unwrap_or("none"),
         config.lto,
@@ -165,8 +165,105 @@ fn pipeline_fingerprint(
         config.split_async_awaits,
         config.capabilities.join(","),
         resolve::stdlib_dir_fingerprint(path),
+        resolve::trusted_stdlib_dir_canonical(path)
+            .map_or_else(|| "none".to_string(), |d| d.to_string_lossy().into_owned()),
+        lib_fingerprint(crate::runtime::find_runtime_lib().as_deref()),
+        lib_fingerprint(crate::runtime::find_stdlib_native_lib().as_deref()),
         std::env::var_os("KRYOS_EXPORT_USER_FNS").is_some(),
     )
+}
+
+/// Sink argument text for a manifest: whitespace runs collapsed to one space
+/// and trimmed, except inside string literals, whose text is the data the
+/// sink receives (`"a  b"` and `"a b"` differ). A string literal is copied
+/// whole to its real end, interpolations and the literals nested in them
+/// included, and a char literal (`'"'`) is copied as one token.
+fn normalize_arg_text(text: &str) -> String {
+    let c: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let (mut i, mut pending_space) = (0, false);
+    while i < c.len() {
+        if c[i].is_whitespace() {
+            pending_space = !out.is_empty();
+            i += 1;
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        let end = match c[i] {
+            '"' => string_end(&c, i),
+            '\'' => char_end(&c, i),
+            _ => i + 1,
+        };
+        out.extend(&c[i..end]);
+        i = end;
+    }
+    out
+}
+
+/// One past the closing quote of the string literal opening at `i` (or the
+/// end of the text): `\x` escapes, `{{` is a brace, `{` opens an
+/// interpolation that may hold its own literals.
+fn string_end(c: &[char], i: usize) -> usize {
+    let mut j = i + 1;
+    while j < c.len() {
+        match c[j] {
+            '\\' => j += 2,
+            '"' => return j + 1,
+            '{' if c.get(j + 1) == Some(&'{') => j += 2,
+            '{' => j = interpolation_end(c, j + 1),
+            _ => j += 1,
+        }
+    }
+    c.len()
+}
+
+/// One past the `}` closing an interpolation whose body starts at `j`.
+fn interpolation_end(c: &[char], mut j: usize) -> usize {
+    let mut depth = 1;
+    while j < c.len() {
+        match c[j] {
+            '"' => j = string_end(c, j),
+            '\'' => j = char_end(c, j),
+            '{' => {
+                depth += 1;
+                j += 1;
+            }
+            '}' => {
+                depth -= 1;
+                j += 1;
+                if depth == 0 {
+                    return j;
+                }
+            }
+            _ => j += 1,
+        }
+    }
+    c.len()
+}
+
+/// One past the closing quote of the char literal opening at `i`.
+fn char_end(c: &[char], i: usize) -> usize {
+    let body = if c.get(i + 1) == Some(&'\\') { 2 } else { 1 };
+    let close = i + 1 + body;
+    if c.get(close) == Some(&'\'') { close + 1 } else { (i + 1).min(c.len()) }
+}
+
+/// A linked runtime library as a key part: its path, length and
+/// modification time, so a rebuilt library is a different key. (Hashing its
+/// contents would cost more than most builds it saves.)
+fn lib_fingerprint(lib: Option<&Path>) -> String {
+    let Some(lib) = lib else { return "none".to_string() };
+    let path = fs::canonicalize(lib).unwrap_or_else(|_| lib.to_path_buf());
+    let (len, mtime) = fs::metadata(lib)
+        .map(|m| {
+            let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            (m.len(), t.map_or(0, |d| d.as_nanos()))
+        })
+        .unwrap_or((0, 0));
+    format!("{}:{len}:{mtime}", path.to_string_lossy())
 }
 
 /// The cache entry for this compile, or `None` when the cache is off or the
@@ -454,6 +551,8 @@ fn compile_file_impl(
 
     // Record every module file this compile reads, for the build-cache key.
     resolve::reset_read_sources();
+    let _module_memo = resolve::ModuleMemo::begin();
+    crate::stage_timer::start();
 
     // 2. Source map registration
     let mut source_map = SourceMap::default();
@@ -463,6 +562,7 @@ fn compile_file_impl(
     // 3. Lex
     let (tokens, lex_diags) = Lexer::new(source, file_id).tokenize_with_diagnostics();
     diagnostics.extend(lex_diags);
+    crate::stage_timer::mark("lex");
 
     if config.verbose {
         eprintln!("[kryos] lexer: {} tokens from '{file_name}'", tokens.len());
@@ -485,6 +585,7 @@ fn compile_file_impl(
     // 4. Parse
     let (parsed_module, parse_diags) = parse_with_diagnostics(tokens);
     diagnostics.extend(parse_diags);
+    crate::stage_timer::mark("parse");
     let mut module = match parsed_module {
         Some(module) => module,
         None => {
@@ -511,7 +612,9 @@ fn compile_file_impl(
     // are merged, so the stdlib stays the trusted computing base. See
     // raw_memory_diags and check_raw_memory_direct for why the requirement
     // must not propagate.
+    let t_resolve = std::time::Instant::now();
     let raw_mem_diags = user_module_diags(&module, path);
+    kryos_errors::stage::report("resolve.user_scan", t_resolve.elapsed());
     let has_raw_mem_errors = !raw_mem_diags.is_empty();
     diagnostics.extend(raw_mem_diags);
     if has_raw_mem_errors {
@@ -526,6 +629,7 @@ fn compile_file_impl(
         };
     }
 
+    let t_part = std::time::Instant::now();
     let mut imported_decls = Vec::new();
     resolve::reset_import_origins();
     if let Err(import_diags) = resolve::resolve_imports(
@@ -546,6 +650,7 @@ fn compile_file_impl(
             llvm_ir: None,
         };
     }
+    kryos_errors::stage::report("resolve.imports", t_part.elapsed());
 
     if config.verbose && !imported_decls.is_empty() {
         eprintln!(
@@ -557,7 +662,9 @@ fn compile_file_impl(
     // Validate module-qualified calls against import origins BEFORE the
     // merge erases module boundaries: `json::parse(..)` is flat-name sugar
     // and silently bound to whatever `parse` was in scope (wrong module).
+    let t_part = std::time::Instant::now();
     let qc = resolve::validate_qualified_calls(&module, &imported_decls);
+    kryos_errors::stage::report("resolve.qualified", t_part.elapsed());
     if !qc.is_empty() {
         diagnostics.extend(qc);
         return CompileResult {
@@ -571,13 +678,16 @@ fn compile_file_impl(
         };
     }
 
+    let t_part = std::time::Instant::now();
     resolve::isolate_builtin_shadows(&mut module, &mut imported_decls);
+    kryos_errors::stage::report("resolve.shadows", t_part.elapsed());
 
     // Prepend imported declarations so they are visible during type checking.
     // We insert them before the main module's declarations.
     let mut merged_decls = imported_decls;
     merged_decls.append(&mut module.declarations);
     module.declarations = merged_decls;
+    crate::stage_timer::mark("resolve");
 
     // The cache entry covers the root source and every module file read above;
     // it is consulted inside `compile_module_impl`, after the analysis passes,
@@ -593,6 +703,7 @@ fn compile_file_impl(
         config,
         backend,
         cache_entry.as_ref(),
+        Some(path),
     );
     if let Some(entry) = &cache_entry {
         try_cache_store(entry, config, &result);
@@ -603,7 +714,9 @@ fn compile_file_impl(
 /// Internal: run the analysis + codegen pipeline on an already-parsed module.
 ///
 /// This is the shared tail of both `compile_source_impl` (no imports) and
-/// `compile_file_impl` (with imports merged).
+/// `compile_file_impl` (with imports merged). `entry` is the file the module
+/// was compiled from, when there is one: its project's dependency ceilings
+/// apply.
 fn compile_module_impl(
     module: kryos_ast::Module,
     mut diagnostics: Vec<Diagnostic>,
@@ -611,6 +724,7 @@ fn compile_module_impl(
     config: &BuildConfig,
     backend: Option<&dyn Backend>,
     cache: Option<&CacheEntry>,
+    entry: Option<&Path>,
 ) -> CompileResult {
     // 4b. Expand @derive(...) annotations into concrete decls (e.g. add @copy
     //     for derive(Copy), synthesise inherent Debug methods, etc.) before
@@ -637,6 +751,7 @@ fn compile_module_impl(
     let (type_diags, lambda_param_types, let_types, receivers) = type_check_elaborated_receivers(&mut module);
     let has_type_errors = type_diags.iter().any(|d| d.is_error());
     diagnostics.extend(type_diags);
+    crate::stage_timer::mark("types");
 
     // 6. Ownership analysis (can be skipped for self-host bootstrap)
     let has_ownership_errors = if config.skip_ownership {
@@ -657,6 +772,7 @@ fn compile_module_impl(
         }
         has_errors
     };
+    crate::stage_timer::mark("ownership");
 
     // 7. Capability checking, in the configured mode. `--strict-capabilities`
     //    upgrades whatever the config's default mode is to full Strict.
@@ -665,9 +781,14 @@ fn compile_module_impl(
     } else {
         config.capability_mode
     };
-    let cap_diags = check_capabilities_qualified(&module, &receivers, cap_mode);
+    let mut cap_diags = check_capabilities_qualified(&module, &receivers, cap_mode);
+    if let Some(entry) = entry {
+        let ceiling = crate::ceilings::dependency_ceiling_diags(&module, &receivers, entry, &cap_diags);
+        cap_diags.extend(ceiling);
+    }
     let has_cap_errors = cap_diags.iter().any(|d| d.is_error());
     diagnostics.extend(cap_diags);
+    crate::stage_timer::mark("capabilities");
 
     // 8. Bail if any analysis pass produced errors
     if has_type_errors || has_ownership_errors || has_cap_errors {
@@ -767,14 +888,10 @@ fn compile_module_impl(
         }
     };
 
-    // 9-pre. One ownership rule for `shared` handles (LEDGER item 137): replace
-    // lowering's per-shape retains / drops of handle locals with exactly the
-    // references each slot owns.
-    kryos_mir::shared_own::own_shared_refs_module(&mut mir);
-
-    // 9-pre-b. An `@copy` struct local that owns its value (copy_own) frees it
-    // at scope exit; free the value an overwrite (`p = P { .. }`) replaces too.
-    kryos_mir::copy_own::drop_overwritten_copies(&mut mir);
+    // 9-pre. The ownership pass (docs/mir-ownership-spec.md section 5): `shared`
+    // handles own exactly the references each slot holds, and an overwritten
+    // `@copy` value is dropped.
+    kryos_mir::ownership::run(&mut mir);
 
     // 9a. Populate source_file / source_line on each MIR function from AST spans.
     //     This is what drives accurate panic traces ("file.kry:42" instead of
@@ -787,16 +904,16 @@ fn compile_module_impl(
             .map(|f| (f.name.clone(), 0u32))
             .unwrap_or_else(|| (String::new(), 0));
         // Build name -> start-offset map from top-level AST decls.
-        let mut span_map: std::collections::HashMap<String, u32> =
+        let mut span_map: std::collections::HashMap<String, kryos_errors::Span> =
             std::collections::HashMap::new();
         fn collect_decl_spans(
             decls: &[kryos_ast::decl::Decl],
-            out: &mut std::collections::HashMap<String, u32>,
+            out: &mut std::collections::HashMap<String, kryos_errors::Span>,
         ) {
             for decl in decls {
                 match decl {
                     kryos_ast::decl::Decl::Function { name, span, .. } => {
-                        out.entry(name.clone()).or_insert(span.start);
+                        out.entry(name.clone()).or_insert(*span);
                     }
                     kryos_ast::decl::Decl::Impl {
                         target, methods, ..
@@ -805,8 +922,8 @@ fn compile_module_impl(
                             if let kryos_ast::decl::Decl::Function { name, span, .. } = m {
                                 // Mirror name mangling used by lowering: `Target::method`.
                                 let mangled = format!("{}::{}", target, name);
-                                out.entry(mangled).or_insert(span.start);
-                                out.entry(name.clone()).or_insert(span.start);
+                                out.entry(mangled).or_insert(*span);
+                                out.entry(name.clone()).or_insert(*span);
                             }
                         }
                     }
@@ -823,9 +940,8 @@ fn compile_module_impl(
         collect_decl_spans(&module.declarations, &mut span_map);
 
         for f in &mut mir.functions {
-            f.source_file = Some(file_name_str.clone());
             // Try exact name first, then strip generic mangling suffix (`<T>` etc).
-            let line = span_map
+            let span = span_map
                 .get(&f.name)
                 .or_else(|| {
                     f.name
@@ -836,8 +952,17 @@ fn compile_module_impl(
                     // Try stripping `_kryos_<n>` mono suffix (generic instantiation).
                     f.name.rfind("__").and_then(|p| span_map.get(&f.name[..p]))
                 })
-                .map(|&offset| source_map.offset_to_line_col(primary_file_id, offset).0)
-                .unwrap_or(0);
+                .copied();
+            // A declaration of an imported module is located in that module's
+            // own file (its span is not an offset into the root file).
+            let (file, line) = match span {
+                Some(s) if s.file_id == primary_file_id => {
+                    (file_name_str.clone(), source_map.offset_to_line_col(primary_file_id, s.start).0)
+                }
+                Some(s) => resolve::module_source_line(s.file_id, s.start).unwrap_or_else(|| (file_name_str.clone(), 0)),
+                None => (file_name_str.clone(), 0),
+            };
+            f.source_file = Some(file);
             f.source_line = line;
         }
     }
@@ -913,6 +1038,40 @@ fn compile_module_impl(
             diagnostics.push(Diagnostic::error(
                 "no `main` function found — binary programs require a main() entry point",
             ));
+            return CompileResult {
+                diagnostics,
+                source_map,
+                success: false,
+                output_path: None,
+                mir: Some(mir),
+                object_bytes: None,
+                llvm_ir: None,
+            };
+        }
+    }
+
+    // 9e. Per-function ownership facts of the final MIR, read by the backends
+    // (the optimizer may have moved or deleted drops since `ownership::run`).
+    kryos_mir::ownership::record_facts(&mut mir);
+    crate::stage_timer::mark("mir");
+
+    // 9f. Static ownership verifier (docs/mir-ownership-spec.md section 6) on
+    // the final MIR every backend and the MIR dump consume.
+    let verify_mode = kryos_mir::verify_own::verify_mode();
+    if verify_mode != kryos_mir::verify_own::VerifyMode::Off {
+        let ices = kryos_mir::verify_own::verify_ownership_module(&mir);
+        crate::stage_timer::mark("verify_own");
+        for ice in &ices {
+            eprintln!("kryos: ownership-verify: {ice}");
+        }
+        if verify_mode == kryos_mir::verify_own::VerifyMode::Deny && !ices.is_empty() {
+            diagnostics.push(Diagnostic::error(format!(
+                "internal compiler error: ownership: {} unbalanced MIR path(s); first: {} \
+                 (a compiler bug, not an error in your program: please report it with the source; \
+                 KRYOS_VERIFY_OWNERSHIP=report builds anyway and prints every finding)",
+                ices.len(),
+                ices[0]
+            )));
             return CompileResult {
                 diagnostics,
                 source_map,
@@ -1018,7 +1177,7 @@ fn compile_source_impl(
 
     // Note: compile_source does not support `use` imports (no file path context).
     // For file-based compilation with import support, use compile_file_with_backend.
-    compile_module_impl(module, diagnostics, source_map, config, backend, None)
+    compile_module_impl(module, diagnostics, source_map, config, backend, None, None)
 }
 
 /// Codegen + linking stage, extracted for reuse.
@@ -1092,6 +1251,7 @@ fn codegen_and_link(
                 } else {
                     be.compile(&mir)
                 };
+                crate::stage_timer::mark("codegen");
                 match compile_result {
                     Ok(bytes) => {
                         let out_path = config.derive_output_path();
@@ -1254,7 +1414,9 @@ fn codegen_and_link(
                                 debug_info: config.debug_info,
                             };
 
-                            if let Err(e) = kryos_linker::link(&linker_config) {
+                            let linked = kryos_linker::link(&linker_config);
+                            crate::stage_timer::mark("link");
+                            if let Err(e) = linked {
                                 let _ = fs::remove_file(&obj_path);
                                 diagnostics.push(Diagnostic::error(format!("linking failed: {e}")));
                                 return CompileResult {
@@ -1513,38 +1675,294 @@ pub fn check_file_with_options_full(
     skip_ownership: bool,
     cap_mode: CapabilityMode,
 ) -> (Vec<Diagnostic>, SourceMap) {
+    match check_front_end(path) {
+        Ok(front) => check_analyses(front, path, skip_ownership, cap_mode),
+        Err(stopped) => stopped,
+    }
+}
+
+/// [`check_file_with_options_full`] of `source` as the text of `path` (an
+/// editor's unsaved buffer); imports resolve relative to `path`.
+pub fn check_text_with_options_full(
+    source: &str,
+    path: &Path,
+    skip_ownership: bool,
+    cap_mode: CapabilityMode,
+) -> (Vec<Diagnostic>, SourceMap) {
+    match check_front_end_source(source, path, &kryos_ast::CfgContext::for_host(false)) {
+        Ok(front) => check_analyses(front, path, skip_ownership, cap_mode),
+        Err(stopped) => stopped,
+    }
+}
+
+/// Ownership, capabilities and dependency ceilings over a checked front end.
+fn check_analyses(
+    front: (kryos_ast::Module, kryos_types::MethodReceivers, Vec<Diagnostic>, SourceMap),
+    path: &Path,
+    skip_ownership: bool,
+    cap_mode: CapabilityMode,
+) -> (Vec<Diagnostic>, SourceMap) {
+    let (module, receivers, mut diagnostics, source_map) = front;
+
+    // Ownership (skip for self-host bootstrap)
+    if !skip_ownership {
+        let ownership = analyze_ownership(&module);
+        diagnostics.extend(ownership.errors);
+    }
+    crate::stage_timer::mark("ownership");
+
+    // Capabilities in the selected mode (permissive / inferred / strict),
+    // then the project's dependency ceilings (every mode).
+    let cap_diags = check_capabilities_qualified(&module, &receivers, cap_mode);
+    let ceiling = crate::ceilings::dependency_ceiling_diags(&module, &receivers, path, &cap_diags);
+    diagnostics.extend(cap_diags);
+    diagnostics.extend(ceiling);
+    crate::stage_timer::mark("capabilities");
+    crate::stage_timer::total();
+
+    (diagnostics, source_map)
+}
+
+/// For `kryos manifest --inferred`: every function and impl method declared in
+/// `path` with what the inferred capability pass charges its callers (an
+/// annotated one's declaration, an unannotated one's inferred set), after
+/// resolving the file's imports and type checking it. `Err` carries the
+/// errors that stopped the analysis.
+#[allow(clippy::type_complexity)]
+pub fn inferred_function_capabilities(
+    path: &Path,
+) -> Result<Vec<(String, bool, Vec<String>)>, Vec<Diagnostic>> {
+    let (module, _receivers, diagnostics, _sm) = check_front_end(path).map_err(|(d, _)| d)?;
+    if diagnostics.iter().any(|d| d.is_error()) {
+        return Err(diagnostics);
+    }
+    let entries = kryos_capabilities::effective_capabilities_in_file(&module, CapabilityMode::Inferred, 0);
+    Ok(entries
+        .into_iter()
+        .map(|(name, annotated, caps)| {
+            let mut names: Vec<String> = caps.iter().map(|c| c.to_string()).collect();
+            names.sort();
+            (name, annotated, names)
+        })
+        .collect())
+}
+
+/// A gated call site of one [`FileReportEntry`], 1-based line and column.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SinkEntry {
+    pub callee: String,
+    pub caps: Vec<String>,
+    pub arg: Option<String>,
+    /// A non-literal first argument's source text, whitespace runs collapsed
+    /// (a raw pointer cast's operand), so a diff sees the sink reach new data.
+    pub arg_expr: Option<String>,
+    pub line: u32,
+    pub col: u32,
+}
+
+/// [`inferred_function_capabilities`]'s entry with the declaration's sinks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileReportEntry {
+    pub name: String,
+    pub annotated: bool,
+    pub caps: Vec<String>,
+    pub sinks: Vec<SinkEntry>,
+}
+
+/// [`inferred_function_capabilities`] with each declaration's gated call
+/// sites (`kryos manifest --inferred`). A call into a function another file
+/// declares (the stdlib, a dependency, another module of the program) counts
+/// as a sink when that function exercises authority.
+///
+/// A manifest describes what the source can do on any build, so every `@cfg`
+/// profile is analysed (debug and release, for each target OS) and the
+/// results are merged per name: caps and sinks are the union, `annotated` is
+/// true when any profile annotates it. The host's debug profile must check; a
+/// profile that does not type-check cannot be built, so it is skipped. A
+/// profile that type-checks but fails the (inferred) capability check fails
+/// the report: a security review tool never describes code it would reject.
+pub fn inferred_file_report(path: &Path) -> Result<Vec<FileReportEntry>, Vec<Diagnostic>> {
+    let host = kryos_ast::CfgContext::for_host(false);
+    let mut merged = file_report_for(path, &host).map_err(|(_, d)| d)?;
+    for os in ["linux", "windows", "macos"] {
+        for release in [false, true] {
+            if os == host.target_os && release == host.release {
+                continue;
+            }
+            let ctx = kryos_ast::CfgContext { target_os: os.to_string(), release };
+            let entries = match file_report_for(path, &ctx) {
+                Ok(entries) => entries,
+                Err((ReportFailure::Capabilities, d)) => return Err(d),
+                Err((ReportFailure::FrontEnd, _)) => continue,
+            };
+            for e in entries {
+                match merged.iter_mut().find(|m| m.name == e.name) {
+                    Some(m) => {
+                        m.annotated |= e.annotated;
+                        for c in e.caps {
+                            if !m.caps.contains(&c) {
+                                m.caps.push(c);
+                            }
+                        }
+                        for s in e.sinks {
+                            let same = |t: &SinkEntry| {
+                                t.callee == s.callee
+                                    && t.arg == s.arg
+                                    && t.arg_expr == s.arg_expr
+                                    && t.line == s.line
+                                    && t.col == s.col
+                            };
+                            if !m.sinks.iter().any(same) {
+                                m.sinks.push(s);
+                            }
+                        }
+                    }
+                    None => merged.push(e),
+                }
+            }
+        }
+    }
+    for m in &mut merged {
+        m.caps.sort();
+        m.sinks.sort_by_key(|s| (s.line, s.col));
+    }
+    Ok(merged)
+}
+
+/// Why [`file_report_for`] produced no report for a profile.
+enum ReportFailure {
+    /// Did not resolve, parse or type-check.
+    FrontEnd,
+    /// Type-checked, but the inferred capability check rejects it.
+    Capabilities,
+}
+
+/// [`inferred_file_report`] for one `@cfg` profile.
+fn file_report_for(
+    path: &Path,
+    cfg: &kryos_ast::CfgContext,
+) -> Result<Vec<FileReportEntry>, (ReportFailure, Vec<Diagnostic>)> {
+    let (module, receivers, diagnostics, sm) =
+        check_front_end_cfg(path, cfg).map_err(|(d, _)| (ReportFailure::FrontEnd, d))?;
+    if diagnostics.iter().any(|d| d.is_error()) {
+        return Err((ReportFailure::FrontEnd, diagnostics));
+    }
+    let cap_diags = check_capabilities_qualified(&module, &receivers, CapabilityMode::Inferred);
+    let ceiling = crate::ceilings::dependency_ceiling_diags(&module, &receivers, path, &cap_diags);
+    let rejected: Vec<Diagnostic> = cap_diags.into_iter().chain(ceiling).filter(|d| d.is_error()).collect();
+    if !rejected.is_empty() {
+        return Err((ReportFailure::Capabilities, rejected));
+    }
+    let source_text = |span: kryos_errors::Span| {
+        let file = sm.get_file(span.file_id)?;
+        let text = file.source.get(span.start as usize..span.end as usize)?;
+        Some(normalize_arg_text(text))
+    };
+    let sorted = |caps: &kryos_capabilities::CapabilitySet| {
+        let mut names: Vec<String> = caps.iter().map(|c| c.to_string()).collect();
+        names.sort();
+        names
+    };
+    let report = kryos_capabilities::file_capability_report(&module, CapabilityMode::Inferred, 0);
+    Ok(report
+        .into_iter()
+        .map(|r| FileReportEntry {
+            caps: sorted(&r.caps),
+            sinks: r
+                .sinks
+                .iter()
+                .map(|s| {
+                    let (line, col) = sm.offset_to_line_col(s.span.file_id, s.span.start);
+                    SinkEntry {
+                        callee: s.callee.clone(),
+                        caps: sorted(&s.caps),
+                        arg: s.arg.clone(),
+                        arg_expr: s.arg_span.and_then(source_text),
+                        line,
+                        col,
+                    }
+                })
+                .collect(),
+            name: r.name,
+            annotated: r.annotated,
+        })
+        .collect())
+}
+
+/// Lex, parse, resolve and merge imports, expand derives, strip cfg and type
+/// check `path`: the shared front of every file check. `Err` is the early
+/// stop (unreadable file, lex or parse failure, unresolvable import), with
+/// what was reported up to it.
+#[allow(clippy::type_complexity)]
+fn check_front_end(
+    path: &Path,
+) -> Result<
+    (kryos_ast::Module, kryos_types::MethodReceivers, Vec<Diagnostic>, SourceMap),
+    (Vec<Diagnostic>, SourceMap),
+> {
+    check_front_end_cfg(path, &kryos_ast::CfgContext::for_host(false))
+}
+
+/// [`check_front_end`] with `@cfg` evaluated against `cfg` instead of the
+/// host's debug profile.
+#[allow(clippy::type_complexity)]
+fn check_front_end_cfg(
+    path: &Path,
+    cfg: &kryos_ast::CfgContext,
+) -> Result<
+    (kryos_ast::Module, kryos_types::MethodReceivers, Vec<Diagnostic>, SourceMap),
+    (Vec<Diagnostic>, SourceMap),
+> {
     let source = match crate::read_source(path) {
         Ok(s) => s,
         Err(e) => {
-            return (
+            return Err((
                 vec![Diagnostic::error(format!(
                     "failed to read {}: {e}",
                     path.display()
                 ))],
                 SourceMap::default(),
-            );
+            ));
         }
     };
+    check_front_end_source(&source, path, cfg)
+}
 
+/// [`check_front_end_cfg`] of `source` as the text of `path` (an editor's
+/// unsaved buffer): imports resolve relative to `path`, which need not exist.
+#[allow(clippy::type_complexity)]
+fn check_front_end_source(
+    source: &str,
+    path: &Path,
+    cfg: &kryos_ast::CfgContext,
+) -> Result<
+    (kryos_ast::Module, kryos_types::MethodReceivers, Vec<Diagnostic>, SourceMap),
+    (Vec<Diagnostic>, SourceMap),
+> {
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
 
     // Source map
     let mut source_map = SourceMap::default();
     let file_id = source_map.add_file(path.to_string_lossy().to_string(), source.to_string());
+    resolve::reset_read_sources();
+    let _module_memo = resolve::ModuleMemo::begin();
+    crate::stage_timer::start();
 
     // Lex (diagnostics-carrying; see check_file_with_options_full note).
-    let (tokens, lex_diags) = Lexer::new(&source, file_id).tokenize_with_diagnostics();
+    let (tokens, lex_diags) = Lexer::new(source, file_id).tokenize_with_diagnostics();
     diagnostics.extend(lex_diags);
+    crate::stage_timer::mark("lex");
     if diagnostics.iter().any(|d| d.is_error()) {
-        return (diagnostics, source_map);
+        return Err((diagnostics, source_map));
     }
 
     // Parse
     let (parsed_module, parse_diags) = parse_with_diagnostics(tokens);
     diagnostics.extend(parse_diags);
+    crate::stage_timer::mark("parse");
     let mut module = match parsed_module {
         Some(module) => module,
-        None => return (diagnostics, source_map),
+        None => return Err((diagnostics, source_map)),
     };
 
     // Resolve imports
@@ -1566,12 +1984,12 @@ pub fn check_file_with_options_full(
         resolve::resolve_imports(&module, path, &mut visited, &mut imported_decls, false)
     {
         diagnostics.extend(import_diags);
-        return (diagnostics, source_map);
+        return Err((diagnostics, source_map));
     }
     let qc = resolve::validate_qualified_calls(&module, &imported_decls);
     if !qc.is_empty() {
         diagnostics.extend(qc);
-        return (diagnostics, source_map);
+        return Err((diagnostics, source_map));
     }
 
     resolve::isolate_builtin_shadows(&mut module, &mut imported_decls);
@@ -1580,28 +1998,21 @@ pub fn check_file_with_options_full(
     let mut merged_decls = imported_decls;
     merged_decls.append(&mut module.declarations);
     module.declarations = merged_decls;
+    crate::stage_timer::mark("resolve");
 
     // Expand @derive(...) annotations.
     kryos_ast::expand_derives(&mut module);
 
-    // Strip @cfg(...)-gated decls for the host (debug mode).
-    kryos_ast::strip_cfg(&mut module, &kryos_ast::CfgContext::for_host(false));
+    // Strip @cfg(...)-gated decls for the requested profile.
+    kryos_ast::strip_cfg(&mut module, cfg);
 
     // Type check (and elaborate builtin method calls: see compile_module_impl)
     let receivers = type_check_elaborated_receivers(&mut module);
     diagnostics.extend(receivers.0);
     let receivers = receivers.3;
+    crate::stage_timer::mark("types");
 
-    // Ownership (skip for self-host bootstrap)
-    if !skip_ownership {
-        let ownership = analyze_ownership(&module);
-        diagnostics.extend(ownership.errors);
-    }
-
-    // Capabilities in the selected mode (permissive / inferred / strict).
-    diagnostics.extend(check_capabilities_qualified(&module, &receivers, cap_mode));
-
-    (diagnostics, source_map)
+    Ok((module, receivers, diagnostics, source_map))
 }
 
 /// Check source code provided as a string, without producing output.
@@ -1609,6 +2020,11 @@ pub fn check_file_with_options_full(
 /// Returns `(diagnostics, source_map)`.
 pub fn check_source(source: &str, file_name: &str) -> (Vec<Diagnostic>, SourceMap) {
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
+
+    // Start from no stdlib-trust marks, like every other entry point: a mark
+    // left by an earlier compile on this thread would exempt a same-named
+    // user function from the `any`-slot checks (SEC-3).
+    resolve::reset_import_origins();
 
     // Source map
     let mut source_map = SourceMap::default();
@@ -1747,4 +2163,65 @@ fn collect_kry_files(dir: &Path) -> Vec<std::path::PathBuf> {
     }
     files.sort();
     files
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::*;
+
+    fn config() -> BuildConfig {
+        BuildConfig {
+            input: String::new(),
+            output: None,
+            mode: BuildMode::Release,
+            output_type: OutputType::Binary,
+            target: None,
+            capabilities: Vec::new(),
+            verbose: false,
+            skip_ownership: false,
+            lto: false,
+            debug_info: false,
+            use_cache: true,
+            split_async_awaits: true,
+            strict_capabilities: false,
+            capability_mode: CapabilityMode::Inferred,
+        }
+    }
+
+    /// Security review C2: a cached executable embeds the runtime libraries
+    /// and was checked against one trusted stdlib, so all three are part of
+    /// its key.
+    #[test]
+    fn the_key_covers_the_trusted_stdlib_and_the_runtime_libs() {
+        let fp = pipeline_fingerprint(Path::new("main.kry"), &config(), None);
+        for part in ["|trusted=", "|rt=", "|native="] {
+            assert!(fp.contains(part), "{part} missing from {fp}");
+        }
+    }
+
+    #[test]
+    fn a_rebuilt_runtime_lib_is_a_different_key() {
+        let dir = std::env::temp_dir().join(format!("kryos_libfp_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let lib = dir.join("kryos_rt.lib");
+        fs::write(&lib, b"one").unwrap();
+        let a = lib_fingerprint(Some(&lib));
+        fs::write(&lib, b"three").unwrap();
+        assert_ne!(a, lib_fingerprint(Some(&lib)));
+        assert_eq!(lib_fingerprint(None), "none");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Re-review L1: spacing is kept inside every string literal, also one
+    /// nested in an interpolation, and a `'"'` char literal does not open a
+    /// string; outside literals whitespace runs collapse.
+    #[test]
+    fn arg_text_keeps_every_literal_verbatim() {
+        assert_eq!(normalize_arg_text("  key(  \"a  b\"  )  "), "key( \"a  b\" )");
+        assert_eq!(normalize_arg_text("\"{ \"A  B\" }\""), "\"{ \"A  B\" }\"");
+        assert_ne!(normalize_arg_text("\"{ \"A  B\" }\""), normalize_arg_text("\"{ \"A B\" }\""));
+        assert_eq!(normalize_arg_text("pick('\"',   \"a  b\")"), "pick('\"', \"a  b\")");
+        assert_eq!(normalize_arg_text("f('x',  \"a\\\"  b\")"), "f('x', \"a\\\"  b\")");
+        assert_eq!(normalize_arg_text("\"{{  }}\",   x"), "\"{{  }}\", x");
+    }
 }

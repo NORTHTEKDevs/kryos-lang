@@ -3,6 +3,7 @@
 pub mod audit_cmd;
 pub mod bench_cmd;
 pub mod manifest_cmd;
+pub mod manifest_diff;
 pub mod bindgen;
 pub mod build;
 pub mod changelog_cmd;
@@ -54,4 +55,55 @@ pub fn hidden_diagnostics_note(total: usize) -> Option<String> {
         "... {hidden} more diagnostic{} not shown",
         if hidden == 1 { "" } else { "s" }
     ))
+}
+
+/// `--message-format` / `--json` resolved to "emit JSON". An unknown format
+/// exits 2 rather than silently falling back to human output.
+pub fn json_requested(message_format: &str, json: bool) -> bool {
+    let on = match message_format {
+        "json" => true,
+        "human" => json,
+        other => {
+            eprintln!("error: unknown --message-format `{other}` (expected human | json)");
+            std::process::exit(2);
+        }
+    };
+    JSON_MODE.store(on, std::sync::atomic::Ordering::Relaxed);
+    on
+}
+
+/// This process was asked for JSON diagnostics.
+static JSON_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The JSON summary line has been printed.
+static JSON_SUMMARY_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// In JSON mode, when the command failed before printing its summary, print
+/// the failure as a diagnostic (no code, no span) and the summary.
+pub fn finish_json_stream_with_error(message: &str) {
+    use std::sync::atomic::Ordering;
+    if JSON_MODE.load(Ordering::Relaxed) && !JSON_SUMMARY_DONE.load(Ordering::Relaxed) {
+        let d = kryos_errors::Diagnostic::error(message);
+        print_json_diagnostics(&[d], &kryos_errors::SourceMap::default(), false);
+    }
+}
+
+/// Print diagnostics as `--message-format=json` lines on stdout (at most
+/// MAX_SHOWN_DIAGNOSTICS), then the summary line. The summary's error and
+/// warning counts cover every diagnostic, shown or not.
+pub fn print_json_diagnostics(
+    diags: &[kryos_errors::Diagnostic],
+    sm: &kryos_errors::SourceMap,
+    success: bool,
+) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let shown = diags.len().min(MAX_SHOWN_DIAGNOSTICS);
+    for d in &diags[..shown] {
+        let _ = writeln!(out, "{}", kryos_errors::diagnostic_json(d, sm));
+    }
+    let errors = diags.iter().filter(|d| d.is_error()).count();
+    let summary = kryos_errors::summary_json(success, errors, diags.len() - errors, shown);
+    let _ = writeln!(out, "{summary}");
+    let _ = out.flush();
+    JSON_SUMMARY_DONE.store(true, std::sync::atomic::Ordering::Relaxed);
 }

@@ -820,6 +820,103 @@ fn transform(xs: [i64]) -> [i64] {
 }
 ```
 
+## Dependency ceilings
+
+A program's own `@capabilities` say what `main` may do; they do not say what
+each library it imports may do with that authority. In the default mode an
+unannotated dependency function is inferred, so a dependency update that
+starts reading `env_get("AWS_SECRET_ACCESS_KEY")` compiles cleanly inside an
+app whose `main` holds `process`. A ceiling in `kryos.toml` closes that:
+
+```toml
+[dependencies]
+textfmt = { path = "vendor/textfmt" }
+http-router = "^1.0.0"
+
+[dependencies.caps]
+textfmt = []                 # no authority at all
+http-router = ["net:http"]   # HTTP only: no raw sockets, files or processes
+```
+
+Every function, impl method, trait default method, actor handler, closure
+and top-level initializer in the dependency's source files is held to its
+ceiling, annotated or not, in all three capability modes. A body that needs
+more, or an own `@capabilities(..)` wider than the ceiling, is
+[E0510](error-codes.md#e0510----dependency-exceeds-its-kryostoml-capability-ceiling),
+and `check`, `build` and `run` all refuse the program. The usual model
+applies: a coarse ceiling (`net`, `fs`/`io`) allows its sub-capabilities,
+`all` allows everything, and a sub-capability does not allow its siblings
+(`net:http` rejects `tcp_connect`). The `std::net` HTTP helpers declare
+coarse `net`, so a dependency calling `http_get` needs a `net` ceiling.
+
+A dependency without an entry has no ceiling. The ceiling follows the
+import graph: a package that a capped dependency imports, and that the app
+does not import itself, inherits that dependency's ceiling, and the error
+names both (``dependency `evil`, imported through `textfmt`, exceeds its
+capability ceiling``). A package the app also imports directly is the app's
+choice and is not capped through the other path; give it its own entry if
+you want one. Any package installed under `.kryos/deps/` may be named in
+`[dependencies.caps]`, transitive ones included. Ceiling names must be the
+lowercase capability names. These are all `kryos.toml` errors, never a
+silent "no ceiling": an unknown name, a value that is not an array of
+strings, a ceiling for a package that is neither declared nor installed, a
+top-level `[caps]` table (ceilings go in `[dependencies.caps]`), and a
+manifest that does not parse while it has `[dependencies.caps]`.
+
+To review what an update adds before raising a ceiling, diff the inferred
+manifests of the two versions with `kryos-capdiff`:
+
+<!-- docs-example: skip -->
+```bash
+kryos manifest --caps --inferred -o old.json vendor/textfmt/src/lib.kry
+# ... update the dependency ...
+kryos manifest --caps --inferred -o new.json vendor/textfmt/src/lib.kry
+kryos run ecosystem/kryos-capdiff -- old.json new.json   # exit 1: authority added
+kryos manifest-diff old.json new.json                    # the same, as a PR comment
+```
+
+An inferred manifest also lists each function's sinks and the file's public
+API. A sink is a gated call site: a capability-gated builtin, an extern, or a
+function declared in another file (the stdlib, a dependency, another module of
+the program) that exercises authority. A function used as a value (passed,
+stored, bound to a `let`) is a sink too, recorded as `name (as value)`, and
+so is a raw pointer cast, recorded as `as *T` (it needs `ffi`). Each sink
+records its callee, the capabilities it needs, its first argument when that
+is a string literal (`arg`), the source text of all its arguments unless
+that literal is the only one (`arg_expr`, whitespace runs outside string
+literals collapsed; for a cast, its operand), and its line and column. The
+text is compared as text: two spellings of one value differ, and a renamed
+helper returning a different value does not.
+A gated call outside every declaration is listed under `<module>`. The public
+API maps each `pub` name to its signature. The manifest covers every `@cfg`
+profile (debug and release, for Linux, Windows and macOS), so a release-only
+or OS-only function is listed with its sinks whatever the host. A file that
+fails the inferred capability check in any profile that type-checks gets no
+manifest (the command exits non-zero). It is marked
+`"inferred": true`, and a directory manifest records each file's path relative
+to the scanned directory. `kryos manifest-diff` reports three things:
+
+- functions whose capability set changed;
+- sinks that appeared, went away, now need more authority than before, or
+  kept their callee and literal first argument but changed their argument
+  text (CHANGED; a call that only moved is not a change);
+- public signatures that were added, removed or changed.
+
+`manifest-diff` exits 1 in three cases: a function's new set is not covered by
+its old one (a coarse capability covers its sub-capabilities, as in the
+checker), a new function holds capabilities, or a function gains a sink (for
+example a second `env_get` of a different variable under the same `process`
+set), changes one (CHANGED) or one of its calls requires authority its base
+did not. Signature
+changes are reported but never fail the diff. Bad input exits 2: an unknown
+capability name, or comparing an inferred manifest with a plain one (a plain
+manifest omits unannotated functions and sinks). `--format json` emits the
+same report as data (`kryos-manifest-diff-v1`).
+
+`examples/demos/supply-chain/` walks through a compromised update rejected
+this way (`tests/dep_ceiling_gate.sh` pins it). The language server does not
+apply ceilings yet; `kryos check` does.
+
 ## Why This Matters
 
 Most security vulnerabilities come from code doing something it was never intended to do. A logging library that makes network calls. A template engine that reads arbitrary files. A math utility that spawns processes.

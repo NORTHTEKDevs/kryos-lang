@@ -1,0 +1,55 @@
+// log_driver.kry -- writes a small real audit log for tests/broker_gate.sh to
+// hand to verify_log.kry. Usage: log_driver <fresh-log-path> signed|tail
+//   signed: the last record is a signed checkpoint
+//   tail:   one decision follows the last checkpoint (an unsigned tail)
+// Prints `pub=<hex>`, the key the gate pins.
+
+use std::result::{Result, Ok, Err}
+use caps
+use delegation
+use broker
+
+@capabilities()
+fn echo_tool(s: str) -> str {
+    return s
+}
+
+@capabilities(fs:read, fs:write, crypto)
+fn main() {
+    let argv = args()
+    if len(argv) != 3 || (argv[2] != "signed" && argv[2] != "tail") {
+        println("usage: log_driver <fresh-log-path> signed|tail")
+        exit(2)
+    }
+    if file_exists(argv[1]) == 1 {
+        println("log_driver: " + argv[1] + " already exists")
+        exit(2)
+    }
+    match broker_open(argv[1], ed25519_generate(), 0) {
+        Ok(b0) => {
+            let mut b = b0
+            b = register_root(b, "host", ["fs:read"]).broker
+            b = register_tool(b, "echo", ["fs:read"], echo_tool).broker
+            b = delegate(b, "host", "agent", ["fs:read"], DelegateMode.Strict).broker
+            b = dispatch(b, "agent", "echo", "secret-argument").broker
+            let c = checkpoint(b)
+            if is_refused(c.decision) {
+                println("log_driver: checkpoint refused: " + c.decision.reason)
+                exit(1)
+            }
+            b = c.broker
+            if argv[2] == "tail" {
+                b = revoke(b, "agent").broker
+            }
+            if b.failed {
+                println("log_driver: broker failed: " + b.failure)
+                exit(1)
+            }
+            println("pub=" + b.pub_hex)
+        },
+        Err(e) => {
+            println("log_driver: open failed: " + e)
+            exit(1)
+        },
+    }
+}

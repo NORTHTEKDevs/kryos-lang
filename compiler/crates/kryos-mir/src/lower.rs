@@ -11,13 +11,17 @@ use kryos_types::Type;
 
 use crate::ir::*;
 
+mod cache;
 mod own;
+
+pub use cache::{install_lower_cache, take_lower_cache, LowerCache};
 
 // ---------------------------------------------------------------------------
 // Lowering context
 // ---------------------------------------------------------------------------
 
 /// Stateful context that drives the AST -> MIR translation.
+#[derive(Clone, PartialEq)]
 pub struct LoweringContext {
     /// `Option` / `Result` when the program (directly or through a module it
     /// imports) declares the std enum. Only then does a bare `None` / `Ok(..)`
@@ -203,16 +207,16 @@ pub struct LoweringContext {
     /// Resolved types for un-annotated lambda params, from the type checker
     /// (keyed by the lambda's span). Used to type closure params that would
     /// otherwise default to i64 (e.g. a `str` closure passed to a HOF).
-    lambda_param_types: HashMap<kryos_errors::Span, Vec<Option<ast::TypeExpr>>>,
+    lambda_param_types: cache::SpanTable<kryos_errors::Span, Vec<Option<ast::TypeExpr>>>,
     /// G4 round 34: the `@budget` annotations of every function / method body, keyed by the
     /// body's span. `lower_function` injects the frame for any body found here, so generic
     /// functions (lowered per instantiation), impl and trait default methods get it too -- the
     /// free-function-only injection silently dropped the limit on all of them.
-    budget_bodies: HashMap<kryos_errors::Span, Vec<ast::Annotation>>,
+    budget_bodies: cache::SpanTable<kryos_errors::Span, Vec<ast::Annotation>>,
     /// Resolved types for unannotated empty-array `let` bindings (keyed by Let
     /// span), from the type checker. Used so `let x = []; push(x, S{..})` types
     /// x as `[S]` instead of the MIR's default `[i64]`.
-    let_types: HashMap<kryos_errors::Span, ast::TypeExpr>,
+    let_types: cache::SpanTable<kryos_errors::Span, ast::TypeExpr>,
     /// 1.4.1 verifier round 40 (V40-1): the actor each method call's receiver
     /// resolved to in the type checker, keyed by (call span, method, argument
     /// count). The capability checker charges the call against that actor's
@@ -220,7 +224,7 @@ pub struct LoweringContext {
     /// `infer_type_name_with` missed a bare actor state field, an alias of one
     /// and compound value forms, and the call fell back to a free function of
     /// the same name that no capability check had seen.
-    actor_receivers: HashMap<(kryos_errors::Span, String, usize), String>,
+    actor_receivers: cache::SpanTable<(kryos_errors::Span, String, usize), String>,
     /// Generic-param -> concrete-type bindings active while lowering a
     /// monomorphized generic function/method body. Consulted when resolving a
     /// local `let`'s type annotation so `let x: T` / `let x: Box<T>` inside the
@@ -557,7 +561,7 @@ pub struct LoweringContext {
 }
 
 /// Context passed to `throw` statements inside a `try` block.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct TryCatchTarget {
     result_local: LocalId,
     check_block: BlockId,
@@ -581,7 +585,7 @@ struct TryCatchTarget {
 /// statement releases its holders at its end (and on every early exit).
 /// Holders are zeroed when the statement starts, so the release is a no-op on
 /// a path that never reached the read.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct GlobalHold {
     name: String,
     holder: LocalId,
@@ -655,6 +659,7 @@ fn is_unwind_source(inst: &Instruction) -> bool {
 }
 
 /// Stores a generic function's AST for deferred monomorphization.
+#[derive(Clone, PartialEq)]
 struct GenericTemplate {
     generic_params: Vec<String>,
     params: Vec<ast::Param>,
@@ -676,6 +681,7 @@ struct GenericTemplate {
 /// trigger; see `instance_ret_needs_monomorphization`. That shape stays on
 /// the existing single-lowered-copy fast path (an 8-byte scalar slot
 /// reinterpreted at the call site), which must not be disturbed.
+#[derive(Clone, PartialEq)]
 struct GenericImplFnTemplate {
     /// Impl-level generic parameter names (e.g. `["T"]` for `impl<T> Box<T>`).
     generic_params: Vec<String>,
@@ -692,14 +698,14 @@ struct GenericImplFnTemplate {
 }
 
 /// Stores a generic struct's AST for deferred monomorphization.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct GenericStructTemplate {
     generic_params: Vec<String>,
     fields: Vec<ast::decl::StructField>,
 }
 
 /// Stores a generic enum's AST for deferred monomorphization.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct GenericEnumTemplate {
     generic_params: Vec<String>,
     variants: Vec<ast::decl::EnumVariant>,
@@ -760,10 +766,10 @@ impl LoweringContext {
             concat_assign_target: None,
             vcopy_alias: HashMap::new(),
             lambda_counter: 0,
-            lambda_param_types: HashMap::new(),
-            budget_bodies: HashMap::new(),
-            let_types: HashMap::new(),
-            actor_receivers: HashMap::new(),
+            lambda_param_types: Default::default(),
+            budget_bodies: Default::default(),
+            let_types: Default::default(),
+            actor_receivers: Default::default(),
             active_generic_bindings: HashMap::new(),
             spawn_counter: 0,
             type_aliases: HashMap::new(),
@@ -1785,11 +1791,14 @@ pub fn lower_module_with_receivers(
     let_types: &HashMap<kryos_errors::Span, ast::TypeExpr>,
     actor_receivers: &HashMap<(kryos_errors::Span, String, usize), String>,
 ) -> MirModule {
+    let t_register = std::time::Instant::now();
     let mut ctx = LoweringContext::new();
-    ctx.lambda_param_types = lambda_param_types.clone();
-    ctx.let_types = let_types.clone();
-    ctx.actor_receivers = actor_receivers.clone();
-    collect_budget_bodies(&module.declarations, &mut ctx.budget_bodies);
+    ctx.lambda_param_types = cache::SpanTable::new(lambda_param_types.clone());
+    ctx.let_types = cache::SpanTable::new(let_types.clone());
+    ctx.actor_receivers = cache::SpanTable::new(actor_receivers.clone());
+    let mut budget_bodies = HashMap::new();
+    collect_budget_bodies(&module.declarations, &mut budget_bodies);
+    ctx.budget_bodies = cache::SpanTable::new(budget_bodies);
     let param_writes = compute_param_writes(&module.declarations);
     PARAM_WRITES.with(|p| *p.borrow_mut() = param_writes);
 
@@ -3007,9 +3016,15 @@ pub fn lower_module_with_receivers(
     }
 
     let mut functions = Vec::new();
+    kryos_errors::stage::report("mir.register", t_register.elapsed());
+    let t_bodies = std::time::Instant::now();
 
-    for decl in &module.declarations {
-        match decl {
+    // A warm session replays the declarations that are unchanged since its
+    // last compile (`lower/cache.rs`) and lowers the rest.
+    let mut replay = cache::Replay::begin(&mut ctx, &module.declarations, &mut functions);
+    for (decl_index, decl) in module.declarations.iter().enumerate().skip(replay.resume()) {
+        replay.before_decl(&ctx);
+        'decl: { match decl {
             ast::Decl::Function {
                 name,
                 generics,
@@ -3022,7 +3037,7 @@ pub fn lower_module_with_receivers(
             } => {
                 // Skip generic functions - they are lowered on demand via monomorphization.
                 if !generics.is_empty() {
-                    continue;
+                    break 'decl;
                 }
                 let mut func = lower_function(&mut ctx, name, params, ret_ty, body);
                 func.attributes = annotations_to_mir_attributes(annotations);
@@ -3279,8 +3294,10 @@ pub fn lower_module_with_receivers(
                 }
             }
             _ => {}
-        }
+        } }
+        replay.after_decl(&mut ctx, decl_index, &module.declarations, &functions);
     }
+    replay.finish(&ctx, &functions);
 
     // G4 round 37: one initializer function per stored global (see
     // `LoweringContext::lazy_globals`).
@@ -3298,9 +3315,32 @@ pub fn lower_module_with_receivers(
         }
     }
 
-    // Generate dispatch functions for each actor.
-    for (actor_name, handlers) in &ctx.actor_defs {
-        functions.push(generate_actor_dispatch(actor_name, handlers));
+    // Generate dispatch functions for each actor, in name order: `actor_defs`
+    // is a HashMap, and its iteration order made the module's function order
+    // (MIR dump, object layout) differ from one compile to the next.
+    let mut actor_defs: Vec<_> = ctx.actor_defs.iter().collect();
+    actor_defs.sort_by(|a, b| a.0.cmp(b.0));
+    for (actor_name, handlers) in actor_defs {
+        let field_tys = ctx.struct_defs.get(actor_name.as_str()).cloned().unwrap_or_default();
+        let teardown: Vec<(u32, MirType, Option<&'static str>)> = ctx
+            .actor_state_fields
+            .get(actor_name)
+            .map(|fields| {
+                fields
+                    .iter()
+                    .filter_map(|(fname, idx)| {
+                        let ty = field_tys.iter().find(|(n, _)| n == fname)?.1.clone();
+                        state_field_release(&ctx, &ty).map(|rel| (*idx, ty, rel))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut dispatch = generate_actor_dispatch(actor_name, handlers, &teardown);
+        // The teardown's `*_release_if_ne(old, 0)` calls get the same typed
+        // rewrite as every lowered function (a map's str keys, an array's heap
+        // elements); without it a `map<str, _>` field leaked its keys.
+        type_array_releases(&mut dispatch.blocks, &dispatch.locals, &ctx.copy_structs);
+        functions.push(dispatch);
     }
 
     // A `dyn Trait` built from a monomorphized generic instance gets its own
@@ -3310,6 +3350,8 @@ pub fn lower_module_with_receivers(
 
     // Collect monomorphized specializations generated during lowering.
     functions.append(&mut ctx.monomorphized_functions);
+    kryos_errors::stage::report("mir.bodies", t_bodies.elapsed());
+    let t_post = std::time::Instant::now();
 
     // Erase actor VALUE types to i64 across every function. An actor binding is
     // an opaque handle (actor_id); inferred `let c = Counter()` bindings pick up
@@ -3352,6 +3394,7 @@ pub fn lower_module_with_receivers(
     );
 
     rename_builtin_shadows(&mut functions, &ctx.synthesized_eq_helpers);
+    kryos_errors::stage::report("mir.post", t_post.elapsed());
 
     MirModule {
         functions,
@@ -4693,9 +4736,36 @@ fn widen_unsigned_int_args(functions: &mut [MirFunction]) {
 fn keep_closures_passed_to_escaping_params(functions: &mut [MirFunction]) {
     use std::collections::{HashMap, HashSet};
     let is_fn = |t: &MirType| matches!(t, MirType::Function { .. });
+    // v1.5: an `any` parameter is an `i64` in MIR. One that some caller fills
+    // with a function value gets the same escape analysis as a fn-typed one
+    // (`app(id)` with `fn app(f: any)` leaked the env: the caller's Drop was
+    // removed because the slot was not fn-typed).
+    let mut any_slots: HashSet<(String, usize)> = HashSet::new();
+    {
+        let sigs: HashMap<&str, &MirFunction> = functions.iter().map(|f| (f.name.as_str(), f)).collect();
+        for f in functions.iter() {
+            let fn_locals: HashSet<LocalId> = f.locals.iter().filter(|l| is_fn(&l.ty)).map(|l| l.id).collect();
+            for b in &f.blocks {
+                for inst in &b.instructions {
+                    let Instruction::Assign { value: RValue::Call { func, args }, .. } = inst else { continue };
+                    let Some(callee) = sigs.get(func.as_str()) else { continue };
+                    for (ai, a) in args.iter().enumerate() {
+                        if matches!(a, Operand::Local(l) if fn_locals.contains(l))
+                            && callee.params.get(ai).is_some_and(|p| p.ty == MirType::I64)
+                        {
+                            any_slots.insert((func.clone(), ai));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let takes_fn = |f: &MirFunction, pi: usize| {
+        f.params.get(pi).is_some_and(|p| is_fn(&p.ty)) || any_slots.contains(&(f.name.clone(), pi))
+    };
     let params: HashMap<String, Vec<(LocalId, bool)>> = functions
         .iter()
-        .map(|f| (f.name.clone(), f.params.iter().map(|p| (p.local, is_fn(&p.ty))).collect()))
+        .map(|f| (f.name.clone(), f.params.iter().enumerate().map(|(pi, p)| (p.local, takes_fn(f, pi))).collect()))
         .collect();
     // (fn, param index) -> escapes. Seed every fn-typed param as
     // non-escaping, then mark escapes until nothing changes.
@@ -4704,7 +4774,7 @@ fn keep_closures_passed_to_escaping_params(functions: &mut [MirFunction]) {
         let mut changed = false;
         for f in functions.iter() {
             for (pi, p) in f.params.iter().enumerate() {
-                if !is_fn(&p.ty) || escaping.contains(&(f.name.clone(), pi)) {
+                if !takes_fn(f, pi) || escaping.contains(&(f.name.clone(), pi)) {
                     continue;
                 }
                 let id = p.local;
@@ -4891,11 +4961,24 @@ fn keep_closures_passed_to_escaping_params(functions: &mut [MirFunction]) {
             break;
         }
     }
+    // v1.5: the parameter TYPES some function lets escape. A call through a
+    // function value whose declared slot is a function type reaches a callee
+    // whose parameter has that type (a lambda's captures come first, so the
+    // index is not comparable, the type is); when no function lets a parameter
+    // of that type escape, every possible callee borrows the argument and the
+    // caller keeps its Drop (`g(i, |k| k + 1)` leaked one env per call).
+    let escaping_tys: Vec<MirType> = functions
+        .iter()
+        .flat_map(|f| {
+            f.params.iter().enumerate().filter(|(pi, _)| escaping.contains(&(f.name.clone(), *pi))).map(|(_, p)| p.ty.clone())
+        })
+        .collect();
     for f in functions.iter_mut() {
         let fn_locals: HashSet<LocalId> = f.locals.iter().filter(|l| is_fn(&l.ty)).map(|l| l.id).collect();
         if fn_locals.is_empty() {
             continue;
         }
+        let local_ty = |id: LocalId| f.locals.iter().find(|l| l.id == id).map(|l| l.ty.clone());
         let mut keep: HashSet<LocalId> = HashSet::new();
         for b in &f.blocks {
             for inst in &b.instructions {
@@ -4922,12 +5005,24 @@ fn keep_closures_passed_to_escaping_params(functions: &mut [MirFunction]) {
                             }
                         }
                     }
-                    RValue::CallIndirect { args, .. } => {
-                        for a in args {
-                            if let Operand::Local(l) = a {
-                                if fn_locals.contains(l) {
-                                    keep.insert(*l);
-                                }
+                    RValue::CallIndirect { callee, args } => {
+                        let slots = match callee {
+                            Operand::Local(c) => match local_ty(*c) {
+                                Some(MirType::Function { params, .. }) => params,
+                                _ => Vec::new(),
+                            },
+                            _ => Vec::new(),
+                        };
+                        for (ai, a) in args.iter().enumerate() {
+                            let Operand::Local(l) = a else { continue };
+                            if !fn_locals.contains(l) {
+                                continue;
+                            }
+                            let borrowed = slots
+                                .get(ai)
+                                .is_some_and(|t| is_fn(t) && !escaping_tys.contains(t));
+                            if !borrowed {
+                                keep.insert(*l);
                             }
                         }
                     }
@@ -4938,6 +5033,7 @@ fn keep_closures_passed_to_escaping_params(functions: &mut [MirFunction]) {
         if keep.is_empty() {
             continue;
         }
+        f.attributes.kept_fn_locals.extend(keep.iter().map(|l| l.0));
         for b in f.blocks.iter_mut() {
             for inst in b.instructions.iter_mut() {
                 if matches!(inst, Instruction::Drop { local } if keep.contains(local)) {
@@ -5947,6 +6043,20 @@ fn fn_field_read(ctx: &mut LoweringContext, value: &ast::Expr, ty: &MirType) -> 
         && matches!(value, ast::Expr::FieldAccess { .. })
         && !is_variant_expr(ctx, value)
         && !is_tuple_elem_read(ctx, value)
+}
+
+/// How an actor state field's value is released, mirroring the field
+/// overwrite protocol: `Some(Some(f))` calls `f(old, 0)` (str, array, map,
+/// closure), `Some(None)` is a type-directed `DropIfNe` (an owned struct,
+/// enum or tuple), `None` means the field holds no reference.
+fn state_field_release(ctx: &LoweringContext, ty: &MirType) -> Option<Option<&'static str>> {
+    if let Some(f) = release_if_ne_fn(ty) {
+        return Some(Some(f));
+    }
+    if matches!(ty, MirType::Function { .. }) {
+        return Some(Some("kryos_fn_release_if_ne"));
+    }
+    is_owned_value_ty(ctx, ty).then_some(None)
 }
 
 fn release_if_ne_fn(ty: &MirType) -> Option<&'static str> {
@@ -7776,6 +7886,9 @@ const BORROWING_CALL_ARGS: &[&str] = &[
     "print",
     "eprintln",
     "eprint",
+    // `kryos_coop_record` copies the bytes into its order log (v1.5: its
+    // computed argument leaked).
+    "coop_record",
     "contains",
     "substr",
     "char_code",
@@ -8329,11 +8442,18 @@ fn enclosing_stmt_temps(
             // Round 16: an enum a user call returned (`olen(ename(mke(s)))`)
             // too; a user callee borrows it like a struct.
             let struct_temp = is_owned_struct_ty(ctx, &l.ty) || is_owned_enum_ty(ctx, &l.ty);
+            // v1.5 Task 7: a temp the statement-end pass already released (its
+            // statement finished before this exit was lowered: `return Ok(v)`
+            // after `let v = f(i.t + "!")?` in a match arm) is not ours to
+            // release again. `exit_path_drops` is keyed by local, so the `?`'s
+            // `Err` exit drop made the statement-end drop look like another
+            // exit's and the return dropped `i.t` and the argument twice.
             if l.name.is_some()
                 || l.mutable
                 || returned == Some(id.0)
                 || exclude.contains(&id)
                 || chosen.contains(&id)
+                || ctx.dropped_locals.contains(&id.0)
                 || !(struct_temp
                     || matches!(
                         l.ty,
@@ -9053,6 +9173,12 @@ fn drop_unescaped_str_temps_window(
             // treats that value as the escape it is); the temps that built it
             // are cleaned like a field store's.
             | Instruction::ActorStateStore { .. }
+            // v1.5: `let w = W()` spawns the actor in the same statement that
+            // builds its zero state; without this arm the pass gave up and the
+            // array literal of a struct field's zero value (`P { xs: [] }`,
+            // copied into the struct) leaked once per actor. The spawn reads
+            // only the state pointer, never a candidate temp.
+            | Instruction::ActorSpawn { .. }
             | Instruction::Nop
             | Instruction::DebugLine(_) => {}
             _ => return,
@@ -9481,6 +9607,23 @@ fn drop_unescaped_str_temps_window(
                     RValue::CallIndirect { callee, args }
                         if mentions(callee, id) && !args.iter().any(|a| mentions(a, id)) =>
                     {
+                        continue;
+                    }
+                    // An argument of a call through a function value whose
+                    // slot is a function type: dropped here, and
+                    // `keep_closures_passed_to_escaping_params` removes the
+                    // Drop again when some callee of that type may keep it.
+                    RValue::CallIndirect { callee: Operand::Local(c), args }
+                        if *c != id && args.iter().any(|a| mentions(a, id)) =>
+                    {
+                        let typed = ctx.locals.iter().find(|l| l.id == *c).is_some_and(|l| {
+                            matches!(&l.ty, MirType::Function { params, .. }
+                                if args.iter().enumerate().all(|(i, a)| !mentions(a, id)
+                                    || matches!(params.get(i), Some(MirType::Function { .. }))))
+                        });
+                        if !typed {
+                            continue 'cand;
+                        }
                         continue;
                     }
                     RValue::Call { func, args } if args.iter().any(|a| mentions(a, id)) => {
@@ -11034,8 +11177,6 @@ fn type_array_releases(blocks: &mut [BasicBlock], locals: &[MirLocal], copy_stru
                             old,
                             new: new_op,
                             ty,
-                            retained_by_store: false,
-                            via_map: false,
                         };
                     }
                 }
@@ -11064,8 +11205,6 @@ fn type_array_releases(blocks: &mut [BasicBlock], locals: &[MirLocal], copy_stru
                         old,
                         new: new_op,
                         ty,
-                        retained_by_store: false,
-                        via_map: false,
                     };
                     continue;
                 }
@@ -12630,6 +12769,44 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
             if matches!(op, ast::AssignOp::Assign) && same_pure_place(target, value) {
                 return;
             }
+            // v1.5 P1b: `x = mk(i).inner` (a struct / enum field of a call's
+            // result, through any chain of fields) moved the field out of the
+            // temporary and never dropped the temporary, so its shell and other
+            // fields leaked per assignment. `let x = mk(i).inner` is balanced,
+            // and so is a reassign from a bare local, so lower it as
+            // `{ let t = mk(i).inner  x = t }`.
+            if matches!(op, ast::AssignOp::Assign) {
+                if let ast::Expr::Identifier { name, .. } = target {
+                    if visible_local(ctx, name).is_some() && field_of_call_result(value) {
+                        let vty = infer_expr_type(ctx, value);
+                        if is_owned_struct_ty(ctx, &vty) || is_owned_enum_ty(ctx, &vty) {
+                            let tmp = format!("{CALL_FIELD_PREFIX}{}", ctx.next_local);
+                            let stmts = vec![
+                                ast::Stmt::Let {
+                                    name: tmp.clone(),
+                                    mutable: false,
+                                    ty: None,
+                                    value: Some(value.clone()),
+                                    pattern: None,
+                                    span: *span,
+                                },
+                                ast::Stmt::Assign {
+                                    target: target.clone(),
+                                    op: ast::AssignOp::Assign,
+                                    value: ast::Expr::Identifier { name: tmp, span: *span },
+                                    span: *span,
+                                },
+                            ];
+                            let block = ast::Stmt::Expr {
+                                expr: ast::Expr::Block { block: ast::Block { stmts, span: *span }, span: *span },
+                                span: *span,
+                            };
+                            lower_stmt_inner(ctx, &block);
+                            return;
+                        }
+                    }
+                }
+            }
             // Ownership round D (OD-2, OD-4): `x = rhs` / `x op= rhs` where `rhs` itself assigns
             // the plain local `x`. The store read `x`'s old value before `rhs` ran and released it
             // after, but `rhs` had already released it (double free); `x += rhs` read `x` after.
@@ -13046,6 +13223,32 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             }
                         }
                         let val = ctx.alloc_temp(field_ty.clone());
+                        // v1.5 P2 (review I4): `self.xs = push(self.xs, s)` runs
+                        // the push element contract, as the global-store path
+                        // does: the array takes its own reference to `s`. Without
+                        // it the handler's exit drop of a message argument freed
+                        // an element the state still held (a later message, or a
+                        // spawn started by the handler, read freed memory). The
+                        // receiver is skipped when it is the field being stored
+                        // (same handle back, nobody new owns it).
+                        if let RValue::Call { func, args } = &rvalue {
+                            if func == "push"
+                                && args.len() == 2
+                                && (!ctx.user_fn_names.contains("push") || ctx.builtin_fn_names.contains("push"))
+                            {
+                                let self_push = match value {
+                                    ast::Expr::FnCall { args: aargs, .. } => match (target, aargs.first()) {
+                                        (ast::Expr::Identifier { name: t, .. }, Some(ast::Expr::Identifier { name: a, .. })) => t == a,
+                                        (_, Some(first)) => same_field_place(target, first),
+                                        _ => false,
+                                    },
+                                    _ => false,
+                                };
+                                let (func, args) = (func.clone(), args.clone());
+                                let from = if self_push { 1 } else { 0 };
+                                consume_call_args(ctx, val, &func, &args[from..]);
+                            }
+                        }
                         ctx.emit(Instruction::Assign {
                             dest: val,
                             value: rvalue,
@@ -13071,8 +13274,6 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                 old,
                                 new: Operand::Constant(Constant::Int(0)),
                                 ty: field_ty.clone(),
-                                retained_by_store: false,
-                                via_map: false,
                             });
                         }
                         if let Some(rf) = retain_src {
@@ -13401,8 +13602,6 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                         old,
                                         new: new_op,
                                         ty: global_ty.clone(),
-                                        retained_by_store: false,
-                                        via_map: false,
                                     });
                                 }
                                 if let Some(rf) = retain_src {
@@ -14259,8 +14458,13 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                             // call, a lambda, an element read, which the read
                             // itself retains) is the slot's as is -- a retain
                             // there leaked one closure per store.
+                            // A function's NAME (`m[k] = other`) lowers to a fresh
+                            // closure value: the slot's as is (v1.5 Task 7).
+                            let names_fn_item = matches!(value, ast::Expr::Identifier { name, .. }
+                                if find_local_by_name(ctx, name).is_none() && ctx.user_fn_names.contains(name.as_str()));
                             let val_retain = match val_ty {
-                                MirType::Function { .. } => (matches!(value, ast::Expr::Identifier { .. }) || fn_field_val)
+                                MirType::Function { .. } => ((matches!(value, ast::Expr::Identifier { .. }) && !names_fn_item)
+                                    || fn_field_val)
                                     .then_some("kryos_fn_retain"),
                                 _ => retain_for_ty(&val_ty),
                             };
@@ -14560,15 +14764,6 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
                                     old: old_tmp,
                                     new: Operand::Local(new_tmp),
                                     ty: val_ty.clone(),
-                                    // kryos_array_set/kryos_map_insert(_str)
-                                    // unconditionally retain a Struct/Enum
-                                    // 3rd argument on Cranelift only (see
-                                    // the field'''s doc comment) -- this IS
-                                    // that call site. Not for a shareable
-                                    // struct: MIR shares it above and the
-                                    // backend skips that retain.
-                                    retained_by_store: !owned_struct_store,
-                                    via_map: matches!(obj_ty, MirType::Map { .. }),
                                 });
                             }
                         } else if let ast::Expr::Deref { inner, .. } = target {
@@ -17174,6 +17369,13 @@ fn lower_for_range(
     } else {
         MirType::I64
     };
+    // v1.5 Task 7: the bounds' temps (`len(f.xs)`'s `f.xs`) are released at
+    // the end of the `for` statement, after the loop. A frame of their own,
+    // kept for the whole loop, makes a `return` / `?` / `throw` in the body
+    // release them too (it leaked them). `break` leaves through the loop
+    // exit, where the statement end releases them.
+    let bound_frames_len = ctx.stmt_frames.len();
+    ctx.stmt_frames.push((ctx.fn_serial, ctx.current_block.0, ctx.current_instructions.len(), ctx.locals.len()));
     // Lower start and end bounds.
     let start_op = lower_expr_to_operand(ctx, start_expr);
     // Ownership round E (OE-2): the start is read before an end bound that
@@ -17301,6 +17503,7 @@ fn lower_for_range(
     });
     let back_edge = if check_bb.is_some() { body_bb } else { header_bb };
     ctx.finish_block(Terminator::Goto(back_edge), exit_bb);
+    ctx.stmt_frames.truncate(bound_frames_len);
     hide_scope_locals(ctx, for_scope_start);
 }
 
@@ -21520,6 +21723,19 @@ fn lower_match_arms(ctx: &mut LoweringContext, subject: &ast::Expr, arms: &[ast:
                         });
                         if ownable {
                             for (b, t) in binds {
+                                // A struct-pattern field binding (`E.Z(H { s, xs }, k)`)
+                                // already owns the reference its field read took on
+                                // every backend (`own::rvalue_own`); another retain
+                                // leaked one str / array per match (v1.5 Task 5).
+                                let read_owns = ctx.current_instructions.iter().rev().find_map(|i| match i {
+                                    Instruction::Assign { dest, value } if *dest == b => Some(value),
+                                    _ => None,
+                                }).is_some_and(|v| matches!(v, RValue::Field { .. })
+                                    && own::rvalue_own(ctx, v, &t) == own::Own::Owned);
+                                if read_owns {
+                                    ctx.dropped_locals.remove(&b.0);
+                                    continue;
+                                }
                                 if let Some(rf) = retain_for_ty(&t) {
                                     let sink = ctx.alloc_temp(MirType::I64);
                                     ctx.emit(Instruction::Assign {
@@ -21847,6 +22063,14 @@ fn consume_call_args(ctx: &mut LoweringContext, dest: LocalId, func: &str, args:
     // BORROWING_CALL_ARGS is the same conservative, already-audited allowlist
     // `drop_unescaped_str_temps` trusts for the equivalent temp-drop case.
     if BORROWING_CALL_ARGS.contains(&func) {
+        return;
+    }
+    // A pointer view (`arr_to_ptr(xs)`, `str_to_ptr(s)`) reads the buffer of a
+    // named local, which keeps its scope-end drop: the pointer is valid while
+    // the local lives (`Command.run` leaked its argument array per call, v1.5
+    // Task 5). NOT in BORROWING_CALL_ARGS: a temp fed to one stays alive (its
+    // statement-end drop would free the buffer the pointer still addresses).
+    if matches!(func, "arr_to_ptr" | "str_to_ptr") {
         return;
     }
     // A USER function BORROWS a str/array/map argument. The callee records
@@ -27620,6 +27844,31 @@ fn hoist_map_field_store_key(
 /// Prefix of the snapshot locals `eval_order_rewrite` introduces.
 const EVAL_ORDER_PREFIX: &str = "__kry_eo_";
 
+/// Prefix of the local `x = mk(i).inner` is lowered through (see the Assign arm).
+const CALL_FIELD_PREFIX: &str = "__kry_cf_";
+
+/// `mk(i).inner`, `o.f().a.b`, `T::new().x`: a field read whose chain of field
+/// steps ends at a call, so the object read from is a temporary. A `match`,
+/// `if` or block root counts too: `f()?.inner` is a field of the match `?`
+/// lowers to. The rewrite (`let t = value  x = t`) evaluates the value once,
+/// exactly as the plain assignment does, so treating any such root this way
+/// only changes how the temporary is dropped.
+fn field_of_call_result(e: &ast::Expr) -> bool {
+    match e {
+        ast::Expr::FieldAccess { object, .. } => match object.as_ref() {
+            ast::Expr::FnCall { .. }
+            | ast::Expr::MethodCall { .. }
+            | ast::Expr::StaticMethodCall { .. }
+            | ast::Expr::MatchExpr { .. }
+            | ast::Expr::IfExpr { .. }
+            | ast::Expr::Block { .. } => true,
+            ast::Expr::FieldAccess { .. } => field_of_call_result(object),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// Ownership round C (OC-1 / OC-2): an operand that is a plain local is read where it is used, as
 /// `Operand::Local`, so a LATER operand that assigns a variable (`add(x, { x = 5  2 })`,
 /// `Some(v) => f(v, { o = None  0 })`) changed or freed the value the earlier operand names before
@@ -29269,13 +29518,10 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                                     },
                                 });
                             } else {
-                                let retained_by_store = !is_owned_value_ty(ctx, &vty);
                                 ctx.emit(Instruction::DropIfNe {
                                     old,
                                     new: Operand::Constant(Constant::Int(0)),
                                     ty: vty,
-                                    retained_by_store,
-                                    via_map: true,
                                 });
                             }
                             return RValue::Use(Operand::Local(res));
@@ -29306,8 +29552,6 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                                     old,
                                     new: Operand::Constant(Constant::Int(0)),
                                     ty: vty,
-                                    retained_by_store: false,
-                                    via_map: true,
                                 });
                             }
                             return RValue::Use(Operand::Local(res));
@@ -30234,7 +30478,14 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                     // boundary / borrow site).
                     let source_undropped = matches!(&op, Operand::Local(id)
                         if ctx.param_locals.contains(&id.0) || ctx.borrowed_locals.contains(&id.0));
-                    let is_bare_ident = matches!(e, ast::Expr::Identifier { .. }) && !source_undropped;
+                    // v1.5: a bare name of a FUNCTION (`H { f: setz }`) is not an
+                    // alias: it lowers to a fresh closure value the literal takes
+                    // over, like an inline lambda. Retaining it leaked one closure
+                    // block per construction (lk_fn_value_struct_field).
+                    let fn_name_value = matches!(e, ast::Expr::Identifier { name, .. }
+                        if find_local_by_name(ctx, name).is_none() && ctx.user_fn_names.contains(name));
+                    let is_bare_ident =
+                        matches!(e, ast::Expr::Identifier { .. }) && !source_undropped && !fn_name_value;
                     // A param or borrowed name (a read-only capture, a loop
                     // or match binding) is still released by its owner, and
                     // this struct's drop releases a map, closure or tuple
@@ -30509,8 +30760,12 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             // releases. Registering it is the whole rule; every consumer of the
             // read (a call argument, a condition, a `let`, a field store, a
             // short-circuit operand, ...) then follows the call-result path
-            // instead of each needing its own release of the slot.
-            if matches!(object.as_ref(), ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. })
+            // instead of each needing its own release of the slot. A block
+            // value is the same slot (v1.5 P1b: `{ mk(i) }.note` leaked it).
+            if matches!(
+                object.as_ref(),
+                ast::Expr::IfExpr { .. } | ast::Expr::MatchExpr { .. } | ast::Expr::Block { .. }
+            )
                 && is_owned_struct_ty(ctx, &obj_ty)
                 && struct_value_owned(ctx, object)
             {
@@ -34291,8 +34546,14 @@ fn collect_identifiers_block(
 ///   bb_h_N:       arg0 = kryos_actor_recv_i64()  // for each handler param
 ///                 _ = Call("ActorName__handler", [state, arg0, ...])
 ///                 Goto(bb0)
-///   bb_exit:      Return(None)
-fn generate_actor_dispatch(actor_name: &str, handlers: &[(String, usize)]) -> MirFunction {
+///   bb_exit:      release every counted state field, then the state block
+///                 (the mailbox is closed and drained at `main` exit, so no
+///                 handler runs again), Return(None)
+fn generate_actor_dispatch(
+    actor_name: &str,
+    handlers: &[(String, usize)],
+    teardown: &[(u32, MirType, Option<&'static str>)],
+) -> MirFunction {
     let dispatch_name = format!("{actor_name}__dispatch");
 
     let mut locals = Vec::new();
@@ -34349,6 +34610,36 @@ fn generate_actor_dispatch(actor_name: &str, handlers: &[(String, usize)]) -> Mi
     // Discard local for void handler results.
     let discard_local = alloc_local(Some("__discard"), MirType::I64, false);
 
+    // Mailbox closed: the thread holds the state's only reference, and the
+    // fields own their values (the overwrite protocol releases an old value
+    // the same way, with the new value 0). An actor with no state has a null
+    // state block; every release below is a no-op on 0.
+    let mut exit_instructions = Vec::new();
+    for (offset, ty, rel) in teardown {
+        let old_ty = if rel.is_some() { ty.clone() } else { MirType::I64 };
+        let old = alloc_local(Some("__state_old"), old_ty, false);
+        exit_instructions.push(Instruction::ActorStateLoad { dest: old, state_ptr: state_local, field_offset: *offset });
+        match rel {
+            Some(f) => {
+                let sink = alloc_local(None, MirType::I64, false);
+                exit_instructions.push(Instruction::Assign {
+                    dest: sink,
+                    value: RValue::Call {
+                        func: (*f).into(),
+                        args: vec![Operand::Local(old), Operand::Constant(Constant::Int(0))],
+                    },
+                });
+            }
+            None => exit_instructions.push(Instruction::DropIfNe {
+                old,
+                new: Operand::Constant(Constant::Int(0)),
+                ty: ty.clone(),
+            }),
+        }
+    }
+    // The state block itself is released by the runtime once this function
+    // returns (`kryos_actor_spawn`'s thread body).
+
     let mut blocks = Vec::new();
 
     // bb_poll: tag = kryos_actor_recv_i64(); if tag == 0 goto exit else switch
@@ -34397,7 +34688,7 @@ fn generate_actor_dispatch(actor_name: &str, handlers: &[(String, usize)]) -> Mi
     // bb_exit: return
     blocks.push(BasicBlock {
         id: bb_exit,
-        instructions: vec![],
+        instructions: exit_instructions,
         terminator: Terminator::Return(None),
     });
 

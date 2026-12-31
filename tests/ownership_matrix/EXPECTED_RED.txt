@@ -1,2 +1,4 @@
 # Known-red ownership matrix legs: <row> <leg> <class>. Ratchet: entries are only removed.
 # Baseline recorded on f372a8ed (+ memstats exit dump), 2026-12-08. Attribute a row: python tools/ownership_matrix/isolate.py <row> [leg]
+# 2026-12-26: environment, not codegen. Defender ML (Program:Win32/Contebrew.A!ml) quarantines this
+# row's LLVM exe on this machine (exec -> Permission denied); JIT/CL print 1400. Remove once it runs.

@@ -3,8 +3,8 @@
 //
 // The Kryos `--backend wasm` modules import their runtime from the `env`
 // host module (see examples/wasm_web_runner.html for the browser version
-// of this contract). They are NOT WASI modules — `options.wasi` in
-// kryos-codegen-wasm is unimplemented scaffolding — so wasmtime cannot run
+// of this contract). They are NOT WASI modules - `options.wasi` in
+// kryos-codegen-wasm is unimplemented scaffolding - so wasmtime cannot run
 // them ("unknown import: env::kryos_print_i64"). This harness provides the
 // full env import surface in Node: prints go to stdout, browser-only
 // functions (DOM / canvas / alert) are no-ops, and http/fetch return "".
@@ -64,11 +64,93 @@ function readPacked(packed) {
   return readStr(off, len);
 }
 
-function writeStr(s) {
+// ---- Owner ledger (KRYOS_WASM_OWN_LEDGER=1, module built with the same) ----
+// The module reports retains and releases; the host keeps a reference count
+// per handle and, on the last release, releases what the value holds (struct
+// fields and tuple slots by the layout mask the module sent, array elements by
+// the element code). At exit it prints the native `[alloc-stats]` lines.
+// Tables: 1 = strings (packed handle), 2 = arrays / structs / tuples.
+// Slot codes: 0 plain, 1 str, 2 array-table handle (2 bits per slot).
+const LEDGER = process.env.KRYOS_WASM_OWN_LEDGER === "1";
+const LAYOUT_ARRAY = 0, LAYOUT_STRUCT = 1;
+const ledger = {
+  entries: new Map(), // "table:handle" -> { rc, kind, tag, mask }
+  counts: { box: [0, 0], str: [0, 0], arr: [0, 0] }, // [allocs, frees]
+  overfree: 0, // a release or retain of a value already freed
+  untracked: 0, // a release or retain of a heap handle the ledger never saw
+};
+const staticStrs = new Set(); // host-interned strings that are never freed
+
+function ledgerAlloc(table, handle, kind, tag = LAYOUT_ARRAY, mask = 0n) {
+  ledger.entries.set(`${table}:${BigInt(handle)}`, { rc: 1, kind, tag, mask: BigInt(mask) });
+  ledger.counts[kind][0] += 1;
+}
+
+// A string handle the ledger does not count: 0, a literal in the data
+// segment (below the bump base), or a host-interned string.
+function staticStr(h) {
+  const [off] = unpack(h);
+  return h === 0n || off < 1 << 14 || staticStrs.has(h);
+}
+
+function ledgerEntry(table, handle) {
+  const h = BigInt(handle);
+  if (h === 0n || (table === 1 && staticStr(h))) return null;
+  const e = ledger.entries.get(`${table}:${h}`);
+  if (!e) ledger.untracked += 1;
+  return e ?? null;
+}
+
+function ledgerRetain(table, handle) {
+  const e = ledgerEntry(table, handle);
+  if (!e) return;
+  if (e.rc <= 0) ledger.overfree += 1;
+  else e.rc += 1;
+}
+
+function releaseSlot(code, v) {
+  if (code === 1n) ledgerRelease(1, v);
+  else if (code === 2n) ledgerRelease(2, v);
+}
+
+function ledgerRelease(table, handle) {
+  const e = ledgerEntry(table, handle);
+  if (!e) return;
+  if (e.rc <= 0) {
+    ledger.overfree += 1;
+    return;
+  }
+  e.rc -= 1;
+  if (e.rc > 0) return;
+  ledger.counts[e.kind][1] += 1;
+  if (table !== 2) return;
+  const slots = arrays[asNum(handle) - 1];
+  if (e.tag === LAYOUT_ARRAY) {
+    if (e.mask !== 0n) for (const v of slots) releaseSlot(e.mask, v);
+  } else {
+    slots.forEach((v, i) => releaseSlot((e.mask >> BigInt(2 * i)) & 3n, v));
+  }
+}
+
+function ledgerReport() {
+  for (const kind of ["box", "str", "arr"]) {
+    const [a, f] = ledger.counts[kind];
+    process.stderr.write(`[alloc-stats] ${kind} allocs=${a} frees=${f} live=${a - f}\n`);
+  }
+  process.stderr.write(`[alloc-stats] overfree=${ledger.overfree}\n`);
+  process.stderr.write(`[alloc-stats] untracked=${ledger.untracked}\n`);
+}
+
+function writeStr(s, isStatic = false) {
   const enc = new TextEncoder().encode(String(s));
-  const off = bumpAlloc(enc.length);
+  // At least one byte: an empty string must not share its packed handle
+  // with the next allocation (the ledger keys entries by handle).
+  const off = bumpAlloc(Math.max(1, enc.length));
   new Uint8Array(memory.buffer, off, enc.length).set(enc);
-  return pack(off, enc.length);
+  const h = pack(off, enc.length);
+  if (isStatic) staticStrs.add(h);
+  else if (LEDGER) ledgerAlloc(1, h, "str");
+  return h;
 }
 
 const out = (line) => process.stdout.write(line + "\n");
@@ -103,7 +185,7 @@ const env = {
     if (i < 0 || i >= len) return writeStr("");
     const byte = new Uint8Array(memory.buffer)[off + i];
     if (!charHandles.has(byte)) {
-      charHandles.set(byte, writeStr(String.fromCharCode(byte)));
+      charHandles.set(byte, writeStr(String.fromCharCode(byte), true));
     }
     return charHandles.get(byte);
   },
@@ -250,6 +332,24 @@ const env = {
   kryos_canvas_clear: () => {},
   kryos_fetch_text: () => writeStr(""),
   kryos_http_fetch: () => writeStr(""),
+
+  // ---- owner ledger (imported only by a KRYOS_WASM_OWN_LEDGER=1 build) ----
+  kryos_own_retain: (table, handle) => ledgerRetain(table, handle),
+  kryos_own_release: (table, handle) => ledgerRelease(table, handle),
+  kryos_own_release_ne: (table, oldH, newH) => {
+    if (BigInt(oldH) !== BigInt(newH)) ledgerRelease(table, oldH);
+  },
+  // A fresh array / struct / tuple (an `array_new` the module now owns).
+  kryos_own_layout: (handle, tag, mask) => {
+    const key = `2:${BigInt(handle)}`;
+    const e = ledger.entries.get(key);
+    if (e) {
+      e.tag = tag;
+      e.mask = BigInt(mask);
+      return;
+    }
+    ledgerAlloc(2, handle, tag === LAYOUT_STRUCT ? "box" : "arr", tag, mask);
+  },
 };
 
 const bytes = readFileSync(file);
@@ -262,3 +362,6 @@ if (typeof instance.exports.main !== "function") {
   process.exit(1);
 }
 instance.exports.main();
+// Only after a normal return: a trap prints no report, which the memory
+// differential reads as `nostats`, never as a clean run.
+if (LEDGER) ledgerReport();

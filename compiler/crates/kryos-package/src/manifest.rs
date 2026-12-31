@@ -1,7 +1,7 @@
 //! kryos.toml manifest parsing and serialization.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::Path;
 
@@ -13,10 +13,43 @@ pub struct Manifest {
     pub package: PackageInfo,
     #[serde(default)]
     pub dependencies: HashMap<String, DepSpec>,
+    /// `[dependencies.caps]`: the capability ceiling of each named dependency
+    /// (the most authority its code may need). Read and written by
+    /// [`Manifest::from_str`] / [`Manifest::to_toml`], not by serde.
+    #[serde(skip)]
+    pub dependency_caps: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub capabilities: CapabilitiesConfig,
     #[serde(default)]
     pub build: BuildConfig,
+}
+
+/// Remove `[dependencies.caps]` from a parsed kryos.toml and return it. A
+/// `caps` entry with a `path` or `git` key is a dependency named `caps` and
+/// stays. Every ceiling must be a list of strings.
+fn take_dependency_caps(v: &mut toml::Value) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let mut out = BTreeMap::new();
+    let Some(deps) = v.get_mut("dependencies").and_then(|d| d.as_table_mut()) else {
+        return Ok(out);
+    };
+    let is_ceiling_table = deps
+        .get("caps")
+        .and_then(|c| c.as_table())
+        .is_some_and(|t| !t.contains_key("path") && !t.contains_key("git"));
+    if !is_ceiling_table {
+        return Ok(out);
+    }
+    let Some(toml::Value::Table(t)) = deps.remove("caps") else { return Ok(out) };
+    for (name, val) in t {
+        let bad = || format!("kryos.toml: `[dependencies.caps]` entry `{name}` must be a list of capability names, like `{name} = [\"net:http\"]`");
+        let list = val.as_array().ok_or_else(bad)?;
+        let caps = list
+            .iter()
+            .map(|c| c.as_str().map(str::to_string).ok_or_else(bad))
+            .collect::<Result<Vec<String>, String>>()?;
+        out.insert(name, caps);
+    }
+    Ok(out)
 }
 
 /// `[package]` section.
@@ -40,7 +73,7 @@ fn default_edition() -> String {
     "2026".to_string()
 }
 
-/// A dependency specification — either a simple string or an inline table.
+/// A dependency specification - either a simple string or an inline table.
 ///
 /// Simple string form: `"github:kryos-lang/serde@^1.0.0"`
 /// Table form: `{ path = "../local-lib" }` or `{ git = "...", version = "^1.0.0" }`
@@ -186,7 +219,7 @@ pub fn parse_dep_string(s: &str) -> Result<DepSpec, String> {
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     {
-        // Bare registry name (no `@version`) — default to the wildcard
+        // Bare registry name (no `@version`) - default to the wildcard
         // requirement "*" so the resolver picks the latest version.
         let version_req: VersionReq = "*".parse()?;
         Ok(DepSpec::Remote {
@@ -252,7 +285,25 @@ fn default_optimization() -> String {
 impl Manifest {
     /// Parse a `kryos.toml` from a string.
     pub fn from_str(s: &str) -> Result<Self, String> {
-        toml::from_str(s).map_err(|e| format!("failed to parse kryos.toml: {e}"))
+        let mut v: toml::Value =
+            toml::from_str(s).map_err(|e| format!("failed to parse kryos.toml: {e}"))?;
+        let caps = take_dependency_caps(&mut v)?;
+        let mut m: Manifest = v
+            .try_into()
+            .map_err(|e| format!("failed to parse kryos.toml: {e}"))?;
+        m.dependency_caps = caps;
+        Ok(m)
+    }
+
+    /// Problems with `[dependencies.caps]` that the TOML shape cannot show: a
+    /// ceiling for a name `[dependencies]` does not declare (a typo would
+    /// otherwise cap nothing). Capability names are checked by the compiler.
+    pub fn ceiling_errors(&self) -> Vec<String> {
+        self.dependency_caps
+            .keys()
+            .filter(|k| !self.dependencies.contains_key(*k))
+            .map(|k| format!("kryos.toml: `[dependencies.caps]` names `{k}`, which `[dependencies]` does not declare"))
+            .collect()
     }
 
     /// Read and parse a `kryos.toml` from a file path.
@@ -264,7 +315,27 @@ impl Manifest {
 
     /// Serialize back to TOML.
     pub fn to_toml(&self) -> Result<String, String> {
-        toml::to_string_pretty(self).map_err(|e| format!("failed to serialize manifest: {e}"))
+        let err = |e: &dyn fmt::Display| format!("failed to serialize manifest: {e}");
+        let mut v = toml::Value::try_from(self).map_err(|e| err(&e))?;
+        if !self.dependency_caps.is_empty() {
+            let caps: toml::value::Table = self
+                .dependency_caps
+                .iter()
+                .map(|(k, list)| {
+                    let arr = list.iter().cloned().map(toml::Value::String).collect();
+                    (k.clone(), toml::Value::Array(arr))
+                })
+                .collect();
+            if let Some(root) = v.as_table_mut() {
+                let deps = root
+                    .entry("dependencies")
+                    .or_insert_with(|| toml::Value::Table(toml::value::Table::new()));
+                if let Some(t) = deps.as_table_mut() {
+                    t.insert("caps".to_string(), toml::Value::Table(caps));
+                }
+            }
+        }
+        toml::to_string_pretty(&v).map_err(|e| err(&e))
     }
 }
 
@@ -330,5 +401,65 @@ version = "0.1.0"
         assert_eq!(manifest.build.target, "native");
         assert_eq!(manifest.build.optimization, "dev");
         assert_eq!(manifest.package.edition, "2026");
+        assert!(manifest.dependency_caps.is_empty());
+    }
+
+    const WITH_CAPS: &str = r#"
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+textfmt = { path = "vendor/textfmt" }
+http-router = "^1.0.0"
+
+[dependencies.caps]
+textfmt = []
+http-router = ["net:http", "fs:read"]
+"#;
+
+    #[test]
+    fn parse_dependency_caps_table() {
+        let m = Manifest::from_str(WITH_CAPS).unwrap();
+        assert_eq!(m.dependencies.len(), 2, "the caps table is not a dependency");
+        assert_eq!(m.dependency_caps["textfmt"], Vec::<String>::new());
+        assert_eq!(m.dependency_caps["http-router"], vec!["net:http", "fs:read"]);
+        assert!(m.ceiling_errors().is_empty());
+    }
+
+    #[test]
+    fn dependency_caps_survive_to_toml() {
+        let m = Manifest::from_str(WITH_CAPS).unwrap();
+        let back = Manifest::from_str(&m.to_toml().unwrap()).unwrap();
+        assert_eq!(back.dependency_caps, m.dependency_caps);
+        assert_eq!(back.dependencies.len(), 2);
+    }
+
+    #[test]
+    fn dependency_named_caps_stays_a_dependency() {
+        let s = "[package]\nname = \"a\"\nversion = \"0.1.0\"\n\n[dependencies]\ncaps = { path = \"../caps\" }\n";
+        let m = Manifest::from_str(s).unwrap();
+        assert!(matches!(m.dependencies.get("caps"), Some(DepSpec::Path { .. })));
+        assert!(m.dependency_caps.is_empty());
+        let s = "[package]\nname = \"a\"\nversion = \"0.1.0\"\n\n[dependencies]\ncaps = \"^1.0.0\"\n";
+        let m = Manifest::from_str(s).unwrap();
+        assert!(m.dependencies.contains_key("caps"));
+    }
+
+    #[test]
+    fn malformed_dependency_caps_are_errors() {
+        for bad in ["textfmt = \"net\"", "textfmt = [1]", "textfmt = { x = 1 }"] {
+            let s = format!("[package]\nname = \"a\"\nversion = \"0.1.0\"\n\n[dependencies]\ntextfmt = {{ path = \"t\" }}\n\n[dependencies.caps]\n{bad}\n");
+            assert!(Manifest::from_str(&s).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn ceiling_for_undeclared_dependency_is_reported() {
+        let s = "[package]\nname = \"a\"\nversion = \"0.1.0\"\n\n[dependencies.caps]\nleft_pad = []\n";
+        let m = Manifest::from_str(s).unwrap();
+        let errs = m.ceiling_errors();
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("left_pad"), "{errs:?}");
     }
 }

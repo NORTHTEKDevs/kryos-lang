@@ -492,37 +492,6 @@ pub(crate) fn read_response_capped(
     }
 }
 
-#[cfg(test)]
-mod response_cap_tests {
-    use super::*;
-
-    /// An endless response that never allocates more than one chunk itself.
-    struct Endless;
-    impl std::io::Read for Endless {
-        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-            b.fill(b'x');
-            Ok(b.len())
-        }
-    }
-
-    #[test]
-    fn an_endless_response_stops_at_the_cap() {
-        assert!(read_response_capped(&mut Endless, None).is_none());
-    }
-
-    #[test]
-    fn an_endless_response_stops_at_the_deadline() {
-        let d = std::time::Instant::now() - std::time::Duration::from_millis(1);
-        assert!(read_response_capped(&mut Endless, Some(d)).is_none());
-    }
-
-    #[test]
-    fn a_small_response_is_read_whole() {
-        let mut r: &[u8] = b"HTTP/1.1 200 OK\r\n\r\nhi";
-        assert_eq!(read_response_capped(&mut r, None).as_deref(), Some(&b"HTTP/1.1 200 OK\r\n\r\nhi"[..]));
-    }
-}
-
 #[cfg(all(feature = "tls", not(feature = "http2")))]
 fn ensure_crypto_provider() {
     use std::sync::Once;
@@ -1029,4 +998,35 @@ pub extern "C" fn kryos_b64url_to_hex_ks(b64_handle: i64) -> i64 {
         }
     }
     str_to_handle(&hex_encode(&bytes))
+}
+
+#[cfg(test)]
+mod response_cap_tests {
+    use super::*;
+
+    /// An endless response that never allocates more than one chunk itself.
+    struct Endless;
+    impl std::io::Read for Endless {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            b.fill(b'x');
+            Ok(b.len())
+        }
+    }
+
+    #[test]
+    fn an_endless_response_stops_at_the_cap() {
+        assert!(read_response_capped(&mut Endless, None).is_none());
+    }
+
+    #[test]
+    fn an_endless_response_stops_at_the_deadline() {
+        let d = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        assert!(read_response_capped(&mut Endless, Some(d)).is_none());
+    }
+
+    #[test]
+    fn a_small_response_is_read_whole() {
+        let mut r: &[u8] = b"HTTP/1.1 200 OK\r\n\r\nhi";
+        assert_eq!(read_response_capped(&mut r, None).as_deref(), Some(&b"HTTP/1.1 200 OK\r\n\r\nhi"[..]));
+    }
 }

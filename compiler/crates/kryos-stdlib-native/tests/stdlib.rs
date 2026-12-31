@@ -156,3 +156,35 @@ fn test_file_roundtrip() {
     let ret = kryos_file_remove(path.as_ptr(), path.len());
     assert_eq!(ret, 0);
 }
+
+/// Mode 3 is a durable append: it appends like mode 2, and close syncs the
+/// data to the device (an audit log record must survive a power loss).
+#[test]
+fn test_file_durable_append() {
+    let pid = std::process::id();
+    let path_str = format!("kryos_test_durable_{pid}.tmp");
+    let path = path_str.as_bytes();
+    let _ = std::fs::remove_file(&path_str);
+    for chunk in [&b"one\n"[..], &b"two\n"[..]] {
+        let fd = kryos_file_open(path.as_ptr(), path.len(), 3);
+        assert!(fd >= 3, "durable append open returned {fd}");
+        assert_eq!(kryos_file_write(fd, chunk.as_ptr(), chunk.len()), chunk.len() as i64);
+        assert_eq!(kryos_file_close(fd), 0, "the sync on close succeeded");
+    }
+    assert_eq!(std::fs::read_to_string(&path_str).unwrap(), "one\ntwo\n");
+    let _ = std::fs::remove_file(&path_str);
+}
+
+/// A durable open that creates the file syncs its directory (POSIX); the
+/// helper really opens and syncs the parent, so a missing parent is an error
+/// there, and a plain relative name syncs `.`.
+#[test]
+fn test_durable_create_syncs_the_directory() {
+    use kryos_stdlib_native::io::sync_parent_dir;
+    assert!(sync_parent_dir(std::path::Path::new("kryos_test_dirsync.tmp")).is_ok());
+    #[cfg(unix)]
+    assert!(
+        sync_parent_dir(std::path::Path::new("kryos_no_such_dir_xyz/f.log")).is_err(),
+        "the parent directory is opened and synced, not skipped"
+    );
+}

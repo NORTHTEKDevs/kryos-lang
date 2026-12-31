@@ -5,14 +5,21 @@
 // Change kinds:
 //   Added   -- function appears in head but not in base
 //   Removed -- function appears in base but not in head
-//   Widened -- function exists in both; head gained capabilities
-//   Narrowed -- function exists in both; head lost capabilities
+//   Widened -- function exists in both; head holds authority base did not
+//   Narrowed -- function exists in both; head gave up authority
 //
 // Unchanged functions are not emitted.
 //
-// has_dangerous_widening checks whether any Widened change
-// gained a capability from a caller-supplied "dangerous" set
-// (default: ffi, process).
+// Authority is compared with the compiler's capability model, not by name:
+// a base capability COVERS a head capability when they are equal, when the
+// base is `all`, or when the base is the coarse family of a sub-capability
+// (`net` covers `net:http`; `io` and `fs` are the same family and cover
+// `fs:read` / `fs:write`). So `net` -> `net:http` is NARROWED and
+// `net:http` -> `net` is WIDENED.
+//
+// failing_fns lists what the gate rejects: every Widened function and every
+// Added function with capabilities. A non-empty `dangerous` list restricts it
+// to authority overlapping those capabilities.
 // ============================================================
 
 use manifest
@@ -44,47 +51,83 @@ fn find_fn(entries: [FnEntry], name: str) -> i64 {
     return -1
 }
 
-// True if `caps` contains the string `cap`.
+// `io` is the legacy spelling of the coarse filesystem family `fs`.
 @capabilities()
-fn caps_contains(caps: [str], cap: str) -> bool {
+fn canon_cap(c: str) -> str {
+    if c == "io" {
+        return "fs"
+    }
+    return c
+}
+
+// The family of a capability: the part before `:` (`net:http` -> `net`).
+@capabilities()
+fn cap_family(c: str) -> str {
+    let k = canon_cap(c)
+    let mut i = 0
+    while i < len(k) {
+        if substr(k, i, i + 1) == ":" {
+            return substr(k, 0, i)
+        }
+        i = i + 1
+    }
+    return k
+}
+
+// True if holding `outer` grants `inner`.
+@capabilities()
+fn cap_covers(outer: str, inner: str) -> bool {
+    let o = canon_cap(outer)
+    let n = canon_cap(inner)
+    if o == n || o == "all" {
+        return true
+    }
+    return o == cap_family(o) && o == cap_family(n)
+}
+
+// True if some capability in `caps` grants `cap`.
+@capabilities()
+fn caps_cover(caps: [str], cap: str) -> bool {
     for c in caps {
-        if c == cap {
+        if cap_covers(c, cap) {
             return true
         }
     }
     return false
 }
 
-// Capabilities in `head` that are not in `base` (newly gained).
+// Capabilities in `head` that nothing in `base` grants (newly gained).
 @capabilities()
 fn caps_gained(base: [str], head: [str]) -> [str] {
     let mut gained: [str] = []
     for c in head {
-        if !caps_contains(base, c) {
+        if !caps_cover(base, c) {
             gained = push(gained, c)
         }
     }
     return gained
 }
 
-// Capabilities in `base` that are not in `head` (newly lost).
+// Capabilities in `base` that nothing in `head` grants any more (lost).
 @capabilities()
 fn caps_lost(base: [str], head: [str]) -> [str] {
     let mut lost: [str] = []
     for c in base {
-        if !caps_contains(head, c) {
+        if !caps_cover(head, c) {
             lost = push(lost, c)
         }
     }
     return lost
 }
 
-// True if any element of `a` appears in `b`.
+// True if any capability in `a` overlaps one in `b` (either grants the other).
 @capabilities()
-fn intersects(a: [str], b: [str]) -> bool {
-    for c in a {
-        if caps_contains(b, c) {
-            return true
+fn overlaps(a: [str], b: [str]) -> bool {
+    for x in a {
+        for y in b {
+            if cap_covers(x, y) || cap_covers(y, x) {
+                return true
+            }
         }
     }
     return false
@@ -150,37 +193,41 @@ fn diff_entries(base: [FnEntry], head: [FnEntry]) -> [FnChange] {
     return changes
 }
 
-// True if any Widened change gained a capability from `dangerous`.
+// The authority a change adds: gained caps of a Widened change, every cap of
+// an Added one, nothing otherwise.
 @capabilities()
-fn has_dangerous_widening(changes: [FnChange], dangerous: [str]) -> bool {
-    for ch in changes {
-        match ch.kind {
-            ChangeKind::Widened => {
-                let gained = caps_gained(ch.base_caps, ch.head_caps)
-                if intersects(gained, dangerous) {
-                    return true
-                }
-            },
-            _ => {}
-        }
+fn added_authority(ch: FnChange) -> [str] {
+    match ch.kind {
+        ChangeKind::Widened => {
+            return caps_gained(ch.base_caps, ch.head_caps)
+        },
+        ChangeKind::Added => {
+            return ch.head_caps
+        },
+        _ => {}
     }
-    return false
+    let none_added: [str] = []
+    return none_added
 }
 
-// Collect the names of all Widened functions that gained a dangerous cap.
+// Names of the functions the gate rejects. An empty `dangerous` list means
+// any added authority fails; otherwise only authority overlapping it does.
 @capabilities()
-fn dangerous_widened_fns(changes: [FnChange], dangerous: [str]) -> [str] {
+fn failing_fns(changes: [FnChange], dangerous: [str]) -> [str] {
     let mut fns: [str] = []
     for ch in changes {
-        match ch.kind {
-            ChangeKind::Widened => {
-                let gained = caps_gained(ch.base_caps, ch.head_caps)
-                if intersects(gained, dangerous) {
-                    fns = push(fns, ch.fn_name)
-                }
-            },
-            _ => {}
+        let added = added_authority(ch)
+        if len(added) > 0 {
+            if len(dangerous) == 0 || overlaps(added, dangerous) {
+                fns = push(fns, ch.fn_name)
+            }
         }
     }
     return fns
+}
+
+// True if any change adds authority overlapping `dangerous` (see failing_fns).
+@capabilities()
+fn has_dangerous_widening(changes: [FnChange], dangerous: [str]) -> bool {
+    return len(failing_fns(changes, dangerous)) > 0
 }

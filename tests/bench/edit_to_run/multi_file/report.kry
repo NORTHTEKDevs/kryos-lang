@@ -1,0 +1,22 @@
+// Renders a table; imports two sibling user modules.
+
+use text::{cell, num_cell, banner}
+use stats::{total, largest}
+use std::json::{parse, to_int, get}
+
+fn row(name: str, n: i64) -> str {
+    return cell(name, 10) + num_cell(n, 6)
+}
+
+fn summary(xs: [i64]) -> str {
+    return row("total", total(xs)) + "\n" + row("largest", largest(xs))
+}
+
+fn render(title: str, xs: [i64]) -> str {
+    return banner(title) + "\n" + summary(xs)
+}
+
+fn json_bonus() -> i64 {
+    let doc = parse("{{\"bonus\": 41}}")
+    return to_int(get(doc, "bonus")) + 1
+}

@@ -6,6 +6,365 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-31
+
+1.5.0 is the next-generation ownership, tooling and supply-chain release. The
+compiler's ownership passes run as one pass, and every compile ends with a
+static ownership check of its final MIR, so a definite unbalanced path is a
+compiler error instead of a leak at run time. A warm compile session
+(`kryos watch`, the language server) reuses parsing, lowering and machine
+code with output identical to a cold compile. On the supply-chain side,
+`[dependencies.caps]` caps what each dependency may do, and
+`kryos manifest --inferred` plus `kryos manifest-diff` turn every
+capability, gated call site and public signature into a reviewable,
+failing-on-gain PR diff. A pre-release security pass closed the trusted-stdlib
+layout, the build cache key, the manifest's fail-open cases and the tool
+broker's audit-log durability. Known issues are listed at the end of this
+section.
+
+### Added
+
+- `KRYOS_TIME_STAGES=1` makes `kryos check` / `run` / `build` print the
+  wall time of every compiler stage (`kryos-time: <stage> <ms>ms`) on
+  stderr; nothing is printed when it is unset.
+  `tools/bench/edit_to_run.sh` measures the edit-to-run loop with it, and
+  `docs/benchmarks/edit-to-run.md` publishes the baseline.
+- `kryos watch`, `kryos check --watch` and the language server keep a warm
+  compile session: a module whose text has not changed since the last
+  compile is not lexed or parsed again. Every check still runs over the
+  whole program, and the output is identical to a cold compile (pinned by
+  a differential test). An edit to an import-heavy file re-checks about
+  20% faster; `docs/benchmarks/edit-to-run.md` has the numbers.
+- The warm session also reuses lowering and machine code. Lowered
+  declarations are replayed for the longest unchanged prefix of the
+  program, in lowering order (imported modules first, the edited root
+  file last), with the lowering state restored exactly as a cold compile
+  leaves it. Each function's Cranelift machine code is reused when a
+  SHA-256 of its final IR and the target matches. Warm output equals cold
+  output: the same MIR, diagnostics, ownership and capability results, and
+  byte-identical objects (`tests/warm_corpus_gate.sh`, run over the whole
+  corpus). Warm compile-to-object of `stdlib_heavy` drops from 105-115 ms
+  to 57-64 ms, and the new six-module fixture
+  `tests/bench/edit_to_run/multi_file/` drops from 146-157 ms cold to
+  72-82 ms warm.
+- Every compile, cold or warm, now reads and parses each imported module
+  once. The import passes used to read each module up to three times.
+- Dependency capability ceilings: `[dependencies.caps]` in `kryos.toml`
+  (`textfmt = []`, `http-router = ["net:http"]`) holds every function,
+  method, actor handler, closure and initializer in that dependency's files
+  to the listed capabilities, annotated or not, in every capability mode.
+  Code that needs more is the new error E0510 in `check`, `build` and `run`,
+  with a note naming the dependency file and line. The ceiling follows the
+  import graph: a package reached only through a capped dependency inherits
+  its ceiling (``dependency `evil`, imported through `dep` ``), its
+  top-level initializers included, and a second `@capabilities` annotation
+  cannot widen a function past it. A malformed ceiling (an unknown or
+  non-lowercase name, a non-array value, a package neither declared nor
+  installed, a top-level `[caps]` table, an unparseable manifest) is a
+  `kryos.toml` error. `docs/10-capabilities.md` ("Dependency ceilings");
+  demo `examples/demos/supply-chain/`; gate `tests/dep_ceiling_gate.sh`.
+- `kryos manifest --caps --inferred` type-checks each file and lists every
+  function, impl method, trait default method (`Trait::m`), actor handler
+  (`Actor::h`) and the file's top-level initializers (`<init>`) with the
+  capabilities the checker infers, unannotated ones included; a file that
+  does not check is an error. Each entry also lists its sinks: every
+  capability-gated builtin or extern call, and every call into (or value use
+  of) a function from another file - stdlib, dependency or another module -
+  that exercises authority, with the callee, the capabilities it needs
+  (`requires`), a literal first argument, and its line and column. Every
+  `@cfg` profile is covered (debug and release on Linux, Windows and macOS).
+  The file gets a `public` map of `pub` signatures, the manifest an
+  `"inferred": true` marker, and a directory manifest root-relative sources.
+  The schema stays `kryos-manifest-v1`, and `kryos-capdiff` reads it
+  unchanged.
+- `kryos manifest-diff BASE HEAD [--format markdown|json]`: a PR-ready
+  semantic diff of two manifests (Capabilities, Sinks and Public API tables).
+  It exits 1 when a function's set widens (a coarse capability covers its
+  sub-capabilities, as in the checker), a new function holds capabilities, or
+  a function gains a sink, such as a second `env_get` of a different variable
+  under the same `process` set, or a call that now requires more authority.
+  It exits 2 on bad input, including an inferred manifest compared with a
+  plain one. Demo 1 shows
+  textfmt 1.1's new `env_get("AWS_SECRET_ACCESS_KEY")` and `http_post`
+  sinks; `tests/manifest_diff_gate.sh` pins them.
+- `kryos check`, `build` and `run` take `--message-format=json` (or
+  `--json`): diagnostics go to stdout as one JSON object per line (schema 1:
+  `code`, `level`, `message`, `rule`, `explain`, `span`, `labels`, `notes`,
+  `inferred_caps`, `missing_caps`, `suggested_fixes`), then a summary line.
+  A capability error names the set the enclosing function must declare and
+  carries an edit that adds or rewrites its `@capabilities(..)`; a
+  `did you mean` note becomes a replacement edit. Exit codes and the human
+  output are unchanged. Schema in `docs/commands.md` ("Machine-readable
+  diagnostics"); gate `tests/json_diagnostics_gate.sh`.
+- Memory differential testing (`tests/fuzz/run_memdiff.py`, gate
+  `tests/mem_diff_gate.sh`): a generated or given program runs on the
+  Cranelift JIT, Cranelift AOT, LLVM AOT and (for the Wasm subset) Wasm, and
+  the legs must agree on stdout, exit code and the blocks still alive at exit
+  (`KRYOS_MEMSTATS`, `KRYOS_ALLOC_STATS`), with no over-free under
+  `KRYOS_FREE_DIAG`. `tests/fuzz/shrink.py --memdiff` reduces a finding while
+  its verdict holds; `gen_fuzz.py --subset wasm` generates Wasm-subset
+  programs.
+- Wasm owner ledger (opt-in, `KRYOS_WASM_OWN_LEDGER=1` at build and run): the
+  module reports retains, releases and struct / array / tuple layouts to the
+  JS host, which keeps a refcount per handle and prints the same
+  `[alloc-stats]` lines as native, plus `overfree=` and `untracked=`. Maps,
+  enums (including `Option` / `Result`), closures, `dyn` and `shared` values
+  are a compile error in ledger mode. Off by default; a normal Wasm build is
+  unchanged (`docs/wasm-contract.md`).
+
+### Changed
+
+- `kryos-capdiff` fails (exit 1) on any authority a function gains, a
+  WIDENED function or an ADDED one with capabilities, instead of only on
+  `ffi` / `process`; `--dangerous a,b` restricts it to those. Capabilities
+  compare by the compiler's model (`net` covers `net:http`, `io` = `fs`,
+  `all` covers everything), so `net` -> `net:http` is NARROWED.
+- Under `KRYOS_FREE_DIAG` or `KRYOS_ALLOC_STATS` the runtime tracks live
+  `alloc()` blocks: a second `free_bytes` of one is counted (the raw `live`
+  goes negative) and reported as `raw DOUBLE-FREE` instead of being handed to
+  the allocator, which corrupted the heap and killed the process before any
+  report printed. Runs without those variables are unchanged.
+
+- `kryos run`, `build`, `test` and the other compiling commands now run an
+  ownership verifier on the final MIR before code generation
+  (`docs/mir-ownership-spec.md`). When it proves, on every path, that a
+  function releases a `str`, array, map or closure value twice, releases one
+  it does not own, uses one after releasing it, or returns while still holding
+  a reference to one, the compile fails with `internal compiler error:
+  ownership: ...`; that is a compiler bug to report, not an error in the
+  program. It does not yet check struct, enum, tuple, `dyn` or `shared` values,
+  parameter reference counts, a mistake that exists on only one path into a
+  join, or the exception exits of calls outside a `try` (the runtime memory
+  gates still cover those). `KRYOS_VERIFY_OWNERSHIP=report` prints the findings
+  and continues; `KRYOS_VERIFY_OWNERSHIP=off` skips the check and is meant only
+  for bisecting a compiler change. `kryos check` does not run it. The language
+  and its value semantics are unchanged.
+- The compiler's ownership passes run as one pass (`kryos_mir::ownership`),
+  with one shared operand walker. The generated MIR is unchanged.
+- Container stores take their reference through explicit MIR on every
+  backend; the backends no longer add a hidden retain on array and map stores.
+- `ecosystem/kryos-tool-broker` 0.2.0 (breaking): the broker now stores each
+  identity's delegated grant and its parent, and checks the whole chain on
+  every dispatch and delegation. A caller names an identity and can no longer
+  supply a grant (`dispatch(b, agent_grant, ..)` and `broker_new` are removed;
+  open a broker with `broker_open`). Delegation that exceeds the parent's
+  stored grant is refused; narrowing is explicit (`DelegateMode.Narrow`) and
+  reported as `narrowed`. `attenuate_clamp`, which narrowed silently, is
+  removed. Identities and tool names are never reissued, revocation covers
+  the whole subtree, and unknown identities, unknown capabilities, cycles and
+  revoked chains fail closed. Every decision is written ahead of its effect to
+  a persistent hash-chained log with Ed25519-signed checkpoints; the broker
+  refuses (and keeps refusing) when a record cannot be written. Reopening a
+  log replays it, so identities, revocations and tool names survive a restart
+  (a replayed tool is unbound until the host registers it again with the same
+  capabilities). A log that ends in unsigned records is not continued, since
+  the next checkpoint would sign whatever was appended; `broker_open_adopt`
+  continues one whose tail the caller has checked, naming the exact count.
+  Printing a broker redacts its signing key.
+  `verify_log.kry` checks a log against a pinned public key; the README says
+  what that proves and what it does not (an unsigned tail can be cut or
+  extended, a cut back to a checkpoint needs an outside record count).
+  Capability matching follows the compiler's hierarchy (`io` covers
+  `fs:read`); `tests/broker_caps_parity_gate.sh` checks it against
+  `kryos check --strict-capabilities`, and `tests/broker_gate.sh` checks that
+  every broker test actually ran.
+
+### Fixed
+
+- Security: the stdlib that is exempt from the raw-memory gate now comes
+  only from toolchain-owned locations: `KRYOS_TRUSTED_STDLIB_DIR` when set,
+  `stdlib/` beside the binary or one level up, or the `stdlib/` of the
+  source checkout the binary was built from (exactly that directory, while
+  the checkout exists and the running binary lies inside it: the path is
+  the build machine's, so a release binary never trusts whatever sits at
+  that path on a user's machine). Before, a binary run outside those
+  layouts (for example one installed with `cargo install`) fell back to any
+  `stdlib/` folder above the importing file, or to `KRYOS_STDLIB_DIR`, so a
+  project or dependency laid out under such a folder exempted its own
+  raw-memory code. With no trusted location nothing is exempt;
+  `KRYOS_STDLIB_DIR` still chooses where `use std::..` is read from. A path
+  that does not resolve is never judged inside the trusted directory, and
+  dependency ceilings (`[dependencies.caps]`) exempt only the trusted
+  stdlib: a global initializer in a module read from `KRYOS_STDLIB_DIR`
+  escaped its importing dependency's ceiling.
+- Security: `kryos_driver::pipeline::check_source` (a public API) kept the
+  stdlib-trust marks of the previous compile on the same thread, so a user
+  function named like a stdlib function an earlier compile imported (for
+  example `unwrap`) skipped the `any`-slot checks. It now resets them first,
+  like every other entry point.
+- Security: the on-disk build cache (`KRYOS_CACHE=1`) keyed entries on
+  64-bit `DefaultHasher` hashes, and each imported module entered the key as
+  a 64-bit hash of its text, so a crafted module could in principle collide
+  with another build's inputs. Both are SHA-256 now (the toolchain's own
+  implementation in `kryos-package`, no new dependency), and entries live
+  in a per-format directory (`build/v3/`), so every entry an older version
+  wrote is ignored. The warm in-memory parse and lowering caches compare the
+  full text and state and never used a hash. The key now also covers the
+  trusted stdlib directory and the runtime libraries an executable links
+  (path, size and modification time), and with no per-user cache location
+  there is no cache: the `./.kryos-cache` fallback, a directory a project
+  could ship with artifacts in it, is gone.
+- Security: `kryos manifest --inferred` and `kryos manifest-diff` failed
+  open in six ways, now closed. A raw pointer cast (`n as *u8`) is listed
+  as an `ffi` sink (callee `as *T`). A gated call no declaration's range
+  holds is kept under a `<module>` entry instead of being dropped. A call's
+  arguments are recorded as their source text (`arg_expr`, whitespace runs
+  outside string literals collapsed) unless its only argument is a string
+  literal, and when a call keeps its callee and literal first argument but
+  that text changes, the diff reports the sink CHANGED and fails. The text
+  is compared as text: two spellings of one value differ, and one value
+  reached by a renamed helper compares equal. A file that
+  fails the inferred capability check (in any build profile that
+  type-checks) gets no manifest: the command exits non-zero. A program
+  function named like a builtin is reported by its own name marked
+  `(program fn)`, never the internal `__kry_shadow_` one and never as the
+  builtin, and two declarations reported under one name are merged, never
+  one dropped. An actor declared without `pub` is no longer listed as
+  public API.
+- The tool broker (`ecosystem/kryos-tool-broker`) now syncs each audit
+  record to the device before the decision takes effect, so a power loss
+  can no longer lose the record of a decision that ran. It appends with the
+  new `std::fs::append_file_sync(path, data) -> i64` (0 when written and
+  synced, -1 otherwise; it never throws), backed by a durable append mode
+  (3) of the native `kryos_file_open`; when that call creates the file it
+  also syncs the directory entry (Unix). The package's tests name their logs
+  with a per-run tag (`KRYOS_BROKER_TEST_TAG`, the gate's PID), so
+  concurrent runs no longer share or delete each other's logs.
+- Security: `cargo audit` reported 18 RustSec advisories against
+  `compiler/Cargo.lock`, all present on `master` already. They are
+  cleared by updating the affected crates within their semver ranges
+  (`h2`, `rustls-webpki`, `quinn-proto`, `url`, `tokio`, `crossbeam-epoch`
+  and others) and by moving `rusqlite` from 0.31 to 0.44, whose bundled
+  SQLite carries the fix for its advisory. `cargo audit` now exits 0; the
+  one remaining warning is `rustls-pemfile` being unmaintained.
+- `cargo clippy --workspace -- -D warnings` failed on
+  `items_after_test_module` in `kryos-stdlib-native`'s `bindings.rs`. The
+  test module is now at the end of the file.
+- `tests/fixtures_tracked_gate.sh` reported the broker package's fixtures
+  as missing on Windows CI, because it resolved them from the repository
+  root instead of the package directory the gate script works in. A
+  fixture path is now accepted relative to the root or to any
+  `$ROOT/<dir>` the script names.
+- Two cold builds of the same file could produce different objects or
+  diagnostics. Four sources were found: the declaration order of
+  struct/enum drop helpers, the order of borrow stack slots, the tie-break
+  between equally close "did you mean" suggestions, and the start node of
+  struct-cycle detection, which changed which cycle the error named.
+  Each now follows declaration or numeric order, pinned by a regression
+  test.
+- `kryos watch` noticed creating a file at a path a failed `use` had looked
+  for only after a successful compile. It now notices after a failed one
+  too. A panic inside a warm compile can no longer leave the session's parse
+  cache installed for the next compile on that thread. The parse cache
+  compares a module's whole text instead of a 64-bit hash.
+- `kryos watch --run check` checked in the permissive capability mode, so
+  an unannotated `main` reading the environment passed there while
+  `kryos check` rejected it; it now uses the default `inferred` mode.
+  `kryos watch` and `kryos check --watch` re-run when any module the file
+  imports changes (they polled only the root file), and a watched program
+  that exits non-zero no longer ends the watcher.
+- The language server did not resolve imports, so any file with a `use`
+  (the stdlib's included) showed a false "undefined" error, and it checked
+  capabilities in the permissive mode. It now runs the same front end as
+  `kryos check`: imports resolved against the file's own directory, the
+  default `inferred` capability mode, and an unsaved buffer checked as
+  typed. Percent-escaped file URIs (spaces, non-ASCII paths) are decoded.
+- A program with several actors compiled to a different function order
+  (MIR dump, object layout) from one compile to the next; the actor
+  dispatch functions are now emitted in name order.
+- An actor handler that pushed a message argument into its state
+  (`self.lines = push(self.lines, s)`, or `lines = push(lines, s)`) stored it
+  without the array taking its own reference, and the handler's exit released
+  the argument: a later message, or a `spawn` the handler started, read freed
+  memory (an empty or garbage string), on every native backend. The pushed
+  element now takes the array's reference, as it does for a module-level
+  global (`tools/ownership_matrix/extra/uaf_actor_state_push_param.kry`).
+- `kryos test <directory>` skipped a test file that failed to compile without
+  a word: its tests never ran, the summary counted only the other files, and
+  the run exited 0. Such a file is now reported as a failed entry
+  (`<file> (does not compile)`) with its diagnostics, also under `--filter`.
+  A file test that is meant not to compile (`// expect-error:`) is unchanged.
+- `x = f().field` (and `x = f().a.b`, `x = f().m().field`), assigning a struct
+  or enum field read from a call result to an existing variable, leaked the
+  call's result on every backend, and in the tool broker led to a double free.
+  The result is now bound to a temporary that is released after the read
+  (`tools/ownership_matrix/extra/lk_call_field_reassign.kry`). The same applies
+  to a field of a `?` result (`x = f()?.inner`), which leaked two allocations
+  per assignment.
+- A field read from a block whose value is a fresh struct (`{ mk(i) }.note`,
+  also inside a call argument or a `let`) never released the block's value, so
+  the whole struct leaked per read on every backend. It is now released like a
+  field read from an `if` / `match` value
+  (`tools/ownership_matrix/extra/lk_block_field_temp.kry`).
+- Every actor leaked its state at `main` exit on every backend: the state
+  block and every string, array, map, closure and struct its fields held
+  stayed alive after the runtime closed and joined the actor, although actor
+  memory is documented as reclaimed there. The dispatch loop now releases its
+  fields when the mailbox closes, and the runtime frees the state block once
+  the loop returns. Actor lifetime is unchanged: an actor still lives until
+  `main` returns (`tools/ownership_matrix/extra/lk_actor_teardown.kry`; found
+  by the new memory differential fuzzer, which saw one leaked block in every
+  `tests/fuzz/gen_grammar.py` program).
+- `tests/fuzz/gen_grammar.py` emitted two shapes the type checker rejects (a
+  generic impl method with a concrete receiver, and a tuple or-pattern), so
+  every generated program failed to compile and the grammar fuzz gate
+  compared nothing. Both are fixed, and `tests/fuzz/run_memdiff.py` reports a
+  program that does not type-check as a failure instead of skipping it.
+
+- `let v = f(i.t + "!")?` inside a match arm, followed by a `return` in the
+  same arm, released the field read `i.t` and the temporary argument twice
+  when `f` returned `Ok` (a double free on every backend; pinned by
+  `tests/zero_holes/v15_q_arm_ok_path.kry`). The ownership check found it.
+- Five leaks the ownership check found once it ran on every program:
+  - A `return` (or `?`, `throw`) inside `for i in range(0, len(f.xs))`
+    leaked the bound's field read `f.xs`, and with it the array and its
+    elements (`v15_for_range_early_return.kry`; the self-host compiler's
+    lookup helpers all had this shape).
+  - Storing a function by name into a map or array slot (`m["k"] = other`)
+    leaked one closure per store (`v15_fn_name_container_store.kry`).
+  - A closure literal passed as an argument of a call through a function
+    value (`g(i, |k| k + 1)`) leaked its environment on every call
+    (`tests/zero_holes/v15_closure_arg_indirect.kry`). The caller now
+    releases it unless some function lets a parameter of that function type
+    escape (`v15_closure_arg_kept.kry` pins the escaping side).
+  - A function value passed to an `any` parameter (`app(id)` with
+    `fn app(f: any)`) was never released (`v15_fn_into_any_param.kry`).
+  - `coop_record(tag + "=" + ..)` leaked its computed argument
+    (`v15_coop_record_temp.kry`).
+- The ownership check no longer stops a valid program that calls a
+  throwing function before a `try` (`tests/smoke/test_stdlib_gap_fills.kry`):
+  it now knows the backends check for an exception after such a call, so
+  only the call right before a `try`'s check can have thrown
+  (`v15_try_after_unchecked_call.kry`). The Cranelift and LLVM backends and
+  the check now read one list of those calls.
+- Known, not fixed: a closure passed through a function-typed parameter to
+  a function that stores it still leaks one reference
+  (`tests/known_failures/v15_kept_closure_leak.kry`). The ownership check
+  does not stop such programs.
+
+### Known issues (1.5.0)
+
+- One leak is open: a closure passed through a function-typed parameter to
+  a function that stores it keeps one reference
+  (`tests/known_failures/v15_kept_closure_leak.kry`).
+- Two behaviours stay by design (`tests/known_failures/`): structural `==` /
+  `to_string` of a 1,000,000-deep recursive enum stops at the stack guard
+  (fail-closed, `kryos explain E0401`; fine at 100,000), and an actor lives
+  until `main` returns.
+- `kryos manifest-diff` against a base manifest made by an earlier version
+  reports each multi-argument or dynamic sink as CHANGED once (it now
+  records argument text the old manifest lacks) and exits 1: regenerate the
+  base with 1.5.0. This fails closed.
+- A binary that runs from neither a release layout (`stdlib/` beside it or
+  one level up) nor its own source checkout (for example one built with a
+  `CARGO_TARGET_DIR` outside the checkout, or `cargo install --path`) has
+  no trusted stdlib, so the stdlib's raw-memory modules fail the `ffi` gate.
+  Set `KRYOS_TRUSTED_STDLIB_DIR` to the toolchain's `stdlib/` for that
+  setup. This fails closed.
+- Sink argument text in a manifest is compared as text: two spellings of
+  one value differ, and a renamed helper that returns a different value
+  compares equal.
+
 ## [1.4.1] - 2026-12-25
 
 1.4.1 fixes every known issue of the 1.4.0 public preview: the silent wrong

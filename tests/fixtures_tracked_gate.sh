@@ -48,14 +48,22 @@ for extra in ('tools/loop/escape_status.sh', 'tools/loop/check-docs-truth.sh',
 # and a naive match pulled the tests/... suffix out of the middle of it
 # and reported a real, tracked file as absent. Require a non-path char before it.
 pat = re.compile(r'(?<![A-Za-z0-9_./-])(tests/[A-Za-z0-9_./-]+\.(?:kry|lisp|csv|log))')
-refs = set()
+# A gate that cds into a package directory (`cd "$ROOT/<dir>"`, or
+# `PKG="$ROOT/<dir>"` then `cd "$PKG"`) names its fixtures relative to it
+# (broker_gate.sh builds tests/log_driver.kry inside ecosystem/kryos-tool-broker),
+# so each reference is also resolved against every existing directory the
+# script names under $ROOT. A file found under none of them is still a FAIL.
+root_dir_pat = re.compile(r'\$ROOT/([A-Za-z0-9_.-][A-Za-z0-9_./-]*)')
+refs = {}
 for s in scripts:
     try:
         txt = open(s, encoding='utf-8', errors='replace').read()
     except OSError:
         continue
+    bases = [''] + sorted({d.rstrip('/') + '/' for d in root_dir_pat.findall(txt)
+                           if os.path.isdir(d.rstrip('/'))})
     for m in pat.findall(txt):
-        refs.add(m.replace('\\', '/'))
+        refs.setdefault(m.replace('\\', '/'), set()).update(bases)
 
 # escape_status.sh names its corpus as bare stems in a table; resolve those too.
 # Row ids are not all numeric (`slot01`, `r3-01`), so any id is accepted.
@@ -63,7 +71,7 @@ esc = 'tools/loop/escape_status.sh'
 if os.path.exists(esc):
     txt = open(esc, encoding='utf-8', errors='replace').read()
     for stem in re.findall(r'^\s*[A-Za-z0-9-]+\|([A-Za-z0-9_]+)\s*$', txt, re.M):
-        refs.add('tests/security/%s.kry' % stem)
+        refs.setdefault('tests/security/%s.kry' % stem, set()).add('')
 
 if not refs:
     print('fixtures-tracked: SKIP (no fixture references found)')
@@ -74,9 +82,11 @@ tracked = set(subprocess.run(['git', 'ls-files'], capture_output=True, text=True
 
 missing_untracked, missing_absent = [], []
 for r in sorted(refs):
-    if r in tracked:
+    candidates = [b + r for b in sorted(refs[r])]
+    if any(c in tracked for c in candidates):
         continue
-    (missing_untracked if os.path.exists(r) else missing_absent).append(r)
+    (missing_untracked if any(os.path.exists(c) for c in candidates)
+     else missing_absent).append(r)
 
 print('  fixtures referenced by gates : %d' % len(refs))
 print('  tracked                      : %d' % (len(refs) - len(missing_untracked) - len(missing_absent)))

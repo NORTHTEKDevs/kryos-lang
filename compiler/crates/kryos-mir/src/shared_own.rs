@@ -565,185 +565,75 @@ fn json_handle_locals(
     facts
 }
 
-/// Every use of a handle local by `inst`, one entry per operand position.
+/// Every use of a handle local by `inst`, one entry per operand position
+/// (`ownership::for_each_use` walks the positions; this is what each one does
+/// to a `shared` handle).
 fn inst_uses(
     inst: &Instruction,
     ids: &HashSet<u32>,
     callees: &Callees,
     fn_locals: &HashMap<u32, Sig>,
 ) -> Vec<(u32, Use)> {
+    use crate::ownership::Pos;
     let mut out: Vec<(u32, Use)> = Vec::new();
-    let mut push = |op: &Operand, k: Use| {
-        if let Some(l) = handle(ids, op) {
-            out.push((l, k));
+    crate::ownership::for_each_use(inst, &mut |l, pos| {
+        if !ids.contains(&l) {
+            return;
         }
-    };
-    match inst {
-        Instruction::Assign { value, .. } => match value {
-            RValue::Use(op) => push(op, Use::Copy),
-            RValue::Call { func, args }
+        let k = match pos {
+            Pos::Copy => Use::Copy,
+            // A `json_*` reader lends its node argument; nothing else it is
+            // given is a handle.
+            Pos::CallArg { func, index }
                 if matches!(json_kind(func, callees), JsonFn::Reader | JsonFn::ChildRead) =>
             {
-                // A `json_*` reader lends its node argument; nothing else it
-                // is given is a handle.
-                for (i, a) in args.iter().enumerate() {
-                    push(a, if i == 0 { Use::Borrow } else { Use::Own });
-                }
+                if index == 0 { Use::Borrow } else { Use::Own }
             }
-            RValue::Call { func, args } => {
-                // A user function BORROWS its handle parameters (a callee that
-                // keeps one takes its own reference). Anything else (`push`, the
-                // map / array stores, an unknown builtin, a parameter typed as
-                // something else) may store the handle: it gets its own
-                // reference.
-                match callees.fns.get(func.as_str()) {
-                    Some(sig) => {
-                        for (i, a) in args.iter().enumerate() {
-                            let k = if sig.handle_params.get(i).copied().unwrap_or(false)
-                                || sig.json_borrow.get(i).copied().unwrap_or(false)
-                            {
-                                Use::Borrow
-                            } else {
-                                Use::Own
-                            };
-                            push(a, k);
-                        }
-                    }
-                    None => {
-                        for a in args {
-                            push(a, Use::Own);
-                        }
-                    }
+            // A user function BORROWS its handle parameters (a callee that
+            // keeps one takes its own reference). Anything else (`push`, the
+            // map / array stores, an unknown builtin, a parameter typed as
+            // something else) may store the handle: it gets its own reference.
+            Pos::CallArg { func, index } => match callees.fns.get(func) {
+                Some(sig)
+                    if sig.handle_params.get(index).copied().unwrap_or(false)
+                        || sig.json_borrow.get(index).copied().unwrap_or(false) =>
+                {
+                    Use::Borrow
                 }
-            }
-            RValue::CallIndirect { callee, args } => {
-                push(callee, Use::Borrow);
+                _ => Use::Own,
+            },
+            Pos::IndirectCallee => Use::Borrow,
+            // A closure typed `fn(shared T)` borrows; one whose parameter is
+            // typed otherwise (erased) may keep the handle.
+            Pos::IndirectArg { callee, index } => {
                 let sig = match callee {
                     Operand::Local(f) => fn_locals.get(&f.0),
                     _ => None,
                 };
-                for (i, a) in args.iter().enumerate() {
-                    // A closure typed `fn(shared T)` borrows; one whose
-                    // parameter is typed otherwise (erased) may keep the handle.
-                    let k = match sig {
-                        Some(sig) if !sig.handle_params.get(i).copied().unwrap_or(false) => Use::Own,
-                        _ => Use::Borrow,
-                    };
-                    push(a, k);
+                match sig {
+                    Some(sig) if !sig.handle_params.get(index).copied().unwrap_or(false) => Use::Own,
+                    _ => Use::Borrow,
                 }
             }
-            RValue::VtableCall { object, args, .. } => {
-                push(object, Use::Borrow);
-                for a in args {
-                    push(a, Use::Borrow);
-                }
+            Pos::VtableArg | Pos::Operator | Pos::FieldObject | Pos::IndexObject | Pos::IndexKey => {
+                Use::Borrow
             }
-            RValue::MakeTraitObject { value, .. } => push(value, Use::Own),
-            RValue::BinOp { left, right, .. } => {
-                push(left, Use::Borrow);
-                push(right, Use::Borrow);
-            }
-            RValue::UnOp { operand, .. } => push(operand, Use::Borrow),
-            RValue::Deref { operand } => push(operand, Use::Alias),
-            RValue::Cast { operand, .. }
-            | RValue::EnumTag { operand }
-            | RValue::EnumPayload { operand, .. } => push(operand, Use::Own),
-            RValue::ArcAlloc { inner } => push(inner, Use::Own),
-            RValue::Array(ops) | RValue::Tuple(ops) | RValue::StringConcat(ops) => {
-                for o in ops {
-                    push(o, Use::Own);
-                }
-            }
-            RValue::EnumVariant { fields, .. } => {
-                for o in fields {
-                    push(o, Use::Own);
-                }
-            }
-            RValue::Struct { fields, .. } => {
-                for (_, o) in fields {
-                    push(o, Use::Own);
-                }
-            }
-            RValue::Field { object, .. } => push(object, Use::Borrow),
-            RValue::Index { object, index } => {
-                push(object, Use::Borrow);
-                push(index, Use::Borrow);
-            }
+            Pos::Deref => Use::Alias,
             // Both backends retain a handle captured by a closure.
-            RValue::Closure { captures, .. } => {
-                for o in captures {
-                    push(o, Use::Borrow);
-                }
-            }
-            RValue::Map(entries) => {
-                for (k, v) in entries {
-                    push(k, Use::Own);
-                    push(v, Use::Own);
-                }
-            }
-            RValue::Range { start, end, .. } => {
-                if let Some(s) = start {
-                    push(s, Use::Own);
-                }
-                if let Some(e) = end {
-                    push(e, Use::Own);
-                }
-            }
-            RValue::AddrOf { local, .. } => {
-                if ids.contains(&local.0) {
-                    out.push((local.0, Use::Own));
-                }
-            }
-            RValue::Comptime(inner) => {
-                let wrapped = Instruction::Assign {
-                    dest: LocalId(u32::MAX),
-                    value: (**inner).clone(),
-                };
-                return inst_uses(&wrapped, ids, callees, fn_locals);
-            }
-            RValue::ConstInt(_)
-            | RValue::ConstFloat(_)
-            | RValue::ConstBool(_)
-            | RValue::ConstString(_)
-            | RValue::ConstNone => {}
-        },
-        Instruction::StoreField { object, value, .. } => {
-            push(object, Use::Borrow);
-            push(value, Use::Own);
-        }
-        Instruction::StoreDeref { ptr, value } => {
-            push(ptr, Use::Borrow);
-            push(value, Use::Own);
-        }
-        // Spawn, channel and actor sends retain a handle argument themselves.
-        Instruction::Spawn { args, .. } => {
-            for a in args {
-                push(a, Use::Borrow);
-            }
-        }
-        Instruction::Send { channel, value } => {
-            for l in [channel, value] {
-                if ids.contains(&l.0) {
-                    out.push((l.0, Use::Borrow));
-                }
-            }
-        }
-        Instruction::ActorSend { args, .. } => {
-            for a in args {
-                push(a, Use::Borrow);
-            }
-        }
-        Instruction::ActorSpawn { state, .. } => push(state, Use::Own),
-        Instruction::ActorStateStore { value, .. } => push(value, Use::Own),
-        Instruction::ArcRetain { .. }
-        | Instruction::ArcRelease { .. }
-        | Instruction::Drop { .. }
-        | Instruction::DropIfNe { .. }
-        | Instruction::Nop
-        | Instruction::DebugLine(_)
-        | Instruction::Receive { .. }
-        | Instruction::ActorStateLoad { .. } => {}
-    }
+            Pos::Capture => Use::Borrow,
+            Pos::StoreObject | Pos::StorePtr => Use::Borrow,
+            // Spawn, channel and actor sends retain a handle argument themselves.
+            Pos::SpawnArg | Pos::Send | Pos::ActorSendArg => Use::Borrow,
+            Pos::TraitObjectValue
+            | Pos::Convert
+            | Pos::ArcInner
+            | Pos::Element
+            | Pos::AddrOf
+            | Pos::StoreValue
+            | Pos::ActorState => Use::Own,
+        };
+        out.push((l, k));
+    });
     out
 }
 

@@ -1,4 +1,4 @@
-//! LSP server — main event loop handling JSON-RPC messages.
+//! LSP server - main event loop handling JSON-RPC messages.
 
 use serde_json::Value;
 use std::collections::HashMap;
@@ -29,6 +29,8 @@ pub struct LspServer {
     shutdown_requested: bool,
     /// Workspace root URI from the initialize request (e.g. "file:///C:/project").
     workspace_root: Option<String>,
+    /// The warm compiler: imported modules stay parsed across edits.
+    session: std::cell::RefCell<kryos_driver::CompileSession>,
 }
 
 impl LspServer {
@@ -38,6 +40,7 @@ impl LspServer {
             initialized: false,
             shutdown_requested: false,
             workspace_root: None,
+            session: std::cell::RefCell::new(kryos_driver::CompileSession::new()),
         }
     }
 
@@ -188,7 +191,7 @@ impl LspServer {
                         return Some(protocol::make_response(id.clone(), result));
                     }
 
-                    // Second: cross-file lookup — scan workspace .kry files.
+                    // Second: cross-file lookup - scan workspace .kry files.
                     if let Some(ref workspace_root) = self.workspace_root {
                         if let Some(word) = goto_def::word_at_position(source, line, character) {
                             if let Some(location) = goto_def::goto_definition_cross_file(
@@ -368,7 +371,7 @@ impl LspServer {
                     params.pointer("/textDocument/uri").and_then(|v| v.as_str()),
                     params.get("contentChanges").and_then(|v| v.as_array()),
                 ) {
-                    // Full sync — take the last change's text
+                    // Full sync - take the last change's text
                     if let Some(last) = changes.last() {
                         if let Some(text) = last.get("text").and_then(|v| v.as_str()) {
                             self.documents.insert(uri.to_string(), text.to_string());
@@ -396,7 +399,7 @@ impl LspServer {
 
     fn publish_diagnostics(&self, uri: &str) -> Vec<Value> {
         if let Some(source) = self.documents.get(uri) {
-            let (diags, _) = diagnostics::check_source(source, uri);
+            let (diags, _) = diagnostics::check_document(&mut self.session.borrow_mut(), source, uri);
             vec![diagnostics::publish_diagnostics(uri, diags)]
         } else {
             Vec::new()

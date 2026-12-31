@@ -186,6 +186,33 @@ fn append_file(path: str, data: str) -> i64 {
     return data_len
 }
 
+// Append a string to a file (creates it if missing, not its directory) and
+// sync the data to the device before returning, for logs that must survive a
+// power loss. Returns 0 when the whole string was written and synced, -1
+// otherwise (like the `append_file` builtin; it never throws).
+@capabilities(fs:write)
+fn append_file_sync(path: str, data: str) -> i64 {
+    let fd = kryos_file_open(str_to_ptr(path), len(path), 3)
+    if fd < 0 {
+        return -1
+    }
+    let data_len = len(data)
+    let mut offset = 0
+    while offset < data_len {
+        let remaining = substr(data, offset, data_len)
+        let written = kryos_file_write(fd, str_to_ptr(remaining), len(remaining))
+        if written <= 0 {
+            kryos_file_close(fd)
+            return -1
+        }
+        offset = offset + written
+    }
+    if kryos_file_close(fd) != 0 {
+        return -1
+    }
+    return 0
+}
+
 // Copy a file from src to dst.  Reads src entirely and writes to dst.
 @capabilities(fs:read, fs:write)
 fn copy(src: str, dst: str) -> i64 {

@@ -2256,11 +2256,27 @@ pub unsafe extern "C" fn kryos_alloc_bytes(size: i64) -> i64 {
     }
     if !p.is_null() {
         crate::allocstats::note_raw_alloc();
+        if raw_tracking_on() {
+            raw_live_blocks().lock().unwrap_or_else(|e| e.into_inner()).insert(p as usize);
+        }
     }
     p as i64
 }
 
-/// `free_bytes(ptr, size) -> void` — release memory from `alloc`.
+/// Diagnostic runs (KRYOS_FREE_DIAG, KRYOS_ALLOC_STATS) track live `alloc`
+/// blocks so a second `free_bytes` of one is reported, not handed to the
+/// allocator (a real double free corrupts the heap before any report prints).
+fn raw_tracking_on() -> bool {
+    crate::free_diag() || crate::allocstats::enabled()
+}
+
+fn raw_live_blocks() -> &'static std::sync::Mutex<std::collections::BTreeSet<usize>> {
+    static BLOCKS: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<usize>>> =
+        std::sync::OnceLock::new();
+    BLOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeSet::new()))
+}
+
+/// `free_bytes(ptr, size) -> void` - release memory from `alloc`.
 #[no_mangle]
 pub unsafe extern "C" fn kryos_free_bytes(ptr: i64, size: i64) {
     if ptr == 0 || size <= 0 {
@@ -2279,10 +2295,18 @@ pub unsafe extern "C" fn kryos_free_bytes(ptr: i64, size: i64) {
         }
     }
     crate::allocstats::note_raw_free();
+    if raw_tracking_on() && !raw_live_blocks().lock().unwrap_or_else(|e| e.into_inner()).remove(&(ptr as usize)) {
+        // Counted as a free (raw live goes negative) and, under FREE_DIAG,
+        // reported; the block is not handed to the allocator a second time.
+        if crate::free_diag() {
+            crate::diag_report(&format!("raw DOUBLE-FREE ptr={ptr:#x} size={size}"));
+        }
+        return;
+    }
     std::alloc::dealloc(ptr as *mut u8, layout);
 }
 
-/// `handle_to_str(handle) -> str` — identity for KryosString handle; lets the
+/// `handle_to_str(handle) -> str` - identity for KryosString handle; lets the
 /// stdlib convert opaque i64 handles returned from native fns into typed
 /// strings without a no-op call. Returns 0 for null.
 #[no_mangle]
@@ -2290,7 +2314,7 @@ pub unsafe extern "C" fn kryos_handle_to_str(handle: i64) -> i64 {
     handle
 }
 
-/// `ptr_read_i64(p, i) -> i64` — read 8 bytes at offset `i*8`.
+/// `ptr_read_i64(p, i) -> i64` - read 8 bytes at offset `i*8`.
 #[no_mangle]
 pub unsafe extern "C" fn kryos_ptr_read_i64(ptr: i64, i: i64) -> i64 {
     if ptr == 0 || i < 0 {
@@ -2301,7 +2325,7 @@ pub unsafe extern "C" fn kryos_ptr_read_i64(ptr: i64, i: i64) -> i64 {
     *slot
 }
 
-/// `ptr_write_i64(p, i, v) -> void` — write 8 bytes at offset `i*8`.
+/// `ptr_write_i64(p, i, v) -> void` - write 8 bytes at offset `i*8`.
 #[no_mangle]
 pub unsafe extern "C" fn kryos_ptr_write_i64(ptr: i64, i: i64, v: i64) {
     if ptr == 0 || i < 0 {

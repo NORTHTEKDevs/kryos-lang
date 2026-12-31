@@ -1,0 +1,13 @@
+// v1.5 Task 7 (gate triage): a function value passed to an `any` parameter
+// was never released by the caller (tests/type_soundness.sh any6_c_any_callee_i64;
+// KRYOS_ALLOC_STATS showed arc live=1).
+// expect-out: 4
+// free-diag: 1
+fn id(a: any) -> any { return a }
+
+fn app(f: any) {
+    let r = f(4)
+    println(to_string(r))
+}
+@capabilities(all)
+fn main() { app(id) }

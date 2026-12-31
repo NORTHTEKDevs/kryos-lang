@@ -856,6 +856,24 @@ fn discover_annotated_recursive(dir: &Path, results: &mut Vec<(PathBuf, Vec<Stri
                 // silently fail on any imported symbol.
                 let result = compile_file(&path, &config);
                 if !result.success {
+                    // A file test that is meant not to compile (`// expect-error:`)
+                    // belongs to the file-test phase. Any other test file that does
+                    // not compile used to be skipped here without a word, so its
+                    // tests silently never ran and the run still exited 0. Keep it,
+                    // with one placeholder entry: the runner compiles it again and
+                    // records that entry as FAILED with the diagnostics.
+                    // Only a file that declares a test (a line starting with
+                    // `@test`) is a test file; one that merely mentions `@test`
+                    // in a string or comment stays out, as does a `// skip` file.
+                    let declares_test = source.lines().any(|l| l.trim_start().starts_with("@test"));
+                    let exempt = source.lines().any(|l| {
+                        let t = l.trim_start();
+                        t.starts_with("// expect-error:") || t.trim_end() == "// skip"
+                    });
+                    if declares_test && !exempt {
+                        let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                        results.push((path, vec![format!("{stem} (does not compile)")]));
+                    }
                     continue;
                 }
                 if let Some(ref mir) = result.mir {
@@ -1006,7 +1024,10 @@ fn run_annotated_tests_internal(
             // File-level compilation failure - report all test fns as failed.
             let diags = render_diagnostics(&result);
             for fn_name in test_fns {
-                if let Some(f) = filter {
+                // Discovery's placeholder for a file it could not compile names
+                // no test, so no filter can select it away: it always fails.
+                let placeholder = fn_name.ends_with(" (does not compile)");
+                if let (Some(f), false) = (filter, placeholder) {
                     let matches = if exact { fn_name == f } else { fn_name.contains(f) };
                     if !matches {
                         record(TestResult {
@@ -1422,5 +1443,37 @@ mod tests {
         let result = run_test(&tc);
         assert_eq!(result.outcome, TestOutcome::Skipped);
         assert_eq!(result.duration, Duration::ZERO);
+    }
+
+    // -- Directory discovery must not drop a test file that fails to compile --
+
+    #[test]
+    fn test_directory_discovery_keeps_a_test_file_that_does_not_compile() {
+        // `kryos test <dir>` used to skip such a file silently: its tests never
+        // ran, the summary counted only the other files, and the exit was 0.
+        let dir = std::env::temp_dir().join(format!("kryos_discover_broken_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        fs::write(dir.join("broken.kry"), "@test\nfn t_broken() {\n    assert(undefined_thing(), \"x\")\n}\n")
+            .expect("write broken.kry");
+        // A file test that is MEANT not to compile is phase 1's, not a dropped file.
+        fs::write(
+            dir.join("expected_err.kry"),
+            "// expect-error: undefined\n@test\nfn t_err() {\n    assert(undefined_thing(), \"x\")\n}\n",
+        )
+        .expect("write expected_err.kry");
+        // A file that only MENTIONS @test (a string, a comment) is not a test
+        // file, and a `// skip` file is skipped; neither may turn into a failure.
+        fs::write(dir.join("mention.kry"), "// see @test docs\nfn main() {\n    println(\"bob@test.com\" + undefined_thing)\n}\n")
+            .expect("write mention.kry");
+        fs::write(dir.join("skipped.kry"), "// skip\n@test\nfn t_skip() {\n    assert(undefined_thing(), \"x\")\n}\n")
+            .expect("write skipped.kry");
+        let found = discover_annotated_tests(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        let names: Vec<String> = found
+            .iter()
+            .map(|(p, fns)| format!("{}:{}", p.file_name().unwrap().to_string_lossy(), fns.len()))
+            .collect();
+        assert_eq!(names, vec!["broken.kry:1".to_string()], "got {names:?}");
     }
 }

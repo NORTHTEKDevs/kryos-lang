@@ -1,46 +1,96 @@
 // ============================================================
 // broker.kry -- the capability-attenuated tool dispatcher.
 //
-// A ToolBroker holds a registry of tools. Each tool is a triple:
-//   (name, declared_caps, handler)
-// where declared_caps is the capability set the tool's handler needs to do its
-// job, and handler is a `fn(str) -> str` (single string arg in, string out --
-// the MVP tool ABI).
+// The broker owns all authority. It stores a table of principals (agents):
+//   ids[i], parents[i] ("" for a root), grants[i] (the STORED grant),
+//   revoked[i]
+// and a registry of tools (name, declared capabilities, handler). Callers
+// never pass a grant; they name an identity, and every decision is taken
+// against what the broker stored:
 //
-// dispatch(broker, agent_grant, name, args) is the enforcement point:
-//   - unknown tool name                -> Err(UnknownTool)
-//   - declared_caps NOT a subset of    -> Err(Refused) with the excess caps
-//     the agent's grant                   listed (least-privilege refusal)
-//   - declared_caps subset of grant    -> Ok(handler(args))
+//   register_root(b, id, grant)                 a trust anchor, chosen by the host
+//   delegate(b, parent, child, requested, mode) parent's STORED grant is the ceiling
+//   revoke(b, id)                                the id and its whole subtree stop
+//   register_tool(b, name, declared, handler)
+//   dispatch(b, agent, tool, args)               tool's declared caps must be
+//                                                within agent's stored grant
+//   checkpoint(b)                                sign the log so far
 //
-// This is the runtime analogue of the compiler's subset check: the agent's
-// grant is a CapabilitySet, and a tool whose declared caps are not a subset is
-// refused -- exactly is_subset_of returning false. LangChain-style routers have
-// no per-agent capability budget; here the grant is data and the refusal is a
-// value.
+// Fail closed: an unknown or malformed identity, an unknown capability, a
+// revoked ancestor, a cycle or a stored child grant wider than its parent's
+// (state corruption) refuse. Identities and tool names are never reissued,
+// so re-registering cannot widen anything. Excess in a delegation request is
+// refused unless the caller passes DelegateMode.Narrow, and then the decision
+// says `narrowed`.
 //
-// Every dispatch (allowed or refused) appends one audit entry to the broker's
-// in-memory log, so a caller can reconstruct what was attempted and why it was
-// refused.
+// Every decision, refusals included, is written to the audit log (see
+// audit_log.kry) BEFORE it takes effect. If the record cannot be written, the
+// decision is turned into a refusal, nothing happens (a tool handler does not
+// run), and the broker refuses everything from then on. The log's size is the
+// broker's fence: a stale copy of a broker value (one that missed a later
+// write) finds the file grown and fails closed instead of forking the chain.
+//
+// Threat model: the host process owns the ToolBroker value and its signing
+// key; agents reach the broker only through ids, tool names and requested
+// capability lists. Do not hand out the ToolBroker value: it holds the private
+// key. Printing it (to_string, "{b}", a step or result holding it) shows
+// `key: "<redacted>"`.
 // ============================================================
 
 use std::result::{Result, Ok, Err}
+use std::fs::{append_file_sync}
 use caps
+use delegation
+use audit_log
 
-// Parallel-array registry. Index i describes one tool: names[i], decls[i] (its
-// declared capability set), handlers[i]. Parallel arrays avoid a struct field
-// holding a [str] inside a [Tool] (nested aggregate arrays), which keeps the
-// data model portable across both backends.
 struct ToolBroker {
-    names: [str],
-    decls: [[str]],
-    handlers: [fn(str) -> str],
-    audit: [str],
+    tool_names: [str],
+    tool_decls: [[str]],
+    tool_handlers: [fn(str) -> str],
+    // false for a tool replayed from the log whose handler this session has
+    // not bound yet (register_tool with the same declared caps binds it).
+    tool_bound: [bool],
+    ids: [str],
+    parents: [str],
+    grants: [[str]],
+    revoked: [bool],
+    log_path: str,
+    key: str,
+    pub_hex: str,
+    prev: str,
+    seq: i64,
+    size: i64,
+    checkpoint_every: i64,
+    since_checkpoint: i64,
+    failed: bool,
+    failure: str,
+}
+
+// A type's own to_string wins wherever it is printed, nested inside a
+// BrokerStep or DispatchResult too, so the private key never reaches output.
+impl ToolBroker {
+    fn to_string(self) -> str {
+        return "ToolBroker {{ log_path: \"" + self.log_path + "\", key: \"<redacted>\", pub_hex: \""
+            + self.pub_hex + "\", seq: " + to_string(self.seq) + ", ids: " + to_string(self.ids)
+            + ", tools: " + to_string(self.tool_names) + ", failed: " + to_string(self.failed) + " }}"
+    }
 }
 
 enum DispatchError {
     UnknownTool(str),
     Refused(str),
+    AuditFailed(str),
+}
+
+struct BrokerStep {
+    broker: ToolBroker,
+    decision: Decision,
+}
+
+struct DispatchResult {
+    broker: ToolBroker,
+    decision: Decision,
+    outcome: Result<str, DispatchError>,
 }
 
 @capabilities()
@@ -48,38 +98,283 @@ fn dispatch_error_message(e: DispatchError) -> str {
     match e {
         DispatchError::UnknownTool(name) => return "UnknownTool(" + name + ")",
         DispatchError::Refused(detail) => return "Refused(" + detail + ")",
+        DispatchError::AuditFailed(detail) => return "AuditFailed(" + detail + ")",
     }
 }
 
-// A fresh broker with no tools registered.
+// A broker that refuses everything (no log). Useful as a placeholder value.
 @capabilities()
-fn broker_new() -> ToolBroker {
+fn broker_new_closed() -> ToolBroker {
     return ToolBroker {
-        names: [],
-        decls: [],
-        handlers: [],
-        audit: [],
+        tool_names: [],
+        tool_decls: [],
+        tool_handlers: [],
+        tool_bound: [],
+        ids: [],
+        parents: [],
+        grants: [],
+        revoked: [],
+        log_path: "",
+        key: "",
+        pub_hex: "",
+        prev: audit_zero_hash(),
+        seq: 0,
+        size: 0,
+        checkpoint_every: 0,
+        since_checkpoint: 0,
+        failed: true,
+        failure: "broker is closed",
     }
 }
 
-// Register a tool. Returns the broker with the tool appended (value-threading
-// style: rebind `b = register(b, ...)` at the call site).
 @capabilities()
-fn register(b: ToolBroker, name: str, declared_caps: [str], handler: fn(str) -> str) -> ToolBroker {
-    return ToolBroker {
-        names: push(b.names, name),
-        decls: push(b.decls, declared_caps),
-        handlers: push(b.handlers, handler),
-        audit: b.audit,
-    }
+fn seq_of(b: ToolBroker) -> i64 {
+    return b.seq
 }
 
-// Index of `name` in the registry, or -1 if absent.
+// ---- the audit fence ----------------------------------------------------------
+
 @capabilities()
-fn tool_index(b: ToolBroker, name: str) -> i64 {
+fn fail_broker(b: ToolBroker, why: str) -> ToolBroker {
+    let mut f = b
+    f.failed = true
+    f.failure = why
+    return f
+}
+
+struct AppendResult {
+    broker: ToolBroker,
+    ok: bool,
+    error: str,
+}
+
+// Append one sealed record line. Checks the file is exactly as this broker
+// left it, writes and syncs the record to the device, and checks the write
+// landed whole.
+@capabilities(fs:read, fs:write)
+fn append_record(b: ToolBroker, line: str) -> AppendResult {
+    if b.failed {
+        return AppendResult { broker: b, ok: false, error: "broker refuses after an earlier audit failure: " + b.failure }
+    }
+    let mut before = file_size(b.log_path)
+    if before < 0 && b.size == 0 && file_exists(b.log_path) != 1 {
+        before = 0
+    }
+    if before != b.size {
+        let why = "audit log changed underneath this broker (expected " + to_string(b.size)
+            + " bytes, found " + to_string(before) + ")"
+        return AppendResult { broker: fail_broker(b, why), ok: false, error: why }
+    }
+    let rc = append_file_sync(b.log_path, line + "\n")
+    let after = file_size(b.log_path)
+    if rc != 0 || after != b.size + len(line) + 1 {
+        let why = "audit record could not be written (append rc " + to_string(rc) + ")"
+        return AppendResult { broker: fail_broker(b, why), ok: false, error: why }
+    }
+    let mut nb = b
+    nb.prev = audit_line_hash(line)
+    nb.seq = b.seq + 1
+    nb.size = after
+    return AppendResult { broker: nb, ok: true, error: "" }
+}
+
+@capabilities(fs:read, fs:write, crypto)
+fn write_checkpoint(b: ToolBroker) -> AppendResult {
+    let sig = ed25519_sign(b.key, audit_checkpoint_message(b.seq, b.prev))
+    let line = audit_encode_checkpoint(b.seq, time_now(), b.prev, b.seq, b.prev, b.pub_hex, sig)
+    let ar = append_record(b, line)
+    if !ar.ok {
+        return ar
+    }
+    let mut nb = ar.broker
+    nb.since_checkpoint = 0
+    return AppendResult { broker: nb, ok: true, error: "" }
+}
+
+// Record `d`. Returns the decision as it stands: a decision whose record
+// could not be written comes back refused (and must not take effect).
+@capabilities(fs:read, fs:write, crypto)
+fn commit(b: ToolBroker, d: Decision, op_fields: str) -> BrokerStep {
+    let line = audit_encode_decision(b.seq, time_now(), b.prev, d, op_fields)
+    let ar = append_record(b, line)
+    if !ar.ok {
+        return BrokerStep { broker: ar.broker, decision: as_refused(d, "audit failed: " + ar.error) }
+    }
+    let mut nb = ar.broker
+    nb.since_checkpoint = nb.since_checkpoint + 1
+    if nb.checkpoint_every > 0 && nb.since_checkpoint >= nb.checkpoint_every {
+        // The decision is recorded; a failed checkpoint fails the broker for
+        // every LATER decision.
+        nb = write_checkpoint(nb).broker
+    }
+    return BrokerStep { broker: nb, decision: d }
+}
+
+// ---- opening ------------------------------------------------------------------
+
+// Open (or continue) the log at `log_path`, signing checkpoints with the
+// Ed25519 PKCS#8 key `signing_key_pkcs8` (hex, from ed25519_generate()). An
+// existing log must verify against this key, or the open is refused.
+// `checkpoint_every` > 0 writes a signed checkpoint after that many decisions;
+// 0 means only when checkpoint() is called.
+//
+// An existing log that ends in records after its last signed checkpoint is
+// refused: anyone who can write the file can append well-formed unsigned
+// records, and continuing would sign them with this key at the next
+// checkpoint. Call checkpoint() before closing a broker, or inspect the tail
+// and adopt it with broker_open_adopt.
+@capabilities(fs:read, fs:write, crypto)
+fn broker_open(log_path: str, signing_key_pkcs8: str, checkpoint_every: i64) -> Result<ToolBroker, str> {
+    return open_log(log_path, signing_key_pkcs8, checkpoint_every, 0)
+}
+
+// Like broker_open, but adopts an unsigned tail of exactly `adopt_unsigned`
+// records (anything else is refused). The new open record says how many
+// records it adopted and the hash they end at, and the next checkpoint signs
+// them: call it only for records you have checked.
+@capabilities(fs:read, fs:write, crypto)
+fn broker_open_adopt(log_path: str, signing_key_pkcs8: str, checkpoint_every: i64, adopt_unsigned: i64) -> Result<ToolBroker, str> {
+    if adopt_unsigned < 1 {
+        return Err("adopt_unsigned must be >= 1 (use broker_open to adopt nothing)")
+    }
+    return open_log(log_path, signing_key_pkcs8, checkpoint_every, adopt_unsigned)
+}
+
+// The handler of a tool replayed from the log until this session binds one.
+// dispatch never calls it (an unbound tool is refused).
+@capabilities()
+fn unbound_tool(s: str) -> str {
+    return ""
+}
+
+// Rebuild the principal table, revocations and tool registry from verified
+// records, so an identity, a revocation or a tool name survives a restart
+// (identities and tool names are never reissued, across sessions too).
+// Tools come back unbound: their handlers are functions of the host program.
+@capabilities()
+fn replay(b: ToolBroker, recs: [ParsedRecord]) -> Result<ToolBroker, str> {
+    let mut nb = b
+    for r in recs {
+        if r.decision == "refused" {
+            continue
+        }
+        let at = "seq " + to_string(r.seq) + ": "
+        if r.op == "register_root" || r.op == "delegate" {
+            if index_of(nb.ids, r.child) >= 0 || len(r.child) == 0 {
+                return Err(at + "identity " + r.child + " issued twice")
+            }
+            if r.op == "delegate" && index_of(nb.ids, r.parent) < 0 {
+                return Err(at + "delegation from unknown parent " + r.parent)
+            }
+            let mut parent = ""
+            if r.op == "delegate" {
+                parent = r.parent
+            }
+            nb.ids = push(nb.ids, r.child)
+            nb.parents = push(nb.parents, parent)
+            nb.grants = push(nb.grants, r.effective)
+            nb.revoked = push(nb.revoked, false)
+        } elif r.op == "revoke" {
+            let i = index_of(nb.ids, r.child)
+            if i < 0 {
+                return Err(at + "revocation of unknown identity " + r.child)
+            }
+            nb.revoked[i] = true
+        } elif r.op == "register_tool" {
+            if index_of(nb.tool_names, r.tool) < 0 {
+                nb.tool_names = push(nb.tool_names, r.tool)
+                nb.tool_decls = push(nb.tool_decls, r.effective)
+                nb.tool_handlers = push(nb.tool_handlers, unbound_tool)
+                nb.tool_bound = push(nb.tool_bound, false)
+            }
+        }
+    }
+    return Ok(nb)
+}
+
+@capabilities(fs:read, fs:write, crypto)
+fn open_log(log_path: str, signing_key_pkcs8: str, checkpoint_every: i64, adopt: i64) -> Result<ToolBroker, str> {
+    if !is_hex(signing_key_pkcs8) || len(signing_key_pkcs8) < 64 {
+        return Err("signing key is not a hex Ed25519 PKCS#8 key")
+    }
+    let pub_hex = ed25519_public(signing_key_pkcs8)
+    if !is_hex(pub_hex) || len(pub_hex) != 64 {
+        return Err("signing key is not a valid Ed25519 key")
+    }
+    let probe = "kryos-tool-broker-key-probe"
+    if ed25519_verify(pub_hex, probe, ed25519_sign(signing_key_pkcs8, probe)) != 1 {
+        return Err("signing key does not sign")
+    }
+    if checkpoint_every < 0 {
+        return Err("checkpoint_every must be >= 0")
+    }
+    let mut b = broker_new_closed()
+    b.log_path = log_path
+    b.key = signing_key_pkcs8
+    b.pub_hex = pub_hex
+    b.checkpoint_every = checkpoint_every
+    b.failed = false
+    b.failure = ""
+    let mut opened = "log opened"
+    if file_exists(log_path) == 1 {
+        let loaded = audit_load(log_path, pub_hex)
+        let rep = loaded.report
+        if !rep.ok {
+            return Err("existing audit log does not verify: " + join(rep.errors, "; "))
+        }
+        if rep.unsigned_tail != adopt {
+            let tail = "existing audit log has " + to_string(rep.unsigned_tail)
+                + " unsigned record(s) after its last checkpoint"
+            if adopt == 0 {
+                return Err(tail + "; refusing to continue it (continuing would sign them); check them and use broker_open_adopt")
+            }
+            return Err(tail + ", not the " + to_string(adopt) + " the caller asked to adopt")
+        }
+        if adopt > 0 {
+            opened = "log opened; adopted " + to_string(adopt) + " unsigned record(s) ending at " + rep.head
+        }
+        match replay(b, loaded.records) {
+            Ok(rb) => {
+                b = rb
+            },
+            Err(e) => {
+                return Err("existing audit log cannot be replayed: " + e)
+            },
+        }
+        b.prev = rep.head
+        b.seq = rep.records
+        // The verified bytes, not a fresh file_size: anything appended since
+        // the verification trips the fence on the first append below.
+        b.size = rep.bytes
+    } elif adopt > 0 {
+        return Err("no existing audit log to adopt records from")
+    }
+    let d = Decision {
+        kind: DecisionKind.Granted,
+        op: "open",
+        parent: "",
+        child: "",
+        parent_grant: [],
+        delegated: [],
+        requested: [],
+        effective: [],
+        tool: "",
+        reason: opened,
+    }
+    let st = commit(b, d, "\"pub\":\"" + pub_hex + "\",")
+    if is_refused(st.decision) {
+        return Err(st.decision.reason)
+    }
+    return Ok(st.broker)
+}
+
+// ---- lookups ------------------------------------------------------------------
+
+@capabilities()
+fn index_of(xs: [str], x: str) -> i64 {
     let mut i = 0
-    while i < len(b.names) {
-        if b.names[i] == name {
+    while i < len(xs) {
+        if xs[i] == x {
             return i
         }
         i = i + 1
@@ -87,59 +382,310 @@ fn tool_index(b: ToolBroker, name: str) -> i64 {
     return -1
 }
 
-// Append an audit line and return the updated broker.
-@capabilities()
-fn audit_append(b: ToolBroker, line: str) -> ToolBroker {
-    return ToolBroker {
-        names: b.names,
-        decls: b.decls,
-        handlers: b.handlers,
-        audit: push(b.audit, line),
-    }
+struct Chain {
+    ok: bool,
+    idx: i64,
+    reason: str,
 }
 
-// The result of a dispatch attempt, bundled with the (possibly updated) broker
-// so the audit log is threaded back to the caller. `outcome` is the dispatch
-// Result; `broker` carries the new audit entry.
-struct DispatchResult {
-    broker: ToolBroker,
-    outcome: Result<str, DispatchError>,
-}
-
-// dispatch enforces least-privilege: it runs the named tool only if the tool's
-// declared capabilities are a subset of `agent_grant`. Either way it records an
-// audit line. The returned DispatchResult carries the updated broker (with the
-// audit entry) and the Result.
+// Walk `id`'s chain to its root. Fails closed on an unknown id, a revoked id
+// or ancestor, a dangling parent, a cycle, or a stored grant wider than its
+// parent's.
 @capabilities()
-fn dispatch(b: ToolBroker, agent_grant: [str], name: str, args: str) -> DispatchResult {
-    let idx = tool_index(b, name)
+fn chain_check(b: ToolBroker, id: str) -> Chain {
+    let idx = index_of(b.ids, id)
     if idx < 0 {
-        let logged = audit_append(b, "REFUSED tool=" + name + " reason=unknown")
-        return DispatchResult {
-            broker: logged,
-            outcome: Err(DispatchError.UnknownTool(name)),
+        return Chain { ok: false, idx: -1, reason: "unknown identity " + id }
+    }
+    // First the shape: follow parent links to a root. More links than there
+    // are principals means a cycle.
+    let mut path: [i64] = [idx]
+    let mut cur = idx
+    loop {
+        let p = b.parents[cur]
+        if p == "" {
+            break
+        }
+        let pi = index_of(b.ids, p)
+        if pi < 0 {
+            return Chain { ok: false, idx: idx, reason: "dangling parent " + p }
+        }
+        if len(path) > len(b.ids) {
+            return Chain { ok: false, idx: idx, reason: "cycle in delegation chain of " + id }
+        }
+        path = push(path, pi)
+        cur = pi
+    }
+    // Then every link: not revoked, and no wider than its parent.
+    let mut i = 0
+    while i < len(path) {
+        let k = path[i]
+        if b.revoked[k] {
+            return Chain { ok: false, idx: idx, reason: "revoked: " + b.ids[k] }
+        }
+        if i + 1 < len(path) && !is_subset_of(b.grants[k], b.grants[path[i + 1]]) {
+            return Chain { ok: false, idx: idx, reason: "chain widened at " + b.ids[k] }
+        }
+        i = i + 1
+    }
+    return Chain { ok: true, idx: idx, reason: "" }
+}
+
+// The stored grant of `id`, if its chain is intact.
+@capabilities()
+fn grant_of(b: ToolBroker, id: str) -> Result<[str], str> {
+    let c = chain_check(b, id)
+    if !c.ok {
+        return Err(c.reason)
+    }
+    return Ok(b.grants[c.idx])
+}
+
+@capabilities()
+fn parent_grant_of(b: ToolBroker, idx: i64) -> [str] {
+    let p = b.parents[idx]
+    if p == "" {
+        return []
+    }
+    let pi = index_of(b.ids, p)
+    if pi < 0 {
+        return []
+    }
+    return b.grants[pi]
+}
+
+// ---- operations ---------------------------------------------------------------
+
+@capabilities(fs:read, fs:write, crypto)
+fn register_root(b: ToolBroker, id: str, grant: [str]) -> BrokerStep {
+    let req = caps_canon(grant)
+    let mut d = refusal("register_root", "", id, req, "")
+    if !valid_name(id) {
+        d.reason = "invalid identity"
+    } elif index_of(b.ids, id) >= 0 {
+        d.reason = "identity already exists (ids are never reissued)"
+    } elif len(caps_unknown(grant)) > 0 {
+        d.reason = "unknown capability " + caps_render(caps_unknown(grant))
+    } else {
+        d.kind = DecisionKind.Granted
+        d.delegated = req
+        d.effective = req
+        d.reason = "root registered"
+    }
+    let st = commit(b, d, "")
+    if is_refused(st.decision) {
+        return st
+    }
+    let mut nb = st.broker
+    nb.ids = push(nb.ids, id)
+    nb.parents = push(nb.parents, "")
+    nb.grants = push(nb.grants, req)
+    nb.revoked = push(nb.revoked, false)
+    return BrokerStep { broker: nb, decision: st.decision }
+}
+
+@capabilities(fs:read, fs:write, crypto)
+fn register_tool(b: ToolBroker, name: str, declared: [str], handler: fn(str) -> str) -> BrokerStep {
+    let req = caps_canon(declared)
+    let mut d = refusal("register_tool", "", "", req, "")
+    d.tool = name
+    let existing = index_of(b.tool_names, name)
+    let mut rebind = false
+    if !valid_name(name) {
+        d.reason = "invalid tool name"
+    } elif len(caps_unknown(declared)) > 0 {
+        d.reason = "unknown capability " + caps_render(caps_unknown(declared))
+    } elif existing >= 0 && b.tool_bound[existing] {
+        d.reason = "tool already registered (names are never reissued)"
+    } elif existing >= 0 && caps_render(b.tool_decls[existing]) != caps_render(req) {
+        d.reason = "tool " + name + " was registered with " + caps_render(b.tool_decls[existing])
+            + " in the log; it can only be rebound with exactly those capabilities"
+    } elif existing >= 0 {
+        rebind = true
+        d.kind = DecisionKind.Granted
+        d.effective = req
+        d.reason = "tool rebound (registered earlier in this log)"
+    } else {
+        d.kind = DecisionKind.Granted
+        d.effective = req
+        d.reason = "tool registered"
+    }
+    let st = commit(b, d, "")
+    if is_refused(st.decision) {
+        return st
+    }
+    let mut nb = st.broker
+    if rebind {
+        nb.tool_handlers[existing] = handler
+        nb.tool_bound[existing] = true
+        return BrokerStep { broker: nb, decision: st.decision }
+    }
+    nb.tool_names = push(nb.tool_names, name)
+    nb.tool_decls = push(nb.tool_decls, req)
+    nb.tool_handlers = push(nb.tool_handlers, handler)
+    nb.tool_bound = push(nb.tool_bound, true)
+    return BrokerStep { broker: nb, decision: st.decision }
+}
+
+// Delegate part of `parent`'s STORED grant to the new identity `child`.
+//   Strict: `requested` must be within the parent's grant, else refused.
+//   Narrow: the excess is dropped and the decision is `narrowed`.
+// An unknown capability in `requested` is refused in both modes.
+@capabilities(fs:read, fs:write, crypto)
+fn delegate(b: ToolBroker, parent: str, child: str, requested: [str], mode: DelegateMode) -> BrokerStep {
+    let req = caps_canon(requested)
+    let mut d = refusal("delegate", parent, child, req, "")
+    let chain = chain_check(b, parent)
+    if !valid_name(parent) || !valid_name(child) {
+        d.reason = "invalid identity"
+    } elif parent == child {
+        d.reason = "self-delegation"
+    } elif !chain.ok {
+        d.reason = "parent refused: " + chain.reason
+    } elif index_of(b.ids, child) >= 0 {
+        d.parent_grant = b.grants[chain.idx]
+        d.reason = "identity already exists (ids are never reissued)"
+    } elif len(caps_unknown(requested)) > 0 {
+        d.parent_grant = b.grants[chain.idx]
+        d.reason = "unknown capability " + caps_render(caps_unknown(requested))
+    } else {
+        let pg = b.grants[chain.idx]
+        d.parent_grant = pg
+        let excess = caps_excess(req, pg)
+        if len(excess) == 0 {
+            d.kind = DecisionKind.Granted
+            d.delegated = req
+            d.effective = req
+            d.reason = "within parent grant"
+        } else {
+            match mode {
+                DelegateMode::Strict => {
+                    d.reason = "excess " + caps_render(excess) + " over parent grant " + caps_render(pg)
+                },
+                DelegateMode::Narrow => {
+                    let eff = caps_clamp(pg, req)
+                    d.kind = DecisionKind.Narrowed
+                    d.delegated = eff
+                    d.effective = eff
+                    d.reason = "narrowed: dropped " + caps_render(excess)
+                },
+            }
         }
     }
+    let st = commit(b, d, "")
+    if is_refused(st.decision) {
+        return st
+    }
+    let mut nb = st.broker
+    nb.ids = push(nb.ids, child)
+    nb.parents = push(nb.parents, parent)
+    nb.grants = push(nb.grants, st.decision.effective)
+    nb.revoked = push(nb.revoked, false)
+    return BrokerStep { broker: nb, decision: st.decision }
+}
 
-    let declared = b.decls[idx]
-    let excess = caps_excess(declared, agent_grant)
-    if len(excess) > 0 {
-        let detail = "tool=" + name + " declares=" + caps_render(declared)
-            + " grant=" + caps_render(agent_grant)
-            + " excess=" + caps_render(excess)
-        let logged = audit_append(b, "REFUSED " + detail)
-        return DispatchResult {
-            broker: logged,
-            outcome: Err(DispatchError.Refused(detail)),
+// Revoke `id`: it and every identity delegated from it (transitively) are
+// refused from now on. The id stays reserved.
+@capabilities(fs:read, fs:write, crypto)
+fn revoke(b: ToolBroker, id: str) -> BrokerStep {
+    let idx = index_of(b.ids, id)
+    let mut d = refusal("revoke", "", id, [], "")
+    if idx < 0 {
+        d.reason = "unknown identity " + id
+    } elif b.revoked[idx] {
+        d.parent = b.parents[idx]
+        d.reason = "already revoked"
+    } else {
+        d.kind = DecisionKind.Granted
+        d.parent = b.parents[idx]
+        d.parent_grant = parent_grant_of(b, idx)
+        d.delegated = b.grants[idx]
+        d.reason = "revoked with its subtree"
+    }
+    let st = commit(b, d, "")
+    if is_refused(st.decision) {
+        return st
+    }
+    let mut nb = st.broker
+    nb.revoked[idx] = true
+    return BrokerStep { broker: nb, decision: st.decision }
+}
+
+// Sign everything written so far.
+@capabilities(fs:read, fs:write, crypto)
+fn checkpoint(b: ToolBroker) -> BrokerStep {
+    let mut d = refusal("checkpoint", "", "", [], "")
+    let ar = write_checkpoint(b)
+    if ar.ok {
+        d.kind = DecisionKind.Granted
+        d.reason = "signed checkpoint"
+    } else {
+        d.reason = "audit failed: " + ar.error
+    }
+    return BrokerStep { broker: ar.broker, decision: d }
+}
+
+// Run `tool` for `agent` if the tool's declared capabilities are within the
+// agent's STORED grant and its chain is intact. The decision is recorded
+// before the handler runs; `args` and the handler's output are never logged.
+@capabilities(fs:read, fs:write, crypto)
+fn dispatch(b: ToolBroker, agent: str, tool: str, args: str) -> DispatchResult {
+    let mut d = refusal("dispatch", "", agent, [], "")
+    d.tool = tool
+    let chain = chain_check(b, agent)
+    let t = index_of(b.tool_names, tool)
+    let mut err: DispatchError = DispatchError.Refused("")
+    if chain.idx >= 0 {
+        // What the broker knows about the agent goes into every record,
+        // refusals included.
+        d.parent = b.parents[chain.idx]
+        d.parent_grant = parent_grant_of(b, chain.idx)
+        d.delegated = b.grants[chain.idx]
+    }
+    if !chain.ok {
+        d.reason = "agent refused: " + chain.reason
+        err = DispatchError.Refused(d.reason)
+    } elif t < 0 {
+        d.reason = "unknown tool"
+        err = DispatchError.UnknownTool(tool)
+    } elif !b.tool_bound[t] {
+        d.requested = b.tool_decls[t]
+        d.reason = "tool " + tool + " is in the log but has no handler in this session (register_tool binds it)"
+        err = DispatchError.Refused(d.reason)
+    } else {
+        let grant = b.grants[chain.idx]
+        let declared = b.tool_decls[t]
+        d.parent = b.parents[chain.idx]
+        d.parent_grant = parent_grant_of(b, chain.idx)
+        d.delegated = grant
+        d.requested = declared
+        let excess = caps_excess(declared, grant)
+        if len(excess) > 0 {
+            d.reason = "tool=" + tool + " declares=" + caps_render(declared)
+                + " grant=" + caps_render(grant) + " excess=" + caps_render(excess)
+            err = DispatchError.Refused(d.reason)
+        } else {
+            d.kind = DecisionKind.Granted
+            d.effective = declared
+            d.reason = "within agent grant"
         }
     }
-
-    let handler = b.handlers[idx]
+    let was_refused = is_refused(d)
+    let st = commit(b, d, "")
+    if was_refused {
+        return DispatchResult { broker: st.broker, decision: st.decision, outcome: Err(err) }
+    }
+    if is_refused(st.decision) {
+        return DispatchResult {
+            broker: st.broker,
+            decision: st.decision,
+            outcome: Err(DispatchError.AuditFailed(st.decision.reason)),
+        }
+    }
+    // Read from `b` (commit never changes the tool table): the compiler can
+    // resolve a parameter's container element to the handlers registered
+    // into it, so this call needs no capability beyond theirs.
+    let handler = b.tool_handlers[t]
     let output = handler(args)
-    let logged = audit_append(b, "ALLOWED tool=" + name + " declares="
-        + caps_render(declared) + " grant=" + caps_render(agent_grant))
-    return DispatchResult {
-        broker: logged,
-        outcome: Ok(output),
-    }
+    return DispatchResult { broker: st.broker, decision: st.decision, outcome: Ok(output) }
 }

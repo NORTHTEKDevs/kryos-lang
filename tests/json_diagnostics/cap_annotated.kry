@@ -1,0 +1,5 @@
+@capabilities(net:http)
+fn main() {
+    let s = file_read("x.txt")
+    println(s)
+}

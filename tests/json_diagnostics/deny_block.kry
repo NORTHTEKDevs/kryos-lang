@@ -1,0 +1,6 @@
+@capabilities(fs:read)
+fn main() {
+    deny!(fs:read) {
+        println(file_read("x.txt"))
+    }
+}

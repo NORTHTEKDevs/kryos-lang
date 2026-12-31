@@ -105,6 +105,16 @@ enum Commands {
         /// is unset.
         #[arg(long, value_name = "MODE")]
         capabilities_mode: Option<String>,
+
+        /// Diagnostic format: `human` (default, stderr) or `json` (one JSON
+        /// object per line on stdout, then a summary line; see
+        /// docs/commands.md "Machine-readable diagnostics").
+        #[arg(long, value_name = "FORMAT", default_value = "human")]
+        message_format: String,
+
+        /// Same as `--message-format=json`.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Compile and run a Kryos file
@@ -129,6 +139,16 @@ enum Commands {
         /// `--strict-capabilities`. Place before the source file.
         #[arg(long, value_name = "MODE")]
         capabilities_mode: Option<String>,
+
+        /// Diagnostic format: `human` (default) or `json` (compile
+        /// diagnostics and a summary line as JSON on stdout, before the
+        /// program's own output). Place before the source file.
+        #[arg(long, value_name = "FORMAT", default_value = "human")]
+        message_format: String,
+
+        /// Same as `--message-format=json`. Place before the source file.
+        #[arg(long)]
+        json: bool,
 
         /// Arguments to pass to the program
         #[arg(trailing_var_arg = true)]
@@ -160,6 +180,15 @@ enum Commands {
         /// `--strict-capabilities`. Defaults to `permissive`.
         #[arg(long, value_name = "MODE")]
         capabilities_mode: Option<String>,
+
+        /// Diagnostic format: `human` (default, stderr) or `json` (one JSON
+        /// object per line on stdout, then a summary line).
+        #[arg(long, value_name = "FORMAT", default_value = "human")]
+        message_format: String,
+
+        /// Same as `--message-format=json`.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Evaluate a one-liner expression (wraps in fn main and runs)
@@ -431,6 +460,29 @@ enum Commands {
         /// Exit 1 if any function has one of these capabilities (comma-separated).
         #[arg(long, value_delimiter = ',', value_name = "CAP")]
         deny: Vec<String>,
+
+        /// Type-check each file and list every function with the capabilities
+        /// the checker infers for it (unannotated ones included).
+        #[arg(long)]
+        inferred: bool,
+    },
+
+    /// Semantic diff of two capability manifests (changed capabilities,
+    /// sinks and public signatures). Exit 1 when authority widened, 2 on bad
+    /// input.
+    #[command(name = "manifest-diff")]
+    ManifestDiff {
+        /// Manifest of the base revision (`kryos manifest --caps --inferred`).
+        #[arg(value_name = "BASE")]
+        base: String,
+
+        /// Manifest of the head revision.
+        #[arg(value_name = "HEAD")]
+        head: String,
+
+        /// Output format: markdown (default, PR-ready) or json.
+        #[arg(long, value_name = "FORMAT", default_value = "markdown")]
+        format: String,
     },
 
     /// Run `@bench`-annotated micro-benchmarks
@@ -689,7 +741,10 @@ fn real_main() {
             no_cache,
             strict_capabilities,
             capabilities_mode,
+            message_format,
+            json,
         } => {
+            let json = commands::json_requested(&message_format, json);
             // --no-lto wins over both --lto and the release-implied LTO default.
             let effective_lto = if no_lto { false } else { lto };
             // --no-cache wins over --cache and the KRYOS_CACHE env var.
@@ -725,6 +780,7 @@ fn real_main() {
                 effective_cache,
                 strict_capabilities,
                 cap_mode,
+                json,
             )
         }
 
@@ -734,7 +790,10 @@ fn real_main() {
             time,
             strict_capabilities,
             capabilities_mode,
+            message_format,
+            json,
         } => {
+            let json = commands::json_requested(&message_format, json);
             // Same resolution as `check`/`build`: explicit --capabilities-mode
             // wins, then --strict-capabilities, else deny-by-default (Inferred).
             let cap_mode = match capabilities_mode.as_deref() {
@@ -750,11 +809,7 @@ fn real_main() {
                 None if strict_capabilities => kryos_driver::CapabilityMode::Strict,
                 None => kryos_driver::CapabilityMode::Inferred,
             };
-            if time {
-                commands::run::execute_timed(&file, &args, cap_mode)
-            } else {
-                commands::run::execute(&file, &args, cap_mode)
-            }
+            commands::run::execute_with(&file, &args, time, cap_mode, json)
         }
 
         Commands::Check {
@@ -763,7 +818,10 @@ fn real_main() {
             watch,
             strict_capabilities,
             capabilities_mode,
+            message_format,
+            json,
         } => {
+            let json = commands::json_requested(&message_format, json);
             // Resolve the enforcement mode: explicit --capabilities-mode wins,
             // then --strict-capabilities, else the default (permissive for now).
             let cap_mode = match capabilities_mode.as_deref() {
@@ -783,9 +841,9 @@ fn real_main() {
                 None => kryos_driver::CapabilityMode::Inferred,
             };
             if watch {
-                commands::check::execute_watch(&path, skip_ownership, cap_mode)
+                commands::check::execute_watch(&path, skip_ownership, cap_mode, json)
             } else {
-                commands::check::execute(&path, skip_ownership, cap_mode)
+                commands::check::execute_fmt(&path, skip_ownership, cap_mode, json)
             }
         }
 
@@ -956,13 +1014,22 @@ fn real_main() {
             })
         }
 
-        Commands::Manifest { path, caps: _, format, strict, output, deny } => {
+        Commands::Manifest { path, caps: _, format, strict, output, deny, inferred } => {
             commands::manifest_cmd::execute(commands::manifest_cmd::ManifestOptions {
                 path,
                 format,
                 strict,
                 output,
                 deny,
+                inferred,
+            })
+        }
+
+        Commands::ManifestDiff { base, head, format } => {
+            commands::manifest_diff::execute(commands::manifest_diff::ManifestDiffOptions {
+                base,
+                head,
+                format,
             })
         }
 
@@ -1042,6 +1109,9 @@ fn real_main() {
     };
 
     if let Err(e) = result {
+        // A JSON stream ends with a summary even when the command failed
+        // before compiling (no such file, no kryos.toml).
+        commands::finish_json_stream_with_error(&e);
         eprintln!("error: {e}");
         std::process::exit(1);
     }

@@ -1023,6 +1023,41 @@ it. `extern { ... }` blocks declaring real `kryos_*` runtime natives are
 unaffected (E0508 and the capability rules govern them); the compiler-only
 pseudo-call `kryos_struct_share` cannot be declared there either.
 
+### E0510 -- dependency exceeds its kryos.toml capability ceiling
+
+The project's `kryos.toml` caps what a dependency's code may do:
+
+```toml
+[dependencies]
+textfmt = { path = "vendor/textfmt" }
+
+[dependencies.caps]
+textfmt = []            # a text formatter needs no authority
+```
+
+Every function, method, actor handler, closure and top-level initializer
+in the dependency's files is held to that ceiling, annotated or not, in
+every capability mode (`permissive` included), by `check`, `build` and
+`run`. A body that needs more, or an `@capabilities(..)` annotation wider
+than the ceiling, is E0510:
+
+```
+error[E0510]: dependency `textfmt` exceeds its capability ceiling: builtin `env_get` requires `process` capability
+  = note: in vendor/textfmt/src/lib.kry:24:15
+  = note: kryos.toml `[dependencies.caps]` allows `textfmt` only []
+```
+
+Fix: do not edit the dependency. Pin a version that fits the ceiling,
+remove the dependency, or raise its ceiling in `kryos.toml`, and only if
+you trust the new authority. A package a capped dependency imports
+inherits its ceiling; the message then reads ``dependency `evil`, imported
+through `textfmt`, exceeds its capability ceiling``, and the fix is the same
+(or give `evil` its own entry). Ceiling names are the lowercase capability
+names (`net`, `net:http`, `fs:read`, `process`, ...); an unknown name, a
+non-array value, a ceiling for a package that is neither declared nor
+installed, or a top-level `[caps]` table is a `kryos.toml` error. See
+[Dependency ceilings](10-capabilities.md#dependency-ceilings).
+
 ### W0400 -- tracked value discarded
 
 A `Tracked<T>` value (from `std::tracked`) carries provenance/lineage

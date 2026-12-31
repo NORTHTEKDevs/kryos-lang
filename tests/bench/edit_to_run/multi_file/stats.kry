@@ -1,0 +1,29 @@
+// Numeric summaries over std::iter.
+
+use std::iter::{map, filter, fold}
+
+fn total(xs: [i64]) -> i64 {
+    return fold(xs, 0, |acc: i64, x: i64| acc + x)
+}
+
+fn mean(xs: [i64]) -> f64 {
+    if len(xs) == 0 {
+        return 0.0
+    }
+    return (total(xs) as f64) / (len(xs) as f64)
+}
+
+fn evens_squared(xs: [i64]) -> [i64] {
+    let evens = filter(xs, |x: i64| x % 2 == 0)
+    return map(evens, |x: i64| x * x)
+}
+
+fn largest(xs: [i64]) -> i64 {
+    let mut best: i64 = 0
+    for x in xs {
+        if x > best {
+            best = x
+        }
+    }
+    return best
+}

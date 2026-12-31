@@ -62,7 +62,7 @@ pub struct LlvmCodegen {
     /// now: a recursive enum reached again through its own tuple payload
     /// (`enum E { A((bool, E)), B }`) is left alone at the inner level (a
     /// leak, never a free) instead of recursing forever while emitting IR.
-    /// Deeper levels call the enum's `__kryos_mapval_drop_<E>` (1.4.1).
+    /// Deeper levels call the enum's `__kryos_arcbox_drop_<E>` (1.4.1).
     tuple_enum_drop_stack: Vec<String>,
     /// Tuple map-value drop helpers (`__kryos_mapval_tdrop_<T>`) a map free
     /// referenced: (name, tuple type, emitted yet). Emitted with the footer.
@@ -3004,8 +3004,8 @@ impl LlvmCodegen {
     }
 
     /// The `__kryos_mapval_tdrop_<T>` helpers `emit_map_free` referenced: one
-    /// reference to a tuple map value (an arc box holding the inline tuple),
-    /// released like a replaced one (`DropIfNe` via_map): the last owner drops
+    /// reference to a tuple map value (a kryos_calloc box holding the inline
+    /// tuple), released like a replaced one (`DropIfNe`): the last owner drops
     /// the elements, then the box. A helper's body can reference another.
     fn emit_mapval_tuple_drops(&mut self) {
         let dummy = MirFunction {
@@ -3079,14 +3079,13 @@ impl LlvmCodegen {
             self.emit_line("  %isnull = icmp eq ptr %ptr, null");
             self.emit_line("  br i1 %isnull, label %done, label %body");
             self.emit_line("body:");
-            self.emit_line("  %rc = call i64 @kryos_arc_ref_count(ptr %ptr)");
-            self.emit_line("  %last = icmp sle i64 %rc, 1");
-            self.emit_line("  br i1 %last, label %elems, label %rel");
+            // v1.5: the array element's box (kryos_calloc + owner word).
+            self.emit_line("  %sh = call i64 @kryos_struct_release_shared(ptr %ptr)");
+            self.emit_line("  %other = icmp ne i64 %sh, 0");
+            self.emit_line("  br i1 %other, label %done, label %elems");
             self.emit_line("elems:");
             self.emit_tuple_drop("%ptr", &tty, tes, &dummy);
-            self.emit_line("  br label %rel");
-            self.emit_line("rel:");
-            self.emit_line("  call void @kryos_arc_release(ptr %ptr)");
+            self.emit_line("  call void @kryos_free(ptr %ptr)");
             self.emit_line("  br label %done");
             self.emit_line("done:");
             self.emit_line("  ret void");
@@ -3136,26 +3135,22 @@ impl LlvmCodegen {
             self.emit_line("  ret void");
             self.emit_line("}");
             self.emit_blank();
-            // A MAP's struct value is an arc box holding the struct (see the
-            // map-insert boxing); `kryos_map_free_with` releases each one
-            // through this: the fields, then the box -- the same sequence a
-            // map-slot overwrite (DropIfNe via_map) uses.
-            // 1.4.1: the fields go only with the box's LAST reference. A box
-            // shared by two maps (a `spawn` map snapshot retains its struct
-            // values) had its fields freed once per map.
+            // A MAP's struct value is the array element's box (v1.5:
+            // kryos_calloc + owner word, see the map-insert boxing);
+            // `kryos_map_free_with` releases each one through this, the same
+            // sequence a replaced element or map slot (`DropIfNe`) uses: the
+            // fields go only with the box's LAST owner, then the box.
             self.emit_line(&format!("define internal void @__kryos_mapval_drop_{name}(ptr %ptr) {{"));
             self.emit_line("entry:");
             self.emit_line("  %isnull = icmp eq ptr %ptr, null");
             self.emit_line("  br i1 %isnull, label %done, label %body");
             self.emit_line("body:");
-            self.emit_line("  %rc = call i64 @kryos_arc_ref_count(ptr %ptr)");
-            self.emit_line("  %last = icmp sle i64 %rc, 1");
-            self.emit_line("  br i1 %last, label %fields, label %rel");
+            self.emit_line("  %sh = call i64 @kryos_struct_release_shared(ptr %ptr)");
+            self.emit_line("  %other = icmp ne i64 %sh, 0");
+            self.emit_line("  br i1 %other, label %done, label %fields");
             self.emit_line("fields:");
             self.emit_line(&format!("  call void @{drop_name}(ptr %ptr)"));
-            self.emit_line("  br label %rel");
-            self.emit_line("rel:");
-            self.emit_line("  call void @kryos_arc_release(ptr %ptr)");
+            self.emit_line("  call void @kryos_free(ptr %ptr)");
             self.emit_line("  br label %done");
             self.emit_line("done:");
             self.emit_line("  ret void");
@@ -3177,7 +3172,10 @@ impl LlvmCodegen {
             self.emit_line("  ret void");
             self.emit_line("}");
             self.emit_blank();
-            self.emit_line(&format!("define internal void @__kryos_mapval_drop_{name}(ptr %ptr) {{"));
+            // An enum boxed by the generic aggregate coercion (a tuple's enum
+            // element): an arc box, released payload-then-box by its last
+            // reference.
+            self.emit_line(&format!("define internal void @__kryos_arcbox_drop_{name}(ptr %ptr) {{"));
             self.emit_line("entry:");
             self.emit_line("  %isnull = icmp eq ptr %ptr, null");
             self.emit_line("  br i1 %isnull, label %done, label %body");
@@ -3192,6 +3190,14 @@ impl LlvmCodegen {
             self.emit_line("  call void @kryos_arc_release(ptr %ptr)");
             self.emit_line("  br label %done");
             self.emit_line("done:");
+            self.emit_line("  ret void");
+            self.emit_line("}");
+            self.emit_blank();
+            // v1.5: a map's enum value is the array element's box
+            // (kryos_calloc + owner word), dropped like one.
+            self.emit_line(&format!("define internal void @__kryos_mapval_drop_{name}(ptr %ptr) {{"));
+            self.emit_line("entry:");
+            self.emit_enum_drop("%ptr", &name, &dummy);
             self.emit_line("  ret void");
             self.emit_line("}");
             self.emit_blank();
@@ -3782,7 +3788,7 @@ impl LlvmCodegen {
         // on `self.stackable_locals` inside emit_aggregate_array, Drop, etc.
         self.stackable_locals = Self::compute_stackable_locals(func);
         self.owned_copy_locals =
-            kryos_mir::copy_own::owned_copy_locals(func, &self.copy_structs, &self.struct_defs);
+            kryos_mir::copy_own::owned_copy_locals_of(func, &self.copy_structs, &self.struct_defs);
 
         let fn_text_start = self.output.len();
         // Build the local type map for this function.
@@ -4595,7 +4601,7 @@ impl LlvmCodegen {
                 };
                 self.emit_local_drop_value(*local, &val, func);
             }
-            Instruction::DropIfNe { old, new, ty, via_map, .. } => {
+            Instruction::DropIfNe { old, new, ty, .. } => {
                 // Guarded drop for an overwritten container slot / struct
                 // field holding a Struct/Enum value (LEDGER item 49). `old`
                 // is a plain I64 local holding the raw handle read back
@@ -4641,72 +4647,35 @@ impl LlvmCodegen {
                     match ty {
                         MirType::Struct(name)
                             if !self.copy_structs.contains(name) => {
-                                if !*via_map {
-                                    // A kryos_calloc box can have other owners
-                                    // (`let mut b = a` of an array of structs
-                                    // retains every element box). Only the
-                                    // last owner releases the fields; the
-                                    // others just give up their reference, or
-                                    // the box still held by the sibling is left
-                                    // with freed str / array / map fields.
-                                    let sh = self.next_temp();
-                                    let shared = self.next_temp();
-                                    self.emit_line(&format!(
-                                        "  {sh} = call i64 @kryos_struct_release_shared(ptr {old_ptr})"
-                                    ));
-                                    self.emit_line(&format!("  {shared} = icmp ne i64 {sh}, 0"));
-                                    let own_label = format!("dropifne_own_{uid}");
-                                    self.emit_line(&format!(
-                                        "  br i1 {shared}, label %{skip_label}, label %{own_label}"
-                                    ));
-                                    self.emit_line(&format!("{own_label}:"));
-                                }
+                                // One box for every container element (v1.5:
+                                // array element and map value alike), a
+                                // kryos_calloc box that can have other owners
+                                // (`let mut b = a` of an array of structs
+                                // retains every element box). Only the last
+                                // owner releases the fields; the others just
+                                // give up their reference, or the box still
+                                // held by the sibling is left with freed
+                                // str / array / map fields.
+                                let sh = self.next_temp();
+                                let shared = self.next_temp();
+                                self.emit_line(&format!(
+                                    "  {sh} = call i64 @kryos_struct_release_shared(ptr {old_ptr})"
+                                ));
+                                self.emit_line(&format!("  {shared} = icmp ne i64 {sh}, 0"));
+                                let own_label = format!("dropifne_own_{uid}");
+                                self.emit_line(&format!(
+                                    "  br i1 {shared}, label %{skip_label}, label %{own_label}"
+                                ));
+                                self.emit_line(&format!("{own_label}:"));
                                 self.emit_struct_drop(&old_ptr, name, func);
-                                if *via_map {
-                                    // Boxed via kryos_arc_alloc_i64 (map
-                                    // value), not kryos_calloc -- release
-                                    // through the matching ARC allocator.
-                                    self.emit_line(&format!(
-                                        "  call void @kryos_arc_release(ptr {old_ptr})"
-                                    ));
-                                } else {
-                                    self.emit_line(&format!(
-                                        "  call void @kryos_free(ptr {old_ptr})"
-                                    ));
-                                }
+                                self.emit_line(&format!("  call void @kryos_free(ptr {old_ptr})"));
                             }
                         MirType::Enum(name) => {
-                            if *via_map {
-                                self.emit_enum_drop_payload(&old_ptr, name, func);
-                                self.emit_line(&format!(
-                                    "  call void @kryos_arc_release(ptr {old_ptr})"
-                                ));
-                            } else {
-                                self.emit_enum_drop(&old_ptr, name, func);
-                            }
+                            self.emit_enum_drop(&old_ptr, name, func);
                         }
-                        // A replaced tuple MAP value: an arc box holding the
-                        // inline tuple (the `release_tuple_box` layout, for
-                        // the shapes its flat kinds cannot describe). The last
-                        // owner releases the elements, then the box.
-                        MirType::Tuple(tes) if *via_map => {
-                            let tty = self.sig_ty_to_llvm(ty);
-                            let tes = tes.clone();
-                            let rc = self.next_temp();
-                            self.emit_line(&format!("  {rc} = call i64 @kryos_arc_ref_count(ptr {old_ptr})"));
-                            let last = self.next_temp();
-                            self.emit_line(&format!("  {last} = icmp sle i64 {rc}, 1"));
-                            let tdrop = format!("dropifne_mtuple_{uid}");
-                            let trel = format!("dropifne_mtuple_rel_{uid}");
-                            self.emit_line(&format!("  br i1 {last}, label %{tdrop}, label %{trel}"));
-                            self.emit_line(&format!("{tdrop}:"));
-                            self.emit_tuple_drop(&old_ptr, &tty, &tes, func);
-                            self.emit_line(&format!("  br label %{trel}"));
-                            self.emit_line(&format!("{trel}:"));
-                            self.emit_line(&format!("  call void @kryos_arc_release(ptr {old_ptr})"));
-                        }
-                        // The replaced tuple element: a counted box, so only
-                        // its last owner releases the elements and the box.
+                        // The replaced tuple element or map value: a counted
+                        // box, so only its last owner releases the elements
+                        // and the box.
                         MirType::Tuple(tes) => {
                             let tty = self.sig_ty_to_llvm(ty);
                             let tes = tes.clone();
@@ -6728,9 +6697,10 @@ impl LlvmCodegen {
                             // in-place mutation (`m[k].field = x`) writes
                             // through the handle map_get returns: a by-value
                             // slot made that inttoptr(raw field value) ->
-                            // AOT segfault at ~0x1. Same kryos_arc_alloc_i64
-                            // box the multi-field coercion already emits, so
-                            // multi-field behavior is unchanged.
+                            // AOT segfault at ~0x1. v1.5: the box is the array
+                            // element's (kryos_calloc + owner word), so one
+                            // drop path (`DropIfNe`, `__kryos_mapval_drop_<T>`)
+                            // serves both containers.
                             let size_ptr = self.next_temp();
                             self.emit_line(&format!(
                                 "  {size_ptr} = getelementptr {actual_ty}, ptr null, i32 1"
@@ -6739,13 +6709,13 @@ impl LlvmCodegen {
                             self.emit_line(&format!(
                                 "  {size_i64} = ptrtoint ptr {size_ptr} to i64"
                             ));
-                            let heap_i64 = self.next_temp();
-                            self.emit_line(&format!(
-                                "  {heap_i64} = call i64 @kryos_arc_alloc_i64(i64 {size_i64})"
-                            ));
                             let heap_ptr = self.next_temp();
                             self.emit_line(&format!(
-                                "  {heap_ptr} = inttoptr i64 {heap_i64} to ptr"
+                                "  {heap_ptr} = call ptr @kryos_calloc(i64 1, i64 {size_i64})"
+                            ));
+                            let heap_i64 = self.next_temp();
+                            self.emit_line(&format!(
+                                "  {heap_i64} = ptrtoint ptr {heap_ptr} to i64"
                             ));
                             self.emit_line(&format!("  store {actual_ty} {val}, ptr {heap_ptr}"));
                             heap_i64
@@ -9671,19 +9641,20 @@ impl LlvmCodegen {
                     let val_val = self.operand_to_llvm(v, func);
                     let val_ty = self.operand_type(v, func);
                     let key_i64 = self.coerce_value(&key_val, &key_ty, "i64");
-                    // A struct/enum VALUE is boxed (kryos_arc_alloc_i64), as
-                    // `m[k] = v` boxes it: the aggregate->i64 coercion took
-                    // the first FIELD, so `{"a": P { .. }}` stored a string
-                    // pointer as the struct box (AOT segfault on any read).
+                    // A struct/enum VALUE is boxed (kryos_calloc, the array
+                    // element's box), as `m[k] = v` boxes it: the
+                    // aggregate->i64 coercion took the first FIELD, so
+                    // `{"a": P { .. }}` stored a string pointer as the struct
+                    // box (AOT segfault on any read).
                     let val_i64 = if val_ty.starts_with('{') || val_ty.starts_with('%') {
                         let size_ptr = self.next_temp();
                         self.emit_line(&format!("  {size_ptr} = getelementptr {val_ty}, ptr null, i32 1"));
                         let size_i64 = self.next_temp();
                         self.emit_line(&format!("  {size_i64} = ptrtoint ptr {size_ptr} to i64"));
-                        let heap_i64 = self.next_temp();
-                        self.emit_line(&format!("  {heap_i64} = call i64 @kryos_arc_alloc_i64(i64 {size_i64})"));
                         let heap_ptr = self.next_temp();
-                        self.emit_line(&format!("  {heap_ptr} = inttoptr i64 {heap_i64} to ptr"));
+                        self.emit_line(&format!("  {heap_ptr} = call ptr @kryos_calloc(i64 1, i64 {size_i64})"));
+                        let heap_i64 = self.next_temp();
+                        self.emit_line(&format!("  {heap_i64} = ptrtoint ptr {heap_ptr} to i64"));
                         self.emit_line(&format!("  store {val_ty} {val_val}, ptr {heap_ptr}"));
                         heap_i64
                     } else {
@@ -13745,7 +13716,7 @@ impl LlvmCodegen {
                     let (v, p) = (self.next_temp(), self.next_temp());
                     self.emit_line(&format!("  {v} = load i64, ptr {gep}"));
                     self.emit_line(&format!("  {p} = inttoptr i64 {v} to ptr"));
-                    self.emit_line(&format!("  call void @__kryos_mapval_drop_{n}(ptr {p})"));
+                    self.emit_line(&format!("  call void @__kryos_arcbox_drop_{n}(ptr {p})"));
                 }
                 _ => {}
             }
@@ -14386,38 +14357,7 @@ fn split_aggregate_fields(agg: &str) -> Vec<String> {
 /// return normally, so it must not be excluded. See the matching comment on
 /// `is_unwind_source` in kryos-mir/src/lower.rs.
 fn post_call_exception_check_applies(value: &RValue) -> bool {
-    match value {
-        RValue::Call { func, args } => {
-            let true_assert_eq_intrinsic = func == "assert_eq" && args.len() == 2;
-            !func.starts_with("kryos_")
-                && !true_assert_eq_intrinsic
-                && !kryos_mir::ir::is_nothrow_copy_helper(func)
-                && !matches!(
-                    func.as_str(),
-                    "println"
-                        | "print"
-                        | "eprintln"
-                        | "sleep"
-                        | "sleep_ms"
-                        | "sqrt"
-                        | "floor"
-                        | "ceil"
-                        | "round"
-                        | "abs"
-                        | "min"
-                        | "max"
-                        | "assert"
-                        | "panic"
-                        | "len"
-                        | "range"
-                        | "to_string"
-                        | "exit"
-                        | "abort"
-                )
-        }
-        RValue::CallIndirect { .. } | RValue::VtableCall { .. } => true,
-        _ => false,
-    }
+    kryos_mir::ir::backend_checks_after_call(value)
 }
 
 /// True if any function in the module calls `kryos_exception_throw` (what

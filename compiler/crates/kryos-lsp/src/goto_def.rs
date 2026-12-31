@@ -1,4 +1,4 @@
-//! LSP go-to-definition — find the definition of a symbol.
+//! LSP go-to-definition - find the definition of a symbol.
 
 use serde_json::Value;
 use std::collections::HashMap;
@@ -70,7 +70,7 @@ pub fn goto_definition_cross_file(
     let root = parse_uri_to_path(workspace_root)?;
 
     // Collect .kry files from the workspace root (non-recursive first pass,
-    // then one level of subdirectories — keeps it cheap).
+    // then one level of subdirectories - keeps it cheap).
     let kry_files = collect_kry_files(&root);
 
     for file_path in &kry_files {
@@ -133,15 +133,36 @@ fn collect_kry_files_recursive(dir: &Path, depth: u32, max_depth: u32, out: &mut
 }
 
 /// Convert a `file://` URI to a filesystem `PathBuf`.
-fn parse_uri_to_path(uri: &str) -> Option<PathBuf> {
+pub(crate) fn parse_uri_to_path(uri: &str) -> Option<PathBuf> {
     let path_str = uri.strip_prefix("file:///")?;
-    // URI-decode percent-encoded characters (basic: spaces)
-    let decoded = path_str.replace("%20", " ");
+    // Percent-decode (`%20` spaces, VS Code's `c%3A` drive colons, UTF-8).
+    let decoded = percent_decode(path_str);
     // On Windows the URI looks like file:///C:/foo, giving us "C:/foo" after stripping.
-    // On Unix it looks like file:///home/foo, giving us "home/foo" — prepend '/'.
+    // On Unix it looks like file:///home/foo, giving us "home/foo" - prepend '/'.
     #[cfg(not(target_os = "windows"))]
     let decoded = format!("/{decoded}");
     Some(PathBuf::from(decoded))
+}
+
+/// Decode `%XX` escapes as UTF-8 bytes; a malformed escape is kept as-is.
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        match (bytes[i], bytes.get(i + 1).copied().and_then(hex), bytes.get(i + 2).copied().and_then(hex)) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (b, _, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Convert a filesystem path to a `file://` URI.

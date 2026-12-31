@@ -102,6 +102,11 @@ fn on() -> bool {
     }
 }
 
+/// Whether the report is on (raw-block tracking in `kryos_free_bytes` keys off it).
+pub fn enabled() -> bool {
+    on()
+}
+
 /// Decide the mode (and register the exit hook when enabled) at process
 /// start, so a program that never allocates a counted block still reports.
 /// Called from `kryos_rt_init`, which every compiled `main` runs first.

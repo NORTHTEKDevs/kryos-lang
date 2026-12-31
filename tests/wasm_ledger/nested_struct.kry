@@ -1,0 +1,34 @@
+struct Inner {
+    xs: [str],
+    tag: str,
+}
+
+struct Outer {
+    inner: Inner,
+    note: str,
+    n: i64,
+}
+
+fn build(k: i64) -> Outer {
+    let mut xs: [str] = []
+    xs = push(xs, "a" + to_string(k))
+    xs = push(xs, "b" + to_string(k))
+    let inner: Inner = Inner { xs: xs, tag: "t" + to_string(k) }
+    return Outer { inner: inner, note: "note" + to_string(k), n: k }
+}
+
+fn weigh(o: Outer) -> i64 {
+    return len(o.inner.xs) + len(o.inner.tag) + len(o.note) + o.n
+}
+
+fn main() {
+    let mut i: i64 = 0
+    let mut acc: i64 = 0
+    while i < 40 {
+        let mut o: Outer = build(i)
+        o.note = o.note + "!"
+        acc = acc + weigh(o)
+        i = i + 1
+    }
+    println(acc)
+}

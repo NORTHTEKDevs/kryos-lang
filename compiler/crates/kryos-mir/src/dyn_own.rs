@@ -56,148 +56,38 @@ fn dyn_local(dyn_ids: &HashSet<u32>, op: &Operand) -> Option<u32> {
     }
 }
 
-/// Every use of a dyn local by `inst`, one entry per operand position.
+/// Every use of a dyn local by `inst`, one entry per operand position
+/// (`ownership::for_each_use` walks the positions; this is what each one does
+/// to a trait object).
 fn inst_uses(
     inst: &Instruction,
     dyn_ids: &HashSet<u32>,
     borrows: &dyn Fn(&str) -> bool,
 ) -> Vec<(u32, Use)> {
+    use crate::ownership::Pos;
     let mut out: Vec<(u32, Use)> = Vec::new();
-    let mut push = |op: &Operand, k: Use| {
-        if let Some(l) = dyn_local(dyn_ids, op) {
-            out.push((l, k));
+    crate::ownership::for_each_use(inst, &mut |l, pos| {
+        if !dyn_ids.contains(&l) {
+            return;
         }
-    };
-    match inst {
-        Instruction::Assign { value, .. } => match value {
-            RValue::Use(op) => push(op, Use::Copy),
-            RValue::Call { func, args } => {
-                // The compensating retain / guarded release helpers only bump
-                // or drop a count on the handle they are given; they store
-                // nothing.
-                let helper = matches!(func.as_str(), "kryos_fn_retain" | "kryos_fn_release_if_ne");
-                let k = if borrows(func) || helper { Use::Borrow } else { Use::Own };
-                for a in args {
-                    push(a, k);
-                }
+        let k = match pos {
+            Pos::Copy => Use::Copy,
+            // The compensating retain / guarded release helpers only bump or
+            // drop a count on the handle they are given; they store nothing.
+            Pos::CallArg { func, .. }
+                if borrows(func) || matches!(func, "kryos_fn_retain" | "kryos_fn_release_if_ne") =>
+            {
+                Use::Borrow
             }
-            RValue::CallIndirect { callee, args } => {
-                push(callee, Use::Borrow);
-                for a in args {
-                    push(a, Use::Borrow);
-                }
-            }
-            RValue::VtableCall { object, args, .. } => {
-                push(object, Use::Borrow);
-                for a in args {
-                    push(a, Use::Borrow);
-                }
-            }
-            RValue::MakeTraitObject { value, .. } => push(value, Use::Own),
-            RValue::BinOp { left, right, .. } => {
-                push(left, Use::Own);
-                push(right, Use::Own);
-            }
-            RValue::UnOp { operand, .. }
-            | RValue::Cast { operand, .. }
-            | RValue::EnumTag { operand }
-            | RValue::EnumPayload { operand, .. }
-            | RValue::Deref { operand } => push(operand, Use::Own),
-            RValue::ArcAlloc { inner } => push(inner, Use::Own),
-            RValue::Array(ops) | RValue::Tuple(ops) | RValue::StringConcat(ops) => {
-                for o in ops {
-                    push(o, Use::Own);
-                }
-            }
-            RValue::EnumVariant { fields, .. } => {
-                for o in fields {
-                    push(o, Use::Own);
-                }
-            }
-            RValue::Struct { fields, .. } => {
-                for (_, o) in fields {
-                    push(o, Use::Own);
-                }
-            }
-            RValue::Field { object, .. } => push(object, Use::Borrow),
-            RValue::Index { object, index } => {
-                push(object, Use::Own);
-                push(index, Use::Own);
-            }
-            RValue::Closure { captures, .. } => {
-                for o in captures {
-                    push(o, Use::Own);
-                }
-            }
-            RValue::Map(entries) => {
-                for (k, v) in entries {
-                    push(k, Use::Own);
-                    push(v, Use::Own);
-                }
-            }
-            RValue::Range { start, end, .. } => {
-                if let Some(s) = start {
-                    push(s, Use::Own);
-                }
-                if let Some(e) = end {
-                    push(e, Use::Own);
-                }
-            }
-            RValue::AddrOf { local, .. } => {
-                if dyn_ids.contains(&local.0) {
-                    out.push((local.0, Use::Own));
-                }
-            }
-            RValue::Comptime(inner) => {
-                // Not reachable for a dyn local in practice; stay leak-safe.
-                let wrapped = Instruction::Assign {
-                    dest: LocalId(u32::MAX),
-                    value: (**inner).clone(),
-                };
-                return inst_uses(&wrapped, dyn_ids, borrows);
-            }
-            RValue::ConstInt(_)
-            | RValue::ConstFloat(_)
-            | RValue::ConstBool(_)
-            | RValue::ConstString(_)
-            | RValue::ConstNone => {}
-        },
-        Instruction::StoreField { object, value, .. } => {
-            push(object, Use::Borrow);
-            push(value, Use::Own);
-        }
-        Instruction::StoreDeref { ptr, value } => {
-            push(ptr, Use::Own);
-            push(value, Use::Own);
-        }
-        Instruction::Spawn { args, .. } => {
-            for a in args {
-                push(a, Use::Own);
-            }
-        }
-        Instruction::Send { channel, value } => {
-            for l in [channel, value] {
-                if dyn_ids.contains(&l.0) {
-                    out.push((l.0, Use::Own));
-                }
-            }
-        }
-        Instruction::ActorSpawn { state, .. } => push(state, Use::Own),
-        Instruction::ActorSend { args, .. } => {
-            for a in args {
-                push(a, Use::Own);
-            }
-        }
-        Instruction::ActorStateStore { value, .. } => push(value, Use::Own),
-        Instruction::ArcRetain { .. }
-        | Instruction::ArcRelease { .. }
-        | Instruction::Drop { .. }
-        | Instruction::DropIfNe { .. }
-        | Instruction::Nop
-        | Instruction::DebugLine(_)
-        | Instruction::Receive { .. }
-        | Instruction::ActorStateLoad { .. } => {}
-    }
+            Pos::IndirectCallee
+            | Pos::IndirectArg { .. }
+            | Pos::VtableArg
+            | Pos::FieldObject
+            | Pos::StoreObject => Use::Borrow,
+            _ => Use::Own,
+        };
+        out.push((l, k));
+    });
     out
 }
 

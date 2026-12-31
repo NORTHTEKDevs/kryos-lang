@@ -1,0 +1,30 @@
+struct Item {
+    name: str,
+    qty: i64,
+}
+
+fn mk(k: i64) -> Item {
+    return Item { name: "item" + to_string(k), qty: k }
+}
+
+fn keep(it: Item) -> Item {
+    return it
+}
+
+fn main() {
+    let mut round: i64 = 0
+    let mut acc: i64 = 0
+    while round < 20 {
+        let mut items: [Item] = []
+        let mut k: i64 = 0
+        while k < 4 {
+            let it: Item = mk(k)
+            items = push(items, it)
+            k = k + 1
+        }
+        let first: Item = keep(items[0])
+        acc = acc + len(first.name) + items[3].qty + len(items[2].name)
+        round = round + 1
+    }
+    println(acc)
+}

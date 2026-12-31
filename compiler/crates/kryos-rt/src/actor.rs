@@ -100,6 +100,22 @@ pub extern "C" fn kryos_actor_spawn(entry_fn: extern "C" fn(*mut u8), state_ptr:
         // vanishing with the thread.
         crate::exception::kryos_exception_report_thread_fatal_if_pending();
 
+        // The dispatch loop returned: its mailbox was closed and drained, it
+        // released every value the state fields held, and no handler runs
+        // again. The state block (one `kryos_arc_alloc_i64`, its only
+        // reference handed to this thread) goes with it. Before, it stayed
+        // alive past the join at `main` exit, with everything its fields held.
+        if !ptr.is_null() {
+            {
+                let mut ids = match state_ids().lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                ids.remove(&state_addr);
+            }
+            crate::arc::kryos_arc_release(ptr);
+        }
+
         // Mark mailbox closed after actor function returns.
         {
             let mut mb = match entry_for_thread.mailbox.lock() {

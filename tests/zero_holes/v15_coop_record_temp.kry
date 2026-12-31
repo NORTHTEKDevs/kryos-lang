@@ -1,0 +1,15 @@
+// v1.5 Task 7 (gate triage): `coop_record` only reads its `str` argument,
+// so a computed argument temp is the caller's to release
+// (tests/security/attack_closure_lock_coop_*.kry `caller`).
+// expect-out: x=1
+// free-diag: 1
+fn rec(tag: str, n: i64) -> i64 {
+    coop_record(tag + "=" + to_string(n))
+    return n
+}
+@capabilities(all)
+fn main() {
+    coop_reset()
+    let n = rec("x", 1)
+    println(coop_order())
+}

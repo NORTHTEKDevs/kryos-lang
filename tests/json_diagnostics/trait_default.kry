@@ -1,0 +1,13 @@
+trait Loader {
+    fn load(self) -> str {
+        return file_read("x.txt")
+    }
+}
+
+struct S { n: i64 }
+impl Loader for S {}
+
+fn main() {
+    let s = S { n: 1 }
+    println(s.load())
+}

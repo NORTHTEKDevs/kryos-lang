@@ -1,20 +1,23 @@
 // ============================================================
-// demo_broker.kry -- the spec's done-criteria scenario, end to end.
+// demo_broker.kry -- the broker end to end.
 //
 //   kryos run ecosystem/kryos-tool-broker/demo_broker.kry
 //
-// Registers three tools with distinct declared capabilities, then runs the same
-// turn under two different agent grants:
-//   - a "compute-only" agent: the net tool is REFUSED, the compute tool RUNS
-//   - a "trusted" agent ({compute, net, io}): all three RUN
-// Finally it prints the audit trail, showing both attempts recorded -- exactly
-// the spec's "audit trail records both attempts".
+// One root `host` holds {compute, net, io}. It delegates {compute} to agent A
+// and {compute, net, io} to agent B; the broker stores both grants, so a
+// caller only ever names an identity. The same three tools are dispatched
+// for each agent, then B sub-delegates (once within its grant, once with an
+// excess that is refused, then the same excess with explicit narrowing).
+// Every decision is written to a hash-chained log before it takes effect;
+// the demo signs a checkpoint and verifies the log with the public key.
 // ============================================================
 
 use std::result::{Result, Ok, Err}
+use std::fs::{remove_file}
 use caps
+use delegation
+use audit_log
 use broker
-use attenuate
 
 @capabilities()
 fn summarize_tool(s: str) -> str {
@@ -32,61 +35,89 @@ fn write_report_tool(s: str) -> str {
 }
 
 @capabilities()
-fn build_broker() -> ToolBroker {
-    let mut b = broker_new()
-    b = register(b, "summarize", ["compute"], summarize_tool)
-    b = register(b, "fetch_url", ["net"], fetch_tool)
-    b = register(b, "write_report", ["io"], write_report_tool)
-    return b
+fn show(d: Decision) {
+    let k = decision_kind_name(d.kind)
+    let mut who = d.parent + " -> " + d.child
+    if len(d.tool) > 0 {
+        who = "tool " + d.tool
+    } elif d.op == "checkpoint" {
+        who = "log"
+    }
+    println("  " + k + "  " + d.op + " " + who + " effective=" + caps_render(d.effective) + "  (" + d.reason + ")")
 }
 
-// Run one tool under one grant, print the outcome, return the threaded broker.
-@capabilities()
-fn run_one(b: ToolBroker, grant: [str], name: str, args: str) -> ToolBroker {
-    let r = dispatch(b, grant, name, args)
+@capabilities(fs:read, fs:write, crypto)
+fn run_one(b: ToolBroker, agent: str, tool: str, args: str) -> ToolBroker {
+    let r = dispatch(b, agent, tool, args)
     match r.outcome {
-        Result::Ok(out) => println("  ALLOW  " + name + "(" + args + ") -> " + out),
-        Result::Err(e) => println("  REFUSE " + name + "(" + args + ") -> " + dispatch_error_message(e)),
+        Ok(out) => println("  ALLOW  " + agent + " " + tool + "(" + args + ") -> " + out),
+        Err(e) => println("  REFUSE " + agent + " " + tool + " -> " + dispatch_error_message(e)),
     }
     return r.broker
 }
 
+@capabilities(fs:read, fs:write, crypto)
+fn step(st: BrokerStep) -> ToolBroker {
+    show(st.decision)
+    return st.broker
+}
+
+@capabilities(process, fs:read, fs:write, crypto)
 fn main() {
-    let mut b = build_broker()
-    println("registered tools: summarize[compute], fetch_url[net], write_report[io]")
-    println("")
-
-    // --- Turn 1: a least-privilege agent granted only {compute} ---
-    println("agent A grant = " + caps_render(["compute"]))
-    b = run_one(b, ["compute"], "summarize", "the meeting notes")
-    b = run_one(b, ["compute"], "fetch_url", "https://example.com")
-    b = run_one(b, ["compute"], "write_report", "Q3")
-    println("")
-
-    // --- Turn 2: a trusted agent granted {compute, net, io} ---
-    println("agent B grant = " + caps_render(["compute", "net", "io"]))
-    b = run_one(b, ["compute", "net", "io"], "summarize", "the meeting notes")
-    b = run_one(b, ["compute", "net", "io"], "fetch_url", "https://example.com")
-    b = run_one(b, ["compute", "net", "io"], "write_report", "Q3")
-    println("")
-
-    // --- Attenuation: a meta-tool with {compute, io} sub-delegates ---
-    println("attenuation: meta-tool grant = " + caps_render(["compute", "io"]))
-    match attenuate(["compute", "io"], ["io"]) {
-        Result::Ok(g) => println("  delegate " + caps_render(["io"]) + " -> OK (within grant): " + caps_render(g)),
-        Result::Err(x) => println("  delegate " + caps_render(["io"]) + " -> REFUSED escalation: " + caps_render(x)),
+    let mut dir = env_get("TEMP")
+    if len(dir) == 0 {
+        dir = env_get("TMPDIR")
     }
-    match attenuate(["compute", "io"], ["net"]) {
-        Result::Ok(g) => println("  delegate " + caps_render(["net"]) + " -> OK: " + caps_render(g)),
-        Result::Err(x) => println("  delegate " + caps_render(["net"]) + " -> REFUSED escalation, excess " + caps_render(x)),
+    if len(dir) == 0 {
+        dir = "/tmp"
     }
+    let path = dir + "/kryos-tool-broker-demo.log"
+    if file_exists(path) == 1 {
+        remove_file(path)
+    }
+    let key = ed25519_generate()
+    let mut b = broker_new_closed()
+    match broker_open(path, key, 0) {
+        Ok(opened) => {
+            b = opened
+        },
+        Err(e) => {
+            println("cannot open the audit log: " + e)
+            exit(1)
+        },
+    }
+    println("audit log: " + path)
+    println("setup:")
+    b = step(register_root(b, "host", ["compute", "net", "io"]))
+    b = step(register_tool(b, "summarize", ["compute"], summarize_tool))
+    b = step(register_tool(b, "fetch_url", ["net"], fetch_tool))
+    b = step(register_tool(b, "write_report", ["io"], write_report_tool))
+    b = step(delegate(b, "host", "agent-a", ["compute"], DelegateMode.Strict))
+    b = step(delegate(b, "host", "agent-b", ["compute", "net", "io"], DelegateMode.Strict))
     println("")
 
-    // --- The audit trail: every attempt, allowed or refused ---
-    println("audit trail (" + to_string(len(b.audit)) + " entries):")
-    let mut i = 0
-    while i < len(b.audit) {
-        println("  [" + to_string(i) + "] " + b.audit[i])
-        i = i + 1
-    }
+    println("agent-a (stored grant {{compute}}):")
+    b = run_one(b, "agent-a", "summarize", "the meeting notes")
+    b = run_one(b, "agent-a", "fetch_url", "https://example.com")
+    b = run_one(b, "agent-a", "write_report", "Q3")
+    println("")
+    println("agent-b (stored grant {{compute, io, net}}):")
+    b = run_one(b, "agent-b", "summarize", "the meeting notes")
+    b = run_one(b, "agent-b", "fetch_url", "https://example.com")
+    b = run_one(b, "agent-b", "write_report", "Q3")
+    println("")
+
+    println("sub-delegation from agent-a:")
+    b = step(delegate(b, "agent-a", "helper", ["compute"], DelegateMode.Strict))
+    b = step(delegate(b, "agent-a", "fetcher", ["compute", "net"], DelegateMode.Strict))
+    b = step(delegate(b, "agent-a", "fetcher", ["compute", "net"], DelegateMode.Narrow))
+    b = run_one(b, "fetcher", "fetch_url", "https://example.com")
+    println("")
+
+    b = step(checkpoint(b))
+    let rep = audit_verify(path, b.pub_hex)
+    println("")
+    println("verify against public key " + b.pub_hex + ":")
+    println("  ok=" + to_string(rep.ok) + " records=" + to_string(rep.records) + " signed_through=" + to_string(rep.signed_through) + " unsigned_tail=" + to_string(rep.unsigned_tail))
+    println("  (external check: kryos run verify_log.kry " + path + " " + b.pub_hex + " --require-signed)")
 }

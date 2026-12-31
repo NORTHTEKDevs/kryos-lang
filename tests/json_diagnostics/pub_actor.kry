@@ -1,0 +1,11 @@
+pub actor Reader {
+    state: i64
+    fn go(self) {
+        println(file_read("x.txt"))
+    }
+}
+
+fn main() {
+    let r = Reader()
+    r.go()
+}

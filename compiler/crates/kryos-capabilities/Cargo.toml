@@ -7,6 +7,10 @@ edition.workspace = true
 kryos-errors.workspace = true
 kryos-ast.workspace = true
 
+[dev-dependencies]
+kryos-lexer.workspace = true
+kryos-parser.workspace = true
+
 [features]
 # LEDGER item 41 re-measurement only: honors KRYOS_NO_HOTPARAM_ALL, which
 # weakens enforcement. Never enable in a shipped build.

@@ -69,3 +69,4 @@ pub const E0506: &str = "E0506"; // FFI capability violation
 pub const E0507: &str = "E0507"; // capability propagation violation
 pub const E0508: &str = "E0508"; // unsupported extern declaration shape
 pub const E0509: &str = "E0509"; // declaration uses a reserved compiler/runtime name
+pub const E0510: &str = "E0510"; // dependency exceeds its kryos.toml capability ceiling

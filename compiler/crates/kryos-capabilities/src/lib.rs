@@ -1,6 +1,6 @@
 //! Kryos compile-time capability checking.
 //!
-//! This crate enforces the Kryos capability system — a static analysis pass
+//! This crate enforces the Kryos capability system - a static analysis pass
 //! that restricts what functions, actors, and scopes are permitted to do.
 #![allow(clippy::should_implement_trait, clippy::if_same_then_else)]
 //!
@@ -14,7 +14,7 @@
 //!    use `io` unless the caller also has `io`.
 //!
 //! 3. **Immutability**: Capabilities are fixed at compile time. No runtime
-//!    escalation is permitted — self-heal actions like `add_capability`,
+//!    escalation is permitted - self-heal actions like `add_capability`,
 //!    `widen_sandbox`, etc. are prohibited.
 //!
 //! 4. **Budget and sandbox**: `@budget(N)` and `@sandbox` annotations provide
@@ -37,8 +37,14 @@ pub mod checker;
 pub mod model;
 pub mod native_symbols;
 
-pub use checker::{check_capabilities, check_capabilities_mode, CapabilityMode};
+pub use checker::{
+    check_capabilities, check_capabilities_mode, check_dependency_ceilings, CapabilityMode,
+    DepCeiling,
+};
 pub use model::{required_capability_for_builtin, Budget, Capability, CapabilitySet, Sandbox};
 pub use native_symbols::{classify_native_symbol, NativeClass};
 pub use checker::check_raw_memory_direct;
-pub use checker::effective_function_capabilities;
+pub use checker::{
+    effective_capabilities_in_file, effective_function_capabilities, file_capability_report,
+    FnReport, Sink,
+};

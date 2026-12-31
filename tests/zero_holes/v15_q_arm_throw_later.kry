@@ -1,0 +1,59 @@
+// expect-out: 5000
+// free-diag: 1
+// v1.5 Task 7 review (I4): the `q_arm` double-free shape on the exception
+// exit codegen synthesizes for a call outside a `try`. After
+// `let v = passes(i.t + "!")?` finished, `thrower(v)` raises; that exit
+// must not release `i.t` and the argument temp again (its release list is
+// built by the same enclosing_stmt_temps as a `return`'s).
+use std::option::{Option, Some, None}
+
+struct In {
+    t: str,
+}
+
+fn passes(t: str) -> Result<str, str> {
+    return Ok("P" + t)
+}
+
+fn thrower(v: str) -> str {
+    if len(v) > 100 {
+        return v
+    }
+    throw "T" + v
+}
+
+fn q_arm(s: str) -> Result<str, str> {
+    let o = Some(In { t: "i" + s })
+    match o {
+        Some(i) => {
+            let v = passes(i.t + "!")?
+            let w = thrower(v)
+            return Ok(w)
+        }
+        None() => {
+            return Ok("n")
+        }
+    }
+    return Ok("z")
+}
+
+fn main() {
+    let mut acc = 0
+    let mut i = 0
+    while i < 1000 {
+        try {
+            match q_arm("a") {
+                Ok(v) => {
+                    acc = acc + 100000
+                }
+                Err(e) => {
+                    acc = acc + 100000
+                }
+            }
+        } catch (e) {
+            acc = acc + len(e)
+        }
+        i = i + 1
+    }
+    println(to_string(acc))
+}

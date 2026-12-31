@@ -1118,6 +1118,31 @@ else
     tail -3 "$TMP/sdc" | sed 's/^/    /'; fail=1
 fi
 
+# v1.5 SEC-2: only toolchain-owned locations are trusted. A binary with no
+# trusted stdlib (simulated with a KRYOS_TRUSTED_STDLIB_DIR that does not
+# exist, which trusts nothing) used to fall back to a `stdlib/` folder above
+# the importing file, so a project or dependency laid out under one exempted
+# its own raw-memory code. Now nothing is exempt in that case.
+mkdir -p "$TMP/sec2/stdlib/proj"
+cp tests/security/cap_escape_raw_memory_import.kry "$TMP/sec2/stdlib/proj/main.kry"
+cp tests/security/cap_escape_raw_memory_peeker.kry "$TMP/sec2/stdlib/proj/"
+if KRYOS_TRUSTED_STDLIB_DIR="$TMP/sec2/no_such_dir" KRYOS_STDLIB_DIR="$TMP/sec2/stdlib" \
+    "$K" check "$TMP/sec2/stdlib/proj/main.kry" >"$TMP/s2" 2>&1; then
+    echo "  FAIL: a stdlib/ folder above a project exempted it from the raw-memory gate"
+    fail=1
+elif grep -q "str_to_ptr\` requires \`ffi\`" "$TMP/s2"; then
+    echo "  ok   a stdlib/ folder above a project is not trusted (still requires \`ffi\`)"
+else
+    echo "  FAIL: SEC-2 case rejected, but not for the capability reason:"
+    tail -3 "$TMP/s2" | sed 's/^/    /'; fail=1
+fi
+if KRYOS_TRUSTED_STDLIB_DIR="$(cd compiler/stdlib && pwd)" "$K" check "$TMP/nocascade.kry" >"$TMP/s2c" 2>&1; then
+    echo "  ok   control: KRYOS_TRUSTED_STDLIB_DIR=<real stdlib> trusts it"
+else
+    echo "  FAIL: KRYOS_TRUSTED_STDLIB_DIR=<real stdlib> over-rejects std::json:"
+    tail -3 "$TMP/s2c" | sed 's/^/    /'; fail=1
+fi
+
 # LEDGER root R2: a closure stored into a SLOT must widen the slot's row.
 #
 # The row layer typed an array / map literal by its FIRST element, bound a struct

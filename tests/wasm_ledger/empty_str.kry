@@ -1,0 +1,15 @@
+// Two empty dynamic strings alive at once: each is its own ledger entry
+// (an empty string must not share a handle with the next allocation).
+fn main() {
+    let s: str = "abcdef"
+    let mut total: i64 = 0
+    let mut i: i64 = 0
+    while i < 5 {
+        let a: str = substr(s, i, i)
+        let b: str = substr(s, i + 1, i + 1)
+        let c: str = a + b
+        total = total + len(a) + len(b) + len(c) + i
+        i = i + 1
+    }
+    println(to_string(total))
+}

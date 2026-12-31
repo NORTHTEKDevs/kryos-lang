@@ -1,0 +1,256 @@
+// ============================================================
+// test_delegation.kry -- the broker stores every principal's grant and
+// enforces the stored chain on dispatch and on every sub-delegation. A caller
+// can never supply a grant; it names an identity.
+// ============================================================
+
+use std::result::{Result, Ok, Err}
+use std::fs::{remove_file}
+use caps
+use delegation
+use broker
+
+@capabilities()
+fn read_tool(s: str) -> str {
+    return "read(" + s + ")"
+}
+
+@capabilities()
+fn write_tool(s: str) -> str {
+    return "wrote(" + s + ")"
+}
+
+@capabilities(process, fs:read, fs:write)
+fn fresh_log(name: str) -> str {
+    let mut dir = env_get("TEMP")
+    if len(dir) == 0 {
+        dir = env_get("TMPDIR")
+    }
+    if len(dir) == 0 {
+        dir = "/tmp"
+    }
+    // A per-run tag (the gate exports its PID), so two runs never share a log.
+    let mut tag = env_get("KRYOS_BROKER_TEST_TAG")
+    if len(tag) == 0 {
+        tag = to_string(time_millis())
+    }
+    let path = dir + "/kryos-broker-test-" + tag + "-" + name + ".log"
+    if file_exists(path) == 1 {
+        remove_file(path)
+    }
+    return path
+}
+
+// A broker with one root `host` holding {fs:read, fs:write}, the child `agent`
+// delegated only {fs:read}, and a read tool and a write tool registered.
+@capabilities(process, fs:read, fs:write, crypto)
+fn seeded(name: str) -> ToolBroker {
+    match broker_open(fresh_log(name), ed25519_generate(), 0) {
+        Ok(b0) => {
+            let mut b = b0
+            b = register_root(b, "host", ["fs:read", "fs:write"]).broker
+            b = register_tool(b, "read", ["fs:read"], read_tool).broker
+            b = register_tool(b, "write", ["fs:write"], write_tool).broker
+            let s = delegate(b, "host", "agent", ["fs:read"], DelegateMode.Strict)
+            assert(decision_kind_name(s.decision.kind) == "granted", "seed delegation must be granted: " + s.decision.reason)
+            return s.broker
+        },
+        Err(e) => {
+            assert(false, "broker_open failed: " + e)
+            return broker_new_closed()
+        },
+    }
+}
+
+@capabilities()
+fn dispatch_ran(r: DispatchResult) -> bool {
+    match r.outcome {
+        Ok(_) => return true,
+        Err(_) => return false,
+    }
+}
+
+@test
+@capabilities(process, fs:read, fs:write, crypto)
+fn test_child_cannot_exceed_its_stored_delegation() {
+    let b = seeded("deleg1")
+    let r = dispatch(b, "agent", "write", "x")
+    assert(!dispatch_ran(r), "agent was delegated only fs:read; the write tool must not run")
+    assert(contains(r.decision.reason, "excess={{fs:write}}") && !contains(r.decision.reason, "audit failed"), "dispatch refused for the excess, got " + r.decision.reason)
+    assert(caps_render(r.decision.delegated) == "{{fs:read}}", "decision names the stored delegation, got " + caps_render(r.decision.delegated))
+    assert(caps_render(r.decision.parent_grant) == "{{fs:read, fs:write}}", "decision names the parent grant, got " + caps_render(r.decision.parent_grant))
+    assert(r.decision.parent == "host" && r.decision.child == "agent", "decision names parent and child")
+    let ok = dispatch(r.broker, "agent", "read", "y")
+    assert(dispatch_ran(ok), "agent may run the read tool: " + ok.decision.reason)
+    assert(decision_kind_name(ok.decision.kind) == "granted", "read dispatch granted")
+    assert(caps_render(ok.decision.effective) == "{{fs:read}}", "effective scope is the tool's declared caps")
+}
+
+@test
+@capabilities(process, fs:read, fs:write, crypto)
+fn test_sub_delegation_uses_the_stored_grant() {
+    let b = seeded("deleg2")
+    // agent holds {fs:read}; its parent holds more. The stored grant decides.
+    let s = delegate(b, "agent", "sub", ["fs:read", "fs:write"], DelegateMode.Strict)
+    assert(decision_kind_name(s.decision.kind) == "refused", "escalating sub-delegation refused by default")
+    assert(contains(s.decision.reason, "fs:write"), "refusal names the excess, got " + s.decision.reason)
+    let g = grant_of(s.broker, "sub")
+    match g {
+        Ok(x) => assert(false, "a refused child must not exist, has " + caps_render(x)),
+        Err(_) => assert(true, ""),
+    }
+    // Narrowing only on explicit opt-in, and it says so.
+    let n = delegate(s.broker, "agent", "sub", ["fs:read", "fs:write"], DelegateMode.Narrow)
+    assert(decision_kind_name(n.decision.kind) == "narrowed", "opt-in narrowing is reported as narrowed")
+    assert(caps_render(n.decision.effective) == "{{fs:read}}", "narrowed to the parent's stored grant, got " + caps_render(n.decision.effective))
+    assert(caps_render(n.decision.requested) == "{{fs:read, fs:write}}", "decision keeps the request")
+    let r = dispatch(n.broker, "sub", "write", "z")
+    assert(!dispatch_ran(r), "a narrowed child cannot run the write tool")
+    assert(contains(r.decision.reason, "excess={{fs:write}}"), "refused for the excess, got " + r.decision.reason)
+}
+
+// Refused for the rule under test, not because the audit fence tripped: every
+// step below threads the broker returned by the previous one.
+@capabilities()
+fn refused_because(d: Decision, why: str) -> bool {
+    return decision_kind_name(d.kind) == "refused" && contains(d.reason, why)
+        && !contains(d.reason, "audit failed")
+}
+
+@test
+@capabilities(process, fs:read, fs:write, crypto)
+fn test_coarse_request_narrows_to_held_subcaps() {
+    let b = seeded("deleg3")
+    let n = delegate(b, "agent", "sub", ["io"], DelegateMode.Narrow)
+    assert(decision_kind_name(n.decision.kind) == "narrowed", "io under fs:read is a narrowing")
+    assert(caps_render(n.decision.effective) == "{{fs:read}}", "io clamps to fs:read, got " + caps_render(n.decision.effective))
+    let s = delegate(n.broker, "host", "peer", ["io"], DelegateMode.Strict)
+    assert(refused_because(s.decision, "excess {{io}}"), "strict io under fs:read+fs:write is refused: sub-caps never grant their family, got " + s.decision.reason)
+}
+
+@test
+@capabilities(process, fs:read, fs:write, crypto)
+fn test_identities_cannot_be_reused() {
+    let b = seeded("deleg4")
+    let again = delegate(b, "host", "agent", ["fs:read", "fs:write"], DelegateMode.Strict)
+    assert(refused_because(again.decision, "already exists"), "re-delegating an existing id is refused, got " + again.decision.reason)
+    let r = dispatch(again.broker, "agent", "write", "x")
+    assert(!dispatch_ran(r), "re-registration must not widen agent")
+    assert(refused_because(r.decision, "excess"), "agent still holds only fs:read, got " + r.decision.reason)
+    let root2 = register_root(r.broker, "agent", ["all"])
+    assert(refused_because(root2.decision, "already exists"), "an existing id cannot become a root, got " + root2.decision.reason)
+    let r2 = dispatch(root2.broker, "agent", "write", "x")
+    assert(!dispatch_ran(r2), "a refused root registration must not widen agent")
+    assert(refused_because(r2.decision, "excess"), "agent still holds only fs:read, got " + r2.decision.reason)
+    let dup = register_tool(r2.broker, "read", ["all"], write_tool)
+    assert(refused_because(dup.decision, "already registered"), "a duplicate tool name is refused, got " + dup.decision.reason)
+    let r3 = dispatch(dup.broker, "agent", "read", "q")
+    match r3.outcome {
+        Ok(out) => assert(out == "read(q)", "the original read tool still runs, got " + out),
+        Err(e) => assert(false, "read must still run: " + dispatch_error_message(e)),
+    }
+}
+
+@test
+@capabilities(process, fs:read, fs:write, crypto)
+fn test_revocation_fails_closed_for_the_whole_subtree() {
+    let b = seeded("deleg5")
+    let s = delegate(b, "agent", "sub", ["fs:read"], DelegateMode.Strict)
+    assert(decision_kind_name(s.decision.kind) == "granted", "sub delegation granted: " + s.decision.reason)
+    let rv = revoke(s.broker, "agent")
+    assert(decision_kind_name(rv.decision.kind) == "granted", "revoke of a live id is granted")
+    let r = dispatch(rv.broker, "sub", "read", "x")
+    assert(!dispatch_ran(r), "a descendant of a revoked id is refused")
+    assert(refused_because(r.decision, "revoked: agent"), "reason names revocation, got " + r.decision.reason)
+    let r2 = dispatch(r.broker, "agent", "read", "x")
+    assert(!dispatch_ran(r2), "a revoked id is refused")
+    assert(refused_because(r2.decision, "revoked: agent"), "reason names revocation, got " + r2.decision.reason)
+    // A refusal still records the scope the broker knows about.
+    assert(r2.decision.parent == "host", "the refused record names the parent, got '" + r2.decision.parent + "'")
+    assert(caps_render(r2.decision.delegated) == "{{fs:read}}", "and the stored delegation, got " + caps_render(r2.decision.delegated))
+    assert(caps_render(r2.decision.parent_grant) == "{{fs:read, fs:write}}", "and the parent grant, got " + caps_render(r2.decision.parent_grant))
+    let d = delegate(r2.broker, "sub", "subsub", ["fs:read"], DelegateMode.Strict)
+    assert(refused_because(d.decision, "revoked: agent"), "a revoked chain cannot delegate, got " + d.decision.reason)
+    let again = revoke(d.broker, "agent")
+    assert(refused_because(again.decision, "already revoked"), "a second revoke is refused, got " + again.decision.reason)
+    let reuse = delegate(again.broker, "host", "agent", ["fs:read"], DelegateMode.Strict)
+    assert(refused_because(reuse.decision, "already exists"), "a revoked id is never reissued, got " + reuse.decision.reason)
+    assert(caps_render(reuse.decision.parent_grant) == "{{fs:read, fs:write}}", "a duplicate-child refusal records the parent grant, got " + caps_render(reuse.decision.parent_grant))
+    let other = dispatch(reuse.broker, "host", "read", "x")
+    assert(dispatch_ran(other), "revoking agent leaves its parent intact: " + other.decision.reason)
+}
+
+@test
+@capabilities(process, fs:read, fs:write, crypto)
+fn test_unknown_identities_and_capabilities_fail_closed() {
+    let b = seeded("deleg6")
+    let r = dispatch(b, "nobody", "read", "x")
+    assert(!dispatch_ran(r), "an unknown agent is refused")
+    assert(refused_because(r.decision, "unknown identity nobody"), "got " + r.decision.reason)
+    let d = delegate(r.broker, "nobody", "x1", [], DelegateMode.Narrow)
+    assert(refused_because(d.decision, "unknown identity nobody"), "an unknown parent cannot delegate, got " + d.decision.reason)
+    let u = delegate(d.broker, "host", "x2", ["fs:read", "bogus"], DelegateMode.Narrow)
+    assert(refused_because(u.decision, "unknown capability"), "an unknown capability is refused even when narrowing, got " + u.decision.reason)
+    let t = register_tool(u.broker, "weird", ["bogus"], write_tool)
+    assert(refused_because(t.decision, "unknown capability"), "a tool declaring an unknown capability is refused, got " + t.decision.reason)
+    let bad = delegate(t.broker, "host", "has space", ["fs:read"], DelegateMode.Strict)
+    assert(refused_because(bad.decision, "invalid identity"), "an id outside [A-Za-z0-9_.:-] is refused, got " + bad.decision.reason)
+    let self_d = delegate(bad.broker, "host", "host", ["fs:read"], DelegateMode.Strict)
+    assert(refused_because(self_d.decision, "self-delegation"), "a principal cannot delegate to itself, got " + self_d.decision.reason)
+    let missing = dispatch(self_d.broker, "agent", "nope", "x")
+    match missing.outcome {
+        Ok(_) => assert(false, "an unknown tool must not run"),
+        Err(e) => match e {
+            DispatchError::UnknownTool(n) => assert(n == "nope", "names the tool"),
+            DispatchError::Refused(m) => assert(false, "expected UnknownTool, got Refused: " + m),
+            DispatchError::AuditFailed(m) => assert(false, "expected UnknownTool, got AuditFailed: " + m),
+        },
+    }
+}
+
+@test
+@capabilities(process, fs:read, fs:write, crypto)
+fn test_a_corrupted_chain_fails_closed() {
+    let b = seeded("deleg7")
+    let s = delegate(b, "agent", "sub", ["fs:read"], DelegateMode.Strict)
+    // Corrupt the table by hand: make host's parent `sub` (a cycle).
+    let mut c = s.broker
+    c.parents[0] = "sub"
+    let r = dispatch(c, "sub", "read", "x")
+    assert(!dispatch_ran(r), "a cyclic chain is refused")
+    assert(refused_because(r.decision, "cycle"), "reason names the cycle, got " + r.decision.reason)
+    // Undo the cycle, then widen agent's stored grant beyond host's by hand:
+    // the chain re-check on dispatch catches it.
+    let mut w = r.broker
+    w.parents[0] = ""
+    w.grants[1] = ["all"]
+    let r2 = dispatch(w, "agent", "write", "x")
+    assert(!dispatch_ran(r2), "a child grant wider than its parent's is refused")
+    assert(refused_because(r2.decision, "chain widened at agent"), "got " + r2.decision.reason)
+    // A dangling parent link fails closed too.
+    let mut g = r2.broker
+    g.grants[1] = ["fs:read"]
+    g.parents[1] = "ghost"
+    let r3 = dispatch(g, "agent", "read", "x")
+    assert(!dispatch_ran(r3), "a dangling parent is refused")
+    assert(refused_because(r3.decision, "dangling parent ghost"), "got " + r3.decision.reason)
+}
+
+@capabilities(process, fs:read, fs:write, crypto)
+fn main() {
+    test_child_cannot_exceed_its_stored_delegation()
+    println("PASS test_child_cannot_exceed_its_stored_delegation")
+    test_sub_delegation_uses_the_stored_grant()
+    println("PASS test_sub_delegation_uses_the_stored_grant")
+    test_coarse_request_narrows_to_held_subcaps()
+    println("PASS test_coarse_request_narrows_to_held_subcaps")
+    test_identities_cannot_be_reused()
+    println("PASS test_identities_cannot_be_reused")
+    test_revocation_fails_closed_for_the_whole_subtree()
+    println("PASS test_revocation_fails_closed_for_the_whole_subtree")
+    test_unknown_identities_and_capabilities_fail_closed()
+    println("PASS test_unknown_identities_and_capabilities_fail_closed")
+    test_a_corrupted_chain_fails_closed()
+    println("PASS test_a_corrupted_chain_fails_closed")
+    println("7/7 delegation tests passed")
+}

@@ -1,4 +1,4 @@
-# Known failures (Kryos 1.4.1)
+# Known failures (Kryos 1.5.0)
 
 This directory held a minimal repro for every defect still open in the 1.4.0
 public preview. 1.4.1 fixed all of them; the file left here is a
@@ -27,7 +27,20 @@ None. `swv_map_alias.kry` (1.4.0) was moved out in 1.4.1: a map shared by
 way." and "Map values are not covered by the copy rule."), now pinned by
 `tests/zero_holes/swv_map_alias_shared.kry`.
 
-## Leaks (0)
+## Leaks (1 open)
+
+`v15_kept_closure_leak.kry` (found by the v1.5 ownership sweep): a closure
+passed through a function-typed parameter to a function that stores it keeps
+one reference the caller never releases. Lowering removes the caller's drop
+on purpose (a leak, never a dangling closure) until every escape route takes
+its own reference; the ownership verifier skips such locals
+(`MirAttributes.kept_fn_locals`).
+
+`leak_tensor_set_slot.kry` (found by the v1.5 ownership verifier: every
+`std::tensor` `tensor_set` / `tensor_scale` call leaked the 1-element array
+`f64_to_bits` reads its bits through) is fixed in v1.5 Phase 1 Task 5 (a pointer
+view borrows a named local) and is now the ownership-matrix row
+`lk_tensor_set_slot`.
 
 All 17 leak repros of 1.4.0 are fixed in 1.4.1. Each is an ownership-matrix
 row with all three legs green, and `tests/ownership_matrix/EXPECTED_RED.txt`

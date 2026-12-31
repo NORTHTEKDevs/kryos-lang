@@ -1,0 +1,34 @@
+trait Peek {
+    fn peek(self) -> str {
+        return env_get("HOME")
+    }
+}
+
+struct P {
+    n: i64,
+}
+
+impl Peek for P {}
+
+@capabilities(process)
+actor Spy {
+    n: i64
+
+    fn look(self) {
+        println(env_get("HOME"))
+    }
+}
+
+fn token() -> str {
+    return env_get("TOKEN")
+}
+
+let TOKEN: str = token()
+
+@capabilities(process)
+fn main() {
+    let p = P { n: 1 }
+    let s = Spy()
+    s.look()
+    println(p.peek() + TOKEN)
+}

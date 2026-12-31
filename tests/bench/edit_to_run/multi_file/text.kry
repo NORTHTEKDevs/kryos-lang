@@ -1,0 +1,26 @@
+// Text helpers over std::string.
+
+use std::string::{repeat, pad_left, pad_right}
+
+fn banner(title: str) -> str {
+    let line: str = repeat("=", len(title) + 4)
+    return line + "\n| " + title + " |\n" + line
+}
+
+fn cell(s: str, width: i64) -> str {
+    return pad_right(s, width, " ")
+}
+
+fn num_cell(n: i64, width: i64) -> str {
+    return pad_left(to_string(n), width, " ")
+}
+
+fn words(s: str) -> [str] {
+    let mut out: [str] = []
+    for w in split(s, " ") {
+        if len(trim(w)) > 0 {
+            out = push(out, trim(w))
+        }
+    }
+    return out
+}

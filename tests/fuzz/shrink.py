@@ -55,11 +55,22 @@ def classify(src_path, work_dir):
     return None  # no divergence
 
 
+# --memdiff: the "kind" is run_memdiff's verdict over these legs (set in main).
+MEMDIFF_LEGS = None
+MEMDIFF_STRICT_WASM = False
+
+
+def memdiff_classify(src_path, work_dir):
+    import run_memdiff  # noqa: PLC0415 - only the --memdiff mode needs it
+    verdict, _ = run_memdiff.one_case(Path(src_path).resolve(), MEMDIFF_LEGS, work_dir, MEMDIFF_STRICT_WASM)
+    return None if verdict in ("ok", "gen-broken") else verdict
+
+
 def still_diverges(lines, target_kind, work_dir):
     ok, path = compiles(lines, work_dir)
     if not ok:
         return False
-    kind = classify(path, work_dir)
+    kind = memdiff_classify(path, work_dir) if MEMDIFF_LEGS else classify(path, work_dir)
     if kind is None:
         return False
     # An exit-mismatch's exact codes may shift as we delete unrelated blocks
@@ -103,7 +114,17 @@ def main():
     ap.add_argument("--blocks", type=int, default=None)
     ap.add_argument("-o", "--out", required=True)
     ap.add_argument("--max-evals", type=int, default=600)
+    ap.add_argument("--memdiff", metavar="LEGS",
+                    help="shrink a run_memdiff finding over these legs (e.g. jit,cl,ll or jit,cl,ll,wasm); "
+                         "the verdict (leak-uniform, overfree, ...) must stay the same")
+    ap.add_argument("--wasm-subset", action="store_true",
+                    help="with --memdiff: a Wasm build refusal is a finding (as run_memdiff --gen wasm)")
     args = ap.parse_args()
+    global MEMDIFF_LEGS, MEMDIFF_STRICT_WASM
+    if args.memdiff:
+        MEMDIFF_LEGS = [l.strip() for l in args.memdiff.split(",") if l.strip()]
+        MEMDIFF_STRICT_WASM = args.wasm_subset
+    kind_of = memdiff_classify if MEMDIFF_LEGS else classify
 
     work_dir = Path(tempfile.mkdtemp(prefix="kryos_shrink_"))
 
@@ -117,7 +138,7 @@ def main():
 
     lines = src_path.read_text(encoding="utf-8").splitlines()
 
-    kind = classify(src_path, work_dir)
+    kind = kind_of(src_path, work_dir)
     if kind is None:
         print("input does not reproduce a divergence -- nothing to shrink")
         return 1
@@ -132,7 +153,7 @@ def main():
 
     # Final sanity re-check.
     ok, checked = compiles(minimal, work_dir)
-    final_kind = classify(checked, work_dir) if ok else None
+    final_kind = kind_of(checked, work_dir) if ok else None
     print(f"final check: compiles={ok} kind={final_kind}")
     return 0
 
