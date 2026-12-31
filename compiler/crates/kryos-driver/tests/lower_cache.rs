@@ -124,6 +124,46 @@ fn warm_lowering_matches_cold_across_edits() {
     });
 }
 
+/// Carryover A7: in the edit-to-run bench, one warm compile in 21 replayed
+/// nothing. Same pattern here (prime, then root-only edits with a cold
+/// compile between warm ones): every warm compile must replay the same
+/// number of declarations.
+#[test]
+fn every_warm_root_edit_replays_the_imports() {
+    on_big_stack(|| {
+        let dir = temp_project("replay_every");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/bench/edit_to_run/multi_file");
+        for entry in std::fs::read_dir(&fixture).unwrap() {
+            let p = entry.unwrap().path();
+            if p.extension().is_some_and(|e| e == "kry") {
+                std::fs::copy(&p, dir.join(p.file_name().unwrap())).unwrap();
+            }
+        }
+        let main = dir.join("main.kry");
+        let backend = kryos_codegen_cranelift::CraneliftBackend::new();
+        let mut config = mir_config(&main);
+        config.output_type = OutputType::Object;
+        config.output = Some(dir.join("main.obj").to_string_lossy().to_string());
+        let edit = |n: usize| {
+            let mut text = std::fs::read_to_string(&main).unwrap();
+            text.push_str(&format!("// edit {n}\n"));
+            std::fs::write(&main, text).unwrap();
+        };
+        let mut session = CompileSession::new();
+        assert!(session.compile(&main, &config, Some(&backend)).success, "prime compile failed");
+        let mut per_compile = Vec::new();
+        for rep in 0..8 {
+            edit(2 * rep);
+            assert!(compile_file_with_backend(&main, &config, Some(&backend)).success);
+            edit(2 * rep + 1);
+            let (before, _) = session.lowering_stats();
+            assert!(session.compile(&main, &config, Some(&backend)).success);
+            per_compile.push(session.lowering_stats().0 - before);
+        }
+        assert!(per_compile.iter().all(|&n| n > 0 && n == per_compile[0]), "replayed per warm compile: {per_compile:?}");
+    });
+}
+
 /// Codegen reuse: a warm Cranelift object is byte-for-byte the cold one, and
 /// an edit to one function reuses the machine code of the others.
 #[test]

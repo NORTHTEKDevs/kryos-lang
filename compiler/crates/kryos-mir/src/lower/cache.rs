@@ -295,6 +295,25 @@ impl Replay {
         let mut resume = 0;
         let mut kept_decls = Vec::new();
         let mut kept_bounds = Vec::new();
+        if std::env::var_os("KRYOS_LOWER_CACHE_DEBUG").is_some() {
+            if let Some(old) = cache.reg.as_ref() {
+                let t = (&old.tls, &reg.tls);
+                let diff = [
+                    ("ctx", old.ctx == reg.ctx),
+                    ("owned", old.owned == reg.owned),
+                    ("tls.param_writes", t.0.param_writes == t.1.param_writes),
+                    ("tls.local_fn_writes", t.0.local_fn_writes == t.1.local_fn_writes),
+                    ("tls.local_fn_capw", t.0.local_fn_capw == t.1.local_fn_capw),
+                    ("tls.mut_borrowed", t.0.mut_borrowed == t.1.mut_borrowed),
+                    ("tls.known_methods", t.0.known_methods == t.1.known_methods),
+                    ("tls.global_writes", t.0.global_writes == t.1.global_writes),
+                ];
+                let differ: Vec<&str> = diff.iter().filter(|d| !d.1).map(|d| d.0).collect();
+                if !differ.is_empty() {
+                    eprintln!("kryos lower cache: full miss, registration differs in {differ:?}");
+                }
+            }
+        }
         if cache.reg.as_ref() == Some(&reg) {
             let mut same_file: HashMap<u32, bool> = HashMap::new();
             let mut equal = 0;

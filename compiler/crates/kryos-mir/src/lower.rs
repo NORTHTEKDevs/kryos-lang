@@ -1801,6 +1801,11 @@ pub fn lower_module_with_receivers(
     ctx.budget_bodies = cache::SpanTable::new(budget_bodies);
     let param_writes = compute_param_writes(&module.declarations);
     PARAM_WRITES.with(|p| *p.borrow_mut() = param_writes);
+    // The owned-type registries describe this module only: registration
+    // merges into them, so names left by the previous compile on this thread
+    // must not carry over (carryover A7: they made the first warm compile's
+    // registration state differ from the priming one, so it replayed nothing).
+    crate::ir::set_owned_registries((None, None));
 
     // Register built-in prelude enums (Option, Result) so they're available
     // to all programs without explicit import.
