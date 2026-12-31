@@ -118,6 +118,21 @@ fn builtin_beyond_ceiling_rejected_by_check_and_compile() {
 }
 
 #[test]
+fn every_check_entry_point_applies_the_ceiling() {
+    // v1.6 D5: the public `check_file` / `check_file_with_options` /
+    // `check_project` and the editor-buffer path share one analysis.
+    let m = project("entry", "\n[dependencies.caps]\ndep = []\n", MAIN_SHOUT, &[("dep", &[("dep.kry", SHOUT)])]);
+    assert_ceiling(&kryos_driver::check_file(&m).0, "dep", "process");
+    assert_ceiling(&kryos_driver::check_file_with_options(&m, false).0, "dep", "process");
+    let text = std::fs::read_to_string(&m).unwrap();
+    assert_ceiling(
+        &kryos_driver::check_text_with_options_full(&text, &m, false, CapabilityMode::Inferred).0,
+        "dep",
+        "process",
+    );
+}
+
+#[test]
 fn permissive_and_strict_modes_still_enforced() {
     let m = project("modes", "\n[dependencies.caps]\ndep = []\n", MAIN_SHOUT, &[("dep", &[("dep.kry", SHOUT)])]);
     assert_ceiling(&check(&m, CapabilityMode::Permissive), "dep", "process");

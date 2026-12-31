@@ -12,7 +12,7 @@ use kryos_errors::{Diagnostic, SourceMap};
 use kryos_lexer::Lexer;
 use kryos_mir::MirModule;
 use kryos_ownership::analyze_ownership;
-use kryos_parser::{parse, parse_with_diagnostics};
+use kryos_parser::parse_with_diagnostics;
 use kryos_types::{check_capabilities_qualified, type_check_elaborated_receivers};
 
 use crate::build_cache::{self, CacheContext, CacheKey};
@@ -1569,105 +1569,15 @@ pub fn compile_project_with_backend(
 // check_file / check_source
 // ---------------------------------------------------------------------------
 
-/// Check a file without producing any output - equivalent to `kryos check`.
-///
-/// Runs the full analysis pipeline (lex, parse, type check, ownership,
-/// capabilities) but skips MIR lowering and codegen.
-/// Resolves `use` imports from sibling files.
+/// Check a file without producing any output - `kryos check` in permissive
+/// capability mode. Runs the shared check path (lex, parse, resolve, type
+/// check, ownership, capabilities and the project's dependency ceilings) but
+/// skips MIR lowering and codegen. Before v1.6 (D5) this was a separate
+/// front end that never applied dependency ceilings.
 ///
 /// Returns `(diagnostics, source_map)` so the caller can render errors.
 pub fn check_file(path: &Path) -> (Vec<Diagnostic>, SourceMap) {
-    let source = match crate::read_source(path) {
-        Ok(s) => s,
-        Err(e) => {
-            return (
-                vec![Diagnostic::error(format!(
-                    "failed to read {}: {e}",
-                    path.display()
-                ))],
-                SourceMap::default(),
-            );
-        }
-    };
-
-    let mut diagnostics: Vec<Diagnostic> = Vec::new();
-
-    // Source map
-    let mut source_map = SourceMap::default();
-    let file_id = source_map.add_file(path.to_string_lossy().to_string(), source.to_string());
-
-    // Lex. Use the diagnostics-carrying variant: plain tokenize() silently
-    // dropped lexer errors, so `kryos check` on an unterminated string
-    // showed only the parser's misleading "unexpected end of file, expected
-    // '}'" cascade while `kryos run` (the compile pipeline) reported the
-    // precise "unterminated string literal" at the opening quote.
-    let (tokens, lex_diags) = Lexer::new(&source, file_id).tokenize_with_diagnostics();
-    diagnostics.extend(lex_diags);
-    if diagnostics.iter().any(|d| d.is_error()) {
-        return (diagnostics, source_map);
-    }
-
-    // Parse
-    let mut module = match parse(tokens) {
-        Ok(module) => module,
-        Err(parse_errors) => return (parse_errors, source_map),
-    };
-
-    // Resolve imports
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut visited = HashSet::new();
-    visited.insert(canonical);
-
-    // Raw memory is gated at DIRECT USE IN USER CODE: the root module and
-    // every non-stdlib module it imports, each scanned before declarations
-    // are merged, so the stdlib stays the trusted computing base. See
-    // raw_memory_diags and check_raw_memory_direct for why the requirement
-    // must not propagate.
-    let raw_mem_diags = user_module_diags(&module, path);
-    diagnostics.extend(raw_mem_diags);
-
-    let mut imported_decls = Vec::new();
-    resolve::reset_import_origins();
-    if let Err(import_diags) =
-        resolve::resolve_imports(&module, path, &mut visited, &mut imported_decls, false)
-    {
-        diagnostics.extend(import_diags);
-        return (diagnostics, source_map);
-    }
-    let qc = resolve::validate_qualified_calls(&module, &imported_decls);
-    if !qc.is_empty() {
-        diagnostics.extend(qc);
-        return (diagnostics, source_map);
-    }
-
-    resolve::isolate_builtin_shadows(&mut module, &mut imported_decls);
-
-    // Merge imported declarations before the main module's declarations.
-    let mut merged_decls = imported_decls;
-    merged_decls.append(&mut module.declarations);
-    module.declarations = merged_decls;
-
-    // Expand @derive(...) annotations.
-    kryos_ast::expand_derives(&mut module);
-
-    // Strip @cfg(...)-gated decls for the host (check_file targets the
-    // host in debug mode by default - no BuildConfig is available here).
-    kryos_ast::strip_cfg(&mut module, &kryos_ast::CfgContext::for_host(false));
-
-    // Type check (and elaborate builtin method calls: see compile_module_impl)
-    let receivers = type_check_elaborated_receivers(&mut module);
-    diagnostics.extend(receivers.0);
-    let receivers = receivers.3;
-
-    // Ownership
-    let ownership = analyze_ownership(&module);
-    diagnostics.extend(ownership.errors);
-
-    // Capabilities (non-strict by default; the strict-mode entry point is
-    // `check_file_with_options` which carries the flag).
-    diagnostics.extend(check_capabilities_qualified(&module, &receivers, CapabilityMode::Permissive));
-
-    (diagnostics, source_map)
+    check_file_with_options_full(path, false, CapabilityMode::Permissive)
 }
 
 /// Check a single file with options (e.g. skip_ownership for self-host bootstrap).
