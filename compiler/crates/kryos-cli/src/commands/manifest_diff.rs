@@ -64,6 +64,9 @@ struct SinkChange {
     arg: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     arg_expr: Option<String>,
+    /// For a CHANGED sink: the literal first argument in the base.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_arg: Option<String>,
     /// For a CHANGED sink: the dynamic argument's text in the base.
     #[serde(skip_serializing_if = "Option::is_none")]
     base_arg_expr: Option<String>,
@@ -258,26 +261,37 @@ fn diff(base: &Side, head: &Side) -> Report {
                 }
             }
         }
-        for (i, s) in h_sinks.iter().enumerate() {
-            if matched[i] {
-                continue;
-            }
-            flag(name, &mut widened);
-            // Same callee and same literal first argument (or none on both
-            // sides): the same call site with different argument text.
-            let paired = unmatched_base.iter().position(|o| o.callee == s.callee && o.arg == s.arg);
-            changes[i] = Some(match paired {
-                Some(j) => {
+        // Leftovers pair as the same call site with different argument text
+        // in two passes: the same callee with the same literal first argument
+        // (or none on both sides), then the same callee where one side's first
+        // argument is literal and the other's dynamic. The second pass runs
+        // after the first so it never takes a base call an exact pair needed.
+        let exact = |o: &SinkM, s: &SinkM| o.callee == s.callee && o.arg == s.arg;
+        let crossed = |o: &SinkM, s: &SinkM| o.callee == s.callee && o.arg.is_none() != s.arg.is_none();
+        for pairs in [&exact as &dyn Fn(&SinkM, &SinkM) -> bool, &crossed] {
+            for (i, s) in h_sinks.iter().enumerate() {
+                if matched[i] {
+                    continue;
+                }
+                if let Some(j) = unmatched_base.iter().position(|o| pairs(o, s)) {
                     let o = unmatched_base.remove(j);
+                    matched[i] = true;
+                    flag(name, &mut widened);
                     let mut c = sink_change("CHANGED", name, s);
+                    c.base_arg = o.arg.clone();
                     c.base_arg_expr = o.arg_expr.clone();
                     if o.requires != s.requires {
                         c.base_requires = Some(o.requires.clone());
                     }
-                    c
+                    changes[i] = Some(c);
                 }
-                None => sink_change("NEW", name, s),
-            });
+            }
+        }
+        for (i, s) in h_sinks.iter().enumerate() {
+            if !matched[i] {
+                flag(name, &mut widened);
+                changes[i] = Some(sink_change("NEW", name, s));
+            }
         }
         sinks.extend(changes.into_iter().flatten());
         for s in unmatched_base {
@@ -313,6 +327,7 @@ fn sink_change(change: &'static str, function: &str, s: &SinkM) -> SinkChange {
         callee: s.callee.clone(),
         arg: s.arg.clone(),
         arg_expr: s.arg_expr.clone(),
+        base_arg: None,
         base_arg_expr: None,
         requires: s.requires.clone(),
         base_requires: None,
@@ -378,7 +393,7 @@ fn markdown(r: &Report) -> String {
         for s in &r.sinks {
             let head_call = code(&call_text(&s.callee, s.arg.as_deref(), s.arg_expr.as_deref()));
             let call = if s.change == "CHANGED" {
-                let base = call_text(&s.callee, s.arg.as_deref(), s.base_arg_expr.as_deref());
+                let base = call_text(&s.callee, s.base_arg.as_deref(), s.base_arg_expr.as_deref());
                 format!("{} -> {head_call}", code(&base))
             } else {
                 head_call

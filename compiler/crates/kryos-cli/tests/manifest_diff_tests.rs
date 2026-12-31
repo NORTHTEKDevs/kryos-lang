@@ -422,3 +422,28 @@ fn changed_later_argument_of_a_literal_sink_exits_1() {
     assert!(out.contains("CHANGED"), "{out}");
     assert!(out.contains("safe_dir()") && out.contains("attacker_dir()"), "{out}");
 }
+
+/// A literal argument that becomes a dynamic one (and the reverse) is one
+/// CHANGED row naming both calls, not a NEW row beside a REMOVED one.
+#[test]
+fn literal_argument_turning_dynamic_is_one_changed_row() {
+    let lit = single(
+        serde_json::json!({ "k": { "capabilities": ["process"], "annotated": false,
+            "sinks": [sink("env_get", &["process"], Some("HOME"), 3)] } }),
+        serde_json::json!({}),
+    );
+    let dyn_ = single(
+        serde_json::json!({ "k": { "capabilities": ["process"], "annotated": false,
+            "sinks": [sink_expr("env_get", &["process"], "key()", 3)] } }),
+        serde_json::json!({}),
+    );
+    for (tag, base, head, before, after) in [
+        ("lit2dyn", lit.clone(), dyn_.clone(), "`env_get(\"HOME\")`", "`env_get(key())`"),
+        ("dyn2lit", dyn_, lit, "`env_get(key())`", "`env_get(\"HOME\")`"),
+    ] {
+        let (out, err, code) = diff(tag, base, head, &[]);
+        assert_eq!(code, 1, "{out}{err}");
+        assert!(out.contains(&format!("| CHANGED | k | {before} -> {after} |")), "{out}");
+        assert!(!out.contains("| NEW |") && !out.contains("| REMOVED |"), "{out}");
+    }
+}
