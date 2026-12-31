@@ -155,6 +155,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Security: the stdlib that is exempt from the raw-memory gate now comes
+  only from toolchain-owned locations: `KRYOS_TRUSTED_STDLIB_DIR` when set,
+  `stdlib/` beside the binary or one level up, or the `stdlib/` of the
+  source checkout the binary was built from (exactly that directory, while
+  the checkout exists). Before, a binary run outside those layouts (for
+  example one installed with `cargo install`) fell back to any `stdlib/`
+  folder above the importing file, or to `KRYOS_STDLIB_DIR`, so a project
+  or dependency laid out under such a folder exempted its own raw-memory
+  code. With no trusted location nothing is exempt; `KRYOS_STDLIB_DIR`
+  still chooses where `use std::..` is read from.
 - Security: `cargo audit` reported 18 RustSec advisories against
   `compiler/Cargo.lock`, all present on `master` already. They are
   cleared by updating the affected crates within their semver ranges

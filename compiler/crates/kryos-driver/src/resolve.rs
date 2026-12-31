@@ -55,10 +55,57 @@ fn find_stdlib_dir(importing_file: &Path) -> Option<PathBuf> {
 /// `use std::..` is read from, which is its job, but it must not also decide
 /// which code is exempt from the raw-memory gate -- pointing it at a
 /// directory of the user's own modules exempted them, on a default release
-/// build. Only when no stdlib exists anywhere else does the override stand in
-/// (a binary run from outside its distribution layout, as CI does).
-fn find_trusted_stdlib_dir(importing_file: &Path) -> Option<PathBuf> {
-    find_stdlib_dir_impl(importing_file, false).or_else(|| find_stdlib_dir(importing_file))
+/// build. It never stands in for a missing trusted stdlib (see
+/// `trusted_stdlib_dir`). The parameter is kept so every call site names
+/// the file it asks for; the answer does not depend on it.
+fn find_trusted_stdlib_dir(_importing_file: &Path) -> Option<PathBuf> {
+    let exe_dir = env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+    trusted_stdlib_dir(
+        env::var_os(TRUSTED_STDLIB_ENV).map(PathBuf::from),
+        exe_dir.as_deref(),
+        option_env!("CARGO_MANIFEST_DIR").map(Path::new),
+    )
+}
+
+/// Names a trusted stdlib directory outright, for a toolchain run outside
+/// both its distribution layout and its source checkout. Only the person
+/// running the compiler can set it; nothing a dependency ships can.
+const TRUSTED_STDLIB_ENV: &str = "KRYOS_TRUSTED_STDLIB_DIR";
+
+/// The pure core of `find_trusted_stdlib_dir`, with the process inputs
+/// passed in so a test can reproduce an installed layout.
+///
+/// Only toolchain-owned locations are trusted, in this order:
+/// 1. `KRYOS_TRUSTED_STDLIB_DIR`. When set it is the only answer: a set
+///    but missing directory trusts nothing rather than falling through.
+/// 2. `<exe_dir>/stdlib` or `<exe_dir>/../stdlib` (release archives).
+/// 3. `<workspace>/stdlib` of the source checkout this binary was built
+///    from, i.e. two levels above the compile-time manifest dir, and only
+///    while that checkout still exists.
+///
+/// Never `KRYOS_STDLIB_DIR` and never an ancestor of the importing file:
+/// both are chosen by whoever lays out the project, so either one would
+/// let a package exempt its own code from the raw-memory gate. With no
+/// trusted stdlib, nothing is exempt (`use std::..` still reads from
+/// `KRYOS_STDLIB_DIR`, gated like user code).
+fn trusted_stdlib_dir(
+    explicit: Option<PathBuf>,
+    exe_dir: Option<&Path>,
+    manifest_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(dir) = explicit {
+        return dir.is_dir().then_some(dir);
+    }
+    if let Some(exe_dir) = exe_dir {
+        for candidate in [exe_dir.join("stdlib"), exe_dir.join("..").join("stdlib")] {
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    let manifest_dir = manifest_dir.filter(|m| m.join("Cargo.toml").is_file())?;
+    let stdlib = manifest_dir.parent()?.parent()?.join("stdlib");
+    stdlib.is_dir().then_some(stdlib)
 }
 
 fn find_stdlib_dir_impl(importing_file: &Path, honor_env: bool) -> Option<PathBuf> {
@@ -2372,6 +2419,105 @@ fn rename_idents_in_decl(d: &mut Decl, map: &HashMap<String, String>) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod trusted_stdlib_tests {
+    use super::trusted_stdlib_dir;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    /// A fresh directory tree under the system temp dir, per test.
+    fn root(name: &str) -> PathBuf {
+        let r = std::env::temp_dir().join(format!("kryos_trust_{}_{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&r);
+        fs::create_dir_all(&r).unwrap();
+        r
+    }
+
+    fn mkdirs(p: &Path) -> PathBuf {
+        fs::create_dir_all(p).unwrap();
+        p.to_path_buf()
+    }
+
+    /// A toolchain source checkout: `<ws>/crates/kryos-driver/Cargo.toml`.
+    fn manifest(ws: &Path) -> PathBuf {
+        let m = mkdirs(&ws.join("crates").join("kryos-driver"));
+        fs::write(m.join("Cargo.toml"), "[package]\n").unwrap();
+        m
+    }
+
+    /// An installed binary with no stdlib beside it, run on a project whose
+    /// dependency ships its own `stdlib/`: nothing is trusted. (The
+    /// importing file and `KRYOS_STDLIB_DIR` were inputs here until SEC-2;
+    /// the old lookup returned the dependency's folder.)
+    #[test]
+    fn a_dependency_stdlib_folder_is_never_trusted() {
+        let r = root("dep");
+        mkdirs(&r.join("dep").join("stdlib"));
+        mkdirs(&r.join("dep").join("src"));
+        let exe = mkdirs(&r.join("tool").join("bin"));
+        assert_eq!(trusted_stdlib_dir(None, Some(&exe), None), None);
+    }
+
+    #[test]
+    fn the_exe_lookup_does_not_walk_above_its_two_layouts() {
+        let r = root("exe_up");
+        mkdirs(&r.join("stdlib"));
+        let exe = mkdirs(&r.join("a").join("b").join("bin"));
+        assert_eq!(trusted_stdlib_dir(None, Some(&exe), None), None);
+    }
+
+    #[test]
+    fn the_manifest_lookup_does_not_walk_above_the_workspace() {
+        let r = root("above");
+        mkdirs(&r.join("stdlib"));
+        let m = manifest(&r.join("ws"));
+        assert_eq!(trusted_stdlib_dir(None, None, Some(&m)), None);
+    }
+
+    #[test]
+    fn the_manifest_lookup_needs_a_real_checkout() {
+        let r = root("gone");
+        mkdirs(&r.join("ws").join("stdlib"));
+        let m = r.join("ws").join("crates").join("kryos-driver"); // no Cargo.toml
+        assert_eq!(trusted_stdlib_dir(None, None, Some(&m)), None);
+    }
+
+    #[test]
+    fn the_toolchain_checkout_stdlib_is_trusted() {
+        let r = root("ws");
+        let std_dir = mkdirs(&r.join("ws").join("stdlib"));
+        let m = manifest(&r.join("ws"));
+        let got = trusted_stdlib_dir(None, None, Some(&m));
+        assert_eq!(got.map(|p| fs::canonicalize(p).unwrap()), Some(fs::canonicalize(std_dir).unwrap()));
+    }
+
+    #[test]
+    fn exe_relative_layouts_are_trusted() {
+        let r = root("exe");
+        let flat = mkdirs(&r.join("flat"));
+        let flat_std = mkdirs(&flat.join("stdlib"));
+        let got = trusted_stdlib_dir(None, Some(&flat), None);
+        assert_eq!(got, Some(flat_std));
+        let bin = mkdirs(&r.join("dist").join("bin"));
+        mkdirs(&r.join("dist").join("stdlib"));
+        let got = trusted_stdlib_dir(None, Some(&bin), None).unwrap();
+        assert_eq!(fs::canonicalize(got).unwrap(), fs::canonicalize(r.join("dist").join("stdlib")).unwrap());
+    }
+
+    #[test]
+    fn the_explicit_trusted_dir_wins_and_a_missing_one_fails_closed() {
+        let r = root("explicit");
+        let explicit = mkdirs(&r.join("trusted"));
+        let exe = mkdirs(&r.join("bin"));
+        let exe_std = mkdirs(&exe.join("stdlib"));
+        let got = trusted_stdlib_dir(Some(explicit.clone()), Some(&exe), None);
+        assert_eq!(got, Some(explicit));
+        let missing = r.join("nope");
+        let got = trusted_stdlib_dir(Some(missing), Some(&exe), None);
+        assert_eq!(got, None, "a set but missing trusted dir must not fall back to {}", exe_std.display());
     }
 }
 
