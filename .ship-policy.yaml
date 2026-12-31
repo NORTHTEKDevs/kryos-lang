@@ -790,6 +790,15 @@ release_commits:
   - b869ed153018
   - 16c0fc004e27
   - b9862f953ae5
+  - 2127e50a8299
+  - abbb3a3070b1
+  - c8dad67f6d27
+  - 4593bd6b6f2c
+  - fde1234d0afe
+  - a7dfb4bcaf28
+  - b7cbdd8e7c64
+  - 82bc410a5b26
+  - c3c5aa363082
 
 # No acknowledged skips. Every web-app row is skipped by its own Applies-If
 # predicate, not by this file. Why each one does not apply:
