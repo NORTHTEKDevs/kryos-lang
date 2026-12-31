@@ -282,6 +282,18 @@ fn scan_file(path: &Path, strict: bool) -> FileResult {
     FileResult { source, functions, unannotated_count, public: None }
 }
 
+/// The capability names of two declarations merged under one key: the
+/// union of the names as the checker wrote them, sorted and de-duplicated
+/// (`all` alone when either grants everything). Re-rendering the parsed
+/// set instead respelled `io` as `fs` and dropped a name it did not know.
+fn merge_cap_names(prev: &[String], next: &[String], all: bool) -> Vec<String> {
+    if all {
+        return vec!["all".to_string()];
+    }
+    let names: std::collections::BTreeSet<&String> = prev.iter().chain(next).collect();
+    names.into_iter().cloned().collect()
+}
+
 /// `--inferred`: run the real front end and capability pass on `path` and
 /// list every function and impl method with what the checker charges its
 /// callers. A file that does not check is an error, never a shorter manifest:
@@ -327,13 +339,8 @@ fn scan_file_inferred(path: &Path) -> Result<FileResult, String> {
         // holds the union of their sets and every sink, so neither is hidden.
         if let Some(prev) = functions.get_mut(&e.name) {
             let merged_set = prev.cap_set.clone().unwrap_or_else(CapabilitySet::empty).union(&set);
-            prev.entry.capabilities = if merged_set.has(Capability::All) {
-                vec!["all".to_string()]
-            } else {
-                let mut v: Vec<String> = merged_set.iter().map(|c| c.to_string()).collect();
-                v.sort();
-                v
-            };
+            prev.entry.capabilities =
+                merge_cap_names(&prev.entry.capabilities, &capabilities, merged_set.has(Capability::All));
             prev.entry.annotated &= e.annotated;
             prev.entry.sinks.extend(sinks);
             prev.entry.sinks.sort_by_key(|s| (s.line, s.col));
@@ -500,4 +507,26 @@ pub fn execute(opts: ManifestOptions) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::merge_cap_names;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    /// Two declarations under one key keep every capability name as the
+    /// checker wrote it: no respelling (`io` stays `io`), nothing dropped.
+    #[test]
+    fn merged_duplicate_keeps_raw_names() {
+        let got = merge_cap_names(&s(&["io", "net:http"]), &s(&["io", "process"]), false);
+        assert_eq!(got, s(&["io", "net:http", "process"]));
+    }
+
+    #[test]
+    fn merged_duplicate_with_all_is_all() {
+        assert_eq!(merge_cap_names(&s(&["io"]), &s(&["all"]), true), s(&["all"]));
+    }
 }
