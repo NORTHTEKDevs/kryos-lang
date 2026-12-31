@@ -61,6 +61,25 @@ fn each_module_file_is_read_once_per_compile() {
     });
 }
 
+/// SEC-5: each read module enters the build-cache key as the SHA-256 of its
+/// text, not a 64-bit hash a crafted module could collide with.
+#[test]
+fn read_sources_fingerprint_uses_sha256() {
+    on_big_stack(|| {
+        let dir = temp_project("fp");
+        std::fs::write(dir.join("util.kry"), "fn one() -> i64 {\n    return 1\n}\n").unwrap();
+        let main = dir.join("main.kry");
+        std::fs::write(&main, "use util::{one}\n\nfn main() {\n    println(to_string(one()))\n}\n").unwrap();
+        let r = compile_file(&main, &mir_config(&main));
+        assert!(r.success, "{:?}", r.diagnostics);
+        let fp = kryos_driver::resolve::read_sources_fingerprint();
+        let util_line = fp.lines().find(|l| l.contains("util.kry")).expect("util.kry was read");
+        let (_, hash) = util_line.rsplit_once('=').unwrap();
+        let text = std::fs::read_to_string(dir.join("util.kry")).unwrap();
+        assert_eq!(hash, kryos_package::sha256::sha256_hex(text.as_bytes()), "{util_line}");
+    });
+}
+
 const FORGE: &str = "use std::sync::{atomic_int, AtomicInt}\n\nfn main() {\n    let a = atomic_int(3)\n    println(to_string(a.cell))\n}\n";
 const LEGIT: &str = "use std::sync::{atomic_int, AtomicInt}\n\nfn main() {\n    let a = atomic_int(3)\n    println(to_string(a.load()))\n}\n";
 const UTIL_FORGE: &str = "use std::sync::{atomic_int, AtomicInt}\n\nfn peek() -> i64 {\n    let a = atomic_int(3)\n    return a.cell\n}\n";

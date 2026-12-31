@@ -170,6 +170,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   function named like a stdlib function an earlier compile imported (for
   example `unwrap`) skipped the `any`-slot checks. It now resets them first,
   like every other entry point.
+- Security: the on-disk build cache (`KRYOS_CACHE=1`) keyed entries on
+  64-bit `DefaultHasher` hashes, and each imported module entered the key as
+  a 64-bit hash of its text, so a crafted module could in principle collide
+  with another build's inputs. Both are SHA-256 now (the toolchain's own
+  implementation in `kryos-package`, no new dependency), and entries live
+  in a per-format directory (`build/v3/`), so every entry an older version
+  wrote is ignored. The warm in-memory parse and lowering caches compare the
+  full text and state and never used a hash.
 - Security: `cargo audit` reported 18 RustSec advisories against
   `compiler/Cargo.lock`, all present on `master` already. They are
   cleared by updating the affected crates within their semver ranges

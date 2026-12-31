@@ -440,7 +440,7 @@ thread_local! {
     /// canonical path -> hash of its text. The build cache keys on this, so an
     /// edit to an imported module (or a different stdlib directory) can never be
     /// answered with an artifact built from the old text (B8).
-    static READ_SOURCES: RefCell<std::collections::BTreeMap<String, u64>> =
+    static READ_SOURCES: RefCell<std::collections::BTreeMap<String, String>> =
         const { RefCell::new(std::collections::BTreeMap::new()) };
     /// Every path an import that was not found was looked for at: creating
     /// one of them changes what the program compiles to.
@@ -504,11 +504,9 @@ pub fn missing_source_paths() -> Vec<PathBuf> {
 /// Record the module at `canonical` (already canonical: see
 /// `parse_module_file`) as read by this compile, with the hash of its text.
 fn record_read_source(canonical: &Path, source: &str) {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    source.len().hash(&mut h);
-    source.hash(&mut h);
-    let hash = h.finish();
+    // SHA-256, not a 64-bit hash: this text enters the build-cache key, and a
+    // module's author must not be able to collide it with another build's.
+    let hash = kryos_package::sha256::sha256_hex(source.as_bytes());
     READ_SOURCES.with(|r| {
         r.borrow_mut().insert(canonical.to_string_lossy().to_string(), hash);
     });
@@ -527,7 +525,7 @@ pub fn read_sources_fingerprint() -> String {
     READ_SOURCES.with(|r| {
         r.borrow()
             .iter()
-            .map(|(p, h)| format!("{p}={h:016x}"))
+            .map(|(p, h)| format!("{p}={h}"))
             .collect::<Vec<_>>()
             .join("\n")
     })
