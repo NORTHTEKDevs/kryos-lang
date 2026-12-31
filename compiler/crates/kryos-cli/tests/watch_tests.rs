@@ -139,6 +139,52 @@ fn check_watch_sees_imported_module_edit() {
     assert!(all.contains("error"), "the re-check must see the imported module's new text; stderr:\n{all}");
 }
 
+/// v1.6 E4: `check --watch <project dir>` sees an edit to a source file in
+/// place (a directory's own mtime changes only when entries come and go).
+#[test]
+fn check_watch_on_a_project_sees_a_source_edit() {
+    let dir = temp_dir("check_project");
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(dir.join("kryos.toml"), "[package]\nname = \"w\"\nversion = \"0.1.0\"\n").unwrap();
+    std::fs::write(src.join("main.kry"), "fn main() {\n    println(\"a\")\n}\n").unwrap();
+    std::fs::write(src.join("zz.kry"), "fn helper() -> i64 {\n    return 1\n}\n").unwrap();
+    let (mut child, rx) = spawn_kryos(&["check", "--watch", &dir.to_string_lossy()], 2);
+    let mut seen = Vec::new();
+    until_iteration_done(&rx, &mut seen);
+    std::thread::sleep(Duration::from_millis(400));
+    std::fs::write(src.join("main.kry"), "fn main() {\n    let x: i64 = \"no\"\n}\n").unwrap();
+    let code = wait_exit(&mut child, &rx, &mut seen);
+    let all = seen.join("\n");
+    assert_eq!(code, 0, "check --watch exit code; stderr:\n{all}");
+    assert!(all.contains("change detected"), "an edit to src/main.kry must trigger a re-check; stderr:\n{all}");
+    assert!(all.contains("E0100") || all.contains("mismatch"), "the re-check must read the new text; stderr:\n{all}");
+}
+
+/// v1.6 E6: an edit that leaves the mtime as it was (a 1 s filesystem, or a
+/// tool restoring it) is still a change: the content is compared.
+#[test]
+fn watch_sees_an_edit_that_keeps_the_mtime() {
+    let dir = temp_dir("same_mtime");
+    let main = dir.join("main.kry");
+    let util = dir.join("util.kry");
+    std::fs::write(&util, "fn answer() -> i64 {\n    return 1\n}\n").unwrap();
+    std::fs::write(&main, "use util::{answer}\n\nfn main() {\n    println(to_string(answer()))\n}\n").unwrap();
+    let mtime = std::fs::metadata(&util).unwrap().modified().unwrap();
+    let (mut child, rx) = spawn_watch(&main, "check", 2);
+    let mut seen = Vec::new();
+    until_iteration_done(&rx, &mut seen);
+    std::thread::sleep(Duration::from_millis(300));
+    // Same length, different text, old mtime.
+    std::fs::write(&util, "fn answer() -> i64 {\n    return x\n}\n").unwrap();
+    std::fs::File::options().write(true).open(&util).unwrap().set_modified(mtime).unwrap();
+    let code = wait_exit(&mut child, &rx, &mut seen);
+    let all = seen.join("\n");
+    assert_eq!(code, 0, "watch exit code; stderr:\n{all}");
+    assert!(all.contains("change detected"), "an edit keeping the mtime must trigger a re-check; stderr:\n{all}");
+    assert!(all.contains("E0102") || all.contains("undefined"), "the re-check must read the new text; stderr:\n{all}");
+}
+
 #[test]
 fn watch_survives_failing_program() {
     let dir = temp_dir("exit");

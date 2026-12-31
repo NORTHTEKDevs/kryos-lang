@@ -86,9 +86,10 @@ impl CompileSession {
                 let (mut parsed, parses) = resolve::take_parse_cache();
                 // Keep only what this compile read: a module the program stopped
                 // importing (or a deleted file) leaves the session. A compile
-                // that panicked read an unknown part of the program, so it
-                // evicts nothing.
-                if !std::thread::panicking() {
+                // that panicked read an unknown part of the program, and one
+                // whose root failed to parse read none of it (E3), so neither
+                // evicts anything.
+                if !std::thread::panicking() && resolve::imports_resolved() {
                     let read: std::collections::HashSet<_> = resolve::read_source_paths().into_iter().collect();
                     parsed.retain(|path, _| read.contains(path));
                 }

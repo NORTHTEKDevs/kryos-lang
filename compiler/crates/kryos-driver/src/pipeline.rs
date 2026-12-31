@@ -2046,6 +2046,9 @@ pub fn check_project_with_options(
 
     let mut all_diagnostics = Vec::new();
     let mut combined_source_map = SourceMap::default();
+    // Each file's check resets the read record; keep the union so a watch
+    // sees every module any file imports (v1.6 E4).
+    let mut read = resolve::ReadSet::default();
 
     for file_path in &source_files {
         // Honour the capability mode at the per-file pass so each file in the
@@ -2063,7 +2066,9 @@ pub fn check_project_with_options(
             }
         }
         all_diagnostics.extend(diags);
+        read.extend(resolve::take_read_set());
     }
+    resolve::restore_read_set(read);
 
     (all_diagnostics, combined_source_map)
 }

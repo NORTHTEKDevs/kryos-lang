@@ -285,6 +285,53 @@ fn panic_in_warm_compile_keeps_lowering_stats() {
     });
 }
 
+/// v1.6 E3: a root that fails to lex or parse reads no module, which says
+/// nothing about what the program imports: the session keeps its modules.
+#[test]
+fn root_parse_error_keeps_the_sessions_modules() {
+    let dir = temp_project("root_parse_error");
+    let main = dir.join("main.kry");
+    std::fs::write(dir.join("a.kry"), "fn one() -> i64 {\n    return 1\n}\n").unwrap();
+    let good = "use a::{one}\nuse std::string::{repeat}\n\nfn main() {\n    println(repeat(to_string(one()), 2))\n}\n";
+    std::fs::write(&main, good).unwrap();
+    let mut session = CompileSession::new();
+    session.check(&main, CapabilityMode::Inferred);
+    let (held, parses) = (session.cached_modules(), session.module_parses());
+    assert!(held > 0);
+
+    for broken in ["use a::{one}\n\nfn main( {\n", "fn main() {\n    let s = \"unterminated\n}\n"] {
+        std::fs::write(&main, broken).unwrap();
+        let (diags, _) = session.check(&main, CapabilityMode::Inferred);
+        assert!(diags.iter().any(|d| d.is_error()), "{broken:?} must fail");
+        assert_eq!(session.cached_modules(), held, "{broken:?} evicted the session");
+    }
+    std::fs::write(&main, good).unwrap();
+    session.check(&main, CapabilityMode::Inferred);
+    assert_eq!(session.module_parses(), parses, "fixing the root re-parsed modules");
+}
+
+/// v1.6 E4: `check` of a project records what every file read, not only the
+/// last file's imports (`kryos check --watch <dir>` watches that set).
+#[test]
+fn check_project_records_every_files_imports() {
+    let dir = temp_project("project_reads");
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(dir.join("kryos.toml"), "[package]\nname = \"p\"\nversion = \"0.1.0\"\n").unwrap();
+    std::fs::write(src.join("ua.kry"), "fn a1() -> i64 {\n    return 1\n}\n").unwrap();
+    std::fs::write(src.join("ub.kry"), "fn b1() -> i64 {\n    return 2\n}\n").unwrap();
+    std::fs::write(src.join("main.kry"), "use ua::{a1}\n\nfn main() {\n    println(to_string(a1()))\n}\n").unwrap();
+    std::fs::write(src.join("other.kry"), "use ub::{b1}\n\nfn helper() -> i64 {\n    return b1()\n}\n").unwrap();
+    kryos_driver::check_project_with_options(&dir, CapabilityMode::Permissive);
+    let read: Vec<String> = kryos_driver::resolve::read_source_paths()
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+        .collect();
+    for m in ["ua.kry", "ub.kry"] {
+        assert!(read.iter().any(|r| r == m), "{m} missing from {read:?}");
+    }
+}
+
 /// A cached module is keyed by its whole text, not a hash of it: a reused AST
 /// always comes from exactly the text on disk.
 #[test]

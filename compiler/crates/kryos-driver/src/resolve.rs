@@ -510,11 +510,65 @@ pub fn reset_read_sources() {
     MISSING_SOURCES.with(|m| m.borrow_mut().clear());
     MODULE_LINES.with(|m| m.borrow_mut().clear());
     MODULE_READS.with(|n| n.set(0));
+    IMPORTS_RESOLVED.with(|r| r.set(false));
     MODULE_MEMO.with(|m| {
         if let Some(m) = m.borrow_mut().as_mut() {
             m.clear();
         }
     });
+}
+
+thread_local! {
+    static IMPORTS_RESOLVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the compile since the last [`reset_read_sources`] got as far as
+/// resolving its root's imports. When it did not (the root failed to lex or
+/// parse), the read record is empty without saying the program imports
+/// nothing, so a session must not evict on it (v1.6 E3).
+pub fn imports_resolved() -> bool {
+    IMPORTS_RESOLVED.with(|r| r.get())
+}
+
+/// What one compile read: see [`take_read_set`].
+#[derive(Default)]
+pub(crate) struct ReadSet {
+    sources: std::collections::BTreeMap<String, String>,
+    missing: Vec<PathBuf>,
+    lines: std::collections::BTreeMap<u32, (String, String)>,
+}
+
+impl ReadSet {
+    pub(crate) fn extend(&mut self, other: ReadSet) {
+        self.sources.extend(other.sources);
+        for p in other.missing {
+            if !self.missing.contains(&p) {
+                self.missing.push(p);
+            }
+        }
+        self.lines.extend(other.lines);
+    }
+}
+
+/// Take the record of what the compile so far read, leaving it empty. A
+/// command that runs several compiles (`check` of a project) takes each one's
+/// and [`restore_read_set`]s the union, so `kryos watch` and a session see
+/// every file any of them read.
+pub(crate) fn take_read_set() -> ReadSet {
+    ReadSet {
+        sources: READ_SOURCES.with(|r| std::mem::take(&mut *r.borrow_mut())),
+        missing: MISSING_SOURCES.with(|m| std::mem::take(&mut *m.borrow_mut())),
+        lines: MODULE_LINES.with(|m| std::mem::take(&mut *m.borrow_mut())),
+    }
+}
+
+/// Merge `set` into the current record (see [`take_read_set`]).
+pub(crate) fn restore_read_set(set: ReadSet) {
+    let mut cur = take_read_set();
+    cur.extend(set);
+    READ_SOURCES.with(|r| *r.borrow_mut() = cur.sources);
+    MISSING_SOURCES.with(|m| *m.borrow_mut() = cur.missing);
+    MODULE_LINES.with(|m| *m.borrow_mut() = cur.lines);
 }
 
 thread_local! {
@@ -1220,6 +1274,7 @@ pub fn resolve_imports(
     resolved_decls: &mut Vec<Decl>,
     verbose: bool,
 ) -> Result<(), Vec<Diagnostic>> {
+    IMPORTS_RESOLVED.with(|r| r.set(true));
     // A stdlib module compiled or checked directly is the stdlib's own code.
     let root_from_stdlib = find_trusted_stdlib_dir(importing_file)
         .is_some_and(|d| is_within_trusted(importing_file, &d));
