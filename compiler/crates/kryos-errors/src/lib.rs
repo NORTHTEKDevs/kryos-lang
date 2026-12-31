@@ -235,6 +235,9 @@ impl Diagnostic {
 #[derive(Debug, Default)]
 pub struct SourceMap {
     files: Vec<SourceFile>,
+    /// Files registered at a fixed id (imported modules: their ids are
+    /// process-wide and baked into cached ASTs, so they cannot be renumbered).
+    at_ids: std::collections::BTreeMap<u32, SourceFile>,
 }
 
 #[derive(Debug)]
@@ -245,26 +248,37 @@ pub struct SourceFile {
 }
 
 impl SourceMap {
-    pub fn add_file(&mut self, name: String, source: String) -> u32 {
-        let id = self.files.len() as u32;
+    fn source_file(name: String, source: String) -> SourceFile {
         let line_starts = std::iter::once(0)
             .chain(source.match_indices('\n').map(|(i, _)| (i + 1) as u32))
             .collect();
-        self.files.push(SourceFile {
+        SourceFile {
             name,
             source,
             line_starts,
-        });
+        }
+    }
+
+    pub fn add_file(&mut self, name: String, source: String) -> u32 {
+        let id = self.files.len() as u32;
+        self.files.push(Self::source_file(name, source));
         id
     }
 
+    /// Register a file at a fixed id outside the dense range (an imported
+    /// module, whose id was assigned process-wide by the resolver).
+    pub fn add_file_at(&mut self, id: u32, name: String, source: String) {
+        debug_assert!(id as usize >= self.files.len(), "add_file_at over a dense id");
+        self.at_ids.insert(id, Self::source_file(name, source));
+    }
+
     pub fn get_file(&self, id: u32) -> Option<&SourceFile> {
-        self.files.get(id as usize)
+        self.files.get(id as usize).or_else(|| self.at_ids.get(&id))
     }
 
     /// Convert a byte offset to (line, column), both 1-based.
     pub fn offset_to_line_col(&self, file_id: u32, offset: u32) -> (u32, u32) {
-        let file = &self.files[file_id as usize];
+        let file = self.get_file(file_id).expect("offset_to_line_col: unknown file id");
         let line = file.line_starts.partition_point(|&s| s <= offset);
         let line_start = file.line_starts[line - 1];
         (line as u32, offset - line_start + 1)
@@ -277,6 +291,31 @@ impl SourceMap {
     /// time without holding a borrow on the `SourceMap` itself.
     pub fn line_starts_snapshot(&self) -> Vec<Vec<u32>> {
         self.files.iter().map(|f| f.line_starts.clone()).collect()
+    }
+
+    /// Copy `other`'s fixed-id files ([`SourceMap::add_file_at`]) not yet here.
+    pub fn merge_fixed(&mut self, other: &SourceMap) {
+        for (id, f) in &other.at_ids {
+            if self.get_file(*id).is_none() {
+                self.add_file_at(*id, f.name.clone(), f.source.clone());
+            }
+        }
+    }
+}
+
+impl Diagnostic {
+    /// Point every span in file `from` at file `to` (merging per-file maps).
+    pub fn renumber_file(&mut self, from: u32, to: u32) {
+        let fix_spans = self
+            .extra
+            .iter_mut()
+            .flat_map(|e| e.fixes.iter_mut())
+            .filter_map(|f| f.span.as_mut());
+        for span in self.labels.iter_mut().map(|l| &mut l.span).chain(fix_spans) {
+            if span.file_id == from {
+                span.file_id = to;
+            }
+        }
     }
 }
 
@@ -864,6 +903,23 @@ mod json_tests {
         });
         let (span, rep) = fix_of(&diagnostic_json(&d, &sm));
         assert!(span.is_null() && rep.is_null(), "{span} {rep}");
+    }
+
+    #[test]
+    fn a_module_registered_at_its_id_has_spans() {
+        // v1.6 D1: imported modules keep their process-wide ids (cached ASTs
+        // carry them), so the map registers them at those ids.
+        let mut sm = sm_with("fn main() {}\n");
+        sm.add_file_at(1 << 20, "vendor/dep/src/dep.kry".into(), "pub fn f() {\n    g()\n}\n".into());
+        assert_eq!(sm.get_file(1 << 20).map(|f| f.name.as_str()), Some("vendor/dep/src/dep.kry"));
+        assert_eq!(sm.offset_to_line_col(1 << 20, 17), (2, 5));
+        assert!(sm.get_file((1 << 20) + 1).is_none());
+        let d = Diagnostic::error("x").with_label(Span::new(1 << 20, 17, 18), "here");
+        let v = diagnostic_json(&d, &sm);
+        assert_eq!(v["span"]["file"], "vendor/dep/src/dep.kry");
+        assert_eq!(v["span"]["line"], 2);
+        // A dense id still works beside it, and a later dense id is unaffected.
+        assert_eq!(sm.add_file("b.kry".into(), "b".into()), 1);
     }
 
     #[test]

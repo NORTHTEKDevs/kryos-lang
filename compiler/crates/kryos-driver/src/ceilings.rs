@@ -217,28 +217,10 @@ pub(crate) fn dependency_ceiling_diags(
         .filter_map(primary)
         .map(|s| (s.file_id, s.start, s.end))
         .collect();
-    let project = manifest_path.parent().unwrap_or(Path::new(".")).to_path_buf();
+    // A dependency's spans resolve through the returned source map, which
+    // holds every module file this compile read (v1.6 D1).
     kryos_types::check_dependency_ceilings_qualified(module, receivers, &dep_ceilings)
         .into_iter()
         .filter(|d| primary(d).is_none_or(|s| !seen.contains(&(s.file_id, s.start, s.end))))
-        .map(|mut d| {
-            if let Some(at) = primary(&d).and_then(|s| locate(&files, &project, s)) {
-                d.notes.insert(0, format!("in {at}"));
-            }
-            d
-        })
         .collect()
-}
-
-/// `<file>:<line>:<col>` (1-based, the file relative to the project) of a span
-/// in an imported file. The diagnostic renderer's source map holds only the
-/// entry file, so without this a dependency violation would carry no location.
-fn locate(files: &[(PathBuf, u32)], project: &Path, span: kryos_errors::Span) -> Option<String> {
-    let (path, _) = files.iter().find(|(_, id)| *id == span.file_id)?;
-    let source = fs::read_to_string(path).ok()?;
-    let before = source.get(..span.start as usize)?;
-    let line = before.matches('\n').count() + 1;
-    let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
-    let rel = path.strip_prefix(project).map(Path::to_path_buf).unwrap_or_else(|_| path.clone());
-    Some(format!("{}:{line}:{col}", shown(&rel)))
 }

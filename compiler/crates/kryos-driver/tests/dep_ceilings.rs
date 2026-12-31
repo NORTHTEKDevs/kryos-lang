@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use kryos_driver::{compile_file, BuildConfig, BuildMode, CapabilityMode, OutputType};
-use kryos_errors::Diagnostic;
+use kryos_errors::{Diagnostic, SourceMap};
 
 /// A temp project: `app/kryos.toml`, `app/src/main.kry`, and one directory
 /// per dependency at `app/vendor/<name>/src/<file>` with its
@@ -45,7 +45,25 @@ fn project(test: &str, toml_tail: &str, main: &str, deps: &[(&str, &[(&str, &str
 }
 
 fn check(main: &Path, mode: CapabilityMode) -> Vec<Diagnostic> {
-    kryos_driver::check_file_with_options_full(main, false, mode).0
+    let (diags, sm) = kryos_driver::check_file_with_options_full(main, false, mode);
+    assert_located(&diags, &sm);
+    diags
+}
+
+/// v1.6 D1: every E0510 points into the dependency file through the source
+/// map the entry point returns (no side-channel `in <file>` note).
+fn assert_located(diags: &[Diagnostic], sm: &SourceMap) {
+    for d in e0510(diags) {
+        let span = d.labels.iter().find(|l| l.is_primary).map(|l| l.span).expect("primary label");
+        let file = sm.get_file(span.file_id).unwrap_or_else(|| panic!("span file not in the source map: {d:?}"));
+        assert!(file.name.replace('\\', "/").contains("vendor/"), "{}: {d:?}", file.name);
+        assert!(file.name.ends_with(".kry"), "{}", file.name);
+        let (line, col) = sm.offset_to_line_col(span.file_id, span.start);
+        assert!(line >= 1 && col >= 1);
+        let json = kryos_errors::diagnostic_json(d, sm);
+        assert!(json["span"]["file"].as_str().is_some_and(|f| f.contains("vendor")), "{json}");
+        assert!(d.notes.iter().all(|n| !n.starts_with("in ")), "no side-channel location note: {d:?}");
+    }
 }
 
 fn compile(main: &Path, mode: CapabilityMode) -> Vec<Diagnostic> {
@@ -65,7 +83,9 @@ fn compile(main: &Path, mode: CapabilityMode) -> Vec<Diagnostic> {
         strict_capabilities: false,
         capability_mode: mode,
     };
-    compile_file(main, &config).diagnostics
+    let r = compile_file(main, &config);
+    assert_located(&r.diagnostics, &r.source_map);
+    r.diagnostics
 }
 
 fn e0510(diags: &[Diagnostic]) -> Vec<&Diagnostic> {
@@ -94,13 +114,13 @@ fn assert_ceiling(diags: &[Diagnostic], dep: &str, cap: &str) {
             d.notes.iter().all(|n| !n.contains("add `@capabilities")),
             "no annotate-the-function advice under a ceiling: {d:?}"
         );
-        // The offending dependency line is named even where the renderer
-        // cannot map an imported file's span.
-        assert!(
-            d.notes.iter().any(|n| n.starts_with("in ") && n.replace('\\', "/").contains("vendor/") && n.contains(".kry:")),
-            "location note naming vendor/<pkg>/src/<file>.kry:<line>:<col>: {d:?}"
-        );
     }
+}
+
+/// Every entry point, `(diagnostics, source_map)` form.
+fn checked(r: (Vec<Diagnostic>, SourceMap)) -> Vec<Diagnostic> {
+    assert_located(&r.0, &r.1);
+    r.0
 }
 
 fn assert_clean(diags: &[Diagnostic]) {
@@ -122,11 +142,17 @@ fn every_check_entry_point_applies_the_ceiling() {
     // v1.6 D5: the public `check_file` / `check_file_with_options` /
     // `check_project` and the editor-buffer path share one analysis.
     let m = project("entry", "\n[dependencies.caps]\ndep = []\n", MAIN_SHOUT, &[("dep", &[("dep.kry", SHOUT)])]);
-    assert_ceiling(&kryos_driver::check_file(&m).0, "dep", "process");
-    assert_ceiling(&kryos_driver::check_file_with_options(&m, false).0, "dep", "process");
+    assert_ceiling(&checked(kryos_driver::check_file(&m)), "dep", "process");
+    assert_ceiling(&checked(kryos_driver::check_file_with_options(&m, false)), "dep", "process");
     let text = std::fs::read_to_string(&m).unwrap();
     assert_ceiling(
-        &kryos_driver::check_text_with_options_full(&text, &m, false, CapabilityMode::Inferred).0,
+        &checked(kryos_driver::check_text_with_options_full(&text, &m, false, CapabilityMode::Inferred)),
+        "dep",
+        "process",
+    );
+    let dir = m.parent().unwrap().parent().unwrap();
+    assert_ceiling(
+        &checked(kryos_driver::check_project_with_options(dir, CapabilityMode::Inferred)),
         "dep",
         "process",
     );

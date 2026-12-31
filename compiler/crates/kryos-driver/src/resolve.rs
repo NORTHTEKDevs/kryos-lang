@@ -528,28 +528,30 @@ pub fn module_reads() -> u64 {
 }
 
 thread_local! {
-    /// file id -> (path as imported, offsets where its lines start) for every
-    /// module file read since the last [`reset_read_sources`].
-    static MODULE_LINES: RefCell<HashMap<u32, (String, Vec<u32>)>> = RefCell::new(HashMap::new());
+    /// file id -> (path as imported, text) for every module file read since
+    /// the last [`reset_read_sources`].
+    static MODULE_LINES: RefCell<std::collections::BTreeMap<u32, (String, String)>> =
+        const { RefCell::new(std::collections::BTreeMap::new()) };
 }
 
 fn record_module_lines(file_id: u32, path: &Path, source: &str) {
-    let starts = std::iter::once(0)
-        .chain(source.match_indices('\n').map(|(i, _)| i as u32 + 1))
-        .collect();
     MODULE_LINES.with(|m| {
-        m.borrow_mut().insert(file_id, (path.to_string_lossy().to_string(), starts));
+        m.borrow_mut()
+            .insert(file_id, (path.to_string_lossy().to_string(), source.to_string()));
     });
 }
 
-/// The file and 1-based line of `offset` in the imported module with
-/// `file_id`, if this compile read it.
-pub fn module_source_line(file_id: u32, offset: u32) -> Option<(String, u32)> {
+/// Register every module file this compile read in `sm` at its own file id,
+/// so a diagnostic span inside an imported module resolves to its file,
+/// line and column like one in the root file.
+pub fn register_module_sources(sm: &mut kryos_errors::SourceMap) {
     MODULE_LINES.with(|m| {
-        m.borrow()
-            .get(&file_id)
-            .map(|(path, starts)| (path.clone(), starts.partition_point(|&s| s <= offset) as u32))
-    })
+        for (id, (path, source)) in m.borrow().iter() {
+            if sm.get_file(*id).is_none() {
+                sm.add_file_at(*id, path.clone(), source.clone());
+            }
+        }
+    });
 }
 
 /// The paths imports that were not found were searched at since the last

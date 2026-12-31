@@ -638,13 +638,10 @@ fn compile_file_impl(
     let t_part = std::time::Instant::now();
     let mut imported_decls = Vec::new();
     resolve::reset_import_origins();
-    if let Err(import_diags) = resolve::resolve_imports(
-        &module,
-        path,
-        &mut visited,
-        &mut imported_decls,
-        config.verbose,
-    ) {
+    let resolved =
+        resolve::resolve_imports(&module, path, &mut visited, &mut imported_decls, config.verbose);
+    resolve::register_module_sources(&mut source_map);
+    if let Err(import_diags) = resolved {
         diagnostics.extend(import_diags);
         return CompileResult {
             diagnostics,
@@ -965,7 +962,10 @@ fn compile_module_impl(
                 Some(s) if s.file_id == primary_file_id => {
                     (file_name_str.clone(), source_map.offset_to_line_col(primary_file_id, s.start).0)
                 }
-                Some(s) => resolve::module_source_line(s.file_id, s.start).unwrap_or_else(|| (file_name_str.clone(), 0)),
+                Some(s) => match source_map.get_file(s.file_id) {
+                    Some(f) => (f.name.clone(), source_map.offset_to_line_col(s.file_id, s.start).0),
+                    None => (file_name_str.clone(), 0),
+                },
                 None => (file_name_str.clone(), 0),
             };
             f.source_file = Some(file);
@@ -1899,9 +1899,9 @@ fn check_front_end_source(
 
     let mut imported_decls = Vec::new();
     resolve::reset_import_origins();
-    if let Err(import_diags) =
-        resolve::resolve_imports(&module, path, &mut visited, &mut imported_decls, false)
-    {
+    let resolved = resolve::resolve_imports(&module, path, &mut visited, &mut imported_decls, false);
+    resolve::register_module_sources(&mut source_map);
+    if let Err(import_diags) = resolved {
         diagnostics.extend(import_diags);
         return Err((diagnostics, source_map));
     }
@@ -2045,12 +2045,23 @@ pub fn check_project_with_options(
     }
 
     let mut all_diagnostics = Vec::new();
-    let combined_source_map = SourceMap::default();
+    let mut combined_source_map = SourceMap::default();
 
     for file_path in &source_files {
         // Honour the capability mode at the per-file pass so each file in the
         // project sees the same deny-by-default policy.
-        let (diags, _sm) = check_file_with_options_full(file_path, false, cap_mode);
+        let (mut diags, sm) = check_file_with_options_full(file_path, false, cap_mode);
+        // Each file's own map numbers it 0; imported modules carry
+        // process-wide ids and merge as they are.
+        let root = sm
+            .get_file(0)
+            .map(|f| combined_source_map.add_file(f.name.clone(), f.source.clone()));
+        combined_source_map.merge_fixed(&sm);
+        if let Some(root) = root {
+            for d in &mut diags {
+                d.renumber_file(0, root);
+            }
+        }
         all_diagnostics.extend(diags);
     }
 

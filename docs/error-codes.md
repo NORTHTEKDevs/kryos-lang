@@ -1043,7 +1043,7 @@ than the ceiling, is E0510:
 
 ```
 error[E0510]: dependency `textfmt` exceeds its capability ceiling: builtin `env_get` requires `process` capability
-  = note: in vendor/textfmt/src/lib.kry:24:15
+ --> app/vendor/textfmt/src/lib.kry:24:15
   = note: kryos.toml `[dependencies.caps]` allows `textfmt` only []
 ```
 

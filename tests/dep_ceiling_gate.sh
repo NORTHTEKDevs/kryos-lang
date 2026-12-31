@@ -43,7 +43,7 @@ timeout 120 "$K" manifest --caps --inferred -o "$T/m10.json" "$APP/vendor/textfm
 install_textfmt 1.1
 rejected() { # name rc logfile
   if [ "$2" != 0 ] && grep -q "error\[E0510\]" "$3" && grep -q "dependency \`textfmt\` exceeds its capability ceiling" "$3" \
-    && grep -q "in vendor/textfmt/src/lib.kry:[0-9]*:[0-9]*" "$3" && grep -q "process" "$3" && grep -q "net" "$3"; then
+    && grep -Eq -- "-->.*vendor[/\\\\]textfmt[/\\\\]src[/\\\\]lib\.kry:[0-9]+:[0-9]+" "$3" && grep -q "process" "$3" && grep -q "net" "$3"; then
     pass "$1"
   else
     bad "$1 (rc=$2)"; cat "$3"
