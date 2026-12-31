@@ -175,31 +175,80 @@ fn pipeline_fingerprint(
 
 /// Sink argument text for a manifest: whitespace runs collapsed to one space
 /// and trimmed, except inside string literals, whose text is the data the
-/// sink receives (`"a  b"` and `"a b"` differ).
+/// sink receives (`"a  b"` and `"a b"` differ). A string literal is copied
+/// whole to its real end, interpolations and the literals nested in them
+/// included, and a char literal (`'"'`) is copied as one token.
 fn normalize_arg_text(text: &str) -> String {
+    let c: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
-    let (mut in_str, mut escaped, mut pending_space) = (false, false, false);
-    for c in text.chars() {
-        if in_str {
-            out.push(c);
-            match (escaped, c) {
-                (true, _) => escaped = false,
-                (false, '\\') => escaped = true,
-                (false, '"') => in_str = false,
-                _ => {}
-            }
-        } else if c.is_whitespace() {
+    let (mut i, mut pending_space) = (0, false);
+    while i < c.len() {
+        if c[i].is_whitespace() {
             pending_space = !out.is_empty();
-        } else {
-            if pending_space {
-                out.push(' ');
-                pending_space = false;
-            }
-            in_str = c == '"';
-            out.push(c);
+            i += 1;
+            continue;
         }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        let end = match c[i] {
+            '"' => string_end(&c, i),
+            '\'' => char_end(&c, i),
+            _ => i + 1,
+        };
+        out.extend(&c[i..end]);
+        i = end;
     }
     out
+}
+
+/// One past the closing quote of the string literal opening at `i` (or the
+/// end of the text): `\x` escapes, `{{` is a brace, `{` opens an
+/// interpolation that may hold its own literals.
+fn string_end(c: &[char], i: usize) -> usize {
+    let mut j = i + 1;
+    while j < c.len() {
+        match c[j] {
+            '\\' => j += 2,
+            '"' => return j + 1,
+            '{' if c.get(j + 1) == Some(&'{') => j += 2,
+            '{' => j = interpolation_end(c, j + 1),
+            _ => j += 1,
+        }
+    }
+    c.len()
+}
+
+/// One past the `}` closing an interpolation whose body starts at `j`.
+fn interpolation_end(c: &[char], mut j: usize) -> usize {
+    let mut depth = 1;
+    while j < c.len() {
+        match c[j] {
+            '"' => j = string_end(c, j),
+            '\'' => j = char_end(c, j),
+            '{' => {
+                depth += 1;
+                j += 1;
+            }
+            '}' => {
+                depth -= 1;
+                j += 1;
+                if depth == 0 {
+                    return j;
+                }
+            }
+            _ => j += 1,
+        }
+    }
+    c.len()
+}
+
+/// One past the closing quote of the char literal opening at `i`.
+fn char_end(c: &[char], i: usize) -> usize {
+    let body = if c.get(i + 1) == Some(&'\\') { 2 } else { 1 };
+    let close = i + 1 + body;
+    if c.get(close) == Some(&'\'') { close + 1 } else { (i + 1).min(c.len()) }
 }
 
 /// A linked runtime library as a key part: its path, length and
@@ -2161,5 +2210,18 @@ mod fingerprint_tests {
         assert_ne!(a, lib_fingerprint(Some(&lib)));
         assert_eq!(lib_fingerprint(None), "none");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Re-review L1: spacing is kept inside every string literal, also one
+    /// nested in an interpolation, and a `'"'` char literal does not open a
+    /// string; outside literals whitespace runs collapse.
+    #[test]
+    fn arg_text_keeps_every_literal_verbatim() {
+        assert_eq!(normalize_arg_text("  key(  \"a  b\"  )  "), "key( \"a  b\" )");
+        assert_eq!(normalize_arg_text("\"{ \"A  B\" }\""), "\"{ \"A  B\" }\"");
+        assert_ne!(normalize_arg_text("\"{ \"A  B\" }\""), normalize_arg_text("\"{ \"A B\" }\""));
+        assert_eq!(normalize_arg_text("pick('\"',   \"a  b\")"), "pick('\"', \"a  b\")");
+        assert_eq!(normalize_arg_text("f('x',  \"a\\\"  b\")"), "f('x', \"a\\\"  b\")");
+        assert_eq!(normalize_arg_text("\"{{  }}\",   x"), "\"{{  }}\", x");
     }
 }

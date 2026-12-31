@@ -115,7 +115,7 @@ fn trusted_stdlib_dir(
 
 /// Whether `path` lies inside `trusted`, judged on resolved paths only: a
 /// path that does not resolve is never trusted.
-fn is_within_trusted(path: &Path, trusted: &Path) -> bool {
+pub(crate) fn is_within_trusted(path: &Path, trusted: &Path) -> bool {
     match (fs::canonicalize(path), fs::canonicalize(trusted)) {
         (Ok(p), Ok(t)) => p.starts_with(t),
         _ => false,

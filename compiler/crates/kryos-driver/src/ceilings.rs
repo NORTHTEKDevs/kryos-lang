@@ -144,7 +144,7 @@ fn bind_files(entry: &Path, ceilings: &BTreeMap<String, CapabilitySet>) -> HashM
     loop {
         let mut changed = false;
         for e in &edges {
-            if stdlib.iter().any(|d| e.imported.starts_with(d)) {
+            if stdlib.as_deref().is_some_and(|d| crate::resolve::is_within_trusted(&e.imported, d)) {
                 continue;
             }
             let contrib = match &e.via_package {
