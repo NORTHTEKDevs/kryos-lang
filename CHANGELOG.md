@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-31
+
+1.5.0 is the next-generation ownership, tooling and supply-chain release. The
+compiler's ownership passes run as one pass, and every compile ends with a
+static ownership check of its final MIR, so a definite unbalanced path is a
+compiler error instead of a leak at run time. A warm compile session
+(`kryos watch`, the language server) reuses parsing, lowering and machine
+code with output identical to a cold compile. On the supply-chain side,
+`[dependencies.caps]` caps what each dependency may do, and
+`kryos manifest --inferred` plus `kryos manifest-diff` turn every
+capability, gated call site and public signature into a reviewable,
+failing-on-gain PR diff. A pre-release security pass closed the trusted-stdlib
+layout, the build cache key, the manifest's fail-open cases and the tool
+broker's audit-log durability. Known issues are listed at the end of this
+section.
+
 ### Added
 
 - `KRYOS_TIME_STAGES=1` makes `kryos check` / `run` / `build` print the
@@ -325,6 +341,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   a function that stores it still leaks one reference
   (`tests/known_failures/v15_kept_closure_leak.kry`). The ownership check
   does not stop such programs.
+
+### Known issues (1.5.0)
+
+- One leak is open: a closure passed through a function-typed parameter to
+  a function that stores it keeps one reference
+  (`tests/known_failures/v15_kept_closure_leak.kry`).
+- Two behaviours stay by design (`tests/known_failures/`): structural `==` /
+  `to_string` of a 1,000,000-deep recursive enum stops at the stack guard
+  (fail-closed, `kryos explain E0401`; fine at 100,000), and an actor lives
+  until `main` returns.
+- `kryos manifest-diff` against a base manifest made by an earlier version
+  reports each multi-argument or dynamic sink as CHANGED once (it now
+  records argument text the old manifest lacks) and exits 1: regenerate the
+  base with 1.5.0. This fails closed.
+- A binary that runs from neither a release layout (`stdlib/` beside it or
+  one level up) nor its own source checkout (for example one built with a
+  `CARGO_TARGET_DIR` outside the checkout, or `cargo install --path`) has
+  no trusted stdlib, so the stdlib's raw-memory modules fail the `ffi` gate.
+  Set `KRYOS_TRUSTED_STDLIB_DIR` to the toolchain's `stdlib/` for that
+  setup. This fails closed.
+- Sink argument text in a manifest is compared as text: two spellings of
+  one value differ, and a renamed helper that returns a different value
+  compares equal.
 
 ## [1.4.1] - 2026-12-25
 
