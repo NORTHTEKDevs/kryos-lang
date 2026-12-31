@@ -779,6 +779,21 @@ pub fn discovery_hit_compile_error() -> bool {
     DISCOVERY_COMPILE_FAILED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+const DOES_NOT_COMPILE: &str = " (does not compile)";
+
+/// The one test name discovery records for a test file that does not
+/// compile. Every mode shows it the same way (`--list`, a run, JSON).
+pub fn compile_failure_placeholder(file_stem: &str) -> String {
+    format!("{file_stem}{DOES_NOT_COMPILE}")
+}
+
+/// Whether `name` is a [`compile_failure_placeholder`]. It names no test, so
+/// no filter selects it away: a run always reports it failed and `--list`
+/// always shows it.
+pub fn is_compile_failure_placeholder(name: &str) -> bool {
+    name.ends_with(DOES_NOT_COMPILE)
+}
+
 pub fn discover_annotated_tests_in_file(path: &Path) -> Vec<(PathBuf, Vec<String>)> {
     let mut results = Vec::new();
     if path.extension().and_then(|e| e.to_str()) != Some("kry") {
@@ -872,7 +887,7 @@ fn discover_annotated_recursive(dir: &Path, results: &mut Vec<(PathBuf, Vec<Stri
                     });
                     if declares_test && !exempt {
                         let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                        results.push((path, vec![format!("{stem} (does not compile)")]));
+                        results.push((path, vec![compile_failure_placeholder(&stem)]));
                     }
                     continue;
                 }
@@ -1026,7 +1041,7 @@ fn run_annotated_tests_internal(
             for fn_name in test_fns {
                 // Discovery's placeholder for a file it could not compile names
                 // no test, so no filter can select it away: it always fails.
-                let placeholder = fn_name.ends_with(" (does not compile)");
+                let placeholder = is_compile_failure_placeholder(fn_name);
                 if let (Some(f), false) = (filter, placeholder) {
                     let matches = if exact { fn_name == f } else { fn_name.contains(f) };
                     if !matches {

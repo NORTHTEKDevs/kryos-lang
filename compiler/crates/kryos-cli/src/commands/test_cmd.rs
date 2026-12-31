@@ -1,6 +1,6 @@
-//! `kryos test` — discover and run tests in a Kryos project.
+//! `kryos test` - discover and run tests in a Kryos project.
 //!
-//! Provides cargo-test–style ergonomics: a positional filter, `--exact`
+//! Provides cargo-test-style ergonomics: a positional filter, `--exact`
 //! matching, `--nocapture` to surface stdout from `// run-expect:` tests,
 //! `--format=json` for CI consumption, and `--list` to enumerate discovered
 //! test names without running them.
@@ -66,7 +66,7 @@ pub fn execute(opts: TestOptions) -> Result<(), String> {
     // Resolve the discovery root.
     //
     // Precedence:
-    //   1. `opts.path` if provided — may be a file or directory.
+    //   1. `opts.path` if provided - may be a file or directory.
     //   2. `tests/` if it exists in the current directory.
     //   3. current directory.
     //
@@ -122,7 +122,7 @@ pub fn execute(opts: TestOptions) -> Result<(), String> {
 
     // Drop phantom "file tests" that verify nothing. A `.kry` file with no
     // `// expect:` / `// run-expect:` / `// expect-error:` directive parses
-    // into an empty `Output` expectation that "passes" merely by compiling —
+    // into an empty `Output` expectation that "passes" merely by compiling - 
     // the documented false-green (see ecosystem/kryos-rag/README.md, where a
     // file with no @test functions reports a vacuous "1 passed" even when an
     // assertion fails). Such a file asserts nothing, so it must not count as a
@@ -297,8 +297,12 @@ fn list_tests(
         }
     }
 
+    // A file that does not compile stays listed under any filter, as a run
+    // reports it failed under any filter.
     if let Some(f) = filter {
-        names.retain(|n| if exact { n == f } else { n.contains(f) });
+        names.retain(|n| {
+            kryos_test_runner::is_compile_failure_placeholder(n) || if exact { n == f } else { n.contains(f) }
+        });
     }
 
     names.sort();
@@ -371,7 +375,7 @@ mod tests {
         // A `.kry` file with no `@test` functions and no `// expect:` directive
         // must NOT be a vacuous pass: `execute` has to return Err so the CLI
         // exits non-zero and CI cannot mistake "it compiled" for a green run.
-        // (This path never invokes the compiler — discovery short-circuits on
+        // (This path never invokes the compiler - discovery short-circuits on
         // the absence of `@test`, so the test is fast and hermetic.)
         use std::io::Write;
         let dir = std::env::temp_dir().join(format!("kryos_zero_test_{}", std::process::id()));
