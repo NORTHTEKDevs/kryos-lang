@@ -55,6 +55,68 @@ fn errors(d: &[Value]) -> Vec<&Value> {
     d.iter().filter(|x| x["severity"] == 1).collect()
 }
 
+/// Every publishDiagnostics notification in `notes`, as (uri, diagnostics).
+fn publishes(notes: &[Value]) -> Vec<(String, Vec<Value>)> {
+    notes
+        .iter()
+        .filter(|n| n["method"] == "textDocument/publishDiagnostics")
+        .map(|n| {
+            let uri = n["params"]["uri"].as_str().unwrap().to_string();
+            (uri, n["params"]["diagnostics"].as_array().cloned().unwrap_or_default())
+        })
+        .collect()
+}
+
+/// The diagnostics published for the file whose URI ends in `name`.
+fn published_for(notes: &[Value], name: &str) -> Option<Vec<Value>> {
+    publishes(notes).into_iter().find(|(u, _)| u.ends_with(name)).map(|(_, d)| d)
+}
+
+const BAD_UTIL: &str = "pub fn answer() -> i64 {\n    return no_such_name\n}\n";
+const GOOD_UTIL: &str = "pub fn answer() -> i64 {\n    return 42\n}\n";
+const USES_UTIL: &str = "use util::{answer}\n\nfn main() {\n    println(to_string(answer()))\n}\n";
+
+#[test]
+fn an_imported_module_error_is_published_on_that_module() {
+    // v1.6 D2: the error belongs to util.kry, at util.kry's own line.
+    let dir = temp_project("modpub");
+    std::fs::write(dir.join("util.kry"), BAD_UTIL).unwrap();
+    let uri = uri_of(&dir.join("main.kry"));
+    let mut s = server();
+    let notes = s.handle_notification(
+        "textDocument/didOpen",
+        &json!({"textDocument": {"uri": uri, "languageId": "kryos", "version": 1, "text": USES_UTIL}}),
+    );
+    let main = published_for(&notes, "main.kry").expect("main.kry publish");
+    assert!(errors(&main).is_empty(), "the module's error is not the open buffer's: {main:#?}");
+    let util = published_for(&notes, "util.kry").expect("util.kry publish");
+    let errs = errors(&util);
+    assert_eq!(errs.len(), 1, "{util:#?}");
+    assert_eq!(errs[0]["range"]["start"]["line"], 1, "line 2 of util.kry: {util:#?}");
+
+    // Fixed on disk: the next check clears util.kry.
+    std::fs::write(dir.join("util.kry"), GOOD_UTIL).unwrap();
+    let notes = s.handle_notification(
+        "textDocument/didChange",
+        &json!({"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": USES_UTIL}]}),
+    );
+    let util = published_for(&notes, "util.kry").expect("util.kry cleared");
+    assert!(util.is_empty(), "{util:#?}");
+}
+
+#[test]
+fn an_open_module_owns_its_own_diagnostics() {
+    let dir = temp_project("modopen");
+    std::fs::write(dir.join("util.kry"), BAD_UTIL).unwrap();
+    let mut s = server();
+    open(&mut s, &uri_of(&dir.join("util.kry")), BAD_UTIL);
+    let notes = s.handle_notification(
+        "textDocument/didOpen",
+        &json!({"textDocument": {"uri": uri_of(&dir.join("main.kry")), "languageId": "kryos", "version": 1, "text": USES_UTIL}}),
+    );
+    assert!(published_for(&notes, "util.kry").is_none(), "{:#?}", publishes(&notes));
+}
+
 #[test]
 fn lsp_resolves_imports_like_check() {
     let dir = temp_project("imports");

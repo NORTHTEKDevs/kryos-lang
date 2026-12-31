@@ -30,7 +30,10 @@ pub struct LspServer {
     /// Workspace root URI from the initialize request (e.g. "file:///C:/project").
     workspace_root: Option<String>,
     /// The warm compiler: imported modules stay parsed across edits.
-    session: std::cell::RefCell<kryos_driver::CompileSession>,
+    session: kryos_driver::CompileSession,
+    /// Per open document: the imported-module URIs its last check published
+    /// diagnostics on, cleared when a later check no longer reports them.
+    module_publishes: HashMap<String, Vec<String>>,
 }
 
 impl LspServer {
@@ -40,7 +43,8 @@ impl LspServer {
             initialized: false,
             shutdown_requested: false,
             workspace_root: None,
-            session: std::cell::RefCell::new(kryos_driver::CompileSession::new()),
+            session: kryos_driver::CompileSession::new(),
+            module_publishes: HashMap::new(),
         }
     }
 
@@ -384,8 +388,11 @@ impl LspServer {
             "textDocument/didClose" => {
                 if let Some(uri) = params.pointer("/textDocument/uri").and_then(|v| v.as_str()) {
                     self.documents.remove(uri);
-                    // Clear diagnostics
-                    vec![diagnostics::publish_diagnostics(uri, Vec::new())]
+                    // Clear its diagnostics and the modules it published on.
+                    let before = self.module_publishes.remove(uri).unwrap_or_default();
+                    let mut out = vec![diagnostics::publish_diagnostics(uri, Vec::new())];
+                    out.extend(self.clear_stale(uri, before, &[]));
+                    out
                 } else {
                     Vec::new()
                 }
@@ -397,13 +404,50 @@ impl LspServer {
         }
     }
 
-    fn publish_diagnostics(&self, uri: &str) -> Vec<Value> {
-        if let Some(source) = self.documents.get(uri) {
-            let (diags, _) = diagnostics::check_document(&mut self.session.borrow_mut(), source, uri);
-            vec![diagnostics::publish_diagnostics(uri, diags)]
-        } else {
-            Vec::new()
+    /// Check `uri` and publish its diagnostics, plus those of every imported
+    /// module the check reported on (an open module publishes its own), and
+    /// clear modules this document published on before but no longer does.
+    fn publish_diagnostics(&mut self, uri: &str) -> Vec<Value> {
+        let Some(source) = self.documents.get(uri) else {
+            return Vec::new();
+        };
+        let files = diagnostics::check_document_files(&mut self.session, source, uri);
+        let mut out = Vec::new();
+        let mut modules = Vec::new();
+        for (file_uri, diags) in files {
+            if file_uri == uri {
+                out.push(diagnostics::publish_diagnostics(uri, diags));
+            } else if !self.is_open(&file_uri) {
+                modules.push(file_uri.clone());
+                out.push(diagnostics::publish_diagnostics(&file_uri, diags));
+            }
         }
+        let before = self.module_publishes.insert(uri.to_string(), modules.clone()).unwrap_or_default();
+        out.extend(self.clear_stale(uri, before, &modules));
+        out
+    }
+
+    /// Empty publishes for the module URIs in `before` that are not in `now`
+    /// and that no other open document's last check still reports on.
+    fn clear_stale(&self, owner: &str, before: Vec<String>, now: &[String]) -> Vec<Value> {
+        before
+            .into_iter()
+            .filter(|m| !now.contains(m) && !self.is_open(m))
+            .filter(|m| !self.module_publishes.iter().any(|(o, ms)| o != owner && ms.contains(m)))
+            .map(|m| diagnostics::publish_diagnostics(&m, Vec::new()))
+            .collect()
+    }
+
+    /// Whether `file_uri` names the same file as an open document (URIs of
+    /// one file differ in drive-letter case and percent-encoding).
+    fn is_open(&self, file_uri: &str) -> bool {
+        let key = |u: &str| {
+            crate::goto_def::parse_uri_to_path(u).map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+        };
+        let Some(target) = key(file_uri) else {
+            return self.documents.contains_key(file_uri);
+        };
+        self.documents.keys().any(|d| key(d).as_ref() == Some(&target))
     }
 }
 

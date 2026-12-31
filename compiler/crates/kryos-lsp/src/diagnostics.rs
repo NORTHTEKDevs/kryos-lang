@@ -42,7 +42,7 @@ pub fn to_lsp_diagnostic(diag: &Diagnostic, source_map: &SourceMap) -> Option<Va
                 let (el, ec) = source_map.offset_to_line_col(label.span.file_id, label.span.end);
                 Some(serde_json::json!({
                     "location": {
-                        "uri": format!("file:///{}", f.name.replace('\\', "/")),
+                        "uri": crate::goto_def::path_to_uri(std::path::Path::new(&f.name)),
                         "range": {
                             "start": { "line": sl - 1, "character": sc - 1 },
                             "end": { "line": el - 1, "character": ec - 1 },
@@ -88,6 +88,48 @@ pub fn check_document(
     source: &str,
     file_uri: &str,
 ) -> (Vec<Value>, kryos_errors::SourceMap) {
+    let (all_diags, source_map) = check_raw(session, source, file_uri);
+    let lsp_diags = all_diags
+        .iter()
+        .filter(|d| d.labels.first().is_some_and(|l| l.span.file_id == 0))
+        .filter_map(|d| to_lsp_diagnostic(d, &source_map))
+        .collect();
+    (lsp_diags, source_map)
+}
+
+/// [`check_document`] for every file the check reported on: the document
+/// first (under `file_uri`, possibly with no diagnostics), then each imported
+/// module with diagnostics, under that module's own URI and line numbers.
+pub fn check_document_files(
+    session: &mut kryos_driver::CompileSession,
+    source: &str,
+    file_uri: &str,
+) -> Vec<(String, Vec<Value>)> {
+    let (all_diags, source_map) = check_raw(session, source, file_uri);
+    let mut by_file: std::collections::BTreeMap<u32, Vec<Value>> = std::collections::BTreeMap::new();
+    by_file.insert(0, Vec::new());
+    for d in &all_diags {
+        if let (Some(label), Some(v)) = (d.labels.first(), to_lsp_diagnostic(d, &source_map)) {
+            by_file.entry(label.span.file_id).or_default().push(v);
+        }
+    }
+    by_file
+        .into_iter()
+        .filter_map(|(id, diags)| {
+            let uri = match id {
+                0 => file_uri.to_string(),
+                _ => crate::goto_def::path_to_uri(std::path::Path::new(&source_map.get_file(id)?.name)),
+            };
+            Some((uri, diags))
+        })
+        .collect()
+}
+
+fn check_raw(
+    session: &mut kryos_driver::CompileSession,
+    source: &str,
+    file_uri: &str,
+) -> (Vec<Diagnostic>, kryos_errors::SourceMap) {
     let path = crate::goto_def::parse_uri_to_path(file_uri)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join("untitled.kry"));
     let (mut all_diags, source_map) = session.check_text(source, &path, kryos_driver::CapabilityMode::Inferred);
@@ -99,11 +141,5 @@ pub fn check_document(
     if let (Some(module), _) = kryos_parser::parse_with_diagnostics(tokens) {
         all_diags.extend(crate::cap_surface::strict_mode_warnings(&module));
     }
-
-    let lsp_diags: Vec<Value> = all_diags
-        .iter()
-        .filter_map(|d| to_lsp_diagnostic(d, &source_map))
-        .collect();
-
-    (lsp_diags, source_map)
+    (all_diags, source_map)
 }

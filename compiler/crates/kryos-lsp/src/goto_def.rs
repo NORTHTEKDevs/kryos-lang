@@ -166,7 +166,7 @@ fn percent_decode(s: &str) -> String {
 }
 
 /// Convert a filesystem path to a `file://` URI.
-fn path_to_uri(path: &Path) -> String {
+pub(crate) fn path_to_uri(path: &Path) -> String {
     let canonical = path.to_string_lossy().replace('\\', "/");
     // On Windows, paths start with e.g. "C:/", so we get file:///C:/...
     // On Unix, paths start with "/", so we get file:///...
