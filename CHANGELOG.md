@@ -6,6 +6,61 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+- Build cache entries are authenticated with a per-user key kept outside
+  the cache directory (`KRYOS_CACHE_KEY_FILE` overrides its path). An entry
+  with a bad tag is a miss and is deleted, so a writable cache directory no
+  longer lets anyone plant an artifact. A malformed key turns the cache off
+  instead of being overwritten.
+- The cache pipeline fingerprint length-prefixes every field, so a path
+  holding `|` or a newline can no longer make two keys read alike.
+- `check_source` resets the shadowed-builtin marks between compiles on one
+  thread (it failed closed before: an extra rename, never a missing one).
+- The trusted stdlib is recognised by file identity, so the toolchain's own
+  stdlib reached through a UNC spelling (`\\localhost\C$\...`) is trusted;
+  every other directory stays untrusted. `tests/security_gate.sh` gains a
+  copied-binary case, and the E0505 note names `KRYOS_TRUSTED_STDLIB_DIR`
+  when the stdlib `use std::` reads from is not trusted.
+
+### Fixed
+
+- A closure passed through a function-typed parameter to a function that
+  stores it no longer leaks one reference per call (also through a
+  function-typed struct field). `tests/ownership_matrix/EXPECTED_RED.txt`
+  is empty.
+- The ownership verifier forgets a local's variant fact on every statement
+  that writes it, and tracks exit-path drops per drop site.
+  `verify_ownership_gate.sh` fails on an unexpected compile failure
+  (allowlist `NOCOMPILE.txt`) and no longer drops findings outside its two
+  fixture trees.
+- Warm compiles: a codegen error or panic keeps the previous cache entries
+  and lowering counters, and every warm root edit replays the imported
+  modules' lowering (1 of 21 compiles replayed nothing).
+- Diagnostics located in an imported module carry a real span in JSON and
+  human output (`--> vendor/x/src/lib.kry:24:15`); the old `in <path>` note
+  is gone. `check_project` resolves each file's spans too.
+- The language server publishes an imported module's diagnostics on that
+  module's URI (unless the module is open in the editor, which owns it),
+  clears them when they go away, applies dependency ceilings, and accepts
+  `file://server/share` UNC URIs.
+- One E0510 per over-annotated function; the body use is a secondary
+  label. JSON fix-its merge per declaration, and every `@capabilities`
+  annotation on a function is read.
+- `kryos watch` / `check --watch` on a project directory re-checks on a
+  source edit, sees an edit that keeps the file's mtime, and a root
+  parse error no longer empties the session.
+- `kryos test --list` shows the `(does not compile)` placeholder under any
+  `--filter`, matching run and `--message-format json` output.
+- `kryos manifest --inferred` records `"minor": 1`; `manifest-diff` exits 2
+  with a "regenerate both" message when two manifests' minor versions
+  differ, and a literal argument that becomes dynamic (or the reverse) is
+  one CHANGED row instead of NEW + REMOVED (still failing).
+- memdiff harness: `ok` requires exit code 0, the toolchain is checked
+  before generating, leg/gen pairing is validated, the export shape is
+  validated, and a negative per-pointer balance under `KRYOS_ALLOC_STATS`
+  is reported.
+
 ## [1.5.0] - 2026-12-31
 
 1.5.0 is the next-generation ownership, tooling and supply-chain release. The
