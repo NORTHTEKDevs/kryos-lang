@@ -1,7 +1,6 @@
 //! The lowering cache: a warm compile that replays lowered declarations
-//! must produce exactly what a cold one does. Its own test binary: lowering
-//! keeps process-wide state, and a compile on another test thread between
-//! two session compiles would turn every replay into a miss.
+//! must produce exactly what a cold one does. Its own test binary, so its
+//! replay counts stay exact and are not affected by other suites' compiles.
 
 use std::path::{Path, PathBuf};
 

@@ -338,9 +338,34 @@ pub fn recursive_drop_types(
 /// share (non-`@copy`, `struct_is_shareable`): the struct elements a tuple
 /// owns, and so an array of such tuples releases (LEDGER item A18). Lowering
 /// fills it from its own struct table (`register_owned_structs`) before any
-/// backend asks, so MIR and both backends agree on one predicate.
-static OWNED_STRUCTS: std::sync::RwLock<Option<std::collections::HashSet<String>>> =
-    std::sync::RwLock::new(None);
+/// backend asks, so MIR and both backends agree on one predicate. Per thread:
+/// a compile lowers and generates code on one thread, and a compile on
+/// another thread (or a lowering-cache replay restoring its own snapshot)
+/// must not change the predicate this one sees.
+type OwnedSet = std::cell::RefCell<Option<std::collections::HashSet<String>>>;
+
+thread_local! {
+    static OWNED_STRUCTS: OwnedSet = const { std::cell::RefCell::new(None) };
+    /// The enum analog of `OWNED_STRUCTS` (lowering's `is_owned_enum_ty`).
+    static OWNED_ENUMS: OwnedSet = const { std::cell::RefCell::new(None) };
+}
+
+fn register_owned(reg: &'static std::thread::LocalKey<OwnedSet>, owned: &[String], not_owned: &[String]) {
+    reg.with(|g| {
+        let mut g = g.borrow_mut();
+        let set = g.get_or_insert_with(std::collections::HashSet::new);
+        for n in not_owned {
+            set.remove(n);
+        }
+        for n in owned {
+            set.insert(n.clone());
+        }
+    });
+}
+
+fn owned_registered(reg: &'static std::thread::LocalKey<OwnedSet>, name: &str) -> bool {
+    reg.with(|g| g.borrow().as_ref().is_some_and(|s| s.contains(name)))
+}
 
 /// The kryos-rt drop thunk (`kryos_arc_drop_*`) a `shared` block registers when
 /// its 8-byte payload slot holds a heap handle of type `ty`; None when the
@@ -457,28 +482,12 @@ pub fn arc_payload_drop_fn(ty: &MirType) -> Option<&'static str> {
 }
 
 pub fn register_owned_structs(owned: &[String], not_owned: &[String]) {
-    if let Ok(mut g) = OWNED_STRUCTS.write() {
-        let set = g.get_or_insert_with(std::collections::HashSet::new);
-        for n in not_owned {
-            set.remove(n);
-        }
-        for n in owned {
-            set.insert(n.clone());
-        }
-    }
+    register_owned(&OWNED_STRUCTS, owned, not_owned);
 }
 
 fn owned_struct_registered(name: &str) -> bool {
-    OWNED_STRUCTS
-        .read()
-        .ok()
-        .and_then(|g| g.as_ref().map(|s| s.contains(name)))
-        .unwrap_or(false)
+    owned_registered(&OWNED_STRUCTS, name)
 }
-
-/// The enum analog of `OWNED_STRUCTS` (lowering's `is_owned_enum_ty`).
-static OWNED_ENUMS: std::sync::RwLock<Option<std::collections::HashSet<String>>> =
-    std::sync::RwLock::new(None);
 
 /// Both owned-type registries, as lowering left them (the lowering cache
 /// snapshots and restores them with the rest of the lowering state).
@@ -488,34 +497,20 @@ pub(crate) type OwnedRegistries = (
 );
 
 pub(crate) fn owned_registries() -> OwnedRegistries {
-    let s = OWNED_STRUCTS.read().map(|g| g.clone()).unwrap_or_else(|p| p.into_inner().clone());
-    let e = OWNED_ENUMS.read().map(|g| g.clone()).unwrap_or_else(|p| p.into_inner().clone());
-    (s, e)
+    (OWNED_STRUCTS.with(|g| g.borrow().clone()), OWNED_ENUMS.with(|g| g.borrow().clone()))
 }
 
 pub(crate) fn set_owned_registries(r: OwnedRegistries) {
-    *OWNED_STRUCTS.write().unwrap_or_else(|p| p.into_inner()) = r.0;
-    *OWNED_ENUMS.write().unwrap_or_else(|p| p.into_inner()) = r.1;
+    OWNED_STRUCTS.with(|g| *g.borrow_mut() = r.0);
+    OWNED_ENUMS.with(|g| *g.borrow_mut() = r.1);
 }
 
 pub fn register_owned_enums(owned: &[String], not_owned: &[String]) {
-    if let Ok(mut g) = OWNED_ENUMS.write() {
-        let set = g.get_or_insert_with(std::collections::HashSet::new);
-        for n in not_owned {
-            set.remove(n);
-        }
-        for n in owned {
-            set.insert(n.clone());
-        }
-    }
+    register_owned(&OWNED_ENUMS, owned, not_owned);
 }
 
 fn owned_enum_registered(name: &str) -> bool {
-    OWNED_ENUMS
-        .read()
-        .ok()
-        .and_then(|g| g.as_ref().map(|s| s.contains(name)))
-        .unwrap_or(false)
+    owned_registered(&OWNED_ENUMS, name)
 }
 
 /// An array whose overwrite releases its elements through the backends'
@@ -1293,5 +1288,27 @@ mod reserved_symbol_tests {
     #[test]
     fn struct_share_is_a_compiler_only_symbol() {
         assert!(kryos_types::check::COMPILER_ONLY_SYMBOLS.contains(&super::STRUCT_SHARE_FN));
+    }
+}
+
+#[cfg(test)]
+mod owned_registry_tests {
+    use super::*;
+
+    /// A compile on another thread (a lowering-cache replay restoring its own
+    /// snapshot) must not change what this thread's compile sees.
+    #[test]
+    fn owned_registries_are_per_thread() {
+        register_owned_structs(&["RegQ".to_string()], &[]);
+        register_owned_enums(&["RegE".to_string()], &[]);
+        std::thread::spawn(|| {
+            let empty = std::collections::HashSet::new();
+            set_owned_registries((Some(empty.clone()), Some(empty)));
+            register_owned_structs(&[], &["RegQ".to_string()]);
+        })
+        .join()
+        .unwrap();
+        assert!(owned_struct_registered("RegQ"));
+        assert!(owned_enum_registered("RegE"));
     }
 }

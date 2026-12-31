@@ -454,19 +454,17 @@ pub fn missing_source_paths() -> Vec<PathBuf> {
     MISSING_SOURCES.with(|m| m.borrow().clone())
 }
 
-/// Record `path` as read by this compile; returns its canonical path and the
-/// hash of its text.
-fn record_read_source(path: &Path, source: &str) -> (PathBuf, u64) {
+/// Record the module at `canonical` (already canonical: see
+/// `parse_module_file`) as read by this compile, with the hash of its text.
+fn record_read_source(canonical: &Path, source: &str) {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     source.len().hash(&mut h);
     source.hash(&mut h);
     let hash = h.finish();
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     READ_SOURCES.with(|r| {
         r.borrow_mut().insert(canonical.to_string_lossy().to_string(), hash);
     });
-    (canonical, hash)
 }
 
 /// Every module file read since the last [`reset_read_sources`] (canonical
@@ -550,8 +548,9 @@ pub fn redirect_dep_root(redirect: &Path, project_root: &Path) -> Option<PathBuf
     })
 }
 
-fn module_file_id(path: &Path) -> u32 {
-    let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+/// The file id of the module at `canonical` (already canonical).
+fn module_file_id(canonical: &Path) -> u32 {
+    let key = canonical.to_path_buf();
     let mut m = module_file_ids();
     let next = MODULE_FILE_ID_BASE + m.len() as u32;
     *m.entry(key).or_insert(next)
@@ -612,33 +611,39 @@ pub fn take_parse_cache() -> (ParseCache, u64) {
     (cache, MODULE_PARSES.with(|n| n.get()))
 }
 
-/// Parse a module file and return its AST.
-fn parse_module_file(path: &Path) -> Result<std::sync::Arc<Module>, ResolveError> {
-    let memo = MODULE_MEMO.with(|m| m.borrow().as_ref().and_then(|m| m.get(path).cloned()));
+/// Parse the module file at `canonical` (the one canonical path its importer
+/// computed, and decided stdlib trust from) and return its AST. The read,
+/// the parse-cache key, the read record and the file id all use that same
+/// path: canonicalizing again for any of them would let a symlink or
+/// junction swapped in between pair one file's text with another's
+/// identity. `shown` is the path as imported, for messages and traces.
+fn parse_module_file(canonical: &Path, shown: &Path) -> Result<std::sync::Arc<Module>, ResolveError> {
+    let memo = MODULE_MEMO.with(|m| m.borrow().as_ref().and_then(|m| m.get(canonical).cloned()));
     if let Some(module) = memo {
         return Ok(module);
     }
-    let module = read_and_parse_module(path)?;
+    let module = read_and_parse_module(canonical, shown)?;
     MODULE_MEMO.with(|m| {
         if let Some(m) = m.borrow_mut().as_mut() {
-            m.insert(path.to_path_buf(), module.clone());
+            m.insert(canonical.to_path_buf(), module.clone());
         }
     });
     Ok(module)
 }
 
-fn read_and_parse_module(path: &Path) -> Result<std::sync::Arc<Module>, ResolveError> {
-    let source = crate::read_source(path).map_err(|e| ResolveError::ReadError {
-        path: path.to_path_buf(),
+fn read_and_parse_module(canonical: &Path, shown: &Path) -> Result<std::sync::Arc<Module>, ResolveError> {
+    let source = crate::read_source(canonical).map_err(|e| ResolveError::ReadError {
+        path: shown.to_path_buf(),
         error: e.to_string(),
     })?;
     MODULE_READS.with(|n| n.set(n.get() + 1));
-    let (key, _) = record_read_source(path, &source);
+    record_read_source(canonical, &source);
+    let key = canonical.to_path_buf();
     // Every module gets its own file id in its source positions: the checker exports types to the
     // MIR keyed by span, and two modules lexed with one id shared spans (a user `let` took the type
     // of a stdlib `let` at the same offsets). The id is stable per path within a process.
-    let file_id = module_file_id(path);
-    record_module_lines(file_id, path, &source);
+    let file_id = module_file_id(canonical);
+    record_module_lines(file_id, shown, &source);
 
     let cached = PARSE_CACHE.with(|c| {
         c.borrow()
@@ -654,7 +659,7 @@ fn read_and_parse_module(path: &Path) -> Result<std::sync::Arc<Module>, ResolveE
     let tokens = Lexer::new(&source, file_id).tokenize();
 
     let module = std::sync::Arc::new(parse(tokens).map_err(|diags| ResolveError::ParseError {
-        path: path.to_path_buf(),
+        path: shown.to_path_buf(),
         diagnostics: diags,
     })?);
     MODULE_PARSES.with(|n| n.set(n.get() + 1));
@@ -1047,8 +1052,8 @@ fn collect_selection_unions(
                 set.insert(item.clone());
             }
         }
-        if visited.insert(canonical) {
-            if let Ok(imported_module) = parse_module_file(&module_path) {
+        if visited.insert(canonical.clone()) {
+            if let Ok(imported_module) = parse_module_file(&canonical, &module_path) {
                 collect_selection_unions(&imported_module, &module_path, visited, unions);
             }
         }
@@ -1096,7 +1101,7 @@ fn collect_user_modules(
         if stdlib.is_some_and(|s| canonical.starts_with(s)) {
             continue; // trusted, and it never imports user code
         }
-        let Ok(imported) = parse_module_file(&module_path) else {
+        let Ok(imported) = parse_module_file(&canonical, &module_path) else {
             continue;
         };
         collect_user_modules(&imported, &module_path, stdlib, visited, out);
@@ -1204,7 +1209,7 @@ fn resolve_imports_inner(
         });
 
         // Parse the imported module.
-        let imported_module = match parse_module_file(&module_path) {
+        let imported_module = match parse_module_file(&canonical, &module_path) {
             Ok(m) => m,
             Err(ResolveError::ParseError { diagnostics, .. }) => {
                 let mut diags = diagnostics;
