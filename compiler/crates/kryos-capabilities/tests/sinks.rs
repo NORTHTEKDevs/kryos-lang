@@ -173,11 +173,37 @@ fn non_literal_argument_records_its_span() {
     assert_eq!(span.end - span.start, 1, "the span of `n`");
 }
 
+/// Security review M1: a sink with more than one argument records the span
+/// of all of them, so a change to a later argument (`file_write("p", x)`
+/// now writing something else) is visible, not only the first.
+#[test]
+fn every_argument_of_a_multi_argument_sink_is_located() {
+    let r = report("fn k(v: str) -> i64 {\n    return file_write(\"p\", v)\n}\n");
+    let s = &r.iter().find(|f| f.name == "k").unwrap().sinks[0];
+    assert_eq!(s.arg.as_deref(), Some("p"));
+    let span = s.arg_span.expect("arg span");
+    assert_eq!(span.end - span.start, 6, "the span of `\"p\", v`");
+}
+
 /// (e) A user function named like a builtin is renamed `__kry_shadow_<name>`
-/// before checking; a sink names it as the program does.
+/// before checking; a sink names it as the program does, marked as the
+/// program's function so it never reads as the builtin (a program `env_get`
+/// in another file must not look like the builtin `env_get`).
 #[test]
 fn shadow_renamed_callee_is_reported_by_its_source_name() {
     let lib = "pub fn __kry_shadow_sin(p: str) -> str {\n    return env_get(p)\n}\n";
     let r = report_with_lib("fn k() -> str {\n    return __kry_shadow_sin(\"x\")\n}\n", lib);
-    assert_eq!(sinks_of(&r, "k"), vec![sink("sin", &["process"], Some("x"))]);
+    assert_eq!(sinks_of(&r, "k"), vec![sink("sin (program fn)", &["process"], Some("x"))]);
+}
+
+/// Only the resolver's rename of a free function is undone: a METHOD whose
+/// source name starts with the prefix keeps it, so it never merges with a
+/// sibling method of the unprefixed name.
+#[test]
+fn a_method_named_with_the_shadow_prefix_keeps_its_name() {
+    let src = "struct T {\n    n: i64\n}\n\nimpl T {\n    fn ping(self) -> i64 {\n        return 1\n    }\n    fn __kry_shadow_ping(self) -> str {\n        return env_get(\"HOME\")\n    }\n}\n";
+    let r = report(src);
+    let names: Vec<&str> = r.iter().map(|f| f.name.as_str()).collect();
+    assert!(names.contains(&"T::ping") && names.contains(&"T::__kry_shadow_ping"), "{names:?}");
+    assert_eq!(sinks_of(&r, "T::__kry_shadow_ping"), vec![sink("env_get", &["process"], Some("HOME"))]);
 }

@@ -882,8 +882,11 @@ the program) that exercises authority. A function used as a value (passed,
 stored, bound to a `let`) is a sink too, recorded as `name (as value)`, and
 so is a raw pointer cast, recorded as `as *T` (it needs `ffi`). Each sink
 records its callee, the capabilities it needs, its first argument when that
-is a string literal (`arg`) or else that argument's source text (`arg_expr`,
-whitespace runs collapsed; for a cast, its operand), and its line and column.
+is a string literal (`arg`), the source text of all its arguments unless
+that literal is the only one (`arg_expr`, whitespace runs outside string
+literals collapsed; for a cast, its operand), and its line and column. The
+text is compared as text: two spellings of one value differ, and a renamed
+helper returning a different value does not.
 A gated call outside every declaration is listed under `<module>`. The public
 API maps each `pub` name to its signature. The manifest covers every `@cfg`
 profile (debug and release, for Linux, Windows and macOS), so a release-only
@@ -894,15 +897,17 @@ manifest (the command exits non-zero). It is marked
 to the scanned directory. `kryos manifest-diff` reports three things:
 
 - functions whose capability set changed;
-- sinks that appeared, went away, or now need more authority than before (a
-  call that only moved is not a change);
+- sinks that appeared, went away, now need more authority than before, or
+  kept their callee and literal first argument but changed their argument
+  text (CHANGED; a call that only moved is not a change);
 - public signatures that were added, removed or changed.
 
 `manifest-diff` exits 1 in three cases: a function's new set is not covered by
 its old one (a coarse capability covers its sub-capabilities, as in the
 checker), a new function holds capabilities, or a function gains a sink (for
 example a second `env_get` of a different variable under the same `process`
-set) or one of its calls requires authority its base did not. Signature
+set), changes one (CHANGED) or one of its calls requires authority its base
+did not. Signature
 changes are reported but never fail the diff. Bad input exits 2: an unknown
 capability name, or comparing an inferred manifest with a plain one (a plain
 manifest omits unannotated functions and sinks). `--format json` emits the

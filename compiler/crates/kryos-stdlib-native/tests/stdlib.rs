@@ -174,3 +174,17 @@ fn test_file_durable_append() {
     assert_eq!(std::fs::read_to_string(&path_str).unwrap(), "one\ntwo\n");
     let _ = std::fs::remove_file(&path_str);
 }
+
+/// A durable open that creates the file syncs its directory (POSIX); the
+/// helper really opens and syncs the parent, so a missing parent is an error
+/// there, and a plain relative name syncs `.`.
+#[test]
+fn test_durable_create_syncs_the_directory() {
+    use kryos_stdlib_native::io::sync_parent_dir;
+    assert!(sync_parent_dir(std::path::Path::new("kryos_test_dirsync.tmp")).is_ok());
+    #[cfg(unix)]
+    assert!(
+        sync_parent_dir(std::path::Path::new("kryos_no_such_dir_xyz/f.log")).is_err(),
+        "the parent directory is opened and synced, not skipped"
+    );
+}

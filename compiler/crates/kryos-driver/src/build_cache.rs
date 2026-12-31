@@ -18,7 +18,10 @@
 //! 1. The `KRYOS_CACHE_DIR` env var if set,
 //! 2. `$XDG_CACHE_HOME/kryos`,
 //! 3. `$HOME/.cache/kryos`,
-//! 4. `./.kryos-cache` as a last resort.
+//! 4. `%USERPROFILE%\AppData\Local\kryos`.
+//!
+//! With none of these there is no cache (never the working directory: a
+//! project could ship a `.kryos-cache` holding artifacts of its choosing).
 //!
 //! # Key construction
 //!
@@ -170,17 +173,22 @@ pub fn purge_all() -> std::io::Result<()> {
 /// `None` only if the platform exposes no writable home - vanishingly rare,
 /// but we'd rather skip caching than panic.
 fn cache_root() -> Option<PathBuf> {
-    if let Ok(explicit) = env::var("KRYOS_CACHE_DIR") {
+    cache_root_from(|k| env::var(k).ok())
+}
+
+/// `cache_root` over an explicit environment lookup.
+fn cache_root_from(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    if let Some(explicit) = var("KRYOS_CACHE_DIR") {
         return Some(PathBuf::from(explicit).join("build"));
     }
-    if let Ok(xdg) = env::var("XDG_CACHE_HOME") {
+    if let Some(xdg) = var("XDG_CACHE_HOME") {
         return Some(PathBuf::from(xdg).join("kryos").join("build"));
     }
-    if let Ok(home) = env::var("HOME") {
+    if let Some(home) = var("HOME") {
         return Some(PathBuf::from(home).join(".cache").join("kryos").join("build"));
     }
     // Windows fallback.
-    if let Ok(home) = env::var("USERPROFILE") {
+    if let Some(home) = var("USERPROFILE") {
         return Some(
             PathBuf::from(home)
                 .join("AppData")
@@ -189,7 +197,9 @@ fn cache_root() -> Option<PathBuf> {
                 .join("build"),
         );
     }
-    Some(PathBuf::from(".kryos-cache").join("build"))
+    // No per-user location: no cache. A working-directory `.kryos-cache`
+    // could have been put there by the project itself.
+    None
 }
 
 /// Where this format's entries live: `<cache_root>/v<SCHEMA_VERSION>`.
@@ -410,5 +420,16 @@ mod tests {
 
         std::env::remove_var("KRYOS_CACHE_DIR");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Security review C1: with no per-user cache location there is no
+    /// cache. A `.kryos-cache` in the working directory is whatever the
+    /// project (or a checked-out repo) put there, so serving it would hand
+    /// out artifacts nobody on this machine built.
+    #[test]
+    fn no_user_cache_location_means_no_cache() {
+        assert_eq!(cache_root_from(|_| None), None);
+        let home = cache_root_from(|k| (k == "HOME").then(|| "/h".to_string()));
+        assert_eq!(home, Some(PathBuf::from("/h").join(".cache").join("kryos").join("build")));
     }
 }

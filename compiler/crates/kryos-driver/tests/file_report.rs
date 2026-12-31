@@ -100,3 +100,30 @@ fn calls_into_stdlib_and_other_modules_with_authority_are_sinks() {
     assert_eq!(local.sinks[0].caps, vec!["process".to_string()], "{:?}", local.sinks);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Review M3: a capability error the front end reports (the raw-memory gate,
+/// E0505) in a profile other than the host's is a capability failure, not a
+/// profile that merely fails to build: the report fails instead of quietly
+/// leaving that profile's code out.
+#[test]
+fn a_capability_error_in_another_profile_fails_the_report() {
+    let main = temp_file(
+        "cfgcap",
+        concat!(
+            "@cfg(release)\n",
+            "fn peek() -> i64 {\n",
+            "    let p = alloc(8)\n",
+            "    return 1\n",
+            "}\n",
+            "@cfg(debug)\n",
+            "fn peek() -> i64 {\n",
+            "    return 1\n",
+            "}\n",
+            "fn main() {\n",
+            "    println(to_string(peek()))\n",
+            "}\n",
+        ),
+    );
+    let err = inferred_file_report(&main).expect_err("the release profile does not pass the capability check");
+    assert!(err.iter().any(|d| d.code.as_deref().is_some_and(|c| c.starts_with("E05"))), "{err:?}");
+}

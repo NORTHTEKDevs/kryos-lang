@@ -5,7 +5,7 @@
 //! Exit 0 when no authority is gained; 1 when a function widened (its new set
 //! is not covered by its old one, coarse covering fine as in the compiler), a
 //! new function holds capabilities, a function gained a sink, or a sink's
-//! dynamic argument changed (CHANGED); 2 on bad input. Signature changes are
+//! argument text changed (CHANGED); 2 on bad input. Signature changes are
 //! reported, never fatal.
 
 use std::collections::BTreeMap;
@@ -223,9 +223,10 @@ fn diff(base: &Side, head: &Side) -> Report {
         // Sinks match on (callee, arg, arg_expr), as a multiset: a moved call
         // is not a change, a second identical call is, and so is a matched
         // call that now requires authority its base did not (the callee
-        // widened). A head call left over whose dynamic argument's text
-        // differs from a leftover base call to the same callee is CHANGED:
-        // the sink now reaches different data, which fails like a new sink.
+        // widened). A head call left over whose argument text differs from a
+        // leftover base call to the same callee with the same literal first
+        // argument is CHANGED: the sink now reaches different data, which
+        // fails like a new sink.
         let empty = Vec::new();
         let b_sinks = b.map_or(&empty, |f| &f.sinks);
         let h_sinks = h.map_or(&empty, |f| &f.sinks);
@@ -255,10 +256,10 @@ fn diff(base: &Side, head: &Side) -> Report {
                 continue;
             }
             flag(name, &mut widened);
-            let dynamic = s.arg.is_none().then(|| {
-                unmatched_base.iter().position(|o| o.callee == s.callee && o.arg.is_none())
-            });
-            changes[i] = Some(match dynamic.flatten() {
+            // Same callee and same literal first argument (or none on both
+            // sides): the same call site with different argument text.
+            let paired = unmatched_base.iter().position(|o| o.callee == s.callee && o.arg == s.arg);
+            changes[i] = Some(match paired {
                 Some(j) => {
                     let o = unmatched_base.remove(j);
                     let mut c = sink_change("CHANGED", name, s);
@@ -316,9 +317,9 @@ fn sink_change(change: &'static str, function: &str, s: &SinkM) -> SinkChange {
 /// dynamic one as its source text, a pointer cast as `operand as *T`.
 fn call_text(callee: &str, arg: Option<&str>, arg_expr: Option<&str>) -> String {
     match (arg, arg_expr) {
-        (Some(a), _) => format!("{callee}(\"{a}\")"),
-        (None, Some(e)) if callee == "as *T" => format!("{e} as *T"),
-        (None, Some(e)) => format!("{callee}({e})"),
+        (_, Some(e)) if callee == "as *T" => format!("{e} as *T"),
+        (_, Some(e)) => format!("{callee}({e})"),
+        (Some(a), None) => format!("{callee}(\"{a}\")"),
         (None, None) => format!("{callee}(..)"),
     }
 }
@@ -369,11 +370,11 @@ fn markdown(r: &Report) -> String {
         out.push("|---|---|---|---|---|".to_string());
         for s in &r.sinks {
             let head_call = code(&call_text(&s.callee, s.arg.as_deref(), s.arg_expr.as_deref()));
-            let call = match &s.base_arg_expr {
-                Some(b) if s.change == "CHANGED" => {
-                    format!("{} -> {head_call}", code(&call_text(&s.callee, None, Some(b))))
-                }
-                _ => head_call,
+            let call = if s.change == "CHANGED" {
+                let base = call_text(&s.callee, s.arg.as_deref(), s.base_arg_expr.as_deref());
+                format!("{} -> {head_call}", code(&base))
+            } else {
+                head_call
             };
             let line = if s.change == "REMOVED" { String::new() } else { s.line.map(|l| l.to_string()).unwrap_or_default() };
             let caps = match &s.base_requires {

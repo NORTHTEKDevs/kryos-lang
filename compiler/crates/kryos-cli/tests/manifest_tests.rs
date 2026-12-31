@@ -419,3 +419,39 @@ fn manifest_inferred_records_non_literal_argument_text() {
     assert!(s.get("arg").is_none(), "{json}");
     assert_eq!(s["arg_expr"], "key( )", "{json}");
 }
+
+/// Security review M1/M3: the recorded text covers every argument, and
+/// whitespace is collapsed only outside string literals (`"a  b"` and
+/// `"a b"` are different keys).
+#[test]
+fn manifest_inferred_records_all_arguments_and_keeps_string_spacing() {
+    let body = "fn key(p: str) -> str {\n    return p\n}\n\n@capabilities(process, fs:write)\nfn main() {\n    println(env_get(  key(  \"a  b\"  ) ))\n    println(to_string(file_write(\"PATH\",   key(\"x\"))))\n}\n";
+    let f = temp_kry("argall", "main.kry", body);
+    let (stdout, stderr, code) = run_full(&["manifest", "--caps", "--inferred", &f]);
+    assert_eq!(code, 0, "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    let sinks = &json["functions"]["main"]["sinks"];
+    assert_eq!(sinks[0]["arg_expr"], "key( \"a  b\" )", "{json}");
+    assert_eq!(sinks[1]["callee"], "file_write", "{json}");
+    assert_eq!(sinks[1]["arg"], "PATH", "{json}");
+    assert_eq!(sinks[1]["arg_expr"], "\"PATH\", key(\"x\")", "{json}");
+}
+
+/// Two entries can never share a manifest key: a method spelled with the
+/// shadow prefix stays apart from its unprefixed sibling, and its sink shows.
+#[test]
+fn manifest_inferred_never_merges_two_methods_into_one_key() {
+    let body = concat!(
+        "struct T {\n    n: i64\n}\n\n",
+        "impl T {\n    fn ping(self) -> i64 {\n        return 1\n    }\n",
+        "    fn __kry_shadow_ping(self) -> str {\n        return env_get(\"HOME\")\n    }\n}\n\n",
+        "@capabilities(process)\nfn main() {\n    let t = T { n: 1 }\n    println(t.__kry_shadow_ping())\n    println(to_string(t.ping()))\n}\n",
+    );
+    let f = temp_kry("shadowdup", "main.kry", body);
+    let (stdout, stderr, code) = run_full(&["manifest", "--caps", "--inferred", &f]);
+    assert_eq!(code, 0, "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    let fns = &json["functions"];
+    assert_eq!(fns["T::ping"]["capabilities"], serde_json::json!([]), "the pure method stays pure: {json}");
+    assert_eq!(fns["T::__kry_shadow_ping"]["sinks"][0]["callee"], "env_get", "{json}");
+}

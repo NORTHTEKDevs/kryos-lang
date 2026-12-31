@@ -383,3 +383,22 @@ fn unchanged_dynamic_sink_argument_is_clean() {
     assert_eq!(code, 0, "{out}{err}");
     assert!(out.contains("No sink changes."), "{out}");
 }
+
+/// Security review M1: a sink whose literal first argument stays the same
+/// but whose later arguments change (`file_write("PATH", ..)`) is CHANGED and
+/// fails the diff, not hidden behind the matching literal.
+#[test]
+fn changed_later_argument_of_a_literal_sink_exits_1() {
+    let mk = |expr: &str| {
+        let mut s = sink("file_write", &["fs:write"], Some("PATH"), 3);
+        s["arg_expr"] = serde_json::json!(expr);
+        single(
+            serde_json::json!({ "k": { "capabilities": ["fs:write"], "annotated": false, "sinks": [s] } }),
+            serde_json::json!({}),
+        )
+    };
+    let (out, err, code) = diff("laterarg", mk("\"PATH\", safe_dir()"), mk("\"PATH\", attacker_dir()"), &[]);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(out.contains("CHANGED"), "{out}");
+    assert!(out.contains("safe_dir()") && out.contains("attacker_dir()"), "{out}");
+}

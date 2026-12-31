@@ -297,7 +297,7 @@ fn scan_file_inferred(path: &Path) -> Result<FileResult, String> {
             .unwrap_or_else(|| "check failed".to_string());
         format!("kryos manifest: {source} does not check: {first}")
     })?;
-    let mut functions = BTreeMap::new();
+    let mut functions: BTreeMap<String, FnData> = BTreeMap::new();
     let mut unannotated_count = 0usize;
     for e in entries {
         if !e.annotated {
@@ -322,6 +322,24 @@ fn scan_file_inferred(path: &Path) -> Result<FileResult, String> {
                 col: s.col,
             })
             .collect();
+        // Two declarations under one key (two trait impls of one type with a
+        // method of the same name) are merged, never overwritten: the entry
+        // holds the union of their sets and every sink, so neither is hidden.
+        if let Some(prev) = functions.get_mut(&e.name) {
+            let merged_set = prev.cap_set.clone().unwrap_or_else(CapabilitySet::empty).union(&set);
+            prev.entry.capabilities = if merged_set.has(Capability::All) {
+                vec!["all".to_string()]
+            } else {
+                let mut v: Vec<String> = merged_set.iter().map(|c| c.to_string()).collect();
+                v.sort();
+                v
+            };
+            prev.entry.annotated &= e.annotated;
+            prev.entry.sinks.extend(sinks);
+            prev.entry.sinks.sort_by_key(|s| (s.line, s.col));
+            prev.cap_set = Some(merged_set);
+            continue;
+        }
         functions.insert(e.name, FnData {
             entry: FnEntry { capabilities, annotated: e.annotated, sinks },
             cap_set: Some(set),

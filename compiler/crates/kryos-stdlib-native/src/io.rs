@@ -59,7 +59,8 @@ where
 /// Opens a file at the given path.
 ///
 /// `mode`: 0 = read, 1 = write (create/truncate), 2 = append, 3 = durable
-/// append (like 2, and [`kryos_file_close`] syncs the data to the device).
+/// append (like 2, and [`kryos_file_close`] syncs the data to the device;
+/// when the open creates the file, its directory entry is synced too).
 /// Returns a file descriptor (>= 3) on success, or -1 on error.
 #[no_mangle]
 pub extern "C" fn kryos_file_open(path_ptr: *const u8, path_len: usize, mode: u8) -> i64 {
@@ -68,6 +69,7 @@ pub extern "C" fn kryos_file_open(path_ptr: *const u8, path_len: usize, mode: u8
     }
     let path = unsafe { std::slice::from_raw_parts(path_ptr, path_len) };
     let path = kryos_rt::string::utf8_or_panic(path);
+    let creating = mode == 3 && !std::path::Path::new(path).exists();
 
     let file = match mode {
         0 => File::open(path),
@@ -81,9 +83,29 @@ pub extern "C" fn kryos_file_open(path_ptr: *const u8, path_len: usize, mode: u8
     };
 
     match file {
+        // A file's own sync does not make a NEW file's directory entry
+        // durable on POSIX: sync the directory, or refuse the durable open.
+        Ok(_) if creating && sync_parent_dir(std::path::Path::new(path)).is_err() => -1,
         Ok(f) => with_fd_table(|table| table.insert(f, mode == 3)),
         Err(_) => -1,
     }
+}
+
+/// Sync the directory holding `path`, so a newly created entry in it survives
+/// a power loss. NTFS journals the entry with the file's own metadata, so
+/// Windows needs nothing here.
+pub fn sync_parent_dir(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => std::path::Path::new("."),
+        };
+        File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 /// Reads up to `buf_len` bytes from the file descriptor into `buf`.

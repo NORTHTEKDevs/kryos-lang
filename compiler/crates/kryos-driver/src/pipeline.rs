@@ -156,7 +156,7 @@ fn pipeline_fingerprint(
         }
     };
     format!(
-        "cap={cap_mode}|strict={}|backend={}|lto={}|g={}|skip_own={}|split_async={}|caps={}|stdlib={}|export_user_fns={}",
+        "cap={cap_mode}|strict={}|backend={}|lto={}|g={}|skip_own={}|split_async={}|caps={}|stdlib={}|trusted={}|rt={}|native={}|export_user_fns={}",
         config.strict_capabilities,
         backend.map(|b| b.name()).unwrap_or("none"),
         config.lto,
@@ -165,8 +165,56 @@ fn pipeline_fingerprint(
         config.split_async_awaits,
         config.capabilities.join(","),
         resolve::stdlib_dir_fingerprint(path),
+        resolve::trusted_stdlib_dir_canonical(path)
+            .map_or_else(|| "none".to_string(), |d| d.to_string_lossy().into_owned()),
+        lib_fingerprint(crate::runtime::find_runtime_lib().as_deref()),
+        lib_fingerprint(crate::runtime::find_stdlib_native_lib().as_deref()),
         std::env::var_os("KRYOS_EXPORT_USER_FNS").is_some(),
     )
+}
+
+/// Sink argument text for a manifest: whitespace runs collapsed to one space
+/// and trimmed, except inside string literals, whose text is the data the
+/// sink receives (`"a  b"` and `"a b"` differ).
+fn normalize_arg_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let (mut in_str, mut escaped, mut pending_space) = (false, false, false);
+    for c in text.chars() {
+        if in_str {
+            out.push(c);
+            match (escaped, c) {
+                (true, _) => escaped = false,
+                (false, '\\') => escaped = true,
+                (false, '"') => in_str = false,
+                _ => {}
+            }
+        } else if c.is_whitespace() {
+            pending_space = !out.is_empty();
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            in_str = c == '"';
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A linked runtime library as a key part: its path, length and
+/// modification time, so a rebuilt library is a different key. (Hashing its
+/// contents would cost more than most builds it saves.)
+fn lib_fingerprint(lib: Option<&Path>) -> String {
+    let Some(lib) = lib else { return "none".to_string() };
+    let path = fs::canonicalize(lib).unwrap_or_else(|_| lib.to_path_buf());
+    let (len, mtime) = fs::metadata(lib)
+        .map(|m| {
+            let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            (m.len(), t.map_or(0, |d| d.as_nanos()))
+        })
+        .unwrap_or((0, 0));
+    format!("{}:{len}:{mtime}", path.to_string_lossy())
 }
 
 /// The cache entry for this compile, or `None` when the cache is off or the
@@ -1756,11 +1804,10 @@ fn file_report_for(
     if !rejected.is_empty() {
         return Err((ReportFailure::Capabilities, rejected));
     }
-    // A non-literal argument's text, whitespace runs collapsed.
     let source_text = |span: kryos_errors::Span| {
         let file = sm.get_file(span.file_id)?;
         let text = file.source.get(span.start as usize..span.end as usize)?;
-        Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
+        Some(normalize_arg_text(text))
     };
     let sorted = |caps: &kryos_capabilities::CapabilitySet| {
         let mut names: Vec<String> = caps.iter().map(|c| c.to_string()).collect();
@@ -2067,4 +2114,52 @@ fn collect_kry_files(dir: &Path) -> Vec<std::path::PathBuf> {
     }
     files.sort();
     files
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::*;
+
+    fn config() -> BuildConfig {
+        BuildConfig {
+            input: String::new(),
+            output: None,
+            mode: BuildMode::Release,
+            output_type: OutputType::Binary,
+            target: None,
+            capabilities: Vec::new(),
+            verbose: false,
+            skip_ownership: false,
+            lto: false,
+            debug_info: false,
+            use_cache: true,
+            split_async_awaits: true,
+            strict_capabilities: false,
+            capability_mode: CapabilityMode::Inferred,
+        }
+    }
+
+    /// Security review C2: a cached executable embeds the runtime libraries
+    /// and was checked against one trusted stdlib, so all three are part of
+    /// its key.
+    #[test]
+    fn the_key_covers_the_trusted_stdlib_and_the_runtime_libs() {
+        let fp = pipeline_fingerprint(Path::new("main.kry"), &config(), None);
+        for part in ["|trusted=", "|rt=", "|native="] {
+            assert!(fp.contains(part), "{part} missing from {fp}");
+        }
+    }
+
+    #[test]
+    fn a_rebuilt_runtime_lib_is_a_different_key() {
+        let dir = std::env::temp_dir().join(format!("kryos_libfp_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let lib = dir.join("kryos_rt.lib");
+        fs::write(&lib, b"one").unwrap();
+        let a = lib_fingerprint(Some(&lib));
+        fs::write(&lib, b"three").unwrap();
+        assert_ne!(a, lib_fingerprint(Some(&lib)));
+        assert_eq!(lib_fingerprint(None), "none");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

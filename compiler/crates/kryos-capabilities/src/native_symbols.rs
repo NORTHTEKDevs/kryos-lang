@@ -218,7 +218,7 @@ pub const CAPABILITY_NATIVES: &[(&str, Capability)] = &[
     ("ffi_write_i32", Capability::Ffi),
     ("ffi_write_i64", Capability::Ffi),
     ("ffi_write_i8", Capability::Ffi),
-    // fs: file_open is mode dependent (0 read, 1 write+truncate, 2 append); the table says the strictest, a literal mode 0 at the call site narrows it to fs:read
+    // fs: file_open is mode dependent (0 read, 1 write+truncate, 2 append, 3 durable append); the table says the strictest, a literal mode 0 at the call site narrows it to fs:read
     ("file_open", Capability::FsWrite),
     // net (postgres wire, websocket framing: coarse net, as the builtin table has them)
     ("pg_close", Capability::Net),

@@ -28,14 +28,12 @@ pub fn resolve_stdlib_dir_for_diagnostics() -> Option<PathBuf> {
     find_stdlib_dir(Path::new("."))
 }
 
-/// The stdlib directories `use std::..` in `importing_file` can resolve
-/// into (the one imports use and the trusted one), canonical.
-pub fn stdlib_dirs(importing_file: &Path) -> Vec<PathBuf> {
-    [find_stdlib_dir(importing_file), find_trusted_stdlib_dir(importing_file)]
-        .into_iter()
-        .flatten()
-        .map(|d| fs::canonicalize(&d).unwrap_or(d))
-        .collect()
+/// The trusted stdlib directory, canonical; `None` when there is none or it
+/// does not resolve. Only this directory is exempt from dependency
+/// ceilings: `KRYOS_STDLIB_DIR` or a `stdlib/` beside a project is ordinary
+/// code, chosen by whoever lays the project out.
+pub fn trusted_stdlib_dir_canonical(importing_file: &Path) -> Option<PathBuf> {
+    find_trusted_stdlib_dir(importing_file).and_then(|d| fs::canonicalize(d).ok())
 }
 
 /// Locate the Kryos stdlib directory.
@@ -81,7 +79,8 @@ const TRUSTED_STDLIB_ENV: &str = "KRYOS_TRUSTED_STDLIB_DIR";
 /// 2. `<exe_dir>/stdlib` or `<exe_dir>/../stdlib` (release archives).
 /// 3. `<workspace>/stdlib` of the source checkout this binary was built
 ///    from, i.e. two levels above the compile-time manifest dir, and only
-///    while that checkout still exists.
+///    while that checkout still exists and the running binary lies inside
+///    it (the path is a build machine's, not the user's).
 ///
 /// Never `KRYOS_STDLIB_DIR` and never an ancestor of the importing file:
 /// both are chosen by whoever lays out the project, so either one would
@@ -104,8 +103,23 @@ fn trusted_stdlib_dir(
         }
     }
     let manifest_dir = manifest_dir.filter(|m| m.join("Cargo.toml").is_file())?;
-    let stdlib = manifest_dir.parent()?.parent()?.join("stdlib");
+    let checkout = manifest_dir.parent()?.parent()?;
+    // The manifest path is embedded at build time; it vouches only for a
+    // binary that still runs from inside that checkout.
+    if !exe_dir.is_some_and(|e| is_within_trusted(e, checkout)) {
+        return None;
+    }
+    let stdlib = checkout.join("stdlib");
     stdlib.is_dir().then_some(stdlib)
+}
+
+/// Whether `path` lies inside `trusted`, judged on resolved paths only: a
+/// path that does not resolve is never trusted.
+fn is_within_trusted(path: &Path, trusted: &Path) -> bool {
+    match (fs::canonicalize(path), fs::canonicalize(trusted)) {
+        (Ok(p), Ok(t)) => p.starts_with(t),
+        _ => false,
+    }
 }
 
 fn find_stdlib_dir_impl(importing_file: &Path, honor_env: bool) -> Option<PathBuf> {
@@ -1115,7 +1129,7 @@ pub fn user_modules_in_import_graph(
     module: &Module,
     importing_file: &Path,
 ) -> Vec<(PathBuf, std::sync::Arc<Module>)> {
-    let stdlib = find_trusted_stdlib_dir(importing_file).map(|d| fs::canonicalize(&d).unwrap_or(d));
+    let stdlib = find_trusted_stdlib_dir(importing_file);
     let mut out = Vec::new();
     let mut visited = HashSet::new();
     collect_user_modules(
@@ -1143,7 +1157,7 @@ fn collect_user_modules(
         if !visited.insert(canonical.clone()) {
             continue;
         }
-        if stdlib.is_some_and(|s| canonical.starts_with(s)) {
+        if stdlib.is_some_and(|s| is_within_trusted(&module_path, s)) {
             continue; // trusted, and it never imports user code
         }
         let Ok(imported) = parse_module_file(&canonical, &module_path) else {
@@ -1162,10 +1176,8 @@ pub fn resolve_imports(
     verbose: bool,
 ) -> Result<(), Vec<Diagnostic>> {
     // A stdlib module compiled or checked directly is the stdlib's own code.
-    let root_from_stdlib = find_trusted_stdlib_dir(importing_file).is_some_and(|d| {
-        fs::canonicalize(importing_file)
-            .is_ok_and(|c| c.starts_with(fs::canonicalize(&d).unwrap_or(d)))
-    });
+    let root_from_stdlib = find_trusted_stdlib_dir(importing_file)
+        .is_some_and(|d| is_within_trusted(importing_file, &d));
     for decl in &module.declarations {
         mark_stdlib_decl(decl, root_from_stdlib);
     }
@@ -1249,9 +1261,8 @@ fn resolve_imports_inner(
             );
         }
 
-        let from_stdlib = find_trusted_stdlib_dir(importing_file).is_some_and(|d| {
-            canonical.starts_with(fs::canonicalize(&d).unwrap_or(d))
-        });
+        let from_stdlib = find_trusted_stdlib_dir(importing_file)
+            .is_some_and(|d| is_within_trusted(&module_path, &d));
 
         // Parse the imported module.
         let imported_module = match parse_module_file(&canonical, &module_path) {
@@ -2422,7 +2433,7 @@ fn rename_idents_in_decl(d: &mut Decl, map: &HashMap<String, String>) {
 
 #[cfg(test)]
 mod trusted_stdlib_tests {
-    use super::trusted_stdlib_dir;
+    use super::{is_within_trusted, trusted_stdlib_dir};
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -2488,8 +2499,34 @@ mod trusted_stdlib_tests {
         let r = root("ws");
         let std_dir = mkdirs(&r.join("ws").join("stdlib"));
         let m = manifest(&r.join("ws"));
-        let got = trusted_stdlib_dir(None, None, Some(&m));
+        let exe = mkdirs(&r.join("ws").join("target").join("release"));
+        let got = trusted_stdlib_dir(None, Some(&exe), Some(&m));
         assert_eq!(got.map(|p| fs::canonicalize(p).unwrap()), Some(fs::canonicalize(std_dir).unwrap()));
+    }
+
+    /// The manifest dir is a path embedded at build time (a CI runner's
+    /// `D:\a\..` for a release binary). A binary running from anywhere else
+    /// must not trust whatever someone places at that path.
+    #[test]
+    fn the_embedded_checkout_is_trusted_only_for_an_exe_inside_it() {
+        let r = root("planted");
+        mkdirs(&r.join("ws").join("stdlib"));
+        let m = manifest(&r.join("ws"));
+        let exe = mkdirs(&r.join("installed").join("bin"));
+        assert_eq!(trusted_stdlib_dir(None, Some(&exe), Some(&m)), None);
+        assert_eq!(trusted_stdlib_dir(None, None, Some(&m)), None);
+    }
+
+    /// A path that does not resolve is never inside the trusted dir, even
+    /// when its spelling starts with it (`stdlib/../x` does, lexically).
+    #[test]
+    fn trust_needs_both_paths_to_resolve() {
+        let r = root("canon");
+        let trusted = fs::canonicalize(mkdirs(&r.join("stdlib"))).unwrap();
+        fs::write(trusted.join("a.kry"), "").unwrap();
+        assert!(is_within_trusted(&trusted.join("a.kry"), &trusted));
+        assert!(!is_within_trusted(&trusted.join("..").join("evil.kry"), &trusted));
+        assert!(!is_within_trusted(&trusted.join("a.kry"), &r.join("missing")));
     }
 
     #[test]

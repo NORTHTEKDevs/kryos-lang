@@ -137,7 +137,7 @@ fn join(a: Option<&Binding>, b: Binding) -> Binding {
 /// The binding of every imported file, from the last resolve's import graph.
 fn bind_files(entry: &Path, ceilings: &BTreeMap<String, CapabilitySet>) -> HashMap<PathBuf, Binding> {
     let edges = crate::resolve::import_edges();
-    let stdlib = crate::resolve::stdlib_dirs(entry);
+    let stdlib = crate::resolve::trusted_stdlib_dir_canonical(entry);
     let entry = fs::canonicalize(entry).unwrap_or_else(|_| entry.to_path_buf());
     let mut state: HashMap<PathBuf, Binding> = HashMap::new();
     state.insert(entry, Binding::Free);

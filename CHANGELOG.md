@@ -159,12 +159,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   only from toolchain-owned locations: `KRYOS_TRUSTED_STDLIB_DIR` when set,
   `stdlib/` beside the binary or one level up, or the `stdlib/` of the
   source checkout the binary was built from (exactly that directory, while
-  the checkout exists). Before, a binary run outside those layouts (for
-  example one installed with `cargo install`) fell back to any `stdlib/`
-  folder above the importing file, or to `KRYOS_STDLIB_DIR`, so a project
-  or dependency laid out under such a folder exempted its own raw-memory
-  code. With no trusted location nothing is exempt; `KRYOS_STDLIB_DIR`
-  still chooses where `use std::..` is read from.
+  the checkout exists and the running binary lies inside it: the path is
+  the build machine's, so a release binary never trusts whatever sits at
+  that path on a user's machine). Before, a binary run outside those
+  layouts (for example one installed with `cargo install`) fell back to any
+  `stdlib/` folder above the importing file, or to `KRYOS_STDLIB_DIR`, so a
+  project or dependency laid out under such a folder exempted its own
+  raw-memory code. With no trusted location nothing is exempt;
+  `KRYOS_STDLIB_DIR` still chooses where `use std::..` is read from. A path
+  that does not resolve is never judged inside the trusted directory, and
+  dependency ceilings (`[dependencies.caps]`) exempt only the trusted
+  stdlib: a global initializer in a module read from `KRYOS_STDLIB_DIR`
+  escaped its importing dependency's ceiling.
 - Security: `kryos_driver::pipeline::check_source` (a public API) kept the
   stdlib-trust marks of the previous compile on the same thread, so a user
   function named like a stdlib function an earlier compile imported (for
@@ -177,25 +183,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   implementation in `kryos-package`, no new dependency), and entries live
   in a per-format directory (`build/v3/`), so every entry an older version
   wrote is ignored. The warm in-memory parse and lowering caches compare the
-  full text and state and never used a hash.
+  full text and state and never used a hash. The key now also covers the
+  trusted stdlib directory and the runtime libraries an executable links
+  (path, size and modification time), and with no per-user cache location
+  there is no cache: the `./.kryos-cache` fallback, a directory a project
+  could ship with artifacts in it, is gone.
 - Security: `kryos manifest --inferred` and `kryos manifest-diff` failed
   open in six ways, now closed. A raw pointer cast (`n as *u8`) is listed
   as an `ffi` sink (callee `as *T`). A gated call no declaration's range
-  holds is kept under a `<module>` entry instead of being dropped. A
-  non-literal first argument is recorded as its source text (`arg_expr`,
-  whitespace runs collapsed), and when a call keeps its callee but that
-  text changes, the diff reports the sink CHANGED and fails. A file that
+  holds is kept under a `<module>` entry instead of being dropped. A call's
+  arguments are recorded as their source text (`arg_expr`, whitespace runs
+  outside string literals collapsed) unless its only argument is a string
+  literal, and when a call keeps its callee and literal first argument but
+  that text changes, the diff reports the sink CHANGED and fails. The text
+  is compared as text: two spellings of one value differ, and one value
+  reached by a renamed helper compares equal. A file that
   fails the inferred capability check (in any build profile that
   type-checks) gets no manifest: the command exits non-zero. A program
-  function named like a builtin is reported by its own name, never the
-  internal `__kry_shadow_` one. An actor declared without `pub` is no
-  longer listed as public API.
+  function named like a builtin is reported by its own name marked
+  `(program fn)`, never the internal `__kry_shadow_` one and never as the
+  builtin, and two declarations reported under one name are merged, never
+  one dropped. An actor declared without `pub` is no longer listed as
+  public API.
 - The tool broker (`ecosystem/kryos-tool-broker`) now syncs each audit
   record to the device before the decision takes effect, so a power loss
   can no longer lose the record of a decision that ran. It appends with the
   new `std::fs::append_file_sync(path, data) -> i64` (0 when written and
   synced, -1 otherwise; it never throws), backed by a durable append mode
-  (3) of the native `kryos_file_open`. The package's tests name their logs
+  (3) of the native `kryos_file_open`; when that call creates the file it
+  also syncs the directory entry (Unix). The package's tests name their logs
   with a per-run tag (`KRYOS_BROKER_TEST_TAG`, the gate's PID), so
   concurrent runs no longer share or delete each other's logs.
 - Security: `cargo audit` reported 18 RustSec advisories against

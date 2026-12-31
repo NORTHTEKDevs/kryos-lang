@@ -476,10 +476,10 @@ const INIT_ENTRY: &str = "<init>";
 /// A gated call site inside one reported declaration: the builtin, extern or
 /// qualified path it names (or a trusted function that exercises authority),
 /// the capabilities that call demands, and its first argument when that is a
-/// string literal (`env_get("AWS_SECRET_ACCESS_KEY")`). When that argument is
-/// not a literal, `arg_span` locates it so a manifest can record (and a diff
-/// compare) its source text; a raw pointer cast (`as *T`) records its operand
-/// there.
+/// string literal (`env_get("AWS_SECRET_ACCESS_KEY")`). Unless that literal
+/// is the only argument, `arg_span` covers all the arguments so a manifest
+/// can record (and a diff compare) their source text; a raw pointer cast
+/// (`as *T`) records its operand there.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sink {
     pub callee: String,
@@ -531,11 +531,17 @@ fn literal_first_arg(args: &[Expr]) -> Option<String> {
     }
 }
 
-/// The span of a first argument that is not a string literal.
-fn non_literal_first_arg_span(args: &[Expr]) -> Option<Span> {
-    match args.first() {
-        Some(Expr::StringLiteral { .. }) | None => None,
-        Some(e) => Some(e.span()),
+/// The span of every argument, unless the call's only argument is a string
+/// literal (already recorded as `arg`): a later argument can change what a
+/// sink does as much as the first (`file_write("p", data)`).
+fn args_span(args: &[Expr]) -> Option<Span> {
+    match args {
+        [] | [Expr::StringLiteral { .. }] => None,
+        [first, .., last] => {
+            let (a, b) = (first.span(), last.span());
+            Some(if a.file_id == b.file_id { Span { file_id: a.file_id, start: a.start, end: b.end } } else { a })
+        }
+        [only] => Some(only.span()),
     }
 }
 
@@ -670,7 +676,9 @@ pub fn file_capability_report(
                 ..
             } if name != INIT_ENTRY => entries.push((
                 entry(
-                    name.clone(),
+                    // A free function the resolver renamed (a source name of
+                    // that shape is E0509) is reported by its source name.
+                    name.strip_prefix(kryos_errors::SHADOW_PREFIX).unwrap_or(name).to_string(),
                     CapabilityChecker::has_capabilities_annotation(annotations),
                     charged(name, name),
                 ),
@@ -741,6 +749,16 @@ pub fn file_capability_report(
     // a declaration and as `<init>`): one sink per call site.
     let mut seen: HashSet<(u32, u32, u32, String)> = HashSet::new();
     let mut module_sinks: Vec<Sink> = Vec::new();
+    // Free functions the resolver renamed because they are named like a
+    // builtin (only the resolver can mint such a top-level name: E0509).
+    let renamed: HashSet<&str> = module
+        .declarations
+        .iter()
+        .filter_map(|d| match d {
+            Decl::Function { name, .. } if name.starts_with(kryos_errors::SHADOW_PREFIX) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
     for site in &checker.sink_sites {
         if site.span.file_id != file_id {
             continue;
@@ -778,9 +796,14 @@ pub fn file_capability_report(
             continue;
         }
         // A program function named like a builtin is renamed before checking;
-        // the program calls it by its own name.
+        // the program calls it by its own name, marked so it never reads as
+        // the builtin of that name.
+        let callee = match site.callee.strip_prefix(kryos_errors::SHADOW_PREFIX) {
+            Some(source) if renamed.contains(site.callee.as_str()) => format!("{source} (program fn)"),
+            _ => site.callee.clone(),
+        };
         let sink = Sink {
-            callee: site.callee.replace(kryos_errors::SHADOW_PREFIX, ""),
+            callee,
             caps,
             arg: site.arg.clone(),
             arg_span: site.arg_span,
@@ -804,7 +827,6 @@ pub fn file_capability_report(
     let mut out: Vec<FnReport> = entries
         .into_iter()
         .map(|(mut r, _)| {
-            r.name = r.name.replace(kryos_errors::SHADOW_PREFIX, "");
             r.sinks.sort_by_key(|s| (s.span.start, s.span.end));
             r
         })
@@ -8987,7 +9009,7 @@ impl CapabilityChecker {
                 callee: segments.join("::"),
                 kind: SinkKind::Gated(gated),
                 arg: literal_first_arg(args),
-                arg_span: non_literal_first_arg_span(args),
+                arg_span: args_span(args),
                 span: call_span,
             });
             if let Some(caps) = self.current_caps() {
@@ -9151,7 +9173,7 @@ impl CapabilityChecker {
             callee: name.to_string(),
             kind,
             arg: literal_first_arg(call_args),
-            arg_span: non_literal_first_arg_span(call_args),
+            arg_span: args_span(call_args),
             span: call_span,
         });
     }
