@@ -388,7 +388,11 @@ pub struct LoweringContext {
     /// that leaves the statement, so the statement-end join pass must not read
     /// them as an escaping use -- it did, and then skipped the normal-path drop
     /// (every successful `?` / non-throwing try statement leaked its temps).
-    exit_path_drops: HashSet<(u64, u32)>,
+    /// Keyed by drop site, (fn_serial, block, local): every exit drop is
+    /// emitted into a block that then leaves, so a drop of the same local in
+    /// another block is not one (v1.6 B3; keyed by local, the statement-end
+    /// drop looked like an exit's and only `dropped_locals` kept it apart).
+    exit_path_drops: HashSet<(u64, u32, u32)>,
     /// Locals that borrow from another local (e.g., struct field access into a new
     /// struct). These must not be dropped because the source local owns the memory.
     borrowed_locals: HashSet<u32>,
@@ -1138,11 +1142,8 @@ impl LoweringContext {
                 if let Instruction::Assign { dest, .. } = &inst {
                     exclude.push(*dest);
                 }
-                let ab = enclosing_stmt_temps(self, t.frame_start, self.stmt_frames.len(), self.locals.len(), &exclude, Some(&inst));
-                for id in &ab {
-                    self.exit_path_drops.insert((self.fn_serial, id.0));
-                }
-                ab
+                // Recorded as exit drops where `emit_exception_check` emits them.
+                enclosing_stmt_temps(self, t.frame_start, self.stmt_frames.len(), self.locals.len(), &exclude, Some(&inst))
             }
             None => Vec::new(),
         };
@@ -8302,8 +8303,8 @@ fn drop_join_block_temps(
         let sb = &ctx.blocks[start];
         // An exit-path release (see `exit_path_drops`) runs only on a path that
         // leaves the statement, never before this join: not an escaping use.
-        let exit_drop = |x: &Instruction| {
-            matches!(x, Instruction::Drop { local } if *local == id && ctx.exit_path_drops.contains(&(serial, id.0)))
+        let exit_drop = |bid: u32, x: &Instruction| {
+            matches!(x, Instruction::Drop { local } if *local == id && ctx.exit_path_drops.contains(&(serial, bid, id.0)))
         };
         // 1.4.1 round 9: a map lookup in a branch (the `got` arm of a struct
         // value read, `mk()["a"]["p"]`) only borrows the map; the release at
@@ -8320,7 +8321,7 @@ fn drop_join_block_temps(
             || terminator_mentions_local(&sb.terminator, id)
             || ctx.blocks[start + 1..].iter().enumerate().any(|(k, b)| {
                 (!spine.contains(&(start + 1 + k))
-                    && b.instructions.iter().any(|x| instruction_mentions_local(x, id) && !exit_drop(x) && !branch_lookup(x)))
+                    && b.instructions.iter().any(|x| instruction_mentions_local(x, id) && !exit_drop(b.id.0, x) && !branch_lookup(x)))
                     || terminator_mentions_local(&b.terminator, id)
             });
         if !elsewhere {
@@ -8367,7 +8368,7 @@ fn drop_enclosing_stmt_temps(ctx: &mut LoweringContext, ret_locals_mark: usize, 
     let hi = ctx.stmt_frames.len() - 1;
     let exclude: Vec<LocalId> = returned.map(LocalId).into_iter().collect();
     for id in enclosing_stmt_temps(ctx, 0, hi, ret_locals_mark, &exclude, None) {
-        ctx.exit_path_drops.insert((ctx.fn_serial, id.0));
+        ctx.exit_path_drops.insert((ctx.fn_serial, ctx.current_block.0, id.0));
         ctx.emit(Instruction::Drop { local: id });
     }
 }
@@ -8400,7 +8401,7 @@ fn drop_throw_enclosing_stmt_temps(ctx: &mut LoweringContext, lo: usize, locals_
     let hi = ctx.stmt_frames.len();
     let exclude: Vec<LocalId> = msg.map(LocalId).into_iter().collect();
     for id in enclosing_stmt_temps(ctx, lo, hi, locals_mark, &exclude, None) {
-        ctx.exit_path_drops.insert((ctx.fn_serial, id.0));
+        ctx.exit_path_drops.insert((ctx.fn_serial, ctx.current_block.0, id.0));
         ctx.emit(Instruction::Drop { local: id });
     }
 }
@@ -8416,7 +8417,7 @@ fn drop_loop_enclosing_stmt_temps(ctx: &mut LoweringContext) {
     let Some(lo) = ctx.stmt_frames.iter().position(|f| f.0 == serial && f.3 >= scope_start) else { return };
     let mark = ctx.locals.len();
     for id in enclosing_stmt_temps(ctx, lo, hi, mark, &[], None) {
-        ctx.exit_path_drops.insert((serial, id.0));
+        ctx.exit_path_drops.insert((serial, ctx.current_block.0, id.0));
         ctx.emit(Instruction::Drop { local: id });
     }
 }
@@ -8613,7 +8614,7 @@ fn enclosing_stmt_temps(
             {
                 continue;
             }
-            let borrow_only = |i: &Instruction| -> bool {
+            let borrow_only = |bid: u32, i: &Instruction| -> bool {
                 if !instruction_mentions_local(i, id) {
                     return true;
                 }
@@ -8621,7 +8622,7 @@ fn enclosing_stmt_temps(
                     // Another exit's release of this temp (an earlier match arm
                     // that returned) runs only on that path (1.4.1 round 13:
                     // the second arm of `match serr("q" + s)` leaked it).
-                    Instruction::Drop { local } if *local == id && ctx.exit_path_drops.contains(&(serial, id.0)) => {
+                    Instruction::Drop { local } if *local == id && ctx.exit_path_drops.contains(&(serial, bid, id.0)) => {
                         true
                     }
                     Instruction::Assign { dest, value } if *dest != id => match value {
@@ -8697,15 +8698,17 @@ fn enclosing_stmt_temps(
             };
             let mut defs = 0usize;
             let mut ok = true;
+            let cur = ctx.current_block.0;
             let all_insts = start_insts[..]
                 .iter()
-                .chain(later_blocks.iter().flat_map(|b| b.instructions.iter()))
-                .chain(if si.is_some() { ctx.current_instructions.iter() } else { [].iter() })
-                .chain(extra);
-            for i in all_insts {
+                .map(|i| (start_block, i))
+                .chain(later_blocks.iter().flat_map(|b| b.instructions.iter().map(move |i| (b.id.0, i))))
+                .chain(if si.is_some() { ctx.current_instructions.iter() } else { [].iter() }.map(|i| (cur, i)))
+                .chain(extra.map(|i| (cur, i)));
+            for (bid, i) in all_insts {
                 if is_def(i) {
                     defs += 1;
-                } else if !borrow_only(i) {
+                } else if !borrow_only(bid, i) {
                     ok = false;
                     break;
                 }
@@ -18253,7 +18256,11 @@ fn emit_exception_check(
         },
     });
     // The call threw: what it only borrowed is still the statement's.
-    for d in drops.iter().chain(abandoned) {
+    for d in drops {
+        ctx.emit(Instruction::Drop { local: *d });
+    }
+    for d in abandoned {
+        ctx.exit_path_drops.insert((ctx.fn_serial, ctx.current_block.0, d.0));
         ctx.emit(Instruction::Drop { local: *d });
     }
     // ... and the try body's own locals are released before the catch runs.
