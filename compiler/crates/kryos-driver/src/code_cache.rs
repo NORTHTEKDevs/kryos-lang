@@ -16,6 +16,8 @@ pub struct CodeCache {
     used: RefCell<HashSet<Vec<u8>>>,
     hits: u64,
     misses: u64,
+    /// This compile's codegen returned `Ok` (see `mark_codegen_finished`).
+    finished: bool,
 }
 
 impl CodeCache {
@@ -68,13 +70,60 @@ pub(crate) fn install(cache: CodeCache) {
 /// then is what it did not use known to be stale).
 pub(crate) fn take(completed: bool) -> CodeCache {
     let mut cache = CODE_CACHE.with(|c| c.borrow_mut().take()).unwrap_or_default();
-    if completed {
+    if completed && cache.finished {
         cache.evict_unused();
     }
+    // The next compile starts with nothing used and codegen not finished.
+    cache.used.get_mut().clear();
+    cache.finished = false;
     cache
+}
+
+/// Record that this compile's codegen returned `Ok`: only then is every
+/// function it did not use known to be stale. A codegen that returned
+/// `Err` part-way never reached the rest of the program (P6b M2).
+pub fn mark_codegen_finished() {
+    with_code_cache(|c| {
+        if let Some(c) = c {
+            c.finished = true;
+        }
+    });
 }
 
 /// Run `f` with the installed cache, or with `None` outside a warm session.
 pub fn with_code_cache<R>(f: impl FnOnce(Option<&mut CodeCache>) -> R) -> R {
     CODE_CACHE.with(|c| f(c.borrow_mut().as_mut()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn warm_cache() -> CodeCache {
+        let mut c = CodeCache::default();
+        c.insert(b"a", vec![1]);
+        c.insert(b"b", vec![2]);
+        c.used.get_mut().clear();
+        c
+    }
+
+    /// P6b M2: a codegen that returned `Err` after compiling `a` never
+    /// reached `b`; `b` is not stale and must stay for the next compile.
+    #[test]
+    fn a_codegen_error_evicts_nothing() {
+        install(warm_cache());
+        with_code_cache(|c| assert!(c.unwrap().get(b"a").is_some()));
+        let kept = take(true);
+        assert!(kept.map.contains_key(b"b".as_slice()), "codegen Err evicted b");
+    }
+
+    #[test]
+    fn a_finished_codegen_evicts_what_it_did_not_use() {
+        install(warm_cache());
+        with_code_cache(|c| assert!(c.unwrap().get(b"a").is_some()));
+        mark_codegen_finished();
+        let kept = take(true);
+        assert!(!kept.map.contains_key(b"b".as_slice()), "finished codegen kept stale b");
+        assert!(kept.map.contains_key(b"a".as_slice()));
+    }
 }

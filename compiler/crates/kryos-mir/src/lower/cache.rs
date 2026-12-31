@@ -238,6 +238,13 @@ impl LowerCache {
     pub fn stats(&self) -> (u64, u64) {
         (self.replayed, self.lowered)
     }
+
+    /// An empty cache that carries `stats` forward: what a session keeps
+    /// after a compile that panicked (its entries may be half done, its
+    /// counters are still this session's history).
+    pub fn cold_with_stats(stats: (u64, u64)) -> LowerCache {
+        LowerCache { replayed: stats.0, lowered: stats.1, ..LowerCache::default() }
+    }
 }
 
 thread_local! {

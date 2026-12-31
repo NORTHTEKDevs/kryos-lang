@@ -170,11 +170,11 @@ fn pipeline_fingerprint(
         &format!("g={}", config.debug_info),
         &format!("skip_own={}", config.skip_ownership),
         &format!("split_async={}", config.split_async_awaits),
-        &build_cache::frame(&caps),
-        &resolve::stdlib_dir_fingerprint(path),
-        &trusted,
-        &lib_fingerprint(crate::runtime::find_runtime_lib().as_deref()),
-        &lib_fingerprint(crate::runtime::find_stdlib_native_lib().as_deref()),
+        &format!("caps={}", build_cache::frame(&caps)),
+        &format!("stdlib={}", resolve::stdlib_dir_fingerprint(path)),
+        &format!("trusted={trusted}"),
+        &format!("rt={}", lib_fingerprint(crate::runtime::find_runtime_lib().as_deref())),
+        &format!("native={}", lib_fingerprint(crate::runtime::find_stdlib_native_lib().as_deref())),
         &format!("export_user_fns={}", std::env::var_os("KRYOS_EXPORT_USER_FNS").is_some()),
     ])
 }
@@ -1260,6 +1260,9 @@ fn codegen_and_link(
                 crate::stage_timer::mark("codegen");
                 match compile_result {
                     Ok(bytes) => {
+                        // Codegen reached every function: what a warm session's
+                        // code cache did not use now is stale (P6b M2).
+                        crate::code_cache::mark_codegen_finished();
                         let out_path = config.derive_output_path();
 
                         // WASM backends emit a self-contained `.wasm` module - 
@@ -2203,7 +2206,8 @@ mod fingerprint_tests {
     #[test]
     fn the_key_covers_the_trusted_stdlib_and_the_runtime_libs() {
         let fp = pipeline_fingerprint(Path::new("main.kry"), &config(), None);
-        for part in ["|trusted=", "|rt=", "|native="] {
+        // Each field is framed `<len>:<label>=<value>` (review M7).
+        for part in [":trusted=", ":rt=", ":native="] {
             assert!(fp.contains(part), "{part} missing from {fp}");
         }
     }

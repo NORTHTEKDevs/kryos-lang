@@ -80,7 +80,7 @@ impl CompileSession {
         /// Takes the caches back off the thread when the compile ends, also
         /// when it panics: a cache left installed would be read by the next
         /// compile on this thread, warm or not.
-        struct Installed<'a>(&'a mut CompileSession);
+        struct Installed<'a>(&'a mut CompileSession, (u64, u64));
         impl Drop for Installed<'_> {
             fn drop(&mut self) {
                 let (mut parsed, parses) = resolve::take_parse_cache();
@@ -95,11 +95,16 @@ impl CompileSession {
                 self.0.parsed = parsed;
                 self.0.module_parses += parses;
                 // A compile that panicked may have left lowering half done:
-                // the next compile starts cold.
+                // the next compile starts cold, keeping the session's counters
+                // (a lowering that panicked took the cache with it, so the
+                // counters come from before the compile at least; P6b M3).
                 let lowered = kryos_mir::take_lower_cache();
-                if !std::thread::panicking() {
-                    self.0.lowered = lowered;
-                }
+                self.0.lowered = if std::thread::panicking() {
+                    let (r, l) = lowered.stats();
+                    kryos_mir::LowerCache::cold_with_stats((r.max(self.1 .0), l.max(self.1 .1)))
+                } else {
+                    lowered
+                };
                 // Each entry is complete when stored and keyed by its whole
                 // input, so a panic leaves the entries valid; it only skips
                 // the eviction.
@@ -107,9 +112,10 @@ impl CompileSession {
             }
         }
         resolve::install_parse_cache(std::mem::take(&mut self.parsed));
+        let stats_before = self.lowered.stats();
         kryos_mir::install_lower_cache(std::mem::take(&mut self.lowered));
         code_cache::install(std::mem::take(&mut self.code));
-        let _installed = Installed(self);
+        let _installed = Installed(self, stats_before);
         compile()
     }
 }

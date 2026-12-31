@@ -263,6 +263,28 @@ fn panic_in_warm_compile_leaves_no_cache_installed() {
     assert_eq!(session.cached_modules(), held, "the session must get its cache back after a panic");
 }
 
+/// P6b M3: a compile that panics drops the lowering cache (it may be half
+/// done) but not the session's lowering counters.
+#[test]
+fn panic_in_warm_compile_keeps_lowering_stats() {
+    on_big_stack(|| {
+        let dir = temp_project("panic_stats");
+        let main = dir.join("main.kry");
+        std::fs::write(&main, "fn main() {\n    println(\"hi\")\n}\n").unwrap();
+        let mut session = CompileSession::new();
+        let r = session.compile(&main, &mir_config(&main), None);
+        assert!(r.success, "{:?}", r.diagnostics);
+        let before = session.lowering_stats();
+        assert!(before.0 + before.1 > 0, "the first compile lowered something");
+
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            session.run_warm(|| panic!("compile panicked"));
+        }));
+        assert!(caught.is_err());
+        assert_eq!(session.lowering_stats(), before, "a panicking compile reset the lowering counters");
+    });
+}
+
 /// A cached module is keyed by its whole text, not a hash of it: a reused AST
 /// always comes from exactly the text on disk.
 #[test]
