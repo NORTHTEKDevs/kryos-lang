@@ -1,0 +1,30 @@
+// Multi-file edit-to-run fixture: a root plus six user modules
+// (geom, text, stats, store, parse, report) and five stdlib modules.
+
+use geom::{Point, Shape, Named, area, manhattan, shapes}
+use text::{words}
+use stats::{mean, evens_squared}
+use store::{Counter, counter_new, count_all, count_of}
+use parse::{Record, parse_all, values}
+use report::{render, json_bonus}
+
+fn main() {
+    let a: Point = Point { x: 1, y: 2 }
+    let b: Point = Point { x: 4, y: 6 }
+    println(a.label() + " to " + b.label() + ": " + to_string(manhattan(a, b)))
+
+    let mut areas: [i64] = []
+    for s in shapes() {
+        areas = push(areas, area(s))
+    }
+
+    let recs: [Record] = parse_all(["a = 3", "b = 8", "broken", "c = 12"])
+    let vs: [i64] = values(recs)
+    println(render("areas", areas))
+    println(render("records", evens_squared(vs)))
+    println("mean: " + to_string(mean(vs)))
+
+    let c: Counter = count_all(counter_new(), words("the cat and the hat and the bat"))
+    println("the: " + to_string(count_of(c, "the")) + ", dog: " + to_string(count_of(c, "dog")))
+    println("bonus: " + to_string(json_bonus()))
+}

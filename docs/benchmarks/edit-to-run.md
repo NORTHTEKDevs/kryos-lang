@@ -117,4 +117,102 @@ both alike. Two runs, back to back, at the Task 5 commit:
   itself (renames, selection closure, canonical paths; ~12 ms).
 - The remaining large cost is codegen of the whole program on every
   compile. That is the work the per-function MIR cache in the v1.5 plan
-  aimed at. It is deferred (see the P6 ledger), so this gap stays open.
+  aimed at. It was deferred at P6 and is done in P6b, below.
+
+## Warm session with lowering and codegen reuse (v1.5 P6b)
+
+P6b adds three kinds of reuse inside a `CompileSession`:
+
+- **Lowering replay.** Declarations are lowered in a fixed order (imported
+  modules first, the root file last). A warm compile replays the lowered
+  output of the longest unchanged prefix of that order, restoring the
+  lowering state exactly as a cold compile would leave it. Any difference
+  in the registration state or in the source spans of a file the prefix
+  read ends the prefix: from there on, everything is lowered fresh.
+- **Per-function machine code.** Each function's Cranelift output is
+  cached under a SHA-256 of its final IR and the target ISA, and reused
+  only when that key matches exactly.
+- **One read per module per compile.** The import passes used to read and
+  parse every imported module up to three times per compile. Now each
+  module is read once (this applies to cold compiles too).
+
+Warm output must equal cold output: the same MIR, diagnostics, ownership
+and capability results, and byte-identical objects.
+`tests/warm_corpus_gate.sh` checks this. It compiles every corpus file cold
+and warm, with Cranelift's cache self-check on, and compares the results.
+That gate also found and fixed four sources of cold nondeterminism
+(declaration order of drop helpers, borrow-slot order, the tie-break
+between suggestions, and the start node of struct-cycle detection). They
+had made two cold builds of one file differ.
+
+The new fixture `tests/bench/edit_to_run/multi_file/` has a root file plus
+six user modules (`geom`, `text`, `stats`, `store`, `parse`, `report`;
+`report` imports two of its siblings) and five stdlib modules (`string`,
+`iter`, `option`, `result`, `json`). The bench appends a comment to the
+root file before every compile, as for the single-file fixtures.
+
+In-process medians of 21 reps (ms), cold and warm alternating rep by rep.
+The two runs were back to back at commit 3e358ee6, shown as
+`run 1 / run 2`:
+
+| fixture | cold check | warm check | cold object | warm object |
+|---|---|---|---|---|
+| hello | 11.63 / 3.53 | 11.53 / 3.40 | 13.73 / 4.74 | 13.69 / 5.12 |
+| medium | 15.83 / 6.07 | 15.82 / 5.82 | 26.74 / 18.70 | 21.82 / 11.87 |
+| stdlib_heavy | 44.31 / 42.84 | 34.28 / 34.87 | 120.53 / 116.58 | 63.94 / 56.83 |
+| multi_file | 68.15 / 59.29 | 55.50 / 47.63 | 157.45 / 146.04 | 81.98 / 72.37 |
+
+Reuse counters over all 22 compiles of each fixture's object phase (from
+the bench's `warm_bench:` line):
+
+| fixture | functions reused / compiled | declarations replayed / lowered |
+|---|---|---|
+| hello | 21 / 1 | 0 / 22 |
+| medium | 189 / 9 | 0 / 198 |
+| stdlib_heavy | 1050 / 50 | 920 / 246 |
+| multi_file | 1596 / 76 | 1500 / 304 |
+
+The first compile fills the caches, which is where every "compiled"
+function comes from. After that every warm compile reuses all of its
+functions' machine code. The lowering counters fit exactly one pattern.
+In 20 of the 21 timed warm compiles, every declaration except the root
+file's 7 is replayed: the root is lowered last, so an edit to it never
+stops the replay of the modules before it. In the remaining warm compile
+nothing is replayed. That works out to 53 declarations per compile for
+`stdlib_heavy` and 82 for `multi_file`. The cause of the one full miss is
+not pinned down yet. A miss lowers from scratch, so it costs time but
+cannot change the output. `hello` and `medium` have no imports, so
+nothing comes before the root and nothing is replayed.
+
+A warm stage breakdown of `multi_file` (`KRYOS_TIME_STAGES=1`, 9 reps,
+medians, ms):
+
+| | resolve | types | capabilities | mir | verify_own | codegen |
+|---|---:|---:|---:|---:|---:|---:|
+| cold | 47.83 | 7.30 | 2.38 | 18.06 | 3.36 | 66.64 |
+| warm | 35.44 | 7.35 | 2.33 | 10.86 | 3.67 | 10.54 |
+
+- **Warm compile-to-object now meets the target on every fixture**:
+  57-64 ms for `stdlib_heavy`, down from 105-115 ms at P6, and 72-82 ms
+  for `multi_file`, against 146-157 ms cold.
+- Codegen falls from 67 ms to 11 ms warm. What remains is building the
+  Cranelift module, hashing each function's IR for its cache key, and
+  emitting the object.
+- `resolve` is now the largest warm stage. It still re-runs
+  import resolution (renames, the selection closure, canonical paths), the
+  user-module scan for the raw-memory and reserved-name gates, and the
+  builtin-shadow isolation over the merged declarations. None of that is
+  cached. A resolve cache would have to reproduce stdlib-trust marking (the
+  stdlib's right to touch `@opaque` handle fields) exactly. The target was
+  met without one, so there is none.
+  `tests/resolve_reuse.rs` pins that trust marking is the same warm as cold,
+  across edits that add and remove a forged `@opaque` field access in both
+  the root file and a user module.
+- `types`, `capabilities` and `verify_own` run in full on every compile,
+  warm or not: every check sees the whole program each time.
+- On `hello` and `medium` warm and cold are within noise (no imports to
+  reuse). `medium`'s warm object is faster because its functions' machine
+  code is reused.
+- Run 1 is slower than run 2 across the board: the machine was thermally
+  throttled during run 1 (the guardian cut CPU boost at 96 C). The
+  cold-vs-warm ratio holds in both runs.

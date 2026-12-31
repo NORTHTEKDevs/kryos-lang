@@ -66,9 +66,23 @@ fn time_pair(path: &Path, reps: usize, mut cold: impl FnMut(), mut warm: impl Fn
 
 fn bench(fixture: &Path, reps: usize) {
     let dir = std::env::temp_dir().join(format!("kryos_warm_bench_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let path: PathBuf = dir.join(fixture.file_name().expect("fixture name"));
-    std::fs::copy(fixture, &path).expect("copy fixture");
+    // A directory fixture is a multi-file program: copy its `.kry` files and
+    // compile (and edit) its `main.kry`.
+    let path: PathBuf = if fixture.is_dir() {
+        for entry in std::fs::read_dir(fixture).expect("read fixture dir") {
+            let p = entry.expect("dir entry").path();
+            if p.extension().is_some_and(|e| e == "kry") {
+                std::fs::copy(&p, dir.join(p.file_name().unwrap())).expect("copy module");
+            }
+        }
+        dir.join("main.kry")
+    } else {
+        let path = dir.join(fixture.file_name().expect("fixture name"));
+        std::fs::copy(fixture, &path).expect("copy fixture");
+        path
+    };
     let backend = kryos_codegen_cranelift::CraneliftBackend::new();
     let config = object_config(&path);
 

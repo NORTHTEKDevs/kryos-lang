@@ -19,6 +19,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   whole program, and the output is identical to a cold compile (pinned by
   a differential test). An edit to an import-heavy file re-checks about
   20% faster; `docs/benchmarks/edit-to-run.md` has the numbers.
+- The warm session also reuses lowering and machine code. Lowered
+  declarations are replayed for the longest unchanged prefix of the
+  program, in lowering order (imported modules first, the edited root
+  file last), with the lowering state restored exactly as a cold compile
+  leaves it. Each function's Cranelift machine code is reused when a
+  SHA-256 of its final IR and the target matches. Warm output equals cold
+  output: the same MIR, diagnostics, ownership and capability results, and
+  byte-identical objects (`tests/warm_corpus_gate.sh`, run over the whole
+  corpus). Warm compile-to-object of `stdlib_heavy` drops from 105-115 ms
+  to 57-64 ms, and the new six-module fixture
+  `tests/bench/edit_to_run/multi_file/` drops from 146-157 ms cold to
+  72-82 ms warm.
+- Every compile, cold or warm, now reads and parses each imported module
+  once. The import passes used to read each module up to three times.
 - Dependency capability ceilings: `[dependencies.caps]` in `kryos.toml`
   (`textfmt = []`, `http-router = ["net:http"]`) holds every function,
   method, actor handler, closure and initializer in that dependency's files
@@ -141,6 +155,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Two cold builds of the same file could produce different objects or
+  diagnostics. Four sources were found: the declaration order of
+  struct/enum drop helpers, the order of borrow stack slots, the tie-break
+  between equally close "did you mean" suggestions, and the start node of
+  struct-cycle detection, which changed which cycle the error named.
+  Each now follows declaration or numeric order, pinned by a regression
+  test.
+- `kryos watch` noticed creating a file at a path a failed `use` had looked
+  for only after a successful compile. It now notices after a failed one
+  too. A panic inside a warm compile can no longer leave the session's parse
+  cache installed for the next compile on that thread. The parse cache
+  compares a module's whole text instead of a 64-bit hash.
 - `kryos watch --run check` checked in the permissive capability mode, so
   an unannotated `main` reading the environment passed there while
   `kryos check` rejected it; it now uses the default `inferred` mode.
