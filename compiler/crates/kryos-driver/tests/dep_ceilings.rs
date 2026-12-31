@@ -181,6 +181,31 @@ fn own_annotation_beyond_ceiling() {
 }
 
 #[test]
+fn over_annotated_fn_reports_one_e0510_with_the_body_as_a_label() {
+    // v1.6 D4: the annotation is the error; the body's use of the same
+    // capability is where it matters, shown on that diagnostic, not a second one.
+    let dep = "@capabilities(process)\npub fn shout(s: str) -> str {\n    return s + env_get(\"HOME\")\n}\n";
+    let m = project("overann", "\n[dependencies.caps]\ndep = []\n", MAIN_SHOUT, &[("dep", &[("dep.kry", dep)])]);
+    for d in [check(&m, CapabilityMode::Inferred), compile(&m, CapabilityMode::Inferred)] {
+        assert_ceiling(&d, "dep", "process");
+        let hits = e0510(&d);
+        assert_eq!(hits.len(), 1, "one E0510 per over-annotated fn: {hits:#?}");
+        assert!(hits[0].labels.iter().any(|l| !l.is_primary), "body use as a secondary label: {:#?}", hits[0]);
+    }
+    // A body capability the annotation never declared is not folded: the
+    // normal pass reports it (E0505, so the ceiling pass does not repeat it)
+    // beside the one E0510 for the annotation.
+    let dep2 = "@capabilities(process)\npub fn shout(s: str) -> str {\n    let _ = file_write(\"x\", s)\n    return s\n}\n";
+    let m2 = project("overann2", "\n[dependencies.caps]\ndep = []\n", "use dep::{shout}\n\n@capabilities(process, fs:write)\nfn main() {\n    println(shout(\"hi\"))\n}\n", &[("dep", &[("dep.kry", dep2)])]);
+    let d2 = check(&m2, CapabilityMode::Inferred);
+    assert_eq!(e0510(&d2).len(), 1, "{:#?}", e0510(&d2));
+    assert!(
+        errors(&d2).iter().any(|x| x.code.as_deref() == Some("E0505") && x.message.contains("file_write")),
+        "{d2:#?}"
+    );
+}
+
+#[test]
 fn impl_method_beyond_ceiling() {
     let dep = "struct Box {\n    n: i64,\n}\n\nimpl Box {\n    pub fn home(self) -> str {\n        return env_get(\"HOME\")\n    }\n}\n\npub fn mk() -> Box {\n    return Box { n: 1 }\n}\n";
     let main = "use dep::{mk, Box}\n\n@capabilities(process)\nfn main() {\n    let b = mk()\n    println(b.home())\n}\n";

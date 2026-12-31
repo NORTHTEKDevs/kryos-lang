@@ -218,8 +218,9 @@ pub fn check_dependency_ceilings(module: &Module, ceilings: &[DepCeiling]) -> Ve
     }
     let owner = |file_id: u32| ceilings.iter().find(|c| c.file_ids.contains(&file_id));
     let mut out = Vec::new();
+    let mut over = Vec::new();
     let mut capped = module.clone();
-    impose_ceilings(&mut capped.declarations, &owner, &mut out);
+    impose_ceilings(&mut capped.declarations, &owner, &mut out, &mut over);
     let mut checker = CapabilityChecker::new(CapabilityMode::Inferred);
     for c in ceilings {
         for id in &c.file_ids {
@@ -233,9 +234,40 @@ pub fn check_dependency_ceilings(module: &Module, ceilings: &[DepCeiling]) -> Ve
         let Some(at) = d.labels.iter().find(|l| l.is_primary).map(|l| l.span) else { continue };
         let (true, Some(c)) = (capability_error, owner(at.file_id)) else { continue };
         let missing = d.missing_caps().to_vec();
+        // v1.6 D4: inside a function already reported for its annotation, a
+        // body use of capabilities that annotation declared is the same
+        // fault: show it on that diagnostic instead of a second E0510.
+        let needs = CapabilitySet::from_annotations(&[Annotation {
+            name: "capabilities".to_string(),
+            args: missing.clone(),
+            span: at,
+        }]);
+        let same = over.iter().find(|o| {
+            o.span.file_id == at.file_id
+                && o.span.start <= at.start
+                && at.end <= o.span.end
+                && !missing.is_empty()
+                && needs.is_subset_of(&o.declared)
+        });
+        if let Some(o) = same {
+            out[o.diagnostic].labels.push(kryos_errors::Label {
+                span: at,
+                message: format!("used here: {}", missing.join(", ")),
+                is_primary: false,
+            });
+            continue;
+        }
         out.push(ceiling_diagnostic(c, d.message.clone(), d.labels.clone(), d.notes.clone(), missing));
     }
     out
+}
+
+/// A function or actor whose own `@capabilities` exceeded its ceiling, and
+/// the index of the E0510 already reported for it.
+struct OverAnnotated {
+    span: Span,
+    declared: CapabilitySet,
+    diagnostic: usize,
 }
 
 fn cap_names(caps: &CapabilitySet) -> Vec<String> {
@@ -287,6 +319,7 @@ fn impose_ceilings<'c>(
     decls: &mut [Decl],
     owner: &dyn Fn(u32) -> Option<&'c DepCeiling>,
     out: &mut Vec<Diagnostic>,
+    over: &mut Vec<OverAnnotated>,
 ) {
     for d in decls {
         let (annotations, span) = match d {
@@ -294,7 +327,7 @@ fn impose_ceilings<'c>(
                 (annotations, *span)
             }
             Decl::Impl { methods, .. } | Decl::Trait { methods, .. } => {
-                impose_ceilings(methods, owner, out);
+                impose_ceilings(methods, owner, out, over);
                 continue;
             }
             _ => continue,
@@ -322,6 +355,7 @@ fn impose_ceilings<'c>(
                 .iter()
                 .find(|a| !CapabilitySet::from_annotations(std::slice::from_ref(*a)).is_subset_of(&c.caps))
                 .map_or(own[0].span, |a| a.span);
+            over.push(OverAnnotated { span, declared, diagnostic: out.len() });
             out.push(ceiling_diagnostic(
                 c,
                 format!("it declares `@capabilities({})`", args.join(", ")),
