@@ -64,3 +64,42 @@ fn check_source_does_not_inherit_trust_from_an_earlier_compile() {
         .join()
         .unwrap();
 }
+
+const METHOD_TRIM: &str = "fn main() {\n    let s: str = \" a \"\n    println(s.trim())\n}\n";
+
+fn has_e0107(diags: &[kryos_errors::Diagnostic]) -> bool {
+    diags.iter().any(|d| d.code.as_ref().is_some_and(|c| c == "E0107"))
+}
+
+/// The builtin names an earlier compile's program shadowed are per compile
+/// too: a stale mark makes `s.trim()` an E0107 in an unrelated program.
+#[test]
+fn check_source_does_not_inherit_shadowed_builtins() {
+    std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(|| {
+            let (fresh, _) = check_source(METHOD_TRIM, "user.kry");
+            assert!(!has_e0107(&fresh), "control: s.trim() checks clean: {fresh:?}");
+
+            let dir = std::env::temp_dir().join(format!("kryos_shadow_reset_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let main = dir.join("main.kry");
+            std::fs::write(
+                &main,
+                "fn trim(n: i64) -> i64 {\n    return n + 1\n}\n\nfn main() {\n    println(to_string(trim(1)))\n}\n",
+            )
+            .unwrap();
+            let r = compile_file(&main, &mir_config(&main));
+            assert!(r.success, "{:?}", r.diagnostics);
+
+            let (after, _) = check_source(METHOD_TRIM, "user.kry");
+            assert!(
+                !has_e0107(&after),
+                "check_source after a compile whose program shadowed `trim` rejected s.trim(): {after:?}"
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

@@ -2023,8 +2023,11 @@ pub fn check_source(source: &str, file_name: &str) -> (Vec<Diagnostic>, SourceMa
 
     // Start from no stdlib-trust marks, like every other entry point: a mark
     // left by an earlier compile on this thread would exempt a same-named
-    // user function from the `any`-slot checks (SEC-3).
+    // user function from the `any`-slot checks (SEC-3). The same holds for
+    // the builtin names an earlier program shadowed (a stale one turns a
+    // method spelling such as `s.trim()` into E0107).
     resolve::reset_import_origins();
+    kryos_types::reset_shadowed_builtins();
 
     // Source map
     let mut source_map = SourceMap::default();
