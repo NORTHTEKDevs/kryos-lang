@@ -18415,3 +18415,6 @@ Next: P5 semantic manifest diffs (plan f311110c).
 - v1.5 P1-P6 all milestone green. STOP for release verification; no tag/release/publish.
 
 - 2026-12-31 v1.5 ship pass on v1.5/phase1-ownership: 18 RustSec advisories cleared (rusqlite 0.44), clippy and fixtures-gate fixes, batch gate 42/42 green at b9862f95, CI 9/9, ship-checklist NOT_SHIPPABLE only on untagged HEAD (owner's step), production-certifier 8.9 CERTIFIED WITH NOTES. No tag, release or merge.
+
+- 2026-12-31 v1.5.0 RELEASED (authorized by owner via bridge file kryos-v150-release-v16-dec31.txt): PR #49 merged with merge commit b6c90381; annotated tag v1.5.0 "Kryos 1.5.0" on b6c90381 pushed alone; release.yml run 53021680024 success; https://github.com/NORTHTEKDevs/kryos-lang/releases/tag/v1.5.0 not draft, not prerelease, 10 assets named as v1.4.1; kryos-windows-x86_64.zip sha256 6f9fb287...09b9 matches its .sha256; kryos --version from that zip prints 1.5.0. VS Code Marketplace not published (token deferred). Ruling: a stale never-pushed local tag v1.5.0 (2026-05-15, tag object d8811fbc) blocked the name; kept as refs/archive/v1.5.0-local-2026-05-15 and deleted locally before tagging -- reversible, remote never had it.
+- v1.6 started on v1.6/p0-carryover from b6c90381 (plan docs/plans/v1.6-p0-carryover.md).
