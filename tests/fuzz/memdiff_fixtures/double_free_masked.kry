@@ -1,0 +1,13 @@
+// A double free beside a leak of the same size, for
+// tests/fuzz/memdiff_selftest.sh only (v1.6 M8): raw allocs=2 frees=2 live=0,
+// so the balance alone hides both bugs. Under KRYOS_ALLOC_STATS alone the
+// runtime must print `[alloc-stats] raw double-frees=1`.
+@capabilities(ffi)
+fn main() {
+    let p = alloc(64)
+    let q = alloc(64)
+    free_bytes(p, 64)
+    free_bytes(p, 64)
+    let msg = "kept " + to_string(q != 0)
+    println(msg)
+}

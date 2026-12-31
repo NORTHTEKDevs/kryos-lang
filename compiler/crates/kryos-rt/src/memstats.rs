@@ -32,7 +32,18 @@ extern "C" {
 }
 
 extern "C" fn atexit_dump() {
-    dump();
+    final_dump();
+}
+
+static FINAL_DUMPED: AtomicBool = AtomicBool::new(false);
+
+/// The exit-time dump, printed at most once: from the `atexit` hook or from a
+/// runtime exit site (`exit`, a panic, an uncaught exception) through
+/// `allocstats::report`, whichever comes first. No-op unless KRYOS_MEMSTATS.
+pub fn final_dump() {
+    if on() && !FINAL_DUMPED.swap(true, Ordering::AcqRel) {
+        dump();
+    }
 }
 
 #[inline]

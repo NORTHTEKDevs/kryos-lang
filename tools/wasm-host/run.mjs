@@ -86,6 +86,18 @@ function ledgerAlloc(table, handle, kind, tag = LAYOUT_ARRAY, mask = 0n) {
   ledger.counts[kind][0] += 1;
 }
 
+// The argument shape a ledger import must receive: `b` an i64 (BigInt), `n` an
+// i32 (an integer Number; an integral f64 is indistinguishable and passes). A
+// mismatch exits 3 with a `harness-error` line, which run_memdiff.py reports
+// as `harness-error` instead of reading the crash as a missing report.
+function ledgerShape(name, sig, args, kinds) {
+  const ok = args.length === kinds.length && [...kinds].every((k, i) =>
+    k === "b" ? typeof args[i] === "bigint" : Number.isInteger(args[i]));
+  if (ok) return;
+  console.error(`wasm-host: harness-error: ${name} expects ${sig}, got (${args.map((a) => typeof a).join(", ")}); not a ledger build`);
+  process.exit(3);
+}
+
 // A string handle the ledger does not count: 0, a literal in the data
 // segment (below the bump base), or a host-interned string.
 function staticStr(h) {
@@ -334,13 +346,23 @@ const env = {
   kryos_http_fetch: () => writeStr(""),
 
   // ---- owner ledger (imported only by a KRYOS_WASM_OWN_LEDGER=1 build) ----
-  kryos_own_retain: (table, handle) => ledgerRetain(table, handle),
-  kryos_own_release: (table, handle) => ledgerRelease(table, handle),
+  // Each import checks its argument shape first: a module that declares one
+  // with other types is not a ledger build, and its counts would mean nothing.
+  kryos_own_retain: (table, handle) => {
+    ledgerShape("kryos_own_retain", "(i32, i64)", [table, handle], "nb");
+    ledgerRetain(table, handle);
+  },
+  kryos_own_release: (table, handle) => {
+    ledgerShape("kryos_own_release", "(i32, i64)", [table, handle], "nb");
+    ledgerRelease(table, handle);
+  },
   kryos_own_release_ne: (table, oldH, newH) => {
-    if (BigInt(oldH) !== BigInt(newH)) ledgerRelease(table, oldH);
+    ledgerShape("kryos_own_release_ne", "(i32, i64, i64)", [table, oldH, newH], "nbb");
+    if (oldH !== newH) ledgerRelease(table, oldH);
   },
   // A fresh array / struct / tuple (an `array_new` the module now owns).
   kryos_own_layout: (handle, tag, mask) => {
+    ledgerShape("kryos_own_layout", "(i64, i32, i64)", [handle, tag, mask], "bnb");
     const key = `2:${BigInt(handle)}`;
     const e = ledger.entries.get(key);
     if (e) {

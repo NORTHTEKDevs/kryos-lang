@@ -544,6 +544,8 @@ pub extern "C" fn kryos_builtin_panic(msg_handle: i64) -> i64 {
         return 0;
     }
     eprintln!("panic: {}", msg);
+    // Like every other runtime exit site (the allocstats doc promises it).
+    crate::allocstats::report();
     std::process::exit(101);
 }
 
@@ -2296,8 +2298,10 @@ pub unsafe extern "C" fn kryos_free_bytes(ptr: i64, size: i64) {
     }
     crate::allocstats::note_raw_free();
     if raw_tracking_on() && !raw_live_blocks().lock().unwrap_or_else(|e| e.into_inner()).remove(&(ptr as usize)) {
-        // Counted as a free (raw live goes negative) and, under FREE_DIAG,
-        // reported; the block is not handed to the allocator a second time.
+        // Counted as a free (raw live goes negative) and as a double free,
+        // and under FREE_DIAG reported; the block is not handed to the
+        // allocator a second time.
+        crate::allocstats::note_raw_double_free();
         if crate::free_diag() {
             crate::diag_report(&format!("raw DOUBLE-FREE ptr={ptr:#x} size={size}"));
         }

@@ -20,16 +20,22 @@ Wasm leg just drops out of a case it cannot build.
 
 Verdicts, worst first (a case gets the first that applies):
   gen-broken        the generated program does not type-check (generator bug)
-  harness-error     the driver itself could not run a leg
+  harness-error     the driver itself could not run a leg (no compiler, no
+                    node for the Wasm leg, a host that refused the module)
   build-failed      a leg could not build a program that type-checks
+  out-of-subset     the Wasm backend refused a construct under `--gen wasm`
+                    (with another generator the Wasm leg drops out instead)
   nostats           a leg exited without printing its stats lines
-  overfree          a negative live count or a FREE_DIAG over-free report
+  overfree          a negative live count, a FREE_DIAG over-free report, or a
+                    raw double free counted by the stats pass
   stdout-divergent  stdout or exit code differ between legs
+  exit-nonzero      every leg agrees, but on a nonzero exit (a uniform panic)
   leak-divergent    live counts differ between legs
   leak-uniform      every leg agrees, but something is alive at exit
-  ok
+  ok                every leg agrees, exits 0, and nothing is alive
 
 Exit code: 0 no finding, 1 any finding, 2 usage error.
+KRYOS_BIN overrides the compiler path (default compiler/target/release/kryos).
 
 Usage:
   python run_memdiff.py --gen fuzz --seeds 1-40
@@ -40,6 +46,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -52,6 +59,8 @@ GENS = {"fuzz": [HERE / "gen_fuzz.py"], "grammar": [HERE / "gen_grammar.py"],
 KRYOS = REPO / "compiler" / "target" / "release" / "kryos.exe"
 if not KRYOS.exists():
     KRYOS = REPO / "compiler" / "target" / "release" / "kryos"
+if os.environ.get("KRYOS_BIN"):
+    KRYOS = Path(os.environ["KRYOS_BIN"])
 WASM_HOST = REPO / "tools" / "wasm-host" / "run.mjs"
 ALL_LEGS = ["jit", "cl", "ll", "wasm"]
 DEFAULT_LEGS = ["jit", "cl", "ll"]
@@ -70,8 +79,50 @@ MS_RE = re.compile(
     r"str_new=(\d+) str_freeCALL=\d+ str_dealloc=(\d+)", re.M)
 AS_RE = re.compile(r"^\[alloc-stats\] (arc|box|raw) allocs=\d+ frees=\d+ live=(-?\d+)", re.M)
 STATS_LINE = re.compile(r"^\[(memstats|alloc-stats)\]")
+# The stats pass's own over-free signal: a raw block freed twice (v1.6 M8).
+RAW_DF_RE = re.compile(r"^\[alloc-stats\] raw double-frees=(\d+)", re.M)
 VERDICT_ORDER = ["gen-broken", "harness-error", "build-failed", "out-of-subset", "nostats",
-                 "overfree", "stdout-divergent", "leak-divergent", "leak-uniform", "ok"]
+                 "overfree", "stdout-divergent", "exit-nonzero", "leak-divergent", "leak-uniform",
+                 "ok"]
+# Self-test knobs only (memdiff_selftest.sh): append a line to one leg's
+# stdout, or break one leg's build, to drive those verdicts from a real run.
+TEST_STDOUT_LEG = os.environ.get("MEMDIFF_TEST_STDOUT")
+TEST_BREAK_BUILD_LEG = os.environ.get("MEMDIFF_TEST_BREAK_BUILD")
+
+
+def stats_overfree(stderr):
+    """Raw double frees the stats pass counted (0 without the line)."""
+    return sum(int(n) for n in RAW_DF_RE.findall(stderr))
+
+
+def leg_gen_problem(legs, gen):
+    """A usage error for a leg / generator pairing that cannot mean anything,
+    or None (v1.6 M3)."""
+    if gen == "wasm" and "wasm" not in legs:
+        return "--gen wasm claims the Wasm subset; include the wasm leg (--legs ...,wasm)"
+    if gen != "wasm" and all(l == "wasm" for l in legs):
+        return ("--legs wasm alone needs --gen wasm: outside the claimed subset a refused build "
+                "drops the leg and nothing is left to compare")
+    return None
+
+
+def toolchain_problem(legs):
+    """What the driver needs before any case runs, or None (v1.6 M2)."""
+    if not KRYOS.is_file():
+        return f"compiler not found at {KRYOS} (build it, or set KRYOS_BIN)"
+    if "wasm" in legs and shutil.which("node") is None:
+        return "the wasm leg needs node on PATH"
+    if "wasm" in legs and not WASM_HOST.is_file():
+        return f"wasm host not found at {WASM_HOST}"
+    return None
+
+
+def wasm_run_status(rc, stderr):
+    """The host refused the module's ledger import shapes (exit 3): a harness
+    error, not a missing report (v1.6 M6). None for any other run."""
+    if rc == 3 and "wasm-host: harness-error:" in stderr:
+        return "harness-error"
+    return None
 
 
 def parse_seeds(spec):
@@ -122,6 +173,8 @@ def leg_command(leg, src, work, env):
         return [str(KRYOS), "run", str(src)], None
     exe = work / f"{src.stem}.{leg}.exe"
     flags = ["--release"] if leg == "ll" else []
+    if TEST_BREAK_BUILD_LEG == leg:  # self-test knob only
+        flags.append("--memdiff-test-no-such-flag")
     rc, out, err = run([str(KRYOS), "build", *flags, str(src), "-o", str(exe)],
                        env, BUILD_TIMEOUT, work)
     if rc != 0 or not exe.exists():
@@ -159,6 +212,8 @@ def run_wasm_leg(src, work):
         status = wasm_build_status(rc, out + err) if rc != 0 else "build-failed"
         return {"status": status, "note": f"build rc={rc}: {(out + err).strip()[-400:]}"}
     rc, out, err = run(["node", str(WASM_HOST), str(mod)], env, RUN_TIMEOUT, work)
+    if wasm_run_status(rc, err):
+        return {"status": "harness-error", "note": err.strip()[-400:]}
     if os.environ.get("MEMDIFF_TEST_STRIP_STATS") == "wasm":  # self-test knob only
         err = "\n".join(l for l in err.splitlines() if not STATS_LINE.match(l))
     live, overfree, note = parse_wasm_live(err)
@@ -184,8 +239,11 @@ def run_leg(leg, src, work):
         err = "\n".join(l for l in err.splitlines() if not STATS_LINE.match(l))
     denv = dict(env, KRYOS_FREE_DIAG="1", KRYOS_FREE_DIAG_MAX="50")
     drc, dout, derr = run(argv, denv, RUN_TIMEOUT, work)
-    overfree = len(OVERFREE_RE.findall(dout + derr))
+    overfree = len(OVERFREE_RE.findall(dout + derr)) + stats_overfree(err)
     live = parse_live(err)
+    if TEST_STDOUT_LEG == leg:  # self-test knob only
+        out += "\nmemdiff-test: this leg differs\n"
+        dout += "\nmemdiff-test: this leg differs\n"
     stdout = "\n".join(l for l in out.replace("\r", "").splitlines() if not STATS_LINE.match(l))
     # FREE_DIAG never deallocates, so a use-after-free reads intact memory
     # there: output that differs between the two passes is a finding even
@@ -208,6 +266,8 @@ def classify(legs, strict_wasm):
     refusal is a finding; otherwise the Wasm leg just drops out."""
     if not strict_wasm and legs.get("wasm", {}).get("status") == "out-of-subset":
         legs = {k: v for k, v in legs.items() if k != "wasm"}
+        if not legs:  # nothing left to compare (v1.6 M3; main() rejects this pairing)
+            return "out-of-subset"
     res = list(legs.values())
     if any(r["status"] == "harness-error" for r in res):
         return "harness-error"
@@ -226,6 +286,9 @@ def classify(legs, strict_wasm):
         return "stdout-divergent"
     if any(r.get("diag_sha", r["stdout_sha"]) != r["stdout_sha"] for r in res):
         return "stdout-divergent"
+    # Every leg agrees from here on; `ok` still needs a clean exit (v1.6 M1).
+    if res[0]["rc"] != 0:
+        return "exit-nonzero"
     if "wasm" in legs:
         lives = {projected(r["live"]) for r in res}
     else:
@@ -282,6 +345,18 @@ def main():
     if unknown or not legs:
         print(f"unknown leg(s): {unknown}; known: {ALL_LEGS}", file=sys.stderr)
         return 2
+    problem = leg_gen_problem(legs, args.gen)
+    if problem:
+        print(f"memdiff: usage: {problem}", file=sys.stderr)
+        return 2
+    problem = toolchain_problem(legs)
+    if problem:
+        # Checked before generating, so a missing compiler is never read as
+        # every generated program failing to type-check (v1.6 M2).
+        print(f"memdiff: harness-error: {problem}")
+        if args.file:
+            print(f"verdict=harness-error seed=file", flush=True)
+        return 1
     work = Path(tempfile.mkdtemp(prefix="kryos_memdiff_"))
     keep = Path(args.keep_dir) if args.keep_dir else None
     if keep:

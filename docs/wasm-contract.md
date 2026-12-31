@@ -163,6 +163,16 @@ modelled, and a guessed count would be worse than a refusal. Without the
 variable the module has no `kryos_own_*` import and the host prints nothing.
 Gates: `tests/wasm_ledger_gate.sh`, `tests/mem_diff_gate.sh`.
 
+The variable is read at BUILD time, so leave it unset when building a module
+for the browser or any other host: a ledger build imports the four
+`kryos_own_*` functions, and a host that does not provide them fails to
+instantiate it (`LinkError`). `examples/wasm_runner.js` provides them as
+no-ops (the module runs, nothing is counted); only `tools/wasm-host/run.mjs`
+counts. That host checks each ledger import's argument types on every call,
+and a module that declares them with other types (not a Kryos ledger build)
+exits 3 with a `wasm-host: harness-error:` line instead of reporting
+meaningless counts.
+
 ## Roadmap
 
 1. ~~Irreducible-CFG lowering to structured wasm blocks - unblocks probe 23~~

@@ -56,4 +56,17 @@ fn counters_are_exact() {
         h.join().unwrap();
     }
     assert_eq!(snapshot().0, before + 8000);
+
+    // raw (v1.6 M8): a second free_bytes of one block is not handed to the
+    // allocator and is counted as a double free, so a double free beside a
+    // leak of the same size is visible even though `live` nets to zero.
+    let df0 = kryos_rt::allocstats::raw_double_frees();
+    unsafe {
+        let p = kryos_rt::builtins::kryos_alloc_bytes(32);
+        let _leaked = kryos_rt::builtins::kryos_alloc_bytes(32);
+        kryos_rt::builtins::kryos_free_bytes(p, 32);
+        assert_eq!(kryos_rt::allocstats::raw_double_frees(), df0, "a first free is not a double free");
+        kryos_rt::builtins::kryos_free_bytes(p, 32);
+    }
+    assert_eq!(kryos_rt::allocstats::raw_double_frees(), df0 + 1, "the second free_bytes is one double free");
 }

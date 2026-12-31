@@ -167,6 +167,23 @@ pub fn raw_snapshot() -> (u64, u64) {
     (RAW_ALLOCS.load(Ordering::Relaxed), RAW_FREES.load(Ordering::Relaxed))
 }
 
+static RAW_DOUBLE_FREES: AtomicU64 = AtomicU64::new(0);
+
+/// A `free_bytes` of a raw block that is not live (v1.6 M8). It still counts
+/// as a free on the `raw` line, so a double free beside a leak of the same
+/// size nets `live` to 0; this count is what makes it visible. Reported on
+/// its own `[alloc-stats] raw double-frees=K` line, printed only when K > 0.
+#[inline]
+pub fn note_raw_double_free() {
+    if on() {
+        RAW_DOUBLE_FREES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub fn raw_double_frees() -> u64 {
+    RAW_DOUBLE_FREES.load(Ordering::Relaxed)
+}
+
 /// Force the counters on without touching the process environment or
 /// registering the exit hook. For the isolated integration test binary
 /// (tests/allocstats.rs) only; not part of the runtime ABI.
@@ -202,6 +219,9 @@ pub fn format_report(s: (u64, u64, u64, u64)) -> String {
 
 /// Print the report to stderr once. No-op unless KRYOS_ALLOC_STATS is truthy.
 pub fn report() {
+    // Every runtime exit site calls this; on Windows `process::exit` can skip
+    // the C `atexit` hook, so the KRYOS_MEMSTATS final dump rides here too.
+    crate::memstats::final_dump();
     if !on() {
         return;
     }
@@ -217,6 +237,10 @@ pub fn report() {
         rf,
         ra as i128 - rf as i128
     ));
+    let df = raw_double_frees();
+    if df > 0 {
+        text.push_str(&format!("[alloc-stats] raw double-frees={df}\n"));
+    }
     if crate::free_diag() {
         text.push_str(
             "[alloc-stats] free_diag=on: arc/box counts are NOT meaningful (quarantine skips drop_fn)\n",

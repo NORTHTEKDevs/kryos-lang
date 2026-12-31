@@ -72,7 +72,7 @@ function bumpAlloc(memory, nBytes) {
   return out;
 }
 
-// JSON document handle table — index handles into parsed JS objects.
+// JSON document handle table - index handles into parsed JS objects.
 const jsonHandles = [];
 
 async function main() {
@@ -295,6 +295,12 @@ async function main() {
         // browser host can implement this via XMLHttpRequest in sync mode.
         return writeStrToMem('');
       },
+      // Owner-ledger imports of a KRYOS_WASM_OWN_LEDGER=1 build: accounting
+      // only, so they are no-ops here. Counts need tools/wasm-host/run.mjs.
+      kryos_own_retain() {},
+      kryos_own_release() {},
+      kryos_own_release_ne() {},
+      kryos_own_layout() {},
     },
   };
 

@@ -1,0 +1,7 @@
+// memdiff self-test: every leg agrees and frees everything, but panics.
+// A uniform nonzero exit is `exit-nonzero`, never `ok` (v1.6 M1).
+fn main() {
+    let xs: [i64] = [1, 2, 3]
+    println(to_string(len(xs)))
+    panic("memdiff fixture: uniform panic")
+}
