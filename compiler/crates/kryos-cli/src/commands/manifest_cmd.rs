@@ -72,6 +72,9 @@ struct SingleManifest {
     /// compare the two kinds (a plain manifest omits unannotated functions).
     #[serde(skip_serializing_if = "Option::is_none")]
     inferred: Option<bool>,
+    /// [`INFERRED_MINOR`] with `--inferred`, absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    minor: Option<u32>,
     source: String,
     functions: BTreeMap<String, FnEntry>,
     unannotated_count: usize,
@@ -79,6 +82,12 @@ struct SingleManifest {
     #[serde(skip_serializing_if = "Option::is_none")]
     public: Option<BTreeMap<String, String>>,
 }
+
+/// The minor version of the `--inferred` manifest format: 1 since sinks
+/// carry `arg_expr`. `manifest-diff` refuses two manifests whose minor
+/// versions differ (absent reads as 0), since the same program would diff
+/// as changed. Bump it whenever a recorded field changes meaning.
+const INFERRED_MINOR: u32 = 1;
 
 #[derive(Serialize)]
 struct DirFileEntry {
@@ -94,6 +103,8 @@ struct DirManifest {
     schema: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     inferred: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    minor: Option<u32>,
     files: Vec<DirFileEntry>,
 }
 
@@ -433,10 +444,12 @@ pub fn execute(opts: ManifestOptions) -> Result<(), String> {
     } else {
         // JSON (default).
         let inferred = opts.inferred.then_some(true);
+        let minor = opts.inferred.then_some(INFERRED_MINOR);
         if is_single {
             let fr = file_results.first().map(|fr| SingleManifest {
                 schema: "kryos-manifest-v1",
                 inferred,
+                minor,
                 source: fr.source.clone(),
                 functions: make_fn_map(fr),
                 unannotated_count: fr.unannotated_count,
@@ -444,6 +457,7 @@ pub fn execute(opts: ManifestOptions) -> Result<(), String> {
             }).unwrap_or_else(|| SingleManifest {
                 schema: "kryos-manifest-v1",
                 inferred,
+                minor,
                 source: root.display().to_string().replace('\\', "/"),
                 functions: BTreeMap::new(),
                 unannotated_count: 0,
@@ -467,7 +481,7 @@ pub fn execute(opts: ManifestOptions) -> Result<(), String> {
                 })
                 .collect();
             dir_files.sort_by(|a, b| a.source.cmp(&b.source));
-            let manifest = DirManifest { schema: "kryos-manifest-v1", inferred, files: dir_files };
+            let manifest = DirManifest { schema: "kryos-manifest-v1", inferred, minor, files: dir_files };
             serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?
         }
     };

@@ -43,6 +43,7 @@ struct SinkM {
 struct Side {
     is_dir: bool,
     inferred: bool,
+    minor: u64,
     functions: BTreeMap<String, FnM>,
     public: BTreeMap<String, String>,
 }
@@ -154,9 +155,15 @@ fn load(path: &str) -> Result<Side, String> {
         None => false,
         Some(b) => b.as_bool().ok_or_else(|| format!("{path}: `inferred` is not a boolean"))?,
     };
+    // The format's minor version; absent is 0 (before sinks carried `arg_expr`).
+    let minor = match v.get("minor") {
+        None => 0,
+        Some(m) => m.as_u64().ok_or_else(|| format!("{path}: `minor` is not a number"))?,
+    };
     let mut side = Side {
         is_dir: v.get("files").is_some(),
         inferred,
+        minor,
         functions: BTreeMap::new(),
         public: BTreeMap::new(),
     };
@@ -422,6 +429,14 @@ pub fn execute(opts: ManifestDiffOptions) -> Result<(), String> {
             "one manifest was made with --inferred and the other without; a plain manifest omits \
              unannotated functions and sinks, so regenerate both with `kryos manifest --caps --inferred`",
         );
+    }
+    if base.minor != head.minor {
+        usage_error(&format!(
+            "the manifests have different format versions ({SCHEMA}.{} and {SCHEMA}.{}): sinks are recorded \
+             differently, so every dynamic sink would read as CHANGED; regenerate both with the same kryos \
+             (`kryos manifest --caps --inferred`)",
+            base.minor, head.minor
+        ));
     }
     let report = diff(&base, &head);
     if opts.format == "json" {

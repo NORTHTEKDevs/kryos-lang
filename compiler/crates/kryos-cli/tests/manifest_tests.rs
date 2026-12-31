@@ -289,6 +289,8 @@ fn manifest_inferred_lists_unannotated_functions_with_their_inferred_caps() {
     assert_eq!(code, 0, "stderr: {stderr}");
     let json: serde_json::Value = serde_json::from_str(&stdout).expect("json");
     assert_eq!(json["schema"], "kryos-manifest-v1");
+    // v1.6 F3: the format's minor version (1: sinks carry `arg_expr`).
+    assert_eq!(json["minor"], 1);
     assert_eq!(inferred_entry(&json, "main"), (true, vec!["process".to_string()]));
     assert_eq!(inferred_entry(&json, "home"), (false, vec!["process".to_string()]));
     assert_eq!(inferred_entry(&json, "twice"), (false, vec![]));

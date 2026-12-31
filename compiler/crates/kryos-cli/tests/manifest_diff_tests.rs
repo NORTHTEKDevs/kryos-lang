@@ -201,6 +201,26 @@ fn bad_schema_exits_2() {
     assert_eq!(code, 2);
 }
 
+/// v1.6 F3: inferred manifests of different format minor versions (one made
+/// before sinks carried `arg_expr`) would show every dynamic sink CHANGED;
+/// the diff refuses them and says to regenerate both.
+#[test]
+fn inferred_manifests_of_different_minor_versions_exit_2() {
+    let f = serde_json::json!({ "k": { "capabilities": ["process"], "annotated": false,
+        "sinks": [sink("env_get", &["process"], Some("HOME"), 3)] } });
+    let mut old = single(f.clone(), serde_json::json!({}));
+    old["inferred"] = serde_json::json!(true);
+    let mut new = old.clone();
+    new["minor"] = serde_json::json!(1);
+    let (out, err, code) = diff("minor", old.clone(), new.clone(), &[]);
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(err.contains("format version") && err.contains("regenerate"), "{err}");
+    let (out, err, code) = diff("minor_rev", new.clone(), old, &[]);
+    assert_eq!(code, 2, "{out}{err}");
+    let (out, err, code) = diff("minor_same", new.clone(), new, &[]);
+    assert_eq!(code, 0, "{out}{err}");
+}
+
 #[test]
 fn unknown_capability_name_exits_2() {
     // An unreadable set must never compare as "covered".
