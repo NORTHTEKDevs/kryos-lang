@@ -151,12 +151,18 @@ fn trusted_stdlib_dir(
 }
 
 /// Whether `path` lies inside `trusted`, judged on resolved paths only: a
-/// path that does not resolve is never trusted.
+/// path that does not resolve is never trusted. Two spellings of one
+/// directory (`C:\x` and `\\localhost\C$\x`) canonicalize to different text,
+/// so when the text does not match, an ancestor of `path` counts as
+/// `trusted` when it is the same directory by file identity (volume serial
+/// and file index on Windows, device and inode elsewhere). Any error is a no.
 pub(crate) fn is_within_trusted(path: &Path, trusted: &Path) -> bool {
-    match (fs::canonicalize(path), fs::canonicalize(trusted)) {
-        (Ok(p), Ok(t)) => p.starts_with(t),
-        _ => false,
+    let (Ok(p), Ok(t)) = (fs::canonicalize(path), fs::canonicalize(trusted)) else { return false };
+    if p.starts_with(&t) {
+        return true;
     }
+    let Ok(t_id) = same_file::Handle::from_path(&t) else { return false };
+    p.ancestors().any(|a| same_file::Handle::from_path(a).is_ok_and(|h| h == t_id))
 }
 
 fn find_stdlib_dir_impl(importing_file: &Path, honor_env: bool) -> Option<PathBuf> {
@@ -2485,6 +2491,47 @@ mod trusted_stdlib_tests {
     fn mkdirs(p: &Path) -> PathBuf {
         fs::create_dir_all(p).unwrap();
         p.to_path_buf()
+    }
+
+    /// Trust follows the directory, not its spelling: the trusted stdlib
+    /// reached through the `\\localhost\C$\..` admin share is the same
+    /// directory (carryover A8; it was rejected, which failed closed). A
+    /// sibling reached the same way stays untrusted. Skips where the admin
+    /// share is not reachable.
+    #[cfg(windows)]
+    #[test]
+    fn the_trusted_stdlib_spelled_through_unc_is_trusted() {
+        let r = fs::canonicalize(root("unc")).unwrap();
+        let trusted = mkdirs(&r.join("stdlib").join("std"));
+        let other = mkdirs(&r.join("other"));
+        fs::write(trusted.join("m.kry"), "").unwrap();
+        fs::write(other.join("m.kry"), "").unwrap();
+        let unc = |p: &Path| -> PathBuf {
+            let t = p.display().to_string();
+            let t = t.strip_prefix(r"\\?\").unwrap_or(&t);
+            let (drive, rest) = t.split_at(1);
+            PathBuf::from(format!(r"\\localhost\{drive}${}", &rest[1..]))
+        };
+        if !unc(&r).is_dir() {
+            eprintln!("skipped: admin share not reachable");
+            return;
+        }
+        let stdlib = r.join("stdlib");
+        assert!(is_within_trusted(&unc(&trusted.join("m.kry")), &stdlib));
+        assert!(is_within_trusted(&trusted.join("m.kry"), &unc(&stdlib)));
+        assert!(!is_within_trusted(&unc(&other.join("m.kry")), &stdlib));
+        assert!(!is_within_trusted(&unc(&r.join("missing.kry")), &stdlib));
+    }
+
+    /// A same-named directory elsewhere is never the trusted one.
+    #[test]
+    fn a_same_named_directory_elsewhere_is_not_trusted() {
+        let r = root("samename");
+        let a = mkdirs(&r.join("a").join("stdlib"));
+        let b = mkdirs(&r.join("b").join("stdlib"));
+        fs::write(b.join("m.kry"), "").unwrap();
+        assert!(!is_within_trusted(&b.join("m.kry"), &a));
+        assert!(is_within_trusted(&b.join("m.kry"), &b));
     }
 
     /// A toolchain source checkout: `<ws>/crates/kryos-driver/Cargo.toml`.
