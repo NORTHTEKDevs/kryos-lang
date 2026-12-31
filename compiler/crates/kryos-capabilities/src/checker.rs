@@ -374,9 +374,29 @@ fn impose_ceilings<'c>(
 }
 
 /// A function or actor whose `@capabilities(..)` governs the code in `span`.
+/// The checker unions every `@capabilities` on a declaration, so all of
+/// them are kept (v1.6 D3); `others` are the spans of its other annotations.
 struct CapOwner<'a> {
     span: Span,
-    annotation: Option<&'a Annotation>,
+    annotations: Vec<&'a Annotation>,
+    others: Vec<Span>,
+}
+
+impl CapOwner<'_> {
+    fn declared(&self) -> Vec<String> {
+        self.annotations.iter().flat_map(|a| a.args.iter().cloned()).collect()
+    }
+
+    /// The span one rewrite may replace: from the first `@capabilities` to
+    /// the last, or None when another annotation sits between them (the
+    /// rewrite would delete it).
+    fn annotation_range(&self) -> Option<Span> {
+        let first = self.annotations.iter().map(|a| a.span).min_by_key(|s| s.start)?;
+        let last = self.annotations.iter().map(|a| a.span).max_by_key(|s| s.end)?;
+        let range = Span::new(first.file_id, first.start, last.end);
+        let crosses = self.others.iter().any(|o| o.file_id == range.file_id && o.start < range.end && range.start < o.end);
+        (!crosses).then_some(range)
+    }
 }
 
 fn collect_cap_owners<'a>(decls: &'a [Decl], out: &mut Vec<CapOwner<'a>>) {
@@ -389,7 +409,8 @@ fn collect_cap_owners<'a>(decls: &'a [Decl], out: &mut Vec<CapOwner<'a>>) {
                 annotations, span, ..
             } => out.push(CapOwner {
                 span: *span,
-                annotation: annotations.iter().find(|a| a.name == "capabilities"),
+                annotations: annotations.iter().filter(|a| a.name == "capabilities").collect(),
+                others: annotations.iter().filter(|a| a.name != "capabilities").map(|a| a.span).collect(),
             }),
             // Not trait methods: the parser takes no annotation on them, so an
             // edit adding one would not parse. Their diagnostics get no fix.
@@ -406,6 +427,27 @@ fn collect_cap_owners<'a>(decls: &'a [Decl], out: &mut Vec<CapOwner<'a>>) {
 fn attach_capability_fixes(module: &Module, diags: &mut [Diagnostic]) {
     let mut owners = Vec::new();
     collect_cap_owners(&module.declarations, &mut owners);
+    // Pass 1: each diagnostic's innermost enclosing declaration, and the union
+    // of what every diagnostic in that declaration lacks (v1.6 D3: one fix per
+    // declaration, so applying any of them never conflicts with another).
+    let site_owner = |d: &Diagnostic| -> Option<usize> {
+        let at = d.labels.iter().find(|l| l.is_primary)?.span;
+        owners
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.span.file_id == at.file_id && o.span.start <= at.start && at.end <= o.span.end)
+            .min_by_key(|(_, o)| o.span.end - o.span.start)
+            .map(|(i, _)| i)
+    };
+    let mut missing_by_owner: HashMap<usize, Vec<String>> = HashMap::new();
+    for d in diags.iter().filter(|d| !d.missing_caps().is_empty()) {
+        if d.missing_caps().iter().any(|c| c == "all") {
+            continue;
+        }
+        if let Some(i) = site_owner(d) {
+            missing_by_owner.entry(i).or_default().extend(d.missing_caps().iter().cloned());
+        }
+    }
     for d in diags.iter_mut().filter(|d| !d.missing_caps().is_empty()) {
         if d.missing_caps().iter().any(|c| c == "all") {
             // A function value of unproven authority: declaring `all` is never
@@ -417,22 +459,18 @@ fn attach_capability_fixes(module: &Module, diags: &mut [Diagnostic]) {
             });
             continue;
         }
-        let Some(at) = d.labels.iter().find(|l| l.is_primary).map(|l| l.span) else {
+        if !d.labels.iter().any(|l| l.is_primary) {
             d.extra_mut().caps = d.missing_caps().to_vec();
             continue;
+        }
+        let owner_ix = site_owner(d);
+        let owner = owner_ix.map(|i| &owners[i]);
+        let declared = owner.map(|o| o.declared()).unwrap_or_default();
+        let lacking: &[String] = match owner_ix {
+            Some(i) => &missing_by_owner[&i],
+            None => d.missing_caps(),
         };
-        // The innermost declaration whose span contains the site.
-        let owner = owners
-            .iter()
-            .filter(|o| {
-                o.span.file_id == at.file_id && o.span.start <= at.start && at.end <= o.span.end
-            })
-            .min_by_key(|o| o.span.end - o.span.start);
-        let declared: Vec<String> = owner
-            .and_then(|o| o.annotation)
-            .map(|a| a.args.clone())
-            .unwrap_or_default();
-        let mut caps: Vec<String> = declared.iter().chain(d.missing_caps()).cloned().collect();
+        let mut caps: Vec<String> = declared.iter().chain(lacking).cloned().collect();
         caps.sort();
         caps.dedup();
         d.extra_mut().caps = caps.clone();
@@ -448,22 +486,30 @@ fn attach_capability_fixes(module: &Module, diags: &mut [Diagnostic]) {
             });
             continue;
         }
-        let (message, span, replacement) = match owner.annotation {
-            Some(a) => (
-                format!("change the annotation to `@capabilities({list})`"),
-                a.span,
-                format!("@capabilities({list})"),
-            ),
-            None => (
+        let edit = if owner.annotations.is_empty() {
+            Some((
                 format!("add `@capabilities({list})` to the enclosing declaration"),
                 Span::new(owner.span.file_id, owner.span.start, owner.span.start),
                 format!("@capabilities({list}) "),
-            ),
+            ))
+        } else {
+            owner.annotation_range().map(|range| {
+                (format!("change the annotation to `@capabilities({list})`"), range, format!("@capabilities({list})"))
+            })
         };
-        d.extra_mut().fixes.push(kryos_errors::Fix {
-            message,
-            span: Some(span),
-            replacement: Some(replacement),
+        d.extra_mut().fixes.push(match edit {
+            Some((message, span, replacement)) => kryos_errors::Fix {
+                message,
+                span: Some(span),
+                replacement: Some(replacement),
+            },
+            None => kryos_errors::Fix {
+                message: format!(
+                    "declare `@capabilities({list})` as one annotation (another annotation sits between the current ones, so no edit is offered)"
+                ),
+                span: None,
+                replacement: None,
+            },
         });
     }
 }

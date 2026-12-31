@@ -108,3 +108,52 @@ fn non_cap_diagnostic_has_no_caps() {
     let d = diags.iter().find(|d| d.code.as_deref() == Some("E0100")).expect("E0100");
     assert!(d.caps().is_empty() && d.missing_caps().is_empty() && d.fixes().is_empty());
 }
+
+#[test]
+fn two_missing_caps_in_one_fn_share_one_merged_fix() {
+    // v1.6 D3: applying any one diagnostic's fix declares everything that
+    // declaration lacks, so the fixes never conflict.
+    let src = "@capabilities(net:http)\nfn main() {\n    let s = file_read(\"x.txt\")\n    println(s + env_get(\"HOME\"))\n}\n";
+    let (diags, src) = check_mode("merged", src, CapabilityMode::Strict);
+    let errs = cap_errors(&diags);
+    assert!(errs.len() >= 2, "{diags:?}");
+    let want = vec!["fs:read".to_string(), "net:http".to_string(), "process".to_string()];
+    for d in &errs {
+        assert_eq!(d.caps(), want, "{d:?}");
+        assert_eq!(d.fixes().len(), 1, "{d:?}");
+        assert_eq!(d.fixes()[0], errs[0].fixes()[0], "one fix per declaration");
+    }
+    let fixed = apply(&src, &errs[0].fixes()[0]);
+    let (ds, _) = check_mode("merged_done", &fixed, CapabilityMode::Strict);
+    assert!(cap_errors(&ds).is_empty(), "{fixed}\n{ds:?}");
+}
+
+#[test]
+fn a_second_capabilities_annotation_is_read_and_folded_by_the_fix() {
+    // v1.6 D3: the checker unions every `@capabilities` on a declaration, so
+    // `inferred_caps` and the fix read them all, and the fix leaves one.
+    let src = "@capabilities(fs:read)\n@capabilities(net:http)\nfn main() {\n    let s = file_read(\"x.txt\")\n    println(s + env_get(\"HOME\"))\n}\n";
+    let (diags, src) = check("double", src);
+    let errs = cap_errors(&diags);
+    assert_eq!(errs.len(), 1, "{diags:?}");
+    let d = errs[0];
+    assert_eq!(d.missing_caps(), vec!["process".to_string()]);
+    assert_eq!(d.caps(), vec!["fs:read".to_string(), "net:http".to_string(), "process".to_string()]);
+    let fixed = apply(&src, &d.fixes()[0]);
+    assert_eq!(fixed.matches("@capabilities").count(), 1, "{fixed}");
+    assert!(fixed.contains("@capabilities(fs:read, net:http, process)\nfn main()"), "{fixed}");
+    let (ds, _) = check("double_done", &fixed);
+    assert!(cap_errors(&ds).is_empty(), "{fixed}\n{ds:?}");
+}
+
+#[test]
+fn annotations_with_another_between_get_no_edit() {
+    // A rewrite across `@budget` would delete it: advice only, no span.
+    let src = "@capabilities(fs:read)\n@budget(calls = 5)\n@capabilities(net:http)\nfn main() {\n    println(env_get(\"HOME\"))\n}\n";
+    let (diags, _) = check("between", src);
+    let errs = cap_errors(&diags);
+    assert_eq!(errs.len(), 1, "{diags:?}");
+    assert_eq!(errs[0].fixes().len(), 1, "{:?}", errs[0].fixes());
+    assert!(errs[0].fixes()[0].span.is_none() && errs[0].fixes()[0].replacement.is_none(), "{:?}", errs[0].fixes());
+    assert!(errs[0].fixes()[0].message.contains("@capabilities(fs:read, net:http, process)"), "{:?}", errs[0].fixes());
+}
