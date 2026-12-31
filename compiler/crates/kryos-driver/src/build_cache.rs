@@ -126,15 +126,22 @@ pub struct CacheContext<'a> {
 
 impl<'a> CacheContext<'a> {
     fn fingerprint(&self) -> String {
-        format!(
-            "v{SCHEMA_VERSION}|{}|{}|{}|{}|{}",
+        frame(&[
+            &format!("v{SCHEMA_VERSION}"),
             self.target_triple,
             self.build_mode,
             self.output_type,
             self.compiler_version,
-            self.pipeline
-        )
+            self.pipeline,
+        ])
     }
+}
+
+/// Key text for a list of fields, each as `<byte length>:<text>`, so no
+/// field's content (a path holding `|` or a newline) can shift into its
+/// neighbour and make two different field lists read the same (review M7).
+pub(crate) fn frame(fields: &[&str]) -> String {
+    fields.iter().map(|f| format!("{}:{f}", f.len())).collect()
 }
 
 /// Try to find an existing cached artifact for `key`. Returns the byte
@@ -616,6 +623,22 @@ mod tests {
         }
         assert_eq!(lookup(&key).as_deref(), Some(&b"bytes"[..]));
         release(&tmp, &key_file);
+    }
+
+    /// Review M7: a field holding the separator must not shift text into
+    /// its neighbour and land on another build's key.
+    #[test]
+    fn a_separator_inside_a_field_does_not_collide() {
+        let mut a = ctx();
+        a.target_triple = "x|release";
+        a.build_mode = "binary";
+        let mut b = ctx();
+        b.target_triple = "x";
+        b.build_mode = "release|binary";
+        assert_ne!(CacheKey::new("s", &a).as_filename(), CacheKey::new("s", &b).as_filename());
+        assert_ne!(frame(&["a|b", "c"]), frame(&["a", "b|c"]));
+        assert_ne!(frame(&["a\nb", "c"]), frame(&["a", "b\nc"]));
+        assert_ne!(frame(&["ab", ""]), frame(&["a", "b"]));
     }
 
     #[test]

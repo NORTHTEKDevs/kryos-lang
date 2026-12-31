@@ -569,16 +569,16 @@ pub fn read_source_paths() -> Vec<std::path::PathBuf> {
     READ_SOURCES.with(|r| r.borrow().keys().map(std::path::PathBuf::from).collect())
 }
 
-/// `path=hash` for every module file read since the last
-/// [`reset_read_sources`], one per line in path order: a stable text for the
+/// Path and content hash of every module file read since the last
+/// [`reset_read_sources`], in path order, each field length-prefixed (a
+/// path may hold `=` or a newline): a stable, unambiguous text for the
 /// build-cache key.
 pub fn read_sources_fingerprint() -> String {
     READ_SOURCES.with(|r| {
-        r.borrow()
-            .iter()
-            .map(|(p, h)| format!("{p}={h}"))
-            .collect::<Vec<_>>()
-            .join("\n")
+        let entries: Vec<String> =
+            r.borrow().iter().map(|(p, h)| crate::build_cache::frame(&[p, h])).collect();
+        let refs: Vec<&str> = entries.iter().map(String::as_str).collect();
+        crate::build_cache::frame(&refs)
     })
 }
 

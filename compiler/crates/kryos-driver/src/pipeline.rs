@@ -157,22 +157,26 @@ fn pipeline_fingerprint(
             CapabilityMode::Strict => "strict",
         }
     };
-    format!(
-        "cap={cap_mode}|strict={}|backend={}|lto={}|g={}|skip_own={}|split_async={}|caps={}|stdlib={}|trusted={}|rt={}|native={}|export_user_fns={}",
-        config.strict_capabilities,
-        backend.map(|b| b.name()).unwrap_or("none"),
-        config.lto,
-        config.debug_info,
-        config.skip_ownership,
-        config.split_async_awaits,
-        config.capabilities.join(","),
-        resolve::stdlib_dir_fingerprint(path),
-        resolve::trusted_stdlib_dir_canonical(path)
-            .map_or_else(|| "none".to_string(), |d| d.to_string_lossy().into_owned()),
-        lib_fingerprint(crate::runtime::find_runtime_lib().as_deref()),
-        lib_fingerprint(crate::runtime::find_stdlib_native_lib().as_deref()),
-        std::env::var_os("KRYOS_EXPORT_USER_FNS").is_some(),
-    )
+    // Every field length-prefixed (review M7): a path or capability name
+    // holding a separator cannot make two configurations read the same.
+    let caps: Vec<&str> = config.capabilities.iter().map(String::as_str).collect();
+    let trusted = resolve::trusted_stdlib_dir_canonical(path)
+        .map_or_else(|| "none".to_string(), |d| d.to_string_lossy().into_owned());
+    build_cache::frame(&[
+        &format!("cap={cap_mode}"),
+        &format!("strict={}", config.strict_capabilities),
+        &format!("backend={}", backend.map(|b| b.name()).unwrap_or("none")),
+        &format!("lto={}", config.lto),
+        &format!("g={}", config.debug_info),
+        &format!("skip_own={}", config.skip_ownership),
+        &format!("split_async={}", config.split_async_awaits),
+        &build_cache::frame(&caps),
+        &resolve::stdlib_dir_fingerprint(path),
+        &trusted,
+        &lib_fingerprint(crate::runtime::find_runtime_lib().as_deref()),
+        &lib_fingerprint(crate::runtime::find_stdlib_native_lib().as_deref()),
+        &format!("export_user_fns={}", std::env::var_os("KRYOS_EXPORT_USER_FNS").is_some()),
+    ])
 }
 
 /// Sink argument text for a manifest: whitespace runs collapsed to one space
@@ -282,7 +286,7 @@ fn build_cache_entry(
     }
     let target = cache_target_str(config);
     let pipeline = pipeline_fingerprint(path, config, backend);
-    let inputs = format!("{source}\0{}", resolve::read_sources_fingerprint());
+    let inputs = build_cache::frame(&[source, &resolve::read_sources_fingerprint()]);
     let key = {
         let ctx = CacheContext {
             target_triple: &target,

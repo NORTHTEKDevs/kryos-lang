@@ -73,10 +73,12 @@ fn read_sources_fingerprint_uses_sha256() {
         let r = compile_file(&main, &mir_config(&main));
         assert!(r.success, "{:?}", r.diagnostics);
         let fp = kryos_driver::resolve::read_sources_fingerprint();
-        let util_line = fp.lines().find(|l| l.contains("util.kry")).expect("util.kry was read");
-        let (_, hash) = util_line.rsplit_once('=').unwrap();
         let text = std::fs::read_to_string(dir.join("util.kry")).unwrap();
-        assert_eq!(hash, kryos_package::sha256::sha256_hex(text.as_bytes()), "{util_line}");
+        let hash = kryos_package::sha256::sha256_hex(text.as_bytes());
+        // Each entry is `<len>:<path><len>:<hash>`: the path's field is
+        // followed directly by the 64-hex SHA-256 field of its text.
+        let at = fp.find("util.kry").expect("util.kry was read");
+        assert!(fp[at..].starts_with(&format!("util.kry64:{hash}")), "{fp}");
     });
 }
 
