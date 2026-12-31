@@ -1,0 +1,38 @@
+// expect-out: 10100
+// free-diag: 1
+// v1.6 P0 B2 (carryover from v1.5 Phase 1 Task 7): a function value passed
+// to an `any` parameter and returned from that (escaping) function made the
+// ownership verifier report an internal compiler error under deny. It
+// compiles now; the returned `any` is called afterwards, so a caller release
+// that left it dangling would show up under KRYOS_FREE_DIAG.
+fn keep(f: any) -> any {
+    return f
+}
+
+fn pass(f: any) -> any {
+    let g = keep(f)
+    return g
+}
+
+fn mk(k: i64) -> fn(i64) -> i64 {
+    return |x: i64| x + k
+}
+
+fn run(i: i64) -> i64 {
+    let k = i
+    let g = |x: i64| x + k
+    let r = keep(g)
+    let p = pass(mk(1))
+    return r(1) + p(0) + g(0)
+}
+
+@capabilities(all)
+fn main() {
+    let mut t = 0
+    let mut i = 0
+    while i < 100 {
+        t = t + run(i)
+        i = i + 1
+    }
+    println(to_string(t))
+}
