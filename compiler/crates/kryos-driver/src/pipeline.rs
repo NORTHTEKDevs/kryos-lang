@@ -454,6 +454,7 @@ fn compile_file_impl(
 
     // Record every module file this compile reads, for the build-cache key.
     resolve::reset_read_sources();
+    let _module_memo = resolve::ModuleMemo::begin();
     crate::stage_timer::start();
 
     // 2. Source map registration
@@ -514,7 +515,9 @@ fn compile_file_impl(
     // are merged, so the stdlib stays the trusted computing base. See
     // raw_memory_diags and check_raw_memory_direct for why the requirement
     // must not propagate.
+    let t_resolve = std::time::Instant::now();
     let raw_mem_diags = user_module_diags(&module, path);
+    kryos_errors::stage::report("resolve.user_scan", t_resolve.elapsed());
     let has_raw_mem_errors = !raw_mem_diags.is_empty();
     diagnostics.extend(raw_mem_diags);
     if has_raw_mem_errors {
@@ -529,6 +532,7 @@ fn compile_file_impl(
         };
     }
 
+    let t_part = std::time::Instant::now();
     let mut imported_decls = Vec::new();
     resolve::reset_import_origins();
     if let Err(import_diags) = resolve::resolve_imports(
@@ -549,6 +553,7 @@ fn compile_file_impl(
             llvm_ir: None,
         };
     }
+    kryos_errors::stage::report("resolve.imports", t_part.elapsed());
 
     if config.verbose && !imported_decls.is_empty() {
         eprintln!(
@@ -560,7 +565,9 @@ fn compile_file_impl(
     // Validate module-qualified calls against import origins BEFORE the
     // merge erases module boundaries: `json::parse(..)` is flat-name sugar
     // and silently bound to whatever `parse` was in scope (wrong module).
+    let t_part = std::time::Instant::now();
     let qc = resolve::validate_qualified_calls(&module, &imported_decls);
+    kryos_errors::stage::report("resolve.qualified", t_part.elapsed());
     if !qc.is_empty() {
         diagnostics.extend(qc);
         return CompileResult {
@@ -574,7 +581,9 @@ fn compile_file_impl(
         };
     }
 
+    let t_part = std::time::Instant::now();
     resolve::isolate_builtin_shadows(&mut module, &mut imported_decls);
+    kryos_errors::stage::report("resolve.shadows", t_part.elapsed());
 
     // Prepend imported declarations so they are visible during type checking.
     // We insert them before the main module's declarations.
@@ -1805,6 +1814,7 @@ fn check_front_end_source(
     let mut source_map = SourceMap::default();
     let file_id = source_map.add_file(path.to_string_lossy().to_string(), source.to_string());
     resolve::reset_read_sources();
+    let _module_memo = resolve::ModuleMemo::begin();
     crate::stage_timer::start();
 
     // Lex (diagnostics-carrying; see check_file_with_options_full note).

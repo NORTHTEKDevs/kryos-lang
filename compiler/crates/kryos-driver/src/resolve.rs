@@ -405,6 +405,22 @@ pub fn reset_read_sources() {
     READ_SOURCES.with(|r| r.borrow_mut().clear());
     MISSING_SOURCES.with(|m| m.borrow_mut().clear());
     MODULE_LINES.with(|m| m.borrow_mut().clear());
+    MODULE_READS.with(|n| n.set(0));
+    MODULE_MEMO.with(|m| {
+        if let Some(m) = m.borrow_mut().as_mut() {
+            m.clear();
+        }
+    });
+}
+
+thread_local! {
+    static MODULE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many module files were read from disk since the last
+/// [`reset_read_sources`].
+pub fn module_reads() -> u64 {
+    MODULE_READS.with(|n| n.get())
 }
 
 thread_local! {
@@ -544,11 +560,43 @@ fn module_file_id(path: &Path) -> u32 {
 /// A warm `CompileSession`'s parsed modules: canonical path -> (the whole
 /// text, AST). An entry is reused only while the file's text is byte-for-byte
 /// the same (compared in full, never by a hash that could collide).
-pub type ParseCache = HashMap<PathBuf, (std::sync::Arc<str>, Module)>;
+pub type ParseCache = HashMap<PathBuf, (std::sync::Arc<str>, std::sync::Arc<Module>)>;
 
 thread_local! {
     static PARSE_CACHE: RefCell<Option<ParseCache>> = const { RefCell::new(None) };
     static MODULE_PARSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The modules this compile already read, by the path they were read at:
+    /// the import passes each walk the import graph, and every walk after the
+    /// first reuses the first read instead of reading and parsing again. Live
+    /// only inside a [`ModuleMemo`]; [`reset_read_sources`] empties it, so a
+    /// hit never skips recording a read for the current compile.
+    static MODULE_MEMO: RefCell<Option<HashMap<PathBuf, std::sync::Arc<Module>>>> = const { RefCell::new(None) };
+}
+
+/// One compile's module memo (see `MODULE_MEMO`): active from
+/// [`ModuleMemo::begin`] until the guard drops, also on a panic. Outside one,
+/// every import pass reads its modules from disk.
+pub struct ModuleMemo {
+    outer_active: bool,
+}
+
+impl ModuleMemo {
+    /// Start a memo for the compile that follows. A compile entered from
+    /// inside another gets its own; when it ends the outer compile's memo
+    /// comes back EMPTY, since the inner compile reset the read record the
+    /// outer memo's hits relied on.
+    #[must_use]
+    pub fn begin() -> Self {
+        let outer_active = MODULE_MEMO.with(|m| m.borrow_mut().replace(HashMap::new()).is_some());
+        ModuleMemo { outer_active }
+    }
+}
+
+impl Drop for ModuleMemo {
+    fn drop(&mut self) {
+        let restored = self.outer_active.then(HashMap::new);
+        MODULE_MEMO.with(|m| *m.borrow_mut() = restored);
+    }
 }
 
 /// Use `cache` for the module parses on this thread until [`take_parse_cache`].
@@ -565,20 +613,32 @@ pub fn take_parse_cache() -> (ParseCache, u64) {
 }
 
 /// Parse a module file and return its AST.
-fn parse_module_file(path: &Path) -> Result<(Module, kryos_errors::SourceMap), ResolveError> {
+fn parse_module_file(path: &Path) -> Result<std::sync::Arc<Module>, ResolveError> {
+    let memo = MODULE_MEMO.with(|m| m.borrow().as_ref().and_then(|m| m.get(path).cloned()));
+    if let Some(module) = memo {
+        return Ok(module);
+    }
+    let module = read_and_parse_module(path)?;
+    MODULE_MEMO.with(|m| {
+        if let Some(m) = m.borrow_mut().as_mut() {
+            m.insert(path.to_path_buf(), module.clone());
+        }
+    });
+    Ok(module)
+}
+
+fn read_and_parse_module(path: &Path) -> Result<std::sync::Arc<Module>, ResolveError> {
     let source = crate::read_source(path).map_err(|e| ResolveError::ReadError {
         path: path.to_path_buf(),
         error: e.to_string(),
     })?;
+    MODULE_READS.with(|n| n.set(n.get() + 1));
     let (key, _) = record_read_source(path, &source);
     // Every module gets its own file id in its source positions: the checker exports types to the
     // MIR keyed by span, and two modules lexed with one id shared spans (a user `let` took the type
     // of a stdlib `let` at the same offsets). The id is stable per path within a process.
     let file_id = module_file_id(path);
     record_module_lines(file_id, path, &source);
-
-    let mut source_map = kryos_errors::SourceMap::default();
-    source_map.add_file(path.to_string_lossy().to_string(), source.clone());
 
     let cached = PARSE_CACHE.with(|c| {
         c.borrow()
@@ -588,15 +648,15 @@ fn parse_module_file(path: &Path) -> Result<(Module, kryos_errors::SourceMap), R
             .map(|(_, m)| m.clone())
     });
     if let Some(module) = cached {
-        return Ok((module, source_map));
+        return Ok(module);
     }
 
     let tokens = Lexer::new(&source, file_id).tokenize();
 
-    let module = parse(tokens).map_err(|diags| ResolveError::ParseError {
+    let module = std::sync::Arc::new(parse(tokens).map_err(|diags| ResolveError::ParseError {
         path: path.to_path_buf(),
         diagnostics: diags,
-    })?;
+    })?);
     MODULE_PARSES.with(|n| n.set(n.get() + 1));
     PARSE_CACHE.with(|c| {
         if let Some(cache) = c.borrow_mut().as_mut() {
@@ -604,7 +664,7 @@ fn parse_module_file(path: &Path) -> Result<(Module, kryos_errors::SourceMap), R
         }
     });
 
-    Ok((module, source_map))
+    Ok(module)
 }
 
 /// Recursively resolve all imports for a module, returning the merged set of
@@ -988,7 +1048,7 @@ fn collect_selection_unions(
             }
         }
         if visited.insert(canonical) {
-            if let Ok((imported_module, _sm)) = parse_module_file(&module_path) {
+            if let Ok(imported_module) = parse_module_file(&module_path) {
                 collect_selection_unions(&imported_module, &module_path, visited, unions);
             }
         }
@@ -1004,7 +1064,7 @@ fn collect_selection_unions(
 pub fn user_modules_in_import_graph(
     module: &Module,
     importing_file: &Path,
-) -> Vec<(PathBuf, Module)> {
+) -> Vec<(PathBuf, std::sync::Arc<Module>)> {
     let stdlib = find_trusted_stdlib_dir(importing_file).map(|d| fs::canonicalize(&d).unwrap_or(d));
     let mut out = Vec::new();
     let mut visited = HashSet::new();
@@ -1023,7 +1083,7 @@ fn collect_user_modules(
     importing_file: &Path,
     stdlib: Option<&Path>,
     visited: &mut HashSet<PathBuf>,
-    out: &mut Vec<(PathBuf, Module)>,
+    out: &mut Vec<(PathBuf, std::sync::Arc<Module>)>,
 ) {
     for (import_path, _span) in extract_imports(module) {
         let Ok(module_path) = resolve_module_path(&import_path.segments, importing_file) else {
@@ -1036,7 +1096,7 @@ fn collect_user_modules(
         if stdlib.is_some_and(|s| canonical.starts_with(s)) {
             continue; // trusted, and it never imports user code
         }
-        let Ok((imported, _sm)) = parse_module_file(&module_path) else {
+        let Ok(imported) = parse_module_file(&module_path) else {
             continue;
         };
         collect_user_modules(&imported, &module_path, stdlib, visited, out);
@@ -1144,7 +1204,7 @@ fn resolve_imports_inner(
         });
 
         // Parse the imported module.
-        let (imported_module, _source_map) = match parse_module_file(&module_path) {
+        let imported_module = match parse_module_file(&module_path) {
             Ok(m) => m,
             Err(ResolveError::ParseError { diagnostics, .. }) => {
                 let mut diags = diagnostics;
@@ -1312,7 +1372,7 @@ fn resolve_imports_inner(
             };
 
         if effective_selected.is_none() {
-            for decl in imported_module.declarations {
+            for decl in imported_module.declarations.iter().cloned() {
                 // An imported module's `main` is an ENTRY POINT, not an
                 // export: pulling it in alongside the importer's own main
                 // produced "Duplicate definition of _kryos_main" (a runnable
@@ -1415,7 +1475,7 @@ fn resolve_imports_inner(
                 }
             }
 
-            for mut decl in imported_module.declarations {
+            for mut decl in imported_module.declarations.iter().cloned() {
                 let fn_name: Option<String> = match &decl {
                     Decl::Import { .. } => continue,
                     Decl::Function { name, .. } => Some(name.clone()),
