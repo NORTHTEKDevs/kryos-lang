@@ -21,6 +21,7 @@ pub mod references;
 pub mod semantic_tokens;
 pub mod server;
 pub mod signature_help;
+mod uri;
 pub mod workspace_symbols;
 
 pub use server::LspServer;

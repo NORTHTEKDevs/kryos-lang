@@ -4,6 +4,8 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+pub(crate) use crate::uri::{parse_uri_to_path, path_to_uri};
+
 /// Extract the word under the cursor at the given position.
 pub fn word_at_position(source: &str, line: u32, character: u32) -> Option<String> {
     let offset = line_col_to_offset(source, line, character);
@@ -129,51 +131,6 @@ fn collect_kry_files_recursive(dir: &Path, depth: u32, max_depth: u32, out: &mut
                 }
             }
         }
-    }
-}
-
-/// Convert a `file://` URI to a filesystem `PathBuf`.
-pub(crate) fn parse_uri_to_path(uri: &str) -> Option<PathBuf> {
-    let path_str = uri.strip_prefix("file:///")?;
-    // Percent-decode (`%20` spaces, VS Code's `c%3A` drive colons, UTF-8).
-    let decoded = percent_decode(path_str);
-    // On Windows the URI looks like file:///C:/foo, giving us "C:/foo" after stripping.
-    // On Unix it looks like file:///home/foo, giving us "home/foo" - prepend '/'.
-    #[cfg(not(target_os = "windows"))]
-    let decoded = format!("/{decoded}");
-    Some(PathBuf::from(decoded))
-}
-
-/// Decode `%XX` escapes as UTF-8 bytes; a malformed escape is kept as-is.
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let hex = |b: u8| (b as char).to_digit(16);
-        match (bytes[i], bytes.get(i + 1).copied().and_then(hex), bytes.get(i + 2).copied().and_then(hex)) {
-            (b'%', Some(h), Some(l)) => {
-                out.push((h * 16 + l) as u8);
-                i += 3;
-            }
-            (b, _, _) => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// Convert a filesystem path to a `file://` URI.
-pub(crate) fn path_to_uri(path: &Path) -> String {
-    let canonical = path.to_string_lossy().replace('\\', "/");
-    // On Windows, paths start with e.g. "C:/", so we get file:///C:/...
-    // On Unix, paths start with "/", so we get file:///...
-    if canonical.starts_with('/') {
-        format!("file://{canonical}")
-    } else {
-        format!("file:///{canonical}")
     }
 }
 

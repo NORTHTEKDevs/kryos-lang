@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use crate::uri::{parse_uri_to_path, path_to_uri};
+
 use crate::goto_def;
 
 /// Return `Location[]` for every reference to the identifier under the cursor.
@@ -204,23 +206,6 @@ fn collect_recursive(dir: &Path, depth: u32, max_depth: u32, out: &mut Vec<PathB
                 }
             }
         }
-    }
-}
-
-fn parse_uri_to_path(uri: &str) -> Option<PathBuf> {
-    let path_str = uri.strip_prefix("file:///")?;
-    let decoded = path_str.replace("%20", " ");
-    #[cfg(not(target_os = "windows"))]
-    let decoded = format!("/{decoded}");
-    Some(PathBuf::from(decoded))
-}
-
-fn path_to_uri(path: &Path) -> String {
-    let canonical = path.to_string_lossy().replace('\\', "/");
-    if canonical.starts_with('/') {
-        format!("file://{canonical}")
-    } else {
-        format!("file:///{canonical}")
     }
 }
 
