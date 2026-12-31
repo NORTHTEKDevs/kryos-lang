@@ -18413,3 +18413,5 @@ Next: P5 semantic manifest diffs (plan f311110c).
 - clippy -D warnings rc=0 (driver/cli/lsp); code-vibecode-lint 0 findings on 18 changed sources; final review (opus) 0 Critical, 1 Important fixed RED->GREEN, 9 minors deferred.
 - Results: warm check < 50ms on all fixtures; warm object compile on stdlib_heavy 105-115ms (misses the 100ms target). Ruling: per-function MIR cache DEFERRED (lowering is not per-function pure; unsafe to key by body+signature hash without changing semantics) -- unmet spec item, user decision.
 - v1.5 P1-P6 all milestone green. STOP for release verification; no tag/release/publish.
+
+- 2026-12-31 v1.5 ship pass on v1.5/phase1-ownership: 18 RustSec advisories cleared (rusqlite 0.44), clippy and fixtures-gate fixes, batch gate 42/42 green at b9862f95, CI 9/9, ship-checklist NOT_SHIPPABLE only on untagged HEAD (owner's step), production-certifier 8.9 CERTIFIED WITH NOTES. No tag, release or merge.

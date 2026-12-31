@@ -194,7 +194,12 @@ medians, ms):
 
 - **Warm compile-to-object now meets the target on every fixture**:
   57-64 ms for `stdlib_heavy`, down from 105-115 ms at P6, and 72-82 ms
-  for `multi_file`, against 146-157 ms cold.
+  for `multi_file`, against 146-157 ms cold. A single 21-rep re-run at
+  b9862f95 (after the per-thread registry fix and the dependency bumps)
+  gave warm object 43.28 ms for `stdlib_heavy` and 52.33 ms for
+  `multi_file` (cold 79.66 / 106.56 ms), with the same reuse counters as
+  the table above. Machine load differs between runs, so read this as
+  "still under target", not as a speed-up.
 - Codegen falls from 67 ms to 11 ms warm. What remains is building the
   Cranelift module, hashing each function's IR for its cache key, and
   emitting the object.

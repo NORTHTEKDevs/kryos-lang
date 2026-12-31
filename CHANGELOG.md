@@ -155,6 +155,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Security: `cargo audit` reported 18 RustSec advisories against
+  `compiler/Cargo.lock`, all present on `master` already. They are
+  cleared by updating the affected crates within their semver ranges
+  (`h2`, `rustls-webpki`, `quinn-proto`, `url`, `tokio`, `crossbeam-epoch`
+  and others) and by moving `rusqlite` from 0.31 to 0.44, whose bundled
+  SQLite carries the fix for its advisory. `cargo audit` now exits 0; the
+  one remaining warning is `rustls-pemfile` being unmaintained.
+- `cargo clippy --workspace -- -D warnings` failed on
+  `items_after_test_module` in `kryos-stdlib-native`'s `bindings.rs`. The
+  test module is now at the end of the file.
+- `tests/fixtures_tracked_gate.sh` reported the broker package's fixtures
+  as missing on Windows CI, because it resolved them from the repository
+  root instead of the package directory the gate script works in. A
+  fixture path is now accepted relative to the root or to any
+  `$ROOT/<dir>` the script names.
 - Two cold builds of the same file could produce different objects or
   diagnostics. Four sources were found: the declaration order of
   struct/enum drop helpers, the order of borrow stack slots, the tie-break
