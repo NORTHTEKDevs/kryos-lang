@@ -1890,6 +1890,11 @@ fn check_front_end_source(
 pub fn check_source(source: &str, file_name: &str) -> (Vec<Diagnostic>, SourceMap) {
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
 
+    // Start from no stdlib-trust marks, like every other entry point: a mark
+    // left by an earlier compile on this thread would exempt a same-named
+    // user function from the `any`-slot checks (SEC-3).
+    resolve::reset_import_origins();
+
     // Source map
     let mut source_map = SourceMap::default();
     let file_id = source_map.add_file(file_name.to_string(), source.to_string());

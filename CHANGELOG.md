@@ -165,6 +165,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   or dependency laid out under such a folder exempted its own raw-memory
   code. With no trusted location nothing is exempt; `KRYOS_STDLIB_DIR`
   still chooses where `use std::..` is read from.
+- Security: `kryos_driver::pipeline::check_source` (a public API) kept the
+  stdlib-trust marks of the previous compile on the same thread, so a user
+  function named like a stdlib function an earlier compile imported (for
+  example `unwrap`) skipped the `any`-slot checks. It now resets them first,
+  like every other entry point.
 - Security: `cargo audit` reported 18 RustSec advisories against
   `compiler/Cargo.lock`, all present on `master` already. They are
   cleared by updating the affected crates within their semver ranges
