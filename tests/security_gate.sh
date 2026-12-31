@@ -1143,6 +1143,37 @@ else
     tail -3 "$TMP/s2c" | sed 's/^/    /'; fail=1
 fi
 
+# v1.6 P0 (review M1): the same with a REAL copied binary, no simulation. A
+# kryos copied to a directory with no stdlib beside it and outside its
+# checkout trusts nothing: a planted stdlib/ above a project stays gated, and
+# the real stdlib read through KRYOS_STDLIB_DIR fails closed with a note that
+# names KRYOS_TRUSTED_STDLIB_DIR (re-review 4). The copy gets its own tree:
+# `<exe_dir>/../stdlib` is the distribution layout and IS trusted, so a copy
+# in a sibling of the planted folder would legitimately trust it.
+mkdir -p "$TMP/sec2_tool/bin"
+cp "$K" "$TMP/sec2_tool/bin/"
+KC="$TMP/sec2_tool/bin/$(basename "$K")"
+if env -u KRYOS_TRUSTED_STDLIB_DIR KRYOS_STDLIB_DIR="$TMP/sec2/stdlib" \
+    "$KC" check "$TMP/sec2/stdlib/proj/main.kry" >"$TMP/s2x" 2>&1; then
+    echo "  FAIL: a copied kryos trusted a stdlib/ folder above a project"
+    fail=1
+elif grep -q "str_to_ptr\` requires \`ffi\`" "$TMP/s2x"; then
+    echo "  ok   copied kryos: a stdlib/ folder above a project is not trusted"
+else
+    echo "  FAIL: copied-kryos SEC-2 case rejected, but not for the capability reason:"
+    tail -3 "$TMP/s2x" | sed 's/^/    /'; fail=1
+fi
+if env -u KRYOS_TRUSTED_STDLIB_DIR KRYOS_STDLIB_DIR="$(cd compiler/stdlib && pwd)" \
+    "$KC" check "$TMP/nocascade.kry" >"$TMP/s2y" 2>&1; then
+    echo "  FAIL: a copied kryos trusted the stdlib named only by KRYOS_STDLIB_DIR"
+    fail=1
+elif grep -q "KRYOS_TRUSTED_STDLIB_DIR=" "$TMP/s2y"; then
+    echo "  ok   copied kryos: an untrusted real stdlib fails closed and names KRYOS_TRUSTED_STDLIB_DIR"
+else
+    echo "  FAIL: copied kryos rejected the untrusted stdlib without naming KRYOS_TRUSTED_STDLIB_DIR:"
+    tail -3 "$TMP/s2y" | sed 's/^/    /'; fail=1
+fi
+
 # LEDGER root R2: a closure stored into a SLOT must widen the slot's row.
 #
 # The row layer typed an array / map literal by its FIRST element, bound a struct

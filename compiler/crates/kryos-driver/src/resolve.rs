@@ -36,6 +36,43 @@ pub fn trusted_stdlib_dir_canonical(importing_file: &Path) -> Option<PathBuf> {
     find_trusted_stdlib_dir(importing_file).and_then(|d| fs::canonicalize(d).ok())
 }
 
+/// A note for a raw-memory rejection in `module`, an imported file that
+/// sits in the stdlib `use std::` reads from while that stdlib is not the
+/// trusted one (a binary built with `CARGO_TARGET_DIR` outside the checkout,
+/// or copied away from it). The rejection stands; the note says how the
+/// person running the compiler trusts that directory on purpose. No note
+/// when the root file itself lies inside that directory: a project laid out
+/// under a `stdlib/` folder is never one to suggest trusting.
+pub fn untrusted_stdlib_note_for(module: &Path, root_file: &Path) -> Option<String> {
+    untrusted_stdlib_note(
+        module,
+        root_file,
+        find_stdlib_dir(root_file).as_deref(),
+        find_trusted_stdlib_dir(root_file).as_deref(),
+    )
+}
+
+fn untrusted_stdlib_note(
+    module: &Path,
+    root_file: &Path,
+    stdlib: Option<&Path>,
+    trusted: Option<&Path>,
+) -> Option<String> {
+    let stdlib = stdlib?;
+    if !is_within_trusted(module, stdlib)
+        || is_within_trusted(root_file, stdlib)
+        || trusted.is_some_and(|t| is_within_trusted(module, t))
+    {
+        return None;
+    }
+    let canonical = fs::canonicalize(stdlib).unwrap_or_else(|_| stdlib.to_path_buf());
+    let text = canonical.display().to_string();
+    let shown = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    Some(format!(
+        "`{shown}` is the stdlib `use std::` reads from, but it is not trusted with raw memory: this kryos binary has no `stdlib/` beside it and does not run from its source checkout. If this is your toolchain's stdlib, set {TRUSTED_STDLIB_ENV}={shown}"
+    ))
+}
+
 /// Locate the Kryos stdlib directory.
 ///
 /// Search order:
@@ -2433,7 +2470,7 @@ fn rename_idents_in_decl(d: &mut Decl, map: &HashMap<String, String>) {
 
 #[cfg(test)]
 mod trusted_stdlib_tests {
-    use super::{is_within_trusted, trusted_stdlib_dir};
+    use super::{is_within_trusted, trusted_stdlib_dir, untrusted_stdlib_note, TRUSTED_STDLIB_ENV};
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -2553,6 +2590,46 @@ mod trusted_stdlib_tests {
         let missing = r.join("nope");
         let got = trusted_stdlib_dir(Some(missing), Some(&exe), None);
         assert_eq!(got, None, "a set but missing trusted dir must not fall back to {}", exe_std.display());
+    }
+
+    /// A binary built or installed outside the checkout reads `use std::`
+    /// from a stdlib it does not trust: the rejection names the variable
+    /// that trusts it (re-review 4).
+    #[test]
+    fn an_untrusted_stdlib_module_gets_a_note_naming_the_variable() {
+        let r = root("note");
+        let std_dir = mkdirs(&r.join("stdlib"));
+        let module = std_dir.join("string.kry");
+        fs::write(&module, "").unwrap();
+        let main = mkdirs(&r.join("app")).join("main.kry");
+        fs::write(&main, "").unwrap();
+        let note = untrusted_stdlib_note(&module, &main, Some(&std_dir), None).expect("a note");
+        assert!(note.contains(TRUSTED_STDLIB_ENV), "{note}");
+        assert!(note.contains(&std_dir.display().to_string()), "{note}");
+        assert!(!note.contains(r"\\?\"), "no verbatim prefix in a path a person copies: {note}");
+    }
+
+    /// No note for a user module, for a trusted stdlib, or for a project
+    /// laid out INSIDE the stdlib folder: telling someone to trust a folder
+    /// their own project sits in would invite trusting a planted `stdlib/`.
+    #[test]
+    fn no_note_for_user_modules_or_a_trusted_stdlib() {
+        let r = root("nonote");
+        let std_dir = mkdirs(&r.join("stdlib"));
+        let module = std_dir.join("string.kry");
+        fs::write(&module, "").unwrap();
+        let main = mkdirs(&r.join("app")).join("main.kry");
+        fs::write(&main, "").unwrap();
+        let user = mkdirs(&r.join("proj")).join("peek.kry");
+        fs::write(&user, "").unwrap();
+        let planted_main = mkdirs(&std_dir.join("proj")).join("main.kry");
+        fs::write(&planted_main, "").unwrap();
+        let planted_peek = std_dir.join("proj").join("peek.kry");
+        fs::write(&planted_peek, "").unwrap();
+        assert_eq!(untrusted_stdlib_note(&user, &main, Some(&std_dir), None), None);
+        assert_eq!(untrusted_stdlib_note(&module, &main, Some(&std_dir), Some(&std_dir)), None);
+        assert_eq!(untrusted_stdlib_note(&module, &main, None, None), None);
+        assert_eq!(untrusted_stdlib_note(&planted_peek, &planted_main, Some(&std_dir), None), None);
     }
 }
 

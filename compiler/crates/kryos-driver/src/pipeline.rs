@@ -36,6 +36,7 @@ use crate::resolve;
 fn raw_memory_diags(module: &kryos_ast::Module, path: &Path) -> Vec<Diagnostic> {
     let mut diags = kryos_capabilities::check_raw_memory_direct(module);
     for (module_path, imported) in resolve::user_modules_in_import_graph(module, path) {
+        let stdlib_note = resolve::untrusted_stdlib_note_for(&module_path, path);
         for d in kryos_capabilities::check_raw_memory_direct(&imported) {
             let mut moved = Diagnostic::error(format!(
                 "{} -- in imported module `{}`",
@@ -44,6 +45,7 @@ fn raw_memory_diags(module: &kryos_ast::Module, path: &Path) -> Vec<Diagnostic> 
             ));
             moved.code = d.code;
             moved.notes = d.notes;
+            moved.notes.extend(stdlib_note.clone());
             diags.push(moved);
         }
     }
