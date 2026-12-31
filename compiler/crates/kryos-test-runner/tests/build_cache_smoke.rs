@@ -30,22 +30,28 @@ fn kryos_binary() -> PathBuf {
     panic!("kryos binary not found. Build with `cargo build --release -p kryos-cli` first.");
 }
 
-/// Count `.bin` entries in the cache root. Used as a coarse proxy for
-/// cache population.
+/// Count `.bin` entries under the cache root's `build/` directory,
+/// including its versioned subdirectories (`build/v<N>/`). Used as a
+/// coarse proxy for cache population.
 fn count_bin_entries(cache_root: &std::path::Path) -> usize {
-    let build_dir = cache_root.join("build");
-    let Ok(it) = fs::read_dir(&build_dir) else {
-        return 0;
-    };
-    it.filter_map(Result::ok)
-        .filter(|e| {
-            e.path()
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(|s| s == "bin")
-                .unwrap_or(false)
-        })
-        .count()
+    fn walk(dir: &std::path::Path) -> usize {
+        let Ok(it) = fs::read_dir(dir) else {
+            return 0;
+        };
+        it.filter_map(Result::ok)
+            .map(|e| {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p)
+                } else if p.extension().and_then(|s| s.to_str()) == Some("bin") {
+                    1
+                } else {
+                    0
+                }
+            })
+            .sum()
+    }
+    walk(&cache_root.join("build"))
 }
 
 #[test]
