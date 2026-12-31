@@ -1,0 +1,48 @@
+// Leak row (v1.6 P0 B1): from tests/known_failures/v15_kept_closure_leak.kry.
+// A closure passed through a function-typed parameter (`op`) to a function
+// that stores it behind its own retain (`put`) kept the caller's reference:
+// lowering treated every argument of a call through a function value as
+// escaping and removed the caller's drop. Arc live grew by one per call.
+// The same through a function-typed struct field (`ops.store(..)`): the
+// field load was typed `fn() -> i64`, so no slot type said "borrowed".
+fn put(reg: [fn() -> str], g: fn() -> str) {
+    reg[0] = g
+}
+
+struct Ops {
+    store: fn([fn() -> str], fn() -> str),
+}
+
+fn apply2(op: fn([fn() -> str], fn() -> str), a: [fn() -> str], g: fn() -> str) {
+    op(a, g)
+}
+
+fn safe() -> str {
+    return "safe"
+}
+
+fn run(i: i64) -> i64 {
+    let fns = [safe]
+    apply2(put, fns, safe)
+    let tag = "t" + to_string(i % 7)
+    apply2(put, fns, || tag + "!")
+    let ops = Ops { store: put }
+    let n = len(fns[0]())
+    ops.store(fns, || tag + "?!")
+    return n + len(fns[0]())
+}
+
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut i = 0
+    let mut tot = 0
+    while i < iters {
+        tot = tot + run(i)
+        i = i + 1
+    }
+    println(tot)
+}

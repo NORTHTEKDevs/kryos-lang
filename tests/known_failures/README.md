@@ -27,14 +27,14 @@ None. `swv_map_alias.kry` (1.4.0) was moved out in 1.4.1: a map shared by
 way." and "Map values are not covered by the copy rule."), now pinned by
 `tests/zero_holes/swv_map_alias_shared.kry`.
 
-## Leaks (1 open)
+## Leaks (0 open)
 
-`v15_kept_closure_leak.kry` (found by the v1.5 ownership sweep): a closure
-passed through a function-typed parameter to a function that stores it keeps
-one reference the caller never releases. Lowering removes the caller's drop
-on purpose (a leak, never a dangling closure) until every escape route takes
-its own reference; the ownership verifier skips such locals
-(`MirAttributes.kept_fn_locals`).
+`v15_kept_closure_leak.kry` (found by the v1.5 ownership sweep: a closure
+passed through a function-typed parameter to a function that stores it kept
+one reference the caller never released) is fixed in v1.6 P0 B1. A call
+through a function value now borrows an argument whose slot type no function
+lets escape, in the callee's escape analysis as on the caller's side. It is
+now the ownership-matrix row `lk_closure_kept_through_fn_param`.
 
 `leak_tensor_set_slot.kry` (found by the v1.5 ownership verifier: every
 `std::tensor` `tensor_set` / `tensor_scale` call leaked the 1-element array

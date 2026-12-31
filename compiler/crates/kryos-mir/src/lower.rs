@@ -4775,8 +4775,26 @@ fn keep_closures_passed_to_escaping_params(functions: &mut [MirFunction]) {
     // (fn, param index) -> escapes. Seed every fn-typed param as
     // non-escaping, then mark escapes until nothing changes.
     let mut escaping: HashSet<(String, usize)> = HashSet::new();
+    // The parameter types some function lets escape (see `escaping_tys`
+    // below). v1.6 B1: a call through a function value borrows an argument
+    // whose slot type no function lets escape, here as on the caller side;
+    // treating every such argument as escaping kept the caller's reference
+    // (`apply2(put, fns, g)` with `op(a, g)` leaked `g` on every call).
+    let escaping_tys_of = |escaping: &HashSet<(String, usize)>| -> Vec<MirType> {
+        functions
+            .iter()
+            .flat_map(|f| {
+                f.params
+                    .iter()
+                    .enumerate()
+                    .filter(|(pi, _)| escaping.contains(&(f.name.clone(), *pi)))
+                    .map(|(_, p)| p.ty.clone())
+            })
+            .collect()
+    };
     loop {
         let mut changed = false;
+        let esc_tys = escaping_tys_of(&escaping);
         for f in functions.iter() {
             for (pi, p) in f.params.iter().enumerate() {
                 if !takes_fn(f, pi) || escaping.contains(&(f.name.clone(), pi)) {
@@ -4881,11 +4899,18 @@ fn keep_closures_passed_to_escaping_params(functions: &mut [MirFunction]) {
                             // handler releases it), so it borrows `g`.
                             Instruction::ActorSend { .. } => {}
                             Instruction::Assign { value: RValue::CallIndirect { callee, args }, .. } => {
-                                if args.iter().any(is_id) {
+                                let slots = match callee {
+                                    Operand::Local(c) => match f.locals.iter().find(|l| l.id == *c).map(|l| &l.ty) {
+                                        Some(MirType::Function { params, .. }) => params.as_slice(),
+                                        _ => &[],
+                                    },
+                                    _ => &[],
+                                };
+                                let borrowed = |ai: usize| slots.get(ai).is_some_and(|t| is_fn(t) && !esc_tys.contains(t));
+                                if args.iter().enumerate().any(|(ai, a)| is_id(a) && !borrowed(ai)) {
                                     escapes = true;
                                     break 'scan;
                                 }
-                                let _ = callee;
                             }
                             Instruction::Assign { value: RValue::Call { func, args }, .. } => {
                                 for (ai, a) in args.iter().enumerate() {
@@ -30075,12 +30100,13 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
             // Check if this is a Function-typed struct field being called
             // (e.g. `t.transform(5)` where `transform: fn(i64) -> i64`).
             if let Some(ref tn) = type_name {
-                let is_fn_field = ctx
+                let fn_field_ty = ctx
                     .struct_defs
                     .get(tn.as_str())
                     .and_then(|fields| fields.iter().find(|(n, _)| n == method))
-                    .map(|(_, ty)| matches!(ty, MirType::Function { .. }))
-                    .unwrap_or(false);
+                    .map(|(_, ty)| ty.clone())
+                    .filter(|ty| matches!(ty, MirType::Function { .. }));
+                let is_fn_field = fn_field_ty.is_some();
                 // 1.4.1 round 11: a closure in an actor's STATE (`self.f(i)` in
                 // a handler) is read with the state load an actor field read
                 // uses; a struct field read of the erased actor handle was
@@ -30097,11 +30123,15 @@ fn lower_expr_to_rvalue(ctx: &mut LoweringContext, expr: &ast::Expr) -> RValue {
                 }
                 if is_fn_field {
                     let obj_val = lower_expr_to_operand(ctx, object);
-                    // Load the closure (Function) from the struct field.
-                    let fn_ptr_temp = ctx.alloc_temp(MirType::Function {
+                    // Load the closure (Function) from the struct field, with
+                    // the field's own type: the escape analysis reads the
+                    // slot types of a call through a function value, and a
+                    // placeholder `fn() -> i64` made every argument escape
+                    // (v1.6 B1: `ops.store(fns, g)` leaked `g`'s env).
+                    let fn_ptr_temp = ctx.alloc_temp(fn_field_ty.clone().unwrap_or(MirType::Function {
                         params: vec![],
                         ret: Box::new(MirType::I64),
-                    });
+                    }));
                     ctx.emit(Instruction::Assign {
                         dest: fn_ptr_temp,
                         value: RValue::Field {

@@ -2,7 +2,7 @@
 # memdiff_selftest.sh -- proves tests/fuzz/run_memdiff.py can tell each
 # verdict apart, so a green memory-diff sweep means something:
 #   balanced.kry                       -> ok            (all legs, nothing alive)
-#   known_failures/v15_kept_closure_leak.kry -> leak-uniform (one arc kept on every leg)
+#   memdiff_fixtures/leak_uniform.kry  -> leak-uniform (one raw block kept on every leg)
 #   balanced.kry with the JIT stats stripped -> nostats
 #   a program that does not type-check -> gen-broken
 #   memdiff_fixtures/double_free.kry   -> overfree      (a real raw double free)
@@ -22,7 +22,7 @@ expect() { # name expected-verdict env-assignment file [driver args...]
 W4="--legs jit,cl,ll,wasm"
 printf 'fn main() {\n    let x: i64 = "no"\n}\n' > "$tmp/broken.kry"
 expect balanced     ok           ""                               "$D/memdiff_fixtures/balanced.kry"
-expect kept-closure leak-uniform ""                               "$ROOT/tests/known_failures/v15_kept_closure_leak.kry"
+expect leak         leak-uniform ""                               "$D/memdiff_fixtures/leak_uniform.kry"
 expect no-stats     nostats      "MEMDIFF_TEST_STRIP_STATS=jit"   "$D/memdiff_fixtures/balanced.kry"
 expect gen-broken   gen-broken   ""                               "$tmp/broken.kry"
 # A real raw double free (alloc + free_bytes twice): FREE_DIAG reports it and

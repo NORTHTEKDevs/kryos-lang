@@ -1,0 +1,12 @@
+// A deliberate leak, for tests/fuzz/memdiff_selftest.sh only: one raw
+// `alloc` block never freed. run_memdiff.py must call this `leak-uniform`
+// (every leg agrees, one raw block alive at exit). It replaced
+// tests/known_failures/v15_kept_closure_leak.kry, fixed in v1.6 P0 B1.
+// (The heap string makes the runtime print its [memstats] line, which the
+// driver requires.)
+@capabilities(ffi)
+fn main() {
+    let p = alloc(64)
+    let msg = "kept " + to_string(p > 0)
+    println(msg)
+}
