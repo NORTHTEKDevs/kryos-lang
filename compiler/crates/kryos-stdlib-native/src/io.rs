@@ -11,8 +11,14 @@ use std::sync::Mutex;
 
 static FD_TABLE: Mutex<Option<FdTable>> = Mutex::new(None);
 
+/// An open file and whether its close must sync it to the device first.
+struct OpenFile {
+    file: File,
+    durable: bool,
+}
+
 struct FdTable {
-    map: HashMap<i64, File>,
+    map: HashMap<i64, OpenFile>,
     next_fd: i64,
 }
 
@@ -25,18 +31,18 @@ impl FdTable {
         }
     }
 
-    fn insert(&mut self, file: File) -> i64 {
+    fn insert(&mut self, file: File, durable: bool) -> i64 {
         let fd = self.next_fd;
         self.next_fd += 1;
-        self.map.insert(fd, file);
+        self.map.insert(fd, OpenFile { file, durable });
         fd
     }
 
     fn get_mut(&mut self, fd: i64) -> Option<&mut File> {
-        self.map.get_mut(&fd)
+        self.map.get_mut(&fd).map(|o| &mut o.file)
     }
 
-    fn remove(&mut self, fd: i64) -> Option<File> {
+    fn remove(&mut self, fd: i64) -> Option<OpenFile> {
         self.map.remove(&fd)
     }
 }
@@ -52,7 +58,8 @@ where
 
 /// Opens a file at the given path.
 ///
-/// `mode`: 0 = read, 1 = write (create/truncate), 2 = append.
+/// `mode`: 0 = read, 1 = write (create/truncate), 2 = append, 3 = durable
+/// append (like 2, and [`kryos_file_close`] syncs the data to the device).
 /// Returns a file descriptor (>= 3) on success, or -1 on error.
 #[no_mangle]
 pub extern "C" fn kryos_file_open(path_ptr: *const u8, path_len: usize, mode: u8) -> i64 {
@@ -69,12 +76,12 @@ pub extern "C" fn kryos_file_open(path_ptr: *const u8, path_len: usize, mode: u8
             .create(true)
             .truncate(true)
             .open(path),
-        2 => OpenOptions::new().create(true).append(true).open(path),
+        2 | 3 => OpenOptions::new().create(true).append(true).open(path),
         _ => return -1,
     };
 
     match file {
-        Ok(f) => with_fd_table(|table| table.insert(f)),
+        Ok(f) => with_fd_table(|table| table.insert(f, mode == 3)),
         Err(_) => -1,
     }
 }
@@ -117,10 +124,16 @@ pub extern "C" fn kryos_file_write(fd: i64, data: *const u8, data_len: usize) ->
 
 /// Closes the file descriptor.
 ///
-/// Returns 0 on success, -1 if the fd was not found.
+/// Returns 0 on success, -1 if the fd was not found or a durable (mode 3)
+/// file's data could not be synced to the device.
 #[no_mangle]
 pub extern "C" fn kryos_file_close(fd: i64) -> i32 {
-    with_fd_table(|table| if table.remove(fd).is_some() { 0 } else { -1 })
+    // Sync outside the table lock: an fsync can take milliseconds.
+    let Some(open) = with_fd_table(|table| table.remove(fd)) else { return -1 };
+    if open.durable && open.file.sync_data().is_err() {
+        return -1;
+    }
+    0
 }
 
 /// Writes `len` bytes from `data` to stdout.

@@ -33,8 +33,10 @@ against a pinned public key.
   `delegated`, `requested`, `effective`, `tool` and `reason`.
 - **Write-ahead audit.** The record of a decision is appended before the
   decision takes effect; a dispatch handler runs only after its record has
-  been appended and the file has the expected size (there is no fsync: a
-  power loss can still lose the last records). If the record cannot be
+  been appended, synced to the device (`std::fs::append_file_sync`, an
+  fsync of the data on every record) and the file has the expected size, so
+  a power loss after a decision took effect cannot lose its record. If the
+  record cannot be
   written, the decision comes back refused (`DispatchError.AuditFailed`) and
   the returned broker refuses everything after it (the failure is sticky in
   that value). Before each append the broker checks the file is exactly the

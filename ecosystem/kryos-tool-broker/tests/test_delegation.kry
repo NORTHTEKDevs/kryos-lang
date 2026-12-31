@@ -29,7 +29,12 @@ fn fresh_log(name: str) -> str {
     if len(dir) == 0 {
         dir = "/tmp"
     }
-    let path = dir + "/kryos-broker-test-" + name + ".log"
+    // A per-run tag (the gate exports its PID), so two runs never share a log.
+    let mut tag = env_get("KRYOS_BROKER_TEST_TAG")
+    if len(tag) == 0 {
+        tag = to_string(time_millis())
+    }
+    let path = dir + "/kryos-broker-test-" + tag + "-" + name + ".log"
     if file_exists(path) == 1 {
         remove_file(path)
     }

@@ -190,6 +190,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   function named like a builtin is reported by its own name, never the
   internal `__kry_shadow_` one. An actor declared without `pub` is no
   longer listed as public API.
+- The tool broker (`ecosystem/kryos-tool-broker`) now syncs each audit
+  record to the device before the decision takes effect, so a power loss
+  can no longer lose the record of a decision that ran. It appends with the
+  new `std::fs::append_file_sync(path, data) -> i64` (0 when written and
+  synced, -1 otherwise; it never throws), backed by a durable append mode
+  (3) of the native `kryos_file_open`. The package's tests name their logs
+  with a per-run tag (`KRYOS_BROKER_TEST_TAG`, the gate's PID), so
+  concurrent runs no longer share or delete each other's logs.
 - Security: `cargo audit` reported 18 RustSec advisories against
   `compiler/Cargo.lock`, all present on `master` already. They are
   cleared by updating the affected crates within their semver ranges

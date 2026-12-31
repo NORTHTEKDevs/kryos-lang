@@ -187,6 +187,26 @@ append_file("/var/log/app.log", "started\n")
 
 ---
 
+### append_file_sync
+
+`append_file_sync(path: str, data: str) -> i64`
+
+Append `data` to `path` and sync it to the device (fsync of the data) before returning, for a log that must survive a power loss. Creates the file if it does not exist (not its directory). Returns `0` when everything was written and synced, `-1` otherwise; it never throws. Needs `fs:write`. Each call costs a device sync, so use it for records that matter (an audit log), not for bulk output.
+
+**Example:**
+```kryos
+use std::fs::{append_file_sync}
+
+@capabilities(fs:write)
+fn main() {
+    if append_file_sync("audit.log", "decision 1\n") != 0 {
+        println("audit record was not written")
+    }
+}
+```
+
+---
+
 ### remove_file
 
 `remove_file(path: str) -> bool`

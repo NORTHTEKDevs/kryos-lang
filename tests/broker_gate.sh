@@ -17,7 +17,11 @@ K="${KRYOS:-$ROOT/compiler/target/release/kryos.exe}"
 export KRYOS_STDLIB_DIR="${KRYOS_STDLIB_DIR:-$ROOT/compiler/stdlib}"
 PKG="$ROOT/ecosystem/kryos-tool-broker"
 T="$(mktemp -d)"
-trap 'rm -rf "$T"' EXIT
+# The package tests name their logs with this tag, so concurrent runs never
+# share (or delete) each other's logs; clean ours up on exit.
+export KRYOS_BROKER_TEST_TAG="gate$$"
+LOGDIR="${TEMP:-${TMPDIR:-/tmp}}"
+trap 'rm -rf "$T"; rm -f "$LOGDIR"/kryos-broker-test-gate$$-*.log' EXIT
 fail=0
 bad() { echo "broker-gate: FAIL -- $1"; fail=1; }
 

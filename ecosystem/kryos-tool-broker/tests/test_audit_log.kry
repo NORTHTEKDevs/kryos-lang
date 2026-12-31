@@ -6,7 +6,7 @@
 // ============================================================
 
 use std::result::{Result, Ok, Err}
-use std::fs::{remove_file}
+use std::fs::{remove_file, append_file_sync}
 use caps
 use delegation
 use audit_log
@@ -17,6 +17,7 @@ fn read_tool(s: str) -> str {
     return "read(" + s + ")"
 }
 
+// A per-run tag (the gate exports its PID), so two runs never share a log.
 @capabilities(process, fs:read, fs:write)
 fn fresh_log(name: str) -> str {
     let mut dir = env_get("TEMP")
@@ -26,7 +27,11 @@ fn fresh_log(name: str) -> str {
     if len(dir) == 0 {
         dir = "/tmp"
     }
-    let path = dir + "/kryos-broker-test-" + name + ".log"
+    let mut tag = env_get("KRYOS_BROKER_TEST_TAG")
+    if len(tag) == 0 {
+        tag = to_string(time_millis())
+    }
+    let path = dir + "/kryos-broker-test-" + tag + "-" + name + ".log"
     if file_exists(path) == 1 {
         remove_file(path)
     }
@@ -455,6 +460,19 @@ fn test_identities_revocations_and_tools_survive_a_reopen() {
     assert(rep.ok && rep.unsigned_tail == 0, "the continued log verifies: " + join(rep.errors, "; "))
 }
 
+@test
+@capabilities(process, fs:read, fs:write)
+fn test_records_are_appended_durably() {
+    // The broker appends each record with std::fs::append_file_sync, which
+    // syncs the data to the device before it returns 0.
+    let path = fresh_log("durable")
+    assert(append_file_sync(path, "a\n") == 0, "first durable append")
+    assert(append_file_sync(path, "b\n") == 0, "second durable append")
+    assert(file_read(path) == "a\nb\n", "both records landed in order")
+    let missing = path + ".d/broker.log"
+    assert(append_file_sync(missing, "c\n") == -1, "a missing directory is a -1, never a throw")
+}
+
 @capabilities(process, fs:read, fs:write, crypto)
 fn main() {
     test_every_decision_is_one_structured_record()
@@ -485,5 +503,7 @@ fn main() {
     println("PASS test_the_signing_key_never_prints")
     test_identities_revocations_and_tools_survive_a_reopen()
     println("PASS test_identities_revocations_and_tools_survive_a_reopen")
-    println("14/14 audit log tests passed")
+    test_records_are_appended_durably()
+    println("PASS test_records_are_appended_durably")
+    println("15/15 audit log tests passed")
 }

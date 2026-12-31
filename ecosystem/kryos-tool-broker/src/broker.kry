@@ -38,6 +38,7 @@
 // ============================================================
 
 use std::result::{Result, Ok, Err}
+use std::fs::{append_file_sync}
 use caps
 use delegation
 use audit_log
@@ -148,7 +149,8 @@ struct AppendResult {
 }
 
 // Append one sealed record line. Checks the file is exactly as this broker
-// left it, writes, and checks the write landed whole.
+// left it, writes and syncs the record to the device, and checks the write
+// landed whole.
 @capabilities(fs:read, fs:write)
 fn append_record(b: ToolBroker, line: str) -> AppendResult {
     if b.failed {
@@ -163,7 +165,7 @@ fn append_record(b: ToolBroker, line: str) -> AppendResult {
             + " bytes, found " + to_string(before) + ")"
         return AppendResult { broker: fail_broker(b, why), ok: false, error: why }
     }
-    let rc = append_file(b.log_path, line + "\n")
+    let rc = append_file_sync(b.log_path, line + "\n")
     let after = file_size(b.log_path)
     if rc != 0 || after != b.size + len(line) + 1 {
         let why = "audit record could not be written (append rc " + to_string(rc) + ")"
