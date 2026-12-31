@@ -110,11 +110,17 @@ impl State {
     /// is known on every incoming path follows only its own edge (a `try`
     /// that stores `Err` and then switches on it never takes the `Ok` edge).
     fn note_tags(&mut self, inst: &Instruction) {
+        // Any write forgets what was known about the local, not only an
+        // `Assign` (`Receive`, `ActorStateLoad`, `AddrOf`, ...: v1.6 B4).
+        let (defs, _) = crate::liveness::inst_defs_uses(inst);
+        for d in defs {
+            let d = d.0;
+            self.tags.remove(&d);
+            self.tag_of.remove(&d);
+            self.tag_of.retain(|_, e| *e != d);
+        }
         let Instruction::Assign { dest, value } = inst else { return };
         let d = dest.0;
-        self.tags.remove(&d);
-        self.tag_of.remove(&d);
-        self.tag_of.retain(|_, e| *e != d);
         match value {
             RValue::EnumVariant { variant_idx, .. } => {
                 self.tags.insert(d, i64::from(*variant_idx));
@@ -705,6 +711,17 @@ mod tests {
     #[test]
     fn switch_on_a_known_tag_still_walks_its_own_edge() {
         assert_eq!(rules(&known_tag_switch(1)), vec!["double-drop"]);
+    }
+
+    /// v1.6 B3 (phase1 review M3): a write that is not an `Assign` (here a
+    /// channel `Receive` into the enum local) forgets the known variant, so
+    /// the `0` edge is walked and its double drop reported.
+    #[test]
+    fn a_receive_into_the_enum_local_forgets_its_tag() {
+        let mut f = known_tag_switch(0);
+        f.locals.push(local(3, MirType::I64));
+        f.blocks[0].instructions.insert(3, Instruction::Receive { dest: l(1), channel: l(3) });
+        assert_eq!(rules(&f), vec!["double-drop"]);
     }
 
     /// `_2 = _1.s` with `_1: P`: the read holds a reference of its own.
