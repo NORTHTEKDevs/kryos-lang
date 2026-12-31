@@ -393,7 +393,7 @@ mod tests {
         let name = CacheKey::new("fn main() {}", &ctx()).as_filename();
         let (src, ctx_part) = name.split_once('-').expect("src-ctx");
         assert!(is_hex(src, 64) && is_hex(ctx_part, 64), "not 256-bit: {name}");
-        let framed = format!("12\0fn main() {{}}");
+        let framed = "12\0fn main() {}";
         assert_eq!(src, kryos_package::sha256::sha256_hex(framed.as_bytes()));
     }
 

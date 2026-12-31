@@ -31,7 +31,7 @@ fn mir_config(path: &Path) -> BuildConfig {
 const USER_UNWRAP: &str = "fn unwrap(a: any) -> any {\n    return a\n}\n\nfn main() {\n    let x = unwrap(\"hi\")\n    println(to_string(x))\n}\n";
 
 fn has_e0110(diags: &[kryos_errors::Diagnostic]) -> bool {
-    diags.iter().any(|d| d.code.as_ref().is_some_and(|c| c.to_string() == "E0110"))
+    diags.iter().any(|d| d.code.as_ref().is_some_and(|c| c == "E0110"))
 }
 
 #[test]
