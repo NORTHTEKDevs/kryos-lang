@@ -1451,6 +1451,7 @@ dependencies = [
  "kryos-package",
  "kryos-parser",
  "kryos-types",
+ "ring",
  "serde",
  "toml",
 ]

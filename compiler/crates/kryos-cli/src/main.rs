@@ -83,7 +83,11 @@ enum Commands {
         /// again. The key covers the source, every module file read, target,
         /// mode, output type and compiler version. The cache lives under
         /// `$KRYOS_CACHE_DIR` (or `$XDG_CACHE_HOME/kryos`,
-        /// `$HOME/.cache/kryos`). Disable with --no-cache.
+        /// `$HOME/.cache/kryos`). Each entry carries an HMAC tag under a
+        /// per-user key kept in the config dir (`$KRYOS_CACHE_KEY_FILE`, or
+        /// `kryos/cache.key` under `$XDG_CONFIG_HOME`, `%APPDATA%` or
+        /// `$HOME/.config`); an entry that does not verify is a miss and is
+        /// deleted. Disable with --no-cache.
         #[arg(long)]
         cache: bool,
 

@@ -51,6 +51,16 @@
 //! Entries live in `build/v<SCHEMA_VERSION>/`, so an entry any older format
 //! wrote is never read.
 //!
+//! # Entry integrity
+//!
+//! Every `.bin` is `<32-byte tag><artifact>`, the tag an HMAC-SHA256 over
+//! the entry's name and the artifact under a per-user key. Whoever can write
+//! the cache dir (a shared `KRYOS_CACHE_DIR`, another local account) still
+//! cannot plant an artifact: an entry whose tag does not verify is a miss and
+//! is deleted. The key is 32 random bytes in the user's CONFIG dir (see
+//! `key_path_from`), never the cache dir, created owner-only on first use.
+//! With no usable key nothing is stored and nothing is served.
+//!
 //! # Failure semantics
 //!
 //! All cache operations are best-effort. Any I/O error is silently swallowed
@@ -60,11 +70,17 @@
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use ring::hmac;
 
 // 2: the B8 fix (keyed on the capability mode too).
 // 3: SEC-5, SHA-256 keys and a per-version entry directory.
-const SCHEMA_VERSION: u32 = 3;
+// 4: v1.6 P0, every entry carries an HMAC tag under a per-user key.
+const SCHEMA_VERSION: u32 = 4;
+
+const KEY_LEN: usize = 32;
+const TAG_LEN: usize = 32;
 
 /// Build-time inputs that together identify a unique cache entry.
 #[derive(Debug, Clone)]
@@ -133,7 +149,21 @@ pub fn lookup(key: &CacheKey) -> Option<Vec<u8>> {
     if !bin_path.is_file() || !meta_path.is_file() {
         return None;
     }
-    fs::read(&bin_path).ok()
+    let mac_key = existing_key()?;
+    let mut bytes = fs::read(&bin_path).ok()?;
+    let verified = bytes.len() >= TAG_LEN && {
+        let (tag, payload) = bytes.split_at(TAG_LEN);
+        hmac::verify(&mac_key, &tagged_message(&stem, payload), tag).is_ok()
+    };
+    if !verified {
+        // Not written by this user's toolchain (or damaged): never served,
+        // and removed so it is not read again.
+        let _ = fs::remove_file(&bin_path);
+        let _ = fs::remove_file(&meta_path);
+        return None;
+    }
+    bytes.drain(..TAG_LEN);
+    Some(bytes)
 }
 
 /// Store `bytes` under `key` along with a small metadata file. Errors are
@@ -143,19 +173,97 @@ pub fn store(key: &CacheKey, bytes: &[u8], ctx: &CacheContext) {
     let Some(root) = entry_dir() else {
         return;
     };
+    let Some(mac_key) = key_for_store() else {
+        return;
+    };
     if fs::create_dir_all(&root).is_err() {
         return;
     }
     let stem = key.as_filename();
     let bin_path = root.join(format!("{stem}.bin"));
     let meta_path = root.join(format!("{stem}.meta"));
+    let tag = hmac::sign(&mac_key, &tagged_message(&stem, bytes));
+    let mut entry = Vec::with_capacity(TAG_LEN + bytes.len());
+    entry.extend_from_slice(tag.as_ref());
+    entry.extend_from_slice(bytes);
     // Write artifact first; only write meta on success so a half-populated
     // entry is treated as a miss.
-    if fs::write(&bin_path, bytes).is_err() {
+    if fs::write(&bin_path, entry).is_err() {
         return;
     }
     let meta = format!("{} {}", bytes.len(), ctx.fingerprint());
     let _ = fs::write(&meta_path, meta);
+}
+
+/// What the tag covers: the entry's name, framed, then the artifact, so an
+/// entry copied to another key's name does not verify.
+fn tagged_message(stem: &str, payload: &[u8]) -> Vec<u8> {
+    let mut m = format!("{}\0{stem}", stem.len()).into_bytes();
+    m.extend_from_slice(payload);
+    m
+}
+
+/// Where the per-user integrity key lives: `KRYOS_CACHE_KEY_FILE`, else the
+/// user's config dir (`$XDG_CONFIG_HOME/kryos`, `%APPDATA%\kryos`,
+/// `$HOME/.config/kryos`). Never the cache dir: whoever can write that is
+/// exactly who the key keeps out.
+fn key_path_from(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    if let Some(explicit) = var("KRYOS_CACHE_KEY_FILE") {
+        return Some(PathBuf::from(explicit));
+    }
+    let dir = var("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| var("APPDATA").map(PathBuf::from))
+        .or_else(|| var("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(dir.join("kryos").join("cache.key"))
+}
+
+fn key_path() -> Option<PathBuf> {
+    key_path_from(|k| env::var(k).ok())
+}
+
+/// The key, if one exists and is well formed (exactly `KEY_LEN` bytes).
+fn existing_key() -> Option<hmac::Key> {
+    read_key(&key_path()?)
+}
+
+fn read_key(path: &Path) -> Option<hmac::Key> {
+    let bytes = fs::read(path).ok()?;
+    (bytes.len() == KEY_LEN).then(|| hmac::Key::new(hmac::HMAC_SHA256, &bytes))
+}
+
+/// The key for a store: the existing one, or a new random key when there
+/// is no key file yet. A key file that exists but is malformed is left
+/// alone and caching stays off.
+fn key_for_store() -> Option<hmac::Key> {
+    let path = key_path()?;
+    if path.exists() {
+        return read_key(&path);
+    }
+    let mut fresh = [0u8; KEY_LEN];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut fresh).ok()?;
+    fs::create_dir_all(path.parent()?).ok()?;
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    write_owner_only(&tmp, &fresh).ok()?;
+    // Another process may have created the key meanwhile: keep theirs.
+    if path.exists() || fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    read_key(&path)
+}
+
+fn write_owner_only(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
 }
 
 /// Best-effort: wipe everything in the cache directory. Intended for the
@@ -310,15 +418,9 @@ mod tests {
 
     #[test]
     fn roundtrip_via_tmpdir() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        // Point the cache at a fresh temp dir so we don't trample the
-        // user's real cache.
-        let tmp = std::env::temp_dir().join(format!(
-            "kryos-cache-test-roundtrip-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&tmp);
-        std::env::set_var("KRYOS_CACHE_DIR", &tmp);
+        let _guard = lock();
+        // A fresh temp cache and key so we don't trample the user's real ones.
+        let (tmp, key_file) = isolated("roundtrip");
 
         let key = CacheKey::new("fn main() { 42 }", &ctx());
         assert!(lookup(&key).is_none(), "fresh cache should miss");
@@ -333,44 +435,27 @@ mod tests {
         let other = CacheKey::new("fn main() { 43 }", &ctx());
         assert!(lookup(&other).is_none());
 
-        // Cleanup.
-        std::env::remove_var("KRYOS_CACHE_DIR");
-        let _ = fs::remove_dir_all(&tmp);
+        release(&tmp, &key_file);
     }
 
     #[test]
     fn missing_meta_is_a_miss() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        let tmp = std::env::temp_dir().join(format!(
-            "kryos-cache-test-meta-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&tmp);
-        std::env::set_var("KRYOS_CACHE_DIR", &tmp);
+        let _guard = lock();
+        let (tmp, key_file) = isolated("meta");
 
-        // entry_dir() is <KRYOS_CACHE_DIR>/build/v<N>, so write directly there.
+        // A properly tagged artifact with no .meta beside it is still a miss.
         let key = CacheKey::new("x", &ctx());
-        let bin_dir = tmp.join("build").join(format!("v{SCHEMA_VERSION}"));
-        fs::create_dir_all(&bin_dir).unwrap();
-        let bin_path = bin_dir.join(format!("{}.bin", key.as_filename()));
-        fs::write(&bin_path, b"orphan").unwrap();
-
-        // No .meta file - should be treated as miss.
+        store(&key, b"orphan", &ctx());
+        fs::remove_file(bin_path(&tmp, &key).with_extension("meta")).unwrap();
         assert!(lookup(&key).is_none());
 
-        std::env::remove_var("KRYOS_CACHE_DIR");
-        let _ = fs::remove_dir_all(&tmp);
+        release(&tmp, &key_file);
     }
 
     #[test]
     fn purge_clears_cache() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        let tmp = std::env::temp_dir().join(format!(
-            "kryos-cache-test-purge-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&tmp);
-        std::env::set_var("KRYOS_CACHE_DIR", &tmp);
+        let _guard = lock();
+        let (tmp, key_file) = isolated("purge");
 
         let key = CacheKey::new("fn x() {}", &ctx());
         store(&key, b"bytes", &ctx());
@@ -379,8 +464,12 @@ mod tests {
         purge_all().unwrap();
         assert!(lookup(&key).is_none());
 
-        std::env::remove_var("KRYOS_CACHE_DIR");
-        let _ = fs::remove_dir_all(&tmp);
+        release(&tmp, &key_file);
+    }
+
+    /// One failing env test must not poison the lock for the rest.
+    fn lock() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn is_hex(s: &str, n: usize) -> bool {
@@ -401,10 +490,8 @@ mod tests {
     /// so every entry an older format wrote is ignored, never read.
     #[test]
     fn entries_live_under_the_format_version_dir() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        let tmp = std::env::temp_dir().join(format!("kryos-cache-test-ver-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        std::env::set_var("KRYOS_CACHE_DIR", &tmp);
+        let _guard = lock();
+        let (tmp, key_file) = isolated("ver");
 
         let key = CacheKey::new("fn v() {}", &ctx());
         store(&key, b"bytes", &ctx());
@@ -418,8 +505,7 @@ mod tests {
         fs::write(tmp.join("build").join(format!("{}.meta", other.as_filename())), b"3 old").unwrap();
         assert!(lookup(&other).is_none());
 
-        std::env::remove_var("KRYOS_CACHE_DIR");
-        let _ = fs::remove_dir_all(&tmp);
+        release(&tmp, &key_file);
     }
 
     /// Security review C1: with no per-user cache location there is no
@@ -431,5 +517,113 @@ mod tests {
         assert_eq!(cache_root_from(|_| None), None);
         let home = cache_root_from(|k| (k == "HOME").then(|| "/h".to_string()));
         assert_eq!(home, Some(PathBuf::from("/h").join(".cache").join("kryos").join("build")));
+    }
+
+    /// A temp cache dir and a temp key file outside it, both set in the env.
+    fn isolated(name: &str) -> (PathBuf, PathBuf) {
+        let tmp = std::env::temp_dir().join(format!("kryos-cache-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let key = std::env::temp_dir().join(format!("kryos-cache-key-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&key);
+        fs::create_dir_all(&key).unwrap();
+        let key_file = key.join("cache.key");
+        std::env::set_var("KRYOS_CACHE_DIR", &tmp);
+        std::env::set_var("KRYOS_CACHE_KEY_FILE", &key_file);
+        (tmp, key_file)
+    }
+
+    fn release(tmp: &Path, key_file: &Path) {
+        std::env::remove_var("KRYOS_CACHE_DIR");
+        std::env::remove_var("KRYOS_CACHE_KEY_FILE");
+        let _ = fs::remove_dir_all(tmp);
+        let _ = fs::remove_dir_all(key_file.parent().unwrap());
+    }
+
+    fn bin_path(tmp: &std::path::Path, key: &CacheKey) -> PathBuf {
+        tmp.join("build").join(format!("v{SCHEMA_VERSION}")).join(format!("{}.bin", key.as_filename()))
+    }
+
+    /// Security audit C1: anyone who can write the cache dir must not be
+    /// able to plant an artifact. A changed entry is a miss and is removed.
+    #[test]
+    fn a_tampered_entry_is_a_miss_and_is_removed() {
+        let _guard = lock();
+        let (tmp, key_file) = isolated("tamper");
+        let key = CacheKey::new("fn t() {}", &ctx());
+        store(&key, b"GOOD ARTIFACT", &ctx());
+        assert_eq!(lookup(&key).as_deref(), Some(&b"GOOD ARTIFACT"[..]));
+
+        let path = bin_path(&tmp, &key);
+        let mut bytes = fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        fs::write(&path, &bytes).unwrap();
+        assert!(lookup(&key).is_none(), "a tampered entry was served");
+        assert!(!path.exists(), "a tampered entry was left behind");
+
+        // A planted entry written as plain bytes (the old format) is a miss too.
+        fs::write(&path, b"EVIL ARTIFACT").unwrap();
+        assert!(lookup(&key).is_none(), "a planted untagged entry was served");
+        release(&tmp, &key_file);
+    }
+
+    /// An entry tagged under another key (another user's) is a miss, and
+    /// so is an entry copied to another key's name.
+    #[test]
+    fn an_entry_from_another_key_or_name_is_a_miss() {
+        let _guard = lock();
+        let (tmp, key_file) = isolated("otherkey");
+        let k1 = CacheKey::new("fn a() {}", &ctx());
+        let k2 = CacheKey::new("fn b() {}", &ctx());
+        store(&k1, b"A", &ctx());
+        fs::copy(bin_path(&tmp, &k1), bin_path(&tmp, &k2)).unwrap();
+        let meta = |k: &CacheKey| bin_path(&tmp, k).with_extension("meta");
+        fs::copy(meta(&k1), meta(&k2)).unwrap();
+        assert!(lookup(&k2).is_none(), "an entry renamed to another key was served");
+
+        fs::write(&key_file, [7u8; 32]).unwrap();
+        assert!(lookup(&k1).is_none(), "an entry tagged under another key was served");
+        release(&tmp, &key_file);
+    }
+
+    /// No usable key: nothing is stored and nothing is served.
+    #[test]
+    fn an_unusable_key_means_no_cache() {
+        let _guard = lock();
+        let (tmp, key_file) = isolated("badkey");
+        fs::write(&key_file, b"short").unwrap();
+        let key = CacheKey::new("fn k() {}", &ctx());
+        store(&key, b"bytes", &ctx());
+        assert!(!bin_path(&tmp, &key).exists(), "stored without a usable key");
+        assert!(lookup(&key).is_none());
+        assert_eq!(fs::read(&key_file).unwrap(), b"short", "an existing key file is never overwritten");
+        release(&tmp, &key_file);
+    }
+
+    /// The key is created on first use: 32 bytes, owner-only on Unix.
+    #[test]
+    fn the_key_is_created_on_first_store() {
+        let _guard = lock();
+        let (tmp, key_file) = isolated("newkey");
+        let key = CacheKey::new("fn n() {}", &ctx());
+        store(&key, b"bytes", &ctx());
+        assert_eq!(fs::read(&key_file).unwrap().len(), 32);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&key_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "key file mode {mode:o}");
+        }
+        assert_eq!(lookup(&key).as_deref(), Some(&b"bytes"[..]));
+        release(&tmp, &key_file);
+    }
+
+    #[test]
+    fn the_key_lives_in_the_config_dir_not_the_cache_dir() {
+        let xdg = key_path_from(|k| (k == "XDG_CONFIG_HOME").then(|| "/c".to_string()));
+        assert_eq!(xdg, Some(PathBuf::from("/c").join("kryos").join("cache.key")));
+        let home = key_path_from(|k| (k == "HOME").then(|| "/h".to_string()));
+        assert_eq!(home, Some(PathBuf::from("/h").join(".config").join("kryos").join("cache.key")));
+        assert_eq!(key_path_from(|_| None), None);
     }
 }

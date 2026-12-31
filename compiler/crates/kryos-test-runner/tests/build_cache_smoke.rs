@@ -85,6 +85,7 @@ fn build_cache_roundtrip_with_cli() {
         .arg("-o")
         .arg(&exe_path)
         .env("KRYOS_CACHE_DIR", &cache_root)
+        .env("KRYOS_CACHE_KEY_FILE", work.join("cache.key"))
         .current_dir(&project)
         .output()
         .expect("run kryos build (cold)");
@@ -121,6 +122,7 @@ fn build_cache_roundtrip_with_cli() {
         .arg("-o")
         .arg(&exe_path)
         .env("KRYOS_CACHE_DIR", &cache_root)
+        .env("KRYOS_CACHE_KEY_FILE", work.join("cache.key"))
         .current_dir(&project)
         .output()
         .expect("run kryos build (warm)");
@@ -156,6 +158,7 @@ fn build_cache_roundtrip_with_cli() {
         .arg("-o")
         .arg(&exe_path)
         .env("KRYOS_CACHE_DIR", &cache_root)
+        .env("KRYOS_CACHE_KEY_FILE", work.join("cache.key"))
         .current_dir(&project)
         .output()
         .expect("run kryos build (edit)");
@@ -188,6 +191,7 @@ fn build_cache_roundtrip_with_cli() {
         .arg("-o")
         .arg(&exe_path)
         .env("KRYOS_CACHE_DIR", &cache_root)
+        .env("KRYOS_CACHE_KEY_FILE", work.join("cache.key"))
         .current_dir(&project)
         .output()
         .expect("run kryos build (no-cache)");
