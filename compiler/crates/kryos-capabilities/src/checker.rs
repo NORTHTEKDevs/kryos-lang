@@ -476,14 +476,22 @@ const INIT_ENTRY: &str = "<init>";
 /// A gated call site inside one reported declaration: the builtin, extern or
 /// qualified path it names (or a trusted function that exercises authority),
 /// the capabilities that call demands, and its first argument when that is a
-/// string literal (`env_get("AWS_SECRET_ACCESS_KEY")`).
+/// string literal (`env_get("AWS_SECRET_ACCESS_KEY")`). When that argument is
+/// not a literal, `arg_span` locates it so a manifest can record (and a diff
+/// compare) its source text; a raw pointer cast (`as *T`) records its operand
+/// there.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sink {
     pub callee: String,
     pub caps: CapabilitySet,
     pub arg: Option<String>,
+    pub arg_span: Option<Span>,
     pub span: Span,
 }
+
+/// The entry a gated call no reported declaration's range holds is reported
+/// under, so a manifest never drops a sink.
+pub const MODULE_ENTRY: &str = "<module>";
 
 /// One entry of [`file_capability_report`]: a declaration's name (as
 /// [`effective_capabilities_in_file`] spells it), whether it carries
@@ -512,6 +520,7 @@ struct SinkSite {
     callee: String,
     kind: SinkKind,
     arg: Option<String>,
+    arg_span: Option<Span>,
     span: Span,
 }
 
@@ -519,6 +528,14 @@ fn literal_first_arg(args: &[Expr]) -> Option<String> {
     match args.first() {
         Some(Expr::StringLiteral { value, .. }) => Some(value.clone()),
         _ => None,
+    }
+}
+
+/// The span of a first argument that is not a string literal.
+fn non_literal_first_arg_span(args: &[Expr]) -> Option<Span> {
+    match args.first() {
+        Some(Expr::StringLiteral { .. }) | None => None,
+        Some(e) => Some(e.span()),
     }
 }
 
@@ -723,6 +740,7 @@ pub fn file_capability_report(
     // The walk can visit a call more than once (the fixpoint, a body both as
     // a declaration and as `<init>`): one sink per call site.
     let mut seen: HashSet<(u32, u32, u32, String)> = HashSet::new();
+    let mut module_sinks: Vec<Sink> = Vec::new();
     for site in &checker.sink_sites {
         if site.span.file_id != file_id {
             continue;
@@ -755,21 +773,38 @@ pub fn file_capability_report(
                     .min()
                     .unwrap_or(u32::MAX)
             });
-        let Some((report, _)) = owner else { continue };
         let span = site.span;
         if !seen.insert((span.file_id, span.start, span.end, site.callee.clone())) {
             continue;
         }
-        report.sinks.push(Sink {
-            callee: site.callee.clone(),
+        // A program function named like a builtin is renamed before checking;
+        // the program calls it by its own name.
+        let sink = Sink {
+            callee: site.callee.replace(kryos_errors::SHADOW_PREFIX, ""),
             caps,
             arg: site.arg.clone(),
+            arg_span: site.arg_span,
             span,
-        });
+        };
+        match owner {
+            Some((report, _)) => report.sinks.push(sink),
+            // No declaration holds the call: keep it under the module, never
+            // drop it (a security review tool fails closed).
+            None => module_sinks.push(sink),
+        }
+    }
+    if !module_sinks.is_empty() {
+        let caps = module_sinks
+            .iter()
+            .fold(CapabilitySet::empty(), |acc, s| acc.union(&s.caps));
+        let mut r = entry(MODULE_ENTRY.to_string(), false, caps);
+        r.sinks = module_sinks;
+        entries.push((r, Vec::new()));
     }
     let mut out: Vec<FnReport> = entries
         .into_iter()
         .map(|(mut r, _)| {
+            r.name = r.name.replace(kryos_errors::SHADOW_PREFIX, "");
             r.sinks.sort_by_key(|s| (s.span.start, s.span.end));
             r
         })
@@ -8852,6 +8887,19 @@ impl CapabilityChecker {
                 // gets a raw pointer (no stdlib function or builtin returns one),
                 // and `unsafe { *p }` / `unsafe { *p = v }` then read and write
                 // any address. The cast is the authority: `ffi` in user code.
+                if type_expr_has_pointer(ty) {
+                    // A manifest lists it like any gated call, gate or not:
+                    // a review tool never hides a raw-memory entry point.
+                    let mut gated = CapabilitySet::empty();
+                    gated.insert(Capability::Ffi);
+                    self.sink_sites.push(SinkSite {
+                        callee: "as *T".to_string(),
+                        kind: SinkKind::Gated(gated),
+                        arg: None,
+                        arg_span: Some(expr.span()),
+                        span: *span,
+                    });
+                }
                 if crate::model::raw_memory_gated()
                     && type_expr_has_pointer(ty)
                     && (self.strict_mode() || self.has_annotated_scope())
@@ -8939,6 +8987,7 @@ impl CapabilityChecker {
                 callee: segments.join("::"),
                 kind: SinkKind::Gated(gated),
                 arg: literal_first_arg(args),
+                arg_span: non_literal_first_arg_span(args),
                 span: call_span,
             });
             if let Some(caps) = self.current_caps() {
@@ -9102,6 +9151,7 @@ impl CapabilityChecker {
             callee: name.to_string(),
             kind,
             arg: literal_first_arg(call_args),
+            arg_span: non_literal_first_arg_span(call_args),
             span: call_span,
         });
     }

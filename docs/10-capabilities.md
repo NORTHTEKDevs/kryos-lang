@@ -879,12 +879,17 @@ An inferred manifest also lists each function's sinks and the file's public
 API. A sink is a gated call site: a capability-gated builtin, an extern, or a
 function declared in another file (the stdlib, a dependency, another module of
 the program) that exercises authority. A function used as a value (passed,
-stored, bound to a `let`) is a sink too, recorded as `name (as value)`. Each
-sink records its callee, the capabilities it needs, its first argument when
-that is a string literal, and its line and column. The public API maps each
-`pub` name to its signature. The manifest covers every `@cfg` profile (debug
-and release, for Linux, Windows and macOS), so a release-only or OS-only
-function is listed with its sinks whatever the host. It is marked
+stored, bound to a `let`) is a sink too, recorded as `name (as value)`, and
+so is a raw pointer cast, recorded as `as *T` (it needs `ffi`). Each sink
+records its callee, the capabilities it needs, its first argument when that
+is a string literal (`arg`) or else that argument's source text (`arg_expr`,
+whitespace runs collapsed; for a cast, its operand), and its line and column.
+A gated call outside every declaration is listed under `<module>`. The public
+API maps each `pub` name to its signature. The manifest covers every `@cfg`
+profile (debug and release, for Linux, Windows and macOS), so a release-only
+or OS-only function is listed with its sinks whatever the host. A file that
+fails the inferred capability check in any profile that type-checks gets no
+manifest (the command exits non-zero). It is marked
 `"inferred": true`, and a directory manifest records each file's path relative
 to the scanned directory. `kryos manifest-diff` reports three things:
 

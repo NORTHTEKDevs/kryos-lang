@@ -346,3 +346,40 @@ fn directory_manifests_of_two_checkouts_compare_by_relative_path() {
     assert_eq!(code, 0, "{out}{err}");
     assert!(out.contains("No capability changes."), "{out}");
 }
+
+fn sink_expr(callee: &str, requires: &[&str], expr: &str, line: u32) -> serde_json::Value {
+    let mut s = sink(callee, requires, None, line);
+    s["arg_expr"] = serde_json::json!(expr);
+    s
+}
+
+/// A dynamic sink argument that changes (same callee, same line) is a
+/// CHANGED sink and fails the diff: the sink now reaches different data.
+#[test]
+fn changed_dynamic_sink_argument_exits_1() {
+    let mk = |expr: &str| {
+        single(
+            serde_json::json!({ "k": { "capabilities": ["process"], "annotated": false,
+                "sinks": [sink_expr("env_get", &["process"], expr, 3)] } }),
+            serde_json::json!({}),
+        )
+    };
+    let (out, err, code) = diff("dynchg", mk("home_key()"), mk("secret_key()"), &[]);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(out.contains("CHANGED"), "{out}");
+    assert!(out.contains("home_key()") && out.contains("secret_key()"), "{out}");
+    assert!(out.contains("FAIL"), "{out}");
+}
+
+/// The same dynamic expression on both sides is not a change.
+#[test]
+fn unchanged_dynamic_sink_argument_is_clean() {
+    let m = single(
+        serde_json::json!({ "k": { "capabilities": ["process"], "annotated": false,
+            "sinks": [sink_expr("env_get", &["process"], "home_key()", 3)] } }),
+        serde_json::json!({}),
+    );
+    let (out, err, code) = diff("dynsame", m.clone(), m, &[]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("No sink changes."), "{out}");
+}

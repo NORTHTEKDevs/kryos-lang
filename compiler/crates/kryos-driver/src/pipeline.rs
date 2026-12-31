@@ -1656,6 +1656,9 @@ pub struct SinkEntry {
     pub callee: String,
     pub caps: Vec<String>,
     pub arg: Option<String>,
+    /// A non-literal first argument's source text, whitespace runs collapsed
+    /// (a raw pointer cast's operand), so a diff sees the sink reach new data.
+    pub arg_expr: Option<String>,
     pub line: u32,
     pub col: u32,
 }
@@ -1678,17 +1681,23 @@ pub struct FileReportEntry {
 /// profile is analysed (debug and release, for each target OS) and the
 /// results are merged per name: caps and sinks are the union, `annotated` is
 /// true when any profile annotates it. The host's debug profile must check; a
-/// profile that does not type-check cannot be built, so it is skipped.
+/// profile that does not type-check cannot be built, so it is skipped. A
+/// profile that type-checks but fails the (inferred) capability check fails
+/// the report: a security review tool never describes code it would reject.
 pub fn inferred_file_report(path: &Path) -> Result<Vec<FileReportEntry>, Vec<Diagnostic>> {
     let host = kryos_ast::CfgContext::for_host(false);
-    let mut merged = file_report_for(path, &host)?;
+    let mut merged = file_report_for(path, &host).map_err(|(_, d)| d)?;
     for os in ["linux", "windows", "macos"] {
         for release in [false, true] {
             if os == host.target_os && release == host.release {
                 continue;
             }
             let ctx = kryos_ast::CfgContext { target_os: os.to_string(), release };
-            let Ok(entries) = file_report_for(path, &ctx) else { continue };
+            let entries = match file_report_for(path, &ctx) {
+                Ok(entries) => entries,
+                Err((ReportFailure::Capabilities, d)) => return Err(d),
+                Err((ReportFailure::FrontEnd, _)) => continue,
+            };
             for e in entries {
                 match merged.iter_mut().find(|m| m.name == e.name) {
                     Some(m) => {
@@ -1700,7 +1709,11 @@ pub fn inferred_file_report(path: &Path) -> Result<Vec<FileReportEntry>, Vec<Dia
                         }
                         for s in e.sinks {
                             let same = |t: &SinkEntry| {
-                                t.callee == s.callee && t.arg == s.arg && t.line == s.line && t.col == s.col
+                                t.callee == s.callee
+                                    && t.arg == s.arg
+                                    && t.arg_expr == s.arg_expr
+                                    && t.line == s.line
+                                    && t.col == s.col
                             };
                             if !m.sinks.iter().any(same) {
                                 m.sinks.push(s);
@@ -1719,15 +1732,36 @@ pub fn inferred_file_report(path: &Path) -> Result<Vec<FileReportEntry>, Vec<Dia
     Ok(merged)
 }
 
+/// Why [`file_report_for`] produced no report for a profile.
+enum ReportFailure {
+    /// Did not resolve, parse or type-check.
+    FrontEnd,
+    /// Type-checked, but the inferred capability check rejects it.
+    Capabilities,
+}
+
 /// [`inferred_file_report`] for one `@cfg` profile.
 fn file_report_for(
     path: &Path,
     cfg: &kryos_ast::CfgContext,
-) -> Result<Vec<FileReportEntry>, Vec<Diagnostic>> {
-    let (module, _receivers, diagnostics, sm) = check_front_end_cfg(path, cfg).map_err(|(d, _)| d)?;
+) -> Result<Vec<FileReportEntry>, (ReportFailure, Vec<Diagnostic>)> {
+    let (module, receivers, diagnostics, sm) =
+        check_front_end_cfg(path, cfg).map_err(|(d, _)| (ReportFailure::FrontEnd, d))?;
     if diagnostics.iter().any(|d| d.is_error()) {
-        return Err(diagnostics);
+        return Err((ReportFailure::FrontEnd, diagnostics));
     }
+    let cap_diags = check_capabilities_qualified(&module, &receivers, CapabilityMode::Inferred);
+    let ceiling = crate::ceilings::dependency_ceiling_diags(&module, &receivers, path, &cap_diags);
+    let rejected: Vec<Diagnostic> = cap_diags.into_iter().chain(ceiling).filter(|d| d.is_error()).collect();
+    if !rejected.is_empty() {
+        return Err((ReportFailure::Capabilities, rejected));
+    }
+    // A non-literal argument's text, whitespace runs collapsed.
+    let source_text = |span: kryos_errors::Span| {
+        let file = sm.get_file(span.file_id)?;
+        let text = file.source.get(span.start as usize..span.end as usize)?;
+        Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
+    };
     let sorted = |caps: &kryos_capabilities::CapabilitySet| {
         let mut names: Vec<String> = caps.iter().map(|c| c.to_string()).collect();
         names.sort();
@@ -1747,6 +1781,7 @@ fn file_report_for(
                         callee: s.callee.clone(),
                         caps: sorted(&s.caps),
                         arg: s.arg.clone(),
+                        arg_expr: s.arg_span.and_then(source_text),
                         line,
                         col,
                     }

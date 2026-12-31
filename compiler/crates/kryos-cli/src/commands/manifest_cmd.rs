@@ -36,8 +36,33 @@ struct SinkJson {
     requires: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     arg: Option<String>,
+    /// A non-literal first argument's source text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arg_expr: Option<String>,
     line: u32,
     col: u32,
+}
+
+/// Names of the actors declared without `pub`. The AST does not keep an
+/// actor's visibility (the parser consumes `pub` before the `actor` keyword
+/// its span starts at), so read it from the token before that keyword.
+fn private_actors(module: &kryos_ast::Module, tokens: &[kryos_lexer::Token]) -> Vec<String> {
+    use kryos_lexer::TokenKind;
+    let mut out = Vec::new();
+    for decl in &module.declarations {
+        let Decl::Actor { name, span, .. } = decl else { continue };
+        // Visibility unknown: keep it listed, so a review still sees changes.
+        let Some(at) = tokens.iter().position(|t| t.span.start == span.start) else { continue };
+        let is_pub = tokens[..at]
+            .iter()
+            .rev()
+            .find(|t| !matches!(t.kind, TokenKind::Newline | TokenKind::DocComment))
+            .is_some_and(|t| t.kind == TokenKind::Pub);
+        if !is_pub {
+            out.push(name.clone());
+        }
+    }
+    out
 }
 
 #[derive(Serialize)]
@@ -91,9 +116,11 @@ struct FileResult {
 /// signatures inlined so a change to any of them shows; `pub` impl methods are
 /// keyed `Target::method`.
 fn public_api(src: &str) -> BTreeMap<String, String> {
-    let Ok(module) = kryos_parser::parse(kryos_lexer::Lexer::new(src, 0).tokenize()) else {
+    let tokens = kryos_lexer::Lexer::new(src, 0).tokenize();
+    let Ok(module) = kryos_parser::parse(tokens.clone()) else {
         return BTreeMap::new();
     };
+    let private = private_actors(&module, &tokens);
     let render = |item: &kryos_doc::DocItem| {
         let members: Vec<String> = item
             .fields
@@ -110,7 +137,7 @@ fn public_api(src: &str) -> BTreeMap<String, String> {
     };
     let mut out = BTreeMap::new();
     for item in kryos_doc::extract_docs_from_module(&module, src) {
-        if item.public {
+        if item.public && !private.contains(&item.name) {
             out.insert(item.name.clone(), render(&item));
         }
     }
@@ -286,7 +313,14 @@ fn scan_file_inferred(path: &Path) -> Result<FileResult, String> {
         let sinks = e
             .sinks
             .into_iter()
-            .map(|s| SinkJson { callee: s.callee, requires: s.caps, arg: s.arg, line: s.line, col: s.col })
+            .map(|s| SinkJson {
+                callee: s.callee,
+                requires: s.caps,
+                arg: s.arg,
+                arg_expr: s.arg_expr,
+                line: s.line,
+                col: s.col,
+            })
             .collect();
         functions.insert(e.name, FnData {
             entry: FnEntry { capabilities, annotated: e.annotated, sinks },

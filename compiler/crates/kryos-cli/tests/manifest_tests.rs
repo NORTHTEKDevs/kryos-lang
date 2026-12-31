@@ -366,3 +366,56 @@ fn manifest_inferred_is_marked_so_diff_can_refuse_mixed_modes() {
     let json: serde_json::Value = serde_json::from_str(&stdout).expect("json");
     assert_eq!(json["inferred"], true, "directory manifest: {json}");
 }
+
+// --- v1.5 pre-release: manifest-diff fails closed ---------------------------
+
+/// Write `body` to a fresh temp file named `name`; returns its path.
+fn temp_kry(tag: &str, name: &str, body: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("kryos_manifest_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join(name);
+    std::fs::write(&p, body).unwrap();
+    p.to_str().unwrap().to_string()
+}
+
+/// (d) A file `kryos check` rejects for its capabilities has no inferred
+/// manifest: an unannotated `main` reading the environment.
+#[test]
+fn manifest_inferred_fails_on_a_capability_error() {
+    let f = temp_kry("capfail", "main.kry", "fn main() {\n    println(env_get(\"HOME\"))\n}\n");
+    let (stdout, stderr, code) = run_full(&["manifest", "--caps", "--inferred", &f]);
+    assert_ne!(code, 0, "manifest of a file that fails the capability check: {stdout}");
+    assert!(stderr.contains("does not check"), "{stderr}");
+}
+
+/// (f) Only `pub` actors are public API.
+#[test]
+fn manifest_inferred_public_map_skips_non_pub_actors() {
+    let body = concat!(
+        "actor Hidden {\n    n: i64\n\n    fn ping(self) {\n        println(\"p\")\n    }\n}\n\n",
+        "pub /* exported */ actor Shown {\n    n: i64\n\n    fn ping(self) {\n        println(\"p\")\n    }\n}\n\n",
+        "fn main() {\n}\n",
+    );
+    let f = temp_kry("actors", "main.kry", body);
+    let (stdout, stderr, code) = run_full(&["manifest", "--caps", "--inferred", &f]);
+    assert_eq!(code, 0, "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    assert!(json["public"].get("Hidden").is_none(), "non-pub actor in the public map: {json}");
+    assert!(json["public"].get("Shown").is_some(), "pub actor missing: {json}");
+}
+
+/// (c) A non-literal first argument is recorded as its normalized source
+/// text, so a changed dynamic argument shows in a diff.
+#[test]
+fn manifest_inferred_records_non_literal_argument_text() {
+    let body = "fn key() -> str {\n    return \"HOME\"\n}\n\n@capabilities(process)\nfn main() {\n    println(env_get(  key( ) ))\n}\n";
+    let f = temp_kry("argexpr", "main.kry", body);
+    let (stdout, stderr, code) = run_full(&["manifest", "--caps", "--inferred", &f]);
+    assert_eq!(code, 0, "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    let s = &json["functions"]["main"]["sinks"][0];
+    assert_eq!(s["callee"], "env_get", "{json}");
+    assert!(s.get("arg").is_none(), "{json}");
+    assert_eq!(s["arg_expr"], "key( )", "{json}");
+}

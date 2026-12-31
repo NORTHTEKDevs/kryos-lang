@@ -178,6 +178,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   in a per-format directory (`build/v3/`), so every entry an older version
   wrote is ignored. The warm in-memory parse and lowering caches compare the
   full text and state and never used a hash.
+- Security: `kryos manifest --inferred` and `kryos manifest-diff` failed
+  open in six ways, now closed. A raw pointer cast (`n as *u8`) is listed
+  as an `ffi` sink (callee `as *T`). A gated call no declaration's range
+  holds is kept under a `<module>` entry instead of being dropped. A
+  non-literal first argument is recorded as its source text (`arg_expr`,
+  whitespace runs collapsed), and when a call keeps its callee but that
+  text changes, the diff reports the sink CHANGED and fails. A file that
+  fails the inferred capability check (in any build profile that
+  type-checks) gets no manifest: the command exits non-zero. A program
+  function named like a builtin is reported by its own name, never the
+  internal `__kry_shadow_` one. An actor declared without `pub` is no
+  longer listed as public API.
 - Security: `cargo audit` reported 18 RustSec advisories against
   `compiler/Cargo.lock`, all present on `master` already. They are
   cleared by updating the affected crates within their semver ranges

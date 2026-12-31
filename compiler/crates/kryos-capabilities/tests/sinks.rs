@@ -135,3 +135,49 @@ fn another_files_function_used_as_a_value_is_a_sink() {
     }
     assert_eq!(sinks_of(&r, "pure_value"), vec![], "a value without authority is not a sink");
 }
+
+// --- v1.5 pre-release: manifest-diff fails closed ---------------------------
+
+/// (a) `n as *u8` is how user code gets a readable and writable address:
+/// the cast is the authority, so it is a sink requiring `ffi`.
+#[test]
+fn raw_pointer_cast_is_a_sink() {
+    let r = report("@capabilities(ffi)\nfn k(n: i64) -> i64 {\n    let p = n as *u8\n    return 0\n}\n");
+    let s = sinks_of(&r, "k");
+    assert!(s.iter().any(|(callee, caps, _)| callee == "as *T" && caps == &["ffi".to_string()]), "{s:?}");
+    let site = r.iter().find(|f| f.name == "k").unwrap().sinks.iter().find(|s| s.callee == "as *T").unwrap();
+    assert!(site.arg_span.is_some(), "the cast expression's text is recorded");
+}
+
+/// (b) A gated call no reported declaration's range holds (as code a macro
+/// or derive expands can be) is kept under a module-level owner, not dropped.
+#[test]
+fn a_sink_outside_every_declaration_is_kept() {
+    let src = "fn k() -> str {\n    return env_get(\"HOME\")\n}\n";
+    let mut module = kryos_parser::parse(Lexer::new(src, 0).tokenize()).expect("parses");
+    if let kryos_ast::Decl::Function { span, .. } = &mut module.declarations[0] {
+        span.end = span.start + 2; // the body's call now lies outside it
+    }
+    let r = file_capability_report(&module, CapabilityMode::Inferred, 0);
+    assert_eq!(sinks_of(&r, "<module>"), vec![sink("env_get", &["process"], Some("HOME"))]);
+}
+
+/// (c) A non-literal first argument has no `arg`, but its span is recorded so
+/// the manifest can show (and diff) the expression's text.
+#[test]
+fn non_literal_argument_records_its_span() {
+    let r = report("fn k(n: str) -> str {\n    return env_get(n)\n}\n");
+    let s = &r.iter().find(|f| f.name == "k").unwrap().sinks[0];
+    assert_eq!(s.arg, None);
+    let span = s.arg_span.expect("arg span");
+    assert_eq!(span.end - span.start, 1, "the span of `n`");
+}
+
+/// (e) A user function named like a builtin is renamed `__kry_shadow_<name>`
+/// before checking; a sink names it as the program does.
+#[test]
+fn shadow_renamed_callee_is_reported_by_its_source_name() {
+    let lib = "pub fn __kry_shadow_sin(p: str) -> str {\n    return env_get(p)\n}\n";
+    let r = report_with_lib("fn k() -> str {\n    return __kry_shadow_sin(\"x\")\n}\n", lib);
+    assert_eq!(sinks_of(&r, "k"), vec![sink("sin", &["process"], Some("x"))]);
+}
