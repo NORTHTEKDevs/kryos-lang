@@ -4159,8 +4159,18 @@ impl TypeChecker {
                     }
                 }
                 // Report each cycle once, at the declaration that closes it.
+                // Starts are tried in declaration order, so the message does
+                // not depend on HashMap iteration.
                 let mut reported: std::collections::HashSet<String> = Default::default();
-                for start in edges.keys() {
+                let starts: Vec<&String> = module
+                    .declarations
+                    .iter()
+                    .filter_map(|d| match d {
+                        Decl::Struct { name, .. } => Some(name),
+                        _ => None,
+                    })
+                    .collect();
+                for start in starts {
                     if reported.contains(start) || !live.contains(start) {
                         continue;
                     }

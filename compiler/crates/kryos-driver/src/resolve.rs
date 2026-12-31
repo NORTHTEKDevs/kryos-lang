@@ -404,6 +404,32 @@ thread_local! {
 pub fn reset_read_sources() {
     READ_SOURCES.with(|r| r.borrow_mut().clear());
     MISSING_SOURCES.with(|m| m.borrow_mut().clear());
+    MODULE_LINES.with(|m| m.borrow_mut().clear());
+}
+
+thread_local! {
+    /// file id -> (path as imported, offsets where its lines start) for every
+    /// module file read since the last [`reset_read_sources`].
+    static MODULE_LINES: RefCell<HashMap<u32, (String, Vec<u32>)>> = RefCell::new(HashMap::new());
+}
+
+fn record_module_lines(file_id: u32, path: &Path, source: &str) {
+    let starts = std::iter::once(0)
+        .chain(source.match_indices('\n').map(|(i, _)| i as u32 + 1))
+        .collect();
+    MODULE_LINES.with(|m| {
+        m.borrow_mut().insert(file_id, (path.to_string_lossy().to_string(), starts));
+    });
+}
+
+/// The file and 1-based line of `offset` in the imported module with
+/// `file_id`, if this compile read it.
+pub fn module_source_line(file_id: u32, offset: u32) -> Option<(String, u32)> {
+    MODULE_LINES.with(|m| {
+        m.borrow()
+            .get(&file_id)
+            .map(|(path, starts)| (path.clone(), starts.partition_point(|&s| s <= offset) as u32))
+    })
 }
 
 /// The paths imports that were not found were searched at since the last
@@ -545,6 +571,11 @@ fn parse_module_file(path: &Path) -> Result<(Module, kryos_errors::SourceMap), R
         error: e.to_string(),
     })?;
     let (key, _) = record_read_source(path, &source);
+    // Every module gets its own file id in its source positions: the checker exports types to the
+    // MIR keyed by span, and two modules lexed with one id shared spans (a user `let` took the type
+    // of a stdlib `let` at the same offsets). The id is stable per path within a process.
+    let file_id = module_file_id(path);
+    record_module_lines(file_id, path, &source);
 
     let mut source_map = kryos_errors::SourceMap::default();
     source_map.add_file(path.to_string_lossy().to_string(), source.clone());
@@ -560,10 +591,6 @@ fn parse_module_file(path: &Path) -> Result<(Module, kryos_errors::SourceMap), R
         return Ok((module, source_map));
     }
 
-    // Every module gets its own file id in its source positions: the checker exports types to the
-    // MIR keyed by span, and two modules lexed with one id shared spans (a user `let` took the type
-    // of a stdlib `let` at the same offsets). The id is stable per path within a process.
-    let file_id = module_file_id(path);
     let tokens = Lexer::new(&source, file_id).tokenize();
 
     let module = parse(tokens).map_err(|diags| ResolveError::ParseError {

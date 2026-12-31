@@ -9,7 +9,7 @@ kryos-mir.workspace = true
 kryos-driver.workspace = true
 kryos-rt.workspace = true
 kryos-stdlib-native.workspace = true
-cranelift-codegen.workspace = true
+cranelift-codegen = { workspace = true, features = ["incremental-cache"] }
 cranelift-frontend.workspace = true
 cranelift-jit.workspace = true
 cranelift-module.workspace = true

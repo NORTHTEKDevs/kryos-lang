@@ -92,6 +92,9 @@ fn bench(fixture: &Path, reps: usize) {
         || assert!(compile_file_with_backend(&path, &config, Some(&backend)).success, "compile failed"),
         || assert!(session.compile(&path, &config, Some(&backend)).success, "compile failed"),
     );
+    let (hits, misses) = session.codegen_stats();
+    let (replayed, lowered) = session.lowering_stats();
+    eprintln!("warm_bench: codegen reused {hits} compiled {misses}; lowering replayed {replayed} lowered {lowered}");
     let _ = std::fs::remove_dir_all(&dir);
 
     println!(

@@ -364,6 +364,11 @@ pub fn compile_module_with_options(
     // time and catches the class of bugs that produce nondeterministic
     // stage-1 segfaults.
     let _ = flag_builder.set("enable_verifier", "true");
+    // The warm-corpus gate: recompile every function the session cache
+    // reuses and assert the cached code equals it.
+    if std::env::var_os("KRYOS_CODE_CACHE_CHECK").is_some() {
+        let _ = flag_builder.set("enable_incremental_compilation_cache_checks", "true");
+    }
 
     let isa_builder =
         cranelift_native::builder().map_err(|e| CodegenError::Target(e.to_string()))?;
@@ -659,7 +664,13 @@ pub fn compile_module_with_options(
                 )
             })
         };
-        for (name, fields) in &module.struct_defs {
+        // Declared in name order: symbol order (and so the object bytes)
+        // must not depend on HashMap iteration.
+        let mut struct_defs: Vec<_> = module.struct_defs.iter().collect();
+        struct_defs.sort_by(|a, b| a.0.cmp(b.0));
+        let mut enum_defs: Vec<_> = module.enum_defs.iter().collect();
+        enum_defs.sort_by(|a, b| a.0.cmp(b.0));
+        for (name, fields) in struct_defs {
             if name != "Map" && has_heap_fields(fields) {
                 let drop_name = format!("__kryos_drop_{name}");
                 let mut sig = Signature::new(call_conv);
@@ -681,7 +692,7 @@ pub fn compile_module_with_options(
                 }
             }
         }
-        for (name, variants) in &module.enum_defs {
+        for (name, variants) in enum_defs {
             let has_droppable = variants.iter().any(|v| {
                 v.fields.iter().any(|f| {
                     matches!(
@@ -904,7 +915,9 @@ pub fn compile_module_with_options(
                 )
             })
         };
-        for (name, fields) in &module.struct_defs {
+        let mut struct_defs: Vec<_> = module.struct_defs.iter().collect();
+        struct_defs.sort_by(|a, b| a.0.cmp(b.0));
+        for (name, fields) in struct_defs {
             if name != "Map"
                 && module.copy_structs.contains(name)
                 && has_heap_fields(fields)
@@ -1636,13 +1649,11 @@ pub fn compile_module_with_options(
         }
         let t1 = std::time::Instant::now();
         t_translate += t1 - t0;
-        object_module
-            .define_function(func_id, &mut ctx)
-            .map_err(|e| {
-                eprintln!("[kryos] codegen error in function '{}': {e}", mir_func.name);
-                eprintln!("[kryos] full error details: {e:#?}");
-                CodegenError::Module(e)
-            })?;
+        define_cached(&mut object_module, func_id, &mut ctx).map_err(|e| {
+            eprintln!("[kryos] codegen error in function '{}': {e}", mir_func.name);
+            eprintln!("[kryos] full error details: {e:#?}");
+            CodegenError::Module(e)
+        })?;
         t_define += t1.elapsed();
     }
     kryos_errors::stage::report("codegen.translate", t_translate);
@@ -2273,7 +2284,7 @@ pub fn compile_module_with_options(
                     string_constants: &mut global_string_constants,
                     struct_defs: &module.struct_defs,
                     enum_defs: &module.enum_defs,
-                    borrow_slots: HashMap::new(),
+                    borrow_slots: BTreeMap::new(),
                     mir_module_trait_methods: &module.trait_vtables,
                     next_is_mir_exc_check: false,
                     copy_structs: &module.copy_structs,
@@ -2488,7 +2499,7 @@ pub fn compile_module_with_options(
                                     string_constants: &mut global_string_constants,
                                     struct_defs: &module.struct_defs,
                                     enum_defs: &module.enum_defs,
-                                    borrow_slots: HashMap::new(),
+                                    borrow_slots: BTreeMap::new(),
                                     mir_module_trait_methods: &module.trait_vtables,
                                     next_is_mir_exc_check: false,
                                     copy_structs: &module.copy_structs,
@@ -2654,7 +2665,7 @@ pub fn compile_module_with_options(
                                 string_constants: &mut global_string_constants,
                                 struct_defs: &module.struct_defs,
                                 enum_defs: &module.enum_defs,
-                                borrow_slots: HashMap::new(),
+                                borrow_slots: BTreeMap::new(),
                                 mir_module_trait_methods: &module.trait_vtables,
                                 next_is_mir_exc_check: false,
                                 copy_structs: &module.copy_structs,
@@ -2773,7 +2784,7 @@ pub fn compile_module_with_options(
                 string_constants: &mut global_string_constants,
                 struct_defs: &module.struct_defs,
                 enum_defs: &module.enum_defs,
-                borrow_slots: HashMap::new(),
+                borrow_slots: BTreeMap::new(),
                 mir_module_trait_methods: &module.trait_vtables,
                 next_is_mir_exc_check: false,
                 copy_structs: &module.copy_structs,
@@ -2818,7 +2829,7 @@ pub fn compile_module_with_options(
                 string_constants: &mut global_string_constants,
                 struct_defs: &module.struct_defs,
                 enum_defs: &module.enum_defs,
-                borrow_slots: HashMap::new(),
+                borrow_slots: BTreeMap::new(),
                 mir_module_trait_methods: &module.trait_vtables,
                 next_is_mir_exc_check: false,
                 copy_structs: &module.copy_structs,
@@ -3143,6 +3154,49 @@ pub fn compile_module_with_options(
     Ok(bytes)
 }
 
+/// The installed session store, as Cranelift's incremental cache sees it.
+struct SessionStore<'a>(&'a mut kryos_driver::code_cache::CodeCache);
+
+impl cranelift_codegen::incremental_cache::CacheKvStore for SessionStore<'_> {
+    fn get(&self, key: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+        self.0.get(key).map(std::borrow::Cow::Borrowed)
+    }
+
+    fn insert(&mut self, key: &[u8], val: Vec<u8>) {
+        self.0.insert(key, val);
+    }
+}
+
+/// `define_function`, reusing a warm session's machine code when the
+/// function's whole stencil and the target ISA are unchanged (Cranelift's
+/// incremental cache: a SHA-256 key over both; a cached entry that does not
+/// fit is recompiled). Outside a warm session this is `define_function`.
+fn define_cached(
+    object_module: &mut ObjectModule,
+    func_id: FuncId,
+    ctx: &mut Context,
+) -> cranelift_module::ModuleResult<()> {
+    let compiled = kryos_driver::code_cache::with_code_cache(|cache| {
+        let cache = cache?;
+        let mut store = SessionStore(cache);
+        let mut ctrl = cranelift_codegen::control::ControlPlane::default();
+        let res = ctx
+            .compile_with_cache(object_module.isa(), &mut store, &mut ctrl)
+            .map(|(code, hit)| (code.buffer.alignment as u64, hit))
+            .map_err(|e| cranelift_module::ModuleError::Compilation(e.inner));
+        if let Ok((_, hit)) = &res {
+            store.0.record(*hit);
+        }
+        Some(res)
+    });
+    let Some(compiled) = compiled else {
+        return object_module.define_function(func_id, ctx);
+    };
+    let (alignment, _hit) = compiled?;
+    let code = ctx.compiled_code().expect("compiled above");
+    object_module.define_function_bytes(func_id, &ctx.func, alignment, code.code_buffer(), code.buffer.relocs())
+}
+
 // ---------------------------------------------------------------------------
 // Signature builder
 // ---------------------------------------------------------------------------
@@ -3190,7 +3244,9 @@ struct FuncTranslator<'a> {
     /// Maps LocalId -> StackSlot. The variable and slot are kept in sync:
     /// - Before AddrOf: variable value is stored into the slot
     /// - After calls taking a &mut: slot value is loaded back into variable
-    borrow_slots: HashMap<u32, cranelift_codegen::ir::StackSlot>,
+    // Ordered: the post-call reload walks it, and code must not depend on
+    // HashMap iteration.
+    borrow_slots: BTreeMap<u32, cranelift_codegen::ir::StackSlot>,
     /// Trait method vtable map: (concrete_type, trait_name) -> [method_name, ...].
     mir_module_trait_methods: &'a HashMap<(String, String), Vec<String>>,
     /// True while translating an instruction whose IMMEDIATE successor in
@@ -3659,7 +3715,7 @@ pub fn translate_function<M: Module>(
         string_constants,
         struct_defs,
         enum_defs,
-        borrow_slots: HashMap::new(),
+        borrow_slots: BTreeMap::new(),
         mir_module_trait_methods: trait_vtables,
         next_is_mir_exc_check: false,
         copy_structs,

@@ -798,16 +798,16 @@ fn compile_module_impl(
             .map(|f| (f.name.clone(), 0u32))
             .unwrap_or_else(|| (String::new(), 0));
         // Build name -> start-offset map from top-level AST decls.
-        let mut span_map: std::collections::HashMap<String, u32> =
+        let mut span_map: std::collections::HashMap<String, kryos_errors::Span> =
             std::collections::HashMap::new();
         fn collect_decl_spans(
             decls: &[kryos_ast::decl::Decl],
-            out: &mut std::collections::HashMap<String, u32>,
+            out: &mut std::collections::HashMap<String, kryos_errors::Span>,
         ) {
             for decl in decls {
                 match decl {
                     kryos_ast::decl::Decl::Function { name, span, .. } => {
-                        out.entry(name.clone()).or_insert(span.start);
+                        out.entry(name.clone()).or_insert(*span);
                     }
                     kryos_ast::decl::Decl::Impl {
                         target, methods, ..
@@ -816,8 +816,8 @@ fn compile_module_impl(
                             if let kryos_ast::decl::Decl::Function { name, span, .. } = m {
                                 // Mirror name mangling used by lowering: `Target::method`.
                                 let mangled = format!("{}::{}", target, name);
-                                out.entry(mangled).or_insert(span.start);
-                                out.entry(name.clone()).or_insert(span.start);
+                                out.entry(mangled).or_insert(*span);
+                                out.entry(name.clone()).or_insert(*span);
                             }
                         }
                     }
@@ -834,9 +834,8 @@ fn compile_module_impl(
         collect_decl_spans(&module.declarations, &mut span_map);
 
         for f in &mut mir.functions {
-            f.source_file = Some(file_name_str.clone());
             // Try exact name first, then strip generic mangling suffix (`<T>` etc).
-            let line = span_map
+            let span = span_map
                 .get(&f.name)
                 .or_else(|| {
                     f.name
@@ -847,8 +846,17 @@ fn compile_module_impl(
                     // Try stripping `_kryos_<n>` mono suffix (generic instantiation).
                     f.name.rfind("__").and_then(|p| span_map.get(&f.name[..p]))
                 })
-                .map(|&offset| source_map.offset_to_line_col(primary_file_id, offset).0)
-                .unwrap_or(0);
+                .copied();
+            // A declaration of an imported module is located in that module's
+            // own file (its span is not an offset into the root file).
+            let (file, line) = match span {
+                Some(s) if s.file_id == primary_file_id => {
+                    (file_name_str.clone(), source_map.offset_to_line_col(primary_file_id, s.start).0)
+                }
+                Some(s) => resolve::module_source_line(s.file_id, s.start).unwrap_or_else(|| (file_name_str.clone(), 0)),
+                None => (file_name_str.clone(), 0),
+            };
+            f.source_file = Some(file);
             f.source_line = line;
         }
     }

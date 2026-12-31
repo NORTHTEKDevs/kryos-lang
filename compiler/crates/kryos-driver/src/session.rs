@@ -14,6 +14,7 @@ use kryos_errors::{Diagnostic, SourceMap};
 
 use crate::config::BuildConfig;
 use crate::pipeline::{Backend, CompileResult};
+use crate::code_cache;
 use crate::resolve::{self, ParseCache};
 
 #[derive(Default)]
@@ -21,6 +22,7 @@ pub struct CompileSession {
     parsed: ParseCache,
     module_parses: u64,
     lowered: kryos_mir::LowerCache,
+    code: code_cache::CodeCache,
 }
 
 impl CompileSession {
@@ -54,6 +56,12 @@ impl CompileSession {
     /// lowered, over this session's compiles.
     pub fn lowering_stats(&self) -> (u64, u64) {
         self.lowered.stats()
+    }
+
+    /// Functions whose machine code was reused and functions compiled, over
+    /// this session's compiles.
+    pub fn codegen_stats(&self) -> (u64, u64) {
+        self.code.stats()
     }
 
     /// Imported modules currently held.
@@ -92,10 +100,15 @@ impl CompileSession {
                 if !std::thread::panicking() {
                     self.0.lowered = lowered;
                 }
+                // Each entry is complete when stored and keyed by its whole
+                // input, so a panic leaves the entries valid; it only skips
+                // the eviction.
+                self.0.code = code_cache::take(!std::thread::panicking());
             }
         }
         resolve::install_parse_cache(std::mem::take(&mut self.parsed));
         kryos_mir::install_lower_cache(std::mem::take(&mut self.lowered));
+        code_cache::install(std::mem::take(&mut self.code));
         let _installed = Installed(self);
         compile()
     }
