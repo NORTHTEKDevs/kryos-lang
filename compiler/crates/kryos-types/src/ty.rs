@@ -143,6 +143,27 @@ pub fn denied_caps_used(denied: &[String], used: CapBits) -> Vec<String> {
     out
 }
 
+/// The capabilities in `used` that `allowed` does not grant, under the lattice
+/// (coarse `io` grants `fs:read`; `fs:read` does not grant `io`). The verdict
+/// on a value flowing into a written capability row (`fn() @ {fs:read}`).
+pub fn caps_not_allowed(allowed: CapBits, used: CapBits) -> Vec<String> {
+    use kryos_capabilities::model::{Capability, CapabilitySet};
+    let mut grant = CapabilitySet::empty();
+    for name in allowed.names() {
+        if let Some(c) = Capability::from_str(name) {
+            grant.insert(c);
+        }
+    }
+    let mut out = Vec::new();
+    for name in used.names() {
+        match Capability::from_str(name) {
+            Some(c) if grant.satisfies_required(&c) => {}
+            _ => out.push(name.to_string()),
+        }
+    }
+    out
+}
+
 /// Capability-row variable id — same numbering scheme as ordinary type
 /// variable ids (`Type::Var(u32)`), but tracked in a PARALLEL substitution
 /// map (`InferenceEngine::cap_substitutions`) since a capability row is not

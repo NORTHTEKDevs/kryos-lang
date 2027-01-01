@@ -3792,10 +3792,31 @@ impl TypeChecker {
             TypeExpr::Function {
                 params,
                 ret,
-                caps: _,
-                span: _,
+                caps,
+                span,
             } => {
-                // No `@{...}` surface syntax yet (Stage 1: representation +
+                if let Some(names) = caps {
+                    // A written row seals the value's authority: anything
+                    // stored here must stay within it (spec Section 3).
+                    let mut bits = crate::ty::CapBits::EMPTY;
+                    for (n, nspan) in names {
+                        match kryos_capabilities::model::Capability::from_str(n) {
+                            Some(c) => bits = bits.union(crate::ty::CapBits::from_capability(c)),
+                            None => self.error_with_code(
+                                format!("unknown capability `{n}` in capability row"),
+                                *nspan,
+                                kryos_errors::codes::E0507,
+                            ),
+                        }
+                    }
+                    let cap_var = self.engine.seal_row(bits, *span);
+                    return Type::Function {
+                        params: params.iter().map(|p| self.resolve_type_expr(p)).collect(),
+                        ret: Box::new(self.resolve_type_expr(ret)),
+                        caps: crate::ty::CapRow::var(cap_var),
+                    };
+                }
+                // No written row (Stage 1: representation +
                 // inference only) -- every fn-typed position is therefore
                 // "unannotated" by construction, and gets a fresh
                 // capability-row variable per spec §2.3/§2.4. Collected
@@ -4542,12 +4563,21 @@ impl TypeChecker {
             if !self.denies_reported.insert((v.span, v.denied.clone())) {
                 continue;
             }
-            let mut diag = Diagnostic::error(format!(
-                "capability `{}` is denied in this block, but the block uses it",
-                v.denied
-            ))
-            .with_label(v.span, "here")
-            .with_code(kryos_errors::codes::E0110);
+            let mut diag = match v.allowed {
+                Some(allowed) => Diagnostic::error(format!(
+                    "function value needs `{}` but its type allows {}",
+                    v.denied,
+                    crate::ty::CapRow::closed(allowed).display()
+                ))
+                .with_label(v.span, "here")
+                .with_code(kryos_errors::codes::E0507),
+                None => Diagnostic::error(format!(
+                    "capability `{}` is denied in this block, but the block uses it",
+                    v.denied
+                ))
+                .with_label(v.span, "here")
+                .with_code(kryos_errors::codes::E0110),
+            };
             if let Some(via) = v.via {
                 diag = diag.with_label(
                     via,

@@ -261,8 +261,17 @@ pub struct InferenceEngine {
     lambda_input_cap_vars: std::collections::HashSet<CapVarId>,
     lambda_input_stores: HashMap<CapVarId, Vec<CapRow>>,
     /// Every `deny!` block of the module with a row that can still change
-    /// after the block was checked. Settled by `settle_denies`.
+    /// after the block was checked, and every flow into a SEALED row. Settled
+    /// by `settle_denies`.
     deny_obligations: Vec<DenyObligation>,
+    /// The row vars a written capability row (`fn() @ {fs:read}`) resolved to:
+    /// the allowed bits and the row's own span. A sealed var is bound once, to
+    /// its bits, and never widened: every later binding is a flow INTO the
+    /// written bound, filed as an obligation (`bind_cap_var`). Spec Section 3.
+    sealed_cap_vars: HashMap<CapVarId, (crate::ty::CapBits, Span)>,
+    /// The span of the function-type flow being unified, for an obligation a
+    /// sealed var files while it is.
+    row_flow_span: Option<Span>,
     /// Every reference to a declaration that has polymorphic row vars.
     instantiations: Vec<Instantiation>,
     /// The polymorphic row vars of each declaration body that holds a `deny!`
@@ -373,6 +382,9 @@ pub struct DenyObligation {
     pub owner: Option<CapVarId>,
     /// For a copy made at a reference to the owner: that reference.
     pub via: Option<Span>,
+    /// `Some(bits)` for a flow into a sealed row: the row must stay within
+    /// `bits` (and `denied` is empty). `None` for a `deny!` block.
+    pub allowed: Option<crate::ty::CapBits>,
 }
 
 /// One reference to a declaration (a call, a function value, a method call):
@@ -399,6 +411,9 @@ pub struct DenyViolation {
     /// The reference through which the authority reached the block, when the
     /// verdict was taken on a copy of the obligation made at a reference.
     pub via: Option<Span>,
+    /// For a flow into a sealed row: the bits the row allows (`denied` then
+    /// names a capability the value needs beyond them).
+    pub allowed: Option<crate::ty::CapBits>,
 }
 
 impl Default for InferenceEngine {
@@ -436,6 +451,8 @@ impl InferenceEngine {
             lambda_input_cap_vars: std::collections::HashSet::new(),
             lambda_input_stores: HashMap::new(),
             deny_obligations: Vec::new(),
+            sealed_cap_vars: HashMap::new(),
+            row_flow_span: None,
             instantiations: Vec::new(),
             owner_poly: HashMap::new(),
             dispatch_owners: std::collections::HashSet::new(),
@@ -457,6 +474,15 @@ impl InferenceEngine {
         let id = self.next_cap_var;
         self.next_cap_var += 1;
         id
+    }
+
+    /// The row var of a written capability row: bound to `bits`, then sealed
+    /// (see `sealed_cap_vars`). `span` is the row as written.
+    pub fn seal_row(&mut self, bits: crate::ty::CapBits, span: Span) -> CapVarId {
+        let v = self.fresh_cap_var();
+        self.bind_cap_var(v, CapRow::closed(bits));
+        self.sealed_cap_vars.insert(v, (bits, span));
+        v
     }
 
     /// Bind a capability-row variable to a row (used both by ordinary
@@ -491,6 +517,22 @@ impl InferenceEngine {
             }
             other => other,
         };
+        if let Some(&(allowed, written)) = self.sealed_cap_vars.get(&id) {
+            // A flow into a written row: never widen it (the value may be
+            // anything WITHIN it), judge the flow once the module is checked.
+            if row != CapRow::empty() {
+                let owner = self.effect_scope.as_ref().and_then(|s| s.owner);
+                self.deny_obligations.push(DenyObligation {
+                    denied: Vec::new(),
+                    row,
+                    span: self.row_flow_span.unwrap_or(written),
+                    owner,
+                    via: None,
+                    allowed: Some(allowed),
+                });
+            }
+            return;
+        }
         let (merged, new_targets) = match self.cap_substitutions.get(&id) {
             Some(existing) => {
                 let merged = existing.union(&row);
@@ -1435,6 +1477,7 @@ impl InferenceEngine {
             span,
             owner,
             via: None,
+            allowed: None,
         });
     }
 
@@ -1543,12 +1586,17 @@ impl InferenceEngine {
                     }
                 }
             }
-            for name in crate::ty::denied_caps_used(&ob.denied, bits) {
+            let names = match ob.allowed {
+                Some(allowed) => crate::ty::caps_not_allowed(allowed, bits),
+                None => crate::ty::denied_caps_used(&ob.denied, bits),
+            };
+            for name in names {
                 if reported.insert((ob.span, name.clone())) {
                     out.push(DenyViolation {
                         span: ob.span,
                         denied: name,
                         via: ob.via,
+                        allowed: ob.allowed,
                     });
                 }
             }
@@ -1575,6 +1623,7 @@ impl InferenceEngine {
                     span: ob.span,
                     owner: r.owner,
                     via: Some(r.span),
+                    allowed: ob.allowed,
                 });
             }
         }
@@ -2032,6 +2081,11 @@ impl InferenceEngine {
         let before = self.resolve_cap_row(c1);
         let container = self.in_container;
         for &v in c1.var_ids() {
+            if self.sealed_cap_vars.contains_key(&v) {
+                // A written row: the flow is judged against it, never widens it.
+                self.bind_cap_var(v, c2.clone());
+                continue;
+            }
             if !container {
                 // A closure VALUE flows into the slot `v`: a store. It is a store
                 // into every container `v` is one name for as well (`store_row`).
@@ -2882,11 +2936,13 @@ impl InferenceEngine {
                 // that closed the closed/closed no-op (LEDGER root R2). In a
                 // parameter position the flow runs the other way: `c2` is the
                 // destination.
+                let outer_flow = self.row_flow_span.replace(span);
                 if outer_contravariant {
                     self.unify_rows(c2, c1);
                 } else {
                     self.unify_rows(c1, c2);
                 }
+                self.row_flow_span = outer_flow;
                 Ok(())
             }
 
