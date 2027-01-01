@@ -1503,11 +1503,18 @@ impl Formatter {
                 format!("({})", elems.join(", "))
             }
 
-            TypeExpr::Function { params, ret, .. } => {
+            TypeExpr::Function { params, ret, caps, .. } => {
                 let params_str: Vec<String> =
                     params.iter().map(|p| self.fmt_type_to_string(p)).collect();
+                let row = match caps {
+                    Some(names) => {
+                        let names: Vec<&str> = names.iter().map(|(n, _)| n.as_str()).collect();
+                        format!(" @ {{{}}}", names.join(", "))
+                    }
+                    None => String::new(),
+                };
                 format!(
-                    "fn({}) -> {}",
+                    "fn({}) -> {}{row}",
                     params_str.join(", "),
                     self.fmt_type_to_string(ret)
                 )
@@ -1713,7 +1720,7 @@ fn escape_string(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             '\0' => out.push_str("\\0"),
-            // A literal brace in the decoded value must be re-doubled — every
+            // A literal brace in the decoded value must be re-doubled - every
             // Kryos string interpolates, so a bare `{` in the output would
             // re-lex as an interpolation start (corrupting the string or
             // failing to parse). The lexer decodes `{{`/`}}` to a single

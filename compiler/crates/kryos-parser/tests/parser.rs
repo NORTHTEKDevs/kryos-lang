@@ -801,6 +801,61 @@ fn test_function_type() {
     }
 }
 
+/// The written capability row of the first parameter's function type.
+fn first_param_caps(src: &str) -> Option<Vec<String>> {
+    let m = parse_ok(src);
+    match &m.declarations[0] {
+        Decl::Function { params, .. } => match &params[0].ty {
+            Some(TypeExpr::Function { caps, .. }) => caps.as_ref().map(|c| c.iter().map(|(n, _)| n.clone()).collect()),
+            other => panic!("expected Function type, got {:?}", other),
+        },
+        other => panic!("expected Function, got {:?}", other),
+    }
+}
+
+#[test]
+fn function_type_with_a_capability_row() {
+    assert_eq!(first_param_caps("fn f(cb: fn() -> str @ {fs:read}) { }"), Some(vec!["fs:read".to_string()]));
+}
+
+#[test]
+fn function_type_with_an_empty_row_and_no_return() {
+    assert_eq!(first_param_caps("fn f(cb: fn(i64) @ {}) { }"), Some(vec![]));
+}
+
+#[test]
+fn function_type_without_a_row_infers() {
+    assert_eq!(first_param_caps("fn f(cb: fn(i64) -> bool) { }"), None);
+    assert_eq!(first_param_caps("fn f(cb: fn) { }"), None);
+}
+
+#[test]
+fn a_capability_row_keeps_every_name_in_order() {
+    assert_eq!(
+        first_param_caps("fn f(cb: fn() @ {net:http, fs:read, io}) { }"),
+        Some(vec!["net:http".to_string(), "fs:read".to_string(), "io".to_string()])
+    );
+}
+
+/// `@` followed by anything but `{` is not a row: an annotation on the next
+/// item still parses as one.
+#[test]
+fn an_annotation_after_a_function_type_is_still_an_annotation() {
+    let m = parse_ok("let f: fn() -> i64 = g\n@capabilities(io)\nfn main() { }");
+    match m.declarations.last() {
+        Some(Decl::Function { name, annotations, .. }) => {
+            assert_eq!(name, "main");
+            assert!(annotations.iter().any(|a| a.name == "capabilities"), "{annotations:?}");
+        }
+        other => panic!("expected main, got {:?}", other),
+    }
+}
+
+#[test]
+fn an_unterminated_capability_row_is_an_error() {
+    assert!(!parse_err("fn f(cb: fn() @ {fs:read) { }").is_empty());
+}
+
 // ======================== Literals ========================
 
 #[test]

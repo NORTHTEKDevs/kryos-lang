@@ -2114,6 +2114,33 @@ impl Parser {
         }
     }
 
+    /// A function type's capability row, `@ {cap, cap:sub, ...}`, if one
+    /// follows. Only `@` then `{` starts a row, so an annotation on the next
+    /// item (`@capabilities(..)`) is left alone. Returns the names with their
+    /// spans and the span of the closing brace.
+    fn parse_cap_row(&mut self) -> Option<(Vec<(String, Span)>, Span)> {
+        if !(self.check(TokenKind::At) && self.peek_nth(1) == TokenKind::LBrace) {
+            return None;
+        }
+        self.advance();
+        self.advance();
+        let mut row = Vec::new();
+        while !self.check(TokenKind::RBrace) && !self.at_end() {
+            let (mut name, mut span) = self.expect_ident();
+            if self.eat(TokenKind::Colon) {
+                let (sub, sub_span) = self.expect_ident();
+                name = format!("{name}:{sub}");
+                span = span.merge(sub_span);
+            }
+            row.push((name, span));
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+        }
+        let end = self.expect(TokenKind::RBrace).span;
+        Some((row, end))
+    }
+
     /// Parse `deny!(cap, cap:sub, ...) { body }` - a lexical capability-revocation
     /// block. Capability atoms are an ident optionally followed by `:` + sub-cap
     /// (e.g. `net`, `net:http`, `fs:read`), matching `@capabilities(...)` grammar.
@@ -4298,6 +4325,7 @@ impl Parser {
                             name: "any".to_string(),
                             span: tok.span,
                         }),
+                        caps: None,
                         span: tok.span,
                     };
                 }
@@ -4309,7 +4337,7 @@ impl Parser {
                         self.expect(TokenKind::Comma);
                     }
                 }
-                self.expect(TokenKind::RParen);
+                let rparen = self.expect(TokenKind::RParen).span;
                 // Return type is optional for bare-style callables.
                 let (ret, end) = if self.eat(TokenKind::Arrow) {
                     let r = self.parse_type();
@@ -4321,12 +4349,17 @@ impl Parser {
                             name: "void".to_string(),
                             span: tok.span,
                         },
-                        tok.span,
+                        rparen,
                     )
+                };
+                let (caps, end) = match self.parse_cap_row() {
+                    Some((row, row_end)) => (Some(row), row_end),
+                    None => (None, end),
                 };
                 TypeExpr::Function {
                     params,
                     ret: Box::new(ret),
+                    caps,
                     span: tok.span.merge(end),
                 }
             }

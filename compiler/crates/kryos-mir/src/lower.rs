@@ -32920,6 +32920,7 @@ fn mir_type_to_type_expr(ty: &MirType) -> Option<ast::TypeExpr> {
             Some(ast::TypeExpr::Function {
                 params: param_tys,
                 ret: Box::new(ret_ty),
+                caps: None,
                 span,
             })
         }
@@ -38261,6 +38262,7 @@ fn mir_type_to_type_expr_spanned(ty: &MirType, span: kryos_errors::Span) -> ast:
                 .map(|p| mir_type_to_type_expr_spanned(p, span))
                 .collect(),
             ret: Box::new(mir_type_to_type_expr_spanned(ret, span)),
+            caps: None,
             span,
         },
         MirType::Map { key, value } => ast::TypeExpr::Generic {
@@ -38321,12 +38323,13 @@ fn substitute_type_expr(ty: &ast::TypeExpr, type_map: &HashMap<String, MirType>)
                 .collect(),
             span: *span,
         },
-        ast::TypeExpr::Function { params, ret, span } => ast::TypeExpr::Function {
+        ast::TypeExpr::Function { params, ret, caps, span } => ast::TypeExpr::Function {
             params: params
                 .iter()
                 .map(|p| substitute_type_expr(p, type_map))
                 .collect(),
             ret: Box::new(substitute_type_expr(ret, type_map)),
+            caps: caps.clone(),
             span: *span,
         },
         ast::TypeExpr::Generic { name, args, span } => {

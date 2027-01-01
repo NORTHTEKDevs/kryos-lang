@@ -659,6 +659,7 @@ fn resolve_function_type() {
             name: "bool".to_string(),
             span: S,
         }),
+        caps: None,
         span: S,
     };
     let ty = checker.resolve_type_expr(&te);

@@ -3792,6 +3792,7 @@ impl TypeChecker {
             TypeExpr::Function {
                 params,
                 ret,
+                caps: _,
                 span: _,
             } => {
                 // No `@{...}` surface syntax yet (Stage 1: representation +
@@ -17703,6 +17704,8 @@ fn concrete_type_to_type_expr(ty: &Type) -> Option<TypeExpr> {
                 .map(concrete_type_to_type_expr)
                 .collect::<Option<Vec<_>>>()?,
             ret: Box::new(concrete_type_to_type_expr(ret)?),
+            // Exported to MIR, where rows are erased.
+            caps: None,
             span: sp,
         },
         Type::DynTrait { trait_name } => TypeExpr::DynTrait { trait_name: trait_name.clone(), span: sp },

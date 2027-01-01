@@ -23,6 +23,10 @@ pub enum TypeExpr {
     Function {
         params: Vec<TypeExpr>,
         ret: Box<TypeExpr>,
+        /// The written capability row, `fn() -> T @ {fs:read}`: `None` when
+        /// absent (inferred), `Some(vec![])` for `@ {}`. Each name keeps its
+        /// span for diagnostics.
+        caps: Option<Vec<(String, Span)>>,
         span: Span,
     },
     Optional {
@@ -47,7 +51,7 @@ pub enum TypeExpr {
         mutable: bool,
         span: Span,
     },
-    /// `dyn TraitName` — dynamic dispatch trait object.
+    /// `dyn TraitName` - dynamic dispatch trait object.
     DynTrait {
         trait_name: String,
         span: Span,

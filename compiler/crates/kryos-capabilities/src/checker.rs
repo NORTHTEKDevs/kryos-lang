@@ -3312,9 +3312,10 @@ impl CapabilityChecker {
                 elements: elements.iter().map(|e| Self::substitute_generic_type(e, subst)).collect(),
                 span: *span,
             },
-            TypeExpr::Function { params, ret, span } => TypeExpr::Function {
+            TypeExpr::Function { params, ret, caps, span } => TypeExpr::Function {
                 params: params.iter().map(|p| Self::substitute_generic_type(p, subst)).collect(),
                 ret: Box::new(Self::substitute_generic_type(ret, subst)),
+                caps: caps.clone(),
                 span: *span,
             },
             TypeExpr::Optional { inner, span } => TypeExpr::Optional {

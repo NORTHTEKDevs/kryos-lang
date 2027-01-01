@@ -633,3 +633,18 @@ fn test_block_comment_is_skipped_not_deleted() {
         "`/*` inside a string must not be treated as a block comment"
     );
 }
+
+/// A written capability row is part of the type: formatting keeps it, and
+/// never adds one where none was written.
+#[test]
+fn a_function_type_keeps_its_capability_row() {
+    let out = fmt("fn f(cb: fn() -> str @ {fs:read, net:http}) { }");
+    assert!(out.contains("fn() -> str @ {fs:read, net:http}"), "{out}");
+    let out = fmt("fn f(cb: fn(i64) @ {}) { }");
+    assert!(out.contains("@ {}"), "{out}");
+    let out = fmt("fn f(cb: fn(i64) -> i64) { }");
+    assert!(!out.contains('@'), "{out}");
+    assert_round_trip("fn f(cb: fn() -> str @ {fs:read}) { }");
+    let once = fmt("fn f(cb: fn() -> str @ {fs:read}) { }");
+    assert_eq!(fmt(&once), once, "not byte-identical on a second format");
+}
