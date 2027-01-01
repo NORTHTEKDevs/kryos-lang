@@ -29,6 +29,7 @@ pub use session::CompileSession;
 // Re-export key types for convenient use from the CLI and other consumers.
 pub use config::{BuildConfig, BuildMode, OutputType};
 pub use kryos_capabilities::CapabilityMode;
+pub use kryos_types::{request_cap_type_report, take_cap_type_report};
 pub use pipeline::{
     check_file, check_file_with_options, check_file_with_options_full, check_project,
     check_project_with_options, check_source, check_text_with_options_full, compile_file, compile_file_with_backend,

@@ -726,10 +726,19 @@ pub struct TypeChecker {
     /// call. A compiler builtin has no function body to take the address of, so
     /// the identifier arm rejects a builtin named anywhere else (`let f = exit`).
     callee_ident_span: Option<Span>,
+    /// Names declared in an `extern` block. A native has no body to charge, so
+    /// its row is bound at registration to the capability the native needs
+    /// (`extern_row_bits`), and `kryos_file_open` is charged per call.
+    extern_fn_names: std::collections::HashSet<String>,
     /// The (`deny!` statement, capability) pairs already reported, so the
     /// verdict taken when the module is done (`settle_denies`) does not repeat
     /// one the block reported when it was checked.
     denies_reported: std::collections::HashSet<(Span, String)>,
+    /// The capability row of every function and actor handler of the program,
+    /// by report label (`fn main`, `handler Counter::inc`): the row its body was
+    /// charged, rendered after the module is settled (`kryos check
+    /// --dump-cap-types`). A re-check of a body replaces its entry.
+    row_report: std::collections::BTreeMap<String, crate::ty::CapRow>,
     /// The trait whose default method body is being checked right now. Inside it
     /// `self` is typed as the trait (the body is checked once for every
     /// implementer), but it is not a `dyn` value: see `reference_trait_dispatch`.
@@ -1648,7 +1657,9 @@ impl TypeChecker {
             cap_effects_log: Vec::new(),
             builtin_cap_var,
             callee_ident_span: None,
+            extern_fn_names: std::collections::HashSet::new(),
             denies_reported: std::collections::HashSet::new(),
+            row_report: std::collections::BTreeMap::new(),
             trait_default_self: None,
             trait_required: std::collections::HashMap::new(),
             type_alias_types: std::collections::HashMap::new(),
@@ -1718,6 +1729,42 @@ impl TypeChecker {
     /// `kryos-capabilities` for exactly this bridge -- see `ty.rs`'s
     /// `CapBits::from_capability` doc comment) rather than duplicating an
     /// ~80-line, actively-maintained table a second time.
+    /// The row of an extern native: the capability `kryos-capabilities` says
+    /// the native needs (`ffi` for a non-`kryos_*` name, nothing for an ambient
+    /// native). `kryos_file_open` carries `fs:read` here, the least any open
+    /// needs; a call that may write (`accumulate_file_open`) adds `fs:write`.
+    /// The `ffi` a user module's hand-declared native also needs is E0506's,
+    /// checked at the call in every mode.
+    fn extern_row_bits(name: &str) -> crate::ty::CapBits {
+        use kryos_capabilities::model::{required_capability_for_native_symbol, Capability};
+        if name == "kryos_file_open" {
+            return crate::ty::CapBits::from_capability(Capability::FsRead);
+        }
+        let cap = match name.strip_prefix("kryos_") {
+            Some(stripped) => required_capability_for_native_symbol(stripped),
+            None => Some(Capability::Ffi),
+        };
+        cap.map_or(crate::ty::CapBits::EMPTY, crate::ty::CapBits::from_capability)
+    }
+
+    /// `kryos_file_open` named here: a call whose mode is not the literal `0`
+    /// (or a use as a value, `args` `None`) may open for writing.
+    fn accumulate_file_open(&mut self, name: &str, args: Option<&[Expr]>) {
+        if name != "kryos_file_open"
+            || !self.extern_fn_names.contains(name)
+            || self.env.lookup_var(name).is_some()
+        {
+            return;
+        }
+        if let Some([_, _, Expr::IntLiteral { value: 0, .. }, ..]) = args {
+            return;
+        }
+        let bits = crate::ty::CapBits::from_capability(kryos_capabilities::model::Capability::FsWrite);
+        if let Some(top) = self.cap_accum_stack.last_mut() {
+            *top = top.union_bits(bits);
+        }
+    }
+
     fn accumulate_builtin_call(&mut self, name: &str) {
         if let Some(cap) = kryos_capabilities::model::required_capability_for_builtin(name) {
             let bits = crate::ty::CapBits::from_capability(cap);
@@ -1742,6 +1789,15 @@ impl TypeChecker {
     /// once by `kryos-driver` after the whole module (register_decl +
     /// check_decl for every declaration) has finished checking, so every
     /// forward reference has had a chance to resolve.
+    /// One `fn main = {fs:read}` line per function and actor handler of the
+    /// program (stdlib functions left out), sorted by label, rows resolved.
+    pub fn cap_type_report(&self) -> Vec<String> {
+        self.row_report
+            .iter()
+            .map(|(label, row)| format!("{label} = {}", self.engine.resolve_cap_row(row).display()))
+            .collect()
+    }
+
     pub fn dump_fn_effects_report(&self) -> String {
         let mut out = String::new();
         for (label, span, row) in &self.cap_effects_log {
@@ -5673,6 +5729,15 @@ impl TypeChecker {
                 for item in items {
                     self.check_extern_item_shape(item);
                     self.register_decl(item);
+                    if let Decl::Function { name, .. } = item {
+                        self.extern_fn_names.insert(name.clone());
+                        if let Some(own) = self.env.lookup_function(name).map(|s| s.own_cap_var) {
+                            if own != self.builtin_cap_var {
+                                self.engine
+                                    .bind_cap_var(own, crate::ty::CapRow::closed(Self::extern_row_bits(name)));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -7362,8 +7427,8 @@ impl TypeChecker {
                 }
                 self.current_any_scope = prev_any_scope;
                 let fn_caps = self.cap_accum_stack.pop().unwrap_or_else(crate::ty::CapRow::empty);
-                if std::env::var("KRYOS_ROW_TRACE").is_ok() {
-                    eprintln!("[row] fn {} = {}", name, self.engine.resolve_cap_row(&fn_caps).display());
+                if !is_stdlib_fn(name) {
+                    self.row_report.insert(format!("fn {name}"), fn_caps.clone());
                 }
                 if let Some(own_var) = sig.as_ref().map(|s| s.own_cap_var) {
                     self.engine.bind_cap_var(own_var, fn_caps.clone());
@@ -7534,10 +7599,8 @@ impl TypeChecker {
                     self.cap_accum_stack.push(crate::ty::CapRow::empty());
                     self.check_block(&h.body);
                     let handler_caps = self.cap_accum_stack.pop().unwrap_or_else(crate::ty::CapRow::empty);
-                    if std::env::var("KRYOS_ROW_TRACE").is_ok() {
-                        eprintln!("[row] handler {}::{} = {}", name, h.name,
-                            self.engine.resolve_cap_row(&handler_caps).display());
-                    }
+                    self.row_report
+                        .insert(format!("handler {name}::{}", h.name), handler_caps.clone());
                     if let Some(own_var) = self
                         .env
                         .lookup_method(name, &h.name)
@@ -13791,6 +13854,9 @@ impl TypeChecker {
                     // function that does not exist (a Cranelift verifier
                     // error / an LLVM undefined-symbol error). Only a direct
                     // call may name one.
+                    if self.callee_ident_span != Some(*span) {
+                        self.accumulate_file_open(name, None);
+                    }
                     if sig.own_cap_var == self.builtin_cap_var
                         && self.callee_ident_span != Some(*span)
                     {
@@ -14367,6 +14433,7 @@ impl TypeChecker {
                 // `kryos_capabilities::checker`'s own `collect_caps_expr`).
                 if let Some(ref cname) = callee_name_str {
                     self.accumulate_builtin_call(cname);
+                    self.accumulate_file_open(cname, Some(args.as_slice()));
                 }
 
                 // @deprecated: warn when calling a deprecated function.
@@ -17754,6 +17821,26 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
+/// The capability-row report of the last module type-checked in this process
+/// (`TypeChecker::cap_type_report`). Process-wide, not thread-local: the driver
+/// may check on a worker thread with a larger stack.
+static CAP_TYPE_REPORT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+static CAP_TYPE_REPORT_WANTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Ask every later type check in this process to build the capability-row
+/// report (`kryos check --dump-cap-types`). Off by default: building it runs a
+/// fixed-point pass over every reference that nothing else needs.
+pub fn request_cap_type_report() {
+    CAP_TYPE_REPORT_WANTED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Take the capability-row report of the last type-checked module.
+pub fn take_cap_type_report() -> Vec<String> {
+    std::mem::take(&mut *CAP_TYPE_REPORT.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// Forget the stdlib function names of the previous compile.
 pub fn reset_stdlib_fns() {
     STDLIB_FNS.with(|s| s.borrow_mut().clear());
@@ -20906,6 +20993,17 @@ fn type_check_with_lambda_params_inner(
     checker.report_prelude_escapes();
     checker.report_any_operands();
     checker.report_ref_escapes();
+    let trace = std::env::var("KRYOS_ROW_TRACE").is_ok();
+    if trace || CAP_TYPE_REPORT_WANTED.load(std::sync::atomic::Ordering::Relaxed) {
+        checker.engine.complete_rows_for_report();
+        let report = checker.cap_type_report();
+        if trace {
+            for line in &report {
+                eprintln!("[row] {line}");
+            }
+        }
+        *CAP_TYPE_REPORT.lock().unwrap_or_else(|e| e.into_inner()) = report;
+    }
 
     // `KRYOS_DUMP_FN_EFFECTS=1` debug dump (Stage 1 -- capability-typed fn
     // values, docs/capability-effects-spec.md): print every logged

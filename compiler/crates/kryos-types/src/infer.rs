@@ -1503,6 +1503,14 @@ impl InferenceEngine {
     /// (a row only ever widens), and a binding can enable another reference's, so
     /// the pass runs to a fixed point. It runs only when the module has a `deny!`
     /// block: nothing else reads the result.
+    /// Bind every reference's row copy, as `settle_denies` does, for a module
+    /// with no `deny!` block (which skipped it): the rows a report prints are
+    /// then the ones a verdict would read.
+    pub fn complete_rows_for_report(&mut self) {
+        let refs = std::mem::take(&mut self.instantiations);
+        self.complete_references(&refs);
+    }
+
     fn complete_references(&mut self, refs: &[Instantiation]) {
         // To a fixed point, not a fixed number of rounds: a chain of references
         // longer than the round count used to leave the far end unbound, and an
@@ -1550,6 +1558,8 @@ impl InferenceEngine {
         let base = std::mem::take(&mut self.deny_obligations);
         let refs_all = std::mem::take(&mut self.instantiations);
         if base.is_empty() {
+            // Kept for `complete_rows_for_report`; nothing else reads them.
+            self.instantiations = refs_all;
             return out;
         }
         self.complete_references(&refs_all);

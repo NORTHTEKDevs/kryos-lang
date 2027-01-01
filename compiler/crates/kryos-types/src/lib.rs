@@ -27,7 +27,7 @@ pub use builtin_methods::{
 pub use check::{
     builtin_function_names, is_stdlib_file, is_stdlib_fn, mark_shadowed_builtin, mark_stdlib_file, mark_stdlib_fn, reserved_name_diagnostics,
     reset_shadowed_builtins, reset_stdlib_fns, type_check, type_check_elaborated,
-    type_check_elaborated_receivers, type_check_with_lambda_params, TypeChecker,
+    request_cap_type_report, take_cap_type_report, type_check_elaborated_receivers, type_check_with_lambda_params, TypeChecker,
 };
 pub use actor_qualify::{
     check_capabilities_qualified, check_dependency_ceilings_qualified, MethodReceivers,

@@ -2,11 +2,22 @@
 //! is a checked upper bound on every value that flows into it
 //! (docs/capability-effects-spec.md Section 3).
 
-use kryos_driver::check_source;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Every error message, in order.
+/// Every error message, in order, from the file pipeline `kryos check` runs
+/// (stdlib imports resolved and marked as the CLI does; `check_source` skips
+/// part of that and once judged a stdlib reader differently).
 fn errors(src: &str) -> Vec<String> {
-    let (diags, _) = check_source(src, "cap_rows.kry");
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!("kryos_cap_rows_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join(format!("p{}.kry", SEQ.fetch_add(1, Ordering::Relaxed)));
+    std::fs::write(&path, src).expect("write program");
+    let (diags, _) = kryos_driver::check_file_with_options_full(
+        &path,
+        false,
+        kryos_driver::CapabilityMode::Inferred,
+    );
     diags.iter().filter(|d| d.is_error()).map(|d| d.message.clone()).collect()
 }
 
@@ -90,4 +101,32 @@ fn a_sealed_row_is_charged_at_the_call_inside_deny() {
     let bad = "fn h(f: fn() -> str @ {fs:write}) {\n    deny!(fs:write) {\n        println(f())\n    }\n}\n\nfn main() {\n}\n";
     let errs = errors(bad);
     assert!(errs.iter().any(|m| m.contains("`fs:write` is denied in this block")), "{errs:?}");
+}
+
+/// A stdlib function's authority comes from the natives it calls, which have
+/// no body: the row layer charges each native its capability, so a sealed row
+/// sees what `std::fs` really does.
+#[test]
+fn an_empty_row_rejects_a_stdlib_reader() {
+    let src = "use std::fs::{read_file}\n\n@capabilities(fs:read)\nfn main() {\n    let f: fn() -> str @ {} = || read_file(\"x\")\n    println(f())\n}\n";
+    assert_one_row_error(src, "fs:read");
+}
+
+#[test]
+fn a_read_row_accepts_a_stdlib_reader() {
+    let src = "use std::fs::{read_file}\n\n@capabilities(fs:read)\nfn main() {\n    let f: fn() -> str @ {fs:read} = || read_file(\"x\")\n    println(f())\n}\n";
+    assert_eq!(row_errors(src), Vec::<String>::new());
+}
+
+#[test]
+fn a_read_row_rejects_a_stdlib_writer() {
+    let src = "use std::fs::{write_file}\n\n@capabilities(io)\nfn main() {\n    let f: fn() -> i64 @ {fs:read} = || write_file(\"x\", \"y\")\n    println(to_string(f()))\n}\n";
+    assert_one_row_error(src, "fs:write");
+}
+
+/// A read-only open inside `deny!(fs:write)` stays accepted.
+#[test]
+fn a_stdlib_reader_inside_deny_write_checks_clean() {
+    let src = "use std::fs::{read_file}\n\n@capabilities(fs:read)\nfn main() {\n    let f = || read_file(\"x\")\n    deny!(fs:write) {\n        println(f())\n    }\n}\n";
+    assert_eq!(errors(src), Vec::<String>::new());
 }

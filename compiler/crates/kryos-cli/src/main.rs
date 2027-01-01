@@ -193,6 +193,12 @@ enum Commands {
         /// Same as `--message-format=json`.
         #[arg(long)]
         json: bool,
+
+        /// Print the capability row of every function and actor handler
+        /// (`fn main = {fs:read}`), sorted, on stdout. The exit code is the
+        /// check's own. `KRYOS_ROW_TRACE=1` prints the same report to stderr.
+        #[arg(long)]
+        dump_cap_types: bool,
     },
 
     /// Evaluate a one-liner expression (wraps in fn main and runs)
@@ -824,6 +830,7 @@ fn real_main() {
             capabilities_mode,
             message_format,
             json,
+            dump_cap_types,
         } => {
             let json = commands::json_requested(&message_format, json);
             // Resolve the enforcement mode: explicit --capabilities-mode wins,
@@ -847,7 +854,16 @@ fn real_main() {
             if watch {
                 commands::check::execute_watch(&path, skip_ownership, cap_mode, json)
             } else {
-                commands::check::execute_fmt(&path, skip_ownership, cap_mode, json)
+                if dump_cap_types {
+                    kryos_driver::request_cap_type_report();
+                }
+                let result = commands::check::execute_fmt(&path, skip_ownership, cap_mode, json);
+                if dump_cap_types {
+                    for line in kryos_driver::take_cap_type_report() {
+                        println!("{line}");
+                    }
+                }
+                result
             }
         }
 
