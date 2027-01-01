@@ -5057,6 +5057,25 @@ fn keep_closures_passed_to_escaping_params(functions: &mut [MirFunction]) {
                             }
                         }
                     }
+                    // A `dyn` method call names no callee: any method of the
+                    // trait may run. It borrows the argument only when no
+                    // function lets a parameter of the argument's type (or an
+                    // erased `any` one) escape; otherwise the caller keeps its
+                    // reference (a leak, never a freed env the callee kept).
+                    RValue::VtableCall { args, .. } => {
+                        for a in args {
+                            let Operand::Local(l) = a else { continue };
+                            if !fn_locals.contains(l) {
+                                continue;
+                            }
+                            let borrowed = local_ty(*l).is_some_and(|t| {
+                                !escaping_tys.contains(&t) && !escaping_tys.contains(&MirType::I64)
+                            });
+                            if !borrowed {
+                                keep.insert(*l);
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -9639,6 +9658,16 @@ fn drop_unescaped_str_temps_window(
                     // Called THROUGH (`fs[1]()`): a borrow.
                     RValue::CallIndirect { callee, args }
                         if mentions(callee, id) && !args.iter().any(|a| mentions(a, id)) =>
+                    {
+                        continue;
+                    }
+                    // An argument of a `dyn` method call (not its receiver):
+                    // the method borrows it like a direct method call, and
+                    // `keep_closures_passed_to_escaping_params` removes the
+                    // Drop again when some method may keep it. Treated as an
+                    // escape, the caller's reference was never released.
+                    RValue::VtableCall { object, args, .. }
+                        if !mentions(object, id) && args.iter().any(|a| mentions(a, id)) =>
                     {
                         continue;
                     }

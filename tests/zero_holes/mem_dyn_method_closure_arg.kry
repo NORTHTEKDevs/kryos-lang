@@ -1,0 +1,44 @@
+// v1.6 P1 fix pass: a closure passed as an argument to a `dyn` method call
+// was never released by the caller (the statement-end pass treated the
+// VtableCall argument as an escape): the ownership verifier stopped every
+// such program with `leak-on-return in main`. The callee borrows it like a
+// direct method call; a callee that keeps it (returns it) must
+// still see a live env.
+// expect-out: 7 | 8 | 15 | 42 | 43
+
+trait T {
+    fn go(self, f: fn() -> i64) -> i64
+    fn keep(self, f: fn() -> i64) -> fn() -> i64
+}
+
+struct X { n: i64 }
+
+impl T for X {
+    fn go(self, f: fn() -> i64) -> i64 {
+        return f() + self.n
+    }
+    fn keep(self, f: fn() -> i64) -> fn() -> i64 {
+        return f
+    }
+}
+
+fn mk() -> dyn T {
+    return X { n: 1 }
+}
+
+// A call through the kept value has no provable authority (heuristic
+// checker), so main grants it explicitly.
+@capabilities(all)
+fn main() {
+    let d: dyn T = mk()
+    println(to_string(d.go(|| 6)))
+    let k = 7
+    let g = || k
+    println(to_string(d.go(g)))
+    println(to_string(d.go(g) + d.go(|| 6)))
+    let base = 41
+    let h = d.keep(|| base + 1)
+    println(to_string(h()))
+    let h2 = d.keep(g)
+    println(to_string(h2() + 36))
+}
