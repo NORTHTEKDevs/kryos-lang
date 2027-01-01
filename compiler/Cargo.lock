@@ -1589,6 +1589,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kryos-verify"
+version = "1.5.0"
+dependencies = [
+ "kryos-ast",
+ "kryos-driver",
+ "kryos-mir",
+]
+
+[[package]]
 name = "leb128"
 version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"

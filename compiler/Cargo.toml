@@ -23,6 +23,7 @@ members = [
     "crates/kryos-doc",
     "crates/kryos-test-runner",
     "crates/kryos-fmt",
+    "crates/kryos-verify",
 ]
 exclude = ["fuzz"]
 
@@ -58,6 +59,7 @@ kryos-rt = { path = "crates/kryos-rt" }
 kryos-doc = { path = "crates/kryos-doc" }
 kryos-test-runner = { path = "crates/kryos-test-runner" }
 kryos-fmt = { path = "crates/kryos-fmt" }
+kryos-verify = { path = "crates/kryos-verify" }
 
 # External dependencies
 cranelift-codegen = "0.116"

@@ -1,0 +1,11 @@
+[package]
+name = "kryos-verify"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+kryos-ast.workspace = true
+kryos-mir.workspace = true
+
+[dev-dependencies]
+kryos-driver.workspace = true
