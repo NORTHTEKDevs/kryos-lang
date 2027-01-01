@@ -1,12 +1,33 @@
 # Capability-typed function values: final specification
 
-> Status: SPECIFICATION, not implemented. Supersedes the three independent
-> drafts synthesized below and the sketch in `docs/capability-roadmap.md`
-> Part 1b. Read `docs/capability-soundness.md` (24 invariants, R1-R7 failure
-> history) first — this document's entire job is to make that document's
-> theorem hold **by construction**, not by an ever-growing enumeration of
-> resolver cases. No code changed, no rebuild performed, per task
-> instruction.
+> Status (v1.6 P1): Stages 1-3 and 6 IMPLEMENTED; Stages 4, 5 and 7 deferred.
+>
+> - Surface syntax `fn(..) -> T @ {caps}`: `12c47651`.
+> - A written row seals the value (every flow into it is judged against the
+>   row, E0507 "its type allows"; charged at the call inside `deny!`):
+>   `7368ec9f`.
+> - `kryos check --dump-cap-types`, and extern natives charged in rows:
+>   `68953b28`.
+> - A call through an `any` value is charged `unknown`; the
+>   `tools/loop/cap_row_diff.sh` corpus harness: `b6207323`.
+> - `KRYOS_CAP_DUAL_RUN=1` (the rows and the checker must agree, or the
+>   compile stops with an internal compiler error): `2341b834`.
+> - Rows are erased: MIR and LLVM IR are byte-identical with and without
+>   them (`06a1b6ae`; reproducible LLVM IR `de70df43`).
+> - Security gate rows: `449b33d6`.
+>
+> Deferred: Stage 4 (a `kryos.toml` switch adds nothing observable), Stage 5
+> (annotating stdlib HOFs, documentation only), Stage 7 (the row layer
+> replacing the heuristic resolvers in `kryos-capabilities`, carried to v1.7:
+> it needs repeated dual-run cycles at full agreement first). The heuristic
+> checker stays the enforcing layer; a written row adds a check and never
+> removes one.
+>
+> Supersedes the three independent drafts synthesized below and the sketch in
+> `docs/capability-roadmap.md` Part 1b. Read `docs/capability-soundness.md`
+> (24 invariants, R1-R7 failure history) first: this document's job is to make
+> that document's theorem hold **by construction**, not by an ever-growing
+> enumeration of resolver cases.
 
 ## Judgment: which draft this is built from, and why
 

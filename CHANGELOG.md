@@ -29,7 +29,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   copied-binary case, and the E0505 note names `KRYOS_TRUSTED_STDLIB_DIR`
   when the stdlib `use std::` reads from is not trusted.
 
+### Added
+
+- Capability rows on function types, `fn(..) -> T @ {caps}`. A written row
+  seals the value: anything stored into it that needs more is `E0507`
+  ("function value needs `fs:write` but its type allows {fs:read}"), the row
+  follows the lattice (`io` covers `fs:read`, not the reverse), calling the
+  value charges the row (also inside `deny!`), and an unknown name in a row
+  is `E0507`. Rows are erased before codegen: MIR and LLVM IR are
+  byte-identical with and without them. New security gate rows pin it.
+- `kryos check --dump-cap-types` prints the capability row inferred for
+  each function and handler.
+- `KRYOS_CAP_DUAL_RUN=1` compares the row layer with the capability checker
+  on every unannotated function; a disagreement stops `check` / `build` with
+  an internal compiler error. `tools/loop/cap_row_diff.sh` runs the same
+  comparison over the corpus.
+
 ### Fixed
+
+- A call through an `any` value charged its function's capability row
+  nothing. It is now charged `unknown`, like a `dyn` call.
+- The LLVM backend emitted generated helpers (vtable and closure thunks,
+  drop and dup helpers) in hash-map order, so one program could give
+  different IR from one compile to the next. They are emitted in name order
+  now: the same program gives the same IR (reproducible builds and cache
+  keys).
 
 - A closure passed through a function-typed parameter to a function that
   stores it no longer leaks one reference per call (also through a

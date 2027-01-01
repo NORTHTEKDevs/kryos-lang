@@ -187,6 +187,47 @@ In a project, set it once in `kryos.toml` (a fresh `kryos new` already does):
 mode = "inferred"
 ```
 
+## Capability rows on function types (`fn(..) -> T @ {caps}`)
+
+A function type may carry a capability row after its return type. The row is
+the most the value may do:
+
+```kryos
+@capabilities(fs:read)
+fn run(f: fn() -> i64 @ {fs:read}) -> i64 {
+    return f()
+}
+
+@capabilities(io)
+fn main() {
+    let pure: fn(i64) -> i64 @ {} = |x| x + 1
+    println(to_string(run(|| file_exists("notes.txt")) + pure(1)))
+}
+```
+
+- Anything stored into a slot with a row (a `let`, a parameter, a struct
+  field, an array element, a function declared later) must stay within it.
+  `run(|| file_write("x", "y"))` is `E0507`: "function value needs `fs:write`
+  but its type allows {fs:read}", even though `main` holds `io`. `@ {}` admits
+  only pure functions.
+- The row follows the capability lattice: `@ {io}` admits a reader and a
+  writer, `@ {fs:read}` does not admit a value typed `@ {io}`.
+- Calling a value charges its row. Inside `deny!(fs:write)`, calling a
+  parameter typed `@ {fs:write}` is `E0110` even when no caller exists.
+- An unknown name in a row (`@ {bogus}`) is `E0507`.
+- A function type with no row is unchanged: its authority is inferred, as
+  before. A call through an `any` value is charged `unknown` (like a `dyn`
+  call), never nothing.
+- Rows are checked, then erased: they never change the generated code.
+
+`kryos check --dump-cap-types file.kry` prints the row the compiler infers for
+each function (`fn name = {fs:read}`; `?Cn` is a row still open, a parameter's
+or a recursive reference). The enforcing layer is still the capability
+checker; a row adds a check and removes none. With `KRYOS_CAP_DUAL_RUN=1`,
+`check` and `build` also compare the two layers for every unannotated
+function and stop with an internal compiler error if they disagree (a
+compiler bug to report, not an error in your program).
+
 ## Closure indirection, including containers, is checked (read this if you are trusting it with secrets)
 
 **If you are evaluating Kryos for a use case where capability enforcement is

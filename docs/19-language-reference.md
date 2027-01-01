@@ -141,7 +141,19 @@ position.
 ```kryos
 fn(i64, i64) -> i64           // function pointer type
 async fn(str) -> Result<str>  // async function
+fn() -> str @ {fs:read}       // with a capability row (v1.6)
+fn(i64) -> i64 @ {}           // a pure function value
 ```
+
+```
+fn_type  := "async"? "fn" "(" (type ("," type)*)? ")" ("->" type)? cap_row?
+cap_row  := "@" "{" (capability ("," capability)*)? "}"
+```
+
+A capability row bounds what a value of the type may do: every value stored
+into it must stay within the row (`E0507`), and calling it charges the row.
+`capability` is any name `@capabilities(..)` accepts (`fs:read`, `io`, `net`,
+...). Rows are erased after type checking. See `docs/10-capabilities.md`.
 
 ### 2.4 References
 
