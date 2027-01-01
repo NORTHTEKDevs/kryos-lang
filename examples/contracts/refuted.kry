@@ -1,0 +1,27 @@
+// A contract that does not hold: `kryos check --verify` reports E0560
+// with a counterexample and exits 1. Plain `kryos check` accepts it.
+
+@ensures(result > x)
+fn off_by_one(x: i64) -> i64 {
+    if x > 100 {
+        return x
+    }
+    return x + 1
+}
+
+// No @invariant on this loop, so --verify reports the ensures as unknown
+// (W0560) instead of guessing.
+@ensures(result >= 0)
+fn spin(n: i64) -> i64 {
+    let mut i = 0
+    while i < n {
+        i = i + 1
+    }
+    return i
+}
+
+@capabilities(io)
+fn main() {
+    println(to_string(off_by_one(3)))
+    println(to_string(spin(4)))
+}

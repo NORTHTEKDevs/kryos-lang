@@ -27,7 +27,7 @@ jobs:
       - name: Install native deps
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y libsqlite3-dev libssl-dev pkg-config
+          sudo apt-get install -y libsqlite3-dev libssl-dev pkg-config z3
 
       - name: Build (release)
         working-directory: compiler
@@ -168,6 +168,12 @@ jobs:
         # compile and run, and (cargo tests) that every exported kryos_* native is
         # classified and every stdlib export declares the authority it exercises.
         run: bash tests/bypass_gate.sh
+
+      - name: SMT verify gate (kryos check --verify on examples/contracts)
+        # Proved, refuted (E0560 + counterexample, exit 1) and unknown (W0560)
+        # verdicts through z3, plain `check` erasing contracts, and the
+        # no-solver path warning instead of failing.
+        run: bash tests/smt_verify_gate.sh
 
       - name: REPL capability gate (a session holds only what it was granted)
         # `kryos repl` ran every gated builtin at the prompt with no check: its

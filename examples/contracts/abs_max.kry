@@ -1,0 +1,25 @@
+// Contracts checked by `kryos check --verify`: every one here is proved.
+
+@ensures(result >= a)
+@ensures(result >= b)
+fn larger(a: i64, b: i64) -> i64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+@requires(x > -1000000)
+@ensures(result >= 0)
+fn magnitude(x: i64) -> i64 {
+    if x < 0 {
+        return 0 - x
+    }
+    return x
+}
+
+@capabilities(io)
+fn main() {
+    println(to_string(larger(3, 7)))
+    println(to_string(magnitude(-5)))
+}
