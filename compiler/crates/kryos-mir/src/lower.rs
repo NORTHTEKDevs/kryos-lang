@@ -1792,6 +1792,20 @@ pub fn lower_module_with_receivers(
     let_types: &HashMap<kryos_errors::Span, ast::TypeExpr>,
     actor_receivers: &HashMap<(kryos_errors::Span, String, usize), String>,
 ) -> MirModule {
+    // Contract ghosts (v1.6 P2) exist only for `kryos check --verify`: a
+    // normal build lowers the module as if they were never written. The
+    // copy is made only when a ghost is present.
+    let erased;
+    let module = if !crate::contracts::verify_contracts() && module.declarations.iter().any(|d| d.is_contract_ghost()) {
+        erased = ast::Module {
+            name: module.name.clone(),
+            declarations: module.declarations.iter().filter(|d| !d.is_contract_ghost()).cloned().collect(),
+            span: module.span,
+        };
+        &erased
+    } else {
+        module
+    };
     let t_register = std::time::Instant::now();
     let mut ctx = LoweringContext::new();
     ctx.lambda_param_types = cache::SpanTable::new(lambda_param_types.clone());
@@ -16177,9 +16191,29 @@ fn lower_stmt_inner(ctx: &mut LoweringContext, stmt: &ast::Stmt) {
         }
 
         ast::Stmt::While {
-            condition, body, ..
+            condition,
+            body,
+            invariants,
+            ..
         } => {
-            lower_while(ctx, condition, body);
+            // `@invariant`s (v1.6 P2) are lowered only for `--verify`, as
+            // `__kryos_loop_inv(e) && c` so each is evaluated at the loop
+            // header; the marker call is the encoder's, never codegen's.
+            if crate::contracts::verify_contracts() && !invariants.is_empty() {
+                let span = condition.span();
+                let mut cond = condition.clone();
+                for inv in invariants.iter().rev() {
+                    let marker = ast::Expr::FnCall {
+                        callee: Box::new(ast::Expr::Identifier { name: ast::LOOP_INV_FN.to_string(), span }),
+                        args: vec![inv.clone()],
+                        span,
+                    };
+                    cond = ast::Expr::BinaryOp { op: ast::BinOp::And, left: Box::new(marker), right: Box::new(cond), span };
+                }
+                lower_while(ctx, &cond, body);
+            } else {
+                lower_while(ctx, condition, body);
+            }
         }
 
         ast::Stmt::For {
@@ -37200,6 +37234,7 @@ fn ensure_container_eq_helper(ctx: &mut LoweringContext, ty: &MirType) -> String
                 condition: bin(ast::BinOp::Lt, id("__eq_i"), call("len", vec![id("__eq_ks")])),
                 body: ast::Block { stmts: body, span },
                 span,
+                invariants: Vec::new(),
             });
         }
         _ => {
@@ -37216,6 +37251,7 @@ fn ensure_container_eq_helper(ctx: &mut LoweringContext, ty: &MirType) -> String
                 condition: bin(ast::BinOp::Lt, id("__eq_i"), call("len", vec![id("__eq_a")])),
                 body: ast::Block { stmts: body, span },
                 span,
+                invariants: Vec::new(),
             });
         }
     }
@@ -37364,6 +37400,7 @@ fn ensure_fmt_helper(ctx: &mut LoweringContext, ty: &MirType) -> Option<String> 
                     span,
                 },
                 span,
+                invariants: Vec::new(),
             },
         ]
     };

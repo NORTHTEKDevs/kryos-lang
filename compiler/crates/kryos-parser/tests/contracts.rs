@@ -2,7 +2,7 @@
 //! functions, `@invariant` folds into its `while` condition, and the ghost
 //! name space is reserved.
 
-use kryos_ast::{BinOp, Decl, Expr, Stmt, CONTRACT_PREFIX, LOOP_INV_FN};
+use kryos_ast::{BinOp, Decl, Expr, Stmt, CONTRACT_PREFIX};
 use kryos_lexer::Lexer;
 use kryos_parser::parse;
 
@@ -55,51 +55,35 @@ fn parses_requires_and_ensures_into_ghosts() {
     assert_eq!(contracts.len(), 3, "f keeps its contract annotations");
 }
 
-fn while_condition(m: &kryos_ast::Module) -> Expr {
+fn while_invariants(m: &kryos_ast::Module) -> (Vec<Expr>, Expr) {
     let Decl::Function { body, .. } = find_fn(m, "f") else { unreachable!() };
     for s in &body.as_ref().unwrap().stmts {
-        if let Stmt::While { condition, .. } = s {
-            return condition.clone();
+        if let Stmt::While { invariants, condition, .. } = s {
+            return (invariants.clone(), condition.clone());
         }
     }
     panic!("no while");
 }
 
-fn is_inv_call(e: &Expr) -> bool {
-    matches!(e, Expr::FnCall { callee, args, .. }
-        if args.len() == 1 && matches!(callee.as_ref(), Expr::Identifier { name, .. } if name == LOOP_INV_FN))
-}
-
 #[test]
-fn invariant_folds_into_while_condition() {
+fn invariant_attaches_to_while() {
     let m = parse_ok(
         "fn f() {\n    let mut i = 0\n    @invariant(i >= 0)\n    while i < 10 {\n        i = i + 1\n    }\n}\n",
     );
-    let Expr::BinaryOp { op: BinOp::And, left, right, .. } = while_condition(&m) else {
-        panic!("condition is not `inv && c`");
-    };
-    assert!(is_inv_call(&left));
-    assert!(matches!(*right, Expr::BinaryOp { op: BinOp::Lt, .. }));
-    let (invs, c) = kryos_ast::split_loop_invariants(&Expr::BinaryOp {
-        op: BinOp::And,
-        left,
-        right,
-        span: kryos_ast::Span::DUMMY,
-    })
-    .map(|(i, c)| (i.len(), c.clone()))
-    .unwrap();
-    assert_eq!(invs, 1);
-    assert!(matches!(c, Expr::BinaryOp { op: BinOp::Lt, .. }));
+    let (invs, cond) = while_invariants(&m);
+    assert_eq!(invs.len(), 1);
+    assert!(matches!(invs[0], Expr::BinaryOp { op: BinOp::GtEq, .. }));
+    assert!(matches!(cond, Expr::BinaryOp { op: BinOp::Lt, .. }), "condition stays as written");
 }
 
 #[test]
-fn several_invariants_nest_left() {
+fn several_invariants_keep_source_order() {
     let m = parse_ok(
         "fn f() {\n    let mut i = 0\n    @invariant(i >= 0)\n    @invariant(i <= 10)\n    while i < 10 {\n        i = i + 1\n    }\n}\n",
     );
-    let cond = while_condition(&m);
-    let (invs, _) = kryos_ast::split_loop_invariants(&cond).expect("two invariants");
+    let (invs, _) = while_invariants(&m);
     assert_eq!(invs.len(), 2);
+    assert!(matches!(invs[1], Expr::BinaryOp { op: BinOp::LtEq, .. }));
 }
 
 #[test]

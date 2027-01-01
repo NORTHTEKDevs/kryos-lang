@@ -17,6 +17,7 @@
 
 pub mod async_lower;
 pub mod consteval;
+pub mod contracts;
 pub mod copy_own;
 pub mod debug_lines;
 pub mod display;
@@ -31,6 +32,7 @@ pub mod verify_own;
 pub mod shared_own;
 
 // Re-export key types for convenience.
+pub use contracts::{set_verify_contracts, verify_contracts};
 pub use debug_lines::{set_debug_line_resolver, DebugLineResolver};
 pub use ir::*;
 pub use lower::{

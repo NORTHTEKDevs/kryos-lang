@@ -71,6 +71,9 @@ pub enum Stmt {
         condition: Expr,
         body: Block,
         span: Span,
+        /// `@invariant(e)`s written before the loop (v1.6 P2). Checked as
+        /// pure `bool` code; read only by `--verify` lowering, never run.
+        invariants: Vec<Expr>,
     },
     Break {
         span: Span,
@@ -101,7 +104,7 @@ pub enum Stmt {
         expr: Expr,
         span: Span,
     },
-    /// `deny!(net, ffi) { ... }` — lexically narrows the active capability set
+    /// `deny!(net, ffi) { ... }` - lexically narrows the active capability set
     /// for the body, removing the denied capabilities. Compile-time only; at
     /// runtime the body executes exactly as if the wrapper were absent.
     DenyBlock {

@@ -815,13 +815,12 @@ impl Formatter {
             }
 
             Stmt::While {
-                condition, body, ..
+                condition,
+                body,
+                invariants,
+                ..
             } => {
-                let (invs, condition) = match kryos_ast::split_loop_invariants(condition) {
-                    Some((invs, c)) => (invs, c),
-                    None => (Vec::new(), condition),
-                };
-                for inv in invs {
+                for inv in invariants {
                     let text = self.fmt_expr_to_string(inv);
                     self.write_indent();
                     self.write("@invariant(");
@@ -1404,13 +1403,12 @@ impl Formatter {
                 )
             }
             Stmt::While {
-                condition, body, ..
+                condition,
+                body,
+                invariants,
+                ..
             } => {
-                let (invs, condition) = match kryos_ast::split_loop_invariants(condition) {
-                    Some((invs, c)) => (invs, c),
-                    None => (Vec::new(), condition),
-                };
-                let prefix: String = invs
+                let prefix: String = invariants
                     .iter()
                     .map(|inv| format!("@invariant({}) ", self.fmt_expr_to_string(inv)))
                     .collect();

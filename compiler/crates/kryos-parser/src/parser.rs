@@ -963,8 +963,8 @@ impl Parser {
         }
     }
 
-    /// `@invariant(e)`s directly before a `while`: fold them into its
-    /// condition as `__kryos_loop_inv(e1) && .. && c` (nested left).
+    /// `@invariant(e)`s directly before a `while`: kept on the loop
+    /// (`Stmt::While::invariants`), never in its condition.
     fn parse_contract_stmt(&mut self) -> Option<Stmt> {
         let mut invs: Vec<(Expr, Span)> = Vec::new();
         while self.at_contract_annotation() {
@@ -986,24 +986,8 @@ impl Parser {
             return self.parse_statement_inner();
         }
         let mut stmt = self.parse_while();
-        if let Stmt::While { condition, .. } = &mut stmt {
-            let mut acc: Option<Expr> = None;
-            for (e, span) in invs {
-                let call = Expr::FnCall {
-                    callee: Box::new(Expr::Identifier { name: LOOP_INV_FN.to_string(), span }),
-                    args: vec![e],
-                    span,
-                };
-                acc = Some(match acc {
-                    None => call,
-                    Some(prev) => Expr::BinaryOp { op: BinOp::And, left: Box::new(prev), right: Box::new(call), span },
-                });
-            }
-            if let Some(acc) = acc {
-                let span = condition.span();
-                let c = std::mem::replace(condition, Expr::BoolLiteral { value: true, span });
-                *condition = Expr::BinaryOp { op: BinOp::And, left: Box::new(acc), right: Box::new(c), span };
-            }
+        if let Stmt::While { invariants, .. } = &mut stmt {
+            *invariants = invs.into_iter().map(|(e, _)| e).collect();
         }
         Some(stmt)
     }
@@ -2249,6 +2233,7 @@ impl Parser {
             condition: Expr::BoolLiteral { value: true, span: start },
             body,
             span: start.merge(end),
+            invariants: Vec::new(),
         }
     }
 
@@ -2266,6 +2251,7 @@ impl Parser {
             condition,
             body,
             span: start.merge(end),
+            invariants: Vec::new(),
         }
     }
 
@@ -2320,6 +2306,7 @@ impl Parser {
             condition: Expr::BoolLiteral { value: true, span: start },
             body: loop_body,
             span,
+            invariants: Vec::new(),
         }
     }
 

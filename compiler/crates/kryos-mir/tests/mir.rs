@@ -209,6 +209,7 @@ fn while_loop_back_edge() {
             condition: bool_lit(true),
             body: block(vec![expr_stmt(int_lit(42))]),
             span: S,
+            invariants: Vec::new(),
         }]),
     )]);
 

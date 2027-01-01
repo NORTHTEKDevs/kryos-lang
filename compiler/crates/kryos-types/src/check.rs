@@ -9271,7 +9271,16 @@ impl TypeChecker {
                 condition,
                 body,
                 span,
+                invariants,
             } => {
+                // `@invariant(e)` (v1.6 P2): checked where the loop starts,
+                // like its condition; it never runs.
+                for inv in invariants {
+                    let inv_ty = self.infer_expr(inv);
+                    if let Err(diag) = self.engine.unify(&Type::Bool, &inv_ty, inv.span()) {
+                        self.diagnostics.push(diag);
+                    }
+                }
                 let cond_ty = self.infer_expr(condition);
                 if let Err(diag) = self.engine.unify(&Type::Bool, &cond_ty, *span) {
                     self.diagnostics.push(diag);
@@ -19357,18 +19366,6 @@ fn type_check_with_lambda_params_inner(
         own_cap_var: checker.builtin_cap_var,
         params: vec![("value".to_string(), Type::Error)],
         ret: Type::Str,
-    });
-
-    // __kryos_loop_inv(b: bool) -> bool - the marker an `@invariant(e)`
-    // folds into its loop condition (v1.6 P2); erased before codegen.
-    checker.env.define_function(FunctionSig {
-        name: kryos_ast::LOOP_INV_FN.to_string(),
-        generic_params: vec![],
-        generic_var_ids: vec![],
-        generic_cap_var_ids: vec![],
-        own_cap_var: checker.builtin_cap_var,
-        params: vec![("invariant".to_string(), Type::Bool)],
-        ret: Type::Bool,
     });
 
     // char_code(c: str) -> i64 - Unicode code point of first character
