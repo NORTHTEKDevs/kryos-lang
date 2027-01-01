@@ -422,6 +422,21 @@ with `let mut`") -- a parameter name itself is always immutable. To reassign
 the whole value, shadow it with a local first: `let mut p2 = p` then
 reassign `p2`.
 
+**Contracts (v1.6).** A free function may be preceded by any number of
+`@requires(e)` and `@ensures(e)` annotations, and a `while` by any number of
+`@invariant(e)` annotations on the lines directly before it:
+
+```
+contract  ::= ("@requires" | "@ensures") "(" expr ")" NEWLINE
+invariant ::= "@invariant" "(" expr ")" NEWLINE
+```
+
+`e` must be a `bool` expression that needs no capability; inside
+`@ensures`, `result` is the return value. Contracts have no run-time
+effect: `kryos check --verify` proves them with Z3 and every other command
+erases them after type checking. Anywhere else they are `E0110`. See
+[Contracts](21-contracts.md).
+
 ### 5.2 Structs
 
 ```kryos
@@ -855,7 +870,7 @@ What "implemented" means in v1.0.0:
 | `unsafe` blocks             | Implemented         |
 | FFI (extern "C")            | Implemented         |
 | Cross-compile (LLVM)        | Implemented         |
-| `--explain` for errors      | 32 codes documented |
+| `--explain` for errors      | 51 codes documented |
 | Bounded channels            | Not yet             |
 | Explicit lifetimes          | No (frame-local refs) |
 | Closures with explicit capture | Not yet          |

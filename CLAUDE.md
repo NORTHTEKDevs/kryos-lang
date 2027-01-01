@@ -158,6 +158,8 @@ When writing Kryos for a `kryos new` project, put `@capabilities(...)` on `main`
 
 **Capability rows (v1.6):** a function type may bound its value's authority, `fn() -> str @ {fs:read}` (`@ {}` = pure): storing a value that needs more is `E0507` ("its type allows"), calling it charges the row (also inside `deny!`), and rows never change codegen. `kryos check --dump-cap-types` prints each function's inferred row. See `docs/10-capabilities.md`.
 
+**Contracts (v1.6):** `@requires(e)` / `@ensures(e)` (`result` = the return value) go before a free `fn`, `@invariant(e)` on the line directly before a `while`; `e` is a capability-free `bool`. They never run: `kryos check --verify` proves them with Z3 (`KRYOS_Z3` or `z3` on PATH; refuted = `E0560` + counterexample + exit 1, unknown = `W0560`), everything else erases them. Only `i64` / `bool` are modeled, and a contracted function needs an `@invariant` on every loop. See `docs/21-contracts.md`.
+
 ### Sub-capabilities (least-privilege)
 
 Capabilities come in coarse families and finer **sub-capabilities** written `family:scope`:
@@ -256,7 +258,7 @@ Package registry: `NORTHTEKDevs/kryos-registry` on GitHub. **`kryos pkg install`
 | `kryos doc`                   | Generate Markdown (stdout) from `///` doc comments; `--html` for HTML. |
 | `kryos pkg add <name>`        | Resolve and install a registry package.                        |
 | `kryos lsp`                   | Language server (stdio).                                       |
-| `kryos explain <code>`        | rustc-style long-form error explanation. e.g. `kryos explain E0300`. 32 codes documented. |
+| `kryos explain <code>`        | rustc-style long-form error explanation. e.g. `kryos explain E0300`. 51 codes documented. |
 | `kryos dap`                   | Start the source-level debugger (Debug Adapter Protocol, stdio). |
 | `kryos audit [path]`          | Audit capability usage, extern surface, and secret patterns.   |
 | `kryos bindgen <header.h>`    | Generate Kryos `extern` declarations from a C header.          |

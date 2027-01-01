@@ -20,6 +20,7 @@ Every `kryos` subcommand at a glance. For full options, run `kryos <command> --h
 | --- | --- |
 | `kryos check [path]` | Fast type-check without codegen |
 | `kryos check [path] --watch` | Re-type-check on every save (mtime poll) |
+| `kryos check [path] --verify` | Also prove `@requires` / `@ensures` / `@invariant` with Z3 (`KRYOS_Z3` or `z3` on PATH); refuted is E0560 + exit 1, unknown is W0560. `--verify-timeout=MS` (default 5000), `--verify-json` for one JSON array. See `docs/21-contracts.md` |
 | `kryos fmt [files]` | Format source in-place (or `--check` for CI) |
 | `kryos lint [path]` | AST-driven lints (L001 large-fn, L003 magic numbers, L005 shadow, L006 todo) |
 | `kryos audit [path]` | Capability inventory + extern blocks + 13 secret-pattern scan |

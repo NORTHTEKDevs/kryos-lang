@@ -1058,6 +1058,21 @@ non-array value, a ceiling for a package that is neither declared nor
 installed, or a top-level `[caps]` table is a `kryos.toml` error. See
 [Dependency ceilings](10-capabilities.md#dependency-ceilings).
 
+### E0560 -- contract refuted by `kryos check --verify`
+
+Z3 found inputs for which a `@requires` (at a call), `@ensures` or
+`@invariant` does not hold. The diagnostic gives the contract's line and the
+counterexample; `kryos check --verify` exits 1. Fix the code or the
+contract. See [Contracts](21-contracts.md).
+
+### W0560 -- contract could not be verified
+
+`kryos check --verify` could not decide a contract: no solver was found
+(`KRYOS_Z3` or `z3` on PATH), the query timed out, or the function uses
+something the verifier does not model (a type other than `i64` / `bool`, a
+loop without `@invariant`). The reason is in the message; the exit code is
+not affected.
+
 ### W0400 -- tracked value discarded
 
 A `Tracked<T>` value (from `std::tracked`) carries provenance/lineage

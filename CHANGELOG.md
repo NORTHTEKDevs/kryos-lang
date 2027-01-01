@@ -44,6 +44,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   on every unannotated function; a disagreement stops `check` / `build` with
   an internal compiler error. `tools/loop/cap_row_diff.sh` runs the same
   comparison over the corpus.
+- Contracts: `@requires(e)` / `@ensures(e)` on free functions and
+  `@invariant(e)` on `while` loops, type-checked as capability-free `bool`
+  expressions and erased from every build. `kryos check --verify` proves
+  them with Z3 over 64-bit integers (`--verify-timeout=MS`, `--verify-json`):
+  a refuted contract is `E0560` with a counterexample and exit 1, one it
+  cannot decide is `W0560`. Answers are cached in the per-user cache root,
+  never in the project. `docs/21-contracts.md`, `examples/contracts/` and
+  `tests/smt_verify_gate.sh` (run in Linux CI with z3).
 
 ### Fixed
 
