@@ -15,6 +15,7 @@
 //! built without pulling in Cranelift or LLVM.
 
 pub mod build_cache;
+mod cap_dual;
 pub mod code_cache;
 mod ceilings;
 pub mod config;

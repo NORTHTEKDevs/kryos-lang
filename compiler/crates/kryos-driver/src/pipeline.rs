@@ -751,6 +751,7 @@ fn compile_module_impl(
     //    The elaborating entry point also rewrites the builtin method calls it
     //    accepted (`xs.len()` as `len(xs)`) into the ordinary calls they mean, so
     //    ownership, capabilities and MIR below see exactly the global spelling.
+    crate::cap_dual::prepare();
     let (type_diags, lambda_param_types, let_types, receivers) = type_check_elaborated_receivers(&mut module);
     let has_type_errors = type_diags.iter().any(|d| d.is_error());
     diagnostics.extend(type_diags);
@@ -789,8 +790,14 @@ fn compile_module_impl(
         let ceiling = crate::ceilings::dependency_ceiling_diags(&module, &receivers, entry, &cap_diags);
         cap_diags.extend(ceiling);
     }
-    let has_cap_errors = cap_diags.iter().any(|d| d.is_error());
+    let mut has_cap_errors = cap_diags.iter().any(|d| d.is_error());
     diagnostics.extend(cap_diags);
+    if !has_type_errors && !has_cap_errors {
+        if let Some(ice) = crate::cap_dual::disagreement(&module) {
+            diagnostics.push(ice);
+            has_cap_errors = true;
+        }
+    }
     crate::stage_timer::mark("capabilities");
 
     // 8. Bail if any analysis pass produced errors
@@ -1594,6 +1601,7 @@ pub fn check_file_with_options_full(
     skip_ownership: bool,
     cap_mode: CapabilityMode,
 ) -> (Vec<Diagnostic>, SourceMap) {
+    crate::cap_dual::prepare();
     match check_front_end(path) {
         Ok(front) => check_analyses(front, path, skip_ownership, cap_mode),
         Err(stopped) => stopped,
@@ -1608,6 +1616,7 @@ pub fn check_text_with_options_full(
     skip_ownership: bool,
     cap_mode: CapabilityMode,
 ) -> (Vec<Diagnostic>, SourceMap) {
+    crate::cap_dual::prepare();
     match check_front_end_source(source, path, &kryos_ast::CfgContext::for_host(false)) {
         Ok(front) => check_analyses(front, path, skip_ownership, cap_mode),
         Err(stopped) => stopped,
@@ -1636,6 +1645,9 @@ fn check_analyses(
     let ceiling = crate::ceilings::dependency_ceiling_diags(&module, &receivers, path, &cap_diags);
     diagnostics.extend(cap_diags);
     diagnostics.extend(ceiling);
+    if !diagnostics.iter().any(|d| d.is_error()) {
+        diagnostics.extend(crate::cap_dual::disagreement(&module));
+    }
     crate::stage_timer::mark("capabilities");
     crate::stage_timer::total();
 
