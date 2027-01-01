@@ -1878,7 +1878,7 @@ impl LlvmCodegen {
     /// dispatch through `env[0]` regardless of how many captures the
     /// closure has.
     fn emit_closure_thunks(&mut self) {
-        let sig_snapshot: Vec<(String, usize, String, Vec<Option<MirType>>)> = self
+        let mut sig_snapshot: Vec<(String, usize, String, Vec<Option<MirType>>)> = self
             .closure_user_sig
             .iter()
             .map(|(name, (n, ret))| {
@@ -1890,6 +1890,9 @@ impl LlvmCodegen {
                 (name.clone(), *n, ret.clone(), caps)
             })
             .collect();
+        // Out of a HashMap: emit in name order so a program always gives the
+        // same IR (reproducible builds, build-cache keys).
+        sig_snapshot.sort_by(|a, b| a.0.cmp(&b.0));
 
         for (func_name, user_params, ret_ty, cap_types) in &sig_snapshot {
             let thunk_name = format!("{func_name}_env");
@@ -2314,6 +2317,9 @@ impl LlvmCodegen {
                 }
             }
         }
+        // Out of a HashMap: emit in name order so a program always gives the
+        // same IR (reproducible builds, build-cache keys).
+        method_set.sort();
 
         for method_name in method_set {
             let param_types = match self.func_param_types.get(&method_name).cloned() {
@@ -2430,16 +2436,20 @@ impl LlvmCodegen {
     /// `__kryos_drop_MyStruct(ptr)` recursively frees nested heap fields then
     /// frees the struct/enum allocation. Used by array element drop loops.
     fn emit_type_drop_helpers(&mut self) {
-        let struct_defs: Vec<(String, Vec<(String, MirType)>)> = self
+        let mut struct_defs: Vec<(String, Vec<(String, MirType)>)> = self
             .struct_defs
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let enum_defs: Vec<(String, Vec<EnumVariantDef>)> = self
+        let mut enum_defs: Vec<(String, Vec<EnumVariantDef>)> = self
             .enum_defs
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        // Out of a HashMap: emit in name order so a program always gives the
+        // same IR (reproducible builds, build-cache keys).
+        struct_defs.sort_by(|a, b| a.0.cmp(&b.0));
+        enum_defs.sort_by(|a, b| a.0.cmp(&b.0));
 
         let has_heap_fields = |fields: &[(String, MirType)]| -> bool {
             fields.iter().any(|(_, ty)| {
@@ -2900,11 +2910,14 @@ impl LlvmCodegen {
     /// until runtime (unlike the construction-site fix, which knows the
     /// variant statically from `variant_idx`).
     fn emit_enum_dup_field_helpers(&mut self) {
-        let enum_defs: Vec<(String, Vec<EnumVariantDef>)> = self
+        let mut enum_defs: Vec<(String, Vec<EnumVariantDef>)> = self
             .enum_defs
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        // Out of a HashMap: emit in name order so a program always gives the
+        // same IR (reproducible builds, build-cache keys).
+        enum_defs.sort_by(|a, b| a.0.cmp(&b.0));
 
         fn dupable_fields(fields: &[MirType]) -> Vec<(usize, &MirType)> {
             fields
@@ -3116,12 +3129,15 @@ impl LlvmCodegen {
             source_file: None,
             source_line: 0,
         };
-        let names: Vec<String> = self
+        let mut names: Vec<String> = self
             .struct_defs
             .keys()
             .filter(|n| n.as_str() != "Map")
             .cloned()
             .collect();
+        // Out of a HashMap: emit in name order so a program always gives the
+        // same IR (reproducible builds, build-cache keys).
+        names.sort();
         for name in names {
             let drop_name = format!("__kryos_arc_drop_{name}");
             self.emit_line(&format!("define internal void @{drop_name}(ptr %ptr) {{"));
@@ -3160,7 +3176,8 @@ impl LlvmCodegen {
         // The enum analog: a map's enum value is an arc box holding the
         // inline `{ tag, words.. }`; released like a map-slot overwrite
         // releases one (payload, then the box).
-        let enum_names: Vec<String> = self.enum_defs.keys().cloned().collect();
+        let mut enum_names: Vec<String> = self.enum_defs.keys().cloned().collect();
+        enum_names.sort();
         for name in enum_names {
             // `shared <enum>`: the arc block holds the inline `{ tag, words.. }`.
             // Its drop function releases the active variant's payload (a

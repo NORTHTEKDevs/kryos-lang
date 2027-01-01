@@ -82,5 +82,36 @@ fn rows_leave_the_llvm_ir_byte_identical() {
     let with = llvm_ir_of(&path, WITH_ROWS);
     let without = llvm_ir_of(&path, &without_rows());
     assert!(with.contains("define"), "no IR: {with}");
-    assert!(with.as_bytes() == without.as_bytes(), "LLVM IR differs with rows");
+    if with.as_bytes() != without.as_bytes() {
+        let dir = path.parent().unwrap();
+        std::fs::write(dir.join("with.ll"), &with).unwrap();
+        std::fs::write(dir.join("without.ll"), &without).unwrap();
+        panic!("LLVM IR differs with rows (see {})", dir.display());
+    }
+}
+
+/// The erasure comparison above is only meaningful if one program always
+/// lowers to the same IR: the type drop helpers, enum helpers, arc drops and
+/// vtable thunks used to come out in HashMap order, different per process.
+#[test]
+fn the_same_program_gives_the_same_llvm_ir_every_time() {
+    let path = program_dir("repro").join("p.kry");
+    let first = llvm_ir_of(&path, &without_rows());
+    for round in 1..4 {
+        let again = llvm_ir_of(&path, &without_rows());
+        assert!(first == again, "LLVM IR changed on compile {round}");
+    }
+}
+
+const DYN_PROGRAM: &str = "trait Shape {\n    fn area(self) -> i64\n    fn name(self) -> str\n    fn sides(self) -> i64\n}\n\nstruct Sq { s: i64 }\nstruct Rect { w: i64, h: i64 }\nstruct Tri { b: i64, h: i64 }\n\nimpl Shape for Sq {\n    fn area(self) -> i64 { return self.s * self.s }\n    fn name(self) -> str { return \"sq\" }\n    fn sides(self) -> i64 { return 4 }\n}\n\nimpl Shape for Rect {\n    fn area(self) -> i64 { return self.w * self.h }\n    fn name(self) -> str { return \"rect\" }\n    fn sides(self) -> i64 { return 4 }\n}\n\nimpl Shape for Tri {\n    fn area(self) -> i64 { return self.b * self.h / 2 }\n    fn name(self) -> str { return \"tri\" }\n    fn sides(self) -> i64 { return 3 }\n}\n\nfn show(d: dyn Shape) -> str {\n    return d.name() + to_string(d.area() + d.sides())\n}\n\nfn main() {\n    let a: dyn Shape = Sq { s: 2 }\n    let b: dyn Shape = Rect { w: 2, h: 3 }\n    let c: dyn Shape = Tri { b: 4, h: 2 }\n    println(show(a) + show(b) + show(c))\n}\n";
+
+#[test]
+fn a_program_with_trait_objects_gives_the_same_llvm_ir_every_time() {
+    let path = program_dir("repro_dyn").join("p.kry");
+    let first = llvm_ir_of(&path, DYN_PROGRAM);
+    assert!(first.contains("define"), "no IR: {first}");
+    for round in 1..6 {
+        let again = llvm_ir_of(&path, DYN_PROGRAM);
+        assert!(first == again, "LLVM IR changed on compile {round}");
+    }
 }
