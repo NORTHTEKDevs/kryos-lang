@@ -191,7 +191,15 @@ pub fn store(key: &CacheKey, bytes: &[u8], ctx: &CacheContext) {
     let Some(mac_key) = key_for_store() else {
         return;
     };
-    if fs::create_dir_all(&root).is_err() || !is_real_dir(&root) || !root.parent().is_some_and(is_real_dir) {
+    // Judge an existing `build` dir before creating anything: create_dir_all
+    // would otherwise make the version dir wherever a linked one points.
+    let Some(build_dir) = root.parent() else {
+        return;
+    };
+    if fs::symlink_metadata(build_dir).is_ok() && !is_real_dir(build_dir) {
+        return;
+    }
+    if fs::create_dir_all(&root).is_err() || !is_real_dir(&root) || !is_real_dir(build_dir) {
         return;
     }
     let stem = key.as_filename();
@@ -768,6 +776,35 @@ mod tests {
         store(&key, b"bytes", &ctx());
         assert!(!bin_path(&tmp, &key).exists(), "stored under a key others can read");
         assert!(lookup(&key).is_none());
+        release(&tmp, &key_file);
+    }
+
+    /// Generalization probe: a `build` dir that is a link (a junction on
+    /// Windows, a symlink elsewhere) gets nothing created through it, not even
+    /// the empty version directory.
+    #[test]
+    fn a_linked_build_dir_gets_nothing_created_through_it() {
+        let _guard = lock();
+        let (tmp, key_file) = isolated("linkbuild");
+        let elsewhere = key_file.parent().unwrap().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::create_dir_all(&tmp).unwrap();
+        let link = tmp.join("build");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&elsewhere)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let key = CacheKey::new("fn j() {}", &ctx());
+        store(&key, b"ARTIFACT", &ctx());
+        let made: Vec<_> = fs::read_dir(&elsewhere).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(made.is_empty(), "created through a linked build dir: {made:?}");
         release(&tmp, &key_file);
     }
 
