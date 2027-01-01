@@ -1,0 +1,14 @@
+use std::fs::{read_file}
+
+fn load(p: str) -> str {
+    return read_file(p)
+}
+
+fn pure(x: i64) -> i64 {
+    return x + 1
+}
+
+@capabilities(fs:read)
+fn main() {
+    println(load("x") + to_string(pure(1)))
+}

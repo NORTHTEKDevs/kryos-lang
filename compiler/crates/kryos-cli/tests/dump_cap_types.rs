@@ -66,3 +66,12 @@ fn a_stdlib_callee_row_is_resolved_and_stdlib_functions_are_left_out() {
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout.lines().collect::<Vec<_>>(), vec!["fn main = {fs:read}", "fn pure = {}"]);
 }
+
+#[test]
+fn a_call_through_an_any_value_is_charged_unknown() {
+    let src = "fn id(a: any) -> any { return a }\n\nfn app(f: any) {\n    let r = f(4)\n    println(to_string(r))\n}\n\n@capabilities(all)\nfn main() { app(id) }\n";
+    let p = temp_program("any", src);
+    let (stdout, stderr, code) = kryos(&["check", "--dump-cap-types", p.to_str().unwrap()]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stdout.lines().any(|l| l == "fn app = {unknown->all}"), "stdout: {stdout}");
+}

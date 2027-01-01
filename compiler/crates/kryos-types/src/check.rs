@@ -15042,6 +15042,9 @@ impl TypeChecker {
                         // parameters are `any` slots, so each argument is judged like the
                         // arguments of an opaque `fn(any) -> any`. A callee whose own inference
                         // already failed was reported, and its arguments stay unjudged.
+                        // The erased callee could be any function, so the call is
+                        // charged `Unknown`, like a `dyn` dispatch (never free).
+                        self.accumulate_caps(&crate::ty::CapRow::unknown());
                         if !self.diagnostics[callee_diags..].iter().any(|d| d.is_error()) {
                             for arg in args.iter() {
                                 let arg_ty = self.infer_expr(arg);

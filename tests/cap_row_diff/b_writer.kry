@@ -1,0 +1,8 @@
+fn save(p: str, s: str) -> i64 {
+    return file_write(p, s)
+}
+
+@capabilities(fs:write)
+fn main() {
+    println(to_string(save("out.txt", "hi")))
+}

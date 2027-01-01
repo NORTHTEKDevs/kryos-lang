@@ -1,0 +1,3 @@
+tests/cap_row_diff/a_reader.kry agree 3/3
+tests/cap_row_diff/b_writer.kry agree 2/2
+cap_row_diff files=2 skipped=0 fns=5 agree=5 row-narrower=0 row-wider=0 declared-wider=0
