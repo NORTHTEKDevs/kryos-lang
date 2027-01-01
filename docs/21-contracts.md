@@ -56,8 +56,11 @@ kryos check --verify-json file.kry                     # implies --verify
 ```
 
 `--verify` runs after a clean type and capability check. It needs Z3:
-set `KRYOS_Z3` to the solver binary, or put `z3` on `PATH`. Every contract
-gets one of three verdicts:
+set `KRYOS_Z3` to the solver binary's absolute path, or put `z3` in a
+directory named by an absolute `PATH` entry. A relative `KRYOS_Z3`, and a
+relative or empty `PATH` entry (`.`, or what a trailing `;` makes), are
+ignored, so a `z3` planted in the project is never run. Every contract gets
+one of three verdicts:
 
 | Verdict | Output | Exit code |
 | --- | --- | --- |
@@ -76,11 +79,21 @@ verify: 0 proved, 1 refuted, 1 unknown
 
 A `@requires` is checked at every call site (the message names the calling
 function), and an `@invariant` twice: on entry to the loop and after an
-iteration. Without Z3 every contract is `unknown` (W0560) and the exit code
+iteration. When the counterexample is a state that only the loop invariants
+or a callee's `@ensures` allow (its values include `` `i` at the loop head ``
+or `` `f(..)` result ``), the message says the contract "is not proved"
+instead of "does not hold", with a note: the code may be right and the
+invariants or callee contracts too weak to show it.
+
+`--verify` checks the contracts of the top-level functions of the file it
+is given, and the `@requires` at every call it lowers, including calls
+inside methods and closures. A contracted function it does not check this
+way (imported from another module, or generic, so no code of it is
+generated for this file) gets one `unknown` row naming it. Without Z3 every contract is `unknown` (W0560) and the exit code
 is 0, so `--verify` never breaks a build machine that lacks the solver.
 
 `--verify-json` prints one JSON array to stdout, one object per contract
-check: `function`, `kind` (`requires`, `ensures`, `requires-at-call`,
+check: `function`, `kind` (`ensures`, `requires-at-call`,
 `invariant-entry`, `invariant-preserved`), `contract` (its source text),
 `file`, `line`, `status` (`proved` / `refuted` / `unknown`),
 `counterexample` (an object of parameter values when refuted, else `null`)
@@ -95,6 +108,11 @@ and `reason` (why a check is unknown, else `null`).
   `while` and `return`. An operation that would trap at run time (overflow,
   division by zero, a shift by 64 or more) is assumed not to happen: Kryos
   stops the program there, so no contract is reached with a wrapped value.
+  A contract expression that can itself trap (`x / (x - x) == 1`) must
+  also be shown not to trap where it is checked; where it is assumed (a
+  `@requires` in the body, a callee's `@ensures` at a call) it is assumed
+  only for the inputs on which it is defined, so it never proves anything
+  by being false.
 - Loops are cut at their invariants. After a loop the verifier knows only
   the invariants and the exit condition, so a contracted function needs an
   `@invariant` on every loop (else `unknown`).
@@ -110,9 +128,12 @@ and `reason` (why a check is unknown, else `null`).
 
 Solver answers are cached by a SHA-256 of the Z3 version and the exact
 query, in the per-user cache root (the `smt` directory next to the build
-cache; `KRYOS_CACHE_DIR` moves it). It is never inside the project, so a
-checked-in or downloaded directory cannot supply a forged proof. Only
-`sat` / `unsat` answers are cached; a timeout is asked again.
+cache; `KRYOS_CACHE_DIR` moves it). It is never inside the project, and
+every entry carries an HMAC-SHA-256 tag made with the build cache's
+per-user key: an entry whose tag does not verify (written by hand, copied
+from another machine, or edited) is deleted and the query is asked again,
+so a forged `unsat` cannot turn into a proof. Only `sat` / `unsat` answers
+are cached; a timeout is asked again.
 
 ## Examples
 

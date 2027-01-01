@@ -359,6 +359,14 @@ fn cache_root() -> Option<PathBuf> {
 /// Where `kryos check --verify` keeps Z3 answers: `smt/` beside the build
 /// cache, under the same per-user root (never the project directory, which
 /// could ship forged `unsat` answers).
+/// The `--verify` proof cache: its directory and the per-user key that
+/// signs its entries (the build cache's key, created if missing). None
+/// when either is unavailable: the verifier then runs without a cache.
+pub fn smt_proof_cache() -> Option<(PathBuf, hmac::Key)> {
+    let dir = smt_cache_dir()?;
+    Some((dir, key_for_store()?))
+}
+
 pub fn smt_cache_dir() -> Option<PathBuf> {
     Some(cache_root()?.parent()?.join("smt"))
 }

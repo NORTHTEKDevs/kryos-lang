@@ -170,7 +170,11 @@ pub fn humanize_contract_names(s: String) -> String {
         let end = rest[i..]
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .map_or(rest.len(), |e| i + e);
-        let Some(text) = describe(&rest[i..end]) else {
+        // A ghost name starts at an identifier boundary; a ghost-shaped
+        // tail inside a longer name is printed as written.
+        let inside_name = rest[..i].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let described = if inside_name { None } else { describe(&rest[i..end]) };
+        let Some(text) = described else {
             out.push_str(&rest[..end]);
             rest = &rest[end..];
             continue;
@@ -774,6 +778,25 @@ impl DiagnosticBag {
 
     pub fn error_count(&self) -> usize {
         self.diagnostics.iter().filter(|d| d.is_error()).count()
+    }
+}
+
+#[cfg(test)]
+mod humanize_tests {
+    use super::humanize_contract_names;
+
+    #[test]
+    fn ghost_name_reads_as_its_contract() {
+        let s = humanize_contract_names("call to `__kryos_contract_req_f_0` fails".to_string());
+        assert_eq!(s, "call to the `@requires` contract of `f` fails");
+    }
+
+    /// P2 security review A2: a ghost-shaped tail inside a longer name is
+    /// not a ghost and must be printed as written.
+    #[test]
+    fn ghost_shape_inside_a_name_is_left_alone() {
+        let msg = "call to `x__kryos_contract_req_evil_0` requires capabilities [process]".to_string();
+        assert_eq!(humanize_contract_names(msg.clone()), msg);
     }
 }
 

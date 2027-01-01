@@ -1801,7 +1801,7 @@ impl TypeChecker {
         self.row_report
             .iter()
             // Contract ghosts (v1.6 P2) are compiler-made; not the user's functions.
-            .filter(|(label, _)| !label.contains(kryos_ast::CONTRACT_PREFIX))
+            .filter(|(label, _)| !label.split_whitespace().any(|w| w.starts_with(kryos_ast::CONTRACT_PREFIX)))
             .map(|(label, row)| format!("{label} = {}", self.engine.resolve_cap_row(row).display()))
             .collect()
     }

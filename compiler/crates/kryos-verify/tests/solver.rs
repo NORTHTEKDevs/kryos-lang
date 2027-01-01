@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use kryos_driver::{compile_file, BuildConfig, BuildMode, CapabilityMode, OutputType};
-use kryos_verify::{find_z3, obligations, run_obligation, ModelValue, Obligation, ObligationKind, SolverConfig, Verdict};
+use kryos_verify::{find_z3, obligations, run_obligation, ModelValue, Obligation, ObligationKind, ProofCache, SolverConfig, Verdict};
 
 fn temp(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("kryos_verify_solver_{tag}_{}", std::process::id()));
@@ -50,8 +50,16 @@ fn z3() -> Option<PathBuf> {
     z
 }
 
+fn test_key(byte: u8) -> ring::hmac::Key {
+    ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[byte; 32])
+}
+
+fn proof_cache(dir: &Path, byte: u8) -> ProofCache {
+    ProofCache { dir: dir.to_path_buf(), key: test_key(byte) }
+}
+
 fn cfg(z3: Option<PathBuf>, cache: Option<&Path>) -> SolverConfig {
-    SolverConfig { z3, timeout_ms: 5000, cache_dir: cache.map(Path::to_path_buf) }
+    SolverConfig { z3, timeout_ms: 5000, cache: cache.map(|d| proof_cache(d, 7)) }
 }
 
 const GOOD: &str = "@requires(a > 0)\n@ensures(result > a)\nfn inc(a: i64) -> i64 {\n    return a + 1\n}\nfn main() {\n    println(to_string(inc(1)))\n}\n";
@@ -88,7 +96,7 @@ fn timeout_is_unknown_and_not_cached() {
     let src = "@requires(a > 1 && b > 1 && a < 2147483648 && b < 2147483648)\n@ensures(result != 4611686014132420609)\nfn m(a: i64, b: i64) -> i64 {\n    return a * b\n}\nfn main() {\n    println(to_string(m(2, 3)))\n}\n";
     let its = items("timeout", src, "m");
     let cache = temp("timeout_cache");
-    let c = SolverConfig { z3: Some(z), timeout_ms: 1, cache_dir: Some(cache.clone()) };
+    let c = SolverConfig { z3: Some(z), timeout_ms: 1, cache: Some(proof_cache(&cache, 7)) };
     match run_obligation(&its[0], &c) {
         Verdict::Unknown(why) => assert!(!why.is_empty()),
         v => panic!("expected unknown, got {v:?}"),
@@ -138,10 +146,37 @@ fn cache_hit_skips_solver() {
     let files: Vec<_> = std::fs::read_dir(&cache).expect("cache dir").collect();
     assert_eq!(files.len(), 1, "one cached answer");
     let version = String::from_utf8(std::process::Command::new(&z).arg("--version").output().expect("z3 --version").stdout).expect("utf8");
-    let fake = fake_solver(&cache.parent().expect("parent").to_path_buf(), version.trim());
+    let fake = fake_solver(cache.parent().expect("parent"), version.trim());
     assert_eq!(run_obligation(&its[0], &cfg(Some(fake.clone()), Some(&cache))), Verdict::Proved);
     // Without the cache the same fake solver cannot answer.
     assert!(matches!(run_obligation(&its[0], &cfg(Some(fake), None)), Verdict::Unknown(_)));
+}
+
+/// P2 security review C: an entry rewritten on disk (a refuted answer
+/// turned into `unsat`) or signed with another key is a miss: the solver
+/// runs again and the contract stays refuted.
+#[test]
+fn forged_cache_entry_is_not_trusted() {
+    let Some(z) = z3() else { return };
+    let src = "@ensures(result > x)\nfn same(x: i64) -> i64 {\n    return x\n}\nfn main() {\n    println(to_string(same(1)))\n}\n";
+    let its = items("forged", src, "same");
+    let cache = temp("forged_cache");
+    assert!(matches!(run_obligation(&its[0], &cfg(Some(z.clone()), Some(&cache))), Verdict::Refuted(_)));
+    let entry = std::fs::read_dir(&cache).expect("cache dir").next().expect("one entry").expect("entry").path();
+    let text = std::fs::read_to_string(&entry).expect("entry text");
+    let mut v: serde_json::Value = serde_json::from_str(&text).expect("json");
+    let out = v["output"].as_str().expect("output").to_string();
+    v["output"] = serde_json::Value::String(out.replacen("sat", "unsat", 1));
+    std::fs::write(&entry, v.to_string()).expect("forge");
+    assert!(matches!(run_obligation(&its[0], &cfg(Some(z.clone()), Some(&cache))), Verdict::Refuted(_)), "forged output trusted");
+    // A valid entry under another key is a miss as well.
+    let other = SolverConfig { z3: Some(z), timeout_ms: 5000, cache: Some(proof_cache(&cache, 9)) };
+    assert!(matches!(run_obligation(&its[0], &other), Verdict::Refuted(_)));
+    let fake_dir = temp("forged_fake");
+    let version = String::from_utf8(std::process::Command::new(other.z3.as_ref().unwrap()).arg("--version").output().expect("v").stdout).expect("utf8");
+    let fake = fake_solver(&fake_dir, version.trim());
+    // Signed by key 9 now: key 7 must not accept it, so the fake solver is asked and cannot answer.
+    assert!(matches!(run_obligation(&its[0], &cfg(Some(fake), Some(&cache))), Verdict::Unknown(_)));
 }
 
 #[test]

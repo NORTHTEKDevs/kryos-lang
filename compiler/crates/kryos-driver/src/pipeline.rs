@@ -1798,7 +1798,7 @@ fn file_report_for(
     Ok(report
         .into_iter()
         // A contract's ghost function is not the program's (v1.6 P2).
-        .filter(|r| !r.name.contains(kryos_ast::CONTRACT_PREFIX))
+        .filter(|r| !r.name.starts_with(kryos_ast::CONTRACT_PREFIX))
         .map(|r| FileReportEntry {
             caps: sorted(&r.caps),
             sinks: r

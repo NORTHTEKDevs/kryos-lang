@@ -60,6 +60,11 @@ pub struct Obligation {
     /// counterexample may not be real: `sat` means unknown, `unsat` still
     /// proves the obligation.
     pub approximate: bool,
+    /// The query depends on a value cut at a loop head or returned by a
+    /// call: a counterexample is a state the invariants and callee
+    /// contracts allow, not necessarily a run. Such values are in
+    /// `model_vars` under a descriptive label.
+    pub relative: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +73,9 @@ pub struct FnObligations {
     /// Why the function could not be encoded; `items` is then empty.
     pub unknown: Option<String>,
     pub items: Vec<Obligation>,
+    /// The function has contracts or invariants of its own (not only
+    /// calls to contracted functions).
+    pub has_own: bool,
 }
 
 type Fail = String;
@@ -78,8 +86,11 @@ struct Ghosts<'m> {
     ensures: Vec<&'m MirFunction>,
 }
 
+/// A function's ghost bodies, each with its position in the source order.
+type Indexed<'m> = Vec<(usize, &'m MirFunction)>;
+
 fn ghost_table(module: &MirModule) -> HashMap<&str, Ghosts<'_>> {
-    let mut idx: HashMap<&str, (Vec<(usize, &MirFunction)>, Vec<(usize, &MirFunction)>)> = HashMap::new();
+    let mut idx: HashMap<&str, (Indexed<'_>, Indexed<'_>)> = HashMap::new();
     for f in &module.functions {
         if let Some((target, is_req, i)) = ghost_target(&f.name) {
             let e = idx.entry(target).or_default();
@@ -133,10 +144,13 @@ pub fn obligations(module: &MirModule, targets: &[String]) -> Vec<FnObligations>
                 model_vars: Vec::new(),
                 lenient: false,
                 tainted: HashSet::new(),
+                cut: HashSet::new(),
+                check_base: None,
             };
+            let has_own = ghosts.contains_key(f.name.as_str()) || f.blocks.iter().flat_map(|b| &b.instructions).any(is_marker);
             match enc.function(f) {
-                Ok(()) => FnObligations { function: f.name.clone(), unknown: None, items: enc.items },
-                Err(why) => FnObligations { function: f.name.clone(), unknown: Some(why), items: Vec::new() },
+                Ok(()) => FnObligations { function: f.name.clone(), unknown: None, items: enc.items, has_own },
+                Err(why) => FnObligations { function: f.name.clone(), unknown: Some(why), items: Vec::new(), has_own },
             }
         })
         .collect()
@@ -347,11 +361,31 @@ struct Encoder<'a, 'm> {
     lenient: bool,
     /// Symbols that depend on an opaque value.
     tainted: HashSet<String>,
+    /// Symbols that depend on a loop-head or call-result value.
+    cut: HashSet<String>,
+    /// While checking invariants: the path condition on arrival at the
+    /// loop head, before the invariant expressions were evaluated.
+    check_base: Option<String>,
 }
 
 impl<'a, 'm> Encoder<'a, 'm> {
     fn is_tainted(&self, term: &str) -> bool {
-        !self.tainted.is_empty() && term.split(|c: char| c.is_whitespace() || c == '(' || c == ')').any(|t| self.tainted.contains(t))
+        mentions(&self.tainted, term)
+    }
+
+    fn is_cut(&self, term: &str) -> bool {
+        mentions(&self.cut, term)
+    }
+
+    /// A value fixed only by invariants or callee contracts, shown in a
+    /// counterexample under `label` when it has one.
+    fn cut_value(&mut self, sort: Sort, label: Option<String>) -> String {
+        let n = self.fresh(sort);
+        self.cut.insert(n.clone());
+        if let Some(label) = label {
+            self.model_vars.push((label, n.clone()));
+        }
+        n
     }
 
     /// A value the model does not cover.
@@ -398,6 +432,9 @@ impl<'a, 'm> Encoder<'a, 'm> {
         if self.is_tainted(term) {
             self.tainted.insert(n.clone());
         }
+        if self.is_cut(term) {
+            self.cut.insert(n.clone());
+        }
         n
     }
 
@@ -425,6 +462,7 @@ impl<'a, 'm> Encoder<'a, 'm> {
             model_vars: self.model_vars.clone(),
             line,
             approximate: self.is_tainted(pc) || self.is_tainted(goal),
+            relative: self.is_cut(pc) || self.is_cut(goal),
         });
     }
 
@@ -455,7 +493,7 @@ impl<'a, 'm> Encoder<'a, 'm> {
         if let Some(g) = self.ghosts.get(f.name.as_str()) {
             for req in &g.requires {
                 let (def, val) = self.inline(req, &params)?;
-                self.assume(&mut st, &smt::and(&[def, val]));
+                self.assume(&mut st, &format!("(=> {def} {val})"));
             }
         }
         self.region(f, &cfg, &lp, &params, cfg.entry, st)
@@ -471,9 +509,13 @@ impl<'a, 'm> Encoder<'a, 'm> {
                 if sort_of(&f.ret_ty).ok().flatten().is_some() {
                     args.push(ret.clone().ok_or_else(|| format!("`{}` returns without a value", f.name))?);
                 }
+                // A contract that traps does not hold: oblige its no-trap
+                // condition with its value (assuming it would make the
+                // obligation vacuous).
                 let (def, val) = self.inline(e, &args)?;
-                let pc = self.bind(Sort::Bool, &smt::and(&[rs.pc.clone(), def]));
-                self.oblige(ObligationKind::Ensures, j, None, rs.line, &pc, &val);
+                let goal = self.bind(Sort::Bool, &smt::and(&[def, val]));
+                let pc = rs.pc.clone();
+                self.oblige(ObligationKind::Ensures, j, None, rs.line, &pc, &goal);
             }
         }
         for (h, (entries, backs)) in out.arrivals {
@@ -488,7 +530,7 @@ impl<'a, 'm> Encoder<'a, 'm> {
                 let no_inv = lp.prefix[&h].is_empty();
                 for &l in &lp.written[&h] {
                     if let Some(sort) = self.sort(f, l)? {
-                        let v = if no_inv { self.opaque(sort) } else { self.fresh(sort) };
+                        let v = if no_inv { self.opaque(sort) } else { self.cut_value(sort, local_label(f, l).map(|n| format!("{n} at the loop head"))) };
                         hs.vals.insert(l, v);
                     }
                 }
@@ -503,7 +545,10 @@ impl<'a, 'm> Encoder<'a, 'm> {
         if allowed.is_empty() {
             return Ok(());
         }
-        self.run(f, cfg, lp, h, st, Mode::Check(kind), &allowed).map(|_| ())
+        let saved = self.check_base.replace(st.pc.clone());
+        let r = self.run(f, cfg, lp, h, st, Mode::Check(kind), &allowed).map(|_| ());
+        self.check_base = saved;
+        r
     }
 
     /// The (no-trap condition, value) of a `@requires` / `@ensures` ghost
@@ -670,8 +715,12 @@ impl<'a, 'm> Encoder<'a, 'm> {
                     match mode {
                         Mode::Normal => self.assume(st, &x),
                         Mode::Check(kind) => {
-                            let pc = st.pc.clone();
-                            self.oblige(kind, ord, None, st.line, &pc, &x);
+                            // st.pc carries the no-trap conditions of the
+                            // invariant's evaluation: they are part of the
+                            // goal, not assumptions.
+                            let base = self.check_base.clone().unwrap_or_else(|| "true".to_string());
+                            let goal = self.bind(Sort::Bool, &smt::and(&[st.pc.clone(), x.clone()]));
+                            self.oblige(kind, ord, None, st.line, &base, &goal);
                         }
                     }
                     // The marker's MIR destination is typed `i64` (the call is
@@ -816,7 +865,7 @@ impl<'a, 'm> Encoder<'a, 'm> {
             }
             let contracted = self.ghosts.contains_key(func);
             if !contracted && self.lenient {
-                return Ok(dsort.map(|s| self.fresh(s)));
+                return Ok(dsort.map(|s| self.opaque(s)));
             }
             if opaque_arg {
                 return Err(format!("calls `{func}` with a value --verify does not model"));
@@ -833,15 +882,16 @@ impl<'a, 'm> Encoder<'a, 'm> {
             };
             for (i, r) in reqs.iter().enumerate() {
                 let (def, val) = self.inline(r, &argv)?;
-                let pc = self.bind(Sort::Bool, &smt::and(&[st.pc.clone(), def]));
-                self.oblige(ObligationKind::RequiresAtCall, i, Some(func), st.line, &pc, &val);
+                let goal = self.bind(Sort::Bool, &smt::and(&[def, val]));
+                let pc = st.pc.clone();
+                self.oblige(ObligationKind::RequiresAtCall, i, Some(func), st.line, &pc, &goal);
             }
-            let result = rsort.map(|s| self.fresh(s));
+            let result = rsort.map(|s| self.cut_value(s, Some(format!("`{func}(..)` result"))));
             for e in &enss {
                 let mut a = argv.clone();
                 a.extend(result.clone());
                 let (def, val) = self.inline(e, &a)?;
-                self.assume(st, &smt::and(&[def, val]));
+                self.assume(st, &format!("(=> {def} {val})"));
             }
             return Ok(result);
         }
@@ -857,4 +907,13 @@ impl<'a, 'm> Encoder<'a, 'm> {
             _ => return self.unmodeled(dsort, format!("calls `{func}`, which --verify does not model")),
         }))
     }
+}
+
+fn mentions(set: &HashSet<String>, term: &str) -> bool {
+    !set.is_empty() && term.split(|c: char| c.is_whitespace() || c == '(' || c == ')').any(|t| set.contains(t))
+}
+
+/// A local's source name, `None` for a compiler temporary.
+fn local_label(f: &MirFunction, id: u32) -> Option<String> {
+    f.locals.iter().find(|l| l.id.0 == id).and_then(|l| l.name.clone()).map(|n| format!("`{n}`"))
 }

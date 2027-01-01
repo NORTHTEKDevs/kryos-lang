@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use kryos_driver::{compile_file, BuildConfig, BuildMode, CapabilityMode, OutputType};
 use kryos_lexer::{Lexer, TokenKind};
-use kryos_verify::{find_z3, obligations, run_obligation, ModelValue, ObligationKind, SolverConfig, Verdict};
+use kryos_verify::{find_z3, obligations, run_obligation, ModelValue, ObligationKind, ProofCache, SolverConfig, Verdict};
 
 pub struct VerifyOptions {
     pub timeout_ms: u64,
@@ -39,6 +39,8 @@ struct Row {
     status: Status,
     counterexample: Vec<(String, ModelValue)>,
     reason: Option<String>,
+    /// Refuted from values only invariants or callee contracts fix.
+    relative: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -145,6 +147,10 @@ fn what(r: &Row, callee: Option<&str>) -> (String, String) {
     }
 }
 
+fn at(file: &str, line: u32) -> String {
+    if line == 0 { file.to_string() } else { format!("{file}:{line}") }
+}
+
 fn entry_file(path: &str) -> Result<PathBuf, String> {
     let p = Path::new(path);
     if p.is_file() {
@@ -191,12 +197,39 @@ pub fn execute(path: &str, opts: &VerifyOptions) -> Result<bool, String> {
     }
     let mir = compiled.mir.ok_or("--verify: no MIR was produced")?;
 
-    let solver = SolverConfig { z3: find_z3(), timeout_ms: opts.timeout_ms, cache_dir: kryos_driver::build_cache::smt_cache_dir() };
+    let cache = kryos_driver::build_cache::smt_proof_cache().map(|(dir, key)| ProofCache { dir, key });
+    let solver = SolverConfig { z3: find_z3(), timeout_ms: opts.timeout_ms, cache };
     let mut rows: Vec<(Row, Option<String>)> = Vec::new();
-    let mut fos: Vec<_> = obligations(&mir, &[]).into_iter().filter(|f| decls.contains_key(&f.function)).collect();
-    fos.sort_by_key(|f| decls[&f.function].line);
+    let mut fos = obligations(&mir, &[]);
+    fos.sort_by_key(|f| decls.get(&f.function).map_or(u32::MAX, |d| d.line));
+    // A scanned function with contracts that produced no obligations
+    // (a generic function is lowered only per instance).
+    let mut unseen: Vec<(&String, &FnContracts)> = decls
+        .iter()
+        .filter(|(n, d)| !(d.requires.is_empty() && d.ensures.is_empty() && d.invariants.is_empty()) && !fos.iter().any(|f| &f.function == *n))
+        .collect();
+    unseen.sort_by_key(|(_, d)| d.line);
+    for (name, d) in unseen {
+        let mine = d.ensures.iter().chain(&d.invariants).chain(&d.requires);
+        for c in mine {
+            let reason = format!("no code was generated for `{name}` to check (a generic function is checked only through its instances)");
+            let row = Row { function: name.clone(), kind: ObligationKind::Ensures, contract: c.text.clone(), line: c.line, status: Status::Unknown, counterexample: Vec::new(), reason: Some(reason), relative: false };
+            rows.push((row, None));
+        }
+    }
+    let outside = FnContracts::default();
     for fo in fos {
-        let own = &decls[&fo.function];
+        let scanned = decls.get(&fo.function);
+        let own = scanned.unwrap_or(&outside);
+        if scanned.is_none() && fo.has_own {
+            // Methods, closures, generic instances and imported functions:
+            // their contract text is not in this file's scan, so they are
+            // reported, never dropped. Their calls' @requires are checked.
+            let line = fo.items.iter().find_map(|o| o.line).unwrap_or(0);
+            let reason = format!("--verify checks the contracts of the top-level functions of the file it is given; `{}` is a method, closure, generic instance or imported function", fo.function);
+            let row = Row { function: fo.function.clone(), kind: ObligationKind::Ensures, contract: "its contracts".to_string(), line, status: Status::Unknown, counterexample: Vec::new(), reason: Some(reason), relative: false };
+            rows.push((row, None));
+        }
         if let Some(why) = fo.unknown {
             let mut mine: Vec<(ObligationKind, Contract)> = own.ensures.iter().map(|c| (ObligationKind::Ensures, c.clone())).collect();
             mine.extend(own.invariants.iter().map(|c| (ObligationKind::InvariantPreserved, c.clone())));
@@ -204,12 +237,15 @@ pub fn execute(path: &str, opts: &VerifyOptions) -> Result<bool, String> {
                 mine.push((ObligationKind::RequiresAtCall, Contract { text: String::new(), line: own.line }));
             }
             for (kind, c) in mine {
-                let row = Row { function: fo.function.clone(), kind, contract: c.text, line: c.line, status: Status::Unknown, counterexample: Vec::new(), reason: Some(why.clone()) };
+                let row = Row { function: fo.function.clone(), kind, contract: c.text, line: c.line, status: Status::Unknown, counterexample: Vec::new(), reason: Some(why.clone()), relative: false };
                 rows.push((row, None));
             }
             continue;
         }
         for o in &fo.items {
+            if scanned.is_none() && o.kind != ObligationKind::RequiresAtCall {
+                continue;
+            }
             let (contract, line) = match o.kind {
                 ObligationKind::Ensures => own.ensures.get(o.contract_index).map(|c| (c.text.clone(), c.line)),
                 ObligationKind::InvariantEntry | ObligationKind::InvariantPreserved => own.invariants.get(o.contract_index).map(|c| (c.text.clone(), c.line)),
@@ -230,7 +266,7 @@ pub fn execute(path: &str, opts: &VerifyOptions) -> Result<bool, String> {
                 Verdict::Refuted(m) => (Status::Refuted, m, None),
                 Verdict::Unknown(why) => (Status::Unknown, Vec::new(), Some(why)),
             };
-            let row = Row { function: fo.function.clone(), kind: o.kind, contract, line, status, counterexample, reason };
+            let row = Row { function: fo.function.clone(), kind: o.kind, contract, line, status, counterexample, reason, relative: o.relative };
             // One row per contract and place: several returns or paths keep
             // the worst answer.
             match rows.iter_mut().find(|(r, c)| r.function == row.function && r.kind == row.kind && r.contract == row.contract && r.line == row.line && *c == o.callee) {
@@ -276,17 +312,21 @@ pub fn execute(path: &str, opts: &VerifyOptions) -> Result<bool, String> {
             match r.status {
                 Status::Refuted => {
                     let (subject, place) = what(r, callee.as_deref());
-                    eprintln!("error[E0560]: {subject} does not hold{place}");
-                    eprintln!("  --> {shown}:{}", r.line);
+                    let verb = if r.relative { "is not proved" } else { "does not hold" };
+                    eprintln!("error[E0560]: {subject} {verb}{place}");
+                    eprintln!("  --> {}", at(&shown, r.line));
                     if !r.counterexample.is_empty() {
                         let vals: Vec<String> = r.counterexample.iter().map(|(k, v)| format!("{k} = {v}")).collect();
                         eprintln!("  = counterexample: {}", vals.join(", "));
+                    }
+                    if r.relative {
+                        eprintln!("  = note: the counterexample is a state the loop invariants and callee contracts allow; strengthen them or fix the code");
                     }
                 }
                 Status::Unknown => {
                     let (subject, place) = what(r, callee.as_deref());
                     eprintln!("warning[W0560]: could not verify {subject}{place}: {}", r.reason.as_deref().unwrap_or("unknown"));
-                    eprintln!("  --> {shown}:{}", r.line);
+                    eprintln!("  --> {}", at(&shown, r.line));
                 }
                 Status::Proved => {}
             }

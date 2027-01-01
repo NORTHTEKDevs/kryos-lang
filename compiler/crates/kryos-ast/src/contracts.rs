@@ -21,9 +21,11 @@ impl Decl {
     }
 }
 
-/// True for a name user code may not write.
+/// True for a name user code may not write: anything containing the ghost
+/// prefix or the marker, so no real function can pass for a ghost where a
+/// report or diagnostic recognizes ghosts by name.
 pub fn is_reserved_contract_name(name: &str) -> bool {
-    name.starts_with(CONTRACT_PREFIX) || name == LOOP_INV_FN
+    name.contains(CONTRACT_PREFIX) || name.contains(LOOP_INV_FN)
 }
 
 /// Source function of a ghost name, with the contract kind: `("f", true)`

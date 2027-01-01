@@ -61,11 +61,9 @@ fn contract_body_local_is_e0102() {
 
 #[test]
 fn contract_using_capability_rejected_every_mode() {
-    let src = format!(
-        "@requires(file_exists(\"x\") == 1)\n@capabilities(fs:read)\nfn f(a: i64) -> i64 {{\n    return a\n}}\n\n@capabilities(fs:read)\nfn main() {{\n    println(to_string(f(1)))\n}}\n"
-    );
+    let src = "@requires(file_exists(\"x\") == 1)\n@capabilities(fs:read)\nfn f(a: i64) -> i64 {\n    return a\n}\n\n@capabilities(fs:read)\nfn main() {\n    println(to_string(f(1)))\n}\n";
     for mode in [CapabilityMode::Permissive, CapabilityMode::Inferred, CapabilityMode::Strict] {
-        let errs = check(&src, mode);
+        let errs = check(src, mode);
         assert!(!errs.is_empty(), "{mode:?}: a contract must not use a capability");
         assert!(errs.iter().all(|(_, m)| !m.contains("__kryos_")), "{mode:?}: {errs:?}");
     }

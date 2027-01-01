@@ -121,3 +121,16 @@ fn user_contract_prefix_is_reserved() {
     let codes = parse_codes("fn main() {\n    let b = __kryos_loop_inv(true)\n}\n");
     assert!(codes.iter().any(|c| c == "E0509"), "call: {codes:?}");
 }
+
+/// P2 security review A: a name that CONTAINS the ghost prefix or the
+/// marker is reserved too, so no real function can pass for a ghost in a
+/// report (`x__kryos_contract_y` vanished from `manifest --inferred`).
+#[test]
+fn ghost_prefix_inside_a_name_is_reserved() {
+    let codes = parse_codes("fn x__kryos_contract_y() -> i64 {\n    return 1\n}\n");
+    assert!(codes.iter().any(|c| c == "E0509"), "infix: {codes:?}");
+    let codes = parse_codes("fn main() {\n    let a__kryos_loop_inv_b = 1\n}\n");
+    assert!(codes.iter().any(|c| c == "E0509"), "marker infix: {codes:?}");
+    let codes = parse_codes("fn kryos_contract() -> i64 {\n    return 1\n}\n");
+    assert!(!codes.iter().any(|c| c == "E0509"), "ordinary name: {codes:?}");
+}

@@ -35,16 +35,24 @@ pub enum Verdict {
 pub struct SolverConfig {
     pub z3: Option<PathBuf>,
     pub timeout_ms: u64,
-    pub cache_dir: Option<PathBuf>,
+    /// None: no caching (no signing key, or no cache directory).
+    pub cache: Option<cache::ProofCache>,
 }
 
-/// `KRYOS_Z3` when set, else `z3` on PATH.
+/// `KRYOS_Z3` when set, else `z3` on PATH. Only absolute paths count: a
+/// relative `KRYOS_Z3` or PATH entry (`.`, or the empty entry a trailing
+/// `;` makes) names the current directory, which may be the project being
+/// checked, so a planted `z3` there would run.
 pub fn find_z3() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("KRYOS_Z3").filter(|p| !p.is_empty()) {
-        return Some(PathBuf::from(p));
+        let p = PathBuf::from(p);
+        return p.is_absolute().then_some(p);
     }
     let exe = if cfg!(windows) { "z3.exe" } else { "z3" };
-    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(exe)).find(|p| p.is_file())
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join(exe))
+        .find(|p| p.is_file())
 }
 
 fn version(z3: &PathBuf) -> Result<String, String> {
@@ -130,15 +138,15 @@ fn verdict(o: &Obligation, output: &str) -> Verdict {
 
 pub fn run_obligation(o: &Obligation, cfg: &SolverConfig) -> Verdict {
     let Some(z3) = &cfg.z3 else {
-        return Verdict::Unknown("z3 not found; install Z3 or set KRYOS_Z3".to_string());
+        return Verdict::Unknown("z3 not found; install Z3 or set KRYOS_Z3 (an absolute path)".to_string());
     };
     let version = match version(z3) {
         Ok(v) => v,
         Err(e) => return Verdict::Unknown(e),
     };
     let key = cache::key(&version, &o.query);
-    if let Some(dir) = &cfg.cache_dir {
-        if let Some(output) = cache::load(dir, &key) {
+    if let Some(c) = &cfg.cache {
+        if let Some(output) = cache::load(c, &key) {
             return verdict(o, &output);
         }
     }
@@ -147,8 +155,8 @@ pub fn run_obligation(o: &Obligation, cfg: &SolverConfig) -> Verdict {
         Err(e) => return Verdict::Unknown(e),
     };
     let v = verdict(o, &output);
-    if let (Some(dir), Verdict::Proved | Verdict::Refuted(_)) = (&cfg.cache_dir, &v) {
-        cache::store(dir, &key, &version, &output);
+    if let (Some(c), Verdict::Proved | Verdict::Refuted(_)) = (&cfg.cache, &v) {
+        cache::store(c, &key, &version, &output);
     }
     v
 }
