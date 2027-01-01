@@ -30,7 +30,18 @@ pub fn execute(
         BuildMode::Debug
     };
 
-    let output_type = if emit_mir {
+    // KRYOS_CHECK=1: run every check a build runs (the MIR ownership verifier
+    // included) and stop before code generation, writing nothing. A value
+    // other than unset, "" or "0" is an error so a typo never builds.
+    let check_only = match std::env::var("KRYOS_CHECK").as_deref() {
+        Err(_) | Ok("") | Ok("0") => false,
+        Ok("1") => true,
+        Ok(other) => {
+            return Err(format!("KRYOS_CHECK must be 1 or 0, got `{other}`"));
+        }
+    };
+
+    let output_type = if emit_mir || check_only {
         OutputType::Mir
     } else if emit_llvm {
         OutputType::LlvmIr
@@ -210,6 +221,11 @@ pub fn execute(
             "compilation failed with {n} error{}",
             if n == 1 { "" } else { "s" }
         ));
+    }
+
+    if check_only {
+        println!("checked");
+        return Ok(());
     }
 
     // Handle special output types.
