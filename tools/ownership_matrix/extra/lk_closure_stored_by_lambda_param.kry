@@ -1,0 +1,38 @@
+// Leak/UAF row (v1.6 P0 review R3): the only function that lets `g` escape
+// is a lambda with unannotated parameters, reached through a function-typed
+// parameter (`op(a, g)`). Its parameters take their types from the slot,
+// so the escape is seen and the caller's closure is neither leaked nor freed
+// while `fns` still holds it.
+fn apply2(op: fn([fn() -> str], fn() -> str), a: [fn() -> str], g: fn() -> str) {
+    op(a, g)
+}
+
+fn safe() -> str {
+    return "safe"
+}
+
+fn run(i: i64) -> i64 {
+    let fns = [safe]
+    let tag = "t" + to_string(i % 7)
+    apply2(|a, g| {
+        a[0] = g
+    }, fns, || tag + "!")
+    let s = "x" + to_string(i)
+    let s2 = s + "yyyyyyyyyyyyyyyyyyyy"
+    return len(fns[0]()) + len(s2) - len(s2)
+}
+
+fn main() {
+    let cli_args = args()
+    let mut iters = 200
+    if len(cli_args) > 1 {
+        iters = parse_int(cli_args[len(cli_args) - 1])
+    }
+    let mut i = 0
+    let mut tot = 0
+    while i < iters {
+        tot = tot + run(i)
+        i = i + 1
+    }
+    println(tot)
+}

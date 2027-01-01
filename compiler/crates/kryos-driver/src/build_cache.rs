@@ -59,7 +59,15 @@
 //! cannot plant an artifact: an entry whose tag does not verify is a miss and
 //! is deleted. The key is 32 random bytes in the user's CONFIG dir (see
 //! `key_path_from`), never the cache dir, created owner-only on first use.
-//! With no usable key nothing is stored and nothing is served.
+//! With no usable key nothing is stored and nothing is served. On Unix a key
+//! file with any group or world permission is not usable (whoever can read it
+//! can forge tags).
+//!
+//! Entry names are predictable, so a store never writes to one in place: it
+//! writes a freshly created file (exclusive create, which fails on a planted
+//! link instead of following it) and renames it over the entry, which replaces
+//! a link rather than writing through it. An entry directory that is a
+//! symlink, or on Unix one another user owns, is not used.
 //!
 //! # Failure semantics
 //!
@@ -183,7 +191,7 @@ pub fn store(key: &CacheKey, bytes: &[u8], ctx: &CacheContext) {
     let Some(mac_key) = key_for_store() else {
         return;
     };
-    if fs::create_dir_all(&root).is_err() {
+    if fs::create_dir_all(&root).is_err() || !is_real_dir(&root) || !root.parent().is_some_and(is_real_dir) {
         return;
     }
     let stem = key.as_filename();
@@ -195,11 +203,47 @@ pub fn store(key: &CacheKey, bytes: &[u8], ctx: &CacheContext) {
     entry.extend_from_slice(bytes);
     // Write artifact first; only write meta on success so a half-populated
     // entry is treated as a miss.
-    if fs::write(&bin_path, entry).is_err() {
+    if replace_file(&bin_path, &entry).is_err() {
         return;
     }
     let meta = format!("{} {}", bytes.len(), ctx.fingerprint());
-    let _ = fs::write(&meta_path, meta);
+    let _ = replace_file(&meta_path, meta.as_bytes());
+}
+
+/// A directory itself, not a symlink to one.
+fn is_real_dir(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+}
+
+/// Put `bytes` at `path` without ever opening `path`: write a new file beside
+/// it and rename that over it (review R1).
+fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp{}-{n}", std::process::id()));
+    let result = write_new(&tmp, bytes, false)
+        .and_then(|()| check_dir_owner(path, &tmp))
+        .and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// On Unix the entry directory must belong to whoever owns the file this
+/// process just created in it, i.e. to this user.
+fn check_dir_owner(path: &Path, ours: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let dir = path.parent().unwrap_or(Path::new("."));
+        if fs::symlink_metadata(dir)?.uid() != fs::metadata(ours)?.uid() {
+            return Err(std::io::Error::other("cache dir owned by another user"));
+        }
+    }
+    let _ = (path, ours);
+    Ok(())
 }
 
 /// What the tag covers: the entry's name, framed, then the artifact, so an
@@ -235,6 +279,14 @@ fn existing_key() -> Option<hmac::Key> {
 }
 
 fn read_key(path: &Path) -> Option<hmac::Key> {
+    #[cfg(unix)]
+    {
+        // Review R5: a key anyone else can read is a key anyone can sign with.
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(path).ok()?.permissions().mode() & 0o077 != 0 {
+            return None;
+        }
+    }
     let bytes = fs::read(path).ok()?;
     (bytes.len() == KEY_LEN).then(|| hmac::Key::new(hmac::HMAC_SHA256, &bytes))
 }
@@ -251,7 +303,7 @@ fn key_for_store() -> Option<hmac::Key> {
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut fresh).ok()?;
     fs::create_dir_all(path.parent()?).ok()?;
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    write_owner_only(&tmp, &fresh).ok()?;
+    write_new(&tmp, &fresh, true).ok()?;
     // Another process may have created the key meanwhile: keep theirs.
     if path.exists() || fs::rename(&tmp, &path).is_err() {
         let _ = fs::remove_file(&tmp);
@@ -259,7 +311,9 @@ fn key_for_store() -> Option<hmac::Key> {
     read_key(&path)
 }
 
-fn write_owner_only(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Create `path` (never an existing file or link: exclusive create), owner-only
+/// on Unix, and write `bytes`; `sync` also flushes it to disk.
+fn write_new(path: &Path, bytes: &[u8], sync: bool) -> std::io::Result<()> {
     use std::io::Write;
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -270,7 +324,10 @@ fn write_owner_only(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     let mut f = opts.open(path)?;
     f.write_all(bytes)?;
-    f.sync_all()
+    if sync {
+        f.sync_all()?;
+    }
+    Ok(())
 }
 
 /// Best-effort: wipe everything in the cache directory. Intended for the
@@ -639,6 +696,79 @@ mod tests {
         assert_ne!(frame(&["a|b", "c"]), frame(&["a", "b|c"]));
         assert_ne!(frame(&["a\nb", "c"]), frame(&["a", "b\nc"]));
         assert_ne!(frame(&["ab", ""]), frame(&["a", "b"]));
+    }
+
+    /// Review R1: an entry path is predictable, so whoever can write the
+    /// cache dir can put a link there. A store must replace the link, never
+    /// write through it into the file it points at.
+    #[test]
+    fn a_store_never_writes_through_a_hard_link_at_the_entry_path() {
+        let _guard = lock();
+        let (tmp, key_file) = isolated("hardlink");
+        let key = CacheKey::new("fn h() {}", &ctx());
+        let bin = bin_path(&tmp, &key);
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        let victim = key_file.parent().unwrap().join("victim.txt");
+        fs::write(&victim, b"VICTIM").unwrap();
+        fs::hard_link(&victim, &bin).unwrap();
+        fs::hard_link(&victim, bin.with_extension("meta")).unwrap();
+        store(&key, b"ARTIFACT", &ctx());
+        assert_eq!(fs::read(&victim).unwrap(), b"VICTIM", "the store wrote through a hard link");
+        assert_eq!(lookup(&key).as_deref(), Some(&b"ARTIFACT"[..]));
+        release(&tmp, &key_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_store_never_writes_through_a_symlink_at_the_entry_path() {
+        let _guard = lock();
+        let (tmp, key_file) = isolated("symlink");
+        let key = CacheKey::new("fn s() {}", &ctx());
+        let bin = bin_path(&tmp, &key);
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        let victim = key_file.parent().unwrap().join("victim.txt");
+        fs::write(&victim, b"VICTIM").unwrap();
+        std::os::unix::fs::symlink(&victim, &bin).unwrap();
+        std::os::unix::fs::symlink(&victim, bin.with_extension("meta")).unwrap();
+        store(&key, b"ARTIFACT", &ctx());
+        assert_eq!(fs::read(&victim).unwrap(), b"VICTIM", "the store wrote through a symlink");
+        release(&tmp, &key_file);
+    }
+
+    /// A cache dir that is a symlink (planted in a shared location) is not
+    /// used: nothing lands where it points.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_entry_dir_is_not_used() {
+        let _guard = lock();
+        let (tmp, key_file) = isolated("symdir");
+        let elsewhere = key_file.parent().unwrap().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::create_dir_all(tmp.join("build")).unwrap();
+        let dir = tmp.join("build").join(format!("v{SCHEMA_VERSION}"));
+        std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
+        let key = CacheKey::new("fn d() {}", &ctx());
+        store(&key, b"ARTIFACT", &ctx());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0, "stored through a symlinked dir");
+        assert!(lookup(&key).is_none());
+        release(&tmp, &key_file);
+    }
+
+    /// Review R5: a key others can read lets them forge tags, so a key file
+    /// with any group or world permission turns the cache off.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_readable_by_others_means_no_cache() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = lock();
+        let (tmp, key_file) = isolated("openkey");
+        fs::write(&key_file, [9u8; 32]).unwrap();
+        fs::set_permissions(&key_file, fs::Permissions::from_mode(0o644)).unwrap();
+        let key = CacheKey::new("fn o() {}", &ctx());
+        store(&key, b"bytes", &ctx());
+        assert!(!bin_path(&tmp, &key).exists(), "stored under a key others can read");
+        assert!(lookup(&key).is_none());
+        release(&tmp, &key_file);
     }
 
     #[test]
