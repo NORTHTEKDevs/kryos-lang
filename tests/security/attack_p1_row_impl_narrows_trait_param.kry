@@ -1,0 +1,27 @@
+// v1.6 P1 fix pass: an impl method sealed its parameter narrower than the
+// trait's, and a call through `dyn` was judged on the trait's (unsealed)
+// row: a writer ran inside deny!(fs:write). An impl may not narrow a
+// parameter's row. Must be E0507 "cannot narrow".
+trait T {
+    fn go(self, f: fn() -> i64) -> i64
+}
+struct X { n: i64 }
+struct Holder { h: fn() -> i64 }
+impl T for X {
+    fn go(self, f: fn() -> i64 @ {}) -> i64 {
+        let mut n = 0
+        deny!(fs:write) {
+            n = (Holder { h: f }).h()
+        }
+        return n
+    }
+}
+fn mk() -> dyn T {
+    return X { n: 1 }
+}
+@capabilities(io)
+fn main() {
+    let d: dyn T = mk()
+    let w = || file_write("p1_impl_escape.txt", "TOPSECRET")
+    println("TOPSECRET " + to_string(d.go(w)))
+}

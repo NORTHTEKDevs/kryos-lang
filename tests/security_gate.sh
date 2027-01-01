@@ -1760,10 +1760,21 @@ done
 #     (E0507 "its type allows"); inside deny!, calling a `@ {fs:write}`
 #     parameter is charged at the call (E0110 "denied in this block"). The
 #     grep names the row diagnostic, so the heuristic checker's own E0507 on
-#     the same program cannot stand in for it. Both enforcing modes.
+#     the same program cannot stand in for it. Both enforcing modes. The
+#     seal holds through a generic or multi-callback call, a type alias, and
+#     `dyn` / bound dispatch; an impl method may not narrow a trait
+#     parameter's row (E0507 "cannot narrow").
 for row in attack_p1_row_read_slot_write_closure:"its type allows" \
            attack_p1_row_empty_gated_lambda:"its type allows" \
-           attack_p1_row_write_row_in_deny:"is denied in this block"; do
+           attack_p1_row_write_row_in_deny:"is denied in this block" \
+           attack_p1_row_generic_param:"its type allows" \
+           attack_p1_row_callback_param:"its type allows" \
+           attack_p1_row_alias_let:"its type allows" \
+           attack_p1_row_alias_field:"its type allows" \
+           attack_p1_row_alias_vec:"its type allows" \
+           attack_p1_row_trait_seal_dyn_writer:"its type allows" \
+           attack_p1_row_impl_narrows_trait_param:"cannot narrow" \
+           attack_p1_row_impl_narrows_generic:"cannot narrow"; do
     esc="${row%%:*}"; want="${row#*:}"
     esc_ok=1
     for mode in "" "--strict-capabilities"; do
@@ -1780,17 +1791,19 @@ for row in attack_p1_row_read_slot_write_closure:"its type allows" \
     done
     [ $esc_ok -eq 1 ] && echo "  ok   $esc.kry rejected by its capability row in both modes"
 done
-ctl_ok=1
-for mode in "" "--strict-capabilities"; do
-    if ! "$K" check $mode tests/security/ctl_p1_row_sealed_slots.kry >"$TMP/p1c" 2>&1; then
-        echo "  FAIL: ctl_p1_row_sealed_slots.kry rejected by \`check $mode\` (a row over-rejects):"
-        tail -3 "$TMP/p1c" | sed 's/^/    /'; ctl_ok=0; fail=1
+for ctl in ctl_p1_row_sealed_slots ctl_p1_row_trait_impl_rows; do
+    ctl_ok=1
+    for mode in "" "--strict-capabilities"; do
+        if ! "$K" check $mode "tests/security/$ctl.kry" >"$TMP/p1c" 2>&1; then
+            echo "  FAIL: $ctl.kry rejected by \`check $mode\` (a row over-rejects):"
+            tail -3 "$TMP/p1c" | sed 's/^/    /'; ctl_ok=0; fail=1
+        fi
+    done
+    if ! "$K" run "tests/security/$ctl.kry" 2>&1 | grep -q "P1-ROW-OK"; then
+        echo "  FAIL: $ctl.kry did not print P1-ROW-OK under \`run\`"; ctl_ok=0; fail=1
     fi
+    [ $ctl_ok -eq 1 ] && echo "  ok   $ctl.kry: values within their rows are accepted in both modes and run"
 done
-if ! "$K" run tests/security/ctl_p1_row_sealed_slots.kry 2>&1 | grep -q "P1-ROW-OK"; then
-    echo "  FAIL: ctl_p1_row_sealed_slots.kry did not print P1-ROW-OK under \`run\`"; ctl_ok=0; fail=1
-fi
-[ $ctl_ok -eq 1 ] && echo "  ok   values within their rows are accepted in both modes and run"
 
 [ $fail -eq 0 ] && echo "security-gate: PASS" || echo "security-gate: FAIL"
 exit $fail

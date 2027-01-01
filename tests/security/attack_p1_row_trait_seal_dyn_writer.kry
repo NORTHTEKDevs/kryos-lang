@@ -1,0 +1,19 @@
+// v1.6 P1 fix pass: a trait that seals its parameter row binds every caller
+// through `dyn`. Must be E0507 "its type allows".
+trait T {
+    fn go(self, f: fn() -> i64 @ {}) -> i64
+}
+struct X { n: i64 }
+impl T for X {
+    fn go(self, f: fn() -> i64 @ {}) -> i64 {
+        return f()
+    }
+}
+fn mk() -> dyn T {
+    return X { n: 1 }
+}
+@capabilities(io)
+fn main() {
+    let d: dyn T = mk()
+    println("TOPSECRET " + to_string(d.go(|| file_write("p1_trait_escape.txt", "x"))))
+}

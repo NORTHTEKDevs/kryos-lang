@@ -485,6 +485,16 @@ impl InferenceEngine {
         v
     }
 
+    /// The bits of a written (sealed) row: `row` is exactly one sealed var.
+    pub fn sealed_bits(&self, row: &CapRow) -> Option<crate::ty::CapBits> {
+        match row {
+            CapRow::Resolved { vars, .. } if vars.len() == 1 => {
+                self.sealed_cap_vars.get(&vars[0]).map(|(bits, _)| *bits)
+            }
+            _ => None,
+        }
+    }
+
     /// Bind a capability-row variable to a row (used both by ordinary
     /// unification, invariant to it, and by whatever populates a function's
     /// OWN inferred row once its body has been walked).
@@ -876,6 +886,13 @@ impl InferenceEngine {
     /// spec §10's self-recursive-HOF residual, not a new soundness claim
     /// this stage makes and fails to keep.
     pub fn instantiate_row(&self, row: &CapRow, cap_var_map: &HashMap<CapVarId, CapVarId>) -> CapRow {
+        // A written row is a property of the declaration, not of one call:
+        // it stays the sealed var, so a flow into the instantiated slot is
+        // still judged against it. Resolving it here flattened it to a closed
+        // row, and a closed destination files no obligation.
+        if self.sealed_bits(row).is_some() {
+            return row.clone();
+        }
         let resolved = self.resolve_cap_row_keeping_slots(row);
         let mut out = CapRow::closed(resolved.concrete_bits());
         for &v in resolved.var_ids() {

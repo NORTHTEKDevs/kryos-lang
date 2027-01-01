@@ -1,0 +1,9 @@
+// v1.6 P1 fix pass: an aliased sealed row as an array element type. Must be
+// E0507 "its type allows".
+type Rd = fn() -> i64 @ {fs:read}
+@capabilities(io)
+fn main() {
+    let v: [Rd] = [|| file_write("p1_alias_escape.txt", "x")]
+    let g = v[0]
+    println("TOPSECRET " + to_string(g()))
+}

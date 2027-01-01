@@ -1,0 +1,25 @@
+// v1.6 P1 fix pass control: an impl whose parameter row matches the trait's,
+// or is unsealed, is accepted, and a pure closure through `dyn` runs.
+trait T {
+    fn go(self, f: fn() -> i64 @ {}) -> i64
+    fn wide(self, f: fn() -> i64 @ {fs:read}) -> i64
+}
+struct X { n: i64 }
+impl T for X {
+    fn go(self, f: fn() -> i64 @ {}) -> i64 {
+        return f()
+    }
+    fn wide(self, f: fn() -> i64) -> i64 {
+        return f() + self.n
+    }
+}
+type P = fn() -> i64 @ {}
+fn mk() -> dyn T {
+    return X { n: 1 }
+}
+@capabilities()
+fn main() {
+    let d: dyn T = mk()
+    let p: P = || 41
+    println("P1-ROW-OK " + to_string(d.go(p) + d.wide(|| 0)))
+}

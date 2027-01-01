@@ -1,0 +1,8 @@
+// v1.6 P1 fix pass: a type alias of a sealed function type must keep the
+// seal at every use. Must be E0507 "its type allows".
+type P = fn() -> i64 @ {}
+@capabilities(io)
+fn main() {
+    let f: P = || file_exists("x")
+    println("TOPSECRET " + to_string(f()))
+}

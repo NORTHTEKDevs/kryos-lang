@@ -3539,6 +3539,75 @@ impl TypeChecker {
         false
     }
 
+    /// Why an impl method's type `it` cannot stand in for the trait's `tt`,
+    /// judging written capability rows only. `into_impl`: a value of the
+    /// trait's type flows into the impl's slot (a parameter); otherwise the
+    /// impl's value flows out to a trait-typed reader (a return). A caller
+    /// reaching the method through the trait (`dyn`, a bound) is judged on the
+    /// trait's rows alone, so the impl may not rely on a narrower one.
+    fn impl_row_mismatch(&self, it: &Type, tt: &Type, into_impl: bool) -> Option<String> {
+        match (it, tt) {
+            (
+                Type::Function { params: ip, ret: ir, caps: ic },
+                Type::Function { params: tp, ret: tr, caps: tc },
+            ) => {
+                let ib = self.engine.sealed_bits(ic);
+                let tb = self.engine.sealed_bits(tc);
+                // A value typed `from` lands in a slot typed `to`.
+                let (from, to) = if into_impl { (tb, ib) } else { (ib, tb) };
+                if let Some(to_bits) = to {
+                    match from {
+                        None => {
+                            return Some(if into_impl {
+                                format!("the trait's row allows any capability, the impl's allows {{{}}}", to_bits.names().join(", "))
+                            } else {
+                                format!("the trait's row allows {{{}}}, the impl's allows any capability", to_bits.names().join(", "))
+                            })
+                        }
+                        Some(from_bits) => {
+                            let extra = crate::ty::caps_not_allowed(to_bits, from_bits);
+                            if !extra.is_empty() {
+                                return Some(format!(
+                                    "the {} row allows {{{}}}, which the {} row {{{}}} does not",
+                                    if into_impl { "trait's" } else { "impl's" },
+                                    extra.join(", "),
+                                    if into_impl { "impl's" } else { "trait's" },
+                                    to_bits.names().join(", ")
+                                ));
+                            }
+                        }
+                    }
+                }
+                for (a, b) in ip.iter().zip(tp.iter()) {
+                    if let Some(why) = self.impl_row_mismatch(a, b, !into_impl) {
+                        return Some(why);
+                    }
+                }
+                self.impl_row_mismatch(ir, tr, into_impl)
+            }
+            (Type::Array { element: a, .. }, Type::Array { element: b, .. })
+            | (Type::Set { element: a }, Type::Set { element: b })
+            | (Type::Option { inner: a }, Type::Option { inner: b })
+            | (Type::Shared { inner: a }, Type::Shared { inner: b }) => self
+                .impl_row_mismatch(a, b, into_impl)
+                .or_else(|| self.impl_row_mismatch(a, b, !into_impl)),
+            (Type::Map { key: ak, value: av }, Type::Map { key: bk, value: bv })
+            | (Type::Result { ok: ak, err: av }, Type::Result { ok: bk, err: bv }) => {
+                [(ak, bk), (av, bv)].iter().find_map(|(a, b)| {
+                    self.impl_row_mismatch(a, b, into_impl)
+                        .or_else(|| self.impl_row_mismatch(a, b, !into_impl))
+                })
+            }
+            (Type::Tuple { elements: a }, Type::Tuple { elements: b }) => {
+                a.iter().zip(b.iter()).find_map(|(a, b)| {
+                    self.impl_row_mismatch(a, b, into_impl)
+                        .or_else(|| self.impl_row_mismatch(a, b, !into_impl))
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// The resolved type of an alias with a fresh capability-row var for every
     /// function type in it, collected into `pending_cap_var_ids` like the vars
     /// `resolve_type_expr` makes for a written `fn(..) -> ..`. The vars the alias
@@ -3554,6 +3623,10 @@ impl TypeChecker {
             Type::Function { params, ret, caps } => {
                 let caps = if caps.is_unknown() {
                     crate::ty::CapRow::unknown()
+                } else if self.engine.sealed_bits(caps).is_some() {
+                    // A written row is part of the alias's meaning: every use
+                    // is bound by it (a fresh open var here dropped the seal).
+                    caps.clone()
                 } else {
                     let v = self.engine.fresh_cap_var();
                     self.pending_cap_var_ids.push(v);
@@ -7842,6 +7915,13 @@ impl TypeChecker {
                                             }
                                             if let Some(ty) = &ip.ty {
                                                 let ity = self.resolve_type_expr(ty);
+                                                if let Some(why) = self.impl_row_mismatch(&ity, tp, true) {
+                                                    self.error_with_code(
+                                                        format!("method `{mname}` in `impl {tname} for {target}` cannot narrow the capability row of parameter `{}`: {why} (a call through the trait is judged on the trait's row; write the trait's row, or none)", ip.name),
+                                                        ip.span,
+                                                        kryos_errors::codes::E0507,
+                                                    );
+                                                }
                                                 let it = self.engine.resolve(&ity);
                                                 let tt = self.engine.resolve(tp);
                                                 let tt = adjust(tt, slots.as_ref().and_then(|s| s.0.get(pi).copied()));
@@ -7868,6 +7948,13 @@ impl TypeChecker {
                                     let impl_ret = match m_ret.as_ref() {
                                         Some(t) => {
                                             let rt = self.resolve_type_expr(t);
+                                            if let Some(why) = self.impl_row_mismatch(&rt, &tsig.ret, false) {
+                                                self.error_with_code(
+                                                    format!("method `{mname}` in `impl {tname} for {target}` cannot widen the capability row of its return value: {why}"),
+                                                    *m_span,
+                                                    kryos_errors::codes::E0507,
+                                                );
+                                            }
                                             self.engine.resolve(&rt)
                                         }
                                         None => Type::Void,

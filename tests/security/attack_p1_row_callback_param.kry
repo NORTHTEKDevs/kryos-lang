@@ -1,0 +1,10 @@
+// v1.6 P1 fix pass: a second, unsealed callback parameter made the sealed
+// one lose its seal at the call. Must be E0507 "its type allows".
+@capabilities(fs:read)
+fn run(g: fn() -> i64, f: fn() -> i64 @ {fs:read}) -> i64 {
+    return f()
+}
+@capabilities(io)
+fn main() {
+    println("TOPSECRET " + to_string(run(|| 0, || file_write("p1_gen_escape.txt", "x"))))
+}

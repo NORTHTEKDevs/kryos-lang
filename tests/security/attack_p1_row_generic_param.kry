@@ -1,0 +1,11 @@
+// v1.6 P1 fix pass: a sealed parameter row must survive instantiation of a
+// generic function (it was flattened to a closed row, so the writer below
+// passed `check`). Must be E0507 "its type allows".
+@capabilities(fs:read)
+fn run<T>(x: T, f: fn() -> i64 @ {fs:read}) -> i64 {
+    return f()
+}
+@capabilities(io)
+fn main() {
+    println("TOPSECRET " + to_string(run(1, || file_write("p1_gen_escape.txt", "x"))))
+}
