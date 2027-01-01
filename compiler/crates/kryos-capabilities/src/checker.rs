@@ -8753,6 +8753,21 @@ impl CapabilityChecker {
 
     fn check_expr(&mut self, expr: &Expr) {
         match expr {
+            // `@invariant(e)` (v1.6 P2) never runs: `e` is checked as code
+            // that holds no capability, like a `@capabilities()` contract
+            // ghost, whatever the enclosing function may do.
+            Expr::FnCall { callee, args, .. }
+                if matches!(callee.as_ref(), Expr::Identifier { name, .. } if name == kryos_ast::LOOP_INV_FN) =>
+            {
+                self.scope_stack.push(CapabilityScope {
+                    capabilities: CapabilitySet::empty(),
+                    annotated: true,
+                });
+                for arg in args {
+                    self.check_expr(arg);
+                }
+                self.scope_stack.pop();
+            }
             Expr::FnCall { callee, args, span } => {
                 // Check if the callee is a path to a capability-gated stdlib module.
                 self.check_callee_capabilities(callee, args, *span);

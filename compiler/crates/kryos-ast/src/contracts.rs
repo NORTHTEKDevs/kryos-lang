@@ -5,12 +5,21 @@
 //! and folds `@invariant(e)` into its `while` condition as
 //! `__kryos_loop_inv(e) && c`. User code may not spell either name (E0509).
 
+use crate::decl::Decl;
 use crate::expr::{BinOp, Expr};
 
 pub const CONTRACT_PREFIX: &str = "__kryos_contract_";
 pub const LOOP_INV_FN: &str = "__kryos_loop_inv";
 pub const REQUIRES_PREFIX: &str = "__kryos_contract_req_";
 pub const ENSURES_PREFIX: &str = "__kryos_contract_ens_";
+
+impl Decl {
+    /// A parser-made `@requires` / `@ensures` ghost: tooling that lists the
+    /// user's functions (doc, LSP, reports) leaves it out.
+    pub fn is_contract_ghost(&self) -> bool {
+        matches!(self, Decl::Function { name, .. } if name.starts_with(CONTRACT_PREFIX))
+    }
+}
 
 /// True for a name user code may not write.
 pub fn is_reserved_contract_name(name: &str) -> bool {

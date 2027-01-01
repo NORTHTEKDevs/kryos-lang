@@ -185,6 +185,9 @@ fn extract_preceding_doc_comment(source: &str, decl_start: u32) -> String {
 // ---------------------------------------------------------------------------
 
 fn doc_item_from_decl(decl: &Decl, source: &str) -> Option<DocItem> {
+    if decl.is_contract_ghost() {
+        return None;
+    }
     match decl {
         Decl::Function {
             name,

@@ -146,6 +146,52 @@ pub struct DiagExtra {
     pub fixes: Vec<Fix>,
 }
 
+/// Contract ghosts (`__kryos_contract_req_<f>_<i>`, v1.6 P2) are compiler
+/// made: a diagnostic names the contract the user wrote instead, and the
+/// loop-invariant marker reads as `@invariant`.
+pub fn humanize_contract_names(s: String) -> String {
+    const GHOST: &str = "__kryos_contract_";
+    if !s.contains("__kryos_") {
+        return s;
+    }
+    fn describe(ident: &str) -> Option<String> {
+        let (kind, rest) = if let Some(r) = ident.strip_prefix("__kryos_contract_req_") {
+            ("requires", r)
+        } else {
+            ("ensures", ident.strip_prefix("__kryos_contract_ens_")?)
+        };
+        let (f, idx) = rest.rsplit_once('_')?;
+        idx.parse::<usize>().ok()?;
+        Some(format!("the `@{kind}` contract of `{f}`"))
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest: &str = &s;
+    while let Some(i) = rest.find(GHOST) {
+        let end = rest[i..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map_or(rest.len(), |e| i + e);
+        let Some(text) = describe(&rest[i..end]) else {
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+            continue;
+        };
+        let mut head = &rest[..i];
+        let mut tail = end;
+        if head.ends_with('`') && rest[end..].starts_with('`') {
+            head = &head[..head.len() - 1];
+            tail += 1;
+            if let Some(h) = head.strip_suffix("function ") {
+                head = h;
+            }
+        }
+        out.push_str(head);
+        out.push_str(&text);
+        rest = &rest[tail..];
+    }
+    out.push_str(rest);
+    out.replace("`__kryos_loop_inv`", "`@invariant`")
+}
+
 /// A single diagnostic (error, warning, etc.).
 #[derive(Debug, Clone)]
 pub struct Diagnostic {
@@ -172,11 +218,11 @@ impl Diagnostic {
     }
 
     pub fn error(message: impl Into<String>) -> Self {
-        Self::new(Level::Error, message.into())
+        Self::new(Level::Error, humanize_contract_names(message.into()))
     }
 
     pub fn warning(message: impl Into<String>) -> Self {
-        Self::new(Level::Warning, message.into())
+        Self::new(Level::Warning, humanize_contract_names(message.into()))
     }
 
     pub fn extra_mut(&mut self) -> &mut DiagExtra {
@@ -210,7 +256,7 @@ impl Diagnostic {
     pub fn with_label(mut self, span: Span, message: impl Into<String>) -> Self {
         self.labels.push(Label {
             span,
-            message: message.into(),
+            message: humanize_contract_names(message.into()),
             is_primary: self.labels.is_empty(),
         });
         self

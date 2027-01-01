@@ -48,7 +48,7 @@ fn push_matches(source: &str, uri: &str, query: &str, out: &mut Vec<Value>) {
     let tokens = kryos_lexer::Lexer::new(source, 0).tokenize();
     let Ok(module) = kryos_parser::parse(tokens) else { return };
 
-    for decl in &module.declarations {
+    for decl in module.declarations.iter().filter(|d| !d.is_contract_ghost()) {
         let (name, kind, span) = match decl {
             kryos_ast::Decl::Function { name, span, .. } => (name.clone(), SK_FUNCTION, span),
             kryos_ast::Decl::Struct { name, span, .. } => (name.clone(), SK_STRUCT, span),

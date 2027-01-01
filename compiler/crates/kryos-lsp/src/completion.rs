@@ -241,7 +241,7 @@ pub fn get_completions(source: &str, line: u32, character: u32) -> Vec<Value> {
     // Parse the current file to offer local declarations
     let tokens = kryos_lexer::Lexer::new(source, 0).tokenize();
     if let Ok(module) = kryos_parser::parse(tokens) {
-        for decl in &module.declarations {
+        for decl in module.declarations.iter().filter(|d| !d.is_contract_ghost()) {
             match decl {
                 kryos_ast::Decl::Function { name, .. }
                     if prefix.is_empty() || name.starts_with(&prefix) =>

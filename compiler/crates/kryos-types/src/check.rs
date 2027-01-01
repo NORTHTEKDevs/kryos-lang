@@ -68,9 +68,15 @@ pub fn reserved_name_diagnostics(module: &Module) -> Vec<Diagnostic> {
         // no-op. Every binding form and use is an AST `name` field.
         for prefix in ["__kry_eo_", "__kryos_", "__capvar_"] {
             let needle = format!("name: \"{prefix}");
-            if let Some(i) = text.find(&needle) {
+            // Contract ghosts and the loop-invariant marker are minted by the
+            // parser, which rejects any user spelling of them (E0509) before
+            // this runs; every other `__kryos_` name is still reserved here.
+            let first_user_name = text.match_indices(&needle).find_map(|(i, _)| {
                 let rest = &text[i + "name: \"".len()..];
                 let used = rest.split('"').next().unwrap_or("");
+                (!kryos_ast::is_reserved_contract_name(used)).then_some(used)
+            });
+            if let Some(used) = first_user_name {
                 diags.push(
                     Diagnostic::error(format!(
                         "name `{used}` is reserved -- the `{prefix}` prefix belongs to the compiler (rename it; see `kryos explain E0509`)"
@@ -106,7 +112,7 @@ pub fn reserved_name_diagnostics(module: &Module) -> Vec<Diagnostic> {
             }
             _ => continue,
         };
-        if reserved(name) {
+        if reserved(name) && !(what == "function" && name.starts_with(kryos_ast::CONTRACT_PREFIX)) {
             diags.push(
                 Diagnostic::error(format!(
                     "{what} name `{name}` is reserved -- the `kryos_` and `__` prefixes belong to the compiler and runtime (rename it; see `kryos explain E0509`)"
@@ -1794,6 +1800,8 @@ impl TypeChecker {
     pub fn cap_type_report(&self) -> Vec<String> {
         self.row_report
             .iter()
+            // Contract ghosts (v1.6 P2) are compiler-made; not the user's functions.
+            .filter(|(label, _)| !label.contains(kryos_ast::CONTRACT_PREFIX))
             .map(|(label, row)| format!("{label} = {}", self.engine.resolve_cap_row(row).display()))
             .collect()
     }
@@ -19349,6 +19357,18 @@ fn type_check_with_lambda_params_inner(
         own_cap_var: checker.builtin_cap_var,
         params: vec![("value".to_string(), Type::Error)],
         ret: Type::Str,
+    });
+
+    // __kryos_loop_inv(b: bool) -> bool - the marker an `@invariant(e)`
+    // folds into its loop condition (v1.6 P2); erased before codegen.
+    checker.env.define_function(FunctionSig {
+        name: kryos_ast::LOOP_INV_FN.to_string(),
+        generic_params: vec![],
+        generic_var_ids: vec![],
+        generic_cap_var_ids: vec![],
+        own_cap_var: checker.builtin_cap_var,
+        params: vec![("invariant".to_string(), Type::Bool)],
+        ret: Type::Bool,
     });
 
     // char_code(c: str) -> i64 - Unicode code point of first character

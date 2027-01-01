@@ -890,11 +890,13 @@ impl Parser {
             .map(|tok| (tok.text.clone(), tok.span))
             .collect();
         for (name, span) in hits {
-            self.error_with_code(
-                format!("`{name}` is reserved for compiler-generated contract code"),
-                span,
-                kryos_errors::codes::E0509,
-            );
+            let mut d = Diagnostic::error(String::new())
+                .with_code(kryos_errors::codes::E0509)
+                .with_label(span, "here");
+            // Set after construction: the constructor would rewrite a
+            // ghost-shaped name into the contract it stands for.
+            d.message = format!("`{name}` is reserved for compiler-generated contract code");
+            self.diagnostics.push(d);
         }
     }
 

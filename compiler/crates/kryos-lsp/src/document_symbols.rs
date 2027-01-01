@@ -24,7 +24,7 @@ pub fn document_symbols(source: &str) -> Value {
     };
 
     let mut out: Vec<Value> = Vec::new();
-    for decl in &module.declarations {
+    for decl in module.declarations.iter().filter(|d| !d.is_contract_ghost()) {
         if let Some(sym) = decl_to_symbol(source, decl) {
             out.push(sym);
         }
