@@ -1,0 +1,14 @@
+// v1.6 P1 row check: a sealed row is charged at the call. Inside deny!(fs:write), calling
+// a parameter typed `@ {fs:write}` is rejected with no caller in sight (E0110, denied block):
+// only the written row says the callback writes, so no argument can stand in for it.
+@capabilities(fs:write)
+fn h(f: fn() -> i64 @ {fs:write}) {
+    deny!(fs:write) {
+        println("TOPSECRET " + to_string(f()))
+    }
+}
+
+@capabilities()
+fn main() {
+    println("no caller")
+}

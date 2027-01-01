@@ -1,0 +1,24 @@
+// v1.6 P1 row control: a reader fits a `@ {fs:read}` slot, a pure lambda fits `@ {}`, and a
+// `@ {fs:read}` parameter may be called inside deny!(fs:write). Accepted in both enforcing
+// modes; `run` prints the marker.
+@capabilities(fs:read)
+fn run(f: fn() -> i64 @ {fs:read}) -> i64 {
+    return f()
+}
+
+@capabilities(fs:read)
+fn g(f: fn() -> i64 @ {fs:read}) -> i64 {
+    let mut n = 0
+    deny!(fs:write) {
+        n = f()
+    }
+    return n
+}
+
+@capabilities(fs:read)
+fn main() {
+    let pure: fn(i64) -> i64 @ {} = |x| x + 1
+    let a = run(|| file_exists("no_such_p1_file"))
+    let b = g(|| file_exists("no_such_p1_file"))
+    println("P1-ROW-OK " + to_string(pure(a + b)))
+}

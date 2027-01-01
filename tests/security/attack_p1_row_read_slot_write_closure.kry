@@ -1,0 +1,13 @@
+// v1.6 P1 row check: a parameter sealed at `@ {fs:read}` refuses a closure that writes.
+// The caller holds io, so only the written row stands between the callback and fs:write.
+// Rejected in both enforcing modes with "its type allows"; never prints the marker.
+@capabilities(fs:read)
+fn run(f: fn() -> i64 @ {fs:read}) -> i64 {
+    return f()
+}
+
+@capabilities(io)
+fn main() {
+    let n = run(|| file_write("p1_row_escape.txt", "x"))
+    println("TOPSECRET " + to_string(n))
+}

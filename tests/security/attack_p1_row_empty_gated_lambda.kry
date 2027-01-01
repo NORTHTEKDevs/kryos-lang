@@ -1,0 +1,7 @@
+// v1.6 P1 row check: an empty row `@ {}` on a lambda that reads a file is rejected.
+// Rejected in both enforcing modes with "its type allows"; never prints the marker.
+@capabilities(io)
+fn main() {
+    let f: fn() -> i64 @ {} = || file_exists("x")
+    println("TOPSECRET " + to_string(f()))
+}
