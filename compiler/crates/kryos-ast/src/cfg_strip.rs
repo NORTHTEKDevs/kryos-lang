@@ -269,6 +269,7 @@ mod tests {
                 name: "cfg".to_string(),
                 args: cfg_args.into_iter().map(String::from).collect(),
                 span,
+                expr: None,
             }]
         };
         Decl::Function {

@@ -241,6 +241,7 @@ pub fn check_dependency_ceilings(module: &Module, ceilings: &[DepCeiling]) -> Ve
             name: "capabilities".to_string(),
             args: missing.clone(),
             span: at,
+            expr: None,
         }]);
         let same = over.iter().find(|o| {
             o.span.file_id == at.file_id
@@ -337,6 +338,7 @@ fn impose_ceilings<'c>(
             name: "capabilities".to_string(),
             args: cap_names(&c.caps),
             span,
+            expr: None,
         };
         // Every `@capabilities` annotation counts: the checker unions them, so
         // comparing only the first let a second one carry the authority past
@@ -9616,6 +9618,7 @@ mod tests {
             name: name.to_string(),
             args: args.into_iter().map(|s| s.to_string()).collect(),
             span: span(),
+            expr: None,
         }
     }
 

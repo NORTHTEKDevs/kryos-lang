@@ -729,6 +729,7 @@ mod tests {
             name: name.to_string(),
             args: args.into_iter().map(|s| s.to_string()).collect(),
             span: Span::DUMMY,
+            expr: None,
         }
     }
 

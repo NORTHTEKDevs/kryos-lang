@@ -76,6 +76,11 @@ fn prefix_binding_power(kind: TokenKind) -> Option<u8> {
 /// Postfix binding power (field access, index, call).
 const POSTFIX_BP: u8 = 28;
 
+/// The contract annotations (v1.6 P2).
+fn is_contract_annotation(name: &str) -> bool {
+    matches!(name, "requires" | "ensures" | "invariant")
+}
+
 // ---------------------------------------------------------------------------
 // Parser
 // ---------------------------------------------------------------------------
@@ -112,6 +117,10 @@ pub struct Parser {
     /// whole return type of a named function. Set just before that one `parse_type` call and
     /// cleared on entry to every `parse_type`, so a nested type never sees it.
     never_ok: bool,
+    /// Contract ghost functions (`__kryos_contract_*`) derived from the
+    /// `@requires` / `@ensures` of the functions parsed so far; appended to
+    /// the module at its end (v1.6 P2).
+    ghosts: Vec<Decl>,
 }
 
 /// Maximum live AST-path depth (nesting levels + chained-operation spine).
@@ -137,6 +146,7 @@ impl Parser {
             nesting_poisoned: false,
             stmt_indent: u32::MAX,
             never_ok: false,
+            ghosts: Vec::new(),
         }
     }
 
@@ -612,6 +622,7 @@ impl Parser {
     pub fn parse_module(&mut self) -> Module {
         let start_span = self.peek().span;
         let mut declarations = Vec::new();
+        self.reject_reserved_contract_names();
 
         while !self.at_end() {
             match self.parse_declaration() {
@@ -645,6 +656,7 @@ impl Parser {
         } else {
             declarations.last().unwrap().span()
         };
+        declarations.append(&mut self.ghosts);
         Module {
             name: String::new(),
             declarations,
@@ -677,12 +689,24 @@ impl Parser {
 
         let public = self.eat(TokenKind::Pub);
 
+        if !matches!(self.peek_kind(), TokenKind::Fn | TokenKind::Async) {
+            for a in annotations.iter().filter(|a| is_contract_annotation(&a.name)) {
+                self.contract_misplaced(a);
+            }
+        }
+
         match self.peek_kind() {
-            TokenKind::Fn => Some(self.parse_fn_decl(public, false, annotations, doc_comments)),
+            TokenKind::Fn => {
+                let decl = self.parse_fn_decl(public, false, annotations, doc_comments);
+                self.derive_contract_ghosts(&decl);
+                Some(decl)
+            }
             TokenKind::Async => {
                 self.advance(); // consume `async`
                 if self.check(TokenKind::Fn) {
-                    Some(self.parse_fn_decl(public, true, annotations, doc_comments))
+                    let decl = self.parse_fn_decl(public, true, annotations, doc_comments);
+                    self.derive_contract_ghosts(&decl);
+                    Some(decl)
                 } else {
                     let span = self.peek().span;
                     self.error("expected `fn` after `async`".to_string(), span);
@@ -715,6 +739,10 @@ impl Parser {
         let (name, _) = self.expect_ident();
         let mut args = Vec::new();
         let mut end = self.tokens[self.pos.saturating_sub(1).min(self.tokens.len() - 1)].span;
+
+        if is_contract_annotation(&name) {
+            return self.parse_contract_annotation(name, start, end);
+        }
 
         if self.eat(TokenKind::LParen) {
             // Parse top-level comma-separated args, preserving nested
@@ -793,7 +821,189 @@ impl Parser {
             name,
             args,
             span: start.merge(end),
+            expr: None,
         }
+    }
+
+    /// `@requires(e)` / `@ensures(e)` / `@invariant(e)`: exactly one
+    /// expression argument, parsed as code. `args` keeps its token text.
+    fn parse_contract_annotation(&mut self, name: String, start: Span, name_end: Span) -> Annotation {
+        if !self.eat(TokenKind::LParen) {
+            self.error_with_code(
+                format!("`@{name}` takes one boolean expression: `@{name}(e)`"),
+                start.merge(name_end),
+                kryos_errors::codes::E0110,
+            );
+            return Annotation { name, args: Vec::new(), span: start.merge(name_end), expr: None };
+        }
+        let first = self.pos;
+        let expr = self.parse_expr_delimited();
+        let text = self.tokens[first..self.pos.min(self.tokens.len())]
+            .iter()
+            .map(|tok| tok.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let rparen = self.expect(TokenKind::RParen);
+        Annotation {
+            name,
+            args: vec![text],
+            span: start.merge(rparen.span),
+            expr: Some(Box::new(expr)),
+        }
+    }
+
+    /// At `@requires` / `@ensures` / `@invariant`?
+    fn at_contract_annotation(&self) -> bool {
+        self.check(TokenKind::At)
+            && self.peek_nth(1) == TokenKind::Ident
+            && is_contract_annotation(&self.tokens[(self.pos + 1).min(self.tokens.len() - 1)].text)
+    }
+
+    fn contract_misplaced(&mut self, a: &Annotation) {
+        let msg = if a.name == "invariant" {
+            "`@invariant` must be written on the line directly before a `while` loop".to_string()
+        } else {
+            format!(
+                "`@{}` is allowed only on a free function (not on a method, trait item, extern, actor, type or statement)",
+                a.name
+            )
+        };
+        self.error_with_code(msg, a.span, kryos_errors::codes::E0110);
+    }
+
+    /// Contract annotations where a function cannot carry them (trait
+    /// items, externs, actor handlers): parse them so the error is precise.
+    fn reject_contracts_here(&mut self) {
+        while self.at_contract_annotation() {
+            let a = self.parse_annotation();
+            self.contract_misplaced(&a);
+        }
+    }
+
+    /// User code may not spell a contract ghost name or the loop-invariant
+    /// marker (E0509): no one can call a ghost or hide code in one.
+    fn reject_reserved_contract_names(&mut self) {
+        let hits: Vec<(String, Span)> = self
+            .tokens
+            .iter()
+            .filter(|tok| tok.kind == TokenKind::Ident && is_reserved_contract_name(&tok.text))
+            .map(|tok| (tok.text.clone(), tok.span))
+            .collect();
+        for (name, span) in hits {
+            self.error_with_code(
+                format!("`{name}` is reserved for compiler-generated contract code"),
+                span,
+                kryos_errors::codes::E0509,
+            );
+        }
+    }
+
+    /// One pure ghost function per `@requires` / `@ensures` of `decl`:
+    /// same generics and parameters (`@ensures` adds `result: <ret>`),
+    /// returns `bool`, declared `@capabilities()`, body `return <e>`.
+    fn derive_contract_ghosts(&mut self, decl: &Decl) {
+        let Decl::Function { name, generics, params, ret_ty, annotations, .. } = decl else {
+            return;
+        };
+        let (mut n_req, mut n_ens) = (0usize, 0usize);
+        for a in annotations {
+            let Some(expr) = &a.expr else { continue };
+            let span = a.span;
+            let mut ghost_params: Vec<Param> = params
+                .iter()
+                .map(|p| Param { default: None, ..p.clone() })
+                .collect();
+            let ghost_name = match a.name.as_str() {
+                "requires" => {
+                    n_req += 1;
+                    format!("{REQUIRES_PREFIX}{name}_{}", n_req - 1)
+                }
+                "ensures" => {
+                    if params.iter().any(|p| p.name == "result") {
+                        self.error_with_code(
+                            format!("`@ensures` of `{name}` names the return value `result`, which clashes with a parameter of that name"),
+                            span,
+                            kryos_errors::codes::E0110,
+                        );
+                        continue;
+                    }
+                    if let Some(rt) = ret_ty {
+                        ghost_params.push(Param { name: "result".to_string(), ty: Some(rt.clone()), default: None, span });
+                    }
+                    n_ens += 1;
+                    format!("{ENSURES_PREFIX}{name}_{}", n_ens - 1)
+                }
+                _ => {
+                    self.contract_misplaced(a);
+                    continue;
+                }
+            };
+            self.ghosts.push(Decl::Function {
+                name: ghost_name,
+                generics: generics.clone(),
+                params: ghost_params,
+                ret_ty: Some(TypeExpr::Simple { name: "bool".to_string(), span }),
+                body: Some(Block {
+                    stmts: vec![Stmt::Return { value: Some((**expr).clone()), span }],
+                    span,
+                }),
+                public: false,
+                is_async: false,
+                annotations: vec![Annotation {
+                    name: "capabilities".to_string(),
+                    args: Vec::new(),
+                    span,
+                    expr: None,
+                }],
+                doc_comments: Vec::new(),
+                span,
+            });
+        }
+    }
+
+    /// `@invariant(e)`s directly before a `while`: fold them into its
+    /// condition as `__kryos_loop_inv(e1) && .. && c` (nested left).
+    fn parse_contract_stmt(&mut self) -> Option<Stmt> {
+        let mut invs: Vec<(Expr, Span)> = Vec::new();
+        while self.at_contract_annotation() {
+            let a = self.parse_annotation();
+            if a.name != "invariant" {
+                self.contract_misplaced(&a);
+            } else if let Some(e) = a.expr {
+                invs.push((*e, a.span));
+            }
+        }
+        if !self.check(TokenKind::While) || self.peek_nth(1) == TokenKind::Let {
+            if let Some((_, span)) = invs.first() {
+                self.error_with_code(
+                    "`@invariant` must be written on the line directly before a `while` loop (not `while let`)".to_string(),
+                    *span,
+                    kryos_errors::codes::E0110,
+                );
+            }
+            return self.parse_statement_inner();
+        }
+        let mut stmt = self.parse_while();
+        if let Stmt::While { condition, .. } = &mut stmt {
+            let mut acc: Option<Expr> = None;
+            for (e, span) in invs {
+                let call = Expr::FnCall {
+                    callee: Box::new(Expr::Identifier { name: LOOP_INV_FN.to_string(), span }),
+                    args: vec![e],
+                    span,
+                };
+                acc = Some(match acc {
+                    None => call,
+                    Some(prev) => Expr::BinaryOp { op: BinOp::And, left: Box::new(prev), right: Box::new(call), span },
+                });
+            }
+            if let Some(acc) = acc {
+                let span = condition.span();
+                let c = std::mem::replace(condition, Expr::BoolLiteral { value: true, span });
+                *condition = Expr::BinaryOp { op: BinOp::And, left: Box::new(acc), right: Box::new(c), span };
+            }
+        }
+        Some(stmt)
     }
 
     fn parse_generics(&mut self) -> Vec<GenericParam> {
@@ -1115,6 +1325,7 @@ impl Parser {
         let mut methods = Vec::new();
         while !self.check(TokenKind::RBrace) && !self.at_end() {
             let method_docs = self.collect_doc_comments();
+            self.reject_contracts_here();
             methods.push(self.parse_fn_decl(false, false, Vec::new(), method_docs));
         }
         let rbrace = self.expect(TokenKind::RBrace);
@@ -1195,6 +1406,9 @@ impl Parser {
             let mut method_annotations = Vec::new();
             while self.check(TokenKind::At) {
                 method_annotations.push(self.parse_annotation());
+            }
+            for a in method_annotations.iter().filter(|a| is_contract_annotation(&a.name)) {
+                self.contract_misplaced(a);
             }
             let pub_method = self.eat(TokenKind::Pub);
             methods.push(self.parse_fn_decl(pub_method, false, method_annotations, method_docs));
@@ -1395,6 +1609,7 @@ impl Parser {
         self.expect(TokenKind::LBrace);
         let mut items = Vec::new();
         while !self.check(TokenKind::RBrace) && !self.at_end() {
+            self.reject_contracts_here();
             items.push(self.parse_fn_decl(false, false, Vec::new(), Vec::new()));
         }
         let rbrace = self.expect(TokenKind::RBrace);
@@ -1596,6 +1811,9 @@ impl Parser {
     }
 
     fn parse_statement_inner(&mut self) -> Option<Stmt> {
+        if self.at_contract_annotation() {
+            return self.parse_contract_stmt();
+        }
         match self.peek_kind() {
             TokenKind::Let => Some(self.parse_let()),
             TokenKind::Return => Some(self.parse_return()),

@@ -18,6 +18,7 @@ fn ann(name: &str, args: Vec<&str>) -> Annotation {
         name: name.to_string(),
         args: args.into_iter().map(|s| s.to_string()).collect(),
         span: span(),
+        expr: None,
     }
 }
 

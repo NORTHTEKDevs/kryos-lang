@@ -75,7 +75,12 @@ impl Formatter {
     // -----------------------------------------------------------------------
 
     pub fn format_module(mut self, module: &Module) -> String {
-        for (i, decl) in module.declarations.iter().enumerate() {
+        // Contract ghosts are derived from `@requires` / `@ensures`, which
+        // are printed on their function; never print the ghosts themselves.
+        let written = module.declarations.iter().filter(|d| {
+            !matches!(d, Decl::Function { name, .. } if name.starts_with(kryos_ast::CONTRACT_PREFIX))
+        });
+        for (i, decl) in written.enumerate() {
             if i > 0 {
                 self.newline();
             }
@@ -212,6 +217,14 @@ impl Formatter {
             self.write_indent();
             self.write("@");
             self.write(&ann.name);
+            if let Some(e) = &ann.expr {
+                let text = self.fmt_expr_to_string(e);
+                self.write("(");
+                self.write(&text);
+                self.write(")");
+                self.newline();
+                continue;
+            }
             // `@capabilities()` keeps its parens: the empty set is an
             // explicit declaration (scaffold + docs convention), and
             // dropping the parens broke comment re-anchoring on every
@@ -804,6 +817,17 @@ impl Formatter {
             Stmt::While {
                 condition, body, ..
             } => {
+                let (invs, condition) = match kryos_ast::split_loop_invariants(condition) {
+                    Some((invs, c)) => (invs, c),
+                    None => (Vec::new(), condition),
+                };
+                for inv in invs {
+                    let text = self.fmt_expr_to_string(inv);
+                    self.write_indent();
+                    self.write("@invariant(");
+                    self.write(&text);
+                    self.writeln(")");
+                }
                 self.write_indent();
                 self.write("while ");
                 self.write(&self.fmt_expr_to_string(condition));
@@ -1382,8 +1406,17 @@ impl Formatter {
             Stmt::While {
                 condition, body, ..
             } => {
+                let (invs, condition) = match kryos_ast::split_loop_invariants(condition) {
+                    Some((invs, c)) => (invs, c),
+                    None => (Vec::new(), condition),
+                };
+                let prefix: String = invs
+                    .iter()
+                    .map(|inv| format!("@invariant({}) ", self.fmt_expr_to_string(inv)))
+                    .collect();
                 format!(
-                    "while {} {{ {} }}",
+                    "{}while {} {{ {} }}",
+                    prefix,
                     self.fmt_expr_to_string(condition),
                     self.fmt_block_inline(body)
                 )

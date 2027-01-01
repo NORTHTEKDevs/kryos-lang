@@ -60,6 +60,7 @@ pub fn expand_derives(module: &mut Module) {
                         name: "copy".to_string(),
                         args: Vec::new(),
                         span: *span,
+                        expr: None,
                     });
                 }
 
@@ -85,6 +86,7 @@ pub fn expand_derives(module: &mut Module) {
                         name: "copy".to_string(),
                         args: Vec::new(),
                         span: *span,
+                        expr: None,
                     });
                 }
                 // Debug/Eq/Hash on enums require variant-aware match codegen;
@@ -474,6 +476,7 @@ mod tests {
                 name: "derive".to_string(),
                 args: derives.into_iter().map(String::from).collect(),
                 span,
+                expr: None,
             }]
         };
         Decl::Struct {
@@ -522,6 +525,7 @@ mod tests {
                 name: "copy".to_string(),
                 args: Vec::new(),
                 span,
+                expr: None,
             });
         }
         let mut m = Module {

@@ -8,6 +8,9 @@ pub struct Annotation {
     pub name: String,
     pub args: Vec<String>,
     pub span: Span,
+    /// The parsed argument of a contract annotation (`@requires(e)`,
+    /// `@ensures(e)`, `@invariant(e)`); `None` for every other annotation.
+    pub expr: Option<Box<crate::expr::Expr>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
