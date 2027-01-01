@@ -89,7 +89,7 @@ pub fn extract_package_caps(scan_dir: &Path) -> CapsBadge {
             Ok(m) => m,
             Err(_) => continue,
         };
-        for decl in &module.declarations {
+        for decl in module.declarations.iter().filter(|d| !d.is_contract_ghost()) {
             match decl {
                 Decl::Function { annotations, .. } => {
                     tally_fn(annotations, &mut union, &mut annotated_fns, &mut total_fns);

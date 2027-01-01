@@ -70,3 +70,5 @@ pub const E0507: &str = "E0507"; // capability propagation violation
 pub const E0508: &str = "E0508"; // unsupported extern declaration shape
 pub const E0509: &str = "E0509"; // declaration uses a reserved compiler/runtime name
 pub const E0510: &str = "E0510"; // dependency exceeds its kryos.toml capability ceiling
+pub const E0560: &str = "E0560"; // kryos check --verify: Z3 refuted a contract (counterexample)
+pub const W0560: &str = "W0560"; // kryos check --verify: a contract could not be decided

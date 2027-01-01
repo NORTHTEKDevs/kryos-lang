@@ -199,6 +199,22 @@ enum Commands {
         /// check's own. `KRYOS_ROW_TRACE=1` prints the same report to stderr.
         #[arg(long)]
         dump_cap_types: bool,
+
+        /// After a clean check, prove the `@requires` / `@ensures` /
+        /// `@invariant` contracts with Z3 (`KRYOS_Z3`, else `z3` on PATH). A
+        /// refuted contract is E0560 (exit 1); one Z3 cannot decide is
+        /// W0560 (exit code unaffected).
+        #[arg(long)]
+        verify: bool,
+
+        /// Z3 time limit per obligation, in milliseconds.
+        #[arg(long, value_name = "MS", default_value_t = 5000)]
+        verify_timeout: u64,
+
+        /// Print the `--verify` results as one JSON array on stdout
+        /// (implies `--verify`).
+        #[arg(long)]
+        verify_json: bool,
     },
 
     /// Evaluate a one-liner expression (wraps in fn main and runs)
@@ -831,8 +847,12 @@ fn real_main() {
             message_format,
             json,
             dump_cap_types,
+            verify,
+            verify_timeout,
+            verify_json,
         } => {
             let json = commands::json_requested(&message_format, json);
+            let verify = verify || verify_json;
             // Resolve the enforcement mode: explicit --capabilities-mode wins,
             // then --strict-capabilities, else the default (permissive for now).
             let cap_mode = match capabilities_mode.as_deref() {
@@ -863,7 +883,17 @@ fn real_main() {
                         println!("{line}");
                     }
                 }
-                result
+                match (verify, result) {
+                    (true, Ok(())) => {
+                        let opts = commands::verify::VerifyOptions { timeout_ms: verify_timeout, json: verify_json, cap_mode };
+                        match commands::verify::execute(&path, &opts) {
+                            Ok(true) => std::process::exit(1),
+                            Ok(false) => Ok(()),
+                            Err(e) => Err(e),
+                        }
+                    }
+                    (_, r) => r,
+                }
             }
         }
 

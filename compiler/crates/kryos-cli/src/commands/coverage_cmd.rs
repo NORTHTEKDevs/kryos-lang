@@ -41,7 +41,7 @@ pub fn execute(opts: CoverageOptions) -> Result<(), String> {
         let Ok(module) = kryos_parser::parse(tokens) else {
             continue;
         };
-        for decl in &module.declarations {
+        for decl in module.declarations.iter().filter(|d| !d.is_contract_ghost()) {
             if let kryos_ast::Decl::Function { name, .. } = decl {
                 all_fns.insert(name.clone());
             }

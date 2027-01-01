@@ -143,3 +143,26 @@ fn cache_hit_skips_solver() {
     // Without the cache the same fake solver cannot answer.
     assert!(matches!(run_obligation(&its[0], &cfg(Some(fake), None)), Verdict::Unknown(_)));
 }
+
+#[test]
+fn approximate_counterexample_is_unknown() {
+    let Some(z) = z3() else { return };
+    let src = "@requires(b != 0)\nfn dv(a: i64, b: i64) -> i64 {\n    return a / b\n}\nfn main() {\n    let s: str = \"abc\"\n    println(to_string(dv(9, len(s))))\n}\n";
+    let its = items("approx", src, "main");
+    assert!(its[0].approximate);
+    match run_obligation(&its[0], &cfg(Some(z), None)) {
+        Verdict::Unknown(why) => assert!(why.contains("does not model"), "{why}"),
+        v => panic!("expected unknown, got {v:?}"),
+    }
+}
+
+#[test]
+fn two_invariants_on_one_loop_prove() {
+    let Some(z) = z3() else { return };
+    let src = "@requires(n >= 0)\n@ensures(result == n)\nfn count(n: i64) -> i64 {\n    let mut i = 0\n    @invariant(i >= 0)\n    @invariant(i <= n)\n    while i < n {\n        i = i + 1\n    }\n    return i\n}\nfn main() {\n    println(to_string(count(3)))\n}\n";
+    let its = items("twoinv", src, "count");
+    assert!(its.len() >= 5, "{its:?}");
+    for o in &its {
+        assert_eq!(run_obligation(o, &cfg(Some(z.clone()), None)), Verdict::Proved, "{:?} #{}", o.kind, o.contract_index);
+    }
+}

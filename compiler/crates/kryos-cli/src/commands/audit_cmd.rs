@@ -240,7 +240,7 @@ fn scan_file(path: &Path, report: &mut AuditReport) {
 
     let module = parse_result.expect("checked for parser errors above");
 
-    for decl in &module.declarations {
+    for decl in module.declarations.iter().filter(|d| !d.is_contract_ghost()) {
         match decl {
             Decl::Function { name, annotations, .. } => {
                 for ann in annotations {

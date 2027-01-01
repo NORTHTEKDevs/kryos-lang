@@ -49,7 +49,7 @@ struct SinkJson {
 fn private_actors(module: &kryos_ast::Module, tokens: &[kryos_lexer::Token]) -> Vec<String> {
     use kryos_lexer::TokenKind;
     let mut out = Vec::new();
-    for decl in &module.declarations {
+    for decl in module.declarations.iter().filter(|d| !d.is_contract_ghost()) {
         let Decl::Actor { name, span, .. } = decl else { continue };
         // Visibility unknown: keep it listed, so a review still sees changes.
         let Some(at) = tokens.iter().position(|t| t.span.start == span.start) else { continue };
@@ -152,7 +152,7 @@ fn public_api(src: &str) -> BTreeMap<String, String> {
             out.insert(item.name.clone(), render(&item));
         }
     }
-    for decl in &module.declarations {
+    for decl in module.declarations.iter().filter(|d| !d.is_contract_ghost()) {
         if let Decl::Impl { target, methods, .. } = decl {
             let block = kryos_ast::Module {
                 name: String::new(),
@@ -220,7 +220,7 @@ fn scan_file(path: &Path, strict: bool) -> FileResult {
     let mut functions: BTreeMap<String, FnData> = BTreeMap::new();
     let mut unannotated_count = 0usize;
 
-    for decl in &module.declarations {
+    for decl in module.declarations.iter().filter(|d| !d.is_contract_ghost()) {
         match decl {
             Decl::Function { name, annotations, .. } => {
                 let annotated = annotations.iter().any(|a| a.name == "capabilities");

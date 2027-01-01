@@ -356,6 +356,13 @@ fn cache_root() -> Option<PathBuf> {
     cache_root_from(|k| env::var(k).ok())
 }
 
+/// Where `kryos check --verify` keeps Z3 answers: `smt/` beside the build
+/// cache, under the same per-user root (never the project directory, which
+/// could ship forged `unsat` answers).
+pub fn smt_cache_dir() -> Option<PathBuf> {
+    Some(cache_root()?.parent()?.join("smt"))
+}
+
 /// `cache_root` over an explicit environment lookup.
 fn cache_root_from(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     if let Some(explicit) = var("KRYOS_CACHE_DIR") {

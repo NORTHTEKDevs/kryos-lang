@@ -1383,6 +1383,7 @@ dependencies = [
  "kryos-parser",
  "kryos-rt",
  "kryos-test-runner",
+ "kryos-verify",
  "rustyline",
  "serde",
  "serde_json",

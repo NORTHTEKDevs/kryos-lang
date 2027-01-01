@@ -14,6 +14,11 @@
 //! local the loop writes havocked and assumes the invariants. A call to a
 //! contracted function checks its `@requires` and assumes its `@ensures`;
 //! any other call returns a fresh value.
+//!
+//! A function with no contracts of its own is encoded leniently, so the
+//! `@requires` of the calls it makes are still checked: a value or
+//! statement the model does not cover becomes an opaque fresh value, and an
+//! obligation that depends on one is marked `approximate`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -46,6 +51,15 @@ pub struct Obligation {
     pub query: String,
     /// (source parameter name, SMT symbol).
     pub model_vars: Vec<(String, String)>,
+    /// Source line of the statement the obligation comes from, when the
+    /// MIR carries line markers (the call for `RequiresAtCall`, the
+    /// `return` for `Ensures`).
+    pub line: Option<u32>,
+    /// The query depends on a value the encoder does not model (an opaque
+    /// value in a function without contracts of its own), so a
+    /// counterexample may not be real: `sat` means unknown, `unsat` still
+    /// proves the obligation.
+    pub approximate: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -110,7 +124,16 @@ pub fn obligations(module: &MirModule, targets: &[String]) -> Vec<FnObligations>
     chosen
         .into_iter()
         .map(|f| {
-            let mut enc = Encoder { by_name: &by_name, ghosts: &ghosts, lines: Vec::new(), next: 0, items: Vec::new(), model_vars: Vec::new() };
+            let mut enc = Encoder {
+                by_name: &by_name,
+                ghosts: &ghosts,
+                lines: Vec::new(),
+                next: 0,
+                items: Vec::new(),
+                model_vars: Vec::new(),
+                lenient: false,
+                tainted: HashSet::new(),
+            };
             match enc.function(f) {
                 Ok(()) => FnObligations { function: f.name.clone(), unknown: None, items: enc.items },
                 Err(why) => FnObligations { function: f.name.clone(), unknown: Some(why), items: Vec::new() },
@@ -234,7 +257,7 @@ struct Loops {
     written: HashMap<u32, BTreeSet<u32>>,
 }
 
-fn loops(f: &MirFunction, cfg: &Cfg<'_>) -> Result<Loops, Fail> {
+fn loops(f: &MirFunction, cfg: &Cfg<'_>, lenient: bool) -> Result<Loops, Fail> {
     let mut headers: Vec<u32> = cfg.headers.iter().copied().collect();
     headers.sort_unstable();
     let mut marks = HashMap::new();
@@ -255,7 +278,7 @@ fn loops(f: &MirFunction, cfg: &Cfg<'_>) -> Result<Loops, Fail> {
                 reach.insert(b);
             }
         }
-        if reach.is_empty() {
+        if reach.is_empty() && !lenient {
             return Err(format!("a loop in `{}` has no @invariant; --verify needs one on every loop", f.name));
         }
         for &b in &order {
@@ -293,6 +316,8 @@ fn loops(f: &MirFunction, cfg: &Cfg<'_>) -> Result<Loops, Fail> {
 struct State {
     pc: String,
     vals: HashMap<u32, String>,
+    /// Last `DebugLine` seen on the way here.
+    line: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -318,9 +343,42 @@ struct Encoder<'a, 'm> {
     next: usize,
     items: Vec<Obligation>,
     model_vars: Vec<(String, String)>,
+    /// Encoding a function without contracts of its own.
+    lenient: bool,
+    /// Symbols that depend on an opaque value.
+    tainted: HashSet<String>,
 }
 
 impl<'a, 'm> Encoder<'a, 'm> {
+    fn is_tainted(&self, term: &str) -> bool {
+        !self.tainted.is_empty() && term.split(|c: char| c.is_whitespace() || c == '(' || c == ')').any(|t| self.tainted.contains(t))
+    }
+
+    /// A value the model does not cover.
+    fn opaque(&mut self, sort: Sort) -> String {
+        let n = self.fresh(sort);
+        self.tainted.insert(n.clone());
+        n
+    }
+
+    /// In a lenient function, something unmodeled yields an opaque value
+    /// (or nothing for a void or unmodeled destination); otherwise it makes
+    /// the function unknown.
+    fn unmodeled(&mut self, dsort: Option<Sort>, why: String) -> Result<Option<String>, Fail> {
+        if self.lenient {
+            Ok(dsort.map(|s| self.opaque(s)))
+        } else {
+            Err(why)
+        }
+    }
+
+    fn sort(&self, f: &MirFunction, id: u32) -> Result<Option<Sort>, Fail> {
+        match local_sort(f, id) {
+            Err(_) if self.lenient => Ok(None),
+            r => r,
+        }
+    }
+
     fn fresh(&mut self, sort: Sort) -> String {
         let n = format!("h_{}", self.next);
         self.next += 1;
@@ -337,6 +395,9 @@ impl<'a, 'm> Encoder<'a, 'm> {
         let n = format!("t_{}", self.next);
         self.next += 1;
         self.lines.push(format!("(define-fun {n} () {} {term})", sort.smt()));
+        if self.is_tainted(term) {
+            self.tainted.insert(n.clone());
+        }
         n
     }
 
@@ -344,7 +405,8 @@ impl<'a, 'm> Encoder<'a, 'm> {
         st.pc = self.bind(Sort::Bool, &smt::and(&[st.pc.clone(), fact.to_string()]));
     }
 
-    fn oblige(&mut self, kind: ObligationKind, contract_index: usize, callee: Option<&str>, pc: &str, goal: &str) {
+    #[allow(clippy::too_many_arguments)]
+    fn oblige(&mut self, kind: ObligationKind, contract_index: usize, callee: Option<&str>, line: Option<u32>, pc: &str, goal: &str) {
         let mut q = String::from("(set-option :produce-models true)\n(set-logic QF_BV)\n");
         for l in &self.lines {
             q.push_str(l);
@@ -355,17 +417,34 @@ impl<'a, 'm> Encoder<'a, 'm> {
             let syms: Vec<&str> = self.model_vars.iter().map(|v| v.1.as_str()).collect();
             q.push_str(&format!("(get-value ({}))\n", syms.join(" ")));
         }
-        self.items.push(Obligation { kind, contract_index, callee: callee.map(str::to_string), query: q, model_vars: self.model_vars.clone() });
+        self.items.push(Obligation {
+            kind,
+            contract_index,
+            callee: callee.map(str::to_string),
+            query: q,
+            model_vars: self.model_vars.clone(),
+            line,
+            approximate: self.is_tainted(pc) || self.is_tainted(goal),
+        });
     }
 
     fn function(&mut self, f: &'m MirFunction) -> Result<(), Fail> {
-        check_types(f)?;
+        let own = self.ghosts.contains_key(f.name.as_str()) || f.blocks.iter().flat_map(|b| &b.instructions).any(is_marker);
+        self.lenient = !own;
+        if own {
+            check_types(f)?;
+        }
         let cfg = Cfg::new(f)?;
-        let lp = loops(f, &cfg)?;
-        let mut st = State { pc: "true".to_string(), vals: HashMap::new() };
+        let lp = loops(f, &cfg, self.lenient)?;
+        let mut st = State { pc: "true".to_string(), vals: HashMap::new(), line: None };
         let mut params = Vec::new();
         for p in &f.params {
-            let sort = sort_of(&p.ty).ok().flatten().ok_or_else(|| format!("a parameter of `{}` has type `{}`", f.name, p.ty))?;
+            let Some(sort) = sort_of(&p.ty).ok().flatten() else {
+                if self.lenient {
+                    continue;
+                }
+                return Err(format!("a parameter of `{}` has type `{}`", f.name, p.ty));
+            };
             let name = f.locals.iter().find(|l| l.id == p.local).and_then(|l| l.name.clone()).unwrap_or_else(|| format!("arg{}", p.local.0));
             let sym = smt::param_symbol(&name);
             self.lines.push(format!("(declare-const {sym} {})", sort.smt()));
@@ -394,7 +473,7 @@ impl<'a, 'm> Encoder<'a, 'm> {
                 }
                 let (def, val) = self.inline(e, &args)?;
                 let pc = self.bind(Sort::Bool, &smt::and(&[rs.pc.clone(), def]));
-                self.oblige(ObligationKind::Ensures, j, None, &pc, &val);
+                self.oblige(ObligationKind::Ensures, j, None, rs.line, &pc, &val);
             }
         }
         for (h, (entries, backs)) in out.arrivals {
@@ -406,9 +485,10 @@ impl<'a, 'm> Encoder<'a, 'm> {
                 let s = self.merge(f, entries)?;
                 self.check(f, cfg, lp, h, s.clone(), ObligationKind::InvariantEntry)?;
                 let mut hs = s;
+                let no_inv = lp.prefix[&h].is_empty();
                 for &l in &lp.written[&h] {
-                    if let Some(sort) = local_sort(f, l)? {
-                        let v = self.fresh(sort);
+                    if let Some(sort) = self.sort(f, l)? {
+                        let v = if no_inv { self.opaque(sort) } else { self.fresh(sort) };
                         hs.vals.insert(l, v);
                     }
                 }
@@ -420,6 +500,9 @@ impl<'a, 'm> Encoder<'a, 'm> {
 
     fn check(&mut self, f: &'m MirFunction, cfg: &Cfg<'m>, lp: &Loops, h: u32, st: State, kind: ObligationKind) -> Result<(), Fail> {
         let allowed = lp.prefix[&h].clone();
+        if allowed.is_empty() {
+            return Ok(());
+        }
         self.run(f, cfg, lp, h, st, Mode::Check(kind), &allowed).map(|_| ())
     }
 
@@ -432,7 +515,7 @@ impl<'a, 'm> Encoder<'a, 'm> {
             return Err(format!("contract `{}` has a shape --verify does not model", g.name));
         }
         let lp = Loops { marks: HashMap::new(), prefix: HashMap::new(), written: HashMap::new() };
-        let mut st = State { pc: "true".to_string(), vals: HashMap::new() };
+        let mut st = State { pc: "true".to_string(), vals: HashMap::new(), line: None };
         for (p, a) in g.params.iter().zip(args) {
             st.vals.insert(p.local.0, a.clone());
         }
@@ -475,7 +558,8 @@ impl<'a, 'm> Encoder<'a, 'm> {
             };
             vals.insert(k, v);
         }
-        Ok(State { pc, vals })
+        let line = states.iter().find_map(|s| s.line);
+        Ok(State { pc, vals, line })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -502,7 +586,10 @@ impl<'a, 'm> Encoder<'a, 'm> {
             match &block.terminator {
                 Terminator::Return(v) => {
                     if matches!(mode, Mode::Normal) {
-                        let v = v.as_ref().map(|o| self.operand(f, o, &st)).transpose()?;
+                        let v = match v {
+                            Some(o) if self.operand_sort(f, o).is_ok() => Some(self.operand(f, o, &st)?),
+                            _ => None,
+                        };
                         out.returns.push((st.clone(), v));
                     }
                 }
@@ -530,7 +617,7 @@ impl<'a, 'm> Encoder<'a, 'm> {
                 Terminator::Unreachable => {}
             }
             for (t, pc) in edges {
-                let s = State { pc, vals: st.vals.clone() };
+                let s = State { pc, vals: st.vals.clone(), line: st.line };
                 if cfg.headers.contains(&t) {
                     if matches!(mode, Mode::Normal) {
                         let slot = out.arrivals.entry(t).or_default();
@@ -572,7 +659,10 @@ impl<'a, 'm> Encoder<'a, 'm> {
     fn instr(&mut self, f: &'m MirFunction, lp: &Loops, b: u32, i: usize, ins: &Instruction, st: &mut State, mode: Mode) -> Result<(), Fail> {
         match ins {
             Instruction::Assign { dest, value } => {
-                let dsort = local_sort(f, dest.0)?;
+                let dsort = self.sort(f, dest.0)?;
+                if dsort.is_none() && !matches!(value, RValue::Call { .. }) {
+                    return Ok(());
+                }
                 let term = if is_marker(ins) {
                     let RValue::Call { args, .. } = value else { unreachable!("marker is a call") };
                     let x = self.operand(f, args.first().ok_or("an @invariant marker without its expression")?, st)?;
@@ -581,12 +671,14 @@ impl<'a, 'm> Encoder<'a, 'm> {
                         Mode::Normal => self.assume(st, &x),
                         Mode::Check(kind) => {
                             let pc = st.pc.clone();
-                            self.oblige(kind, ord, None, &pc, &x);
+                            self.oblige(kind, ord, None, st.line, &pc, &x);
                         }
                     }
-                    Some("true".to_string())
+                    // The marker's MIR destination is typed `i64` (the call is
+                    // known to no checker); its value is "true" either way.
+                    Some(if dsort == Some(Sort::Bv) { smt::bv_const(1) } else { "true".to_string() })
                 } else {
-                    self.rvalue(f, value, st)?
+                    self.rvalue(f, value, st, dsort)?
                 };
                 if let (Some(sort), Some(t)) = (dsort, term) {
                     let v = self.bind(sort, &t);
@@ -598,20 +690,36 @@ impl<'a, 'm> Encoder<'a, 'm> {
             | Instruction::DropIfNe { .. }
             | Instruction::ArcRetain { .. }
             | Instruction::ArcRelease { .. }
-            | Instruction::Nop
-            | Instruction::DebugLine(_) => Ok(()),
+            | Instruction::Nop => Ok(()),
+            Instruction::DebugLine(n) => {
+                st.line = Some(*n);
+                Ok(())
+            }
+            _ if self.lenient => Ok(()),
             _ => Err(format!("`{}` uses a statement --verify does not model", f.name)),
         }
     }
 
-    fn rvalue(&mut self, f: &'m MirFunction, value: &RValue, st: &mut State) -> Result<Option<String>, Fail> {
+    fn rvalue(&mut self, f: &'m MirFunction, value: &RValue, st: &mut State, dsort: Option<Sort>) -> Result<Option<String>, Fail> {
         const MIN: &str = "#x8000000000000000";
         Ok(Some(match value {
-            RValue::Use(o) => self.operand(f, o, st)?,
+            RValue::Use(o) => {
+                let t = self.operand(f, o, st)?;
+                // Lowering can copy a bool through an i64-typed temporary
+                // (the invariant marker); keep the sorts apart.
+                match (self.operand_sort(f, o), dsort) {
+                    (Ok(Sort::Bv), Some(Sort::Bool)) => format!("(distinct {t} #x0000000000000000)"),
+                    (Ok(Sort::Bool), Some(Sort::Bv)) => format!("(ite {t} #x0000000000000001 #x0000000000000000)"),
+                    _ => t,
+                }
+            }
             RValue::ConstInt(v) => smt::bv_const(*v),
             RValue::ConstBool(b) => smt::bool_const(*b),
             RValue::BinOp { op, left, right } => {
-                let sort = self.operand_sort(f, left)?;
+                let sort = match self.operand_sort(f, left) {
+                    Ok(s) => s,
+                    Err(e) => return self.unmodeled(dsort, e),
+                };
                 let a = self.operand(f, left, st)?;
                 let c = self.operand(f, right, st)?;
                 match sort {
@@ -621,7 +729,7 @@ impl<'a, 'm> Encoder<'a, 'm> {
                         MirBinOp::And | MirBinOp::BitAnd => format!("(and {a} {c})"),
                         MirBinOp::Or | MirBinOp::BitOr => format!("(or {a} {c})"),
                         MirBinOp::BitXor => format!("(xor {a} {c})"),
-                        _ => return Err(format!("`{op:?}` on bool is not modeled")),
+                        _ => return self.unmodeled(dsort, format!("`{op:?}` on bool is not modeled")),
                     },
                     Sort::Bv => match op {
                         MirBinOp::Add | MirBinOp::Sub => {
@@ -652,12 +760,15 @@ impl<'a, 'm> Encoder<'a, 'm> {
                         MirBinOp::BitAnd => format!("(bvand {a} {c})"),
                         MirBinOp::BitOr => format!("(bvor {a} {c})"),
                         MirBinOp::BitXor => format!("(bvxor {a} {c})"),
-                        MirBinOp::Pow | MirBinOp::And | MirBinOp::Or => return Err(format!("`{op:?}` on i64 is not modeled")),
+                        MirBinOp::Pow | MirBinOp::And | MirBinOp::Or => return self.unmodeled(dsort, format!("`{op:?}` on i64 is not modeled")),
                     },
                 }
             }
             RValue::UnOp { op, operand } => {
-                let sort = self.operand_sort(f, operand)?;
+                let sort = match self.operand_sort(f, operand) {
+                    Ok(s) => s,
+                    Err(e) => return self.unmodeled(dsort, e),
+                };
                 let a = self.operand(f, operand, st)?;
                 match (op, sort) {
                     (MirUnOp::Not, Sort::Bool) => format!("(not {a})"),
@@ -666,34 +777,49 @@ impl<'a, 'm> Encoder<'a, 'm> {
                         format!("(bvneg {a})")
                     }
                     (MirUnOp::Not | MirUnOp::BitNot, Sort::Bv) => format!("(bvnot {a})"),
-                    _ => return Err(format!("`{op:?}` on {sort:?} is not modeled")),
+                    _ => return self.unmodeled(dsort, format!("`{op:?}` on {sort:?} is not modeled")),
                 }
             }
             RValue::Cast { operand, ty } => {
-                let from = self.operand_sort(f, operand)?;
-                let to = sort_of(ty).ok().flatten().ok_or_else(|| format!("a cast to `{ty}` is not modeled"))?;
+                let (Ok(from), Some(to)) = (self.operand_sort(f, operand), sort_of(ty).ok().flatten()) else {
+                    return self.unmodeled(dsort, format!("a cast to `{ty}` is not modeled"));
+                };
                 let a = self.operand(f, operand, st)?;
                 match (from, to) {
                     (x, y) if x == y => a,
                     (Sort::Bool, Sort::Bv) => format!("(ite {a} #x0000000000000001 #x0000000000000000)"),
-                    _ => return Err(format!("a cast to `{ty}` is not modeled")),
+                    _ => return self.unmodeled(dsort, format!("a cast to `{ty}` is not modeled")),
                 }
             }
-            RValue::Call { func, args } => return self.call(f, func, args, st),
-            _ => return Err(format!("`{}` uses an expression --verify does not model (only i64 and bool arithmetic, comparisons and calls)", f.name)),
+            RValue::Call { func, args } => return self.call(f, func, args, st, dsort),
+            _ => return self.unmodeled(dsort, format!("`{}` uses an expression --verify does not model (only i64 and bool arithmetic, comparisons and calls)", f.name)),
         }))
     }
 
-    fn call(&mut self, f: &'m MirFunction, func: &str, args: &[Operand], st: &mut State) -> Result<Option<String>, Fail> {
+    fn call(&mut self, f: &'m MirFunction, func: &str, args: &[Operand], st: &mut State, dsort: Option<Sort>) -> Result<Option<String>, Fail> {
         let mut argv = Vec::new();
         let mut sorts = Vec::new();
+        let mut opaque_arg = false;
         for a in args {
-            sorts.push(self.operand_sort(f, a)?);
-            argv.push(self.operand(f, a, st)?);
+            match self.operand_sort(f, a) {
+                Ok(s) => {
+                    sorts.push(s);
+                    argv.push(self.operand(f, a, st)?);
+                }
+                Err(_) if self.lenient => opaque_arg = true,
+                Err(e) => return Err(e),
+            }
         }
         if let Some(callee) = self.by_name.get(func).copied() {
             if ghost_target(func).is_some() {
                 return Err(format!("`{}` calls contract `{func}`", f.name));
+            }
+            let contracted = self.ghosts.contains_key(func);
+            if !contracted && self.lenient {
+                return Ok(dsort.map(|s| self.fresh(s)));
+            }
+            if opaque_arg {
+                return Err(format!("calls `{func}` with a value --verify does not model"));
             }
             for p in &callee.params {
                 if sort_of(&p.ty).ok().flatten().is_none() {
@@ -708,7 +834,7 @@ impl<'a, 'm> Encoder<'a, 'm> {
             for (i, r) in reqs.iter().enumerate() {
                 let (def, val) = self.inline(r, &argv)?;
                 let pc = self.bind(Sort::Bool, &smt::and(&[st.pc.clone(), def]));
-                self.oblige(ObligationKind::RequiresAtCall, i, Some(func), &pc, &val);
+                self.oblige(ObligationKind::RequiresAtCall, i, Some(func), st.line, &pc, &val);
             }
             let result = rsort.map(|s| self.fresh(s));
             for e in &enss {
@@ -728,7 +854,7 @@ impl<'a, 'm> Encoder<'a, 'm> {
             }
             ("min", [a, b]) if all_bv => format!("(ite (bvsle {a} {b}) {a} {b})"),
             ("max", [a, b]) if all_bv => format!("(ite (bvsge {a} {b}) {a} {b})"),
-            _ => return Err(format!("calls `{func}`, which --verify does not model")),
+            _ => return self.unmodeled(dsort, format!("calls `{func}`, which --verify does not model")),
         }))
     }
 }

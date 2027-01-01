@@ -113,3 +113,30 @@ fn unsupported_type_is_unknown() {
     let why = f.unknown.expect("unknown");
     assert!(why.contains("str"), "{why}");
 }
+
+#[test]
+fn caller_without_contracts_still_checks_requires() {
+    // `main` handles strings, which the model does not cover; the call's
+    // @requires is still an obligation, and it does not depend on them.
+    let f = run(
+        "caller",
+        "@requires(b != 0)\nfn dv(a: i64, b: i64) -> i64 {\n    return a / b\n}\nfn main() {\n    let s: str = \"x\"\n    println(s)\n    println(to_string(dv(9, 3)))\n}\n",
+        "main",
+    );
+    assert_eq!(f.unknown, None);
+    assert_eq!(f.items.len(), 1, "{:?}", f.items);
+    assert_eq!(f.items[0].kind, ObligationKind::RequiresAtCall);
+    assert!(!f.items[0].approximate);
+}
+
+#[test]
+fn requires_fed_by_an_opaque_value_is_approximate() {
+    let f = run(
+        "opaque",
+        "@requires(b != 0)\nfn dv(a: i64, b: i64) -> i64 {\n    return a / b\n}\nfn main() {\n    let s: str = \"abc\"\n    println(to_string(dv(9, len(s))))\n}\n",
+        "main",
+    );
+    assert_eq!(f.unknown, None);
+    assert_eq!(f.items.len(), 1, "{:?}", f.items);
+    assert!(f.items[0].approximate, "len(s) is opaque");
+}

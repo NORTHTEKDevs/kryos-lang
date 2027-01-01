@@ -91,7 +91,7 @@ fn collect_decls(path: &str) -> Result<Vec<DeclSig>, String> {
         .map_err(|e| format!("kryos diff: parse {path}: {e:?}"))?;
 
     let mut out = Vec::new();
-    for decl in &module.declarations {
+    for decl in module.declarations.iter().filter(|d| !d.is_contract_ghost()) {
         match decl {
             kryos_ast::Decl::Function { name, params, ret_ty, is_async, .. } => {
                 let p = params

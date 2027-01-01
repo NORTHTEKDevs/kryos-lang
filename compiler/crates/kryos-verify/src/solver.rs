@@ -112,6 +112,7 @@ fn parse_model(output: &str) -> Vec<(String, ModelValue)> {
 fn verdict(o: &Obligation, output: &str) -> Verdict {
     match first_line(output) {
         "unsat" => Verdict::Proved,
+        "sat" if o.approximate => Verdict::Unknown("the counterexample depends on a value --verify does not model".to_string()),
         "sat" => {
             let vals = parse_model(output);
             Verdict::Refuted(

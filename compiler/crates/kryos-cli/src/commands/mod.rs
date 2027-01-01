@@ -34,6 +34,7 @@ pub mod pkg;
 pub mod repl;
 pub mod run;
 pub mod test_cmd;
+pub mod verify;
 pub mod version;
 pub mod welcome_cmd;
 pub mod workspace_cmd;

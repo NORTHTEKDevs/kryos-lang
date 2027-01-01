@@ -64,6 +64,8 @@ pub fn explain(code: &str) -> Option<&'static str> {
         "E0508" => Some(E0508),
         "E0509" => Some(E0509),
         "E0510" => Some(E0510),
+        "E0560" => Some(E0560),
+        "W0560" => Some(W0560),
         "W0400" => Some(W0400),
         "W0500" => Some(W0500),
         _ => None,
@@ -121,6 +123,8 @@ pub fn list() -> Vec<(&'static str, &'static str)> {
         ("E0508", "unsupported extern declaration shape"),
         ("E0509", "declaration uses a reserved compiler/runtime name"),
         ("E0510", "dependency exceeds its capability ceiling"),
+        ("E0560", "contract refuted by `kryos check --verify`"),
+        ("W0560", "contract could not be verified"),
         ("W0400", "tracked value discarded"),
         ("W0500", "unrecognized capability name in deny!()"),
     ]
@@ -1302,6 +1306,37 @@ Not affected: `extern { fn kryos_...() }` blocks that declare real runtime
 natives (see E0508 and the capability rules for those) and local variables.
 A compiler-only pseudo-call such as `kryos_struct_share` cannot be declared
 in an `extern` block either; it is not a runtime symbol.
+"#;
+
+const E0560: &str = r#"E0560: a contract does not hold (`kryos check --verify`)
+
+`kryos check --verify` checks `@requires`, `@ensures` and `@invariant`
+with the Z3 SMT solver. E0560 means Z3 found inputs that break one; the
+counterexample lists the function's parameter values.
+
+    @ensures(result >= 0)
+    fn dec(a: i64) -> i64 {      // E0560, counterexample: a = 0
+        return a - 1
+    }
+
+The model is partial correctness over `i64` and `bool`: a path that traps
+at run time (overflow, division by zero, a shift of 64 or more) is assumed
+not to happen, a call to a contracted function is replaced by its
+`@ensures`, and a loop is summarized by its `@invariant`s. A counterexample
+can therefore come from a callee's `@ensures` or a loop's `@invariant`
+being too weak rather than from the code: strengthen the contract, or fix
+the code. Contracts never run and never change a build.
+"#;
+
+const W0560: &str = r#"W0560: a contract could not be verified (`kryos check --verify`)
+
+The verifier could not decide a contract. Either Z3 is missing (install
+it, or set `KRYOS_Z3` to its path), it gave up (raise
+`--verify-timeout=<ms>`, default 5000), or the function uses something the
+verifier does not model: a value other than `i64` / `bool`, a call it
+cannot see through, or a loop without an `@invariant`.
+
+It is a warning: the exit code is unaffected and nothing is cached.
 "#;
 
 const E0510: &str = r#"E0510: dependency exceeds its capability ceiling

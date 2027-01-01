@@ -66,7 +66,7 @@ pub fn execute(opts: InfoOptions) -> Result<(), String> {
         total_lines += src.lines().count();
         let tokens = kryos_lexer::Lexer::new(&src, 0).tokenize();
         if let Ok(module) = kryos_parser::parse(tokens) {
-            for decl in &module.declarations {
+            for decl in module.declarations.iter().filter(|d| !d.is_contract_ghost()) {
                 match decl {
                     kryos_ast::Decl::Function { annotations, .. } => {
                         total_funcs += 1;

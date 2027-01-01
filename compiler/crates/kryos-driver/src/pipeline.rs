@@ -1797,6 +1797,8 @@ fn file_report_for(
     let report = kryos_capabilities::file_capability_report(&module, CapabilityMode::Inferred, 0);
     Ok(report
         .into_iter()
+        // A contract's ghost function is not the program's (v1.6 P2).
+        .filter(|r| !r.name.contains(kryos_ast::CONTRACT_PREFIX))
         .map(|r| FileReportEntry {
             caps: sorted(&r.caps),
             sinks: r

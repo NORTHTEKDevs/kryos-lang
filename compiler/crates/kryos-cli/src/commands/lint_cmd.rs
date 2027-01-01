@@ -186,7 +186,7 @@ fn line_of(source: &str, offset: usize) -> u32 {
 }
 
 fn lint_large_functions(source: &str, path: &Path, module: &Module, out: &mut Vec<LintDiag>) {
-    for decl in &module.declarations {
+    for decl in module.declarations.iter().filter(|d| !d.is_contract_ghost()) {
         if let Decl::Function { name, body: Some(b), span, .. } = decl {
             let n = count_stmts_block(b);
             if n > 100 {
@@ -225,7 +225,7 @@ fn count_stmts_block(b: &Block) -> usize {
 }
 
 fn lint_magic_numbers(source: &str, path: &Path, module: &Module, out: &mut Vec<LintDiag>) {
-    for decl in &module.declarations {
+    for decl in module.declarations.iter().filter(|d| !d.is_contract_ghost()) {
         if let Decl::Function { body: Some(b), name, .. } = decl {
             walk_block_magic(source, path, name, b, out);
         }
@@ -319,7 +319,7 @@ fn walk_expr_magic(
 }
 
 fn lint_shadowed_names(source: &str, path: &Path, module: &Module, out: &mut Vec<LintDiag>) {
-    for decl in &module.declarations {
+    for decl in module.declarations.iter().filter(|d| !d.is_contract_ghost()) {
         if let Decl::Function { body: Some(b), .. } = decl {
             let mut scope: Vec<Vec<String>> = vec![Vec::new()];
             walk_block_shadow(source, path, b, &mut scope, out);
