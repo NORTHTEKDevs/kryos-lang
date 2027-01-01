@@ -5640,6 +5640,21 @@ fn translate_rvalue<M: Module>(
                 let call = builder.ins().call(r, &[]);
                 return Ok(Some(builder.inst_results(call)[0]));
             }
+            // f64 <-> i64 bit reinterpret (std::bits). An unknown import is
+            // declared all-i64 (ensure_func_ref_with_args), which put the f64
+            // argument in an integer register and read the f64 result from
+            // RAX; the operation is one register move, so emit it inline.
+            if matches!(func.as_str(), "kryos_f64_to_bits" | "kryos_f64_from_bits")
+                && args.len() == 1
+                && !translator.user_func_names.contains(func.as_str())
+            {
+                let val = translate_operand(&args[0], builder, translator, module)?;
+                let want = if func == "kryos_f64_to_bits" { types::I64 } else { types::F64 };
+                if builder.func.dfg.value_type(val) == want {
+                    return Ok(Some(val));
+                }
+                return Ok(Some(builder.ins().bitcast(want, MemFlags::new(), val)));
+            }
 
             // A user-defined function shadows any same-named builtin, INCLUDING
             // these early math fast-paths (they fire before the builtin-map
