@@ -171,30 +171,23 @@ fn file_identity(p: &Path) -> Option<same_file::Handle> {
     same_file::Handle::from_path(p).ok()
 }
 
-/// A file's identity on Windows: the volume serial and the 128-bit file id
-/// from `FILE_ID_INFO`. The 64-bit file index (what `same_file` compares) is
-/// not unique on ReFS, so two directories there could compare equal and an
-/// untrusted one pass as the stdlib (review R2).
+/// A file's identity on Windows: the path the local mount manager gives the
+/// open file, in volume-GUID form (`\\?\Volume{..}\..`). It takes nothing
+/// the volume reports about itself: a volume serial and file ids can be
+/// forged by an SMB server or a crafted disk image (P0 security audit), and
+/// the 64-bit file index is not unique on ReFS (review R2). A file with no
+/// local volume (a network path) has no identity, so it is never trusted.
 #[cfg(windows)]
-fn file_identity(p: &Path) -> Option<(u64, [u8; 16])> {
+fn file_identity(p: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
 
-    #[repr(C)]
-    struct FileIdInfo {
-        volume_serial_number: u64,
-        file_id: [u8; 16],
-    }
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetFileInformationByHandleEx(
-            file: *mut std::ffi::c_void,
-            class: i32,
-            info: *mut std::ffi::c_void,
-            size: u32,
-        ) -> i32;
+        fn GetFinalPathNameByHandleW(file: *mut std::ffi::c_void, path: *mut u16, len: u32, flags: u32) -> u32;
     }
-    const FILE_ID_INFO_CLASS: i32 = 18;
+    const VOLUME_NAME_GUID: u32 = 0x1;
     // Needed to open a directory; access 0 asks for attributes only.
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
@@ -203,18 +196,20 @@ fn file_identity(p: &Path) -> Option<(u64, [u8; 16])> {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(p)
         .ok()?;
-    let mut info = FileIdInfo { volume_serial_number: 0, file_id: [0; 16] };
-    // SAFETY: `f` is an open handle for the whole call, and `info` is a
-    // writable FILE_ID_INFO of exactly the size passed.
-    let ok = unsafe {
-        GetFileInformationByHandleEx(
-            f.as_raw_handle(),
-            FILE_ID_INFO_CLASS,
-            (&mut info as *mut FileIdInfo).cast(),
-            std::mem::size_of::<FileIdInfo>() as u32,
-        )
-    };
-    (ok != 0).then_some((info.volume_serial_number, info.file_id))
+    let mut buf = vec![0u16; 512];
+    loop {
+        // SAFETY: `f` is open for the whole call and `buf` is writable for
+        // the `buf.len()` u16s passed.
+        let n = unsafe { GetFinalPathNameByHandleW(f.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_GUID) } as usize;
+        if n == 0 {
+            return None;
+        }
+        if n < buf.len() {
+            return Some(PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])));
+        }
+        // Too small: `n` is the size needed, terminator included.
+        buf.resize(n + 1, 0);
+    }
 }
 
 fn find_stdlib_dir_impl(importing_file: &Path, honor_env: bool) -> Option<PathBuf> {
@@ -1308,7 +1303,8 @@ fn collect_user_modules(
         if !visited.insert(canonical.clone()) {
             continue;
         }
-        if stdlib.is_some_and(|s| is_within_trusted(&module_path, s)) {
+        // Judged on the path that is read below, not a second resolution.
+        if stdlib.is_some_and(|s| is_within_trusted(&canonical, s)) {
             continue; // trusted, and it never imports user code
         }
         let Ok(imported) = parse_module_file(&canonical, &module_path) else {
@@ -1414,7 +1410,7 @@ fn resolve_imports_inner(
         }
 
         let from_stdlib = find_trusted_stdlib_dir(importing_file)
-            .is_some_and(|d| is_within_trusted(&module_path, &d));
+            .is_some_and(|d| is_within_trusted(&canonical, &d));
 
         // Parse the imported module.
         let imported_module = match parse_module_file(&canonical, &module_path) {
@@ -2602,14 +2598,14 @@ mod trusted_stdlib_tests {
         p.to_path_buf()
     }
 
-    /// Trust follows the directory, not its spelling: the trusted stdlib
-    /// reached through the `\\localhost\C$\..` admin share is the same
-    /// directory (carryover A8; it was rejected, which failed closed). A
-    /// sibling reached the same way stays untrusted. Skips where the admin
-    /// share is not reachable.
+    /// P0 security audit: a path served over the network (here the
+    /// `\\localhost\C$\..` admin share) is never trusted, even when it is
+    /// the stdlib directory: the file identity such a path reports comes from
+    /// the server, which can report any value. This withdraws carryover A8's
+    /// UNC case (fail closed). Skips where the admin share is not reachable.
     #[cfg(windows)]
     #[test]
-    fn the_trusted_stdlib_spelled_through_unc_is_trusted() {
+    fn a_stdlib_reached_over_the_network_is_never_trusted() {
         let r = fs::canonicalize(root("unc")).unwrap();
         let trusted = mkdirs(&r.join("stdlib").join("std"));
         let other = mkdirs(&r.join("other"));
@@ -2626,29 +2622,31 @@ mod trusted_stdlib_tests {
             return;
         }
         let stdlib = r.join("stdlib");
-        assert!(is_within_trusted(&unc(&trusted.join("m.kry")), &stdlib));
-        assert!(is_within_trusted(&trusted.join("m.kry"), &unc(&stdlib)));
+        assert!(!is_within_trusted(&unc(&trusted.join("m.kry")), &stdlib));
+        assert!(!is_within_trusted(&trusted.join("m.kry"), &unc(&stdlib)));
+        assert_eq!(file_identity(&unc(&trusted)), None, "a network path has no local identity");
+        assert!(is_within_trusted(&trusted.join("m.kry"), &stdlib));
         assert!(!is_within_trusted(&unc(&other.join("m.kry")), &stdlib));
         assert!(!is_within_trusted(&unc(&r.join("missing.kry")), &stdlib));
     }
 
-    /// Review R2: on Windows the identity is the volume serial plus the
-    /// 128-bit FILE_ID_INFO id (the 64-bit file index is not unique on
-    /// ReFS). One directory under two spellings is one identity; another
-    /// directory, or a path that does not open, is not.
+    /// Review R2 + P0 security audit: on Windows the identity is the path
+    /// the local mount manager gives the open file, in volume-GUID form
+    /// (`\\?\Volume{..}\..`). Nothing a volume reports about itself (serial,
+    /// file ids: both forgeable by an SMB server or a crafted disk image)
+    /// goes into it. One directory under two spellings is one identity;
+    /// another directory, or a path that does not open, is not.
     #[cfg(windows)]
     #[test]
-    fn windows_identity_is_the_volume_and_128_bit_file_id() {
+    fn windows_identity_is_the_volume_guid_path() {
         let r = root("fileid");
         let a = mkdirs(&r.join("a"));
         let b = mkdirs(&r.join("b"));
         let id_a = file_identity(&a).expect("a directory has an identity");
-        let (volume, id) = id_a;
-        assert_ne!(volume, 0, "volume serial missing");
-        assert_ne!(id, [0u8; 16], "file id missing");
-        assert_eq!(file_identity(&fs::canonicalize(&a).unwrap()), Some(id_a));
-        assert_eq!(file_identity(&b.join("..").join("a")), Some(id_a));
-        assert_ne!(file_identity(&b), Some(id_a));
+        assert!(id_a.to_string_lossy().starts_with(r"\\?\Volume{"), "not a volume GUID path: {}", id_a.display());
+        assert_eq!(file_identity(&fs::canonicalize(&a).unwrap()).as_ref(), Some(&id_a));
+        assert_eq!(file_identity(&b.join("..").join("a")).as_ref(), Some(&id_a));
+        assert_ne!(file_identity(&b).as_ref(), Some(&id_a));
         assert_eq!(file_identity(&r.join("missing")), None);
         fs::write(a.join("f"), "").unwrap();
         assert!(file_identity(&a.join("f")).is_some_and(|f| f != id_a));

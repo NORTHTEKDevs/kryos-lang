@@ -12,14 +12,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the cache directory (`KRYOS_CACHE_KEY_FILE` overrides its path). An entry
   with a bad tag is a miss and is deleted, so a writable cache directory no
   longer lets anyone plant an artifact. A malformed key turns the cache off
-  instead of being overwritten.
+  instead of being overwritten. A store writes a new file and renames it
+  over the entry, so a link planted at an entry path is replaced, never
+  written through; a linked (or, on Unix, foreign-owned) cache directory is
+  not used, and on Unix a key file others can read turns the cache off.
 - The cache pipeline fingerprint length-prefixes every field, so a path
   holding `|` or a newline can no longer make two keys read alike.
 - `check_source` resets the shadowed-builtin marks between compiles on one
   thread (it failed closed before: an extra rename, never a missing one).
-- The trusted stdlib is recognised by file identity, so the toolchain's own
-  stdlib reached through a UNC spelling (`\\localhost\C$\...`) is trusted;
-  every other directory stays untrusted. `tests/security_gate.sh` gains a
+- The trusted stdlib is recognised by file identity (device and inode on
+  Unix; on Windows the volume-GUID path the local mount manager gives the
+  open directory, never a serial or file id a volume reports about itself),
+  and trust is decided on the same resolved path the module is then read
+  from. A path served over the network (`\\localhost\C$\...` included) is
+  never trusted, since its identity comes from the server. `tests/security_gate.sh` gains a
   copied-binary case, and the E0505 note names `KRYOS_TRUSTED_STDLIB_DIR`
   when the stdlib `use std::` reads from is not trusted.
 
