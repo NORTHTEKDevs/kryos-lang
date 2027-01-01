@@ -6,6 +6,8 @@ edition.workspace = true
 [dependencies]
 kryos-ast.workspace = true
 kryos-mir.workspace = true
+ring.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 kryos-driver.workspace = true

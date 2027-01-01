@@ -1,0 +1,145 @@
+//! v1.6 P2 Task 5: running obligations through Z3, with the result cache.
+//! Every test prints `SKIP: z3 not found` and passes when no Z3 is
+//! installed (set `KRYOS_Z3` or put `z3` on PATH; CI installs one).
+
+use std::path::{Path, PathBuf};
+
+use kryos_driver::{compile_file, BuildConfig, BuildMode, CapabilityMode, OutputType};
+use kryos_verify::{find_z3, obligations, run_obligation, ModelValue, Obligation, ObligationKind, SolverConfig, Verdict};
+
+fn temp(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("kryos_verify_solver_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+fn items(tag: &str, src: &str, target: &str) -> Vec<Obligation> {
+    let path = temp(tag).join("p.kry");
+    std::fs::write(&path, src).expect("write");
+    let config = BuildConfig {
+        input: path.to_string_lossy().to_string(),
+        output: None,
+        mode: BuildMode::Debug,
+        output_type: OutputType::Mir,
+        target: None,
+        capabilities: Vec::new(),
+        verbose: false,
+        skip_ownership: false,
+        lto: false,
+        debug_info: false,
+        use_cache: false,
+        split_async_awaits: true,
+        strict_capabilities: false,
+        capability_mode: CapabilityMode::Permissive,
+    };
+    kryos_mir::set_verify_contracts(true);
+    let r = compile_file(&path, &config);
+    kryos_mir::set_verify_contracts(false);
+    assert!(r.success, "compile failed: {:?}", r.diagnostics);
+    let fo = obligations(&r.mir.expect("mir"), &[target.to_string()]).remove(0);
+    assert_eq!(fo.unknown, None);
+    fo.items
+}
+
+fn z3() -> Option<PathBuf> {
+    let z = find_z3();
+    if z.is_none() {
+        println!("SKIP: z3 not found");
+    }
+    z
+}
+
+fn cfg(z3: Option<PathBuf>, cache: Option<&Path>) -> SolverConfig {
+    SolverConfig { z3, timeout_ms: 5000, cache_dir: cache.map(Path::to_path_buf) }
+}
+
+const GOOD: &str = "@requires(a > 0)\n@ensures(result > a)\nfn inc(a: i64) -> i64 {\n    return a + 1\n}\nfn main() {\n    println(to_string(inc(1)))\n}\n";
+
+#[test]
+fn proves_true_ensures() {
+    let Some(z) = z3() else { return };
+    let its = items("prove", GOOD, "inc");
+    assert_eq!(its.len(), 1);
+    assert_eq!(run_obligation(&its[0], &cfg(Some(z), None)), Verdict::Proved);
+}
+
+#[test]
+fn refutes_false_ensures_with_model() {
+    let Some(z) = z3() else { return };
+    let its = items("refute", "@ensures(result >= 0)\nfn dec(a: i64) -> i64 {\n    return a - 1\n}\nfn main() {\n    println(to_string(dec(1)))\n}\n", "dec");
+    assert_eq!(its[0].kind, ObligationKind::Ensures);
+    match run_obligation(&its[0], &cfg(Some(z), None)) {
+        Verdict::Refuted(model) => {
+            assert_eq!(model.len(), 1, "{model:?}");
+            assert_eq!(model[0].0, "a");
+            let ModelValue::Int(a) = model[0].1 else { panic!("{model:?}") };
+            let r = a.checked_sub(1).expect("the counterexample does not overflow");
+            assert!(r < 0, "a = {a} does not break result >= 0");
+        }
+        v => panic!("expected refuted, got {v:?}"),
+    }
+}
+
+#[test]
+fn timeout_is_unknown_and_not_cached() {
+    let Some(z) = z3() else { return };
+    // Factor a 62-bit semiprime: far beyond 1 ms.
+    let src = "@requires(a > 1 && b > 1 && a < 2147483648 && b < 2147483648)\n@ensures(result != 4611686014132420609)\nfn m(a: i64, b: i64) -> i64 {\n    return a * b\n}\nfn main() {\n    println(to_string(m(2, 3)))\n}\n";
+    let its = items("timeout", src, "m");
+    let cache = temp("timeout_cache");
+    let c = SolverConfig { z3: Some(z), timeout_ms: 1, cache_dir: Some(cache.clone()) };
+    match run_obligation(&its[0], &c) {
+        Verdict::Unknown(why) => assert!(!why.is_empty()),
+        v => panic!("expected unknown, got {v:?}"),
+    }
+    let entries = std::fs::read_dir(&cache).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(entries, 0, "an unknown answer must not be cached");
+}
+
+#[test]
+fn missing_z3_is_unknown() {
+    let its = items("missing", GOOD, "inc");
+    match run_obligation(&its[0], &cfg(Some(PathBuf::from("no-such-z3")), None)) {
+        Verdict::Unknown(why) => assert!(why.contains("no-such-z3"), "{why}"),
+        v => panic!("expected unknown, got {v:?}"),
+    }
+    match run_obligation(&its[0], &cfg(None, None)) {
+        Verdict::Unknown(why) => assert!(why.contains("z3"), "{why}"),
+        v => panic!("expected unknown, got {v:?}"),
+    }
+}
+
+/// A stand-in solver that reports the real Z3's version line and fails on
+/// every query: answering `Proved` through it proves the cache was used.
+fn fake_solver(dir: &Path, version: &str) -> PathBuf {
+    if cfg!(windows) {
+        let p = dir.join("fakez3.cmd");
+        std::fs::write(&p, format!("@echo off\r\nif \"%1\"==\"--version\" (\r\necho {version}\r\nexit /b 0\r\n)\r\nexit /b 3\r\n")).expect("script");
+        p
+    } else {
+        let p = dir.join("fakez3");
+        std::fs::write(&p, format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{version}'; exit 0; fi\nexit 3\n")).expect("script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        p
+    }
+}
+
+#[test]
+fn cache_hit_skips_solver() {
+    let Some(z) = z3() else { return };
+    let its = items("cache", GOOD, "inc");
+    let cache = temp("cache_dir");
+    assert_eq!(run_obligation(&its[0], &cfg(Some(z.clone()), Some(&cache))), Verdict::Proved);
+    let files: Vec<_> = std::fs::read_dir(&cache).expect("cache dir").collect();
+    assert_eq!(files.len(), 1, "one cached answer");
+    let version = String::from_utf8(std::process::Command::new(&z).arg("--version").output().expect("z3 --version").stdout).expect("utf8");
+    let fake = fake_solver(&cache.parent().expect("parent").to_path_buf(), version.trim());
+    assert_eq!(run_obligation(&its[0], &cfg(Some(fake.clone()), Some(&cache))), Verdict::Proved);
+    // Without the cache the same fake solver cannot answer.
+    assert!(matches!(run_obligation(&its[0], &cfg(Some(fake), None)), Verdict::Unknown(_)));
+}

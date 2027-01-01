@@ -1595,6 +1595,8 @@ dependencies = [
  "kryos-ast",
  "kryos-driver",
  "kryos-mir",
+ "ring",
+ "serde_json",
 ]
 
 [[package]]
