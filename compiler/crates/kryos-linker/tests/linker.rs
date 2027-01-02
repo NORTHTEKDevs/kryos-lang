@@ -169,6 +169,7 @@ fn make_test_config(target: Target, link_type: LinkType) -> LinkerConfig {
         extra_frameworks: vec![],
         lto: false,
         debug_info: false,
+        static_crt: false,
     }
 }
 
@@ -252,6 +253,45 @@ fn msvc_command_line() {
     assert!(args.iter().any(|a| a.starts_with("/LIBPATH:")));
     assert!(args.contains(&"m.lib".to_string()));
     assert!(args.contains(&"pthread.lib".to_string()));
+}
+
+fn msvc_args(static_crt: bool) -> Vec<String> {
+    let target = Target {
+        arch: Arch::X86_64,
+        os: Os::Windows,
+        env: Env::Msvc,
+    };
+    let mut config = make_test_config(target, LinkType::Dynamic);
+    config.static_crt = static_crt;
+    command_to_args(&build_command(&PathBuf::from("link.exe"), &config))
+}
+
+/// 1.5.1 KRYOS_CRT=static: the C runtime is linked in (/MT libraries) and the
+/// DLL CRT import libraries are kept off the line, so the exe imports no
+/// vcruntime / ucrtbase / api-ms-win-crt DLL.
+#[test]
+fn msvc_static_crt_links_the_static_libraries() {
+    let args = msvc_args(true);
+    for lib in ["libcmt.lib", "libvcruntime.lib", "libucrt.lib"] {
+        assert!(args.contains(&lib.to_string()), "{lib} missing: {args:?}");
+    }
+    for lib in ["msvcrt.lib", "vcruntime.lib", "ucrt.lib"] {
+        assert!(!args.contains(&lib.to_string()), "{lib} present: {args:?}");
+        assert!(args.contains(&format!("/NODEFAULTLIB:{lib}")), "/NODEFAULTLIB:{lib} missing: {args:?}");
+    }
+    assert!(!args.contains(&"/NODEFAULTLIB:libcmt.lib".to_string()), "{args:?}");
+}
+
+/// The default (no KRYOS_CRT) is the 1.5.0 DLL CRT line, unchanged.
+#[test]
+fn msvc_default_crt_is_the_dll_crt() {
+    let args = msvc_args(false);
+    for lib in ["/NODEFAULTLIB:libcmt.lib", "msvcrt.lib", "vcruntime.lib", "ucrt.lib"] {
+        assert!(args.contains(&lib.to_string()), "{lib} missing: {args:?}");
+    }
+    for lib in ["libcmt.lib", "libvcruntime.lib", "libucrt.lib"] {
+        assert!(!args.contains(&lib.to_string()), "{lib} present: {args:?}");
+    }
 }
 
 #[test]
@@ -346,6 +386,7 @@ fn command_without_optional_libs() {
         extra_frameworks: vec![],
         lto: false,
         debug_info: false,
+        static_crt: false,
     };
     let linker_path = PathBuf::from("cc");
     let cmd = build_command(&linker_path, &config);

@@ -1036,6 +1036,17 @@ jobs:
           KRYOS_STDLIB_DIR: ${{ github.workspace }}/compiler/stdlib
         run: bash tests/browser_natives_gate.sh
 
+      - name: Static C runtime gate (KRYOS_CRT=static) -- Windows
+        # Builds kryos_rt / kryos_stdlib_native with +crt-static, links two
+        # programs with KRYOS_CRT=static on Cranelift and LLVM, runs them and
+        # requires that no C runtime DLL is imported; the default link keeps
+        # the DLL CRT.
+        shell: bash
+        env:
+          KRYOS_BIN: ${{ github.workspace }}/compiler/target/release/kryos.exe
+          KRYOS_STDLIB_DIR: ${{ github.workspace }}/compiler/stdlib
+        run: bash tests/crt_static_gate.sh
+
       - name: REPL capability gate -- Windows
         shell: bash
         env:

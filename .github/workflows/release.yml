@@ -66,6 +66,18 @@ jobs:
         working-directory: compiler
         run: cargo build --release --target ${{ matrix.target }} -j 4
 
+      - name: Build +crt-static runtime libraries (Windows)
+        # KRYOS_CRT=static links these instead of the /MD ones, so a program
+        # carries its C runtime and starts without the Visual C++ package.
+        # Their own target dir keeps them apart from the /MD build above.
+        if: runner.os == 'Windows'
+        working-directory: compiler
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/crt-static
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --target ${{ matrix.target }} -j 4 -p kryos-rt -p kryos-stdlib-native
+
       - name: Package (Unix)
         if: runner.os != 'Windows'
         run: |
@@ -94,6 +106,13 @@ jobs:
           cp compiler/target/${{ matrix.target }}/release/kryos.exe dist/bin/
           cp compiler/target/${{ matrix.target }}/release/kryos_rt.lib dist/lib/
           cp compiler/target/${{ matrix.target }}/release/kryos_stdlib_native.lib dist/lib/
+          # KRYOS_CRT=static looks in <bin>/../lib/crt-static/ (and crt-static/
+          # beside a flat kryos.exe).
+          mkdir -p dist/lib/crt-static dist/crt-static
+          for l in kryos_rt.lib kryos_stdlib_native.lib; do
+            cp compiler/target/crt-static/${{ matrix.target }}/release/$l dist/lib/crt-static/
+            cp compiler/target/crt-static/${{ matrix.target }}/release/$l dist/crt-static/
+          done
           # Flat copies for install scripts that scan the archive root.
           cp compiler/target/${{ matrix.target }}/release/kryos.exe dist/
           cp compiler/target/${{ matrix.target }}/release/kryos_rt.lib dist/
