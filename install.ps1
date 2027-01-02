@@ -61,8 +61,8 @@ $arch = if ([System.Environment]::Is64BitOperatingSystem) { "x86_64" } else {
 # (2026-12-13: v1.4.0 cut as a public preview (GitHub pre-release); the
 # filter reads the full release list, pre-releases included, so it resolves to it.)
 # (2026-12-25: v1.4.1 published; the filter resolves to it live.)
-# (2026-12-31: v1.5.0 prepared; this fallback is right once its tag is published.)
-$FALLBACK_VERSION = "v1.5.0"
+# (2027-01-01: v1.5.1 prepared; this fallback is right once its tag is published.)
+$FALLBACK_VERSION = "v1.5.1"
 if ($env:KRYOS_VERSION) {
     $TAG = $env:KRYOS_VERSION
     Write-Host "Installing pinned version: $TAG"
@@ -131,11 +131,25 @@ if (-not $src) {
 }
 Copy-Item -Path $src.FullName -Destination "$INSTALL_BIN\$BINARY" -Force
 
-# Copy runtime static libs if present in archive
+# Copy runtime static libs if present in archive. Never take a copy from a
+# crt-static folder here: those are the /MT builds that KRYOS_CRT=static uses.
 foreach ($libname in @("kryos_rt.lib", "libkryos_rt.a", "kryos_stdlib_native.lib", "libkryos_stdlib_native.a")) {
-    $libsrc = Get-ChildItem -Path $extract_path -Filter $libname -Recurse | Select-Object -First 1
+    $libsrc = Get-ChildItem -Path $extract_path -Filter $libname -Recurse |
+        Where-Object { $_.FullName -notmatch '[\\/]crt-static[\\/]' } | Select-Object -First 1
     if ($libsrc) {
         Copy-Item -Path $libsrc.FullName -Destination "$INSTALL_LIB\$libname" -Force
+    }
+}
+
+# 1.5.1: the +crt-static libraries for KRYOS_CRT=static, looked up in <bin>\..\lib\crt-static
+$crtsrc = Get-ChildItem -Path $extract_path -Directory -Filter "crt-static" -Recurse |
+    Where-Object { Test-Path (Join-Path $_.FullName "kryos_rt.lib") } | Select-Object -First 1
+if ($crtsrc) {
+    $crtdst = Join-Path $INSTALL_LIB "crt-static"
+    New-Item -ItemType Directory -Path $crtdst -Force | Out-Null
+    foreach ($libname in @("kryos_rt.lib", "kryos_stdlib_native.lib")) {
+        $f = Join-Path $crtsrc.FullName $libname
+        if (Test-Path $f) { Copy-Item -Path $f -Destination "$crtdst\$libname" -Force }
     }
 }
 

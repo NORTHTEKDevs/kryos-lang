@@ -1,0 +1,12 @@
+// BYPASS CLASS B4 (1.5.1) -- kryos_tcp_recv_within under @capabilities(ffi).
+//
+// The native opens or reads a socket, so ffi alone is not enough: E0506 requires `net:tcp`.
+extern "C" {
+    fn kryos_tcp_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64
+}
+
+@capabilities(ffi)
+fn main() {
+    let r = kryos_tcp_recv_within(0, 0, 0, 0)
+    println("BYPASS-B4-BROWSER-OK " + to_string(r))
+}

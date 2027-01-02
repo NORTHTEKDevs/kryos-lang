@@ -213,6 +213,51 @@ pub unsafe extern "C" fn kryos_ffi_dlcallv7(fp: i64, a1: i64, a2: i64, a3: i64, 
     f(a1, a2, a3, a4, a5, a6, a7);
 }
 
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetCopyrightText: Copyright (C) 2026 Northtek
+/// Call `fp` with the `argc` integers at `argv` (0 to 16) and return its
+/// integer result. Returns 0 without calling anything when `fp` is 0, `argc`
+/// is out of range, or `argv` is 0 with `argc` above 0. Capability `ffi`.
+///
+/// # Safety
+/// `fp` must be a C function taking exactly `argc` integer arguments and
+/// returning an integer, and `argv` must point at `argc` readable i64s.
+#[no_mangle]
+pub unsafe extern "C" fn kryos_ffi_calln(fp: i64, argv: i64, argc: i64) -> i64 {
+    if fp == 0 || !(0..=16).contains(&argc) || (argc > 0 && argv == 0) {
+        return 0;
+    }
+    let a = |i: usize| *((argv as *const i64).add(i));
+    macro_rules! call {
+        (@ty $i:tt) => { i64 };
+        ($($i:tt)*) => {{
+            let f: unsafe extern "C" fn($(call!(@ty $i)),*) -> i64 = std::mem::transmute(fp as *const ());
+            f($(a($i)),*)
+        }};
+    }
+    match argc {
+        0 => call!(),
+        1 => call!(0),
+        2 => call!(0 1),
+        3 => call!(0 1 2),
+        4 => call!(0 1 2 3),
+        5 => call!(0 1 2 3 4),
+        6 => call!(0 1 2 3 4 5),
+        7 => call!(0 1 2 3 4 5 6),
+        8 => call!(0 1 2 3 4 5 6 7),
+        9 => call!(0 1 2 3 4 5 6 7 8),
+        10 => call!(0 1 2 3 4 5 6 7 8 9),
+        11 => call!(0 1 2 3 4 5 6 7 8 9 10),
+        12 => call!(0 1 2 3 4 5 6 7 8 9 10 11),
+        13 => call!(0 1 2 3 4 5 6 7 8 9 10 11 12),
+        14 => call!(0 1 2 3 4 5 6 7 8 9 10 11 12 13),
+        15 => call!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14),
+        _ => call!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15),
+    }
+}
+// SPDX-SnippetEnd
+
 // ===========================================================================
 // Float-arg/return helpers — for graphics APIs that take coords as f32/f64.
 // ===========================================================================

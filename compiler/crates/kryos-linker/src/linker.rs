@@ -62,6 +62,12 @@ pub struct LinkerConfig {
     /// DWARF and LTO is enabled — otherwise the link step would strip
     /// our `!llvm.dbg.cu` compile unit during cross-module merge.
     pub debug_info: bool,
+    /// Windows MSVC only: link the static C runtime (/MT: libcmt,
+    /// libvcruntime, libucrt) instead of the DLL CRT, so the program imports
+    /// no vcruntime / ucrtbase / api-ms-win-crt DLL (KRYOS_CRT=static). The
+    /// runtime libraries must then be built with `+crt-static` too.
+    /// Default: false (the DLL CRT, as in 1.5.0).
+    pub static_crt: bool,
 }
 
 impl Default for LinkerConfig {
@@ -78,6 +84,7 @@ impl Default for LinkerConfig {
             extra_frameworks: Vec::new(),
             lto: false,
             debug_info: false,
+            static_crt: false,
         }
     }
 }
@@ -345,14 +352,25 @@ fn build_msvc_command(cmd: &mut Command, config: &LinkerConfig) {
         }
     }
 
-    // Link the C runtime and kernel libraries.
-    // Use the DLL CRT (/MD) to match how the Rust-based kryos_stdlib_native.lib
-    // and kryos_rt.lib are compiled. Mixing libcmt.lib (static /MT) with libs
-    // that embed /DEFAULTLIB:MSVCRT causes LNK4098 and unresolved __imp_* symbols.
-    cmd.arg("/NODEFAULTLIB:libcmt.lib");
-    cmd.arg("msvcrt.lib");
-    cmd.arg("vcruntime.lib");
-    cmd.arg("ucrt.lib");
+    // Link the C runtime and kernel libraries. The CRT flavor must match the
+    // one kryos_stdlib_native.lib / kryos_rt.lib were built with: mixing
+    // libcmt.lib (static /MT) with libs that embed /DEFAULTLIB:MSVCRT causes
+    // LNK4098 and unresolved __imp_* symbols.
+    if config.static_crt {
+        // /MT: the runtime libraries were built with +crt-static.
+        cmd.arg("/NODEFAULTLIB:msvcrt.lib");
+        cmd.arg("/NODEFAULTLIB:vcruntime.lib");
+        cmd.arg("/NODEFAULTLIB:ucrt.lib");
+        cmd.arg("libcmt.lib");
+        cmd.arg("libvcruntime.lib");
+        cmd.arg("libucrt.lib");
+    } else {
+        // /MD, the default runtime libraries.
+        cmd.arg("/NODEFAULTLIB:libcmt.lib");
+        cmd.arg("msvcrt.lib");
+        cmd.arg("vcruntime.lib");
+        cmd.arg("ucrt.lib");
+    }
     // Provides non-__imp_ definitions of printf/puts/etc. so codegen object
     // files (which call printf directly) link against the DLL CRT.
     cmd.arg("legacy_stdio_definitions.lib");

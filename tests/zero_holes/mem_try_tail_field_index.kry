@@ -1,0 +1,65 @@
+// 1.5.1 (kryos-browser kp_call_closure): an array field read of a struct
+// parameter, indexed as a call argument inside `try`, was retained into a
+// statement temp that the handler edge never released. A `catch` that
+// returned leaked it once per caught throw (the ownership verifier reported
+// leak-on-return); as a non-tail statement it leaked silently. Both shapes,
+// caught and not, an indexed map field too, with a fresh struct each iteration.
+// expect-out: ok | too many | ok | too many | 400 | 400 | 400
+
+struct C {
+    fns: [i64]
+}
+
+struct P {
+    c: C
+    st: [i64]
+    m: map<str, i64>
+}
+
+fn room(a: i64, b: i64) {
+    if a + b > 100 {
+        throw "too deep"
+    }
+}
+
+fn tail_call(p: P, f: i64) -> str {
+    let rb = p.st[0]
+    try {
+        room(rb + p.c.fns[f * 2] + 4, p.c.fns[f * 2 + 1] + 8)
+    } catch _e { p.st[1] = 1  return "too many" }
+    return "ok"
+}
+
+fn mid_call(p: P, f: i64) -> str {
+    try {
+        room(p.st[f], p.m["k"] + p.c.fns[f])
+        let z = 0
+    } catch _e { return "too many" }
+    return "ok"
+}
+
+fn mk(i: i64) -> P {
+    return P { c: C { fns: [1, 2, 300 + i, 4] }, st: [0, 0], m: {"k": i} }
+}
+
+fn main() {
+    println(tail_call(mk(0), 0))
+    println(tail_call(mk(0), 1))
+    let q = P { c: C { fns: [1, 500] }, st: [1, 500], m: {"k": 0} }
+    println(mid_call(q, 0))
+    println(mid_call(q, 1))
+    let mut i = 0
+    let mut n = 0
+    let mut m = 0
+    let mut k = 0
+    while i < 400 {
+        if tail_call(mk(i), 1) == "too many" { n = n + 1 }
+        let r = P { c: C { fns: [1, 500 + i] }, st: [1, 500 + i], m: {"k": i} }
+        if mid_call(r, 1) == "too many" { m = m + 1 }
+        if tail_call(mk(0), 0) == "ok" { k = k + 1 }
+        i = i + 1
+    }
+    println(to_string(n))
+    println(to_string(m))
+    println(to_string(k))
+}

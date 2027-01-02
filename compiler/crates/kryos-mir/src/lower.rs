@@ -8609,6 +8609,16 @@ fn enclosing_stmt_temps(
                                 || matches!(l.ty, MirType::Function { .. })
                         }
                         RValue::BinOp { .. } => true,
+                        // 1.5.1: an element read of an array / map temp only reads
+                        // it (a heap element takes its own reference,
+                        // own::rvalue_own), so `room(p.c.fns[i])` in a `try` still
+                        // releases the retained `p.c.fns` on the handler edge
+                        // (kryos-browser kp_call_closure leaked it per caught throw).
+                        // A `for` iterable is not a statement temp: the loop's own
+                        // hold releases it on every exit (`for v in [xs] { return v }`).
+                        RValue::Index { object: Operand::Local(o), .. } if *o == id => {
+                            !ctx.exception_hold_locals.contains(&id.0)
+                        }
                         // A field read of a struct temp (`g(mkp(s).xs)`) takes its
                         // own reference (own::rvalue_own), except a closure or
                         // `dyn` field, which only borrows from the struct.

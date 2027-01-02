@@ -6,6 +6,93 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.5.1] - 2027-01-01
+
+1.5.1 is a patch release with what the Kryos Browser needs to build on the
+public toolchain. Language semantics are unchanged. With `KRYOS_CRT` and
+`KRYOS_CHECK` unset, a build behaves exactly as in 1.5.0.
+
+### Added
+
+- `std::bits`: `f64_to_bits(v: f64) -> i64` and `f64_from_bits(b: i64) -> f64`
+  reinterpret the 64 bits of a float as an integer and back. Cranelift emits
+  a single bitcast; LLVM calls the runtime function. It needs no capability. The experimental
+  `--backend wasm` rejects both with a clean error.
+- Six runtime natives a program may declare in its own `extern` block. All of
+  them take and return `i64`:
+  - `kryos_ffi_calln(f, argv, argc)` calls a foreign function pointer with 0
+    to 16 integer arguments read from `argv`. It needs `ffi`.
+  - `kryos_mem_copy(to, from, n)` is a memmove. It needs `ffi`.
+  - `kryos_net_resolve(host, host_len, out, max)` writes up to `max` distinct
+    addresses, 16 bytes each, with IPv4 as `::ffff:a.b.c.d`.
+  - `kryos_tcp_connect_addr(addr, port, src, limit_ms)` returns a socket
+    handle, -1 (refused or unreachable), -2 (timed out) or -3 (`src` other
+    than 0: a source address is not supported). Windows retries a refused
+    connection for about 2 seconds before reporting it, so with a shorter
+    `limit_ms` a refused port there returns -2.
+  - `kryos_tcp_recv_within(fd, buf, len, ms)` returns bytes read, 0 (the
+    other side ended), -1 (failure) or -2 (time ran out). It waits with
+    poll / WSAPoll and leaves the socket's mode untouched. Read each socket
+    from one thread: a reader that loses the data to another after its wait
+    blocks past its deadline.
+
+  These three net natives need `net:tcp` and `ffi`, because their arguments
+  are raw addresses.
+  - `kryos_time_steady_millis()` is a monotonic millisecond clock. It is
+    ambient: it reads nothing the caller passes and grants no file, network
+    or ffi authority.
+
+  `tests/browser_natives_gate.sh` shows each native refused without its
+  capabilities (E0506) by `check`, `run`, `build`, `build --release` and
+  `build --backend wasm`, and through a `[dependencies.caps]` ceiling
+  (E0510).
+  A program that hand-declared the three net natives under `ffi` alone, as a
+  pre-release laptop compiler allowed, must now also declare `net:tcp`.
+- The LLVM backend declares `kryos_time_now_nanos`, so a program that
+  declares it in its own `extern` block builds with `--release`.
+- `KRYOS_CRT=static` (Windows MSVC) links the static C runtime (`libcmt`,
+  `libvcruntime`, `libucrt`) and `+crt-static` builds of the runtime
+  libraries. The program then imports only system DLLs and starts without the
+  Visual C++ package.
+  - The release package ships those libraries in `lib/crt-static/`.
+  - `dynamic`, empty or unset keeps the DLL CRT.
+  - Any other value is an error, and so is `static` on another target.
+  - Missing static libraries stop the build with a message naming them.
+  - `tests/crt_static_gate.sh` reads the import table of static-linked
+    programs.
+- `KRYOS_CHECK=1` makes `kryos build` stop after the front-end checks (types,
+  capabilities, the ownership verifier) and print `checked`, with no machine
+  code and no link, so errors only code generation or the linker report are
+  not reached. `0` or unset builds as usual; any other value is an error.
+- `install.ps1` installs the `+crt-static` libraries into `lib\crt-static`,
+  next to the default ones, so `KRYOS_CRT=static` works on an installed
+  toolchain.
+
+### Fixed
+
+- A `try` whose call reads an element of a field temp
+  (`room(p.c.fns[i])`) and whose `catch` returns no longer leaks that temp
+  once per caught throw. The handler edge now releases an array or map temp
+  that was only indexed. This was found through the Kryos Browser's
+  `kp_call_closure`. The ownership verifier stays on and denying, and
+  `tests/try_temp_leak_pin.sh` pins the count.
+- `tests/jit_symbols_gate.sh` also sees `pub unsafe extern "C"` natives. It
+  found 35 natives that 1.5.0 exports but never registered with the
+  in-process JIT, so `kryos test` and `kryos repl` panic if a program reaches
+  one (listed under Known issues). They are a baseline that may only shrink.
+
+### Known issues
+
+- The 1.5.0 known issues still hold.
+- 35 runtime natives are not registered with the in-process JIT, so a
+  `kryos test` / `kryos repl` program that reaches one panics. They are mostly
+  the sqlite, tls and postgres ones, plus `kryos_async_*`, `kryos_fs_read`,
+  `kryos_fs_write` and `kryos_array_oob_panic`. `kryos run` and `kryos build`
+  are not affected. The list is in `tests/jit_symbols_gate.sh`.
+- `KRYOS_CRT=static` works only for Windows MSVC targets; elsewhere it stops
+  the build with an error. Unset, empty or `dynamic` changes nothing on any
+  target, and any other value is an error everywhere.
+
 ## [1.5.0] - 2026-12-31
 
 1.5.0 is the next-generation ownership, tooling and supply-chain release. The

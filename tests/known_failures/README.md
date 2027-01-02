@@ -1,4 +1,4 @@
-# Known failures (Kryos 1.5.0)
+# Known failures (Kryos 1.5.1)
 
 This directory held a minimal repro for every defect still open in the 1.4.0
 public preview. 1.4.1 fixed all of them; the file left here is a
@@ -53,7 +53,17 @@ is empty: `leak_chain_field_store`, `leak_map_delete`, `leak_ref_store_str`,
 `leak_closure_enum_payload`, `leak_closure_struct_param_llvm`, plus
 `pr(Ok(s))` (a `Result` temporary passed to a call, found in 1.4.1).
 
-## Valid programs that failed to build or failed loudly (0 open)
+## Valid programs that failed to build or failed loudly (1 open)
+
+`v151_try_closure_element_call.kry` (found by the 1.5.1 review probe, older
+than 1.5.1): calling a closure read out of an array field (`h.fs[i](50)`) as a
+call argument inside `try`, with a `catch` that returns, makes the ownership
+verifier refuse the build (`internal compiler error: ownership: 1 unbalanced
+MIR path(s)`, leak-on-return, all three backends). Nothing runs wrong: with
+`KRYOS_VERIFY_OWNERSHIP=report` the program prints `ok caught`. 1.5.0 reported
+two unbalanced paths here; 1.5.1's handler-edge release of indexed field temps
+closes one. Workaround: bind the closure first (`let f = h.fs[i]`). Carried to
+v1.6.
 
 Fixed in 1.4.1, pinned by `tests/zero_holes/l141_*.kry`:
 `loud_bare_range_link` (now `E0110` naming the missing

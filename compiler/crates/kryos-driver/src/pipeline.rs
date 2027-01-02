@@ -155,8 +155,16 @@ fn pipeline_fingerprint(
             CapabilityMode::Strict => "strict",
         }
     };
+    let crt = crate::runtime::crt_mode();
+    let (rt, native) = match crt {
+        Ok(crate::runtime::CrtMode::Static) => {
+            crate::runtime::static_crt_libs_in(&crate::runtime::static_crt_dirs())
+                .map_or((None, None), |(r, n)| (Some(r), Some(n)))
+        }
+        _ => (crate::runtime::find_runtime_lib(), crate::runtime::find_stdlib_native_lib()),
+    };
     format!(
-        "cap={cap_mode}|strict={}|backend={}|lto={}|g={}|skip_own={}|split_async={}|caps={}|stdlib={}|trusted={}|rt={}|native={}|export_user_fns={}",
+        "cap={cap_mode}|strict={}|backend={}|lto={}|g={}|skip_own={}|split_async={}|caps={}|stdlib={}|trusted={}|crt={}|rt={}|native={}|export_user_fns={}",
         config.strict_capabilities,
         backend.map(|b| b.name()).unwrap_or("none"),
         config.lto,
@@ -167,8 +175,13 @@ fn pipeline_fingerprint(
         resolve::stdlib_dir_fingerprint(path),
         resolve::trusted_stdlib_dir_canonical(path)
             .map_or_else(|| "none".to_string(), |d| d.to_string_lossy().into_owned()),
-        lib_fingerprint(crate::runtime::find_runtime_lib().as_deref()),
-        lib_fingerprint(crate::runtime::find_stdlib_native_lib().as_deref()),
+        match crt {
+            Ok(crate::runtime::CrtMode::Static) => "static",
+            Ok(crate::runtime::CrtMode::Dynamic) => "dynamic",
+            Err(_) => "invalid",
+        },
+        lib_fingerprint(rt.as_deref()),
+        lib_fingerprint(native.as_deref()),
         std::env::var_os("KRYOS_EXPORT_USER_FNS").is_some(),
     )
 }
@@ -1368,8 +1381,46 @@ fn codegen_and_link(
                                 kryos_linker::Target::host()
                             };
 
-                            let rt_lib = crate::runtime::find_runtime_lib();
-                            let stdlib_native_lib = crate::runtime::find_stdlib_native_lib();
+                            // KRYOS_CRT (Windows MSVC): static links the +crt-static runtime
+                            // libraries and the /MT C runtime. A bad value, static on another
+                            // target, or missing static libraries stop the build here.
+                            let is_msvc = target.os == kryos_linker::Os::Windows
+                                && target.env == kryos_linker::Env::Msvc;
+                            let crt = crate::runtime::crt_mode().and_then(|m| {
+                                if m == crate::runtime::CrtMode::Static && !is_msvc {
+                                    Err("KRYOS_CRT=static is supported only for Windows MSVC targets".to_string())
+                                } else {
+                                    Ok(m)
+                                }
+                            });
+                            let static_crt = crt == Ok(crate::runtime::CrtMode::Static);
+                            let libs = match crt {
+                                Ok(crate::runtime::CrtMode::Static) => {
+                                    crate::runtime::static_crt_libs_in(&crate::runtime::static_crt_dirs())
+                                        .map(|(r, n)| (Some(r), Some(n)))
+                                }
+                                Ok(crate::runtime::CrtMode::Dynamic) => Ok((
+                                    crate::runtime::find_runtime_lib(),
+                                    crate::runtime::find_stdlib_native_lib(),
+                                )),
+                                Err(e) => Err(e),
+                            };
+                            let (rt_lib, stdlib_native_lib) = match libs {
+                                Ok(l) => l,
+                                Err(e) => {
+                                    let _ = fs::remove_file(&obj_path);
+                                    diagnostics.push(Diagnostic::error(e));
+                                    return CompileResult {
+                                        diagnostics,
+                                        source_map,
+                                        success: false,
+                                        output_path: None,
+                                        mir: None,
+                                        object_bytes: Some(bytes),
+                                        llvm_ir: None,
+                                    };
+                                }
+                            };
                             if config.verbose {
                                 match &rt_lib {
                                     Some(p) => eprintln!("[kryos] runtime lib: {}", p.display()),
@@ -1392,8 +1443,6 @@ fn codegen_and_link(
                             // linker's view of `lto` in sync so the linker
                             // doesn't try to invoke clang-as-driver for an
                             // object that's actually native COFF.
-                            let is_msvc = target.os == kryos_linker::Os::Windows
-                                && target.env == kryos_linker::Env::Msvc;
                             let effective_lto = config.lto && !is_msvc;
 
                             let linker_config = kryos_linker::LinkerConfig {
@@ -1412,6 +1461,7 @@ fn codegen_and_link(
                                 extra_frameworks,
                                 lto: effective_lto,
                                 debug_info: config.debug_info,
+                                static_crt,
                             };
 
                             let linked = kryos_linker::link(&linker_config);
