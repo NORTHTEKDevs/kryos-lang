@@ -1,4 +1,4 @@
-# Known failures (Kryos 1.5.0)
+# Known failures (Kryos 1.5.1)
 
 This directory held a minimal repro for every defect still open in the 1.4.0
 public preview. 1.4.1 fixed all of them; the file left here is a

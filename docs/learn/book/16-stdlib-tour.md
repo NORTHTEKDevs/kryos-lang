@@ -228,7 +228,7 @@ truncates silently. Use `std::utf8` for real multibyte text.
 - Collections/iteration, strings/text/serialization, math, time/flow
   control, OS/filesystem, networking, concurrency, security/hashing,
   errors/logging, the AI/agent surface, low-level/platform, and testing
-  are the eleven domains this tour organizes the 66 modules into.
+  are the eleven domains this tour organizes the 68 modules into.
 - `std::json`'s own exports and the global `json_*` builtins are two
   different surfaces with different names -- know which one a piece of
   code is actually calling.

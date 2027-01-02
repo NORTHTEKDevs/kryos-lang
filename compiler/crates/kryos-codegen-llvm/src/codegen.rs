@@ -1202,6 +1202,8 @@ impl LlvmCodegen {
         self.emit_line("declare i64 @kryos_byte_at_ks(i64, i64)");
         self.emit_line("declare i64 @kryos_time_now_secs()");
         self.emit_line("declare i64 @kryos_time_now_millis()");
+        // 1.5.1: hand-declared by kryos-browser (raw.kry).
+        self.emit_line("declare i64 @kryos_time_now_nanos()");
         self.emit_line("declare void @kryos_time_sleep_millis(i64)");
         self.emit_line("declare void @kryos_sleep_ms(i64)");
         // f64<->i64 bit reinterpret (std::bits). Calls pass the f64 as a

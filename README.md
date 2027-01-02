@@ -1,7 +1,7 @@
 # Kryos
 
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache_2.0-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.5.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.5.1-blue.svg)](CHANGELOG.md)
 [![Targets](https://img.shields.io/badge/targets-native%20%7C%20wasm-purple.svg)](#what-it-targets)
 [![Parity](https://img.shields.io/badge/Cranelift_vs_LLVM-110%2F110-brightgreen.svg)](tests/parity/run_parity.sh)
 [![Diff-fuzz](https://img.shields.io/badge/differential_fuzz-14k%2B_programs%2C_0_divergences-brightgreen.svg)](tools/diff-fuzz/)
@@ -46,16 +46,16 @@ kryos run hello.kry
 ## In one minute
 
 - **It's fast.** Native binaries via LLVM. On 1.4.0 Kryos takes 0.54x to 1.08x of Rust's time on four of seven benchmarks and 1.31x to 1.72x on the other three, and is 23x to 231x faster than Python on five of them. Measured medians, methodology, and where Kryos loses (and why) in [BENCHMARKS.md](BENCHMARKS.md).
-- **It's safe.** Memory safety by construction (ARC + move semantics), no `'a` lifetime annotations, no GC pauses. This is a Swift-like ownership model - simpler than Rust's borrow checker, and not equivalent to its compile-time guarantees (no data-race freedom proofs). 1.5.0 has no known silent wrong value and one known leak (a closure kept through a function-typed parameter); it and the two by-design limits are under [Known issues](#known-issues-150). Capability-typed effects catch I/O leaks at compile time.
+- **It's safe.** Memory safety by construction (ARC + move semantics), no `'a` lifetime annotations, no GC pauses. This is a Swift-like ownership model - simpler than Rust's borrow checker, and not equivalent to its compile-time guarantees (no data-race freedom proofs). 1.5.1 has no known silent wrong value and one known leak (a closure kept through a function-typed parameter); it and the two by-design limits are under [Known issues](#known-issues-151). Capability-typed effects catch I/O leaks at compile time.
 - **It's small.** One binary, no LLVM dependency for development, ~20 MB compiler, ~700 MB to build from source.
 - **It runs anywhere.** Native (Linux / macOS / Windows / Intel / Apple Silicon) from the same source, plus an explicit-subset WebAssembly target (scalars, strings, closures, host-import I/O - anything outside the subset is a clear compile error, never a miscompile; see [docs/wasm-contract.md](docs/wasm-contract.md)).
 - **Both backends are held to the same answer.** A differential fuzzer generates random type-correct programs (structs, enums, closures, loops, containers, exception paths) and diffs the JIT's output against the AOT binary's - 14,000+ programs, zero divergences, and a smoke run repeats on every CI push. An ICE-hunt harness additionally mutates valid programs into garbage and requires diagnostics, never a compiler panic - 1,168 mutants, zero ICEs ([tools/diff-fuzz/](tools/diff-fuzz/)).
 - **It self-hosts.** The compiler is written in Kryos and reaches a byte-identical self-hosting fixed point - a self-host-compiled compiler recompiling its own source produces a bit-identical compiler (stage-3 == stage-4, SHA-256-verified). The self-host source **type-checks clean** (all 16 modules) and **ownership-checks with zero errors**; the reproduction bootstrap passes `--skip-ownership` for byte-determinism (a codegen-determinism concern, not a checker failure). Stage-1 is Cranelift-compiled (a different backend), so it is not byte-identical to later stages. The per-module standalone compile check (`test_bootstrap.sh`) passes 16/16 modules. See [`compiler/self-host/bootstrap-win.sh`](compiler/self-host/bootstrap-win.sh).
 - **The toolchain is done.** 30+ subcommands including `run`, `build`, `check`, `test`, `bench`, `fmt`, `lint`, `audit`, `coverage`, `profile`, `trace`, `new`, `watch`, `clean`, `eval`, `doc serve`, `doctor`, `tree`, `pack`, `diff`, `info`, `workspace`, `config`, `welcome`, `cheat`, `changelog` - the CLI surface is frozen for 1.x (see VERSIONING.md).
-- **Stdlib is broad.** 66 modules: fs, net, http, json, regex, datetime, duration, base64, uuid, hash, sort, collections, queue, stack, set, random, log, bytes, pathext, numfmt, strext, cmd, iter, and more.
+- **Stdlib is broad.** 68 modules: fs, net, http, json, regex, datetime, duration, base64, uuid, hash, sort, collections, queue, stack, set, random, log, bytes, pathext, numfmt, strext, cmd, iter, and more.
 - **It governs AI agents at compile time for direct authority AND closure/fn-value indirection, including through containers - and they embed anywhere.** `@capabilities(...)` is authority the compiler tracks through the call graph and verifies (`E05xx` on violation). Three enforcement modes - `permissive`, `inferred` (deny-by-default with interior inference), and `strict` (`--strict-capabilities`; `tests/strict_caps_examples.sh` requires every example under `examples/`, `examples/showcase/` and `examples/showcase/extra/` that has a `fn main` to pass it, except the deliberately rejected `*_overreach` demos). **Deny-by-default is the default.** A loose `kryos run foo.kry` - no flag, no project file - rejects any undeclared authority at compile time; you declare it once on `main` and the compiler infers every helper, catching it through direct calls, method dispatch, a builtin passed as a value BY NAME, or a closure/fn-value flowing through a parameter, local, return value, passthrough chain, actor message, `spawn`, generic, `dyn Trait` dispatch, or a CONTAINER (a struct field, array element, or map value that holds a closure, including nested combinations). `--capabilities-mode=permissive` opts out. `kryos new` scaffolds this posture. The compiler, examples, self-host compiler, and every ecosystem package are all deny-by-default (details in [docs/capability-roadmap.md](docs/capability-roadmap.md)). See [docs/10-capabilities.md](docs/10-capabilities.md) for the checked surface - and read [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md) before treating any of this as a hard security boundary: as of 2026-11-26 (branch `closeout/lane-cap`, which closes the 57 select-arm and spawn rows of items 126 to 134, the coarse-family `deny!` row of item 121, the trait default body of item 122, the forward-reference rows of items 124 and 125, the trait-dispatch rows 123b and 123c, the container-in-a-wrapper rows 119a to 119e and the factory row 123a on top of master `dd637a90`, release 1.3.0) **0 of the 260 known capability-escape repros under `tests/security/` still escape and 260 are rejected**, none accepted in the default-inferred mode or under `--strict-capabilities` (`bash tools/loop/escape_status.sh` re-measures this on demand; docs/THREAT-MODEL.md section 4.1 lists none; `tools/loop/check-docs-truth.sh`, the acceptance of the `docs-truth` node of [tools/loop/GRAPH.md](tools/loop/GRAPH.md), fails if these counts, or the ones in the Status paragraph below, drift from the measurement; it is not a CI job). The early escapes shared one root: enforcement resolved the callee by pattern-matching the *syntactic shape* of the call expression, so shapes it did not enumerate were not gated at all; capability-ROW enforcement (type-directed, added 2026-08-12) is applied to every call in the code the type checker walks, which walks every arm of a `select`, every spawned lambda and the body of a trait default method. In the code it walks it misses no shape of that corpus, and 54 of its repros are mis-charged by the shape layer and rejected only because the row layer judges the block. **Zero KNOWN escapes is not zero escapes** - that corpus is 260 adversarial shapes found by directed search, not a proof of soundness. Capabilities are a strong DEVELOPMENT-TIME discipline today; they are not yet a boundary to run untrusted code behind. Alongside it, `@budget` refuses before spending and `Tracked<T>` carries provenance in the type. The same governed agent runs as a native binary, compiles to WebAssembly, and loads into Python / Go / Node / C# hosts through the C ABI with a machine-readable authority manifest - see [`ecosystem/kryos-embed/`](ecosystem/kryos-embed/README.md).
 
-> **Status:** Kryos is **1.5.0** (see [Known issues](#known-issues-150)) - feature-complete, self-hosting, and usable. Conformance is 129/129 on both backends (Cranelift `kryos run` and LLVM `kryos build --release`; the Cranelift AOT `kryos build` is covered by `tests/zero_holes/` and the ownership matrix, not by this suite) (`bash tests/conformance/run_conformance.sh`; this count grows as tests are added -- `tests/docs_status_gate.sh`, a tier-1 gate of `tools/loop/kryos-loop.sh`, fails if this number drifts from the live file count). The CLI surface, LSP method set, stdlib symbol table, and ABI symbols are **frozen** as of 1.0 under semver; see [STABILITY.md](STABILITY.md) for the contract and [§5 Known limitations](STABILITY.md#5-known-limitations-v100) for what is measured, open, and deliberately shipped. One of those is worth reading before you adopt: **1.0 was cut without the external-workload soak** [VERSIONING.md](VERSIONING.md) originally required - the owner waived that precondition, and the waiver is recorded there rather than quietly dropped.
+> **Status:** Kryos is **1.5.1** (see [Known issues](#known-issues-151)) - feature-complete, self-hosting, and usable. Conformance is 129/129 on both backends (Cranelift `kryos run` and LLVM `kryos build --release`; the Cranelift AOT `kryos build` is covered by `tests/zero_holes/` and the ownership matrix, not by this suite) (`bash tests/conformance/run_conformance.sh`; this count grows as tests are added -- `tests/docs_status_gate.sh`, a tier-1 gate of `tools/loop/kryos-loop.sh`, fails if this number drifts from the live file count). The CLI surface, LSP method set, stdlib symbol table, and ABI symbols are **frozen** as of 1.0 under semver; see [STABILITY.md](STABILITY.md) for the contract and [§5 Known limitations](STABILITY.md#5-known-limitations-v100) for what is measured, open, and deliberately shipped. One of those is worth reading before you adopt: **1.0 was cut without the external-workload soak** [VERSIONING.md](VERSIONING.md) originally required - the owner waived that precondition, and the waiver is recorded there rather than quietly dropped.
 
 **Capabilities are a compile-time check, not a sandbox.** [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md) states what `@capabilities`, `deny!` and `@pure` guarantee, what they do not, and lists the capability escapes in the 260-repro corpus that are still accepted (none: 0 of 260 on `closeout/lane-cap`, `bash tools/loop/escape_status.sh`), plus three accepted zero-authority shapes outside it (B5, B6 and B7, by design or scope; a fourth, B9, was a defect and is closed in v1.4), each with a committed repro. The lists are not exhaustive. `bash tools/loop/check-escapes-documented.sh` fails if they and the measurement disagree. Do not run code you do not trust behind them alone.
 
@@ -107,7 +107,7 @@ kryos new hello && cd hello && kryos run
 git clone https://github.com/NORTHTEKDevs/kryos-lang.git
 cd kryos-lang/compiler
 cargo build --release -j 2
-./target/release/kryos --version   # → kryos 1.5.0
+./target/release/kryos --version   # → kryos 1.5.1
 ```
 
 Requirements: Rust 1.75+, a C compiler (`cc`/`clang`/MSVC) for linking. **LLVM is not required for development** - the LLVM backend emits IR as text. You only need `clang` or `llc` on PATH if you want optimized release binaries.
@@ -246,9 +246,11 @@ Kryos is level with Rust on floating-point and integer loops (mandelbrot, fannku
 
 ---
 
-## Known issues (1.5.0)
+## Known issues (1.5.1)
 
-1.5.0 replaces the split ownership lowering with one ownership pass, and every
+1.5.1 is a patch release on 1.5.0 (`std::bits`, six natives for the Kryos
+Browser, `KRYOS_CRT=static`, `KRYOS_CHECK=1`, one leak fixed; see the
+[CHANGELOG](CHANGELOG.md)). 1.5.0 replaces the split ownership lowering with one ownership pass, and every
 compile ends with a static ownership check of its final MIR (see the
 [CHANGELOG](CHANGELOG.md)). Each issue below is kept as a runnable file in
 [tests/known_failures/](tests/known_failures/README.md) or described in the
@@ -265,15 +267,18 @@ CHANGELOG's 1.5.0 known issues:
   reports multi-argument and dynamic sinks CHANGED once; regenerate the base.
 - A binary run outside both a release layout and its own source checkout has
   no trusted stdlib (fail-closed); set `KRYOS_TRUSTED_STDLIB_DIR`.
+- 35 runtime natives (mostly sqlite, tls and postgres) are not registered with
+  the in-process JIT: a `kryos test` / `kryos repl` program that reaches one
+  panics. `kryos run` and `kryos build` are not affected.
 
-## What ships in 1.5.0
+## What ships in 1.5.1
 
 The full toolchain. Not a roadmap - actually built and tested:
 
 - **Compiler** - three backends (Cranelift / LLVM / WASM), zero cargo warnings, 670+ workspace tests passing
 - **Self-host** - bootstrap reaches a byte-identical fixed point (stage-3 == stage-4); the self-host source type-checks and ownership-checks clean, and the per-module standalone compile check passes 16/16 modules. See [docs/20-self-hosting.md](docs/20-self-hosting.md)
 - **Language** - ownership, traits with `Self`, generics, pattern matching, closures, capabilities, FFI (async/await parse but lower synchronously - see Status). `comptime` also parses and runs, but not at compile time yet - see [docs/11-comptime.md](docs/11-comptime.md).
-- **Standard library** - 66 modules covering strings, math, collections, JSON, HTTP, regex, datetime, crypto, files, processes, channels, tensors, AI primitives
+- **Standard library** - 68 modules covering strings, math, collections, JSON, HTTP, regex, datetime, crypto, files, processes, channels, tensors, AI primitives
 - **Debug info** - LLVM DWARF emission; `addr2line` resolves Kryos source lines in optimized binaries
 - **Concurrency** - real OS-thread parallelism with `spawn` + channels (`chan<T>` MPMC, `select`), `actor` message-passing (private state, in-order handling, threads joined at exit), and **non-blocking `async`/`await`**: a blocking I/O op (`sleep`, `http_get`, `tcp_*`) inside an `async` task yields the scheduler, so `coop_spawn` N tasks and their I/O overlaps - 4 × 300 ms of I/O finishes in ~300 ms, not 1.2 s (verified concurrent on both backends). `await` also interleaves CPU-bound tasks cooperatively.
 - **WASM stdlib parity** - strings, arrays, JSON, regex, HTTP all callable from Kryos compiled to WebAssembly

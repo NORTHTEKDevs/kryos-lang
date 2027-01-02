@@ -2,7 +2,7 @@
   "name": "kryos",
   "displayName": "Kryos",
   "description": "Kryos language support — syntax highlighting, snippets, and LSP integration",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "publisher": "northtekdevs",
   "license": "Apache-2.0",
   "icon": "icon.png",

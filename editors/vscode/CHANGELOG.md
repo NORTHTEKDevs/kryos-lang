@@ -2,6 +2,11 @@
 
 All notable changes to the **Kryos for VS Code** extension are documented here.
 
+## 1.5.1 - 2027-01-01
+
+- Version realigned with the Kryos 1.5.1 toolchain. No functional change to
+  the extension since 1.4.0.
+
 ## 1.5.0 - 2026-12-31
 
 - Version realigned with the Kryos 1.5.0 toolchain. No functional change to
