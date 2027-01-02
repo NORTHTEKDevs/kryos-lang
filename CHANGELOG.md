@@ -32,7 +32,9 @@ public toolchain. Language semantics are unchanged. With `KRYOS_CRT` and
     `limit_ms` a refused port there returns -2.
   - `kryos_tcp_recv_within(fd, buf, len, ms)` returns bytes read, 0 (the
     other side ended), -1 (failure) or -2 (time ran out). It waits with
-    poll / WSAPoll and leaves the socket's mode untouched.
+    poll / WSAPoll and leaves the socket's mode untouched. Read each socket
+    from one thread: a reader that loses the data to another after its wait
+    blocks past its deadline.
 
   These three net natives need `net:tcp` and `ffi`, because their arguments
   are raw addresses.
