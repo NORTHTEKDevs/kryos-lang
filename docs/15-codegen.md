@@ -693,7 +693,8 @@ another target, or missing static libraries stop the build with an error.
 
 ### Stopping after the checks (`KRYOS_CHECK=1`)
 
-`KRYOS_CHECK=1 kryos build` runs every check `build` runs (types,
+`KRYOS_CHECK=1 kryos build` runs the front-end checks `build` runs (types,
 capabilities, the MIR ownership verifier), prints `checked` and stops before
-machine code and linking. `0` or unset builds as usual; any other value is an
+machine code and linking, so errors only code generation or the linker report
+(such as a construct the wasm backend refuses) are not reached. `0` or unset builds as usual; any other value is an
 error.

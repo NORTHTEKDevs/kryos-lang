@@ -1036,15 +1036,24 @@ jobs:
           KRYOS_STDLIB_DIR: ${{ github.workspace }}/compiler/stdlib
         run: bash tests/browser_natives_gate.sh
 
+      - name: Build +crt-static runtime libraries -- Windows
+        # Default shell (pwsh), not bash: in bash Git's /usr/bin/link.exe
+        # shadows MSVC's and cargo cannot link the build scripts.
+        working-directory: compiler
+        env:
+          CARGO_TARGET_DIR: target/crt-static
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --target x86_64-pc-windows-msvc -p kryos-rt -p kryos-stdlib-native
+
       - name: Static C runtime gate (KRYOS_CRT=static) -- Windows
-        # Builds kryos_rt / kryos_stdlib_native with +crt-static, links two
-        # programs with KRYOS_CRT=static on Cranelift and LLVM, runs them and
-        # requires that no C runtime DLL is imported; the default link keeps
-        # the DLL CRT.
+        # Links two programs with KRYOS_CRT=static on Cranelift and LLVM
+        # against the libraries built above, runs them and requires that no C
+        # runtime DLL is imported; the default link keeps the DLL CRT.
         shell: bash
         env:
           KRYOS_BIN: ${{ github.workspace }}/compiler/target/release/kryos.exe
           KRYOS_STDLIB_DIR: ${{ github.workspace }}/compiler/stdlib
+          CRT_STATIC_PREBUILT: "1"
         run: bash tests/crt_static_gate.sh
 
       - name: REPL capability gate -- Windows

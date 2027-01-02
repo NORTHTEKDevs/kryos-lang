@@ -1,0 +1,30 @@
+// Known failure (found by the 1.5.1 review probe; older than 1.5.1).
+// JIT / CL / LL: internal compiler error: ownership: leak-on-return in
+// `field` (the ownership verifier refuses the build; nothing runs).
+// 1.5.0 reported 2 unbalanced paths here; 1.5.1's try-handler fix (indexed
+// field temps) closes one. The open one: calling a closure read out of an
+// array field (`h.fs[i](50)`) inside `try`, with a `catch` that returns.
+// expect-out (once fixed): ok caught
+struct H {
+    fs: [fn(i64) -> i64]
+}
+
+fn room(v: i64) -> i64 {
+    if v > 100 { throw "big" }
+    return v
+}
+
+fn field(h: H, i: i64) -> str {
+    try {
+        room(h.fs[i](50) + 1)
+    } catch _e { return "caught" }
+    return "ok"
+}
+
+@capabilities(all)
+fn main() {
+    let a = |x: i64| x + 5
+    let b = |x: i64| x * 5
+    let h = H { fs: [a, b] }
+    println(field(h, 0) + " " + field(h, 1))
+}

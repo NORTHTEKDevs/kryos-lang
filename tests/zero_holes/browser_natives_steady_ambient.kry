@@ -1,0 +1,13 @@
+// 1.5.1: kryos_time_steady_millis is a monotonic clock with no arguments; it
+// grants no file, network or ffi authority, so a main with no capabilities
+// may declare and call it on every backend.
+// expect-out: steady ambient ok
+extern "C" {
+    fn kryos_time_steady_millis() -> i64
+}
+
+fn main() {
+    let a = kryos_time_steady_millis()
+    let b = kryos_time_steady_millis()
+    println(if a > 0 && b >= a { "steady ambient ok" } else { "steady ambient bad" })
+}

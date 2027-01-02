@@ -15,8 +15,8 @@ public toolchain. Language semantics are unchanged. With `KRYOS_CRT` and
 ### Added
 
 - `std::bits`: `f64_to_bits(v: f64) -> i64` and `f64_from_bits(b: i64) -> f64`
-  reinterpret the 64 bits of a float as an integer and back. Each is a single
-  bitcast on Cranelift and LLVM. It needs no capability. The experimental
+  reinterpret the 64 bits of a float as an integer and back. Cranelift emits
+  a single bitcast; LLVM calls the runtime function. It needs no capability. The experimental
   `--backend wasm` rejects both with a clean error.
 - Six runtime natives a program may declare in its own `extern` block. All of
   them take and return `i64`:
@@ -27,7 +27,9 @@ public toolchain. Language semantics are unchanged. With `KRYOS_CRT` and
     addresses, 16 bytes each, with IPv4 as `::ffff:a.b.c.d`.
   - `kryos_tcp_connect_addr(addr, port, src, limit_ms)` returns a socket
     handle, -1 (refused or unreachable), -2 (timed out) or -3 (`src` other
-    than 0: a source address is not supported).
+    than 0: a source address is not supported). Windows retries a refused
+    connection for about 2 seconds before reporting it, so with a shorter
+    `limit_ms` a refused port there returns -2.
   - `kryos_tcp_recv_within(fd, buf, len, ms)` returns bytes read, 0 (the
     other side ended), -1 (failure) or -2 (time ran out). It waits with
     poll / WSAPoll and leaves the socket's mode untouched.
@@ -56,10 +58,13 @@ public toolchain. Language semantics are unchanged. With `KRYOS_CRT` and
   - Missing static libraries stop the build with a message naming them.
   - `tests/crt_static_gate.sh` reads the import table of static-linked
     programs.
-- `KRYOS_CHECK=1` makes `kryos build` stop after every check (types,
+- `KRYOS_CHECK=1` makes `kryos build` stop after the front-end checks (types,
   capabilities, the ownership verifier) and print `checked`, with no machine
-  code and no link. `0` or unset builds as usual; any other value is an
-  error.
+  code and no link, so errors only code generation or the linker report are
+  not reached. `0` or unset builds as usual; any other value is an error.
+- `install.ps1` installs the `+crt-static` libraries into `lib\crt-static`,
+  next to the default ones, so `KRYOS_CRT=static` works on an installed
+  toolchain.
 
 ### Fixed
 
@@ -82,7 +87,9 @@ public toolchain. Language semantics are unchanged. With `KRYOS_CRT` and
   the sqlite, tls and postgres ones, plus `kryos_async_*`, `kryos_fs_read`,
   `kryos_fs_write` and `kryos_array_oob_panic`. `kryos run` and `kryos build`
   are not affected. The list is in `tests/jit_symbols_gate.sh`.
-- `KRYOS_CRT` has no effect outside Windows MSVC, where `static` is refused.
+- `KRYOS_CRT=static` works only for Windows MSVC targets; elsewhere it stops
+  the build with an error. Unset, empty or `dynamic` changes nothing on any
+  target, and any other value is an error everywhere.
 
 ## [1.5.0] - 2026-12-31
 

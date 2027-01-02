@@ -152,6 +152,22 @@ fn connect_and_recv_within_data_deadline_and_end() {
     assert_eq!(unsafe { kryos_tcp_recv_within(fd, bp, 64, 100) }, -1);
 }
 
+// A deadline too far away for the clock is no deadline, not a panic across the C ABI.
+#[test]
+fn recv_within_huge_deadline_waits_for_data() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let lo = addr16(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let fd = connect(&lo, port, 2000);
+    assert!(fd > 0, "connect: {fd}");
+    let (mut peer, _) = listener.accept().unwrap();
+    peer.write_all(b"hi").unwrap();
+    let mut buf = [0u8; 8];
+    let bp = buf.as_mut_ptr() as i64;
+    assert_eq!(unsafe { kryos_tcp_recv_within(fd, bp, 8, i64::MAX) }, 2);
+    assert_eq!(kryos_socket_close(fd), 0);
+}
+
 #[test]
 fn recv_within_refuses_bad_arguments() {
     let mut buf = [0u8; 8];
