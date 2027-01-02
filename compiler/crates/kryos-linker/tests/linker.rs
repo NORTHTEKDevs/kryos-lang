@@ -248,8 +248,9 @@ fn msvc_command_line() {
 
     assert!(args[0].contains("link.exe"));
     assert!(args.iter().any(|a| a.starts_with("/OUT:")));
-    assert!(args.contains(&"main.o".to_string()));
-    assert!(args.contains(&"utils.o".to_string()));
+    // Object paths are absolute on MSVC (link.exe runs in its own directory).
+    assert!(args.iter().any(|a| a.ends_with("main.o")));
+    assert!(args.iter().any(|a| a.ends_with("utils.o")));
     assert!(args.iter().any(|a| a.starts_with("/LIBPATH:")));
     assert!(args.contains(&"m.lib".to_string()));
     assert!(args.contains(&"pthread.lib".to_string()));
@@ -453,8 +454,8 @@ fn stdlib_native_wins_when_both_present_msvc() {
     let cmd = build_command(&linker_path, &config);
     let args = command_to_args(&cmd);
 
-    assert!(!args.contains(&"libkryos_rt.a".to_string()));
-    assert!(args.contains(&"libkryos_stdlib_native.a".to_string()));
+    assert!(!args.iter().any(|a| a.ends_with("libkryos_rt.a")));
+    assert!(args.iter().any(|a| a.ends_with("libkryos_stdlib_native.a")));
 }
 
 // ─── find_system_linker ────────────────────────────────────────────
@@ -482,6 +483,39 @@ fn link_error_display_no_object_files() {
     let err = LinkError::NoObjectFiles;
     let msg = format!("{err}");
     assert!(msg.contains("no object files"));
+}
+
+// ─── link.exe current directory ────────────────────────────────────
+
+/// link.exe looks for a bare library name (`kernel32.lib`, `msvcrt.lib`) in
+/// its current directory first, so a library planted in the directory the
+/// user builds from replaced the system one (1.5.0 and 1.5.1). The link
+/// runs in link.exe's own directory, with every path of ours absolute.
+#[test]
+fn msvc_link_runs_outside_the_user_cwd_with_absolute_paths() {
+    let bin = std::env::temp_dir().join("kryos-msvc-bin");
+    let linker = bin.join("link.exe");
+    let config = LinkerConfig {
+        target: Target::from_triple("x86_64-pc-windows-msvc").unwrap(),
+        object_files: vec![PathBuf::from("main.obj")],
+        runtime_lib: Some(PathBuf::from("rt/kryos_rt.lib")),
+        output: PathBuf::from("out/hello.exe"),
+        extra_lib_dirs: vec![PathBuf::from("libs")],
+        ..LinkerConfig::default()
+    };
+    let cmd = build_command(&linker, &config);
+    assert_eq!(cmd.get_current_dir(), Some(bin.as_path()), "link.exe must not run in the user's cwd");
+    let args = command_to_args(&cmd);
+    let path_of = |needle: &str, prefix: &str| -> String {
+        args.iter()
+            .find(|a| a.starts_with(prefix) && a.replace('\\', "/").ends_with(needle))
+            .unwrap_or_else(|| panic!("no {prefix}..{needle} in {args:?}"))[prefix.len()..]
+            .to_string()
+    };
+    for (needle, prefix) in [("main.obj", ""), ("rt/kryos_rt.lib", ""), ("out/hello.exe", "/OUT:"), ("libs", "/LIBPATH:")] {
+        let p = path_of(needle, prefix);
+        assert!(std::path::Path::new(&p).is_absolute(), "{needle} passed relative: {p}");
+    }
 }
 
 #[test]

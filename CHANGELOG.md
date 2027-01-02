@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Windows MSVC: a library planted in the directory you build from
+  (`kernel32.lib`, `msvcrt.lib`, `ucrt.lib`, `ws2_32.lib`, ...) was linked
+  in place of the system one, because link.exe looks in its current
+  directory first (1.5.0 and 1.5.1). link.exe now runs in its own
+  directory and every path Kryos passes it is absolute
+  (`tests/link_cwd_gate.sh`).
 - Build cache entries are authenticated with a per-user key kept outside
   the cache directory (`KRYOS_CACHE_KEY_FILE` overrides its path). An entry
   with a bad tag is a miss and is deleted, so a writable cache directory no
@@ -55,6 +61,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- The numbering of a closure's capture boxes depended on HashSet order,
+  so two compiles of one program could give different MIR (a warm
+  `CompileSession` compile differed from a cold one).
 - A call through an `any` value charged its function's capability row
   nothing. It is now charged `unknown`, like a `dyn` call.
 - The LLVM backend emitted generated helpers (vtable and closure thunks,

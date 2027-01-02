@@ -1,4 +1,4 @@
-//! Linker invocation — constructs and runs system linker commands to produce
+//! Linker invocation - constructs and runs system linker commands to produce
 //! final executables, shared libraries, or WASM binaries.
 
 use std::fmt;
@@ -29,9 +29,9 @@ pub struct LinkerConfig {
     ///
     /// NOTE: `kryos-stdlib-native` is built as a `staticlib` that depends on
     /// `kryos-rt` (also a `staticlib`), so cargo bundles a full copy of
-    /// every `kryos-rt` compiled object — including all of its
+    /// every `kryos-rt` compiled object - including all of its
     /// `#[no_mangle] extern "C"` runtime symbols (`kryos_coop_*`,
-    /// `kryos_sleep`, `kryos_array_*`, ...) — directly into
+    /// `kryos_sleep`, `kryos_array_*`, ...) - directly into
     /// `libkryos_stdlib_native.a` / `kryos_stdlib_native.lib`. That makes
     /// `stdlib_native` a strict superset of `runtime_lib`'s public C ABI.
     /// See `push_runtime_libs` below: when both are present, only
@@ -59,7 +59,7 @@ pub struct LinkerConfig {
     pub lto: bool,
     /// Emit/preserve debug info at link time (passes `-g` to the link
     /// driver). Required when the per-object clang invocation embedded
-    /// DWARF and LTO is enabled — otherwise the link step would strip
+    /// DWARF and LTO is enabled - otherwise the link step would strip
     /// our `!llvm.dbg.cu` compile unit during cross-module merge.
     pub debug_info: bool,
     /// Windows MSVC only: link the static C runtime (/MT: libcmt,
@@ -148,7 +148,7 @@ pub fn link(config: &LinkerConfig) -> Result<(), LinkError> {
     //
     // The clang-driver path is Unix-only: it builds a Unix-style command line
     // (`-o`, `-l`, `-L`). On Windows/MSVC the link command is MSVC-syntax
-    // (`/OUT:`, `/LIBPATH:`, `kernel32.lib`), which clang cannot parse — and
+    // (`/OUT:`, `/LIBPATH:`, `kernel32.lib`), which clang cannot parse - and
     // anyway link.exe has its own LTO via `/LTCG` on native COFF objects, so
     // codegen does not emit bitcode-bearing objects when targeting MSVC.
     // For Windows/MSVC always go straight to `find_system_linker` (link.exe).
@@ -193,7 +193,16 @@ pub fn build_command(linker_path: &Path, config: &LinkerConfig) -> Command {
     let mut cmd = Command::new(linker_path);
 
     match (config.target.os, config.target.env) {
-        (Os::Windows, Env::Msvc) => build_msvc_command(&mut cmd, config),
+        (Os::Windows, Env::Msvc) => {
+            // link.exe looks for a bare library name (`kernel32.lib`) in its
+            // current directory before /LIBPATH and %LIB%, so a library
+            // planted where the user builds would replace the system one.
+            // Run it in its own directory; every path of ours is absolute.
+            if let Some(dir) = linker_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                cmd.current_dir(dir);
+            }
+            build_msvc_command(&mut cmd, config)
+        }
         _ if config.target.is_wasm() => build_wasm_command(&mut cmd, config),
         _ => build_unix_command(&mut cmd, config),
     }
@@ -218,11 +227,20 @@ pub fn build_command(linker_path: &Path, config: &LinkerConfig) -> Command {
 /// present (it also satisfies every symbol `runtime_lib` would have
 /// provided), falling back to `runtime_lib` alone otherwise.
 fn push_runtime_libs(cmd: &mut Command, config: &LinkerConfig) {
-    if let Some(ref stdlib) = config.stdlib_native {
-        cmd.arg(stdlib);
-    } else if let Some(ref rt) = config.runtime_lib {
-        cmd.arg(rt);
+    if let Some(lib) = runtime_lib_arg(config) {
+        cmd.arg(lib);
     }
+}
+
+/// The one runtime library `push_runtime_libs` links.
+fn runtime_lib_arg(config: &LinkerConfig) -> Option<&PathBuf> {
+    config.stdlib_native.as_ref().or(config.runtime_lib.as_ref())
+}
+
+/// `p` against the current directory, so it names the same file when the
+/// linker runs elsewhere (see `build_command`).
+fn absolute(p: &Path) -> PathBuf {
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 /// Build a command line for Unix-like linkers (cc, gcc, clang).
@@ -281,7 +299,7 @@ fn build_unix_command(cmd: &mut Command, config: &LinkerConfig) {
 
 /// Build a command line for MSVC's link.exe.
 fn build_msvc_command(cmd: &mut Command, config: &LinkerConfig) {
-    cmd.arg(format!("/OUT:{}", config.output.display()));
+    cmd.arg(format!("/OUT:{}", absolute(&config.output).display()));
     cmd.arg("/NOLOGO");
 
     match config.link_type {
@@ -328,11 +346,13 @@ fn build_msvc_command(cmd: &mut Command, config: &LinkerConfig) {
 
     // Object files
     for obj in &config.object_files {
-        cmd.arg(obj);
+        cmd.arg(absolute(obj));
     }
 
-    // Runtime and stdlib libraries
-    push_runtime_libs(cmd, config);
+    // Runtime and stdlib libraries, absolute (link.exe runs in its own dir).
+    if let Some(lib) = runtime_lib_arg(config) {
+        cmd.arg(absolute(lib));
+    }
 
     // Add MSVC CRT and Windows SDK library paths.
     //
@@ -340,7 +360,7 @@ fn build_msvc_command(cmd: &mut Command, config: &LinkerConfig) {
     // running `vcvars64.bat` or the `ilammy/msvc-dev-cmd` GitHub Action),
     // the `LIB` env var already contains every required path. `link.exe`
     // reads `%LIB%` automatically when invoked, so we don't need to pass
-    // /LIBPATH at all in that case — doing so risks /LIBPATH ordering bugs
+    // /LIBPATH at all in that case - doing so risks /LIBPATH ordering bugs
     // between an SDK we found and an SDK the dev-prompt expects. Only fall
     // back to filesystem probing when `LIB` is empty.
     let lib_env_set = std::env::var_os("LIB")
@@ -378,7 +398,7 @@ fn build_msvc_command(cmd: &mut Command, config: &LinkerConfig) {
 
     // Extra library search directories
     for dir in &config.extra_lib_dirs {
-        cmd.arg(format!("/LIBPATH:{}", dir.display()));
+        cmd.arg(format!("/LIBPATH:{}", absolute(dir).display()));
     }
 
     // Extra libraries

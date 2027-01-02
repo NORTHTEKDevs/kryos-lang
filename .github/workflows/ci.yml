@@ -1062,6 +1062,15 @@ jobs:
           CRT_STATIC_PREBUILT: "1"
         run: bash tests/crt_static_gate.sh
 
+      - name: link.exe current-directory gate -- Windows
+        # A garbage kernel32.lib / msvcrt.lib / ... planted in the build's
+        # cwd must be ignored (link.exe runs in its own directory).
+        shell: bash
+        env:
+          KRYOS_BIN: ${{ github.workspace }}/compiler/target/release/kryos.exe
+          KRYOS_STDLIB_DIR: ${{ github.workspace }}/compiler/stdlib
+        run: bash tests/link_cwd_gate.sh
+
       - name: REPL capability gate -- Windows
         shell: bash
         env:
