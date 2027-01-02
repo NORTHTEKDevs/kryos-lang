@@ -22,6 +22,9 @@ strip() { sed 's/\x1b\[[0-9;]*m//g'; }
 fail=0
 bad() { echo "  FAIL: $*"; fail=1; }
 
+# The import reader itself: both import directories, delay-load included.
+"$PY" -I tests/pe_imports_test.py > "$TMP/pe_test.log" 2>&1 || { bad "tests/pe_imports_test.py"; cat "$TMP/pe_test.log"; }
+
 LIBS="compiler/target/crt-static/x86_64-pc-windows-msvc/release"
 if [ "${CRT_STATIC_PREBUILT:-0}" != 1 ]; then
     (cd compiler && CARGO_TARGET_DIR=target/crt-static RUSTFLAGS="-C target-feature=+crt-static" \
@@ -45,7 +48,7 @@ for prog in $progs; do
         fi
         got="$("$exe" 2>&1)"
         [ "$got" = "$want" ] || { bad "$name [$leg] static exe printed something else:"; printf '%s\n' "$got" | head -4; }
-        if imports="$("$PY" tests/pe_imports.py "$exe" --no-crt 2> "$TMP/crt.err")"; then
+        if imports="$("$PY" tests/pe_imports.py "$exe" --no-crt --no-delay 2> "$TMP/crt.err")"; then
             echo "  ok   $name [$leg] imports: $(printf '%s' "$imports" | tr '\n' ' ')"
         else
             bad "$name [$leg] $(cat "$TMP/crt.err")"
