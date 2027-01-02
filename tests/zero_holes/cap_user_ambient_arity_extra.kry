@@ -1,0 +1,8 @@
+// expect-check: E0506
+// 1.5.1 carryover: a scalar-only ambient native (USER_EXTERN_AMBIENT_NATIVES)
+// declared with a parameter list the runtime does not take is not the vetted
+// native any more: a user declaration's arity must match, or the call needs ffi.
+extern {
+    fn kryos_time_now_millis(a: i64, b: i64) -> i64
+}
+fn main() { println(kryos_time_now_millis(4096, 8)) }

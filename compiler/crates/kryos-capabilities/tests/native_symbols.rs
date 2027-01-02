@@ -331,3 +331,28 @@ fn spot_checks_of_the_classes_the_repros_use() {
         assert_eq!(required_capability_for_native_symbol(sym), want, "kryos_{sym}");
     }
 }
+
+/// The parameter count of `extern "C" fn NAME(..)` in the runtime source.
+fn runtime_arity(sym: &str) -> Option<usize> {
+    let needle = format!("extern \"C\" fn {sym}(");
+    for f in runtime_exports().values() {
+        let src = fs::read_to_string(f).expect("read runtime source");
+        if let Some(pos) = src.find(&needle) {
+            let params = &src[pos + needle.len()..];
+            let params = &params[..params.find(')').expect("closing paren")];
+            return Some(params.split(',').filter(|p| !p.trim().is_empty()).count());
+        }
+    }
+    None
+}
+
+/// 1.5.1 carryover: a user may declare a scalar-only ambient native with no
+/// capability only at the arity the runtime takes, so the table's counts
+/// must be the runtime's.
+#[test]
+fn user_ambient_native_arities_match_the_runtime() {
+    for &(name, arity) in kryos_capabilities::native_symbols::USER_EXTERN_AMBIENT_NATIVES {
+        let sym = format!("kryos_{name}");
+        assert_eq!(runtime_arity(&sym), Some(arity), "{sym}: the table's arity is not the runtime's");
+    }
+}

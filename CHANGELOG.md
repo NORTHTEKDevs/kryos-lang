@@ -14,6 +14,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   directory first (1.5.0 and 1.5.1). link.exe now runs in its own
   directory and every path Kryos passes it is absolute
   (`tests/link_cwd_gate.sh`).
+- A scalar-only runtime native a user module may declare with no
+  capability (`kryos_time_now_millis`, the `kryos_budget_*` counters, the
+  ARC allocators, `kryos_process_argc`) is exempt only when declared with
+  the parameter count the runtime takes; any other count needs `ffi`
+  (`E0506`).
 - Build cache entries are authenticated with a per-user key kept outside
   the cache directory (`KRYOS_CACHE_KEY_FILE` overrides its path). An entry
   with a bad tag is a miss and is deleted, so a writable cache directory no

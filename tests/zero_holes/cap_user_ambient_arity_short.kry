@@ -1,0 +1,7 @@
+// expect-check: E0506
+// 1.5.1 carryover: declared with FEWER parameters than the runtime takes, the
+// native reads whatever sits in the argument registers: needs ffi.
+extern {
+    fn kryos_arc_alloc_i64() -> i64
+}
+fn main() { println(kryos_arc_alloc_i64()) }

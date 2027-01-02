@@ -1,0 +1,13 @@
+// expect-out: 1
+// 1.5.1 carryover: the vetted arity of a scalar-only ambient native stays
+// callable with no capability.
+extern {
+    fn kryos_budget_active() -> i64
+    fn kryos_budget_push(tokens: i64, calls: i64) -> i64
+    fn kryos_budget_pop_to(depth: i64)
+}
+fn main() {
+    let d = kryos_budget_push(100, 5)
+    println(kryos_budget_active())
+    kryos_budget_pop_to(d)
+}

@@ -1687,9 +1687,10 @@ struct CapabilityChecker {
     /// The extern-declared functions whose declared signature names a raw
     /// pointer type (`*T` / `*mut T`) anywhere (G4-V1).
     pointer_externs: std::collections::HashSet<String>,
-    /// The extern-declared functions that take at least one parameter (SEC-1:
-    /// a native with no parameter receives no caller-supplied address).
-    externs_with_params: std::collections::HashSet<String>,
+    /// The parameter count each extern-declared function is declared with
+    /// (SEC-1: a native with no parameter receives no caller-supplied address;
+    /// a scalar-only ambient native must be declared with its runtime arity).
+    extern_arity: std::collections::HashMap<String, usize>,
     /// Names bound as LOCALS (params + let/for/match/catch bindings) in the
     /// function currently being checked. A value-position identifier in this
     /// set is a local variable, NOT a function reference, so it must not be
@@ -2009,7 +2010,7 @@ impl CapabilityChecker {
             file_ceilings: HashMap::new(),
             extern_fns: std::collections::HashSet::new(),
             pointer_externs: std::collections::HashSet::new(),
-            externs_with_params: std::collections::HashSet::new(),
+            extern_arity: std::collections::HashMap::new(),
             current_locals: std::collections::HashSet::new(),
             defined_fns: std::collections::HashSet::new(),
             declared_type_names: std::collections::HashSet::new(),
@@ -2628,7 +2629,7 @@ impl CapabilityChecker {
         match name.strip_prefix("kryos_") {
             Some(stripped)
                 if self.extern_fns.contains(name)
-                    && !self.externs_with_params.contains(name)
+                    && self.extern_arity.get(name) == Some(&0)
                     && ZERO_ARG_AUTHORITY_NATIVES.contains(&stripped) =>
             {
                 false
@@ -2672,9 +2673,12 @@ impl CapabilityChecker {
                 // mutex/channel handle reads or writes arbitrary memory, and a
                 // kept `regex_check_text` token outlives the string it checked.
                 // The ARC allocators dereference no caller-supplied address and
-                // stay ambient (pinned by tests/inferred_soundness.sh).
+                // stay ambient (pinned by tests/inferred_soundness.sh), but only
+                // declared with the parameter count the runtime takes.
                 None if crate::model::raw_memory_gated()
-                    && !crate::native_symbols::USER_EXTERN_AMBIENT_NATIVES.contains(&stripped) =>
+                    && !crate::native_symbols::USER_EXTERN_AMBIENT_NATIVES
+                        .iter()
+                        .any(|&(n, arity)| n == stripped && self.extern_arity.get(name) == Some(&arity)) =>
                 {
                     Some(Capability::Ffi)
                 }
@@ -2742,8 +2746,11 @@ impl CapabilityChecker {
                         } = item
                         {
                             self.extern_fns.insert(name.clone());
-                            if !params.is_empty() {
-                                self.externs_with_params.insert(name.clone());
+                            // Two declarations with different counts match no
+                            // vetted arity (fail closed).
+                            let arity = self.extern_arity.entry(name.clone()).or_insert(params.len());
+                            if *arity != params.len() {
+                                *arity = usize::MAX;
                             }
                             if params.iter().any(|p| p.ty.as_ref().is_some_and(type_expr_has_pointer))
                                 || ret_ty.as_ref().is_some_and(type_expr_has_pointer)

@@ -302,12 +302,17 @@ pub const CAPABILITY_NATIVES: &[(&str, Capability)] = &[
 /// ecosystem packages hand-declare, the clock and argc. Every other ambient
 /// native takes a runtime handle, and from user code that handle is any
 /// integer, so a user `extern` of one needs `ffi`.
-pub const USER_EXTERN_AMBIENT_NATIVES: &[&str] = &[
-    "arc_alloc", "arc_alloc_i64",
-    "budget_push", "budget_push_usd", "budget_pop_to", "budget_active", "budget_try_call",
-    "budget_charge_tokens", "budget_remaining_tokens", "budget_remaining_calls",
-    "budget_charge_usd_micros", "budget_remaining_usd_micros",
-    "time_now_millis", "time_steady_millis", "process_argc",
+///
+/// Each name carries the parameter count the runtime takes: a user
+/// declaration with another count is not this native any more (fewer
+/// parameters hand it whatever sits in the argument registers) and needs
+/// `ffi` (1.5.1 carryover; `tests/native_symbols.rs` pins the counts).
+pub const USER_EXTERN_AMBIENT_NATIVES: &[(&str, usize)] = &[
+    ("arc_alloc", 2), ("arc_alloc_i64", 1),
+    ("budget_push", 2), ("budget_push_usd", 3), ("budget_pop_to", 1), ("budget_active", 0),
+    ("budget_try_call", 0), ("budget_charge_tokens", 1), ("budget_remaining_tokens", 0),
+    ("budget_remaining_calls", 0), ("budget_charge_usd_micros", 1), ("budget_remaining_usd_micros", 0),
+    ("time_now_millis", 0), ("time_steady_millis", 0), ("process_argc", 0),
 ];
 
 pub const AMBIENT_NATIVES: &[&str] = &[
