@@ -174,6 +174,7 @@ pub const CAPABILITY_NATIVES: &[(&str, Capability)] = &[
     ("sha512", Capability::Crypto),
     ("sha512_ks", Capability::Crypto),
     // ffi: dlopen/dlsym/dlcall*, malloc/free, raw read/write, cstr (std::ffi's natives)
+    ("ffi_calln", Capability::Ffi),
     ("ffi_cstr", Capability::Ffi),
     ("ffi_dlcall0", Capability::Ffi),
     ("ffi_dlcall1", Capability::Ffi),
@@ -218,6 +219,8 @@ pub const CAPABILITY_NATIVES: &[(&str, Capability)] = &[
     ("ffi_write_i32", Capability::Ffi),
     ("ffi_write_i64", Capability::Ffi),
     ("ffi_write_i8", Capability::Ffi),
+    // 1.5.1: raw memmove between two caller-supplied addresses
+    ("mem_copy", Capability::Ffi),
     // fs: file_open is mode dependent (0 read, 1 write+truncate, 2 append, 3 durable append); the table says the strictest, a literal mode 0 at the call site narrows it to fs:read
     ("file_open", Capability::FsWrite),
     // net (postgres wire, websocket framing: coarse net, as the builtin table has them)
@@ -239,6 +242,7 @@ pub const CAPABILITY_NATIVES: &[(&str, Capability)] = &[
     ("ws_read_frame_ks", Capability::Net),
     ("ws_unmask_ks", Capability::Net),
     // net:tcp
+    ("net_resolve", Capability::NetTcp),
     ("poll_readable", Capability::NetTcp),
     ("socket_close", Capability::NetTcp),
     ("socket_close_ks", Capability::NetTcp),
@@ -246,9 +250,11 @@ pub const CAPABILITY_NATIVES: &[(&str, Capability)] = &[
     ("tcp_bind", Capability::NetTcp),
     ("tcp_bind_ks", Capability::NetTcp),
     ("tcp_connect", Capability::NetTcp),
+    ("tcp_connect_addr", Capability::NetTcp),
     ("tcp_connect_ks", Capability::NetTcp),
     ("tcp_recv", Capability::NetTcp),
     ("tcp_recv_ks", Capability::NetTcp),
+    ("tcp_recv_within", Capability::NetTcp),
     ("tcp_send", Capability::NetTcp),
     ("tcp_send_ks", Capability::NetTcp),
     ("tcp_set_nonblocking", Capability::NetTcp),
@@ -301,7 +307,7 @@ pub const USER_EXTERN_AMBIENT_NATIVES: &[&str] = &[
     "budget_push", "budget_push_usd", "budget_pop_to", "budget_active", "budget_try_call",
     "budget_charge_tokens", "budget_remaining_tokens", "budget_remaining_calls",
     "budget_charge_usd_micros", "budget_remaining_usd_micros",
-    "time_now_millis", "process_argc",
+    "time_now_millis", "time_steady_millis", "process_argc",
 ];
 
 pub const AMBIENT_NATIVES: &[&str] = &[
@@ -416,6 +422,7 @@ pub const AMBIENT_NATIVES: &[&str] = &[
     "builtin_time_now", "sleep", "sleep_ms", "time_day_utc", "time_format_rfc3339_utc",
     "time_from_ymdhms_utc", "time_hour_utc", "time_minute_utc", "time_month_utc",
     "time_now_millis", "time_now_nanos", "time_now_secs", "time_second_utc", "time_sleep_millis",
+    "time_steady_millis",
     "time_weekday_utc", "time_year_utc",
 ];
 

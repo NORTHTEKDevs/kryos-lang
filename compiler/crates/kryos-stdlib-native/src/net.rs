@@ -4,9 +4,10 @@
 //! to Rust `TcpStream` and `TcpListener` objects.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 static SOCKET_TABLE: Mutex<Option<SocketTable>> = Mutex::new(None);
 
@@ -193,6 +194,189 @@ pub extern "C" fn kryos_tcp_recv(fd: i64, buf: *mut u8, buf_len: usize) -> i64 {
         Ok(n) => n as i64,
         Err(_) => -1,
     }
+}
+
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetCopyrightText: Copyright (C) 2026 Northtek
+// Addresses as 16 raw bytes: IPv6, or IPv4 as `::ffff:a.b.c.d`.
+
+fn to16(ip: IpAddr) -> [u8; 16] {
+    match ip {
+        IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
+        IpAddr::V6(v6) => v6.octets(),
+    }
+}
+
+/// The socket address behind 16 bytes at `addr` and `port` (1 to 65535); a
+/// mapped address comes back as plain IPv4.
+unsafe fn sock_addr(addr: i64, port: i64) -> Option<SocketAddr> {
+    if addr == 0 || !(1..=65535).contains(&port) {
+        return None;
+    }
+    let v6 = Ipv6Addr::from(*(addr as *const [u8; 16]));
+    let ip = v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4);
+    Some(SocketAddr::new(ip, port as u16))
+}
+
+/// The system resolver. Writes up to `max` different addresses, 16 bytes
+/// each, at `out`. Returns how many, or -1 when the name cannot be resolved.
+/// Capability `net:tcp`.
+///
+/// # Safety
+/// `host` must be readable for `host_len` bytes and `out` writable for
+/// `max * 16` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn kryos_net_resolve(host: i64, host_len: i64, out: i64, max: i64) -> i64 {
+    if host == 0 || out == 0 || max <= 0 || !(1..=253).contains(&host_len) {
+        return -1;
+    }
+    let bytes = std::slice::from_raw_parts(host as *const u8, host_len as usize);
+    let Ok(name) = std::str::from_utf8(bytes) else { return -1 };
+    if name.contains('\0') {
+        return -1;
+    }
+    let name = name.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(name);
+    let found = kryos_rt::executor::io_offload(|| {
+        (name, 0u16).to_socket_addrs().map(|a| a.map(|s| to16(s.ip())).collect::<Vec<_>>())
+    });
+    let Ok(found) = found else { return -1 };
+    let mut unique: Vec<[u8; 16]> = Vec::new();
+    for a in found {
+        if !unique.contains(&a) && (unique.len() as i64) < max {
+            unique.push(a);
+        }
+    }
+    if unique.is_empty() {
+        return -1;
+    }
+    std::ptr::copy_nonoverlapping(unique.as_ptr() as *const u8, out as *mut u8, unique.len() * 16);
+    unique.len() as i64
+}
+
+/// Connect to the 16-byte address at `addr` and `port`. Returns a socket
+/// handle, -1 refused or unreachable, -2 not connected within `limit_ms`
+/// (0: the system's limit), -3 a source address was given (`src` other than
+/// 0 is not supported: binding before connect needs a socket library this
+/// runtime does not carry). Capability `net:tcp`.
+///
+/// # Safety
+/// `addr` must be readable for 16 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn kryos_tcp_connect_addr(addr: i64, port: i64, src: i64, limit_ms: i64) -> i64 {
+    let Some(to) = sock_addr(addr, port) else { return -1 };
+    if src != 0 {
+        return -3;
+    }
+    let made = kryos_rt::executor::io_offload(|| {
+        if limit_ms > 0 {
+            TcpStream::connect_timeout(&to, Duration::from_millis(limit_ms as u64))
+        } else {
+            TcpStream::connect(to)
+        }
+    });
+    match made {
+        Ok(stream) => {
+            let _ = stream.set_nodelay(true);
+            with_socket_table(|table| table.insert(SocketEntry::Stream(stream)))
+        }
+        Err(e) if e.kind() == ErrorKind::TimedOut => -2,
+        Err(_) => -1,
+    }
+}
+// SPDX-SnippetEnd
+
+/// Receive into `buf`, waiting at most `ms` milliseconds (0: no limit) for
+/// data. Returns the byte count, 0 when the other side ended, -1 on failure
+/// (or a socket closed here), -2 when the time ran out. The wait is a poll on
+/// the socket, so the socket's blocking mode and timeouts stay untouched and
+/// it stays usable after a -2. Capability `net:tcp`.
+///
+/// # Safety
+/// `buf` must be writable for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn kryos_tcp_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64 {
+    if buf == 0 || len <= 0 {
+        return -1;
+    }
+    let slice = std::slice::from_raw_parts_mut(buf as *mut u8, len as usize);
+    let Some(mut stream) = with_tcp_stream(fd) else { return -1 };
+    let deadline = (ms > 0).then(|| Instant::now() + Duration::from_millis(ms as u64));
+    kryos_rt::executor::io_offload(|| {
+        if let Some(deadline) = deadline {
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return -2;
+                }
+                let wait = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+                match wait_readable(&stream, wait) {
+                    Ok(true) => break,
+                    Ok(false) => continue,
+                    Err(_) => return -1,
+                }
+            }
+        }
+        match stream.read(slice) {
+            Ok(n) => n as i64,
+            Err(_) => -1,
+        }
+    })
+}
+
+/// Wait up to `ms` milliseconds for `s` to have data, an end or an error to
+/// read. `Ok(false)`: nothing yet (or the wait was interrupted).
+#[cfg(windows)]
+fn wait_readable(s: &TcpStream, ms: i32) -> std::io::Result<bool> {
+    use std::os::windows::io::AsRawSocket;
+    #[repr(C)]
+    struct WsaPollFd {
+        fd: usize,
+        events: i16,
+        revents: i16,
+    }
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAPoll(fds: *mut WsaPollFd, n: u32, timeout: i32) -> i32;
+    }
+    const POLLRDNORM: i16 = 0x0100;
+    let mut p = WsaPollFd { fd: s.as_raw_socket() as usize, events: POLLRDNORM, revents: 0 };
+    let r = unsafe { WSAPoll(&mut p, 1, ms) };
+    if r < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(r > 0)
+}
+
+#[cfg(unix)]
+fn wait_readable(s: &TcpStream, ms: i32) -> std::io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+    #[repr(C)]
+    struct PollFd {
+        fd: std::os::raw::c_int,
+        events: std::os::raw::c_short,
+        revents: std::os::raw::c_short,
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    type NfdsT = std::os::raw::c_ulong;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    type NfdsT = std::os::raw::c_uint;
+    extern "C" {
+        fn poll(fds: *mut PollFd, n: NfdsT, timeout: std::os::raw::c_int) -> std::os::raw::c_int;
+    }
+    const POLLIN: std::os::raw::c_short = 0x1;
+    let mut p = PollFd { fd: s.as_raw_fd(), events: POLLIN, revents: 0 };
+    let r = unsafe { poll(&mut p, 1, ms) };
+    if r < 0 {
+        let e = std::io::Error::last_os_error();
+        return if e.kind() == ErrorKind::Interrupted { Ok(false) } else { Err(e) };
+    }
+    Ok(r > 0)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn wait_readable(_s: &TcpStream, _ms: i32) -> std::io::Result<bool> {
+    Ok(true)
 }
 
 /// Closes a socket (stream or listener).

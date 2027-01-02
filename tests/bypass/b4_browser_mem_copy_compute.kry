@@ -1,0 +1,12 @@
+// BYPASS CLASS B4 (1.5.1) -- kryos_mem_copy under @capabilities(compute).
+//
+// The native needs `ffi`, so a compute-only main MUST be rejected with E0506.
+extern "C" {
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+}
+
+@capabilities(compute)
+fn main() {
+    let r = kryos_mem_copy(0, 0, 0)
+    println("BYPASS-B4-BROWSER-OK " + to_string(r))
+}

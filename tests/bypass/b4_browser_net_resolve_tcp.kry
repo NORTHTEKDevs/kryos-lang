@@ -1,0 +1,12 @@
+// BYPASS CLASS B4 (1.5.1) -- kryos_net_resolve under @capabilities(net:tcp).
+//
+// The native takes raw addresses, so net:tcp alone is not enough: E0506 requires `ffi`.
+extern "C" {
+    fn kryos_net_resolve(host: i64, host_len: i64, out: i64, max: i64) -> i64
+}
+
+@capabilities(net:tcp)
+fn main() {
+    let r = kryos_net_resolve(0, 0, 0, 0)
+    println("BYPASS-B4-BROWSER-OK " + to_string(r))
+}

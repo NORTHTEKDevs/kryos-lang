@@ -1210,6 +1210,10 @@ impl JitCompiler {
             "kryos_time_sleep_millis",
             kryos_stdlib_native::datetime::kryos_time_sleep_millis as *const u8,
         );
+        jit_builder.symbol(
+            "kryos_time_steady_millis",
+            kryos_stdlib_native::datetime::kryos_time_steady_millis as *const u8,
+        );
 
         // Runtime: f64<->i64 bit reinterpretation (stdlib value transport)
         jit_builder.symbol(
@@ -1555,6 +1559,12 @@ impl JitCompiler {
         jit_builder.symbol("kryos_ffi_dlcallv5", kffi::kryos_ffi_dlcallv5 as *const u8);
         jit_builder.symbol("kryos_ffi_dlcallv6", kffi::kryos_ffi_dlcallv6 as *const u8);
         jit_builder.symbol("kryos_ffi_dlcallv7", kffi::kryos_ffi_dlcallv7 as *const u8);
+        // 1.5.1 browser natives (ffi / net:tcp, see native_symbols.rs)
+        jit_builder.symbol("kryos_ffi_calln", kffi::kryos_ffi_calln as *const u8);
+        jit_builder.symbol("kryos_mem_copy", kryos_stdlib_native::mem::kryos_mem_copy as *const u8);
+        jit_builder.symbol("kryos_net_resolve", kryos_stdlib_native::net::kryos_net_resolve as *const u8);
+        jit_builder.symbol("kryos_tcp_connect_addr", kryos_stdlib_native::net::kryos_tcp_connect_addr as *const u8);
+        jit_builder.symbol("kryos_tcp_recv_within", kryos_stdlib_native::net::kryos_tcp_recv_within as *const u8);
         jit_builder.symbol("kryos_ffi_dlcallv_4f", kffi::kryos_ffi_dlcallv_4f as *const u8);
         jit_builder.symbol("kryos_ffi_dlcallv_4f32", kffi::kryos_ffi_dlcallv_4f32 as *const u8);
         jit_builder.symbol("kryos_ffi_dlcallv_3f32", kffi::kryos_ffi_dlcallv_3f32 as *const u8);
