@@ -34,6 +34,16 @@ pub extern "C" fn kryos_time_now_nanos() -> i64 {
     }
 }
 
+/// Milliseconds on a clock that only moves forward, for limits and intervals:
+/// unlike `kryos_time_now_millis` it does not jump when the system clock is
+/// set. It starts at 1,000,000,000 so that 0 can stand for "never". Ambient:
+/// it reads a clock and grants no file, network or ffi authority.
+#[no_mangle]
+pub extern "C" fn kryos_time_steady_millis() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    1_000_000_000 + START.get_or_init(std::time::Instant::now).elapsed().as_millis() as i64
+}
+
 /// Sleep the current thread for `millis` milliseconds.
 #[no_mangle]
 pub extern "C" fn kryos_time_sleep_millis(millis: i64) {

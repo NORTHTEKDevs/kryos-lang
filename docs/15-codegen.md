@@ -676,3 +676,25 @@ kryos build hello.kry --verbose
 ```
 [kryos] runtime lib: /path/to/libkryos_rt.a
 ```
+
+### Static C runtime (`KRYOS_CRT`, Windows MSVC)
+
+By default a Windows program links the DLL C runtime and imports
+`VCRUNTIME140.dll` and the `api-ms-win-crt-*` DLLs, which come with the
+Visual C++ package. With `KRYOS_CRT=static` it links the static runtime
+(`libcmt`, `libvcruntime`, `libucrt`) and `+crt-static` builds of the
+runtime libraries, and imports only system DLLs. Those libraries are looked
+up only in `<compiler_dir>/../lib/crt-static/`, `<compiler_dir>/crt-static/`
+and, for development, `target/crt-static/x86_64-pc-windows-msvc/release/`
+(build them with `CARGO_TARGET_DIR=target/crt-static RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target x86_64-pc-windows-msvc -p kryos-rt -p kryos-stdlib-native`).
+`dynamic`, empty or unset is the DLL runtime; any other value, `static` on
+another target, or missing static libraries stop the build with an error.
+`tests/crt_static_gate.sh` reads the import table of static-linked programs.
+
+### Stopping after the checks (`KRYOS_CHECK=1`)
+
+`KRYOS_CHECK=1 kryos build` runs the front-end checks `build` runs (types,
+capabilities, the MIR ownership verifier), prints `checked` and stops before
+machine code and linking, so errors only code generation or the linker report
+(such as a construct the wasm backend refuses) are not reached. `0` or unset builds as usual; any other value is an
+error.

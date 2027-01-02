@@ -1,0 +1,63 @@
+// 1.5.1: the six natives kryos-browser declares, called the way it calls them
+// (net.kry / raw.kry / sock.kry / jzone.kry), on every native backend.
+// kryos_time_steady_millis is ambient; the rest need ffi, the net ones also
+// net:tcp (tests/browser_natives_gate.sh pins the refusals).
+// expect-out: steady ok | calln refused 0 0 | copied 1234567 | resolved 1 255 255 127 0 0 1 | bad resolve -1 -1 | src -3 port -1 | connected | waited -2 | got 2 104 105 | ended 0 | unknown fd -1
+extern "C" {
+    fn kryos_ffi_calln(f: i64, argv: i64, argc: i64) -> i64
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+    fn kryos_net_resolve(host: i64, host_len: i64, out: i64, max: i64) -> i64
+    fn kryos_tcp_connect_addr(addr: i64, port: i64, src: i64, limit_ms: i64) -> i64
+    fn kryos_tcp_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64
+    fn kryos_time_steady_millis() -> i64
+}
+
+@capabilities(ffi, net:tcp)
+fn main() {
+    let t0 = kryos_time_steady_millis()
+    let t1 = kryos_time_steady_millis()
+    println(if t0 >= 1000000000 && t1 >= t0 { "steady ok" } else { "steady bad" })
+
+    println("calln refused " + to_string(kryos_ffi_calln(0, 0, 0)) + " " + to_string(kryos_ffi_calln(1, 0, 17)))
+
+    let a = alloc(16)
+    let b = alloc(16)
+    ptr_write_i64(a, 0, 1234567)
+    let n = kryos_mem_copy(b, a, 8)
+    if n == 8 { println("copied " + to_string(ptr_read_i64(b, 0))) }
+
+    let host = "127.0.0.1"
+    let out = alloc(64)
+    let got = kryos_net_resolve(str_to_ptr(host), len(host), out, 4)
+    let mut bytes = ""
+    let mut i = 10
+    while i < 16 {
+        bytes = bytes + " " + to_string(ptr_byte_at(out, i) & 255)
+        i = i + 1
+    }
+    println("resolved " + to_string(got) + bytes)
+    let bad = "nothing.invalid"
+    println("bad resolve " + to_string(kryos_net_resolve(str_to_ptr(bad), len(bad), out, 4)) + " " + to_string(kryos_net_resolve(0, 3, out, 4)))
+
+    println("src " + to_string(kryos_tcp_connect_addr(out, 80, 1, 100)) + " port " + to_string(kryos_tcp_connect_addr(out, 0, 0, 100)))
+
+    let mut port = 47151
+    let mut lfd = tcp_listen("127.0.0.1", port)
+    while lfd < 0 && port < 47190 {
+        port = port + 1
+        lfd = tcp_listen("127.0.0.1", port)
+    }
+    let cfd = kryos_tcp_connect_addr(out, port, 0, 5000)
+    if cfd >= 0 { println("connected") }
+    let sfd = tcp_accept(lfd)
+    let buf = alloc(16)
+    println("waited " + to_string(kryos_tcp_recv_within(cfd, buf, 16, 100)))
+    tcp_send(sfd, "hi")
+    let r = kryos_tcp_recv_within(cfd, buf, 16, 5000)
+    println("got " + to_string(r) + " " + to_string(ptr_byte_at(buf, 0) & 255) + " " + to_string(ptr_byte_at(buf, 1) & 255))
+    tcp_close(sfd)
+    println("ended " + to_string(kryos_tcp_recv_within(cfd, buf, 16, 5000)))
+    tcp_close(cfd)
+    tcp_close(lfd)
+    println("unknown fd " + to_string(kryos_tcp_recv_within(cfd, buf, 16, 10)))
+}

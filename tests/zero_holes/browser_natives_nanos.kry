@@ -1,0 +1,13 @@
+// 1.5.1: kryos-browser (raw.kry) declares kryos_time_now_nanos itself; it
+// must link on every backend, LLVM included (no prelude declare in 1.5.0).
+// expect-out: nanos ok
+extern "C" {
+    fn kryos_time_now_nanos() -> i64
+}
+
+@capabilities(ffi)
+fn main() {
+    let a = kryos_time_now_nanos()
+    let b = kryos_time_now_nanos()
+    println(if a > 0 && b >= a { "nanos ok" } else { "nanos bad" })
+}

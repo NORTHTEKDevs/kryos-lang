@@ -47,6 +47,7 @@ These `.kry` files are part of the stdlib but documented inline or as part of ot
 | `fs.kry` | Filesystem operations (documented in [std.io](io.md)) |
 | `fmt.kry` | String formatting utilities |
 | `http.kry` | HTTP client (documented in [std.net](net.md)) |
+| `bits.kry` | `f64_to_bits` / `f64_from_bits`: a float's 64 bits as an `i64` and back (1.5.1, no capability) |
 | `iter.kry` | Iterator utilities |
 | `option.kry` | Option type |
 | `os.kry` | OS-level operations |

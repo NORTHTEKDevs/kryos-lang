@@ -1,4 +1,4 @@
-//! Runtime library discovery — locates `libkryos_rt.a` / `kryos_rt.lib` for
+//! Runtime library discovery - locates `libkryos_rt.a` / `kryos_rt.lib` for
 //! linking into compiled Kryos programs.
 //!
 //! Search order:
@@ -109,6 +109,64 @@ pub fn find_stdlib_native_lib() -> Option<PathBuf> {
     None
 }
 
+/// Which C runtime a Windows MSVC program links (`KRYOS_CRT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrtMode {
+    /// The DLL CRT (/MD), as in 1.5.0. Unset, empty or `dynamic`.
+    Dynamic,
+    /// The static CRT (/MT): the program imports no C runtime DLL. `static`.
+    Static,
+}
+
+/// `KRYOS_CRT`'s value as a mode; any other value is an error, not a guess.
+pub fn parse_crt(value: Option<&str>) -> Result<CrtMode, String> {
+    match value {
+        None | Some("") | Some("dynamic") => Ok(CrtMode::Dynamic),
+        Some("static") => Ok(CrtMode::Static),
+        Some(other) => Err(format!("KRYOS_CRT must be `static` or `dynamic`, got `{other}`")),
+    }
+}
+
+/// The mode the environment asks for.
+pub fn crt_mode() -> Result<CrtMode, String> {
+    parse_crt(std::env::var("KRYOS_CRT").ok().as_deref())
+}
+
+/// Where the `+crt-static` builds of the runtime libraries live: the
+/// distribution's `lib/crt-static/`, then a development build made with
+/// `CARGO_TARGET_DIR=target/crt-static --target x86_64-pc-windows-msvc`.
+/// Only these: a /MD library never stands in for a /MT one.
+pub fn static_crt_dirs() -> Vec<PathBuf> {
+    let Some(exe_dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)) else {
+        return Vec::new();
+    };
+    let up = exe_dir.join("..");
+    vec![
+        up.join("lib").join("crt-static"),
+        exe_dir.join("crt-static"),
+        up.join("crt-static").join("x86_64-pc-windows-msvc").join("release"),
+    ]
+}
+
+/// The first of `dirs` that holds BOTH runtime libraries (so the two always
+/// come from one build), or an error naming the libraries and every
+/// directory searched.
+pub fn static_crt_libs_in(dirs: &[PathBuf]) -> Result<(PathBuf, PathBuf), String> {
+    let (rt, native) = (rt_lib_filename(), stdlib_native_lib_filename());
+    for dir in dirs {
+        let (r, n) = (dir.join(rt), dir.join(native));
+        if r.is_file() && n.is_file() {
+            return Ok((r, n));
+        }
+    }
+    let searched: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+    Err(format!(
+        "KRYOS_CRT=static needs {rt} and {native} built with `-C target-feature=+crt-static`; \
+         not found in: {}",
+        if searched.is_empty() { "(no directory)".to_string() } else { searched.join(", ") }
+    ))
+}
+
 /// Return the system libraries required when linking the Rust-based runtime
 /// staticlib on the given target.
 ///
@@ -175,6 +233,49 @@ pub fn system_libs(target: &kryos_linker::Target) -> (Vec<String>, Vec<String>) 
             ],
         ),
         _ => (vec![], vec![]),
+    }
+}
+
+#[cfg(test)]
+mod crt_tests {
+    use super::{parse_crt, static_crt_libs_in, CrtMode};
+    use std::path::PathBuf;
+
+    #[test]
+    fn crt_values() {
+        assert_eq!(parse_crt(None), Ok(CrtMode::Dynamic));
+        assert_eq!(parse_crt(Some("")), Ok(CrtMode::Dynamic));
+        assert_eq!(parse_crt(Some("dynamic")), Ok(CrtMode::Dynamic));
+        assert_eq!(parse_crt(Some("static")), Ok(CrtMode::Static));
+        for bad in ["Static", "mt", "1", " static"] {
+            let e = parse_crt(Some(bad)).unwrap_err();
+            assert!(e.contains("KRYOS_CRT") && e.contains(bad), "{e}");
+        }
+    }
+
+    #[test]
+    fn static_libs_come_from_one_directory() {
+        let root = std::env::temp_dir().join(format!("kryos_crt_test_{}", std::process::id()));
+        let (a, b) = (root.join("a"), root.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        // `a` has only the stdlib library, `b` has both: `b` wins.
+        std::fs::write(a.join(super::stdlib_native_lib_filename()), b"x").unwrap();
+        std::fs::write(b.join(super::stdlib_native_lib_filename()), b"x").unwrap();
+        std::fs::write(b.join(super::rt_lib_filename()), b"x").unwrap();
+        let (rt, native) = static_crt_libs_in(&[a.clone(), b.clone()]).unwrap();
+        assert_eq!(rt, b.join(super::rt_lib_filename()));
+        assert_eq!(native, b.join(super::stdlib_native_lib_filename()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_static_libs_fail_naming_them() {
+        let nowhere = PathBuf::from("no/such/crt-static/dir");
+        let e = static_crt_libs_in(&[nowhere]).unwrap_err();
+        assert!(e.contains("KRYOS_CRT=static"), "{e}");
+        assert!(e.contains(super::rt_lib_filename()) && e.contains(super::stdlib_native_lib_filename()), "{e}");
+        assert!(e.contains("no/such/crt-static/dir"), "{e}");
     }
 }
 

@@ -1,0 +1,21 @@
+// std::bits -- reinterpret a float as its IEEE 754 bit pattern and back.
+//
+// Both functions are pure and need no capability. The conversion is exact
+// in both directions: f64_from_bits(f64_to_bits(x)) has the same bits as x,
+// NaN payloads and the sign of zero included.
+
+extern {
+    fn kryos_f64_to_bits(v: f64) -> i64
+    fn kryos_f64_from_bits(b: i64) -> f64
+}
+
+/// The IEEE 754 binary64 bit pattern of `v`, as a signed integer
+/// (`f64_to_bits(1.0)` is 4607182418800017408, `-0.0` is i64::MIN).
+pub fn f64_to_bits(v: f64) -> i64 {
+    return kryos_f64_to_bits(v)
+}
+
+/// The f64 whose IEEE 754 binary64 bit pattern is `b`.
+pub fn f64_from_bits(b: i64) -> f64 {
+    return kryos_f64_from_bits(b)
+}

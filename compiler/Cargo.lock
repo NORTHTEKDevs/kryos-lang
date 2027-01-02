@@ -1336,7 +1336,7 @@ dependencies = [
 
 [[package]]
 name = "kryos-ast"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "kryos-errors",
  "serde",
@@ -1344,7 +1344,7 @@ dependencies = [
 
 [[package]]
 name = "kryos-bindgen"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "kryos-ast",
  "kryos-errors",
@@ -1352,7 +1352,7 @@ dependencies = [
 
 [[package]]
 name = "kryos-capabilities"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "kryos-ast",
  "kryos-errors",
@@ -1362,7 +1362,7 @@ dependencies = [
 
 [[package]]
 name = "kryos-cli"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "clap",
  "kryos-ast",
@@ -1391,7 +1391,7 @@ dependencies = [
 
 [[package]]
 name = "kryos-codegen-cranelift"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -1408,7 +1408,7 @@ dependencies = [
 
 [[package]]
 name = "kryos-codegen-llvm"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "kryos-driver",
  "kryos-errors",
@@ -1417,7 +1417,7 @@ dependencies = [
 
 [[package]]
 name = "kryos-codegen-wasm"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "kryos-driver",
  "kryos-mir",
@@ -1427,7 +1427,7 @@ dependencies = [
 
 [[package]]
 name = "kryos-doc"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "kryos-ast",
  "kryos-errors",
@@ -1437,7 +1437,7 @@ dependencies = [
 
 [[package]]
 name = "kryos-driver"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "criterion",
  "kryos-ast",
@@ -1460,14 +1460,14 @@ dependencies = [
 
 [[package]]
 name = "kryos-errors"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "kryos-fmt"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "kryos-ast",
  "kryos-errors",
@@ -1477,21 +1477,21 @@ dependencies = [
 
 [[package]]
 name = "kryos-lexer"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "kryos-errors",
 ]
 
 [[package]]
 name = "kryos-linker"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "kryos-errors",
 ]
 
 [[package]]
 name = "kryos-lsp"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "kryos-ast",
  "kryos-capabilities",
@@ -1507,7 +1507,7 @@ dependencies = [
 
 [[package]]
 name = "kryos-mir"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "kryos-ast",
  "kryos-errors",
@@ -1516,7 +1516,7 @@ dependencies = [
 
 [[package]]
 name = "kryos-ownership"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "kryos-ast",
  "kryos-errors",
@@ -1525,7 +1525,7 @@ dependencies = [
 
 [[package]]
 name = "kryos-package"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "kryos-errors",
  "serde",
@@ -1535,7 +1535,7 @@ dependencies = [
 
 [[package]]
 name = "kryos-parser"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "kryos-ast",
  "kryos-errors",
@@ -1544,14 +1544,14 @@ dependencies = [
 
 [[package]]
 name = "kryos-rt"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "mimalloc",
 ]
 
 [[package]]
 name = "kryos-stdlib-native"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "base64",
  "crossterm",
@@ -1571,7 +1571,7 @@ dependencies = [
 
 [[package]]
 name = "kryos-test-runner"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "kryos-codegen-cranelift",
  "kryos-driver",
@@ -1582,7 +1582,7 @@ dependencies = [
 
 [[package]]
 name = "kryos-types"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "kryos-ast",
  "kryos-capabilities",
@@ -1591,7 +1591,7 @@ dependencies = [
 
 [[package]]
 name = "kryos-verify"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "kryos-ast",
  "kryos-driver",

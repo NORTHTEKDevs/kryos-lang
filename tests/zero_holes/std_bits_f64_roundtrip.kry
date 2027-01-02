@@ -1,0 +1,34 @@
+// 1.5.1: std::bits reinterprets an f64 as its IEEE 754 bit pattern and back,
+// with no capability. Before 1.5.1 the module did not exist, and a
+// hand-declared kryos_f64_to_bits passed the f64 in an integer register on
+// Cranelift and was never declared on LLVM.
+// expect-out: 4607182418800017408 | -9223372036854775808 | -4613937818241073152 | 9218868437227405312 | -4503599627370496 | 9221120237041090560 | 0 | 1 | -1.5 | true | 1
+
+use std::bits::{f64_to_bits, f64_from_bits}
+
+@capabilities(compute)
+fn main() {
+    println(to_string(f64_to_bits(1.0)))
+    let nz = 0.0 * -1.0
+    println(to_string(f64_to_bits(nz)))
+    println(to_string(f64_to_bits(-1.5)))
+    let inf = 1.0 / 0.0
+    println(to_string(f64_to_bits(inf)))
+    println(to_string(f64_to_bits(0.0 - inf)))
+    println(to_string(f64_to_bits(f64_from_bits(9221120237041090560))))
+    println(to_string(f64_to_bits(0.0)))
+    println(to_string(f64_from_bits(4607182418800017408)))
+    println(to_string(f64_from_bits(-4613937818241073152)))
+    let nan = f64_from_bits(9221120237041090560)
+    println(to_string(nan != nan))
+    let mut n: i64 = 0
+    let mut i: i64 = 0
+    while i < 1000 {
+        let v = (i as f64) * 0.37
+        if f64_from_bits(f64_to_bits(v)) == v {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    println(to_string(n / 1000))
+}

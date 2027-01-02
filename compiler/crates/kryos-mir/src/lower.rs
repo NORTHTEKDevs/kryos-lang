@@ -473,8 +473,9 @@ pub struct LoweringContext {
     pending_env_rebound_captures: HashSet<String>,
     /// G4 R49-4: the captures of the lambda about to be lowered that arrive
     /// as a `let mut` scalar's variable box; its frame registers each as that
-    /// box so a closure it builds shares it (`|| { return || x }`).
-    pending_capvar_params: HashSet<String>,
+    /// box so a closure it builds shares it (`|| { return || x }`). In capture
+    /// order: a HashSet numbered the boxes differently on every compile.
+    pending_capvar_params: Vec<String>,
     /// The param locals of those captures in the function being lowered. Also
     /// in `borrowed_locals`; kept apart because the env does own the struct,
     /// so a field store through one still releases the field's old value.
@@ -824,7 +825,7 @@ impl LoweringContext {
             pending_box_scalar_captures: false,
             pending_env_owned_captures: HashSet::new(),
             pending_env_rebound_captures: HashSet::new(),
-            pending_capvar_params: HashSet::new(),
+            pending_capvar_params: Vec::new(),
             env_owned_locals: HashSet::new(),
             owned_tuple_old_reads: HashSet::new(),
             pending_self_recursive_name: None,
@@ -8673,6 +8674,16 @@ fn enclosing_stmt_temps(
                                 || matches!(l.ty, MirType::Function { .. })
                         }
                         RValue::BinOp { .. } => true,
+                        // 1.5.1: an element read of an array / map temp only reads
+                        // it (a heap element takes its own reference,
+                        // own::rvalue_own), so `room(p.c.fns[i])` in a `try` still
+                        // releases the retained `p.c.fns` on the handler edge
+                        // (kryos-browser kp_call_closure leaked it per caught throw).
+                        // A `for` iterable is not a statement temp: the loop's own
+                        // hold releases it on every exit (`for v in [xs] { return v }`).
+                        RValue::Index { object: Operand::Local(o), .. } if *o == id => {
+                            !ctx.exception_hold_locals.contains(&id.0)
+                        }
                         // A field read of a struct temp (`g(mkp(s).xs)`) takes its
                         // own reference (own::rvalue_own), except a closure or
                         // `dyn` field, which only borrows from the struct.

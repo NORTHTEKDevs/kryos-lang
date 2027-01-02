@@ -1202,12 +1202,22 @@ impl LlvmCodegen {
         self.emit_line("declare i64 @kryos_byte_at_ks(i64, i64)");
         self.emit_line("declare i64 @kryos_time_now_secs()");
         self.emit_line("declare i64 @kryos_time_now_millis()");
+        // 1.5.1: hand-declared by kryos-browser (raw.kry).
+        self.emit_line("declare i64 @kryos_time_now_nanos()");
         self.emit_line("declare void @kryos_time_sleep_millis(i64)");
         self.emit_line("declare void @kryos_sleep_ms(i64)");
-        // f64<->i64 bit reinterpret (i64-arg / f64-return form; the f64-arg
-        // form is unused from Kryos because f64 args across the extern ABI
-        // land in the wrong register -- stdlib does f64->bits array-side).
+        // f64<->i64 bit reinterpret (std::bits). Calls pass the f64 as a
+        // `double`, so the C ABI puts it in XMM0 where the native reads it.
         self.emit_line("declare double @kryos_f64_from_bits(i64)");
+        self.emit_line("declare i64 @kryos_f64_to_bits(double)");
+        // 1.5.1 natives kryos-browser hand-declares (all integer ABI; the
+        // capability checker gates them, see native_symbols.rs).
+        self.emit_line("declare i64 @kryos_ffi_calln(i64, i64, i64)");
+        self.emit_line("declare i64 @kryos_mem_copy(i64, i64, i64)");
+        self.emit_line("declare i64 @kryos_net_resolve(i64, i64, i64, i64)");
+        self.emit_line("declare i64 @kryos_tcp_connect_addr(i64, i64, i64, i64)");
+        self.emit_line("declare i64 @kryos_tcp_recv_within(i64, i64, i64, i64)");
+        self.emit_line("declare i64 @kryos_time_steady_millis()");
         self.emit_line("declare i64 @kryos_regex_new_ks(i64)");
         self.emit_line("declare i64 @kryos_regex_is_match_ks(i64, i64)");
         self.emit_line("declare i64 @kryos_mutex_new()");

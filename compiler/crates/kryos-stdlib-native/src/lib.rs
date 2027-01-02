@@ -52,6 +52,7 @@ pub mod fs;
 pub mod io;
 pub mod json;
 pub mod math;
+pub mod mem;
 pub mod net;
 pub mod path;
 pub mod process;

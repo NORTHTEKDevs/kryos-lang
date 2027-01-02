@@ -113,6 +113,22 @@ fn mir_function_order_is_deterministic() {
     });
 }
 
+/// The boxes of a closure's read-only `let mut` captures (G4 R49-4) must be
+/// numbered in capture order, not HashSet order: `__lambda_0`'s parameters
+/// swapped between compiles of this two-box fixture.
+#[test]
+fn capture_box_order_is_deterministic() {
+    on_big_stack(|| {
+        let path = repo().join("tests/zero_holes/r48_capture_loop_scalar_sum.kry");
+        let config = mir_config(&path);
+        let first = fingerprint(&compile_file(&path, &config));
+        for _ in 0..9 {
+            let again = fingerprint(&compile_file(&path, &config));
+            assert!(first == again, "MIR differs between compiles: {}", first_diff(&first, &again));
+        }
+    });
+}
+
 /// Edits to an imported module (a parameter type, a struct field, a
 /// capability annotation, a gated call) give, warm, exactly the MIR and
 /// diagnostics of a cold compile.

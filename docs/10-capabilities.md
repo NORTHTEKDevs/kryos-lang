@@ -701,6 +701,23 @@ extern {
 }
 ```
 
+A program may also declare a runtime native (`kryos_*`) in its own `extern`
+block. Calling one needs what the native does, plus `ffi` when its
+arguments are raw addresses (E0506). The natives 1.5.1 added for the Kryos
+Browser, all `i64` in and out:
+
+| Native | Capabilities |
+|---|---|
+| `kryos_ffi_calln(f, argv, argc)` (0 to 16 integer arguments) | `ffi` |
+| `kryos_mem_copy(to, from, n)` | `ffi` |
+| `kryos_net_resolve(host, host_len, out, max)` | `net:tcp`, `ffi` |
+| `kryos_tcp_connect_addr(addr, port, src, limit_ms)` | `net:tcp`, `ffi` |
+| `kryos_tcp_recv_within(fd, buf, len, ms)` | `net:tcp`, `ffi` |
+| `kryos_time_steady_millis()` | none: a monotonic clock, it reads nothing the caller passes |
+
+`tests/browser_natives_gate.sh` checks each refusal on every backend and
+through a dependency's `[dependencies.caps]` ceiling.
+
 ### compute
 
 Heavy computation including GPU dispatch and SIMD intrinsics. Pure arithmetic, string manipulation, and data structure operations are ambient and do not require `compute`.
